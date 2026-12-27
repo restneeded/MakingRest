@@ -26,7 +26,7 @@ priv const USAGE: str = """
     graph with callees read. There only functions that are exported or called directly are known, and
     a graph has only direct calls. function reads the simplest of them: numbers in registers and on
     the stack, cdecl integer parameters, branches and simple loops on them and direct cdecl calls
-    on integers, pointers, double and float, and stdcall and simple thiscall ones.
+    on integers, pointers, double and float, and stdcall and simple thiscall and fastcall ones.
 
       --limit N     most results
       --depth N     levels of a graph, 1 when not given

@@ -4827,11 +4827,11 @@ test "a direct thiscall call in a 32-bit x86 file with another convention or a w
         "8b01 3b442404 7703 c20400 c20800",
         // mov eax, [ecx]; ret 4, which does not read its argument
         "8b01 c20400",
-        // mov eax, [ecx]; add eax, edx; add eax, [esp + 4]; ret 4, which is fastcall
-        "8b01 03c2 03442404 c20400",
         // push ecx; call [esp + 8]; pop ecx; ret 4, which calls its argument
         "51 ff542408 59 c20400",
     ] { refused.push((code.clone(), callee.clone(), unknown.clone())) }
+    // mov eax, [ecx]; add eax, edx; add eax, [esp + 4]; ret 4, which is fastcall, and the caller sets no edx
+    refused.push((code.clone(), "8b01 03c2 03442404 c20400", "an argument that is not a known number at rva 0x1008"))
     // The caller removes the argument again: add esp, 4
     refused.push(("8b4c2404 ff742408 e833000000 83c404 c3", "$sum c20400", "a return with an unbalanced stack at rva 0x1010"))
     // mov eax, [ecx]; ret, which takes nothing on the stack
@@ -5068,6 +5068,81 @@ test "a function in a 32-bit x86 file that does not pass its own ecx on is refus
     // 0x1060: mov eax, [ecx]; add eax, [esp + 4]; ret 4
     let twice = chain_x86("8b4c2404 ff742408 e833000000 c3", "ff742404 e817000000 ff742404 e80e000000 c20400", "8b01 03442404 c20400")
     assert ran(twice, ["function", "0x1040"]).starts_with("no pseudocode for this 32-bit x86 function: ")
+}
+
+test "a direct fastcall call in a 32-bit x86 file of a function with a pointer in ecx, an int in edx and one on the stack has their types" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; push [esp + 12]; call 0x1040; ret
+    // 0x1040: mov eax, [ecx]; sub eax, edx; add eax, [esp + 4]; ret 4
+    let callee = "8b01 2bc2 03442404 c20400"
+    let image = pair_x86("8b4c2404 8b542408 ff74240c e82f000000 c3", callee.clone())
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let caller = "int Max(int param_1, int param_2, int param_3) {\n    int call_1 = sub_1040((int*)param_1, param_2, param_3);\n    return call_1;\n}\n"
+    assert f.pseudo_c == caller
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "int __fastcall sub_1040(int* param_1, int param_2, int param_3) {\n    int var_1;\n\n    var_1 = *param_1;\n    return var_1 - param_2 + param_3;\n}\n"
+    // The same with mov eax, 0x10001040; call eax
+    assert image_c_x86(pair_x86("8b4c2404 8b542408 ff74240c b840100010 ffd0 c3", callee.clone()))? == caller
+    // push [esp + 4]; call 0x1040; ret 4, which passes its own ecx and edx on
+    assert image_c_x86(pair_x86("ff742404 e837000000 c20400", callee))?
+        == "int __fastcall Max(int param_1, int param_2, int param_3) {\n    int call_1 = sub_1040((int*)param_1, param_2, param_3);\n    return call_1;\n}\n"
+}
+
+test "a direct fastcall call in a 32-bit x86 file of a function without a result or arguments on the stack is a statement" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret
+    // 0x1040: mov [ecx], edx; ret
+    let image = pair_x86("8b4c2404 8b542408 e833000000 c3", "8911 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let caller = "void Max(int param_1, int param_2) {\n    sub_1040((int*)param_1, param_2);\n}\n"
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == caller
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "void __fastcall sub_1040(int* param_1, int param_2) {\n    *param_1 = param_2;\n}\n"
+    // The same with mov eax, 0x10001040; call eax, which is the only call
+    assert image_c_x86(pair_x86("8b4c2404 8b542408 b840100010 ffd0 c3", "8911 c3"))? == caller
+}
+
+test "a direct fastcall call in a 32-bit x86 file with another convention, type or cleanup is refused" {
+    let unknown = "a call of a function without a known cdecl integer prototype"
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; push [esp + 12]; call 0x1040
+    let code = "8b4c2404 8b542408 ff74240c e82f000000"
+    // mov eax, [ecx]; sub eax, edx; add eax, [esp + 4]
+    let sum = "8b01 2bc2 03442404"
+    let refused: Vec<(str, str, str)> = []
+    for callee in [
+        // It does not remove its argument: ret, or more than that: ret 8
+        "$sum c3", "$sum c20800",
+        // mov eax, [ecx]; sub eax, edx; ret 4, which does not read its argument on the stack
+        "8b01 2bc2 c20400",
+        // mov eax, edx; add eax, [esp + 4]; ret 4, which does not use ecx
+        "8bc2 03442404 c20400",
+        // mov [ecx], edx; fld dword ptr [esp + 4]; ret 4, which has a `float`
+        "8911 d9442404 c20400",
+        // mov eax, edx; imul dword ptr [ecx]; add eax, [esp + 4]; adc edx, 0; ret 4, which has a result of 8 bytes
+        "8bc2 f729 03442404 83d200 c20400",
+    ] { refused.push(("$code c3", callee.clone(), "$unknown at rva 0x100c")) }
+    // The caller removes the argument again: add esp, 4
+    refused.push(("$code 83c404 c3", "$sum c20400", "a return with an unbalanced stack at rva 0x1014"))
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret, which pushes nothing
+    refused.push(("8b4c2404 8b542408 e833000000 c3", "$sum c20400", "a call without all its arguments at rva 0x1008"))
+    // 0x1040: mov [ecx], edx; ret, for calls that do not agree on both registers
+    // mov ecx, [esp + 4]; call 0x1040; ret, which sets no edx
+    refused.push(("8b4c2404 e837000000 c3", "8911 c3", "$unknown at rva 0x1004"))
+    // mov edx, [esp + 4]; call 0x1040; ret, which sets no ecx
+    refused.push(("8b542404 e837000000 c3", "8911 c3", "$unknown at rva 0x1004"))
+    // The caller removes what it pushed, as for a cdecl function: add esp, 4
+    refused.push(("$code 83c404 c3", "8911 c3", "$unknown at rva 0x100c"))
+    // cmp dword ptr [esp + 4], 0; je to mov edx, [esp + 8]; mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret, which sets ecx on one path
+    refused.push(("837c240400 7404 8b4c2404 8b542408 e82c000000 c3", "8911 c3", "$unknown at rva 0x100f"))
+    // mov ecx, [esp + 4]; mov edx, 0x10001040; call edx; ret, where edx only has the address of the function
+    refused.push(("8b4c2404 ba40100010 ffd2 c3", "8911 c3", "$unknown at rva 0x1009"))
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret, and at 0x1180 another call of it that sets neither: call 0x1040; ret
+    let image = pair_x86("8b4c2404 8b542408 e833000000 c3", "8911 c3")
+    put(mut image, 0x1180, bytes_of("e8bbfeffff c3"))
+    assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: $unknown at rva 0x1008 is not supported"
 }
 
 test "a direct cdecl call in a 32-bit x86 file of a function with a 64-bit result returns both halves with its sign" {
