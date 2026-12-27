@@ -3770,7 +3770,7 @@ priv fn Machine.receives(m: Machine, n: u64, table: bool) -> bool {
 /// It is thiscall when `sets_for_call` finds that `ecx` was set for it, as `in_ecx` says, and fastcall when `edx` was too, as `in_edx` says.
 /// `loads` says that the pointer, or the table that `o` loads it from, was also loaded through that `ecx`. Then it is only thiscall when `receives` finds that, the caller does not remove
 /// what is on the stack, if anything is, and neither that nor `edx` can have the same or another first argument.
-/// A `long double` is only an argument or result of a parameter that is cdecl.
+/// A `long double` is only an argument or result of a parameter that is cdecl or stdcall, or of a stdcall entry that `load_entry` finds in a table.
 priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, removed: Option<u64>, gives: str, resets: bool, in_ecx: bool, in_edx: bool, loads: bool) fails { BadImage } {
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     let clear: bool = true
@@ -3851,7 +3851,10 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, re
     if !clear { fail m.refuse("an indirect call of $what that can have arguments") }
     let long: bool = gives == "long double"
     for held in given { if held is .Tword { .. } { long = true } }
-    if long && (way != .Cdecl || n >= CALLED) { fail m.refuse("an indirect call of $what with a `long double`${if way != .Cdecl { " that is not cdecl" } else { "" }}") }
+    if long {
+        if way == .Thiscall || way == .Fastcall { fail m.refuse("an indirect call of $what with a `long double` that is thiscall or fastcall") }
+        if n >= CALLED { if way != .Stdcall || !m.callees[n - CALLED].starts_with("@") { fail m.refuse("an indirect call of $what with a `long double`") } }
+    }
     let casts: Vec<str> = []
     let takes: Vec<str> = []
     let from: Vec<(u64, str)> = []
