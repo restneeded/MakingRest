@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder, and `idiv` of one that `cdq` extended signed ones. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -90,6 +90,8 @@ priv enum Held {
     Status { x: u64, y: u64 }
     /// The x87 control word in the low 2 bytes: the one the function started with, or when `cuts`, that with truncation set.
     Control { cuts: bool }
+    /// The sign that `cdq` extended the number with the index `of` in `exprs` by, in all 32 bits. Only `idiv` of that number uses it.
+    Sign { of: u64 }
 }
 
 priv struct Expr {
@@ -470,6 +472,36 @@ priv fn Machine.divide(mut m: Machine, x: Held, y: Held) -> (Held, Held) fails {
     }
     let (first, second): (str, str) = (m.unsigned(x)?, m.unsigned(y)?)
     (m.divided("$first / $second")?, m.divided("$first % $second")?)
+}
+
+/// What `cdq` leaves in `edx` for `x` in `eax`.
+priv fn Machine.sign(m: Machine, x: Held) -> Held fails { BadImage } {
+    if x is .Number(n) { return .Number(if fit(n.to_i64(), 4) < 0 { LOW_32 } else { 0 }) }
+    if x is .Value(of) { return .Sign { of } }
+    // Anything else is no number, and this says which.
+    let _ = m.c(x, ATOM)?
+    fail m.refuse("`cdq` of an unknown value")
+}
+
+/// Whether `high` is the sign of `x`, so that both are `x` as a number of 8 bytes.
+priv fn Machine.extends(m: Machine, x: Held, high: Held) -> bool fails { BadImage } {
+    if high is .Sign { of } { return m.alike(.Value(of), x) }
+    if x is .Number(_) { return high == m.sign(x)? }
+    false
+}
+
+/// The quotient and the remainder that `idiv` makes of `x`, with its sign above it, and `y`. C truncates to 0 as it does.
+priv fn Machine.divide_signed(mut m: Machine, x: Held, y: Held) -> (Held, Held) fails { BadImage } {
+    if y is .Number(b) {
+        if b == 0 { fail m.refuse("`idiv` by 0") }
+        if x is .Number(a) {
+            let (first, second): (i64, i64) = (fit(a.to_i64(), 4), fit(b.to_i64(), 4))
+            if first == -0x8000_0000 && second == -1 { fail m.refuse("`idiv` with a quotient of more than 32 bits") }
+            return (.Number(truncated(first / second, 4)), .Number(truncated(first % second, 4)))
+        }
+    }
+    let (first, second): (str, str) = (m.c(x, PRODUCT)?, m.c(y, ATOM)?)
+    (m.value("$first / $second", PRODUCT)?, m.value("$first % $second", PRODUCT)?)
 }
 
 /// The number whose C is `text` as an `unsigned int`.
@@ -2031,7 +2063,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
     }
     // The usual way to write 0, whatever the register held.
     let clears: bool = (i.name == "xor" || i.name == "sub") && i.a == i.b && i.a is .Reg { .. }
-    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "ffree" | "ffreep" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" | "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "minss" | "minsd" | "maxss" | "maxsd" | "sqrtss" | "sqrtsd" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss" | "xorps" | "xorpd" | "pxor"
+    let keeps: bool = i.name is "nop" | "mov" | "movsx" | "movzx" | "lea" | "push" | "pop" | "leave" | "not" | "cdq" | "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fmul" | "fdiv" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubr" | "fdivr" | "fsubrp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp" | "fnstsw" | "fild" | "fistp" | "fisttp" | "fnstcw" | "fldcw" | "fxch" | "fabs" | "fchs" | "fsqrt" | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "f2xm1" | "fyl2x" | "fyl2xp1" | "frndint" | "fscale" | "fprem" | "fprem1" | "fxtract" | "ftst" | "fxam" | "fnop" | "fincstp" | "fdecstp" | "ffree" | "ffreep" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" | "movss" | "movsd" | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "minss" | "minsd" | "maxss" | "maxsd" | "sqrtss" | "sqrtsd" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss" | "xorps" | "xorpd" | "pxor"
     let carry: Option<Carry> = m.carry
     if !keeps { m.flags = .Other; m.carry = .None }
     if clears {
@@ -2248,6 +2280,14 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             let y: Held = m.read(i.a)?
             if m.regs[EDX] != .Number(0) { fail m.refuse("`div` with something else than 0 in edx") }
             let (quotient, rest): (Held, Held) = m.divide(m.regs[EAX], y)?
+            m.write(.Reg { num: 0, size: 4, high: false }, quotient)?
+            m.write(.Reg { num: 2, size: 4, high: false }, rest)?
+        },
+        "cdq" => { let held: Held = m.sign(m.regs[EAX])?; m.write(.Reg { num: 2, size: 4, high: false }, held)? },
+        "idiv" => {
+            let y: Held = m.read(i.a)?
+            if !m.extends(m.regs[EAX], m.regs[EDX])? { fail m.refuse("`idiv` with something else than the sign of eax in edx") }
+            let (quotient, rest): (Held, Held) = m.divide_signed(m.regs[EAX], y)?
             m.write(.Reg { num: 0, size: 4, high: false }, quotient)?
             m.write(.Reg { num: 2, size: 4, high: false }, rest)?
         },
@@ -3005,6 +3045,8 @@ priv fn Machine.unsigned(m: Machine, held: Held) -> str fails { BadImage } {
 /// What is in one place after two paths, or two rounds of a loop, that leave `x` and `y` there, when a
 /// variable cannot have it.
 priv fn Machine.apart(m: Machine, x: Held, y: Held) -> Option<Held> {
+    // It can be the high half of a result too, which only a return tells.
+    if x is .Sign { .. } || y is .Sign { .. } { return .Some(.Mixed) }
     for held in [x, y] { if !(held is .Number(_) || held is .Value(_) || held is .Real { .. } | .Single(_) || held is .Mixed) { return .Some(.Lost) } }
     for held in [x, y] {
         if held is .Mixed { return .Some(.Mixed) }
@@ -3103,7 +3145,7 @@ priv fn Machine.merge(mut m: Machine, other: PathState, mut one: Vec<u64>, mut t
 /// 64-bit result is refused, since only `eax` is in the C.
 priv fn Machine.whole(m: Machine) -> Option<Half> fails { BadImage } {
     let (low, high): (Held, Held) = (m.regs[EAX], m.regs[EDX])
-    if high is .Mixed && (low is .Number(_) || low is .Value(_)) { fail m.refuse("a return with a part of a 64-bit result in edx") }
+    if high is .Mixed | .Sign { .. } && (low is .Number(_) || low is .Value(_)) { fail m.refuse("a return with a part of a 64-bit result in edx") }
     let .Value(k) = low else { return .None }
     let top: Option<Half> = m.half(high)
     if m.both(low, high) is .Some(half) { return .Some(half) }
@@ -3158,7 +3200,7 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         .Narrow { value, size, signed } => { kind = narrow_type(size, signed); "return ${m.exprs[value].text};" },
         .Entry(r) if r == EAX => "return;",
         .Nothing => "return;",
-        .Entry(_) | .Lost | .Mixed | .Real { .. } | .Single(_) | .Status { .. } | .Control { .. } => fail m.refuse("a return of an unknown value"),
+        .Entry(_) | .Lost | .Mixed | .Real { .. } | .Single(_) | .Status { .. } | .Control { .. } | .Sign { .. } => fail m.refuse("a return of an unknown value"),
         .Stack(_) => fail m.refuse("a return of a stack address"),
     }
     if text == "return;" {
