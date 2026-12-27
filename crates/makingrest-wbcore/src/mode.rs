@@ -34,7 +34,7 @@ impl Mode {
                 "External mode: the produced cheat is a separate EXE. Read via the process handle, the stealth CE bridge, or the CE driver; build with `makingrest-wb build`; an overlay, when used, is a separate window."
             }
             Mode::Internal => {
-                "Internal mode: the produced cheat is a DLL plus a loader EXE the model writes. The loader injects the DLL; the harness never injects. The overlay belongs to the cheat."
+                "Internal mode: the produced cheat is a DLL plus a loader EXE the model writes. The loader injects the DLL; the harness never injects. Rendering belongs in the game's frame callback."
             }
             Mode::Dma => {
                 "DMA mode: the game runs on the paired machine and the cheat reads against a DMA card through MemProcFS or the scaffold. Screen, input, and launch go through the paired agent, or the capture-card plus Arduino HID fallback; the target is the paired machine."

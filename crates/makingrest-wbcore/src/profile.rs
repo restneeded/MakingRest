@@ -335,15 +335,15 @@ fn build_notes(
     let mut notes = vec![engine_recipe(kind).to_string()];
     match inputs.mode {
         Mode::External => notes.push(
-            "External build: `build` -> EXE, then `launch`; an overlay is a separate click-through window. Reads use `mem --root auto|process|ce|driver`; CE bridge commands: `ce status|start|script|stop`, `mem trace-writer`."
+            "External build: `build` -> EXE, then `launch`; prefer rendering through a third-party ImGui host, with the standalone click-through overlay as the fallback. Reads use `mem --root auto|process|ce|driver`; CE bridge commands: `ce status|start|script|stop`, `mem trace-writer`."
                 .into(),
         ),
         Mode::Internal => notes.push(
-            "Internal build: `build` -> DLL plus loader; `launch` starts the loader. The overlay belongs to the cheat. Reads use `mem --root auto|process|ce|driver`; CE bridge commands: `ce status|start|script|stop`, `mem trace-writer`."
+            "Internal build: `build` -> DLL plus loader; `launch` starts the loader. Rendering belongs in the game's frame callback. Reads use `mem --root auto|process|ce|driver`; CE bridge commands: `ce status|start|script|stop`, `mem trace-writer`."
                 .into(),
         ),
         Mode::Dma => notes.push(
-            "DMA build: `build` -> DMA EXE; `launch --remote` and `verify number --remote` use the paired agent (capture/HID fallback when remote verify is unavailable). Reads use `mem --root dma --dma-root <MemProcFS>`; `dma probe` and `agent status|probe|pair|copy|approve|unpair`."
+            "DMA build: `build` -> DMA EXE; `launch --remote` and `verify number --remote` use the paired agent (capture/HID fallback when remote verify is unavailable). Reads use `mem --root dma --dma-root <MemProcFS>`; `dma probe` and `agent status|probe|pair|copy|approve|unpair`. The overlay may render independently on this machine."
                 .into(),
         ),
     }
