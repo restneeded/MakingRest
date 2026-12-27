@@ -10891,19 +10891,12 @@ test "a loop with a break in a 32-bit x86 file is refused" {
         == "no pseudocode for this 32-bit x86 function: a loop that is left from two places at rva 0x100e is not supported"
 }
 
-test "two comparisons that share the else in a 32-bit x86 file are one if on both, in their order" {
+test "two comparisons that share the else in a 32-bit x86 file are one ? : on both, in their order" {
     // mov eax, [esp + 4]; mov ecx, [esp + 8]; cmp eax, 5; jle 0x1016; cmp ecx, 3; jge 0x1016; add eax, ecx; jmp 0x1018;
     // 0x1016: sub eax, ecx; 0x1018: ret
     let both: str = """
         int Max(int param_1, int param_2) {
-            int var_1;
-
-            if (param_1 > 5 && param_2 < 3) {
-                var_1 = param_1 + param_2;
-            } else {
-                var_1 = param_1 - param_2;
-            }
-            return var_1;
+            return param_1 > 5 && param_2 < 3 ? param_1 + param_2 : param_1 - param_2;
         }
         """
     assert c_x86("8b442404 8b4c2408 83f805 7e09 83f903 7d04 03c1 eb02 2bc1 c3")?.trim() == both.trim()
@@ -10971,7 +10964,7 @@ test "two conditions in a 32-bit x86 file with more than a comparison of integer
     }
 }
 
-test "two floating comparisons that share a side in a 32-bit x86 file are one if on both or either, and hold for a NaN as the code does" {
+test "two floating comparisons that share a side in a 32-bit x86 file are one ? : on both or either, and hold for a NaN as the code does" {
     // Each branch, and what holds when it is not taken
     let cases: [(str, str); 8] = [
         ("76", "a > b"), ("72", "a >= b"), ("74", "a < b || a > b"), ("77", "!(a > b)"), ("73", "!(a >= b)"), ("75", "!(a < b || a > b)"),
@@ -10989,8 +10982,8 @@ test "two floating comparisons that share a side in a 32-bit x86 file are one if
         ("long double", "db6c2410 db6c2404 dfe9 ddd8", "db6c2428 db6c241c dfe9 ddd8", "15", "0e"),
     ]
     for k in kinds {
-        let head = "int Max(${k.0} param_1, ${k.0} param_2, ${k.0} param_3, ${k.0} param_4) {\n    int var_1;\n\n    if ("
-        let rest = ") {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+        let head = "int Max(${k.0} param_1, ${k.0} param_2, ${k.0} param_3, ${k.0} param_4) {\n    return "
+        let rest = " ? 1 : 2;\n}\n"
         for i in 0..8u64 {
             let j: u64 = (i + 3) % 8
             let one: str = cases[i].1.replace("a", "param_1").replace("b", "param_2")
@@ -11032,12 +11025,12 @@ test "two 64-bit comparisons that share the body of a loop in a 32-bit x86 file 
     }
 }
 
-test "a signed and an unsigned 64-bit comparison that share the else in a 32-bit x86 file are one if on both" {
+test "a signed and an unsigned 64-bit comparison that share the else in a 32-bit x86 file are one ? : on both" {
     // mov eax, [esp + 8]; cmp eax, [esp + 16]; jg else; jl next; mov eax, [esp + 4]; cmp eax, [esp + 12]; jae else;
     // next: mov eax, [esp + 24]; cmp eax, [esp + 32]; jb else; ja then; mov eax, [esp + 20]; cmp eax, [esp + 28]; jbe else;
     // then: mov eax, 1; jmp end; else: mov eax, 2; end: ret
     assert c_x86("8b442408 3b442410 7f29 7c0a 8b442404 3b44240c 731d 8b442418 3b442420 7213 770a 8b442414 3b44241c 7607 b801000000 eb05 b802000000 c3")?
-        == "int Max(long long param_1, long long param_2, long long param_3, long long param_4) {\n    int var_1;\n\n    if (param_1 < param_2 && (unsigned long long)param_3 > (unsigned long long)param_4) {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+        == "int Max(long long param_1, long long param_2, long long param_3, long long param_4) {\n    return param_1 < param_2 && (unsigned long long)param_3 > (unsigned long long)param_4 ? 1 : 2;\n}\n"
 }
 
 test "two conditions in a 32-bit x86 file on different kinds of numbers, or with more than a comparison in the second one, are refused" {
@@ -11067,9 +11060,9 @@ test "two conditions in a 32-bit x86 file on different kinds of numbers, or with
     }
 }
 
-test "three integer comparisons that share sides in a 32-bit x86 file are one if, in their order, grouping and sign" {
-    let head = "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if ("
-    let rest = ") {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+test "three integer comparisons that share sides in a 32-bit x86 file are one ? :, in their order, grouping and sign" {
+    let head = "int Max(int param_1, int param_2, int param_3) {\n    return "
+    let rest = " ? 1 : 2;\n}\n"
     let (a, b, c): (str, str, str) = ("param_1 > 5", "(unsigned int)param_2 < 3u", "param_3 != 7")
     // The first two branches: jg or jle, and jb or jae, to the body, the else or the third comparison
     let cases: [(str, str, str); 6] = [
@@ -11096,9 +11089,9 @@ test "three floating or 64-bit comparisons that share sides of a loop in a 32-bi
     // 0x101b: comiss xmm0, [esp + 20]; jb 0x1007
     assert c_x86("51 f30f10442408 f30f58442418 0f2f44240c 7707 0f2f442410 7407 0f2f442414 72e5 f30f110424 d90424 83c404 c3")?
         == "${head}    do {\n        var_1 = var_1 + param_5;\n    } while ((var_1 > param_2 || var_1 < param_3 || var_1 > param_3) && !(var_1 >= param_4));\n    return var_1;\n}\n"
-    // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; je else; comiss xmm0, [esp + 12]; jbe else; comiss xmm0, [esp + 16]; jbe else, which is an if
+    // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]; je else; comiss xmm0, [esp + 12]; jbe else; comiss xmm0, [esp + 16]; jbe else, which is a ? :
     assert c_x86("f30f10442404 0f2f442408 7415 0f2f44240c 760e 0f2f442410 7607 b801000000 eb05 b802000000 c3")?
-        == "int Max(float param_1, float param_2, float param_3, float param_4) {\n    int var_1;\n\n    if ((param_1 < param_2 || param_1 > param_2) && param_1 > param_3 && param_1 > param_4) {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+        == "int Max(float param_1, float param_2, float param_3, float param_4) {\n    return (param_1 < param_2 || param_1 > param_2) && param_1 > param_3 && param_1 > param_4 ? 1 : 2;\n}\n"
     let unsigned = "(unsigned long long)var_1 < (unsigned long long)param_"
     for c in [("72", "77", unsigned), ("7c", "7f", "var_1 < param_")] {
         let (less, more): (str, str) = (c.0, c.1)
@@ -11133,12 +11126,12 @@ test "three conditions in a 32-bit x86 file of different kinds, that are no && a
     }
 }
 
-test "four or more integer comparisons that share sides in a 32-bit x86 file are one if, in their order, grouping and sign" {
-    let rest = ") {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+test "four or more integer comparisons that share sides in a 32-bit x86 file are one ? :, in their order, grouping and sign" {
+    let rest = " ? 1 : 2;\n}\n"
     // mov eax, 1; jmp end; else: mov eax, 2; end: ret
     let end = "b801000000 eb05 b802000000 c3"
     let (a, b, c, d): (str, str, str, str) = ("param_1 > 5", "(unsigned int)param_2 < 3u", "param_3 != 7", "param_4 == 9")
-    let four = "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n\n    if ("
+    let four = "int Max(int param_1, int param_2, int param_3, int param_4) {\n    return "
     // The first three branches: jg or jle, jb or jae, and jne or je, to a later comparison, the body or the else
     let cases: [(str, str, str, str); 5] = [
         ("7e1c", "7315", "740e", "$a && $b && $c && $d"), ("7f15", "720e", "7507", "$a || $b || $c || $d"),
@@ -11152,11 +11145,11 @@ test "four or more integer comparisons that share sides in a 32-bit x86 file are
     }
     // The same comparisons with jg third; jae else; jne then; jne else; cmp dword ptr [esp + 20], 2; jl else
     assert c_x86("837c240405 7f07 837c240803 731c 837c240c07 750e 837c241009 750e 837c241402 7c07 $end")?
-        == "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n    int var_1;\n\n    if (($a || $b) && ($c || ($d && param_5 >= 2))$rest"
+        == "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n    return ($a || $b) && ($c || ($d && param_5 >= 2))$rest"
     // cmp dword ptr [esp + 4], 5; jle else; mov eax, [esp + 8]; cmp eax, 3; jb last; cmp eax, 9; jne else; last: cmp eax, [esp + 12]; je else, where the
     // last one always runs after the load
     assert c_x86("837c240405 7e1b 8b442408 83f803 7205 83f809 750d 3b44240c 7407 $end")?
-        == "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if ($a && ($b || param_2 == 9) && param_2 != param_3$rest"
+        == "int Max(int param_1, int param_2, int param_3) {\n    return $a && ($b || param_2 == 9) && param_2 != param_3$rest"
     // Twelve of cmp dword ptr [esp + 4], a number; je else
     let far: [str; 12] = ["54", "4d", "46", "3f", "38", "31", "2a", "23", "1c", "15", "0e", "07"]
     let numbers: [str; 12] = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "0a", "0b", "0c"]
@@ -11165,7 +11158,7 @@ test "four or more integer comparisons that share sides in a 32-bit x86 file are
         code.push("837c2404${numbers[k]} 74${far[k]} ")
         all.push("${if k == 0 { "" } else { " && " }}param_1 != ${k + 1}")
     }
-    assert c_x86("$code$end")? == "int Max(int param_1) {\n    int var_1;\n\n    if ($all$rest"
+    assert c_x86("$code$end")? == "int Max(int param_1) {\n    return $all$rest"
 }
 
 test "four floating or 64-bit comparisons that share sides of a loop in a 32-bit x86 file are the condition of a while or a do" {
@@ -11752,5 +11745,63 @@ test "an if in a 32-bit x86 file with a call on one side that leaves another sta
             NoFunction { .. } => "",
         }
         assert std.text.contains(refused, r.2)
+    }
+}
+
+test "an if on && in a 32-bit x86 file that picks the result of one call or another integer is a ? : on all of it" {
+    // The function at 0x1040: mov eax, [esp + 4]; imul eax, [esp + 4]; ret
+    let square = "8b442404 0faf442404 c3"
+    // cmp [esp + 4], 0; je else; cmp [esp + 8], 3; jge else; push [esp + 12]; call 0x1040; add esp, 4; jmp end; else: mov eax, [esp + 16]; end:
+    let pick = "837c240400 7415 837c240803 7d0e ff74240c e829000000 83c404 eb04 8b442410"
+    let head = "int Max(int param_1, int param_2, int param_3, int param_4) {\n"
+    // ret, and imul eax, [esp + 4]; ret
+    assert image_c_x86(pair_x86("$pick c3", square))? == "${head}    return param_1 != 0 && param_2 < 3 ? sub_1040(param_3) : param_4;\n}\n"
+    assert image_c_x86(pair_x86("$pick 0faf442404 c3", square))?
+        == "${head}    int var_1;\n\n    var_1 = param_1 != 0 && param_2 < 3 ? sub_1040(param_3) : param_4;\n    return var_1 * param_1;\n}\n"
+    // cmp [esp + 4], 0; jne third; cmp [esp + 8], 3; jge else; third: cmp [esp + 12], 7; je else; push [esp + 16]; call 0x1040; add esp, 4; jmp end;
+    // else: mov eax, [esp + 20]; end: ret
+    assert image_c_x86(pair_x86("837c240400 7507 837c240803 7d15 837c240c07 740e ff742410 e822000000 83c404 eb04 8b442414 c3", square))?
+        == "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n    return (param_1 != 0 || param_2 < 3) && param_3 != 7 ? sub_1040(param_4) : param_5;\n}\n"
+    // The first one with add eax, 5 after the call, which is no result of only a call
+    assert image_c_x86(pair_x86("837c240400 7418 837c240803 7d11 ff74240c e829000000 83c404 83c005 eb04 8b442410 c3", square))?
+        == "${head}    int var_1;\n\n    if (param_1 != 0 && param_2 < 3) {\n        int call_1 = sub_1040(param_3);\n        var_1 = call_1 + 5;\n    } else {\n        var_1 = param_4;\n    }\n    return var_1;\n}\n"
+}
+
+test "an if on || in a 32-bit x86 file that picks one of two floating numbers is a ? : that holds for a NaN as the code does" {
+    // The first branch to the body, the second one to the else, and what holds in the body
+    let cases: [(str, str, str); 4] = [
+        ("72", "76", "!(param_1 >= param_2) || param_1 > param_3"), ("77", "73", "param_1 > param_2 || !(param_1 >= param_3)"),
+        ("7a", "74", "isunordered(param_1, param_2) || param_1 < param_3 || param_1 > param_3"), ("74", "7a", "!(param_1 < param_2 || param_1 > param_2) || !isunordered(param_1, param_3)"),
+    ]
+    for c in cases {
+        // fld qword ptr [esp + 4]; fcomp qword ptr [esp + 12]; fnstsw ax; sahf; the first branch; the same with [esp + 20]; the second one;
+        // fld qword ptr [esp + 4]; jmp end; else: fld qword ptr [esp + 12]; end: ret
+        assert c_x86("dd442404 dc5c240c dfe0 9e ${c.0}0d dd442404 dc5c2414 dfe0 9e ${c.1}06 dd442404 eb04 dd44240c c3")?
+            == "double Max(double param_1, double param_2, double param_3) {\n    return ${c.2} ? param_1 : param_2;\n}\n"
+    }
+}
+
+test "an if on two conditions in a 32-bit x86 file whose second one does more than compare, or that mixes types, is no ? :" {
+    let square = "8b442404 0faf442404 c3"
+    let nested = "branches that are not nested"
+    // Each after cmp [esp + 4], 0
+    let rows: [(str, str); 4] = [
+        // je else; push [esp + 8]; call 0x1040; add esp, 4; cmp eax, 3; jge else; mov eax, 1; jmp end; else: mov eax, [esp + 12]; end: ret, which only calls
+        // when the first one holds
+        ("7418 ff742408 e830000000 83c404 83f803 7d07 b801000000 eb04 8b44240c c3", nested.clone()),
+        // je else; mov ecx, [esp + 8]; cmp dword ptr [ecx], 3; jge else; the same, which only reads when the first one holds
+        ("7410 8b4c2408 833903 7d07 b801000000 eb04 8b44240c c3", nested.clone()),
+        // je else; movss xmm0, [esp + 8]; comiss xmm0, [esp + 12]; jbe else; the same, with an integer and a float
+        ("7414 f30f10442408 0f2f44240c 7607 b801000000 eb04 8b442410 c3", nested.clone()),
+        // je else; cmp [esp + 8], 3; jge else; fld dword ptr [esp + 12]; jmp end; else: fld qword ptr [esp + 16]; end: ret
+        ("740d 837c240803 7d06 d944240c eb04 dd442410 c3", "a branch that leaves one of two types on the x87 stack"),
+    ]
+    for r in rows {
+        let refused: str = ""
+        let _ = image_c_x86(pair_x86("837c240400 ${r.0}", square)) catch {
+            BadImage { reason } => { refused = reason; "" },
+            NoFunction { .. } => "",
+        }
+        assert std.text.contains(refused, r.1)
     }
 }
