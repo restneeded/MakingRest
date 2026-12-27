@@ -286,8 +286,10 @@ priv fn index_checks(insns: [Insn], load: u64, num: u8) -> Option<(u64, i64, i64
 /// The test of a bit of a constant, by an index that was checked, in 32-bit x86 code.
 @derive(Copy)
 priv struct BitTest {
-    /// The bit n is set when the index n is one of the cases.
+    /// The bit n is set when the index n, with `adds` added, is one of the cases.
     mask: u64
+    /// What the code adds to a copy of the index after the checks.
+    adds: i64
     /// The lowest and the highest index that get there.
     low: i64
     high: i64
@@ -313,16 +315,30 @@ priv fn bit_test(insns: [Insn], k: u64) -> Option<BitTest> {
     if tested != holds || index == holds || holds == 4 { return .None }
     let (check, low, high) = index_checks(insns, load, index)?
     if low < 0 || high > 31 { return .None }
-    .Some(BitTest { mask: truncated(value, 4), low, high, check, index, load, taken: insns[k].name == "jb" })
+    .Some(BitTest { mask: truncated(value, 4), adds: 0, low, high, check, index, load, taken: insns[k].name == "jb" })
 }
 
 /// What the branch `k`, which is `je` or `jne`, tests when it is right after `mov reg, 1`, `shl reg, cl` and `test reg, mask`, or `mov reg, mask`, `shr reg, cl` and `test reg, 1`. The index is `ecx` then, with
-/// the same checks as for `bt`, or another register with these checks that `mov ecx, reg` copies right before or after the first `mov`, while it still has the index. The `test` can be of the low part of the register, which has no more bits of the mask than that.
+/// the same checks as for `bt`, or another register with these checks that `mov ecx, reg` copies right before or after the first `mov`, while it still has the index. The code can add constants to that copy before the shift. The `test` can be of the low part of the register, which has no more bits of the mask than that.
 priv fn shifted_bit(insns: [Insn], k: u64) -> Option<BitTest> {
-    // Where the `mov` of the constant is, and the first instruction after the checks.
-    let set: u64 = k - 3
-    if copied_index(insns[set]) is .Some(_) { set -= 1 }
-    let load: u64 = set
+    // Where the `mov` of the constant is, the copy of the index, and what is added to that.
+    let (set, copy, adds): (u64, u64, i64) = (NONE, NONE, 0)
+    let at: u64 = k - 2
+    while at > 0 && k - at < CHECKS && copy == NONE {
+        at -= 1
+        if copied_index(insns[at]) is .Some(_) { copy = at }
+        else if added_to_copy(insns[at]) is .Some(n) { adds += n }
+        else if set == NONE && insns[at].name == "mov" { set = at }
+        else { break }
+    }
+    // Without a copy, `ecx` itself has the checks, and these have what is added to it.
+    if copy == NONE { set = k - 3; adds = 0 }
+    // The `mov` of the constant can also be right before the copy.
+    if set == NONE {
+        if copy == 0 { return .None }
+        set = copy - 1
+    }
+    let load: u64 = std.num.min(set, copy)
     for i in insns[load..k] { if !i.known { return .None } }
     let shift: str = insns[k - 2].name.clone()
     if insns[set].name != "mov" || !(shift is "shl" | "shr") || insns[k - 1].name != "test" { return .None }
@@ -336,14 +352,14 @@ priv fn shifted_bit(insns: [Insn], k: u64) -> Option<BitTest> {
     let (start, bits): (u64, u64) = (truncated(first, 4), truncated(second, size))
     if (if shift == "shl" { start } else { bits }) != 1 { return .None }
     let index: u8 = 1
-    if set != k - 3 {
-        index = copied_index(insns[k - 3])?
+    if copy != NONE {
+        index = copied_index(insns[copy])?
         // The copy is of the constant then.
-        if index == holds { return .None }
-    } else if copied_index(insns[set - 1]) is .Some(from) { index = from; load = set - 1 }
+        if copy > set && index == holds { return .None }
+    }
     let (check, low, high) = index_checks(insns, load, index)?
-    if low < 0 || high > 31 { return .None }
-    .Some(BitTest { mask: if shift == "shl" { bits } else { start }, low, high, check, index, load, taken: insns[k].name == "jne" })
+    if low + adds < 0 || high + adds > 31 { return .None }
+    .Some(BitTest { mask: if shift == "shl" { bits } else { start }, adds, low, high, check, index, load, taken: insns[k].name == "jne" })
 }
 
 /// The register that the instruction `i` copies to `ecx`, when it is such a `mov`.
@@ -353,6 +369,13 @@ priv fn copied_index(i: Insn) -> Option<u8> {
     let .Reg { num: from, size: 4, .. } = i.b else { return .None }
     if from == 1 || from == 4 { return .None }
     .Some(from)
+}
+
+/// The constant that the instruction `i` adds to `ecx`, when that is all it does.
+priv fn added_to_copy(i: Insn) -> Option<i64> {
+    if !i.known || !(i.name is "add" | "sub" | "inc" | "dec") { return .None }
+    let (_, adds, _) = checked_index(i, 1)?
+    .Some(adds)
 }
 
 /// The same for x64 or 32-bit x86 code, where the next function that is known starts at `next`.

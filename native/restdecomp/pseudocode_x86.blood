@@ -16,7 +16,7 @@
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
 /// One comparison, or any number that `&&` and `||` join, that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that. A side can be one call whose result it is, or another `? :` in parentheses.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
-/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A `jmp` through a table of addresses, right after `cmp` of its index with a constant and `ja`, is a `switch` when every case and the default only return a value, or are code without a loop that then goes on after the `switch`, as each other one does that does not return, which has a `break`. Such code can have an `if`, whose sides stay in the case, return or go where it goes on. What these leave different is a variable that each of them sets. A `bt` of a constant with a checked index, or `shl` or `shr` and a `test` that do the same, also with a copy of the index in `ecx`, is a `switch` too, with one case that has a label for each bit that is set. A parameter whose address, or a fixed offset after it, is read or written is a
+/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A `jmp` through a table of addresses, right after `cmp` of its index with a constant and `ja`, is a `switch` when every case and the default only return a value, or are code without a loop that then goes on after the `switch`, as each other one does that does not return, which has a `break`. Such code can have an `if`, whose sides stay in the case, return or go where it goes on. What these leave different is a variable that each of them sets. A `bt` of a constant with a checked index, or `shl` or `shr` and a `test` that do the same, also with a copy of the index in `ecx` that has a constant added, is a `switch` too, with one case that has a label for each bit that is set. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Without an index, two loads of 4 bytes next to each other through one pointer are one of 8 where both are used as one number, or returned with nothing else that reads the high one, and two `int` otherwise. The index can be one that
@@ -6436,6 +6436,27 @@ priv fn Machine.starts_as(m: Machine, held: Held, other: Held, first: [u64]) -> 
     m.is_set_to(first, if name.starts_with("(int)var_") { name[5..].clone() } else { name }, m.whole_text(other)?)
 }
 
+/// `held` as another number and the constant that the code added to that, which also wraps around at 32 bits.
+priv fn Machine.without_added(m: Machine, held: Held) -> (Held, u64) {
+    let value: Held = held
+    let added: u64 = 0
+    while value is .Value(v) {
+        let .Some((x, y, minus)) = m.exprs[v].sum else { break }
+        let .Number(n) = y else { break }
+        if minus { break }
+        value = x
+        added = (added + n) & LOW_32
+    }
+    (value, added)
+}
+
+/// Whether `x` and `y` are the same number, also when the code added constants to it that make up for each other.
+priv fn Machine.same_added(m: Machine, x: Held, y: Held) -> bool {
+    let (a, more) = m.without_added(x)
+    let (b, other) = m.without_added(y)
+    more == other && m.same(a, b)
+}
+
 /// Reads the `switch` whose index the block `at` checks, and whose jump is the block `jump`, in code that goes on with the block `follow`. Each of its cases, whose
 /// blocks can have an `if`, a loop or another `switch`, does nothing but return a value, goes on after the `switch` with a `break`, or falls into one other case. That one, and one with an `if`, can also do more before it returns a value.
 /// Gives the block after it, or `NONE` when every case returns. A `break` in it is its own, also when a case of another `switch` has it. When both end at the same block, the
@@ -6457,15 +6478,7 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     }
     m.rva = p.insns[k].rva
     // The index is what the source has with a constant added, which also wraps around at 32 bits.
-    let value: Held = m.regs[index]
-    let added: u64 = 0
-    while value is .Value(v) {
-        let .Some((x, y, minus)) = m.exprs[v].sum else { break }
-        let .Number(n) = y else { break }
-        if minus { break }
-        value = x
-        added = (added + n) & LOW_32
-    }
+    let (value, added) = m.without_added(m.regs[index])
     let text: str = m.c(value, BITS)?
     // The default has the other registers of that as they were, and the cases do not read them.
     let kept: Vec<Held> = m.regs.clone()
@@ -6473,6 +6486,10 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
         let i: view Insn = p.insns[n]
         // A `test` sets no register, and can be of a part of one.
         if i.name == "test" { continue }
+        // What is added to a copy of the index. Anything else that is changed here has the constant or an entry of the table, which is not known.
+        if i.name is "add" | "sub" | "inc" | "dec" {
+            if i.a is .Reg { num, size: 4, .. } { if !(m.regs[num.to_u64()] is .Lost) { m.carries = false; m.step(image, i)?; continue } }
+        }
         // A copy of the index for a shift, which the cases can read.
         let held: Held = .Lost
         if i.name == "mov" { if i.b is .Reg { num: from, size: 4, .. } { held = m.regs[from.to_u64()] } }
@@ -6486,9 +6503,9 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
         let to: u64 = p.g.tables[table].to[n]
         // A gap in the cases leads there too.
         if to == other {
-            if m.regs[index] != past { past = .Lost }
+            if !m.same_added(m.regs[index], past) { past = .Lost }
             // What these instructions change is not the same there as after the checks.
-            for r in 0..8u64 { if m.regs[r] != kept[r] { kept[r] = .Lost } }
+            for r in 0..8u64 { if !m.same_added(m.regs[r], kept[r]) { kept[r] = .Lost } }
             continue
         }
         let place: u64 = goals.len()

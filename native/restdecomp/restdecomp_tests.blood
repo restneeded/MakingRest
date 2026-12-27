@@ -13442,6 +13442,34 @@ test "a test of a bit with shl or shr in a 32-bit x86 file that copies another i
     // mov ecx, [esp + 8]; mov eax, [esp + 4]; cmp eax, 9; ja default; mov ecx, eax; mov eax, 1; shl eax, cl; test eax, 0x20a; je default; mov eax, 10; ret; default: mov eax, ecx; ret, which has one of two values
     assert ran(coded_x86("8b4c2408 8b442404 83f809 7716 8bc8 b801000000 d3e0 a90a020000 7406 b80a000000 c3 8bc1 c3"), ["function", "Max"]).contains("a return of an unknown value")
 }
+
+test "a test of a bit with shl in a 32-bit x86 file can have a constant added to the copy of its index" {
+    // mov eax, [esp + 4]; cmp eax, 10; jl 0x1022; cmp eax, 30; jg 0x1022; mov ecx, eax; mov edx, 1; sub ecx, 10; shl edx, cl; test edx, 0x100005; jne 0x1028; 0x1022: mov eax, -1; ret; 0x1028: mov eax, [esp + 8]; ret
+    assert c_x86("8b442404 83f80a 7c19 83f81e 7f14 8bc8 ba01000000 83e90a d3e2 f7c205001000 7506 b8ffffffff c3 8b442408 c3")? == "int Max(int param_1, int param_2) {\n    switch (param_1) {\n    case 10:\n    case 12:\n    case 30:\n        return param_2;\n    default:\n        return -1;\n    }\n}\n"
+    // mov eax, [esp + 4]; cmp eax, -3; jl 0x1022; cmp eax, 2; jg 0x1022; mov edx, 1; mov ecx, eax; add ecx, 3; shl edx, cl; test edx, 0x25; jne 0x1028; 0x1022: mov eax, -1; ret; 0x1028: mov eax, ecx; ret
+    assert c_x86("8b442404 83f8fd 7c19 83f802 7f14 ba01000000 8bc8 83c103 d3e2 f7c225000000 7506 b8ffffffff c3 8bc1 c3")? == "int Max(int param_1) {\n    switch (param_1) {\n    case -3:\n    case -1:\n    case 2:\n        return param_1 + 3;\n    default:\n        return -1;\n    }\n}\n"
+}
+
+test "the default of a test of a bit with shr in a 32-bit x86 file can read ecx when all ways to it leave the same there" {
+    // mov ecx, [esp + 4]; mov eax, ecx; sub eax, 10; cmp eax, 20; ja 0x1025; mov ecx, eax; add ecx, 10; mov edx, 0x40001400; shr edx, cl; test dl, 1; je 0x1025; mov eax, 10; ret; 0x1025: mov eax, ecx; ret
+    assert c_x86("8b4c2404 8bc1 83e80a 83f814 7717 8bc8 83c10a ba00140040 d3ea f6c201 7406 b80a000000 c3 8bc1 c3")? == "int Max(int param_1) {\n    switch (param_1) {\n    case 10:\n    case 12:\n    case 30:\n        return 10;\n    default:\n        return param_1;\n    }\n}\n"
+    // mov ecx, [esp + 8]; mov eax, [esp + 4]; cmp eax, 3; ja 0x1024; mov ecx, eax; add ecx, 4; mov edx, 0xf0; shr edx, cl; test dl, 1; je 0x1024; mov eax, 10; ret; 0x1024: mov eax, ecx; ret, where only the check leads to the default
+    assert c_x86("8b4c2408 8b442404 83f803 7717 8bc8 83c104 baf0000000 d3ea f6c201 7406 b80a000000 c3 8bc1 c3")? == "int Max(int param_1, int param_2) {\n    switch (param_1) {\n    case 0:\n    case 1:\n    case 2:\n    case 3:\n        return 10;\n    default:\n        return param_2;\n    }\n}\n"
+}
+
+test "a test of a bit in a 32-bit x86 file whose changed copy can be out of range is no switch, and a default with one of two values in ecx is refused" {
+    // Each after mov eax, [esp + 4]; cmp eax, 9; ja default; mov ecx, eax, and before mov eax, 1; shl eax, cl; test eax, 0x20a; je default; mov eax, 10; ret; default: mov eax, -1; ret:
+    // sub ecx, 1, which can be -1; add ecx, 23, which can be 32; add eax, 1, which is not the copy; and mov ecx, edx is over the copy with mov edx, [esp + 8] before the checks
+    for code in ["8b442404 83f809 7719 8bc8 83e901", "8b442404 83f809 7719 8bc8 83c117", "8b442404 83f809 7719 8bc8 83c001", "8b442404 8b542408 83f809 7719 8bca 83e901"] {
+        let c: str = c_x86("$code b801000000 d3e0 a90a020000 7406 b80a000000 c3 b8ffffffff c3")?
+        assert c.contains("1 <<") && !c.contains("switch")
+    }
+    // The defaults of the test before this one, with add ecx, 9, and with mov edx, 0xb0, which has a gap
+    for code in ["8b4c2404 8bc1 83e80a 83f814 7717 8bc8 83c109 ba00140040", "8b4c2408 8b442404 83f803 7717 8bc8 83c104 bab0000000"] {
+        assert ran(coded_x86("$code d3ea f6c201 7406 b80a000000 c3 8bc1 c3"), ["function", "Max"]).contains("a return of an unknown value")
+    }
+}
+
 test "the case of a test of a bit in a 32-bit x86 file can have a loop and a break, and fall into the default" {
     // mov eax, [esp + 8]; mov ecx, [esp + 4]; cmp ecx, 9; ja 0x1021; mov edx, 0x20a; bt edx, ecx; jae 0x1021; 0x1017: add eax, eax; dec ecx; jne 0x1017; cmp eax, 100; jg end; 0x1021: add eax, 10; end: ret
     let c: str = """

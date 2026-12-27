@@ -226,7 +226,7 @@ priv fn switch_on_bits(mut g: Cfg, bits: BitTest, at: u64, jump: u64) {
     // A branch out of the function has an empty block.
     for to in [case, other] { if g.blocks[to].last <= g.blocks[to].first { return } }
     let t: Table = Table { to: [], map: [], at: NONE, map_at: NONE, index: NONE, other: NONE, low: bits.low, register: bits.index, load: bits.load }
-    for n in bits.low..bits.high + 1 { t.to.push(if ((bits.mask >> n.to_u64()) & 1) != 0 { case } else { other }) }
+    for n in bits.low..bits.high + 1 { t.to.push(if ((bits.mask >> (n + bits.adds).to_u64()) & 1) != 0 { case } else { other }) }
     if !t.to.contains(case) { return }
     g.succs[jump] = if t.to.contains(other) { [case, other] } else { [case] }
     g.blocks[jump].end = .Switch
