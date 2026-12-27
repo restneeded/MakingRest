@@ -1,6 +1,6 @@
 /// An x64 instruction decoder for what compilers put in game code: the integer set, BMI, SSE to
 /// SSE4.2, AVX, AVX2, FMA, AES and SHA. AVX-512, x87 and MMX are not named, besides `fld`, `fstp`, `fadd`, `fsub`,
-/// `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, the arithmetic ones of these, also as
+/// `fsubr`, `fmul`, `fdiv`, `fdivr`, `fcom` and `fcomp` of a `double` or a `float` in memory, `fld` and `fstp` of a `long double` there, the arithmetic ones of these, also as
 /// `faddp` and so on, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` between two x87 registers, `fxch` of two, `fld`, `fst`, `fstp`, `ffree` and `ffreep` of one, `fabs`, `fchs`, `fsqrt`, `fsin`, `fcos`, `fsincos`, `fptan`, `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`, `frndint`, `fscale`, `fprem`, `fprem1`, `fxtract`, `ftst`, `fxam`, `fnop`, `fincstp`, `fdecstp`, `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2`, and as `fiadd` and so on of an integer of 2 or 4 bytes in memory, `ficom` and `ficomp` of one, `fild`, `fistp` and `fisttp`, `fnstcw`, `fldcw`, and
 /// `fnstsw ax`, in 32-bit code. The others come back with
 /// `known: false` and a length from `binfmt`, so a listing stays in step and never guesses.
@@ -386,13 +386,13 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
             let _ = imm_next(code, mut s, 2)
             s.measured = true
         },
-        // x87, whose length depends on the ModRM byte alone. Only those with a `double` or a `float` in memory that load,
+        // x87, whose length depends on the ModRM byte alone. Only those with a `double` or a `float` in memory, or a `long double` for `fld` and `fstp`, that load,
         // store, add, subtract, multiply, divide or compare have a name, those that load or store an integer and pop or the control word, and `fnstsw ax`. So have the
         // arithmetic ones between `ST(0)` and another x87 register, or an integer of 2 or 4 bytes in memory, and `ficom` and `ficomp` of one, and `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp`, `fucompp`, `fcomi`, `fcompi`, `fucomi` and `fucompi` of two registers, `fxch`, `fld`, `fst`, `fstp`, `ffree` and `ffreep` of one, and `fabs`, `fchs`, `fsqrt`, `fsin`, `fcos`, `fsincos`, `fptan`, `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`, `frndint`, `fscale`, `fprem`, `fprem1`, `fxtract`, `ftst`, `fxam`, `fnop`, `fincstp`, `fdecstp`, `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2`. `fsubr` and `fdivr` swap the operands.
         0xD8 | 0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE | 0xDF => {
             let m = modrm_next(code, mut s)
             let name: str = match (op, m.reg) {
-                (0xDD | 0xD9, 0) => "fld", (0xDD | 0xD9, 3) => "fstp",
+                (0xDD | 0xD9, 0) | (0xDB, 5) => "fld", (0xDD | 0xD9, 3) | (0xDB, 7) => "fstp",
                 (0xDC | 0xD8, 0) => "fadd", (0xDC | 0xD8, 1) => "fmul", (0xDC | 0xD8, 4) => "fsub", (0xDC | 0xD8, 6) => "fdiv",
                 (0xDC | 0xD8, 5) => "fsubr", (0xDC | 0xD8, 7) => "fdivr",
                 (0xDC | 0xD8, 2) => "fcom", (0xDC | 0xD8, 3) => "fcomp",
@@ -402,7 +402,7 @@ priv fn x86_only(code: [u8], mut s: State, op: u8) -> Option<Body> {
                 (0xD9, 5) => "fldcw", (0xD9, 7) => "fnstcw",
                 _ => "",
             }
-            let size: u8 = if name is "fldcw" | "fnstcw" || op == 0xDE || (op == 0xDF && m.reg < 4) { 2 } else if op is 0xD8 | 0xD9 | 0xDA | 0xDB { 4 } else { 8 }
+            let size: u8 = if name is "fldcw" | "fnstcw" || op == 0xDE || (op == 0xDF && m.reg < 4) { 2 } else if op == 0xDB && name is "fld" | "fstp" { 10 } else if op is 0xD8 | 0xD9 | 0xDA | 0xDB { 4 } else { 8 }
             if name != "" && !m.is_reg && !s.op16 && !s.lock && s.rep == 0 { return .Some(Body { name, a: s.e(m, size) }) }
             if op == 0xDF && m.is_reg && m.reg == 4 && m.rm == 0 && !s.op16 && !s.lock && s.rep == 0 { return .Some(Body { name: "fnstsw", a: s.reg(0, 2) }) }
             // These always compare `ST(0)` with `ST(1)`, so they have no operand.
@@ -1324,7 +1324,7 @@ priv fn push_operand(mut out: str, o: Operand, unsigned: bool) {
         .Reg { num, size, high } => out.push(reg_name(num, size, high)),
         .Imm { value, size } => if unsigned { push_number(mut out, truncated(value, size)) } else { push_signed(mut out, value) },
         .Mem(m) => {
-            let width: str = match m.size { 1 => "byte ptr ", 2 => "word ptr ", 4 => "dword ptr ", 6 => "ptr ", 8 => "qword ptr ", 16 => "xmmword ptr ", 32 => "ymmword ptr ", _ => "" }
+            let width: str = match m.size { 1 => "byte ptr ", 2 => "word ptr ", 4 => "dword ptr ", 6 => "ptr ", 8 => "qword ptr ", 10 => "xword ptr ", 16 => "xmmword ptr ", 32 => "ymmword ptr ", _ => "" }
             out.push(width)
             push_mem(mut out, m)
         },

@@ -306,7 +306,7 @@ test "a 32-bit x86 file is not opened as an x64 one" {
 }
 
 test "32-bit x86 instructions read as Capstone writes them" {
-    let cases: [(str, str); 183] = [
+    let cases: [(str, str); 187] = [
         ("81c4f0ffffff", "add esp, 0xfffffff0"), ("83c4f8", "add esp, -8"), ("3d000000c0", "cmp eax, 0xc0000000"),
         ("69c0f0ffffff", "imul eax, eax, 0xfffffff0"), ("6bc0f0", "imul eax, eax, -0x10"), ("80c1f0", "add cl, 0xf0"),
         ("40", "inc eax"),
@@ -377,6 +377,10 @@ test "32-bit x86 instructions read as Capstone writes them" {
         ("d94508", "fld dword ptr [ebp + 8]"),
         ("d91c24", "fstp dword ptr [esp]"),
         ("67d94604", "fld dword ptr [bp + 4]"),
+        ("db6d08", "fld xword ptr [ebp + 8]"),
+        ("db3c24", "fstp xword ptr [esp]"),
+        ("db2d00210010", "fld xword ptr [0x10002100]"),
+        ("db790c", "fstp xword ptr [ecx + 0xc]"),
         ("d84508", "fadd dword ptr [ebp + 8]"),
         ("d8642410", "fsub dword ptr [esp + 0x10]"),
         ("d80d00210010", "fmul dword ptr [0x10002100]"),
@@ -423,7 +427,7 @@ test "32-bit x86 instructions read as Capstone writes them" {
 
 test "32-bit x86 instructions without a name have their length" {
     // x87 with both address sizes, also those next to the named ones, a far call, and branches with a 66 prefix.
-    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "66d9d0", "66d9f6", "66d9f7", "66ddc0", "66dfc0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "db6d08", "db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
+    for hex in ["dd5508", "d95508", "d96508", "66ddd1", "66ddd8", "66ddd9", "66d9c9", "66d9e0", "66d9e1", "66d9fa", "66d9fb", "66d9fe", "66d9ff", "66d9e4", "66d9e5", "66d9e8", "66d9ee", "d9ef", "66d9f2", "66d9f3", "66d9f0", "66d9f1", "66d9f9", "66d9fc", "66d9fd", "66d9f8", "66d9f5", "66d9f4", "66d9d0", "66d9f6", "66d9f7", "66ddc0", "66dfc0", "66d9c0", "66d85508", "66da4508", "66da5d08", "dcd1", "dcd9", "ded1", "66ded9", "66dde1", "66dae9", "dae8", "dd6508", "66dbe9", "66dbf1", "66dfe9", "66dff1", "dbe0", "dff8", "dfe1", "dd7d08", "df5508", "df6508", "df7508", "db5508", "66db6d08", "66db7d08", "67d95604", "9a000000001b00", "66e80000", "660f840000", "66eb00", "0fa0", "9c"] {
         assert one_x86(hex) == "(unknown)"
     }
 }
@@ -6065,6 +6069,82 @@ test "reads and writes of a double through a pointer parameter in a 32-bit x86 f
         ("dd0560230010 c3", "double Max(void) {\n    return 2.0;\n}\n"),
     ]
     for c in cases { assert image_c_x86(constant_x86(c.0))? == c.1 }
+}
+
+test "a long double parameter that goes through a local in a 32-bit x86 file is returned as one" {
+    let cases: [(str, str); 3] = [
+        // sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; fld tbyte ptr [esp]; add esp, 12; ret
+        ("83ec0c db6c2410 db3c24 db2c24 83c40c c3", "long double Max(long double param_1) {\n    return param_1;\n}\n"),
+        // push ebp; mov ebp, esp; sub esp, 24; fld [ebp + 12]; fstp [ebp - 12]; fld [ebp - 12]; fstp [ebp - 24]; fld [ebp - 24]; leave; ret,
+        // where the parameter is after another one that is not read
+        ("55 8bec 83ec18 db6d0c db7df4 db6df4 db7de8 db6de8 c9 c3", "long double Max(int param_1, long double param_2) {\n    return param_2;\n}\n"),
+        // push ebp; mov ebp, esp; sub esp, 12; mov eax, [ebp + 24]; fld [ebp + 12]; fstp [ebp - 12]; fld [ebp - 12]; mov ecx, [ebp + 8]; mov [ecx], eax;
+        // xor eax, eax; fstp st(0); leave; ret, where the three slots are one parameter before the next
+        ("55 8bec 83ec0c 8b4518 db6d0c db7df4 db6df4 8b4d08 8901 33c0 ddd8 c9 c3", "int Max(int* param_1, long double param_2, int param_3) {\n    *param_1 = param_3;\n    return 0;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "reads and writes of a long double through a pointer parameter in a 32-bit x86 file have its type, also at fixed offsets" {
+    let cases: [(str, str); 4] = [
+        // mov eax, [esp + 4]; fld tbyte ptr [eax]; ret
+        ("8b442404 db28 c3", "long double Max(long double* param_1) {\n    long double var_1;\n\n    var_1 = *param_1;\n    return var_1;\n}\n"),
+        // mov edx, [esp + 4]; mov ecx, [esp + 8]; fld [ecx]; fstp [edx + 12]; fld [ecx + 24]; fstp [edx]; ret
+        ("8b542404 8b4c2408 db29 db7a0c db6918 db3a c3",
+            "void Max(long double* param_1, long double* param_2) {\n    long double var_1;\n    long double var_2;\n\n    var_1 = *param_2;\n    *(long double*)((char*)param_1 + 12) = var_1;\n    var_2 = *(long double*)((char*)param_2 + 24);\n    *param_1 = var_2;\n}\n"),
+        // mov edx, [esp + 8]; mov ecx, [esp + 4]; sub esp, 12; fld [ecx]; fstp [esp]; fld [edx]; fstp [ecx]; fld [esp]; fstp [edx]; add esp, 12; ret,
+        // where both reads stay before the writes
+        ("8b542408 8b4c2404 83ec0c db29 db3c24 db2a db39 db2c24 db3a 83c40c c3",
+            "void Max(long double* param_1, long double* param_2) {\n    long double var_1;\n    long double var_2;\n\n    var_1 = *param_1;\n    var_2 = *param_2;\n    *param_1 = var_2;\n    *param_2 = var_1;\n}\n"),
+        // mov edx, [esp + 20]; fld [esp + 8]; mov ecx, [esp + 4]; fstp [ecx + 4]; mov [ecx + 16], edx; ret
+        ("8b542414 db6c2408 8b4c2404 db7904 895110 c3",
+            "void Max(void* param_1, long double param_2, int param_3) {\n    *(long double*)((char*)param_1 + 4) = param_2;\n    *(int*)((char*)param_1 + 16) = param_3;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "arithmetic, comparisons and conversions of a long double in a 32-bit x86 file, and other uses of it, are refused" {
+    // fld tbyte ptr [esp + 4]
+    let start = "db6c2404"
+    let refused: Vec<(str, str)> = []
+    // fadd, fsub, fmul and fdiv of a double, fadd of a float, fiadd, fabs, fchs, fsqrt, fsin, fsincos, fptan, frndint and fxtract
+    for code in ["dc442410", "dc642410", "dc4c2410", "dc742410", "d8442410", "da442410", "d9e1", "d9e0", "d9fa", "d9fe", "d9fb", "d9f2", "d9fc", "d9f4"] { refused.push(("$start $code c3", "x87 arithmetic on a `long double` at rva 0x1004")) }
+    // fcomp of a double, ficomp, ftst and fxam
+    for code in ["dc5c2410", "da5c2410", "d9e4", "d9e5"] { refused.push(("$start $code c3", "a comparison of a `long double` at rva 0x1004")) }
+    // mov ecx, [esp + 16]; fstp qword ptr [ecx], fstp dword ptr [ecx] or fisttp dword ptr [ecx]
+    for code in ["dd19", "d919", "db09"] { refused.push(("8b4c2410 $start $code c3", "a conversion of a `long double` at rva 0x1008")) }
+    // fstp qword ptr [esp + 4]
+    refused.push(("$start dd5c2404 c3", "a conversion of a `long double` at rva 0x1004"))
+    // fld tbyte ptr [esp + 16], and then faddp, fsubp, fmulp, fdivp, fadd st(1), fpatan, fyl2x, fscale and fprem
+    for code in ["dec1", "dee9", "dec9", "def9", "d8c1", "d9f3", "d9f1", "d9fd", "d9f8"] { refused.push(("$start db6c2410 $code c3", "x87 arithmetic on a `long double` at rva 0x1008")) }
+    // fucompp and fcompi st(1)
+    for code in ["dae9", "dff1"] { refused.push(("$start db6c2410 $code c3", "a comparison of a `long double` at rva 0x1008")) }
+    // mov ecx, [esp + 12]; fld qword ptr [esp + 4], fld dword ptr [esp + 4] or fild dword ptr [esp + 4]; fstp tbyte ptr [ecx]
+    for code in ["dd442404", "d9442404", "db442404"] { refused.push(("8b4c240c $code db39 c3", "a conversion to a `long double` at rva 0x1008")) }
+    // mov ecx, [esp + 4]; fld1; fstp tbyte ptr [ecx]
+    refused.push(("8b4c2404 d9e8 db39 c3", "a conversion to a `long double` at rva 0x1006"))
+    // sub esp, 12; fld qword ptr [esp + 16]; fstp qword ptr [esp]; fld tbyte ptr [esp]
+    refused.push(("83ec0c dd442410 dd1c24 db2c24 83c40c c3", "a stack slot without a value at rva 0x100a"))
+    // sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; mov dword ptr [esp + 8], 0; fld tbyte ptr [esp]
+    refused.push(("83ec0c db6c2410 db3c24 c744240800000000 db2c24 83c40c c3", "a load of a `long double` that was not stored as one at rva 0x1012"))
+    // The same without the mov, and mov eax, [esp + 8] or fld qword ptr [esp] instead of the last load
+    refused.push(("83ec0c db6c2410 db3c24 8b442408 40 83c40c c3", "a use of a part of a `long double` at rva 0x100e"))
+    refused.push(("83ec0c db6c2410 db3c24 dd0424 83c40c c3", "a load of a `double` that was not stored as one at rva 0x100a"))
+    // fld tbyte ptr [esp + 4]; fstp st(0); mov eax, [esp + 12]; inc eax, whose operand is the last part of the parameter
+    refused.push(("$start ddd8 8b44240c 40 c3", "a parameter that is a `long double` and also something else at rva 0x1000"))
+    // mov ecx, [esp + 4]; mov eax, [esp + 8]; fld tbyte ptr [ecx + eax*4], or fld tbyte ptr [ecx - 12]
+    refused.push(("8b4c2404 8b442408 db2c81 c3", "a value used as a pointer at rva 0x1008"))
+    refused.push(("8b4c2404 db69f4 c3", "a value used as a pointer at rva 0x1004"))
+    // mov ecx, [esp + 4]; fld tbyte ptr [ecx]; fld qword ptr [ecx], or movsx eax, word ptr [ecx + 10], which is where C does not keep what is there
+    refused.push(("8b4c2404 db29 dd01 c3", "a pointer to two types at rva 0x1006"))
+    refused.push(("8b4c2404 db29 ddd8 0fbf410a c3", "a pointer to two types at rva 0x1008"))
+    // fld tbyte ptr [esp + 4]; ret 12
+    refused.push(("$start c20c00", "a return that removes parameters at rva 0x1004"))
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; add esp, 12; ret
+    refused.push(("83ec0c db6c2414 db3c24 ff542410 83c40c c3", "an indirect call of a parameter that can have arguments at rva 0x100a"))
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
 }
 
 test "a branch on an x87 comparison of doubles in a 32-bit x86 file is an if with an else, and holds for a NaN as the code does" {
