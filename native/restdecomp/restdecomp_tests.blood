@@ -2863,7 +2863,7 @@ test "an indirect call in a 32-bit x86 file of a parameter without arguments who
 }
 
 test "an indirect call in a 32-bit x86 file of a parameter that can have arguments or is also something else is refused" {
-    let refused: [(str, str); 5] = [
+    let refused: [(str, str); 4] = [
         // mov eax, [esp + 4]; push [esp + 8]; call eax; mov eax, 7; ret, where the function removes its argument
         ("8b442404 ff742408 ffd0 b807000000 c3", "an indirect call of a parameter that can have arguments at rva 0x1008"),
         // mov ecx, [esp + 8]; call [esp + 4]; inc eax; ret
@@ -2872,13 +2872,9 @@ test "an indirect call in a 32-bit x86 file of a parameter that can have argumen
         ("ba01000000 ff542404 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1005"),
         // call [esp + 4]; add eax, [esp + 4]; ret
         ("ff542404 03442404 c3", "a parameter that is called and also something else at rva 0x1000"),
-        // call [esp + 4]; fstp st(0); mov eax, 7; ret, where it gives a `double` or `float`
-        ("ff542404 ddd8 b807000000 c3", ""),
     ]
     for r in refused {
-        let said: str = ran(coded_x86(r.0), ["function", "Max"])
-        if r.1 == "" { assert said.starts_with("no pseudocode for this 32-bit x86 function: ") && said.ends_with(" at rva 0x1004 is not supported") }
-        else { assert said == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported" }
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
 
@@ -3013,6 +3009,51 @@ test "an indirect call in a 32-bit x86 file of a parameter with a float or doubl
         ("d9442408 51 d91c24 f30f2c0424 50 ff54240c 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x100e"),
         // push [esp + 12]; call [esp + 8]; add esp, 4; fld dword ptr [esp + 8]; push ecx; fstp dword ptr [esp]; call [esp + 8]; add esp, 4; inc eax; ret
         ("ff74240c ff542408 83c404 d9442408 51 d91c24 ff542408 83c404 40 c3", "a parameter that is called with different types of arguments at rva 0x1013"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter whose double result is computed with is one of a pointer to a double function" {
+    // push ebp; mov ebp, esp; push [ebp + 20]; sub esp, 8; fld qword ptr [ebp + 12]; fstp qword ptr [esp]; call [ebp + 8]; add esp, 12;
+    // fadd qword ptr [ebp + 12]; pop ebp; ret
+    let c: str = "double Max(double (*param_1)(double, int), double param_2, int param_3) {\n    double call_1 = param_1(param_2, param_3);\n    return call_1 + param_2;\n}\n"
+    assert image_c_x86(coded_x86("55 8bec ff7514 83ec08 dd450c dd1c24 ff5508 83c40c dc450c 5d c3"))? == c
+    // The same with fld qword ptr [ebp + 12]; faddp, which pushes another value over the result
+    assert image_c_x86(coded_x86("55 8bec ff7514 83ec08 dd450c dd1c24 ff5508 83c40c dd450c dec1 5d c3"))? == c
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter whose float result is stored and returned is one of a pointer to a float function" {
+    // push ebp; mov ebp, esp; push [ebp + 16]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [ebp + 8]; add esp, 8;
+    // mov eax, [ebp + 16]; fstp dword ptr [eax]; fld dword ptr [eax]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec ff7510 51 d9450c d91c24 ff5508 83c408 8b4510 d918 d900 5d c3"))?
+        == "float Max(float (*param_1)(float, float*), float param_2, float* param_3) {\n    float var_1;\n\n    float call_1 = param_1(param_2, param_3);\n    *param_3 = call_1;\n    var_1 = *param_3;\n    return var_1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter whose result in ST(0) is dropped is a statement with the type of another call" {
+    // call [esp + 4]; fstp st(0); mov eax, 7; ret
+    assert image_c_x86(coded_x86("ff542404 ddd8 b807000000 c3"))? == "int Max(double (*param_1)(void)) {\n    param_1();\n    return 7;\n}\n"
+    // push [esp + 8]; call [esp + 8]; add esp, 4; fstp st(0); mov eax, 7; ret
+    assert image_c_x86(coded_x86("ff742408 ff542408 83c404 ddd8 b807000000 c3"))?
+        == "int Max(double (*param_1)(int), int param_2) {\n    param_1(param_2);\n    return 7;\n}\n"
+    // call [esp + 4]; fstp st(0); call [esp + 4]; mov eax, [esp + 8]; fstp dword ptr [eax]; mov eax, 7; ret, and the same with the other call first
+    assert image_c_x86(coded_x86("ff542404 ddd8 ff542404 8b442408 d918 b807000000 c3"))?
+        == "int Max(float (*param_1)(void), float* param_2) {\n    param_1();\n    float call_2 = param_1();\n    *param_2 = call_2;\n    return 7;\n}\n"
+    assert image_c_x86(coded_x86("ff542404 8b442408 d918 ff542404 ddd8 b807000000 c3"))?
+        == "int Max(float (*param_1)(void), float* param_2) {\n    float call_1 = param_1();\n    *param_2 = call_1;\n    param_1();\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with results of different types is refused" {
+    let refused: [(str, str); 4] = [
+        // call [esp + 4]; call [esp + 4]; fstp st(0); mov eax, 7; ret, where only the second one leaves something in ST(0)
+        ("ff542404 ff542404 ddd8 b807000000 c3", "a parameter that is called with different types of results at rva 0x1004"),
+        // call [esp + 4]; fstp st(0); call [esp + 4]; inc eax; ret, with a `double` and an `int`
+        ("ff542404 ddd8 ff542404 40 c3", "a parameter that is called with different types of results at rva 0x1006"),
+        // push ebp; mov ebp, esp; sub esp, 8; call [ebp + 8]; fstp dword ptr [ebp - 4]; call [ebp + 8]; fadd dword ptr [ebp - 4]; leave; ret
+        ("55 8bec 83ec08 ff5508 d95dfc ff5508 d845fc c9 c3", "a parameter that is called with different types of results at rva 0x100c"),
+        // push ebp; mov ebp, esp; sub esp, 12; call [ebp + 8]; fstp qword ptr [ebp - 8]; call [ebp + 8]; fstp dword ptr [ebp - 12]; mov eax, 7; leave; ret
+        ("55 8bec 83ec0c ff5508 dd5df8 ff5508 d95df4 b807000000 c9 c3", "a parameter that is called with different types of results at rva 0x100c"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
