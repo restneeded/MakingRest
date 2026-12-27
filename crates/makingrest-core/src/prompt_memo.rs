@@ -20,10 +20,12 @@ const KEPT: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScreenInput {
     /// A planner. `control` is None without a screen, else whether executors may use the
-    /// mouse and keyboard.
+    /// mouse and keyboard. `paired` is whether the screen is a paired desktop on another
+    /// machine.
     Planner {
         control: Option<bool>,
         side_by_side: bool,
+        paired: bool,
     },
     /// The desktop's own paragraph. It is an input as text, so the approved windows, the
     /// monitor, control, and whether the model takes images are all part of the key.
@@ -81,6 +83,8 @@ pub(crate) fn workbench_inputs(settings: &WorkbenchSettings) -> WorkbenchSetting
         dma_root: _,
         dma_launch: _,
         dma_transport: _,
+        remote_target_exe,
+        remote_game_dir,
         menu_template,
         menu_template_hash: _,
         profile,
@@ -98,6 +102,9 @@ pub(crate) fn workbench_inputs(settings: &WorkbenchSettings) -> WorkbenchSetting
         dma_root: None,
         dma_launch: String::new(),
         dma_transport: String::new(),
+        // A paired planner is told which installed program it may have started.
+        remote_target_exe: remote_target_exe.clone(),
+        remote_game_dir: remote_game_dir.clone(),
         menu_template: menu_template.clone(),
         menu_template_hash: None,
         profile: profile.clone(),

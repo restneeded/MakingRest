@@ -23,7 +23,9 @@ use makingrest_perception::{
     DEFAULT_THRESHOLD, Frame, JudgeVerdict, PerceptionError, RecordedJudge, RecordedVerdict, Rect,
     VisualCheck, VisualJudge, run_visual_check,
 };
+use makingrest_remote::RemoteDesktop;
 use makingrest_tools::{ToolContext, Toolbox};
+use makingrest_wbcore::WorkbenchSettings;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +66,10 @@ pub struct DesktopArgs {
     /// only that monitor and input outside it is refused.
     #[arg(long, value_name = "MONITOR")]
     pub monitor: Option<String>,
+    /// Look at and act on this machine's screen even when the run's target is behind the
+    /// paired DMA agent. Without it such a run uses the paired machine's screen.
+    #[arg(long)]
+    pub local_desktop: bool,
 }
 
 impl DesktopArgs {
@@ -102,10 +108,16 @@ impl DesktopArgs {
         if scope.is_none() && self.allow_control {
             return Err("--allow-control needs --window <title>, --process <exe>, or --full-screen, so the agent knows where it may act".into());
         }
+        if scope.is_none() && self.local_desktop {
+            return Err("--local-desktop needs --window <title>, --process <exe>, or --full-screen, so the agent knows what it may see".into());
+        }
         if scope.is_none() && contract.needs_screen() {
             return Err("a visual check looks at the screen, so the run needs --window <title>, --process <exe>, or --full-screen".into());
         }
-        Ok(scope.map(DesktopSettings::new))
+        Ok(scope.map(|scope| DesktopSettings {
+            local: self.local_desktop,
+            ..DesktopSettings::new(scope)
+        }))
     }
 }
 
@@ -132,16 +144,67 @@ pub fn stop_signal(run_dir: &Path) -> Result<StopSignal, String> {
     Ok(StopSignal::new().with_file(&stop_file))
 }
 
-/// Opens the native desktop for a run. The stop file from an earlier stop is removed,
-/// so a resumed run does not stop at once.
+/// Opens the desktop for a run: the paired machine's when the run's target is behind the
+/// paired DMA agent, otherwise this machine's. The stop file from an earlier stop is
+/// removed, so a resumed run does not stop at once.
 pub fn open_desktop(
     settings: &DesktopSettings,
+    workbench: Option<&WorkbenchSettings>,
     run_dir: &Path,
     workdir: &Path,
     images: bool,
 ) -> Result<DesktopRun, String> {
-    let desktop = native_desktop().map_err(|e| e.to_string())?;
+    let desktop = choose_desktop(
+        settings,
+        workbench,
+        || native_desktop().map_err(|e| e.to_string()),
+        connect_paired,
+    )?;
     open_with(desktop, settings, run_dir, workdir, images)
+}
+
+/// Whether a run with these settings uses the paired machine's screen: its workbench
+/// reaches the target through the paired DMA agent and the run did not ask for this
+/// machine's screen.
+pub fn uses_paired_desktop(
+    settings: &DesktopSettings,
+    workbench: Option<&WorkbenchSettings>,
+) -> bool {
+    !settings.local && workbench.is_some_and(WorkbenchSettings::uses_paired_agent)
+}
+
+/// Picks the run's desktop backend; the two openers are injected so tests can see which
+/// one is used without a screen or an agent.
+fn choose_desktop(
+    settings: &DesktopSettings,
+    workbench: Option<&WorkbenchSettings>,
+    local: impl FnOnce() -> Result<Box<dyn Desktop>, String>,
+    paired: impl FnOnce(&WorkbenchSettings) -> Result<Box<dyn Desktop>, String>,
+) -> Result<Box<dyn Desktop>, String> {
+    match workbench {
+        Some(wb) if uses_paired_desktop(settings, workbench) => paired(wb),
+        _ => local(),
+    }
+}
+
+/// Connects to the paired agent the workbench uses, through the stored, pinned pairing
+/// for its endpoint, and declares the session's installed game there.
+fn connect_paired(wb: &WorkbenchSettings) -> Result<Box<dyn Desktop>, String> {
+    let typed = |e: makingrest_wbcore::TypedFailure| {
+        format!(
+            "the paired machine's screen is not available: {}: {} (fix: {}, or pass --local-desktop to use this machine's screen)",
+            e.code, e.message, e.fix
+        )
+    };
+    let desktop = RemoteDesktop::connect_stored(wb.remote_endpoint.as_deref())
+        .and_then(|d| {
+            d.with_target(
+                wb.remote_target_exe.as_deref(),
+                wb.remote_game_dir.as_deref(),
+            )
+        })
+        .map_err(typed)?;
+    Ok(Box::new(desktop))
 }
 
 fn open_with(
@@ -904,6 +967,155 @@ mod tests {
                 .approvals
                 .len(),
             2
+        );
+    }
+
+    fn helper_settings() -> DesktopSettings {
+        DesktopArgs {
+            windows: vec!["Game".into()],
+            allow_control: true,
+            ..DesktopArgs::default()
+        }
+        .settings(&GoalContract::new("play", 5, 60))
+        .unwrap()
+        .unwrap()
+    }
+
+    fn dma_session() -> WorkbenchSettings {
+        WorkbenchSettings {
+            mode: makingrest_wbcore::Mode::Dma,
+            dma_transport: "Agent".into(),
+            dma_launch: "paired".into(),
+            remote_endpoint: Some("192.168.1.20:47100".into()),
+            remote_target_exe: Some(r"C:\Games\Fixture\game.exe".into()),
+            remote_game_dir: Some(r"C:\Games\Fixture".into()),
+            ..WorkbenchSettings::default()
+        }
+    }
+
+    /// Which opener `choose_desktop` used, and what the paired one was given.
+    #[derive(Debug, Default, PartialEq)]
+    struct Opened {
+        local: bool,
+        paired: Option<(Option<String>, Option<String>, Option<String>)>,
+    }
+
+    fn choose(settings: &DesktopSettings, workbench: Option<&WorkbenchSettings>) -> Opened {
+        let opened = std::cell::RefCell::new(Opened::default());
+        let desktop = choose_desktop(
+            settings,
+            workbench,
+            || {
+                opened.borrow_mut().local = true;
+                Ok(Box::new(FakeDesktop::new(vec![])))
+            },
+            |wb| {
+                opened.borrow_mut().paired = Some((
+                    wb.remote_endpoint.clone(),
+                    wb.remote_target_exe.clone(),
+                    wb.remote_game_dir.clone(),
+                ));
+                Ok(Box::new(FakeDesktop::new(vec![]).paired()))
+            },
+        )
+        .unwrap();
+        let opened = opened.into_inner();
+        assert_eq!(
+            desktop.backend() == "remote",
+            opened.paired.is_some(),
+            "{opened:?}"
+        );
+        opened
+    }
+
+    #[test]
+    fn a_dma_session_through_the_paired_agent_gets_the_paired_machines_screen() {
+        let wb = dma_session();
+        let opened = choose(&helper_settings(), Some(&wb));
+        assert!(!opened.local);
+        // The workbench's own endpoint and the session's installed game are what connect.
+        assert_eq!(
+            opened.paired,
+            Some((
+                Some("192.168.1.20:47100".into()),
+                Some(r"C:\Games\Fixture\game.exe".into()),
+                Some(r"C:\Games\Fixture".into()),
+            ))
+        );
+        // The run's session is then a paired one, which is what `open_app` and the
+        // prompts key on.
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = choose_desktop(
+            &helper_settings(),
+            Some(&wb),
+            || panic!("a paired DMA run must not open this machine's screen"),
+            |_| Ok(Box::new(FakeDesktop::new(vec![]).paired())),
+        )
+        .unwrap();
+        let run = open_with(desktop, &helper_settings(), dir.path(), dir.path(), true).unwrap();
+        assert!(run.session.paired());
+        assert_eq!(run.session.backend(), "remote");
+    }
+
+    #[test]
+    fn ordinary_sessions_and_explicit_local_choices_stay_on_this_machine() {
+        let settings = helper_settings();
+        assert!(choose(&settings, None).local);
+        assert!(choose(&settings, Some(&WorkbenchSettings::default())).local);
+        let memprocfs = WorkbenchSettings {
+            dma_transport: "memprocfs".into(),
+            ..dma_session()
+        };
+        let local_launch = WorkbenchSettings {
+            dma_launch: "local".into(),
+            ..dma_session()
+        };
+        let off = WorkbenchSettings {
+            enabled: false,
+            ..dma_session()
+        };
+        for wb in [&memprocfs, &local_launch, &off] {
+            assert_eq!(
+                choose(&settings, Some(wb)),
+                Opened {
+                    local: true,
+                    paired: None
+                },
+                "{wb:?}"
+            );
+        }
+        // --local-desktop keeps a paired DMA run on this machine's screen, and it is saved
+        // with the run so a resume keeps it too.
+        let local = DesktopArgs {
+            windows: vec!["Game".into()],
+            local_desktop: true,
+            ..DesktopArgs::default()
+        }
+        .settings(&GoalContract::new("play", 5, 60))
+        .unwrap()
+        .unwrap();
+        assert!(local.local);
+        assert!(!uses_paired_desktop(&local, Some(&dma_session())));
+        assert!(choose(&local, Some(&dma_session())).local);
+        let stored = serde_json::to_value(&local).unwrap();
+        let resumed: DesktopSettings = serde_json::from_value(stored).unwrap();
+        assert!(resumed.local);
+        // Older runs saved no such field and are not local-only.
+        let mut old = serde_json::to_value(&settings).unwrap();
+        assert!(old.get("local").is_none(), "{old}");
+        old.as_object_mut().unwrap().remove("local");
+        let old: DesktopSettings = serde_json::from_value(old).unwrap();
+        assert!(!old.local);
+        assert!(uses_paired_desktop(&old, Some(&dma_session())));
+        // Without a scope there is no screen at all, and --local-desktop alone says so.
+        let alone = DesktopArgs {
+            local_desktop: true,
+            ..DesktopArgs::default()
+        };
+        assert!(alone.settings(&GoalContract::new("play", 5, 60)).is_err());
+        assert_eq!(
+            DesktopArgs::default().settings(&GoalContract::new("play", 5, 60)),
+            Ok(None)
         );
     }
 

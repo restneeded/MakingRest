@@ -270,6 +270,213 @@ impl Staging {
     }
 }
 
+/// The installed program and/or game folder one connection declared with `SetTarget`,
+/// both resolved on this machine (links followed, real casing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledTarget {
+    exe: Option<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+impl InstalledTarget {
+    fn declare(exe: Option<&str>, dir: Option<&str>) -> WbResult<Self> {
+        if exe.is_none() && dir.is_none() {
+            return Err(TypedFailure::new(
+                "BadTargetPath",
+                "SetTarget named neither a program nor a game folder",
+                "pass the installed program's path, its game folder, or both",
+            ));
+        }
+        let exe = exe
+            .map(|e| {
+                let path = resolve_local(e, "the target program")?;
+                require_program(&path, e)?;
+                Ok::<_, TypedFailure>(path)
+            })
+            .transpose()?;
+        let dir = dir
+            .map(|d| {
+                let path = resolve_local(d, "the game folder")?;
+                if !path.is_dir() {
+                    return Err(TypedFailure::new(
+                        "BadTargetPath",
+                        format!("the game folder `{d}` is not a folder"),
+                        "pass the folder the game is installed in",
+                    ));
+                }
+                refuse_broad_folder(&path, d)?;
+                Ok(path)
+            })
+            .transpose()?;
+        Ok(Self { exe, dir })
+    }
+
+    /// The resolved program `path` names when it is the declared program or a program
+    /// inside the declared folder.
+    fn check(&self, path: &str) -> WbResult<PathBuf> {
+        let resolved = resolve_local(path, "the program")?;
+        require_program(&resolved, path)?;
+        let is_exe = self.exe.as_ref().is_some_and(|e| *e == resolved);
+        let in_dir = self
+            .dir
+            .as_ref()
+            .is_some_and(|d| resolved != *d && resolved.starts_with(d));
+        if !is_exe && !in_dir {
+            return Err(TypedFailure::new(
+                "OutsideTarget",
+                format!(
+                    "`{path}` is neither the session's target program nor inside its game folder"
+                ),
+                "start only the configured game program, or a program in the configured game folder",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    fn launch(&self, path: &str, args: &[String]) -> WbResult<(u32, PathBuf)> {
+        let exe = self.check(path)?;
+        let run = plain_path(&exe);
+        let cwd = run
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run.clone());
+        let child = std::process::Command::new(&run)
+            .args(args)
+            .current_dir(&cwd)
+            .spawn()
+            .map_err(|e| {
+                TypedFailure::new(
+                    "LaunchFailed",
+                    format!("could not start `{}`: {e}", run.display()),
+                    "check the installed program still starts on the game machine",
+                )
+            })?;
+        Ok((child.id(), run))
+    }
+}
+
+/// Resolves `text`, an absolute path on a local drive, to the real file it names. Network,
+/// device, relative, `..`, and alternate-stream paths are refused before anything is
+/// touched, and so is a path that only resolves through a network share.
+fn resolve_local(text: &str, what: &str) -> WbResult<PathBuf> {
+    let t = text.trim();
+    let bad = |why: &str| {
+        TypedFailure::new(
+            "BadTargetPath",
+            format!("{what} `{t}` {why}"),
+            "use the full local path, such as C:\\Games\\Game\\game.exe",
+        )
+    };
+    if t.is_empty() {
+        return Err(bad("is empty"));
+    }
+    if t.contains('\0') {
+        return Err(bad("contains a NUL character"));
+    }
+    if t.starts_with("\\\\") || t.starts_with("//") {
+        return Err(bad("is a network or device path"));
+    }
+    let path = Path::new(t);
+    if !path.is_absolute() {
+        return Err(bad("is not an absolute path"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(bad("contains `..` or `.`"));
+    }
+    #[cfg(windows)]
+    {
+        let local_drive = path.components().next().is_some_and(
+            |c| matches!(c, Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::Disk(_))),
+        );
+        if !local_drive || t.get(2..).is_some_and(|rest| rest.contains(':')) {
+            return Err(bad("is not a plain path on a drive letter"));
+        }
+    }
+    let real = std::fs::canonicalize(path).map_err(|e| bad(&format!("was not found: {e}")))?;
+    #[cfg(windows)]
+    {
+        let on_drive = real.components().next().is_some_and(|c| {
+            matches!(c, Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+        });
+        if !on_drive {
+            return Err(bad("resolves to a network share"));
+        }
+    }
+    Ok(real)
+}
+
+fn require_program(path: &Path, text: &str) -> WbResult<()> {
+    let is_exe = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !path.is_file() || !is_exe {
+        return Err(TypedFailure::new(
+            "BadTargetPath",
+            format!("`{text}` is not an .exe file"),
+            "name the installed program's .exe",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a game folder so broad it would let any program start: a drive root, the
+/// Windows folder or anything in it, or a top folder such as Program Files or Users.
+fn refuse_broad_folder(dir: &Path, text: &str) -> WbResult<()> {
+    let broad = |why: &str| {
+        TypedFailure::new(
+            "BadTargetPath",
+            format!("the game folder `{text}` {why}"),
+            "pass the folder the game itself is installed in",
+        )
+    };
+    if dir.parent().is_none() || dir.components().count() <= 2 {
+        return Err(broad("is a whole drive"));
+    }
+    let resolved = |var: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .and_then(|p| std::fs::canonicalize(p).ok())
+    };
+    for var in ["SystemRoot", "windir"] {
+        if let Some(windows) = resolved(var)
+            && dir.starts_with(&windows)
+        {
+            return Err(broad("is inside the Windows folder"));
+        }
+    }
+    for var in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+        "USERPROFILE",
+        "PUBLIC",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Some(top) = resolved(var)
+            && (top == dir || top.starts_with(dir))
+        {
+            return Err(broad("holds more than one program's install"));
+        }
+    }
+    Ok(())
+}
+
+/// `path` without the `\\?\` prefix canonicalizing adds to a drive path, which some
+/// programs mishandle as their working folder.
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 fn part_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.part", path.display()))
 }
@@ -287,6 +494,8 @@ pub struct AgentServer {
     audit: AuditLog,
     staging: Staging,
     paired_saved: Option<String>,
+    /// What the current connection declared with `SetTarget`; cleared per connection.
+    target: Option<InstalledTarget>,
 }
 
 impl AgentServer {
@@ -353,6 +562,7 @@ impl AgentServer {
             audit,
             staging,
             paired_saved,
+            target: None,
         };
         Ok((server, local_addr))
     }
@@ -459,6 +669,8 @@ impl AgentServer {
     fn handle_connection(&mut self, stream: TcpStream) -> WbResult<()> {
         let (mut tls, peer) =
             transport::accept(stream, &self.config.identity, Duration::from_secs(10))?;
+        // A declared installed target lasts only as long as the connection that made it.
+        self.target = None;
         let hello: Hello = match framing::read_json(&mut tls, Some(KIND_HELLO)) {
             Ok(hello) => hello,
             Err(FrameError::Io(e)) if is_close_error(&e) => return Ok(()),
@@ -480,6 +692,7 @@ impl AgentServer {
                 "ocr".into(),
                 "stage".into(),
                 "launch".into(),
+                "launch_target".into(),
                 "kill".into(),
                 "pairing".into(),
             ],
@@ -813,7 +1026,9 @@ impl AgentServer {
                 args,
                 workdir,
             } => {
-                self.approval.require_window()?;
+                // No approved window is needed: only a file this paired harness staged
+                // can start, and the program's windows still take no input, focus, or
+                // close until one of them is approved.
                 let pid = self.staging.launch(&path, &args, workdir.as_deref())?;
                 self.approval.record_launch(pid);
                 Ok(json!({"pid": pid}))
@@ -822,6 +1037,39 @@ impl AgentServer {
                 self.approval.check_kill(pid)?;
                 kill_pid(pid)?;
                 Ok(json!({"pid": pid}))
+            }
+            Op::SetTarget { exe, dir } => {
+                let declared = InstalledTarget::declare(exe.as_deref(), dir.as_deref())?;
+                if let Some(current) = &self.target
+                    && *current != declared
+                {
+                    return Err(TypedFailure::new(
+                        "TargetAlreadySet",
+                        "this connection already declared a different installed target",
+                        "reconnect to declare another target",
+                    ));
+                }
+                let reply = json!({
+                    "exe": declared.exe.as_deref().map(|p| plain_path(p).display().to_string()),
+                    "dir": declared.dir.as_deref().map(|p| plain_path(p).display().to_string()),
+                });
+                self.target = Some(declared);
+                Ok(reply)
+            }
+            Op::LaunchTarget { path, args } => {
+                // Like Launch, no approved window is needed: only the program the session
+                // declared, or one in its game folder, starts, and its windows take no
+                // input until one of them is approved.
+                let Some(target) = &self.target else {
+                    return Err(TypedFailure::new(
+                        "TargetNotSet",
+                        "this connection declared no installed target",
+                        "send SetTarget with the session's game program or folder first",
+                    ));
+                };
+                let (pid, exe) = target.launch(&path, &args)?;
+                self.approval.record_launch(pid);
+                Ok(json!({"pid": pid, "path": exe.display().to_string()}))
             }
             // Pairing ops are handled before dispatch_desktop.
             Op::Ping

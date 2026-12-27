@@ -1,5 +1,5 @@
-// The game folder on the New run and run pages, and the run page's tool call counts, on the
-// backend of the ?mock=1 preview.
+// The game folder on the New run and run pages, the paired PC's game for a DMA run through
+// the paired agent, and the run page's tool call counts, on the backend of the ?mock=1 preview.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -207,4 +207,163 @@ test("a refused folder on a resume stays in the box, and a message takes the cha
   v.page.all("say-input")[0].type("go on");
   await v.press("Send");
   assert.equal(asked("send_message")[0].gameDir, "D:\\Games\\Demo");
+});
+
+// ----- the paired PC's game -----
+
+const mockDefaults = await preview("get_defaults");
+/** Default apps give every run a screen. */
+const withScreen = { ...mockDefaults, apps: ["game.exe"] };
+
+async function pairedRun(mode: string, defaults: any = withScreen) {
+  answers.get_defaults = () => defaults;
+  answers.start_run = () => "demo-run";
+  const view = await open(newRunView);
+  const select = view.page.all("cheat-box")[0].querySelectorAll("select")[0];
+  if (select.value !== mode) {
+    select.value = mode;
+    select.fire("change");
+    await settled();
+  }
+  const box = view.page.all("paired-game")[0];
+  const input = (label: string) =>
+    box.all("field").find((f) => f.children[0].textContent === label)?.querySelector("input") ?? null;
+  return {
+    ...view, box,
+    shown: () => !box.hidden && box.children.length > 0,
+    exe: () => input("Game executable on paired PC"),
+    dir: () => input("Game folder on paired PC (optional)"),
+    useLocal: () => box.all("switch")[0].querySelector("input")!,
+    sent: async () => { await view.press("Start"); return asked("start_run")[0]?.request; },
+  };
+}
+
+test("the paired PC's game is asked for only on a DMA run through the paired agent with a screen", async () => {
+  delete stored.draft2;
+  answers = {};
+  const dma = await pairedRun("dma");
+  assert.ok(dma.shown());
+  assert.match(dma.box.textContent, /Full paths on the second machine/);
+  assert.match(dma.box.textContent, /open_app/);
+  dma.exe()!.type("C:\\Games\\Demo\\demo.exe");
+  dma.dir()!.type("C:\\Games\\Demo");
+
+  // External, no screen, or a DMA run that does not go through the paired agent: no fields,
+  // and the paths the draft keeps are not sent.
+  for (const [mode, defaults] of [["external", withScreen], ["dma", mockDefaults], ["dma", { ...withScreen, dma_paired: false }]]) {
+    const v = await pairedRun(mode, defaults);
+    assert.equal(v.shown(), false, `${mode} ${JSON.stringify(defaults.apps)} ${defaults.dma_paired}`);
+    assert.equal(v.box.hidden, true);
+    const request = await v.sent();
+    assert.equal(request.remote_target, undefined);
+    assert.equal(request.remote_game_dir, undefined);
+    assert.equal(request.local_desktop, undefined);
+  }
+  assert.equal(JSON.parse(stored.draft2).remoteTarget, "C:\\Games\\Demo\\demo.exe");
+  delete stored.draft2;
+});
+
+test("an app approved for the run asks for the paired PC's game too", async () => {
+  delete stored.draft2;
+  answers = { list_windows: () => ({ windows: [{ title: "Demo", process_name: "demo.exe" }] }) };
+  const v = await pairedRun("dma", mockDefaults);
+  assert.equal(v.shown(), false);
+  const more = v.page.all("more").find((m) => m.children[0].textContent === "Options")!;
+  (more as any).open = true;
+  more.fire("toggle");
+  await v.press("Approve more apps for this run");
+  const app = v.page.all("win")[0];
+  (app.querySelector("input") as any).checked = true;
+  app.fire("change");
+  assert.ok(v.shown());
+  // Not with the mouse and keyboard turned off: that sends no apps, so no screen.
+  await v.press("Do not allow");
+  assert.equal(v.shown(), false);
+  delete stored.draft2;
+});
+
+test("the paired PC's game is sent trimmed and the next new run remembers it", async () => {
+  delete stored.draft2;
+  answers = {};
+  let v = await pairedRun("dma");
+  v.exe()!.type("  C:\\Games\\Demo\\demo.exe ");
+  v.dir()!.type("C:/Games/Demo");
+  const request = await v.sent();
+  assert.equal(request.mode, "dma");
+  assert.equal(request.remote_target, "C:\\Games\\Demo\\demo.exe");
+  assert.equal(request.remote_game_dir, "C:/Games/Demo");
+  assert.equal(request.local_desktop, undefined);
+
+  v = await pairedRun("dma");
+  assert.equal(v.exe()!.value, "  C:\\Games\\Demo\\demo.exe ");
+  assert.equal(v.dir()!.value, "C:/Games/Demo");
+  // Both are optional: empty, nothing is passed.
+  v.exe()!.type("");
+  v.dir()!.type(" ");
+  const empty = await v.sent();
+  assert.equal(empty.remote_target, undefined);
+  assert.equal(empty.remote_game_dir, undefined);
+  delete stored.draft2;
+});
+
+test("a paired PC path without a drive is refused before the run starts", async () => {
+  delete stored.draft2;
+  answers = {};
+  for (const [exe, dir, said] of [
+    ["Games\\demo.exe", "", /Game executable on paired PC needs a full path/],
+    ["\\Games\\demo.exe", "", /Game executable on paired PC needs a full path/],
+    ["C:\\Games\\demo.exe", "Games", /Game folder on paired PC needs a full path/],
+  ] as const) {
+    const v = await pairedRun("dma");
+    v.exe()!.type(exe);
+    v.dir()!.type(dir);
+    assert.equal(await v.sent(), undefined, exe);
+    assert.match(v.page.all("err").map((e) => e.textContent).join(), said);
+    // What was typed stays, to be fixed.
+    assert.equal(v.exe()!.value, exe);
+  }
+  delete stored.draft2;
+});
+
+test("this PC's screen hides the paired PC's paths and is sent instead of them", async () => {
+  delete stored.draft2;
+  answers = {};
+  let v = await pairedRun("dma");
+  v.exe()!.type("Games\\not-a-full-path.exe");
+  v.useLocal().checked = true;
+  v.useLocal().fire("change");
+  assert.ok(v.shown());
+  assert.equal(v.exe(), null);
+  assert.equal(v.dir(), null);
+  const request = await v.sent();
+  assert.equal(request.local_desktop, true);
+  assert.equal(request.remote_target, undefined);
+
+  // The choice is remembered, and undone it brings the paths back.
+  v = await pairedRun("dma");
+  assert.equal(v.useLocal().checked, true);
+  v.useLocal().checked = false;
+  v.useLocal().fire("change");
+  assert.equal(v.exe()!.value, "Games\\not-a-full-path.exe");
+  delete stored.draft2;
+});
+
+test("a run names the paired PC's game, and a resume keeps it without sending it again", async () => {
+  answers = { resume_run: () => "demo-run" };
+  const detail = await preview("run_detail", { id: "demo-spent" });
+  answers.run_detail = () => ({ ...detail, summary: { ...detail.summary, end: "stopped", max_steps: 500 } });
+  const v = await open((app) => runView(app, "demo-spent"));
+  const meta = v.page.all("meta")[0].textContent;
+  assert.match(meta, /Paired PC gameC:\\Games\\Demo\\demo\.exe/);
+  assert.match(meta, /Paired PC folderC:\\Games\\Demo/);
+  await v.press("Resume");
+  const [{ request }] = asked("resume_run");
+  assert.equal(request.run, "demo-spent");
+  // The run keeps them in its stored settings, so the resume leaves them alone.
+  assert.equal("remote_target" in request, false);
+  assert.equal("remote_game_dir" in request, false);
+
+  answers = {};
+  const plain = await stoppedRun(null);
+  assert.doesNotMatch(plain.meta, /Paired PC/);
 });

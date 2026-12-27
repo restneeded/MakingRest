@@ -232,10 +232,25 @@ pub struct StartRequest {
     pub menu_template: Option<String>,
     /// Game profile id to preload, or `none` to leave the run on auto-detect.
     pub game_id: Option<String>,
+    /// For a DMA run through the paired agent: the installed game program on the paired
+    /// machine, which the run may start in place.
+    pub remote_target: Option<String>,
+    /// For a DMA run through the paired agent: the game's install folder on the paired
+    /// machine, whose programs the run may start in place.
+    pub remote_game_dir: Option<String>,
+    /// Use this machine's screen even for a DMA run through the paired agent.
+    pub local_desktop: bool,
 }
 
 fn filled(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// A full Windows path with a drive, such as `C:\Games` or `C:/Games`, as the paired PC
+/// needs it: a relative path would name a folder on this machine.
+fn is_drive_path(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 fn push_each(args: &mut Vec<String>, flag: &str, values: &[String]) {
@@ -340,6 +355,29 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if let Some(game) = filled(&req.game_id) {
         args.push("--game".into());
         args.push(game.into());
+    }
+    if let Some(target) = filled(&req.remote_target) {
+        if !is_drive_path(target) {
+            return Err(
+                "Give the game program on the paired PC as a full path, such as C:\\Games\\Demo\\demo.exe."
+                    .into(),
+            );
+        }
+        args.push("--remote-target".into());
+        args.push(target.into());
+    }
+    if let Some(dir) = filled(&req.remote_game_dir) {
+        if !is_drive_path(dir) {
+            return Err(
+                "Give the game folder on the paired PC as a full path, such as C:\\Games\\Demo."
+                    .into(),
+            );
+        }
+        args.push("--remote-game-dir".into());
+        args.push(dir.into());
+    }
+    if req.local_desktop {
+        args.push("--local-desktop".into());
     }
     push_each(&mut args, "--goal-image", &req.goal_images);
     Ok(args)
@@ -727,6 +765,10 @@ pub struct RunSummary {
     pub workbench_mode: Option<String>,
     /// The pinned menu template id, when the run has one.
     pub menu_template: Option<String>,
+    /// For a DMA run through the paired agent: the game program and install folder on the
+    /// paired PC that the run may start, as the run stored them.
+    pub remote_target: Option<String>,
+    pub remote_game_dir: Option<String>,
     /// The game profile the run was pointed at or detected, when known.
     pub game_id: Option<String>,
     pub game: Option<String>,
@@ -1328,6 +1370,8 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
         roles: facts.roles.clone(),
         workbench_mode: None,
         menu_template: None,
+        remote_target: None,
+        remote_game_dir: None,
         game_id: started
             .and_then(|e| e.data["game_id"].as_str())
             .map(str::to_string),
@@ -1369,6 +1413,8 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
             if let Some(workbench) = record.settings.get("workbench") {
                 summary.workbench_mode = workbench["mode"].as_str().map(str::to_string);
                 summary.menu_template = workbench["menu_template"].as_str().map(str::to_string);
+                summary.remote_target = workbench["remote_target_exe"].as_str().map(str::to_string);
+                summary.remote_game_dir = workbench["remote_game_dir"].as_str().map(str::to_string);
             }
             if summary.game_id.is_none()
                 && let Some(game_id) = record.settings["game_id"].as_str()
@@ -2417,6 +2463,69 @@ mod tests {
     }
 
     #[test]
+    fn the_paired_machines_game_and_the_local_screen_choice_become_flags() {
+        let base = StartRequest {
+            goal: Some("x".into()),
+            workdir: ".".into(),
+            mode: Some("dma".into()),
+            ..Default::default()
+        };
+        let args = run_args(&StartRequest {
+            remote_target: Some(r" C:\Games\Demo\demo.exe ".into()),
+            remote_game_dir: Some(r"C:\Games\Demo".into()),
+            local_desktop: true,
+            ..base.clone()
+        })
+        .unwrap();
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).unwrap();
+            args[i + 1].clone()
+        };
+        assert_eq!(after("--remote-target"), r"C:\Games\Demo\demo.exe");
+        assert_eq!(after("--remote-game-dir"), r"C:\Games\Demo");
+        assert!(args.contains(&"--local-desktop".to_string()));
+        // Forward slashes are a full path too; a relative or drive-less path is not.
+        assert!(
+            run_args(&StartRequest {
+                remote_target: Some("D:/Games/demo.exe".into()),
+                ..base.clone()
+            })
+            .is_ok()
+        );
+        for bad in [r"Games\demo.exe", r"\Games\demo.exe", "C:demo.exe"] {
+            let err = run_args(&StartRequest {
+                remote_target: Some(bad.into()),
+                ..base.clone()
+            })
+            .unwrap_err();
+            assert!(err.contains("full path"), "{bad}: {err}");
+        }
+        assert!(
+            run_args(&StartRequest {
+                remote_game_dir: Some("Games".into()),
+                ..base.clone()
+            })
+            .unwrap_err()
+            .contains("game folder")
+        );
+        // Blank or missing, nothing is passed and the CLI picks the screen itself.
+        let plain = run_args(&StartRequest {
+            remote_target: Some("  ".into()),
+            ..base
+        })
+        .unwrap();
+        assert!(
+            !plain
+                .iter()
+                .any(|a| a.starts_with("--remote") || a == "--local-desktop")
+        );
+        // A request from an older window without these fields still parses.
+        let old: StartRequest = serde_json::from_str(r#"{"goal": "x"}"#).unwrap();
+        assert_eq!(old.remote_target, None);
+        assert!(!old.local_desktop);
+    }
+
+    #[test]
     fn menu_template_becomes_a_flag() {
         let base = StartRequest {
             goal: Some("x".into()),
@@ -2826,6 +2935,44 @@ mod tests {
         fs::write(&events, format!("{started}\n")).unwrap();
         let summary = summarize(state, id, None, false);
         assert_eq!(summary.game_dir.as_deref(), Some("D:\\Games\\Demo"));
+    }
+
+    #[test]
+    fn a_run_shows_the_paired_pcs_game_from_its_stored_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let id = "20261207T143100Z-3f35";
+        let mut tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        let contract = makingrest_goal::GoalContract::new("g", 2, 60);
+        let settings = json!({"workbench": {
+            "mode": "dma",
+            "remote_target_exe": r"C:\Games\Demo\demo.exe",
+            "remote_game_dir": r"C:\Games\Demo",
+        }});
+        tasks
+            .create_run(id, &contract, state, "p", "fake", &settings)
+            .unwrap();
+        tasks.set_run_status(id, RunStatus::Stopped, None).unwrap();
+        let summary = summarize(state, id, Some(&tasks), false);
+        assert_eq!(
+            summary.remote_target.as_deref(),
+            Some(r"C:\Games\Demo\demo.exe")
+        );
+        assert_eq!(summary.remote_game_dir.as_deref(), Some(r"C:\Games\Demo"));
+        // A run without them shows neither.
+        let other = "20261207T143100Z-3f36";
+        tasks
+            .create_run(
+                other,
+                &contract,
+                state,
+                "p",
+                "fake",
+                &json!({"workbench": {"mode": "dma"}}),
+            )
+            .unwrap();
+        let plain = summarize(state, other, Some(&tasks), false);
+        assert_eq!((plain.remote_target, plain.remote_game_dir), (None, None));
     }
 
     #[test]

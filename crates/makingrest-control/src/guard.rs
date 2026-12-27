@@ -590,6 +590,68 @@ impl Guard {
         self.desktop.close_window(window)
     }
 
+    /// Starts a program on the machine the backend shows and approves its process, so
+    /// its windows are in scope. A backend for this machine says it is unsupported, and
+    /// the caller starts the program itself.
+    pub fn launch_program(
+        &mut self,
+        program: &std::path::Path,
+        args: &[String],
+    ) -> Result<u32, ControlError> {
+        self.check_stop()?;
+        let pid = self.desktop.launch_program(program, args)?;
+        self.approve(Approval::Process(pid));
+        Ok(pid)
+    }
+
+    /// Lets input reach a window of a program `launch_program` started. Only a window of
+    /// an approved process qualifies, so this never widens what the run may touch.
+    pub fn approve_launched(&mut self, window: u64) -> Result<(), ControlError> {
+        self.check_stop()?;
+        let w = self.window_by_id(window)?;
+        let launched = self
+            .scope
+            .approvals
+            .iter()
+            .any(|a| matches!(a, Approval::Process(pid) if *pid == w.process_id));
+        if !launched {
+            return Err(ControlError::Refused(format!(
+                "window {window} does not belong to a program this run started"
+            )));
+        }
+        self.desktop.approve_launched(window)
+    }
+
+    /// Ends a program `launch_program` or `launch_installed` started.
+    pub fn end_program(&mut self, pid: u32) -> Result<(), ControlError> {
+        self.desktop.end_program(pid)
+    }
+
+    /// The installed program or game folder the backend's machine lets this run start.
+    pub fn installed_target(&self) -> Option<crate::InstalledTarget> {
+        self.desktop.installed_target()
+    }
+
+    /// Starts a program already installed on the machine the backend shows and approves
+    /// its process. Only the declared target program, or a program in the declared game
+    /// folder, qualifies; that machine checks the path again against its own files.
+    pub fn launch_installed(&mut self, path: &str, args: &[String]) -> Result<u32, ControlError> {
+        self.check_stop()?;
+        let Some(target) = self.desktop.installed_target() else {
+            return Err(ControlError::Refused(
+                "no installed program was set for this run on the paired machine".into(),
+            ));
+        };
+        if !target.covers(path) {
+            return Err(ControlError::Refused(format!(
+                "{path} is neither the run's target program nor inside its game folder"
+            )));
+        }
+        let pid = self.desktop.launch_installed(path, args)?;
+        self.approve(Approval::Process(pid));
+        Ok(pid)
+    }
+
     /// Checks an action against the scope without doing it: the same checks `perform`
     /// makes, the chosen monitor included.
     pub fn check(&mut self, action: &Action, window: Option<u64>) -> Result<(), ControlError> {
@@ -1075,6 +1137,75 @@ mod tests {
             Guard::new(Box::new(desktop), scope, StopSignal::new()),
             probe,
         )
+    }
+
+    #[test]
+    fn launch_installed_starts_only_the_declared_target_and_approves_its_process() {
+        let (mut g, probe) = guard(helper_scope(true));
+        // Nothing declared: refused before the backend is asked.
+        probe.launches(FakeWindow::new(7, "Game", Rect::new(0, 0, 100, 100)));
+        assert!(matches!(
+            g.launch_installed(r"C:\Games\G\game.exe", &[]),
+            Err(ControlError::Refused(_))
+        ));
+        probe.set_installed_target(crate::InstalledTarget {
+            exe: Some(r"C:\Games\G\game.exe".into()),
+            dir: None,
+        });
+        assert!(matches!(
+            g.launch_installed(r"C:\Games\G\other.exe", &[]),
+            Err(ControlError::Refused(_))
+        ));
+        assert!(probe.launched().is_empty());
+        let pid = g.launch_installed(r"C:\Games\G\game.exe", &[]).unwrap();
+        assert_eq!(pid, 1007);
+        // Its window is now approved for the run.
+        assert!(g.approved_windows().unwrap().iter().any(|w| w.id == 7));
+        g.approve_launched(7).unwrap();
+        // A stopped run starts nothing.
+        g.stop_signal().request();
+        assert!(matches!(
+            g.launch_installed(r"C:\Games\G\game.exe", &[]),
+            Err(ControlError::Stopped)
+        ));
+    }
+
+    #[test]
+    fn an_installed_target_covers_its_program_and_its_folder_only() {
+        let t = crate::InstalledTarget {
+            exe: Some(r"C:\Games\Game\bin\game.exe".into()),
+            dir: Some(r"C:\Games\Game\".into()),
+        };
+        for ok in [
+            r"C:\Games\Game\bin\game.exe",
+            r"c:/games/game/bin/GAME.EXE",
+            r"C:\Games\Game\tools\launcher.exe",
+        ] {
+            assert!(t.covers(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            r"C:\Games\Game",
+            r"C:\Games\Game\readme.txt",
+            r"C:\Games\GameExtra\game.exe",
+            r"C:\Games\Game\..\Other\x.exe",
+            r"C:\Games\Game\.\x.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"\\server\share\Games\Game\game.exe",
+            r"\\?\C:\Games\Game\bin\game.exe",
+            r"\\.\C:\Games\Game\bin\game.exe",
+            r"Games\Game\bin\game.exe",
+            r"C:Games\Game\bin\game.exe",
+            r"C:\Games\Game\bin\game.exe:stream",
+        ] {
+            assert!(!t.covers(bad), "{bad}");
+        }
+        let exe_only = crate::InstalledTarget {
+            exe: Some(r"C:\Games\Game\bin\game.exe".into()),
+            dir: None,
+        };
+        assert!(!exe_only.covers(r"C:\Games\Game\bin\helper.exe"));
+        assert!(!crate::InstalledTarget::default().covers(r"C:\x\y.exe"));
     }
 
     fn helper_scope(control: bool) -> Scope {

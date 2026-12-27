@@ -48,6 +48,14 @@ pub struct WorkbenchSettings {
     pub dma_launch: String,
     #[serde(default = "default_dma_transport")]
     pub dma_transport: String,
+    /// The game's installed program on the paired machine, as that machine names it
+    /// (`C:\Games\Game\game.exe`). A paired run's `open_app` may start it in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_target_exe: Option<String>,
+    /// The folder the game is installed in on the paired machine. A paired run's
+    /// `open_app` may start programs inside it in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_game_dir: Option<String>,
     /// The menu template pinned for this run, by id. Its immutable snapshot is
     /// `<workbench_dir>/menu.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,10 +100,23 @@ impl Default for WorkbenchSettings {
             dma_root: None,
             dma_launch: default_dma_launch(),
             dma_transport: "agent".into(),
+            remote_target_exe: None,
+            remote_game_dir: None,
             menu_template: None,
             menu_template_hash: None,
             profile: None,
         }
+    }
+}
+
+impl WorkbenchSettings {
+    /// Whether this run drives its target through the paired DMA agent, so the game, and
+    /// the screen the run sees, are on the paired machine.
+    pub fn uses_paired_agent(&self) -> bool {
+        self.enabled
+            && self.mode == Mode::Dma
+            && self.dma_transport.eq_ignore_ascii_case("agent")
+            && self.dma_launch.eq_ignore_ascii_case("paired")
     }
 }
 
@@ -157,5 +178,45 @@ mod tests {
         assert!(parsed.profile.is_none());
         let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
         assert!(!encoded.contains("profile"));
+    }
+
+    #[test]
+    fn remote_target_fields_are_optional_and_round_trip() {
+        let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
+        assert!(!encoded.contains("remote_target_exe"));
+        assert!(!encoded.contains("remote_game_dir"));
+        let s = WorkbenchSettings {
+            remote_target_exe: Some(r"C:\Games\Game\game.exe".into()),
+            remote_game_dir: Some(r"C:\Games\Game".into()),
+            ..WorkbenchSettings::default()
+        };
+        let back: WorkbenchSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn only_a_dma_run_through_the_paired_agent_uses_it() {
+        let dma = WorkbenchSettings {
+            mode: Mode::Dma,
+            ..WorkbenchSettings::default()
+        };
+        assert!(dma.uses_paired_agent());
+        assert!(!WorkbenchSettings::default().uses_paired_agent());
+        let host = WorkbenchSettings {
+            dma_launch: "host".into(),
+            ..dma.clone()
+        };
+        assert!(!host.uses_paired_agent());
+        let other_transport = WorkbenchSettings {
+            dma_transport: "pcileech".into(),
+            ..dma.clone()
+        };
+        assert!(!other_transport.uses_paired_agent());
+        let disabled = WorkbenchSettings {
+            enabled: false,
+            ..dma
+        };
+        assert!(!disabled.uses_paired_agent());
     }
 }

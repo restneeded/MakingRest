@@ -62,6 +62,10 @@ pub struct Defaults {
     pub memory_budget: String,
     /// Default cheat mode from `[workbench] mode`: external, internal, or dma.
     pub workbench_mode: String,
+    /// Read only, from `[workbench] enabled` and `[dma] transport` and `launch`: a DMA run
+    /// goes through the paired agent, so its game and screen are on the paired PC. Saving
+    /// leaves the file alone for it.
+    pub dma_paired: bool,
 }
 
 impl Default for Defaults {
@@ -94,6 +98,7 @@ impl Default for Defaults {
             scan_project: true,
             memory_budget: "normal".into(),
             workbench_mode: "external".into(),
+            dma_paired: true,
         }
     }
 }
@@ -181,6 +186,19 @@ pub fn read(state_dir: &Path) -> Result<Defaults, String> {
             .clone()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "external".into()),
+        // As the CLI decides it for a run: the agent transport and the paired launch are the
+        // defaults when the file names neither.
+        dma_paired: config.workbench.enabled != Some(false)
+            && config
+                .dma
+                .transport
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case("agent"))
+            && config
+                .dma
+                .launch
+                .as_deref()
+                .is_none_or(|l| l.eq_ignore_ascii_case("paired")),
     })
 }
 
@@ -647,6 +665,37 @@ path = \"mem.db\"",
         let dir = tempfile::tempdir().unwrap();
         let saved = save(dir.path(), &dma).unwrap();
         assert_eq!(saved.workbench_mode, "dma");
+    }
+
+    #[test]
+    fn dma_through_the_paired_agent_is_read_from_the_file_and_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let read_with = |raw: &str| {
+            fs::write(config_path(dir.path()).0, raw).unwrap();
+            read(dir.path()).unwrap().dma_paired
+        };
+        assert!(read_with(""));
+        assert!(read_with(
+            "[dma]\ntransport = \"Agent\"\nlaunch = \"paired\"\n"
+        ));
+        assert!(!read_with("[dma]\ntransport = \"memprocfs\"\n"));
+        assert!(!read_with("[dma]\nlaunch = \"local\"\n"));
+        assert!(!read_with("[workbench]\nenabled = false\n"));
+        // Saving does not write it, whatever the window sends back.
+        let raw = "[dma]\ntransport = \"memprocfs\"\n";
+        let text = apply(
+            raw,
+            &Defaults {
+                dma_paired: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            Config::parse(&text).unwrap().dma.transport.as_deref(),
+            Some("memprocfs")
+        );
+        assert!(!text.contains("dma_paired"));
     }
 
     #[test]

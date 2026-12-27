@@ -325,6 +325,15 @@ struct RunArgs {
     /// Game install folder the planner and every executor may read, but never write.
     #[arg(long, value_name = "DIR")]
     game_dir: Option<PathBuf>,
+    /// Full path of the installed game program on the paired machine, for a DMA run through
+    /// the paired agent. The run may start that program in place there, and nothing else
+    /// outside its working directory.
+    #[arg(long, value_name = "PATH")]
+    remote_target: Option<String>,
+    /// Install folder of the game on the paired machine, for a DMA run through the paired
+    /// agent. The run may start programs in it in place there.
+    #[arg(long, value_name = "DIR")]
+    remote_game_dir: Option<String>,
     /// Turn off the workbench guidance and the helper environment for this run.
     #[arg(long)]
     no_workbench: bool,
@@ -1378,6 +1387,39 @@ fn workbench_settings(
     Ok(Some(settings))
 }
 
+/// Records the installed game on the paired machine that the run may start in place.
+/// Only a DMA run through the paired agent has one; the agent checks the paths itself
+/// against its own files when the run connects.
+fn set_remote_target(
+    workbench: Option<&mut makingrest_wbcore::WorkbenchSettings>,
+    exe: Option<&str>,
+    dir: Option<&str>,
+) -> Result<(), String> {
+    let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (exe, dir) = (clean(exe), clean(dir));
+    if exe.is_none() && dir.is_none() {
+        return Ok(());
+    }
+    let Some(wb) = workbench.filter(|wb| wb.uses_paired_agent()) else {
+        return Err("--remote-target and --remote-game-dir name the game on the paired machine, so they need a DMA run through the paired agent (--mode dma with [dma] transport = \"agent\" and launch = \"paired\")".into());
+    };
+    for path in exe.iter().chain(dir.iter()) {
+        let bytes = path.as_bytes();
+        let drive_path = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        if !drive_path {
+            return Err(format!(
+                "`{path}` is not a full path on the paired machine. Use one like C:\\Games\\Name\\game.exe"
+            ));
+        }
+    }
+    wb.remote_target_exe = exe;
+    wb.remote_game_dir = dir;
+    Ok(())
+}
+
 /// Sets the environment inherited by `shell` children: state/run folders, the install
 /// root, and the helper path. No PATH lookup is used for the helper.
 fn prepare_workbench_env(
@@ -1728,6 +1770,11 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         &state_dir,
         args.menu_template.as_deref(),
     )?;
+    set_remote_target(
+        workbench.as_mut(),
+        args.remote_target.as_deref(),
+        args.remote_game_dir.as_deref(),
+    )?;
     if let Some(wb) = workbench.as_mut() {
         let profile = match args
             .workbench_profile
@@ -1849,6 +1896,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let mut desktop = match &desktop_settings {
         Some(d) => Some(desktop_cmd::open_desktop(
             d,
+            settings.workbench.as_ref(),
             &paths::run_dir(&state_dir, &run_id),
             &workdir,
             capabilities.images,
@@ -2681,6 +2729,7 @@ fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
     let mut desktop = match &settings.desktop {
         Some(d) => Some(desktop_cmd::open_desktop(
             d,
+            settings.workbench.as_ref(),
             &run_dir,
             &record.workdir,
             capabilities.images,
@@ -3688,6 +3737,80 @@ mod tests {
             token_line(&priced)
                 .starts_with("tokens: 120.0k in (50.0k cached), 4.0k out, $1.23; context")
         );
+    }
+
+    #[test]
+    fn a_dma_run_through_the_paired_agent_gets_the_paired_desktop_and_others_stay_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        let mut config = Config::default();
+        config.remote.endpoint = Some("192.168.1.20:47100".into());
+        config.dma.transport = Some("agent".into());
+        config.dma.launch = Some("paired".into());
+        let screen = desktop_cmd::DesktopArgs {
+            windows: vec!["Game".into()],
+            ..Default::default()
+        }
+        .settings(&GoalContract::new("play", 5, 60))
+        .unwrap()
+        .unwrap();
+
+        let mut dma =
+            workbench_settings(&config, Some("dma"), false, &run_dir, dir.path(), None).unwrap();
+        set_remote_target(
+            dma.as_mut(),
+            Some(r" C:\Games\Fixture\game.exe "),
+            Some(r"C:\Games\Fixture"),
+        )
+        .unwrap();
+        let wb = dma.as_ref().unwrap();
+        assert!(wb.uses_paired_agent());
+        // The workbench's own paired endpoint is the one the desktop connects to.
+        assert_eq!(wb.remote_endpoint.as_deref(), Some("192.168.1.20:47100"));
+        assert_eq!(
+            wb.remote_target_exe.as_deref(),
+            Some(r"C:\Games\Fixture\game.exe")
+        );
+        assert_eq!(wb.remote_game_dir.as_deref(), Some(r"C:\Games\Fixture"));
+        assert!(desktop_cmd::uses_paired_desktop(&screen, dma.as_ref()));
+        // It is stored with the run, so a resume connects the same way.
+        let stored: makingrest_wbcore::WorkbenchSettings =
+            serde_json::from_value(serde_json::to_value(wb).unwrap()).unwrap();
+        assert!(desktop_cmd::uses_paired_desktop(&screen, Some(&stored)));
+        assert_eq!(stored.remote_target_exe, wb.remote_target_exe);
+        // A relative or network path is not a path on the paired machine.
+        for bad in [r"game.exe", r"\\server\share\game.exe", r"C:game.exe"] {
+            assert!(
+                set_remote_target(dma.as_mut(), Some(bad), None).is_err(),
+                "{bad}"
+            );
+        }
+
+        // An ordinary run, or one without the workbench, keeps this machine's screen and
+        // cannot name a game on the paired machine.
+        let mut ordinary =
+            workbench_settings(&config, Some("external"), false, &run_dir, dir.path(), None)
+                .unwrap();
+        assert!(!desktop_cmd::uses_paired_desktop(
+            &screen,
+            ordinary.as_ref()
+        ));
+        assert!(!desktop_cmd::uses_paired_desktop(&screen, None));
+        assert!(
+            set_remote_target(ordinary.as_mut(), Some(r"C:\Games\Fixture\game.exe"), None).is_err()
+        );
+        assert!(set_remote_target(None, None, Some(r"C:\Games\Fixture")).is_err());
+        // Nothing named is fine for any run.
+        set_remote_target(ordinary.as_mut(), Some("  "), None).unwrap();
+        assert_eq!(ordinary.as_ref().unwrap().remote_target_exe, None);
+        // A DMA run that reads memory through MemProcFS has no paired screen.
+        config.dma.transport = Some("memprocfs".into());
+        let memprocfs =
+            workbench_settings(&config, Some("dma"), false, &run_dir, dir.path(), None).unwrap();
+        assert!(!desktop_cmd::uses_paired_desktop(
+            &screen,
+            memprocfs.as_ref()
+        ));
     }
 
     #[test]

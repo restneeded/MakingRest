@@ -9,6 +9,7 @@ const defaults = {
   monitor: "primary", no_research: false, no_git: false, github_writes: false, memory_enabled: true,
   memory_curate: "balanced", capture_self_admissions: true, capture_corrections: true,
   capture_wins: true, scan_project: true, memory_budget: "normal", workbench_mode: "external",
+  dma_paired: true,
 };
 const provider = {
   name: "openrouter", kind: "openai", base_url: "https://openrouter.ai/api/v1",
@@ -51,6 +52,8 @@ const runSummary = {
 const spentSummary = {
   ...runSummary, id: "demo-spent", goal: "Map the player structure", status: "stopped", end: "step_budget",
   steps: 50, tool_calls: 61, checks_passed: 0, max_steps: 50, max_wall_secs: 7200,
+  // A DMA run through the paired agent, with the paired PC's game it may start.
+  workbench_mode: "dma", remote_target: "C:\\Games\\Demo\\demo.exe", remote_game_dir: "C:\\Games\\Demo",
   metrics: {
     steps: 50, model_calls: 180, delegated_model_calls: 130, tool_calls: 420, delegated_tool_calls: 359,
     compactions: 2, delegated_runs: 6, sessions: 2, active_ms: 3_725_000,

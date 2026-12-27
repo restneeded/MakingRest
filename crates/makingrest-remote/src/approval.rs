@@ -1,4 +1,4 @@
-//! Agent-side approval: which window the person allowed input and launch to touch.
+//! Agent-side approval: which window the person allowed input to touch.
 
 use makingrest_control::{Action, Desktop};
 use makingrest_wbcore::TypedFailure;
@@ -27,7 +27,7 @@ impl ApprovalState {
         self.approved_window.ok_or_else(|| {
             TypedFailure::new(
                 "ApprovalRequired",
-                "no window is approved for input, focus, close, or launch on the game machine",
+                "no window is approved for input, focus, or close on the game machine",
                 "approve a window in the agent installer or send ApproveWindow (makingrest-wb agent approve --window <id>)",
             )
         })

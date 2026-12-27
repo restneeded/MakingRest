@@ -43,8 +43,8 @@
 
 use crate::desktop_args;
 use makingrest_control::{
-    Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Guard, MouseButton, Rect,
-    Scope, StopSignal, TextLine, TreeLimits, UiNode, WindowInfo,
+    Action, Approval, Capture, CaptureTarget, ControlError, Desktop, Guard, InstalledTarget,
+    MouseButton, Rect, Scope, StopSignal, TextLine, TreeLimits, UiNode, WindowInfo,
 };
 use makingrest_models::ToolSpec;
 use makingrest_perception::{Cells, Frame, pixel_diff};
@@ -202,6 +202,10 @@ pub struct DesktopSettings {
     pub scope: Scope,
     #[serde(default = "default_max_image")]
     pub max_image: (u32, u32),
+    /// Use this machine's screen even when the run's target is behind the paired DMA
+    /// agent, which otherwise gets the paired machine's screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 fn default_max_image() -> (u32, u32) {
@@ -213,6 +217,7 @@ impl DesktopSettings {
         Self {
             scope,
             max_image: DEFAULT_MAX_IMAGE,
+            local: false,
         }
     }
 }
@@ -657,6 +662,9 @@ pub struct DesktopSession {
     browsers: Vec<(Child, PathBuf)>,
     /// Programs `open_app` started, closed when the session shuts down.
     apps: Vec<Child>,
+    /// Process ids of programs `open_app` started on a paired desktop's machine, ended
+    /// there when the session shuts down.
+    remote_apps: Vec<u32>,
     last_hash: Option<String>,
     last_file: Option<PathBuf>,
     probe: Option<Probe>,
@@ -787,6 +795,7 @@ impl DesktopSession {
             shot_pixels: 0,
             browsers: Vec::new(),
             apps: Vec::new(),
+            remote_apps: Vec::new(),
             last_hash: None,
             last_file: None,
             probe: None,
@@ -817,6 +826,12 @@ impl DesktopSession {
 
     pub fn backend(&self) -> &str {
         self.guard.backend()
+    }
+
+    /// Whether the screen is a paired desktop on another machine, where `open_app`
+    /// starts programs.
+    pub fn paired(&self) -> bool {
+        self.backend() == "remote"
     }
 
     /// The most recent screen hash the session saw, from a screenshot, a check, or a probe.
@@ -875,6 +890,10 @@ impl DesktopSession {
         }
         if !self.images {
             text.push_str(" This model does not take images, so screenshots are saved but not shown to you; the elements they list are.");
+        }
+        if self.paired() {
+            let installed = self.guard.installed_target();
+            text.push_str(&paired_prompt(self.allow_control(), installed.as_ref()));
         }
         text
     }
@@ -973,9 +992,20 @@ impl DesktopSession {
             ),
             spec(
                 APP_TOOL,
-                "Start a program from the working directory, such as a game or an app you built, and approve its window for this run so you can look at it and use it. Use this instead of starting it from the shell, whose windows are not approved. The program is closed when the run ends.",
+                &match (self.paired(), self.guard.installed_target()) {
+                    (true, Some(t)) => format!(
+                        "Start a program on the paired machine this run's screen shows, and approve its window for this run so you can look at it and use it. The game installed there starts in place with {}; any other program must be in the working directory, and is copied there first. Use it when the program you need is not running there yet; that is not a reason to stop. The program is closed when the run ends.",
+                        crate::delegate::installed_programs(&t)
+                    ),
+                    (true, None) => "Start a program from the working directory, such as a game or an app you built, on the paired machine this run's screen shows: it is copied there, started, and its window approved for this run so you can look at it and use it. Use it when the program you need is not running there yet; that is not a reason to stop. The program is closed when the run ends.".to_string(),
+                    (false, _) => "Start a program from the working directory, such as a game or an app you built, and approve its window for this run so you can look at it and use it. Use this instead of starting it from the shell, whose windows are not approved. The program is closed when the run ends.".to_string(),
+                },
                 json!({
-                    "path": {"type": "string", "description": "The program's path inside the working directory, such as target/release/game.exe."},
+                    "path": {"type": "string", "description": if self.guard.installed_target().is_some() {
+                        "The installed game's full path on the paired machine, or a program's path inside the working directory, such as target/release/game.exe."
+                    } else {
+                        "The program's path inside the working directory, such as target/release/game.exe."
+                    }},
                     "args": {"type": "array", "items": {"type": "string"}, "description": "Arguments to start it with."}
                 }),
                 &["path"],
@@ -3344,10 +3374,11 @@ impl DesktopSession {
 
     /// Starts a program from the working directory and approves its windows, so the model
     /// can look at and use what it built without approving it by hand. Only programs
-    /// inside the working directory may be started this way.
+    /// inside the working directory may be started this way, except on a paired desktop
+    /// whose session configured an installed game: that program, or one in its game
+    /// folder, starts in place on the paired machine.
     fn open_app(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
-        let path = app_path(str_arg(args, "path").unwrap_or(""), &self.workdir)
-            .map_err(ControlError::Failed)?;
+        let raw = str_arg(args, "path").unwrap_or("");
         let arguments: Vec<String> = args
             .get("args")
             .and_then(Value::as_array)
@@ -3357,6 +3388,25 @@ impl DesktopSession {
                     .collect()
             })
             .unwrap_or_default();
+        // The game the session configured as installed on the paired machine starts in
+        // place there. The guard and the paired machine both check the path; every other
+        // path is a program from the working directory.
+        if self.guard.installed_target().is_some_and(|t| t.covers(raw)) {
+            let pid = self.guard.launch_installed(raw.trim(), &arguments)?;
+            self.remote_apps.push(pid);
+            return self.await_app_window(Path::new(raw.trim()), pid, true);
+        }
+        let path = app_path(raw, &self.workdir).map_err(ControlError::Failed)?;
+        // A paired desktop on another machine copies the program over and starts it
+        // there; a desktop on this machine leaves that to us.
+        match self.guard.launch_program(&path, &arguments) {
+            Ok(pid) => {
+                self.remote_apps.push(pid);
+                return self.await_app_window(&path, pid, true);
+            }
+            Err(ControlError::Unsupported(_)) => {}
+            Err(e) => return Err(e),
+        }
         let folder = path.parent().unwrap_or(&self.workdir).to_path_buf();
         let child = std::process::Command::new(&path)
             .args(&arguments)
@@ -3371,7 +3421,20 @@ impl DesktopSession {
         let pid = child.id();
         self.apps.push(child);
         self.guard.approve(Approval::Process(pid));
+        self.await_app_window(&path, pid, false)
+    }
+
+    /// Waits for the first window of the program `open_app` started as `pid`, approved
+    /// already, and shows it. On a paired desktop (`remote`) the program runs on the other
+    /// machine, and its window is approved there too so input can reach it.
+    fn await_app_window(
+        &mut self,
+        path: &Path,
+        pid: u32,
+        remote: bool,
+    ) -> Result<DesktopReply, ControlError> {
         let deadline = Instant::now() + APP_WINDOW_WAIT;
+        let place = if remote { " on the paired machine" } else { "" };
         loop {
             let found = self
                 .guard
@@ -3380,24 +3443,33 @@ impl DesktopSession {
                 .find(|w| w.process_id == pid);
             if let Some(w) = found {
                 let title = w.title.clone();
+                let mut content = format!(
+                    "Started {}{place} and its window \"{title}\" is approved for this run. Name it with window_id: {} in other desktop tools. It is closed when the run ends.",
+                    path.display(),
+                    w.id
+                );
+                if remote && let Err(e) = self.guard.approve_launched(w.id) {
+                    content.push_str(&format!(
+                        " The paired machine did not take the approval, so clicks and keys there may be refused: {e}"
+                    ));
+                }
                 let mut reply = DesktopReply {
                     ok: true,
-                    content: format!(
-                        "Started {} and its window \"{title}\" is approved for this run. Name it with window_id: {} in other desktop tools. It is closed when the run ends.",
-                        path.display(),
-                        w.id
-                    ),
+                    content,
                     image: None,
-                    extra: json!({"app_pid": pid, "app": path.display().to_string()}),
+                    extra: json!({"app_pid": pid, "app": path.display().to_string(), "remote": remote}),
                 };
                 let _ = self.wait_for_screen(&Which::Id(w.id), WAIT_FOR_SCREEN, true);
                 self.look_after(&mut reply, None);
                 return Ok(reply);
             }
-            let exited = self
-                .apps
-                .last_mut()
-                .and_then(|c| c.try_wait().ok().flatten());
+            let exited = if remote {
+                None
+            } else {
+                self.apps
+                    .last_mut()
+                    .and_then(|c| c.try_wait().ok().flatten())
+            };
             if let Some(status) = exited {
                 return Err(ControlError::Failed(format!(
                     "{} exited ({status}) before it showed a window. If it hands off to another program, that program's windows are not approved",
@@ -3406,7 +3478,7 @@ impl DesktopSession {
             }
             if Instant::now() > deadline {
                 return Err(ControlError::Failed(format!(
-                    "{} started but showed no window within {} seconds. It keeps running until the run ends",
+                    "{} started{place} but showed no window within {} seconds. It keeps running until the run ends; list_windows shows whether a window came later",
                     path.display(),
                     APP_WINDOW_WAIT.as_secs()
                 )));
@@ -3421,6 +3493,9 @@ impl DesktopSession {
     /// Closes browsers and programs this session started and removes the browsers'
     /// profiles.
     pub fn shutdown(&mut self) {
+        for pid in std::mem::take(&mut self.remote_apps) {
+            let _ = self.guard.end_program(pid);
+        }
         for mut child in self.apps.drain(..) {
             makingrest_tools::killtree::kill_tree(&mut child);
             let _ = child.wait();
@@ -3442,6 +3517,43 @@ impl Drop for DesktopSession {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// What a model is told when the screen is a paired desktop on another machine: a
+/// program that is not running there yet is started with open_app, not reported as a
+/// blocker.
+fn paired_prompt(control: bool, installed: Option<&InstalledTarget>) -> String {
+    let mut text = String::from(
+        "\nThe screen is a paired desktop on another machine. If the program the task names is not running there, that is not a blocker: first list_windows to see whether its window is open; if it is not, start it with open_app {\"path\": \"...\"}, which copies a program from the working directory to that machine, starts it there, approves its window, and shows it to you. Then use screenshot and ui_tree to find what you need",
+    );
+    text.push_str(if control {
+        ", and click, type_text, press_key, and desktop_batch to use it, with the window_id open_app gave."
+    } else {
+        "; mouse and keyboard control is off, so you can only look at it."
+    });
+    match installed.map(crate::delegate::installed_programs) {
+        Some(programs) => text.push_str(&format!(" The game is already installed on the paired machine: open_app with {programs} starts it in place there, without copying anything, and approves its window. Any other program open_app starts must be inside the working directory. Other programs installed on the paired machine cannot be started from here: say so, with what you saw in list_windows, rather than guessing or driving the screen from a script.")),
+        None => text.push_str(" open_app starts only programs inside the working directory, so build or fetch the program there first. A program that is only installed on the paired machine cannot be started from here: say so, with what you saw in list_windows, rather than guessing or driving the screen from a script."),
+    }
+    text
+}
+
+/// The installed game a run's workbench settings configured on the paired machine, or
+/// `None` when they name neither its program nor its folder.
+pub fn installed_target_of(
+    settings: &makingrest_wbcore::WorkbenchSettings,
+) -> Option<InstalledTarget> {
+    let clean = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let target = InstalledTarget {
+        exe: clean(&settings.remote_target_exe),
+        dir: clean(&settings.remote_game_dir),
+    };
+    (target.exe.is_some() || target.dir.is_some()).then_some(target)
 }
 
 fn outside(region: Rect, view: View) -> ControlError {
@@ -4784,6 +4896,278 @@ mod tests {
         let (mut s, _, _d) = session(false);
         let r = s.call("open_app", &json!({"path": "nothing.exe"}));
         assert!(!r.ok, "{}", r.content);
+    }
+
+    /// A session on a stand-in paired desktop that has the helper window open and starts
+    /// "Game" (window 7, process 1007) the next time a program is launched, with a program
+    /// to launch in the working directory.
+    fn paired_session(control: bool) -> (DesktopSession, FakeDesktop, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("game.exe"), "MZ").unwrap();
+        let fake = FakeDesktop::new(vec![
+            FakeWindow::new(1, "MakingRest Helper", Rect::new(100, 100, 400, 300)),
+            FakeWindow::new(2, "Mail", Rect::new(600, 100, 400, 300)),
+        ])
+        .paired();
+        fake.launches(FakeWindow::new(7, "Game", Rect::new(700, 500, 400, 300)));
+        let scope = Scope {
+            approvals: vec![Approval::Title("helper".into())],
+            allow_control: control,
+            ..Default::default()
+        };
+        let s = DesktopSession::new(
+            Box::new(fake.clone()),
+            DesktopSettings::new(scope),
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        (s, fake, dir)
+    }
+
+    #[test]
+    fn open_app_on_a_paired_desktop_launches_there_and_the_window_can_be_used() {
+        let (mut s, fake, _dir) = paired_session(true);
+        // The program is not running yet: only the approved helper is listed.
+        let before = s.call("list_windows", &json!({}));
+        assert!(before.ok, "{}", before.content);
+        assert!(!before.content.contains("Game"), "{}", before.content);
+
+        let opened = s.call(
+            "open_app",
+            &json!({"path": "game.exe", "args": ["--windowed"]}),
+        );
+        assert!(opened.ok, "{}", opened.content);
+        assert!(
+            opened.content.contains("on the paired machine")
+                && opened.content.contains("window_id: 7"),
+            "{}",
+            opened.content
+        );
+        assert_eq!(opened.extra["app_pid"], json!(1007));
+        assert_eq!(opened.extra["remote"], json!(true));
+        // It went through the paired backend, not a local process.
+        let launched = fake.launched();
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].0.file_name().unwrap(), "game.exe");
+        assert_eq!(launched[0].1, vec!["--windowed".to_string()]);
+        assert!(s.apps.is_empty());
+        // The paired machine was told to let input reach the new window.
+        assert_eq!(fake.launch_approvals(), vec![7]);
+
+        // Its window is listed, can be looked at, and takes input.
+        let listed = s.call("list_windows", &json!({}));
+        assert!(
+            listed.content.contains("window_id 7: \"Game\""),
+            "{}",
+            listed.content
+        );
+        let shot = s.call("screenshot", &json!({"window_id": 7}));
+        assert!(shot.ok, "{}", shot.content);
+        assert!(shot.content.contains("(window_id 7)"), "{}", shot.content);
+        let tree = s.call("ui_tree", &json!({"window_id": 7}));
+        assert!(tree.ok, "{}", tree.content);
+        let typed = s.call("type_text", &json!({"text": "hello", "window_id": 7}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(fake.text_of(7), "hello");
+        let key = s.call("press_key", &json!({"keys": "enter", "window_id": 7}));
+        assert!(key.ok, "{}", key.content);
+        assert!(keys_pressed(&fake).iter().any(|k| k == "enter"));
+        let click = s.call("click", &json!({"x": 20, "y": 40, "window_id": 7}));
+        assert!(click.ok, "{}", click.content);
+
+        // Windows that were never approved stay out of reach.
+        let mail = s.call("type_text", &json!({"text": "no", "window_id": 2}));
+        assert!(!mail.ok && mail.refused(), "{}", mail.content);
+        assert_eq!(fake.text_of(2), "");
+
+        // The program is ended on the paired machine when the run ends.
+        s.shutdown();
+        assert_eq!(fake.ended(), vec![1007]);
+        assert!(s.remote_apps.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_run_launches_nothing_on_a_paired_desktop() {
+        let (mut s, fake, _dir) = paired_session(true);
+        s.stop_signal().request();
+        let r = s.call("open_app", &json!({"path": "game.exe"}));
+        assert!(!r.ok, "{}", r.content);
+        assert!(fake.launched().is_empty());
+        assert!(fake.launch_approvals().is_empty());
+    }
+
+    #[test]
+    fn open_app_on_this_machine_still_starts_the_program_itself() {
+        // A desktop that is this machine says launching is unsupported, so open_app falls
+        // back to starting the program here; the fake started nothing.
+        let (mut s, fake, dir) = session(false);
+        std::fs::write(dir.path().join("game.exe"), "not a program").unwrap();
+        let r = s.call("open_app", &json!({"path": "game.exe"}));
+        assert!(!r.ok, "{}", r.content);
+        assert!(r.content.contains("could not start"), "{}", r.content);
+        assert!(fake.launched().is_empty());
+        assert!(!s.paired());
+    }
+
+    #[test]
+    fn a_paired_desktop_tells_the_model_to_start_a_program_that_is_not_running() {
+        for control in [true, false] {
+            let (s, _, _dir) = paired_session(control);
+            assert!(s.paired());
+            let prompt = s.prompt();
+            assert!(
+                prompt.contains("paired desktop on another machine")
+                    && prompt.contains("not a blocker")
+                    && prompt.contains("open_app")
+                    && prompt.contains("list_windows"),
+                "{prompt}"
+            );
+            assert_eq!(prompt.contains("type_text, press_key"), control, "{prompt}");
+            let spec = s.specs().into_iter().find(|t| t.name == APP_TOOL).unwrap();
+            assert!(
+                spec.description.contains("paired machine"),
+                "{}",
+                spec.description
+            );
+            assert!(s.handles("open_app") && s.handles("list_windows"));
+        }
+        // A desktop on this machine says nothing about a paired one.
+        let (local, _, _dir) = session(true);
+        assert!(!local.prompt().contains("paired desktop"));
+        let spec = local
+            .specs()
+            .into_iter()
+            .find(|t| t.name == APP_TOOL)
+            .unwrap();
+        assert!(!spec.description.contains("paired machine"));
+        // And without a screen there are no desktop tools to start anything with.
+        assert!(!NO_SCREEN_PROMPT.contains("open_app"));
+    }
+
+    fn installed_game() -> InstalledTarget {
+        InstalledTarget {
+            exe: Some(r"C:\Games\Fixture Game\game.exe".into()),
+            dir: Some(r"C:\Games\Fixture Game".into()),
+        }
+    }
+
+    #[test]
+    fn open_app_starts_the_sessions_installed_game_in_place_on_the_paired_machine() {
+        let (mut s, fake, _dir) = paired_session(true);
+        fake.set_installed_target(installed_game());
+        // Spelled with forward slashes and other casing, it is still the configured game.
+        let opened = s.call(
+            "open_app",
+            &json!({"path": "c:/games/fixture game/GAME.exe", "args": ["-windowed"]}),
+        );
+        assert!(opened.ok, "{}", opened.content);
+        assert_eq!(opened.extra["app_pid"], json!(1007));
+        assert_eq!(opened.extra["remote"], json!(true));
+        let launched = fake.launched();
+        assert_eq!(launched.len(), 1);
+        // Started where it is installed, not copied from the working directory.
+        assert_eq!(
+            launched[0].0,
+            std::path::PathBuf::from("c:/games/fixture game/GAME.exe")
+        );
+        assert_eq!(launched[0].1, vec!["-windowed".to_string()]);
+        assert!(s.apps.is_empty());
+        // Its window is approved on both sides and takes input.
+        assert_eq!(fake.launch_approvals(), vec![7]);
+        let typed = s.call("type_text", &json!({"text": "go", "window_id": 7}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(fake.text_of(7), "go");
+        // And it is ended on the paired machine when the run ends.
+        s.shutdown();
+        assert_eq!(fake.ended(), vec![1007]);
+    }
+
+    #[test]
+    fn open_app_keeps_other_paths_to_the_working_directory_when_a_game_is_installed() {
+        let (mut s, fake, _dir) = paired_session(true);
+        fake.set_installed_target(installed_game());
+        for path in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Games\Other\game.exe",
+            r"C:\Games\Fixture Game\..\Other\game.exe",
+            r"C:\Games\Fixture Game\readme.txt",
+            r"C:\Games\Fixture Game Extra\game.exe",
+            r"\\server\share\Fixture Game\game.exe",
+            r"\\?\C:\Games\Fixture Game\game.exe",
+        ] {
+            let r = s.call("open_app", &json!({ "path": path }));
+            assert!(!r.ok, "{path}: {}", r.content);
+        }
+        assert!(fake.launched().is_empty(), "{:?}", fake.launched());
+        // A program from the working directory is still copied over and started.
+        let built = s.call("open_app", &json!({"path": "game.exe"}));
+        assert!(built.ok, "{}", built.content);
+        assert_eq!(fake.launched().len(), 1);
+        assert!(fake.launched()[0].0.starts_with(_dir.path()));
+    }
+
+    #[test]
+    fn without_an_installed_target_absolute_paths_are_not_started_on_the_paired_machine() {
+        let (mut s, fake, _dir) = paired_session(true);
+        let r = s.call(
+            "open_app",
+            &json!({"path": r"C:\Games\Fixture Game\game.exe"}),
+        );
+        assert!(!r.ok, "{}", r.content);
+        assert!(fake.launched().is_empty());
+        // And the guard refuses an installed launch outright.
+        assert!(matches!(
+            s.guard
+                .launch_installed(r"C:\Games\Fixture Game\game.exe", &[]),
+            Err(ControlError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_paired_desktop_with_an_installed_game_tells_the_model_its_path() {
+        let (s, fake, _dir) = paired_session(true);
+        fake.set_installed_target(installed_game());
+        let prompt = s.prompt();
+        assert!(
+            prompt.contains(r"C:\Games\Fixture Game\game.exe")
+                && prompt.contains("starts it in place")
+                && !prompt.contains("A program that is only installed"),
+            "{prompt}"
+        );
+        let spec = s.specs().into_iter().find(|t| t.name == APP_TOOL).unwrap();
+        assert!(
+            spec.description.contains(r"C:\Games\Fixture Game\game.exe"),
+            "{}",
+            spec.description
+        );
+        // Settings name the installed game for the session; blank values name nothing.
+        let settings = makingrest_wbcore::WorkbenchSettings {
+            remote_target_exe: Some(r"C:\Games\Fixture Game\game.exe".into()),
+            remote_game_dir: Some("  ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            installed_target_of(&settings),
+            Some(InstalledTarget {
+                exe: Some(r"C:\Games\Fixture Game\game.exe".into()),
+                dir: None,
+            })
+        );
+        assert_eq!(
+            installed_target_of(&makingrest_wbcore::WorkbenchSettings::default()),
+            None
+        );
+        let planner = crate::delegate::paired_planner_prompt(true, Some(&installed_game()));
+        assert!(
+            planner.contains(r"C:\Games\Fixture Game\game.exe"),
+            "{planner}"
+        );
+        assert!(
+            crate::delegate::paired_planner_prompt(true, None)
+                .contains("only installed on the paired machine cannot be started")
+        );
     }
 
     fn keys_pressed(fake: &FakeDesktop) -> Vec<String> {

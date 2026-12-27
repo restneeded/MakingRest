@@ -25,6 +25,9 @@ interface Draft {
   // Workbench mode, overlay menu template, and game profile for this run. They live
   // under Cheat setup.
   mode: string; menuTemplate: string; gameId: string;
+  // For a DMA run through the paired agent with a screen: the game program and folder on
+  // the paired PC, as full paths there, or this PC's screen instead. Under Cheat setup.
+  remoteTarget: string; remoteGameDir: string; localDesktop: boolean;
   // Visual goal images, as paths. Not remembered between visits.
   goalImages: string[];
   // Whether Options is open. Its options are used only when it is.
@@ -36,6 +39,7 @@ function loadBlank(): Draft {
     goalImages: [],
     goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
     mode: "external", menuTemplate: "default", gameId: "",
+    remoteTarget: "", remoteGameDir: "", localDesktop: false,
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
 }
@@ -52,7 +56,15 @@ function loadDraft(): Draft {
   if (draft.menuTemplate == null) draft.menuTemplate = "default";
   if (typeof draft.gameId !== "string") draft.gameId = "";
   if (typeof draft.gameDir !== "string") draft.gameDir = "";
+  if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
+  if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
+  draft.localDesktop = draft.localDesktop === true;
   return draft;
+}
+
+/** A full Windows path with a drive, as the paired PC needs it: `C:\Games` or `C:/Games`. */
+export function isDrivePath(path: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(path.trim());
 }
 
 export function newRunView(app: App): HTMLElement {
@@ -113,6 +125,7 @@ export function newRunView(app: App): HTMLElement {
     describeDefaults();
     renderModeHint();
     renderGameOptions();
+    renderPaired();
   }).catch((e) => clear(summary, h("span.err", errorText(e))));
 
   // ----- start -----
@@ -122,9 +135,14 @@ export function newRunView(app: App): HTMLElement {
     clear(errorBox);
     // A closed Options panel stands for no changes, so nothing hidden is applied.
     const o: Draft = d.moreOpen ? d : { ...loadBlank(), goal: d.goal, goalFile: d.goalFile, useFile: d.useFile, workdir: d.workdir, goalImages: d.goalImages };
-    const def: Defaults = defaults || { model: null, executor: null, effort: null, executor_effort: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false, no_git: false, github_writes: false, memory_enabled: true, memory_curate: "balanced", capture_self_admissions: true, capture_corrections: true, capture_wins: true, scan_project: true, memory_budget: "normal", workbench_mode: "external" };
+    const def: Defaults = defaults || { model: null, executor: null, effort: null, executor_effort: null, allow_control: false, apps: [], windows: [], full_desktop: false, checks: [], visual_checks: [], max_steps: null, max_time: null, git_checkpoints: false, compact_at: null, when_stuck: "normal", monitor: "primary", no_research: false, no_git: false, github_writes: false, memory_enabled: true, memory_curate: "balanced", capture_self_admissions: true, capture_corrections: true, capture_wins: true, scan_project: true, memory_budget: "normal", workbench_mode: "external", dma_paired: true };
     const extra = o.extraChecks.map((c) => c.trim()).filter(Boolean);
     const picked = o.control === "off" ? [] : o.picked;
+    // The paired PC's game goes only with the run that shows its fields, and never hidden.
+    const paired = pairedScreen();
+    const onPaired = paired && !d.localDesktop;
+    const remoteTarget = onPaired ? d.remoteTarget.trim() : "";
+    const remoteGameDir = onPaired ? d.remoteGameDir.trim() : "";
     const request: StartRequest = {
       goal: d.useFile ? undefined : d.goal,
       goal_file: d.useFile ? d.goalFile : undefined,
@@ -151,8 +169,15 @@ export function newRunView(app: App): HTMLElement {
       mode: d.mode || "external",
       menu_template: d.menuTemplate || undefined,
       game_id: d.gameId ? d.gameId : undefined,
+      remote_target: remoteTarget || undefined,
+      remote_game_dir: remoteGameDir || undefined,
+      local_desktop: paired && d.localDesktop ? true : undefined,
     };
-    const problem = keyProblem(o.model || defaults?.model || "", providers)
+    const problem = (remoteTarget && !isDrivePath(remoteTarget)
+        ? "Game executable on paired PC needs a full path on that PC, such as C:\\Games\\Demo\\demo.exe." : "")
+      || (remoteGameDir && !isDrivePath(remoteGameDir)
+        ? "Game folder on paired PC needs a full path on that PC, such as C:\\Games\\Demo." : "")
+      || keyProblem(o.model || defaults?.model || "", providers)
       || (o.oneModel ? "" : keyProblem(o.executor || defaults?.executor || "", providers));
     if (problem) { clear(errorBox, h("div.notice.err", problem)); return; }
     starting = true;
@@ -220,7 +245,7 @@ export function newRunView(app: App): HTMLElement {
       clear(appBox, h("div.win-list", apps.map((name) => {
         const box = h("input", { type: "checkbox", checked: d.picked.includes(name) }) as HTMLInputElement;
         const title = wins.find((w) => w.process_name === name)?.title || "";
-        return h("label.win", { onchange: () => { d.picked = box.checked ? [...d.picked, name] : d.picked.filter((x) => x !== name); } },
+        return h("label.win", { onchange: () => { d.picked = box.checked ? [...d.picked, name] : d.picked.filter((x) => x !== name); renderPaired(); } },
           box, h("span.t", name), h("span.p", title));
       })));
     } catch (e) {
@@ -232,7 +257,7 @@ export function newRunView(app: App): HTMLElement {
   const controlNote = h("div.hint");
   function renderControl() {
     const opt = (value: Control, text: string) =>
-      h(`button${d.control === value ? ".on" : ""}`, { onclick: () => { d.control = value; save(); renderControl(); } }, text);
+      h(`button${d.control === value ? ".on" : ""}`, { onclick: () => { d.control = value; save(); renderControl(); renderPaired(); } }, text);
     clear(controlSeg, opt("default", "Use my default"), opt("on", "Allow"), opt("off", "Do not allow"));
     clear(controlNote, d.control === "off"
       ? "It can still see the screen but will not click or type."
@@ -275,7 +300,7 @@ export function newRunView(app: App): HTMLElement {
   const workdirInput = h("input.mono", { type: "text", value: d.workdir, placeholder: "Desktop (default)", oninput: (e: Event) => { d.workdir = (e.target as HTMLInputElement).value; save(); describeDefaults(); } }) as HTMLInputElement;
   const gameDirInput = h("input.mono", { type: "text", value: d.gameDir, placeholder: "Game install folder (optional)", oninput: (e: Event) => { d.gameDir = (e.target as HTMLInputElement).value; save(); } }) as HTMLInputElement;
 
-  const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderModeHint(); } }) as HTMLSelectElement;
+  const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderModeHint(); renderPaired(); } }) as HTMLSelectElement;
   for (const [value, text] of [["external", "External (separate EXE)"], ["internal", "Internal (DLL + loader)"], ["dma", "DMA (card + paired helper)"]]) {
     modeSelect.append(h("option", { value }, text));
   }
@@ -307,6 +332,41 @@ export function newRunView(app: App): HTMLElement {
     }
   }
   renderModeHint();
+
+  // ----- the paired PC's game -----
+  // A DMA run through the paired agent sees and clicks the paired PC's screen, so a game
+  // it starts there is named by its path on that PC.
+  const remoteTargetInput = h("input.mono", {
+    type: "text", value: d.remoteTarget, placeholder: "C:\\Games\\Demo\\demo.exe",
+    oninput: (e: Event) => { d.remoteTarget = (e.target as HTMLInputElement).value; save(); },
+  }) as HTMLInputElement;
+  const remoteGameDirInput = h("input.mono", {
+    type: "text", value: d.remoteGameDir, placeholder: "C:\\Games\\Demo",
+    oninput: (e: Event) => { d.remoteGameDir = (e.target as HTMLInputElement).value; save(); },
+  }) as HTMLInputElement;
+  // A whole row of the Cheat setup grid. It has no display of its own, so `hidden` hides it.
+  const pairedBox = h("div.paired-game", { style: "grid-column:1 / -1" });
+  /** Whether this run is a DMA run through the paired agent that asks for a screen: its
+   *  own approved apps, or the default apps, windows, or full desktop. */
+  function pairedScreen(): boolean {
+    if (d.mode !== "dma" || !defaults || defaults.dma_paired === false) return false;
+    const picked = d.moreOpen && d.control !== "off" ? d.picked : [];
+    return picked.length > 0 || defaults.apps.length > 0 || defaults.windows.length > 0 || defaults.full_desktop;
+  }
+  function renderPaired() {
+    const shown = pairedScreen();
+    pairedBox.hidden = !shown;
+    clear(pairedBox, shown ? [
+      d.localDesktop ? null : h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:calc(12px * var(--space))" },
+        h("div.field", h("div.label", "Game executable on paired PC"), remoteTargetInput),
+        h("div.field", h("div.label", "Game folder on paired PC (optional)"), remoteGameDirInput)),
+      h("div.hint", d.localDesktop
+        ? "The run sees and clicks this PC's screen; the game still runs on the paired PC."
+        : "Full paths on the second machine, not this one. They let open_app start the installed game there; leave them empty if it is already running."),
+      sw("Use this PC's screen instead", () => d.localDesktop, (v) => { d.localDesktop = v; renderPaired(); }),
+    ] : null);
+  }
+  renderPaired();
 
   const templateSelect = h("select", {
     onchange: (e: Event) => { d.menuTemplate = (e.target as HTMLSelectElement).value; save(); renderTemplateHint(); },
@@ -383,11 +443,12 @@ export function newRunView(app: App): HTMLElement {
         h("div.label", "Menu"),
         h("div.inline", templateSelect,
           h("button.btn.btn-line", { type: "button", onclick: () => app.go({ view: "menus" }) }, "Edit")),
-        templateHint)));
+        templateHint),
+      pairedBox));
 
   const more = h("details.more", {
       open: d.moreOpen,
-      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); },
+      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); renderPaired(); },
     },
     h("summary", "Options"),
     h("div.stack.more-body", { style: "gap:calc(20px * var(--space))" },

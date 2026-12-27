@@ -340,7 +340,7 @@ export function runView(app: App, id: string): HTMLElement {
     renderBar(d);
     const s = d.summary;
     const running = s.live || s.status === "running";
-    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.game_dir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile]);
+    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.game_dir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile, s.remote_target, s.remote_game_dir]);
     // Not while the picker is open: taking it out of the page would close what the
     // person is typing into. It is drawn when the list closes.
     if (key === headKey || planner.pick.isOpen() || executor.pick.isOpen()) return;
@@ -362,6 +362,8 @@ export function runView(app: App, id: string): HTMLElement {
             "Change the executor. A running run hands its next work to it; a stopped one uses it when resumed.") : null,
           h("span", h("b", "Folder"), s.workdir || "?"),
           s.game_dir ? h("span", { title: "The run reads this folder and never changes it" }, h("b", "Game folder"), s.game_dir) : null,
+          s.remote_target ? h("span", { title: "open_app may start this program on the paired PC; a resume keeps it" }, h("b", "Paired PC game"), s.remote_target) : null,
+          s.remote_game_dir ? h("span", { title: "open_app may start programs in this folder on the paired PC; a resume keeps it" }, h("b", "Paired PC folder"), s.remote_game_dir) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
   }
 

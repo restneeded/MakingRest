@@ -47,6 +47,9 @@ export interface RunSummary {
   workbench_mode?: string | null;
   /** The pinned menu template id, when the run has one. */
   menu_template?: string | null;
+  /** For a DMA run through the paired agent: the game program and folder on the paired PC. */
+  remote_target?: string | null;
+  remote_game_dir?: string | null;
   /** The game profile the run was pointed at or detected. */
   game_id?: string | null;
   game?: string | null;
@@ -187,6 +190,13 @@ export interface StartRequest {
   menu_template?: string;
   /** Game profile id to preload; empty auto-detects from the first target. */
   game_id?: string;
+  /** For a DMA run through the paired agent: the full path of the installed game program
+   *  on the paired PC, which open_app may start. */
+  remote_target?: string;
+  /** For a DMA run through the paired agent: the game's install folder on the paired PC. */
+  remote_game_dir?: string;
+  /** Use this PC's screen even for a DMA run through the paired agent. */
+  local_desktop?: boolean;
 }
 
 export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "combo" | "button" | "separator" | "group" | "panel"
@@ -264,6 +274,9 @@ export interface Defaults {
   memory_budget: "low" | "normal" | "high" | "custom";
   /** Legacy default cheat mode from [workbench] mode; the New Run page chooses the mode now. */
   workbench_mode: string;
+  /** Read only: a DMA run goes through the paired agent, so its game and screen are on the
+   *  paired PC. Saving ignores it. */
+  dma_paired?: boolean;
 }
 export interface AgentStatus {
   paired: boolean; reachable: boolean;

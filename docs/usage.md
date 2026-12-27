@@ -75,6 +75,18 @@ Windows only. **Ctrl+Alt+Backspace stops the run.**
 | `--full-screen` | Seeing everything |
 | `--allow-control` | Mouse and keyboard in what it can see |
 
+#### The paired game PC
+
+A `--mode dma` run through the paired helper (the default `[dma] transport = "agent"` and `launch = "paired"`) sees and drives the game PC's screen when it asks for one. Window approval works as usual and goes through the paired connection.
+
+| Option | Does |
+| --- | --- |
+| `--remote-target "<C:\path\game.exe>"` | Lets `open_app` start the installed game on the game PC |
+| `--remote-game-dir "<C:\path>"` | Lets `open_app` start programs in that folder on the game PC |
+| `--local-desktop` | Uses this PC's screen instead |
+
+Paths must be full paths with a drive letter, on the game PC. A resume keeps them. In the app, choose DMA under Cheat setup on New run. When the run has a screen, **Game executable on paired PC** and **Game folder on paired PC (optional)** appear there, with a switch to use this PC's screen.
+
 ### Binary analysis
 
 Name the file in the goal. Ghidra, dnSpyEx, and Detect It Easy are bundled. The first decompile of a large file can take many minutes.

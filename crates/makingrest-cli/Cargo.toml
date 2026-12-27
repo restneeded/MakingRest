@@ -20,6 +20,7 @@ makingrest-models.workspace = true
 makingrest-perception.workspace = true
 makingrest-tools.workspace = true
 makingrest-payload.workspace = true
+makingrest-remote.workspace = true
 makingrest-wbcore.workspace = true
 base64.workspace = true
 clap.workspace = true

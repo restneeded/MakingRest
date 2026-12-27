@@ -2263,6 +2263,7 @@ dependencies = [
  "makingrest-models",
  "makingrest-payload",
  "makingrest-perception",
+ "makingrest-remote",
  "makingrest-tools",
  "makingrest-wbcore",
  "rpassword",

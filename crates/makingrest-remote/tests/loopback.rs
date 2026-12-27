@@ -277,6 +277,252 @@ fn every_remote_capture_is_a_new_look_at_the_screen() {
 }
 
 #[test]
+fn a_program_from_the_harness_starts_on_the_agent_before_any_window_is_approved() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let staged = fixture.staging.clone();
+    let (pid, _) = fixture.drive(move |endpoint| {
+        let attempt = client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        let mut d = RemoteDesktop::connect(&endpoint, pairing).map_err(|e| e.to_string())?;
+        // The harness's program, a file on this side (the agent exe with --version).
+        let local = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let program = local.path().join("agent.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_makingrest-agent"), &program)
+            .map_err(|e| e.to_string())?;
+
+        // Nothing is approved on the agent, and the program still starts there.
+        let pid = d
+            .launch_program(&program, &["--version".into()])
+            .map_err(|e| e.to_string())?;
+        assert!(pid > 0);
+        // Starting it approved nothing: input and focus are still refused.
+        let focus = d.focus(10).unwrap_err();
+        assert!(
+            matches!(focus, makingrest_control::ControlError::Refused(_)),
+            "{focus:?}"
+        );
+        let click = d
+            .perform(&Action::Click {
+                x: 100,
+                y: 100,
+                button: MouseButton::Left,
+                count: 1,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(click, makingrest_control::ControlError::Refused(_)),
+            "{click:?}"
+        );
+        // Once the run approves the window, input reaches it, and only inside it.
+        d.approve_launched(10).map_err(|e| e.to_string())?;
+        d.focus(10).map_err(|e| e.to_string())?;
+        d.perform(&Action::TypeText {
+            text: "launched".into(),
+        })
+        .map_err(|e| e.to_string())?;
+        assert!(d.focus(11).is_err());
+        // Only files the harness staged can start; a path outside staging is refused.
+        let outside = d.launch("../agent.exe", &[], None).unwrap_err();
+        assert_eq!(outside.code, "BadStagingPath");
+        Ok::<_, String>(pid)
+    });
+    assert!(pid > 0);
+    assert_eq!(fixture.probe.text_of(10), "launched");
+    // The program was staged in a folder of its own under apps/.
+    let apps: Vec<_> = std::fs::read_dir(staged.join("apps"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(apps.len(), 1);
+    assert!(apps[0].join("agent.exe").is_file());
+}
+
+#[test]
+fn a_run_holding_the_paired_desktop_leaves_the_agent_free_for_other_commands() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    fixture.drive(|endpoint| {
+        let attempt = client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        // The run's desktop stays open between its tool calls.
+        let mut run =
+            RemoteDesktop::connect(&endpoint, pairing.clone()).map_err(|e| e.to_string())?;
+        run.windows().map_err(|e| e.to_string())?;
+        // Meanwhile the run's shell uses the agent, as `makingrest-wb launch --remote` does.
+        let command = RemoteDesktop::connect(&endpoint, pairing)
+            .map_err(|e| format!("another command could not reach the agent: {e}"))?;
+        command.approve_window(10).map_err(|e| e.to_string())?;
+        drop(command);
+        // The run goes on, and an action that is not repeated after a lost connection
+        // still works as the first thing it does.
+        run.focus(10).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    });
+    assert_eq!(fixture.probe.clone().foreground().unwrap(), Some(10));
+}
+
+/// A game installed on the agent machine: `game.exe` (a copy of cmd.exe, so it keeps
+/// running until killed), `tools\helper.exe` inside the game folder, and a program
+/// outside it.
+#[cfg(windows)]
+struct InstalledGame {
+    _root: tempfile::TempDir,
+    dir: PathBuf,
+    exe: PathBuf,
+    helper: PathBuf,
+    outside: PathBuf,
+}
+
+#[cfg(windows)]
+impl InstalledGame {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Games").join("Fixture Game");
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let exe = dir.join("game.exe");
+        std::fs::copy(PathBuf::from(system).join(r"System32\cmd.exe"), &exe).unwrap();
+        let helper = dir.join("tools").join("helper.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_makingrest-agent"), &helper).unwrap();
+        std::fs::write(dir.join("readme.txt"), "not a program").unwrap();
+        let elsewhere = root.path().join("Elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let outside = elsewhere.join("other.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_makingrest-agent"), &outside).unwrap();
+        Self {
+            _root: root,
+            dir,
+            exe,
+            helper,
+            outside,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn text(path: &std::path::Path) -> String {
+    path.display().to_string()
+}
+
+#[cfg(windows)]
+#[test]
+fn the_sessions_installed_game_starts_in_place_and_outside_paths_are_refused() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let game = InstalledGame::new();
+    let (exe, dir, helper, outside) = (
+        text(&game.exe),
+        text(&game.dir),
+        text(&game.helper),
+        text(&game.outside),
+    );
+    let ((pid, helper_pid), _) = fixture.drive(move |endpoint| {
+        let attempt = client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        let d = RemoteDesktop::connect(&endpoint, pairing.clone()).map_err(|e| e.to_string())?;
+        // With no target declared, nothing installed can start.
+        let unset = d.launch_target(&exe, &[]).unwrap_err();
+        assert_eq!(unset.code, "TargetNotSet");
+        assert_eq!(d.installed_target(), None);
+
+        let mut d = d
+            .with_target(Some(&exe), Some(&dir))
+            .map_err(|e| e.to_string())?;
+        let declared = d.installed_target().unwrap();
+        assert_eq!(declared.exe.as_deref(), Some(exe.as_str()));
+        assert_eq!(declared.dir.as_deref(), Some(dir.as_str()));
+
+        // The configured game program starts in place, through the Desktop hook too.
+        let pid = d
+            .launch_installed(&exe, &["/c".into(), "ping -n 20 127.0.0.1 >NUL".into()])
+            .map_err(|e| e.to_string())?;
+        assert!(pid > 0);
+        // Starting it approved nothing; once the run approves its window, input works.
+        assert!(matches!(
+            d.focus(10).unwrap_err(),
+            makingrest_control::ControlError::Refused(_)
+        ));
+        d.approve_launched(10).map_err(|e| e.to_string())?;
+        d.focus(10).map_err(|e| e.to_string())?;
+        // A program inside the game folder starts too.
+        let helper_pid = d
+            .launch_target(&helper, &["--version".into()])
+            .map_err(|e| e.to_string())?;
+
+        // Everything else is refused, before anything runs.
+        let refused = |path: &str| d.launch_target(path, &[]).unwrap_err().code;
+        assert_eq!(refused(&outside), "OutsideTarget");
+        let escape = format!(r"{dir}\..\..\Elsewhere\other.exe");
+        assert_eq!(refused(&escape), "BadTargetPath");
+        let unc = format!(r"\\127.0.0.1\{}", exe.replacen(':', "$", 1));
+        assert_eq!(refused(&unc), "BadTargetPath");
+        assert_eq!(refused(r"\\?\C:\Windows\System32\cmd.exe"), "BadTargetPath");
+        assert_eq!(refused(r"\\.\C:\Windows\System32\cmd.exe"), "BadTargetPath");
+        assert_eq!(refused(r"Games\Fixture Game\game.exe"), "BadTargetPath");
+        assert_eq!(refused(&format!(r"{dir}\readme.txt")), "BadTargetPath");
+        assert_eq!(refused(&format!("{exe}:stream")), "BadTargetPath");
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        assert_eq!(
+            refused(&format!(r"{system}\System32\cmd.exe")),
+            "OutsideTarget"
+        );
+        // The guard-side check refuses an outside path without asking the agent.
+        assert!(!d.installed_target().unwrap().covers(&outside));
+
+        // The declaration cannot be widened on this connection, and broad folders are
+        // refused outright.
+        let widen = d
+            .request(Op::SetTarget {
+                exe: None,
+                dir: Some(text(std::path::Path::new(&outside).parent().unwrap())),
+            })
+            .unwrap_err();
+        assert_eq!(widen.code, "TargetAlreadySet");
+        for broad in [r"C:\".to_string(), system.clone()] {
+            let e = d
+                .request(Op::SetTarget {
+                    exe: None,
+                    dir: Some(broad.clone()),
+                })
+                .unwrap_err();
+            assert_eq!(e.code, "BadTargetPath", "{broad}");
+        }
+        let missing = d
+            .request(Op::SetTarget {
+                exe: Some(format!(r"{dir}\missing.exe")),
+                dir: None,
+            })
+            .unwrap_err();
+        assert_eq!(missing.code, "BadTargetPath");
+
+        // Shutdown ends the program it started.
+        d.end_program(pid).map_err(|e| e.to_string())?;
+        drop(d);
+
+        // A new connection starts with no target: it is per session.
+        let d2 = RemoteDesktop::connect(&endpoint, pairing).map_err(|e| e.to_string())?;
+        assert_eq!(
+            d2.launch_target(&exe, &[]).unwrap_err().code,
+            "TargetNotSet"
+        );
+        Ok::<_, String>((pid, helper_pid))
+    });
+    assert!(pid > 0 && helper_pid > 0);
+    let mut probe = fixture.probe.clone();
+    assert_eq!(probe.foreground().unwrap(), Some(10));
+}
+
+#[test]
 fn tls_smoke_handshake() {
     let server_identity = TlsIdentity::generate("server").unwrap();
     let server_fp = server_identity.fingerprint.clone();

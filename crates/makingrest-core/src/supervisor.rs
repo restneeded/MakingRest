@@ -888,8 +888,19 @@ fn stable_prompt(inputs: &StableInputs) -> Stable {
         ScreenInput::Planner {
             control,
             side_by_side,
+            paired,
         } => {
             prompt.push_str(&delegate::planner_prompt(*control, *side_by_side));
+            if *paired && let Some(control) = control {
+                let installed = inputs
+                    .workbench
+                    .as_ref()
+                    .and_then(crate::desktop::installed_target_of);
+                prompt.push_str(&delegate::paired_planner_prompt(
+                    *control,
+                    installed.as_ref(),
+                ));
+            }
             if *side_by_side {
                 prompt.push_str("\n\n");
                 prompt.push_str(&parallel::background_prompt());
@@ -2638,6 +2649,10 @@ impl<'a> Supervisor<'a> {
                     .as_deref()
                     .map(DesktopSession::allow_control),
                 side_by_side,
+                paired: services
+                    .desktop
+                    .as_deref()
+                    .is_some_and(DesktopSession::paired),
             }
         } else if let Some(desktop) = services.desktop.as_deref() {
             specs.extend(desktop.specs());
@@ -10963,6 +10978,7 @@ mod tests {
                 screen: ScreenInput::Planner {
                     control: None,
                     side_by_side: true,
+                    paired: false,
                 },
                 parallel,
                 asks_planner: false,
@@ -10971,6 +10987,43 @@ mod tests {
             .text
         };
         assert_ne!(text(true), text(false));
+    }
+
+    #[test]
+    fn a_planner_on_a_paired_desktop_is_told_to_start_a_program_that_is_not_running() {
+        let text = |screen| {
+            stable_prompt(&StableInputs {
+                workdir: "w".into(),
+                planner: true,
+                game_dir: None,
+                workbench: None,
+                profile_control: false,
+                screen,
+                parallel: false,
+                asks_planner: false,
+                marks_plan: false,
+            })
+            .text
+        };
+        let planner = |control, paired| ScreenInput::Planner {
+            control,
+            side_by_side: false,
+            paired,
+        };
+        let with_control = text(planner(Some(true), true));
+        assert!(
+            with_control.contains("paired desktop on another machine")
+                && with_control.contains("not a blocker")
+                && with_control.contains("open_app")
+                && with_control.contains("click, type_text, and press_key"),
+            "{with_control}"
+        );
+        let look_only = text(planner(Some(false), true));
+        assert!(look_only.contains("not a blocker") && look_only.contains("cannot click or type"));
+        // A screen on this machine, and no screen at all, say nothing about one.
+        assert!(!text(planner(Some(true), false)).contains("paired desktop"));
+        assert!(!text(planner(None, true)).contains("paired desktop"));
+        assert!(!text(ScreenInput::None).contains("paired desktop"));
     }
 
     #[test]

@@ -429,6 +429,95 @@ pub trait Desktop {
             "showing monitor numbers is only built for Windows so far".into(),
         ))
     }
+    /// Starts `program`, a file on this harness, with `args` on the machine this backend
+    /// shows, and returns its process id there, which is the `process_id` its windows
+    /// carry. A backend for another machine copies the program over first. A backend for
+    /// this machine says it is unsupported, and the caller starts the program itself.
+    fn launch_program(
+        &mut self,
+        program: &std::path::Path,
+        args: &[String],
+    ) -> Result<u32, ControlError> {
+        let _ = (program, args);
+        Err(ControlError::Unsupported(
+            "this backend leaves starting programs to the caller".into(),
+        ))
+    }
+    /// Lets input reach a window of a program `launch_program` started, for a backend
+    /// whose machine keeps its own approval. Backends whose approval lives only in the
+    /// `Guard` have nothing to do.
+    fn approve_launched(&mut self, window: u64) -> Result<(), ControlError> {
+        let _ = window;
+        Ok(())
+    }
+    /// Ends a program `launch_program` or `launch_installed` started.
+    fn end_program(&mut self, pid: u32) -> Result<(), ControlError> {
+        let _ = pid;
+        Err(ControlError::Unsupported(
+            "this backend starts no programs".into(),
+        ))
+    }
+    /// The installed program, or folder of programs, this backend's machine lets a run
+    /// start in place, as the session declared it. `None` when there is none.
+    fn installed_target(&self) -> Option<InstalledTarget> {
+        None
+    }
+    /// Starts `path`, a program already installed on the machine this backend shows,
+    /// with `args`, and returns its process id there. The machine checks `path` against
+    /// the declared `installed_target` itself and refuses anything else.
+    fn launch_installed(&mut self, path: &str, args: &[String]) -> Result<u32, ControlError> {
+        let _ = (path, args);
+        Err(ControlError::Unsupported(
+            "this backend starts no installed programs".into(),
+        ))
+    }
+}
+
+/// The program already installed on a paired machine that a run may start in place: the
+/// session's target executable, a game folder whose programs it may start, or both.
+/// Paths are as that machine names them, such as `C:\Games\Game\game.exe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstalledTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+}
+
+impl InstalledTarget {
+    /// Whether `path` names the target program or a program inside the game folder.
+    /// This only decides where a launch goes; the machine that runs it checks again
+    /// against its real files, links resolved.
+    pub fn covers(&self, path: &str) -> bool {
+        let Some(path) = plain_windows_path(path) else {
+            return false;
+        };
+        let exe = self.exe.as_deref().and_then(plain_windows_path);
+        let dir = self.dir.as_deref().and_then(plain_windows_path);
+        exe.is_some_and(|e| e == path)
+            || dir.is_some_and(|d| {
+                path.ends_with(".exe")
+                    && path.len() > d.len() + 1
+                    && path.starts_with(&d)
+                    && path.as_bytes()[d.len()] == b'\\'
+            })
+    }
+}
+
+/// A local absolute Windows path, lowercased with `\` separators and no trailing one, or
+/// `None` for a relative, network, device, or `..` path.
+fn plain_windows_path(text: &str) -> Option<String> {
+    let t = text.trim().replace('/', "\\").to_ascii_lowercase();
+    let t = t.trim_end_matches('\\');
+    let bytes = t.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !drive || (bytes.len() > 2 && bytes[2] != b'\\') || t[2..].contains(':') {
+        return None;
+    }
+    if t.split('\\').any(|part| part == ".." || part == ".") || t.contains('\0') {
+        return None;
+    }
+    Some(t.to_string())
 }
 
 /// The desktop backend for this platform. On Windows that is the native backend. Other

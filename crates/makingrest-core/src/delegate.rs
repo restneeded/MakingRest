@@ -802,6 +802,44 @@ pub fn planner_prompt(desktop: Option<bool>, side_by_side: bool) -> String {
     text
 }
 
+/// Added after the planner's screen section when the screen is a paired desktop on
+/// another machine, so a target program that is not running there is started rather
+/// than reported as a blocker. `control` is whether executors may use the mouse and
+/// keyboard; `installed` is the game the session configured as installed there.
+pub fn paired_planner_prompt(
+    control: bool,
+    installed: Option<&makingrest_control::InstalledTarget>,
+) -> String {
+    let mut text = String::from(
+        "\nThe screen is a paired desktop on another machine. When the program the goal names is not running there, that is not a blocker and not a reason to stop: hand one executor the piece that starts it, with actions such as \"list_windows to check whether it is open; if not, start target/release/game.exe with open_app, which copies it from the working directory to the paired machine, starts it, and approves its window\"",
+    );
+    text.push_str(if control {
+        ", then screenshot or ui_tree to find the controls, and click, type_text, and press_key to use it."
+    } else {
+        ", then screenshot and ui_tree to look at it; this run cannot click or type there."
+    });
+    match installed.map(installed_programs) {
+        Some(programs) => {
+            text.push_str(&format!(" The game is already installed on the paired machine: open_app with {programs} starts it in place there, with no copying, and approves its window, so an executor piece should start it that way rather than build it. Any other program open_app starts must be inside the working directory. Other programs installed on the paired machine cannot be started from this side: say that the person needs to start them there."));
+        }
+        None => text.push_str(" open_app starts only programs inside the working directory, so build or fetch it there first in an earlier piece. A program that is only installed on the paired machine cannot be started from this side: say that the person needs to start it there."),
+    }
+    text
+}
+
+/// The installed programs `open_app` may start in place, for a prompt: the target
+/// program's path and/or any `.exe` in the game folder.
+pub(crate) fn installed_programs(target: &makingrest_control::InstalledTarget) -> String {
+    match (&target.exe, &target.dir) {
+        (Some(exe), Some(dir)) => {
+            format!("the path {exe} (or any .exe inside {dir})")
+        }
+        (Some(exe), None) => format!("the path {exe}"),
+        (None, Some(dir)) => format!("the full path of a .exe inside {dir}"),
+        (None, None) => "no path".into(),
+    }
+}
+
 pub fn planner_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

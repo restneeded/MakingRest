@@ -281,6 +281,22 @@ pub enum Op {
     Kill {
         pid: u32,
     },
+    /// Declares, for this connection, the installed program (`exe`) and/or game folder
+    /// (`dir`) on the agent that `LaunchTarget` may start. The agent checks both against
+    /// its own files and keeps the first declaration for the rest of the connection.
+    SetTarget {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exe: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
+    },
+    /// Starts an installed program in place: only the declared `exe`, or a program
+    /// inside the declared `dir`.
+    LaunchTarget {
+        path: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 impl Op {
@@ -312,6 +328,8 @@ impl Op {
             Op::StageCommit { .. } => "stage_commit",
             Op::Launch { .. } => "launch",
             Op::Kill { .. } => "kill",
+            Op::SetTarget { .. } => "set_target",
+            Op::LaunchTarget { .. } => "launch_target",
         }
     }
 
@@ -337,6 +355,8 @@ impl Op {
                 | Op::StageCommit { .. }
                 | Op::Launch { .. }
                 | Op::Kill { .. }
+                | Op::SetTarget { .. }
+                | Op::LaunchTarget { .. }
                 | Op::ApproveWindow { .. }
                 | Op::ReleaseApproval
                 | Op::Unpair

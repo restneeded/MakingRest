@@ -9,14 +9,14 @@ use crate::sas::code as sas_code;
 use crate::transport::{self, PeerCert, TlsStream};
 use base64::Engine;
 use makingrest_control::{
-    Action, Capture, CaptureTarget, ControlError, Desktop, Frame, Monitor, TextLine, TreeLimits,
-    UiNode, WindowInfo,
+    Action, Capture, CaptureTarget, ControlError, Desktop, Frame, InstalledTarget, Monitor,
+    TextLine, TreeLimits, UiNode, WindowInfo,
 };
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Appends the default port when the endpoint has none.
@@ -42,6 +42,7 @@ fn timeout_for(op: &Op) -> Duration {
         Op::Capture { .. } => Duration::from_secs(15),
         Op::UiTree { .. } | Op::ReadText { .. } => Duration::from_secs(20),
         Op::Launch { .. }
+        | Op::LaunchTarget { .. }
         | Op::StageBegin { .. }
         | Op::StageChunk { .. }
         | Op::StageCommit { .. } => Duration::from_secs(60),
@@ -64,10 +65,40 @@ fn io_timeout_error(e: &std::io::Error) -> bool {
     )
 }
 
+/// How long a connection stays open after its last reply. The agent serves one connection
+/// at a time and hangs up on one that is quiet for a minute, so a run that keeps its
+/// desktop open between tool calls must let go: `makingrest-wb launch --remote` and the
+/// like need their turn, and an action that is never sent twice must not be the one to
+/// find that the agent hung up. It is well under the time a connection waits for its turn.
+const IDLE_CLOSE: Duration = Duration::from_millis(750);
+
 struct Conn {
     stream: TlsStream,
-    #[allow(dead_code)]
     hello: Hello,
+    /// When the last reply arrived.
+    used: Instant,
+}
+
+/// Closes the connection in `conn` once it has been idle for `IDLE_CLOSE`. The next
+/// request opens a new one. Ends when the `RemoteDesktop` that owns `conn` is gone.
+fn close_when_idle(conn: &Arc<Mutex<Option<Conn>>>) {
+    let conn = Arc::downgrade(conn);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(IDLE_CLOSE / 3);
+            let Some(conn) = conn.upgrade() else {
+                return;
+            };
+            // A lock that is held is a request under way, which is not idle.
+            if let Ok(mut open) = conn.try_lock()
+                && open
+                    .as_ref()
+                    .is_some_and(|c| c.used.elapsed() >= IDLE_CLOSE)
+            {
+                *open = None;
+            }
+        }
+    });
 }
 
 /// A `Desktop` backed by the paired LAN agent. No tool schema changes.
@@ -76,7 +107,13 @@ pub struct RemoteDesktop {
     pairing: HarnessPairing,
     identity: TlsIdentity,
     next_id: AtomicU64,
-    conn: Mutex<Option<Conn>>,
+    /// Open while it is in use; see `close_when_idle`.
+    conn: Arc<Mutex<Option<Conn>>>,
+    /// The installed program or game folder this session declared, sent again on every
+    /// new connection because the agent keeps it per connection.
+    target: Option<InstalledTarget>,
+    /// Whether the agent said it can start installed programs.
+    supports_target: bool,
 }
 
 impl RemoteDesktop {
@@ -85,13 +122,106 @@ impl RemoteDesktop {
         let endpoint = normalize_endpoint(endpoint);
         let identity = pairing.client_identity()?;
         let conn = open_connection(&endpoint, &identity, &pairing)?;
+        let supports_target = conn.hello.capabilities.iter().any(|x| x == "launch_target");
+        let conn = Arc::new(Mutex::new(Some(conn)));
+        close_when_idle(&conn);
         Ok(Self {
             endpoint,
             pairing,
             identity,
             next_id: AtomicU64::new(1),
-            conn: Mutex::new(Some(conn)),
+            conn,
+            supports_target,
+            target: None,
         })
+    }
+
+    /// Declares the session's installed target on the agent: the program it may start in
+    /// place and/or the game folder whose programs it may start. The agent checks both
+    /// against its own files and refuses a missing program, a network path, or a folder
+    /// as broad as a drive or the Windows folder. With neither set this does nothing.
+    pub fn with_target(mut self, exe: Option<&str>, dir: Option<&str>) -> WbResult<Self> {
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let target = InstalledTarget {
+            exe: clean(exe),
+            dir: clean(dir),
+        };
+        if target.exe.is_none() && target.dir.is_none() {
+            return Ok(self);
+        }
+        if !self.supports_target {
+            return Err(TypedFailure::new(
+                "AgentTooOld",
+                "the paired agent cannot start installed programs",
+                "update makingrest-agent on the game machine",
+            ));
+        }
+        self.request(Op::SetTarget {
+            exe: target.exe.clone(),
+            dir: target.dir.clone(),
+        })?;
+        self.target = Some(target);
+        Ok(self)
+    }
+
+    /// Starts the declared installed program, or a program in the declared game folder,
+    /// in place on the agent and returns its pid there.
+    pub fn launch_target(&self, path: &str, args: &[String]) -> WbResult<u32> {
+        let result = self.request(Op::LaunchTarget {
+            path: path.to_string(),
+            args: args.to_vec(),
+        })?;
+        result
+            .get("pid")
+            .and_then(Value::as_u64)
+            .map(|p| p as u32)
+            .ok_or_else(|| {
+                TypedFailure::new(
+                    "AgentBadResult",
+                    "launch_target reply had no pid",
+                    "update the agent to match the harness",
+                )
+            })
+    }
+
+    /// Sends the declared target on a fresh connection, before anything else uses it.
+    fn declare_target(&self, conn: &mut Conn) -> WbResult<()> {
+        let Some(target) = &self.target else {
+            return Ok(());
+        };
+        let op = Op::SetTarget {
+            exe: target.exe.clone(),
+            dir: target.dir.clone(),
+        };
+        conn.stream.set_read_timeout(Some(timeout_for(&op)));
+        conn.stream.set_write_timeout(Some(timeout_for(&op)));
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let req = Request {
+            id,
+            device_id: Some(self.pairing.device_id.clone()),
+            op,
+        };
+        let failed = |e: String| {
+            TypedFailure::new(
+                "AgentConnectionFailed",
+                format!("could not declare the installed target after reconnecting: {e}"),
+                "check the agent is running and the network is up",
+            )
+        };
+        framing::write_json(&mut conn.stream, KIND_REQUEST, &req)
+            .map_err(|e| failed(e.to_string()))?;
+        let response: Response = framing::read_json(&mut conn.stream, Some(KIND_RESPONSE))
+            .map_err(|e| failed(e.to_string()))?;
+        if response.id != id {
+            return Err(failed(format!(
+                "the agent replied to request {} instead of {id}",
+                response.id
+            )));
+        }
+        response
+            .into_result()
+            .map(|_| ())
+            .map_err(ErrorBody::into_typed)
     }
 
     /// Connects using the stored pairing (or the one for `endpoint`).
@@ -132,10 +262,9 @@ impl RemoteDesktop {
                 )
             })?;
             if guard.is_none() {
-                {
-                    let conn = open_connection(&self.endpoint, &self.identity, &self.pairing)?;
-                    *guard = Some(conn)
-                }
+                let mut conn = open_connection(&self.endpoint, &self.identity, &self.pairing)?;
+                self.declare_target(&mut conn)?;
+                *guard = Some(conn)
             }
             let conn = guard.as_mut().expect("just connected");
             conn.stream.set_read_timeout(Some(timeout));
@@ -215,6 +344,7 @@ impl RemoteDesktop {
                     "reconnect to the agent",
                 ));
             }
+            conn.used = Instant::now();
             return response.into_result().map_err(ErrorBody::into_typed);
         }
     }
@@ -263,7 +393,8 @@ impl RemoteDesktop {
         Ok(files.iter().map(|(p, _)| p.clone()).collect())
     }
 
-    /// Launches a staged file on the game machine. Requires an approved window.
+    /// Launches a staged file on the game machine. Only files this harness staged can be
+    /// started; input to the program's windows still needs one of them approved.
     pub fn launch(&self, path: &str, args: &[String], workdir: Option<&str>) -> WbResult<u32> {
         let result = self.request(Op::Launch {
             path: path.to_string(),
@@ -299,9 +430,14 @@ impl RemoteDesktop {
 fn control_error(e: TypedFailure) -> ControlError {
     match e.code.as_str() {
         "Unsupported" => ControlError::Unsupported(e.message),
-        "Refused" | "ApprovalRequired" | "OutsideApprovedWindow" | "ApprovedWindowGone" => {
-            ControlError::Refused(format!("{} (fix: {})", e.message, e.fix))
-        }
+        "Refused"
+        | "ApprovalRequired"
+        | "OutsideApprovedWindow"
+        | "ApprovedWindowGone"
+        | "OutsideTarget"
+        | "TargetNotSet"
+        | "BadTargetPath"
+        | "TargetAlreadySet" => ControlError::Refused(format!("{} (fix: {})", e.message, e.fix)),
         "Timeout" | "DeliveredUnknown" => ControlError::Timeout(e.message),
         "NotFound" | "WindowNotFound" => ControlError::NotFound(e.message),
         "Gone" => ControlError::Gone(e.message),
@@ -403,6 +539,63 @@ impl Desktop for RemoteDesktop {
         .map(|_| ())
         .map_err(control_error)
     }
+
+    /// Copies the program to the agent's staging folder, in a folder of its own so a
+    /// copy still running is never overwritten, and starts it there.
+    fn launch_program(
+        &mut self,
+        program: &std::path::Path,
+        args: &[String],
+    ) -> Result<u32, ControlError> {
+        let (dir, rel) = launch_paths(program)?;
+        let bytes = std::fs::read(program).map_err(|e| {
+            ControlError::Failed(format!("could not read {}: {e}", program.display()))
+        })?;
+        self.stage_files(&[(rel.clone(), bytes)])
+            .map_err(control_error)?;
+        self.launch(&rel, args, Some(&dir)).map_err(control_error)
+    }
+
+    fn approve_launched(&mut self, window: u64) -> Result<(), ControlError> {
+        self.approve_window(window)
+            .map(|_| ())
+            .map_err(control_error)
+    }
+
+    fn end_program(&mut self, pid: u32) -> Result<(), ControlError> {
+        self.kill(pid).map_err(control_error)
+    }
+
+    fn installed_target(&self) -> Option<InstalledTarget> {
+        self.target.clone()
+    }
+
+    fn launch_installed(&mut self, path: &str, args: &[String]) -> Result<u32, ControlError> {
+        self.launch_target(path, args).map_err(control_error)
+    }
+}
+
+/// Where a program from this harness is staged on the agent: a fresh folder under
+/// `apps/`, and the program's file name inside it.
+fn launch_paths(program: &std::path::Path) -> Result<(String, String), ControlError> {
+    let name = program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains(['/', '\\']) && *n != "." && *n != "..")
+        .ok_or_else(|| {
+            ControlError::Failed(format!(
+                "{} has no file name to stage it under",
+                program.display()
+            ))
+        })?;
+    static LAUNCHES: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = format!("apps/{stamp}-{}", LAUNCHES.fetch_add(1, Ordering::SeqCst));
+    let rel = format!("{dir}/{name}");
+    Ok((dir, rel))
 }
 
 /// A pending pairing attempt. The code is shown on both screens; `confirm` sends the
@@ -785,7 +978,11 @@ fn open_connection(
         _ => {}
     }
     // The connection is returned with the peer Hello already exchanged.
-    Ok(Conn { stream, hello })
+    Ok(Conn {
+        stream,
+        hello,
+        used: Instant::now(),
+    })
 }
 
 fn hello_exchange(

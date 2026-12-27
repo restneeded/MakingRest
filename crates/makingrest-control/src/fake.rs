@@ -116,11 +116,24 @@ struct State {
     kept: Option<(CaptureTarget, Instant, Capture)>,
     /// Windows that appear, or take the place of the one with their id, at a set time.
     later: Vec<(Instant, FakeWindow)>,
+    /// Windows programs started with `launch_program` show, in order. With none, the
+    /// fake is this machine and leaves starting programs to the caller.
+    launches: Vec<FakeWindow>,
+    /// Every program started, with its arguments.
+    launched: Vec<(std::path::PathBuf, Vec<String>)>,
+    /// Windows let take input with `approve_launched`, in order.
+    launch_approvals: Vec<u64>,
+    /// Programs ended with `end_program`.
+    ended: Vec<u32>,
+    /// What `installed_target` says.
+    installed: Option<crate::InstalledTarget>,
 }
 
 #[derive(Debug, Clone)]
 pub struct FakeDesktop {
     state: Rc<RefCell<State>>,
+    /// What `backend` says: "fake", or "remote" for a stand-in paired desktop.
+    backend: &'static str,
 }
 
 impl FakeDesktop {
@@ -135,7 +148,15 @@ impl FakeDesktop {
                 monitors: Vec::new(),
                 ..State::default()
             })),
+            backend: "fake",
         }
+    }
+
+    /// Makes the fake stand in for a paired desktop on another machine: its backend is
+    /// "remote", as the paired agent's is. Clones made after this say so too.
+    pub fn paired(mut self) -> Self {
+        self.backend = "remote";
+        self
     }
 
     /// Gives the fake desktop a monitor layout, for tests of monitor choice.
@@ -289,6 +310,34 @@ impl FakeDesktop {
         self.state.borrow_mut().pop_up = Some(window);
     }
 
+    /// Makes the fake a desktop on another machine, such as a paired one, that starts
+    /// programs itself: the next `launch_program` shows this window on top with focus and
+    /// returns its process id.
+    pub fn launches(&self, window: FakeWindow) {
+        self.state.borrow_mut().launches.push(window);
+    }
+
+    /// Every program `launch_program` started, with its arguments.
+    pub fn launched(&self) -> Vec<(std::path::PathBuf, Vec<String>)> {
+        self.state.borrow().launched.clone()
+    }
+
+    /// The windows `approve_launched` let take input, in order.
+    pub fn launch_approvals(&self) -> Vec<u64> {
+        self.state.borrow().launch_approvals.clone()
+    }
+
+    /// The programs `end_program` ended.
+    pub fn ended(&self) -> Vec<u32> {
+        self.state.borrow().ended.clone()
+    }
+
+    /// Declares the installed program or game folder `launch_installed` may start, the
+    /// way a paired desktop's session does. Its windows come from `launches`.
+    pub fn set_installed_target(&self, target: crate::InstalledTarget) {
+        self.state.borrow_mut().installed = Some(target);
+    }
+
     fn raise(s: &mut State, id: u64) {
         if let Some(i) = s.windows.iter().position(|w| w.info.id == id) {
             let w = s.windows.remove(i);
@@ -384,7 +433,7 @@ impl FakeDesktop {
 
 impl Desktop for FakeDesktop {
     fn backend(&self) -> &str {
-        "fake"
+        self.backend
     }
 
     fn monitors(&mut self) -> Result<Vec<Monitor>, ControlError> {
@@ -741,6 +790,70 @@ impl Desktop for FakeDesktop {
             s.foreground = s.windows.first().map(|w| w.info.id);
         }
         Ok(())
+    }
+
+    fn launch_program(
+        &mut self,
+        program: &std::path::Path,
+        args: &[String],
+    ) -> Result<u32, ControlError> {
+        let mut s = self.state.borrow_mut();
+        if s.launches.is_empty() {
+            return Err(ControlError::Unsupported(
+                "this fake desktop is this machine".into(),
+            ));
+        }
+        let window = s.launches.remove(0);
+        let (id, pid) = (window.info.id, window.info.process_id);
+        s.launched.push((program.to_path_buf(), args.to_vec()));
+        s.windows.insert(0, window);
+        s.foreground = Some(id);
+        Ok(pid)
+    }
+
+    fn approve_launched(&mut self, window: u64) -> Result<(), ControlError> {
+        self.state.borrow_mut().launch_approvals.push(window);
+        Ok(())
+    }
+
+    fn installed_target(&self) -> Option<crate::InstalledTarget> {
+        self.state.borrow().installed.clone()
+    }
+
+    fn launch_installed(&mut self, path: &str, args: &[String]) -> Result<u32, ControlError> {
+        let covered = self
+            .state
+            .borrow()
+            .installed
+            .as_ref()
+            .is_some_and(|t| t.covers(path));
+        if !covered {
+            return Err(ControlError::Refused(format!(
+                "{path} is not the installed target"
+            )));
+        }
+        self.launch_program(std::path::Path::new(path), args)
+    }
+
+    fn end_program(&mut self, pid: u32) -> Result<(), ControlError> {
+        let mut s = self.state.borrow_mut();
+        if !s.launched.is_empty() {
+            s.ended.push(pid);
+            let gone: Vec<u64> = s
+                .windows
+                .iter()
+                .filter(|w| w.info.process_id == pid)
+                .map(|w| w.info.id)
+                .collect();
+            s.windows.retain(|w| w.info.process_id != pid);
+            if s.foreground.is_some_and(|f| gone.contains(&f)) {
+                s.foreground = s.windows.first().map(|w| w.info.id);
+            }
+            return Ok(());
+        }
+        Err(ControlError::Unsupported(
+            "this fake desktop started no programs".into(),
+        ))
     }
 }
 
