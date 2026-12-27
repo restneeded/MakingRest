@@ -225,6 +225,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   A low half that `and` with a constant masked is one `unsigned long long` with a high half that `xor` of a register with itself cleared, as in `call_1 & 255`, or
   `(unsigned long long)(unsigned int)(param_1 & 255)` for an `int`. The 0 can be moved through registers and stack slots, and bitwise operations on such halves keep it. So a function that returns an `int` like that, and
   cleared `edx` for something else, also gets that type. It stays an `int` when another return does not agree, or when `edx` is 0 in any other way.
+  When two paths leave integers of 8 bytes with other halves in the same two places, or a loop changes one, that is one variable, as in `long long var_1`, in registers or the function's own stack slots. It has to be made only from
+  parameters and constants, and is an `unsigned long long` when one of those that it is set to is. One of them has to be known as one number. When both only are two parameters in a row, bitwise operations on
+  such, or a masked low half under a cleared high one, they are taken for one too, so a function that returns an `int`, and has such halves of two others in `edx`, also gets that type. They stay two `int` when the function
+  uses one of the halves alone, or another return does not agree. So do two parameters in a row on one path and constants on the other. A path that has only 4 bytes, the halves the other way around or those of two numbers
+  makes no such variable, and neither does the result of a call.
   Branches on `cmp` or `test` of the high halves and then of the low ones are one comparison of two such integers in an `if` or loop, as in `param_1 < param_2`, or
   `(unsigned long long)param_1 < (unsigned long long)param_2` for `ja` and `jb` on the high halves. The branches have to go the right way for every order of both halves, and the low ones are always
   compared unsigned. Anything else is refused. `==` and `!=` can compare either half first, but are the same code as two comparisons of an `int`. They are only one when a side is known to have 8 bytes, or each side is two parameters in a row, such a masked number, or made from such by bitwise operations. A masked one can also be compared with a constant.
