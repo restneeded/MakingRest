@@ -30,7 +30,7 @@ The install root is `MAKINGREST_ROOT`, or the nearest folder at or above the exe
 - [RestDecomp](../native/restdecomp/README.md) is unfinished and does not ship. `scripts/build-restdecomp.ps1` builds it into `target\restdecomp`, apart from the payload.
 - The DMA agent must match the harness version. After an upgrade, copy the new one to the game PC.
 
-The main installer is about 490 MB, and the payload 1.35 GB on disk.
+The main installer is about 445 MB, and the payload 1.45 GB on disk.
 
 ## Cheat Engine fork
 
