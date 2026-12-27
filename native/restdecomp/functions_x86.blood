@@ -14,6 +14,9 @@ pub struct FunctionStart {
 /// How many instructions before a call are looked at for what sets it up.
 priv const LONGEST_RUN: u64 = 256
 
+/// How many functions are looked at for whether one gets something in `ecx` that others pass on to it.
+priv const LARGEST_FORWARD: u64 = 16
+
 /// No instruction of a run.
 priv const NO_SITE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
@@ -139,7 +142,14 @@ priv fn enters_x86(image: view Image, starts: [FunctionStart], rva: u64) -> bool
 /// Whether the visible calls of the function at `rva` show that all it takes is in `ecx`: direct ones, and ones through a register that
 /// got its address as a constant in the same block. There has to be one, and each has to set `ecx` for the call, on every path to it, and
 /// not `edx`, which can be for a fastcall function. One that pushes something which the caller removes right after it is a cdecl call.
-priv fn calls_with_ecx(image: view Image, rva: u64) -> bool {
+/// A direct one can also pass on what its own function got in `ecx`, when `keeps_ecx` finds that and the same is true of the calls of that function.
+/// `seen` has the answers so far, and false for a function that is still being looked at, so that functions which only call each other show nothing.
+priv fn calls_with_ecx(image: view Image, starts: [FunctionStart], rva: u64, mut seen: Map<u64, bool>) -> bool {
+    if seen.get_cloned(rva) is .Some(answer) { return answer }
+    if seen.len() >= LARGEST_FORWARD { return false }
+    seen.insert(rva, false)
+    // The functions that pass their own `ecx` on.
+    let through: Vec<u64> = []
     let address: u64 = truncated((image.pe.header.image_base + rva).to_i64(), 4)
     // From what sets a call up to the call itself.
     let sites: Vec<Span> = []
@@ -160,9 +170,20 @@ priv fn calls_with_ecx(image: view Image, rva: u64) -> bool {
             if i.flow is .Call { target } { if target == rva { first = k } }
             if i.flow is .CallIndirect { if i.a is .Reg { num, size: 4, .. } { first = loads_address(run, num, address) } }
             if first != NO_SITE {
-                if !sets_for_call(run, 0, k, 1, NO_REG) || sets_for_call(run, 0, k, 2, NO_REG) { return false }
-                let set: u64 = k - 1
-                while !sets_for_call(run, set, k, 1, NO_REG) { set -= 1 }
+                if sets_for_call(run, 0, k, 2, NO_REG) { return false }
+                // What is before the first instruction of the site.
+                let before: u64 = 0
+                if sets_for_call(run, 0, k, 1, NO_REG) {
+                    let set: u64 = k - 1
+                    while !sets_for_call(run, set, k, 1, NO_REG) { set -= 1 }
+                    before = run[std.num.min(first, set)].rva
+                } else {
+                    let n: u64 = starts_to(starts, i.rva)
+                    if n == 0 || !(i.flow is .Call { .. }) || !keeps_ecx(run, starts[n - 1].rva, i.rva) { return false }
+                    through.push(starts[n - 1].rva)
+                    // A jump back to the start of the function comes with another `ecx` too.
+                    before = starts[n - 1].rva - 1
+                }
                 if at < code.len() {
                     let after = decode_x86(code, at, base + at)
                     if removed_arguments(after) is .Some(_) {
@@ -174,7 +195,7 @@ priv fn calls_with_ecx(image: view Image, rva: u64) -> bool {
                         }
                     }
                 }
-                sites.push(Span { start: run[std.num.min(first, set)].rva, end: i.rva })
+                sites.push(Span { start: before, end: i.rva })
             }
             if i.flow is .Next | .Call { .. } | .CallIndirect { run.push(i) } else { run = [] }
         }
@@ -195,7 +216,24 @@ priv fn calls_with_ecx(image: view Image, rva: u64) -> bool {
             }
         }
     }
+    for from in through { if !calls_with_ecx(image, starts, from, mut seen) { return false } }
+    seen.insert(rva, true)
     true
+}
+
+/// Whether the function that starts at `start` still has in `ecx` what it got there at the call at `call`, which comes after the instructions in `run`. All
+/// from its start on have to be there, without a jump or another call, and be ones that are known to change only their first operand, `esp`, `eax` and `edx`.
+priv fn keeps_ecx(run: [Insn], start: u64, call: u64) -> bool {
+    let found: bool = start == call
+    for i in run {
+        if i.rva == start { found = true }
+        if !found { continue }
+        if !i.known || !(i.flow is .Next) { return false }
+        if i.name is "push" | "cmp" | "test" | "nop" { continue }
+        if !(i.name is "mov" | "lea" | "movsx" | "movzx" | "add" | "sub" | "and" | "or" | "xor" | "inc" | "dec" | "neg" | "not" | "imul" | "shl" | "shr" | "sar" | "pop") { return false }
+        if i.a is .Reg { num: 1, .. } { return false }
+    }
+    found
 }
 
 /// Which of the instructions in `run` loads `address` into register `r`, when it still has that after them, or `NO_SITE`.

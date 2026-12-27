@@ -4899,6 +4899,79 @@ test "a function in a 32-bit x86 file with only an argument in ecx is refused wh
     assert ran(image, ["function", "0x1040"]).starts_with("no pseudocode for this 32-bit x86 function: ")
 }
 
+/// `pair_x86` with `last` as the function at 0x1060.
+priv fn chain_x86(code: str, callee: str, last: str) -> Vec<u8> {
+    let image: Vec<u8> = pair_x86(code, callee)
+    put(mut image, 0x1060, bytes_of(last))
+    image
+}
+
+test "a function in a 32-bit x86 file with only an argument in ecx passes that on to another one" {
+    // mov ecx, [esp + 4]; call 0x1040; ret
+    // 0x1040: call 0x1060; add eax, 1; ret
+    // 0x1060: mov eax, [ecx]; ret
+    let image = chain_x86("8b4c2404 e837000000 c3", "e81b000000 83c001 c3", "8b01 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "int Max(int param_1) {\n    int call_1 = sub_1040(param_1);\n    return call_1;\n}\n"
+    let f = analyze_x86(whole, 0x1040, 0)?
+    assert f.pseudo_c == "int __thiscall sub_1040(int param_1) {\n    int call_1 = sub_1060((int*)param_1);\n    return call_1 + 1;\n}\n"
+    assert f.callees == [0x1060] && f.callee_names == ["sub_1060"]
+    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c == "int __thiscall sub_1060(int* param_1) {\n    int var_1;\n\n    var_1 = *param_1;\n    return var_1;\n}\n"
+}
+
+test "a thiscall function in a 32-bit x86 file with an argument on the stack passes its ecx on" {
+    // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret
+    let code = "8b4c2404 ff742408 e833000000 c3"
+    let max = "int Max(int param_1, int param_2) {\n    int call_1 = sub_1040(param_1, param_2);\n    return call_1;\n}\n"
+    let cases: [(str, str, str); 2] = [
+        // 0x1040: push [esp + 4]; call 0x1060; ret 4
+        // 0x1060: mov eax, [ecx]; add eax, [esp + 4]; ret 4
+        ("ff742404 e817000000 c20400", "8b01 03442404 c20400", "    int call_1 = sub_1060((int*)param_1, param_2);\n    return call_1;\n"),
+        // 0x1040: call 0x1060; add eax, [esp + 4]; ret 4
+        // 0x1060: mov eax, [ecx]; ret
+        ("e81b000000 03442404 c20400", "8b01 c3", "    int call_1 = sub_1060((int*)param_1);\n    return call_1 + param_2;\n"),
+    ]
+    for c in cases {
+        let image = chain_x86(code, c.0, c.1)
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == max
+        assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "int __thiscall sub_1040(int param_1, int param_2) {\n${c.2}}\n"
+    }
+}
+
+test "a function in a 32-bit x86 file that does not pass its own ecx on is refused" {
+    // mov ecx, [esp + 4]; call 0x1040; ret
+    let sets = "8b4c2404 e837000000 c3"
+    let refused: [(str, str); 7] = [
+        // and ecx, -4; call 0x1060; ret, which changes ecx
+        (sets.clone(), "83e1fc e818000000 c3"),
+        // call 0x1060; call 0x1060; ret, where the first call loses ecx
+        (sets.clone(), "e81b000000 e816000000 c3"),
+        // mov edx, 5; call 0x1060; ret, which can be fastcall
+        (sets.clone(), "ba05000000 e816000000 c3"),
+        // push 5; call 0x1060; add esp, 4; ret, which is cdecl
+        (sets.clone(), "6a05 e819000000 83c404 c3"),
+        // call 0x1060; test eax, eax; jne 0x1040; ret, which comes back without ecx
+        (sets.clone(), "e81b000000 85c0 75f7 c3"),
+        // call 0x1040; ret, which sets no ecx for the function that passes it on
+        ("e83b000000 c3", "e81b000000 c3"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret, which can be fastcall
+        ("8b4c2404 8b542408 e833000000 c3", "e81b000000 c3"),
+    ]
+    for r in refused {
+        let image = chain_x86(r.0, r.1, "8b01 c3")
+        assert ran(image, ["function", "0x1040"]).starts_with("no pseudocode for this 32-bit x86 function: ")
+        assert ran(image, ["function", "0x1060"]).starts_with("no pseudocode for this 32-bit x86 function: ")
+    }
+    // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret
+    // 0x1040: push [esp + 4]; call 0x1060; push [esp + 4]; call 0x1060; ret 4, where the first call loses ecx
+    // 0x1060: mov eax, [ecx]; add eax, [esp + 4]; ret 4
+    let twice = chain_x86("8b4c2404 ff742408 e833000000 c3", "ff742404 e817000000 ff742404 e80e000000 c20400", "8b01 03442404 c20400")
+    assert ran(twice, ["function", "0x1040"]).starts_with("no pseudocode for this 32-bit x86 function: ")
+}
+
 test "a direct cdecl call in a 32-bit x86 file of a function with a 64-bit result returns both halves with its sign" {
     // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; ret
     // 0x1040: sub esp, 8; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; pop eax; pop edx; ret

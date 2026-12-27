@@ -5807,7 +5807,10 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
             },
         }
         // Only its callers tell a thiscall function without parameters on the stack from one that just uses `ecx`.
-        if in_ecx && m.removed() == 0 { if !calls_with_ecx(image, span.start) { fail BadImage { reason: before } } }
+        if in_ecx && m.removed() == 0 {
+            let shown: Map<u64, bool> = Map.new()
+            if !calls_with_ecx(image, starts, span.start, mut shown) { fail BadImage { reason: before } }
+        }
         // Those of a parameter have no known target.
         let calls: Vec<Call> = []
         for c in m.calls { if c.to_rva != NONE { calls.push(c.clone()) } }
