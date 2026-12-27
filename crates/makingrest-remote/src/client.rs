@@ -10,7 +10,7 @@ use crate::transport::{self, PeerCert, TlsStream};
 use base64::Engine;
 use makingrest_control::{
     Action, Capture, CaptureTarget, ControlError, Desktop, Frame, InstalledTarget, Monitor,
-    TextLine, TreeLimits, UiNode, WindowInfo,
+    StopSignal, TextLine, TimedCapture, TreeLimits, UiNode, WindowInfo,
 };
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::de::DeserializeOwned;
@@ -40,6 +40,10 @@ pub fn normalize_endpoint(text: &str) -> String {
 fn timeout_for(op: &Op) -> Duration {
     match op {
         Op::Capture { .. } => Duration::from_secs(15),
+        // The recording itself, and then several captures' worth of encoding and sending.
+        Op::Record { due_ms, .. } => {
+            Duration::from_secs(30) + Duration::from_millis(due_ms.last().copied().unwrap_or(0))
+        }
         Op::UiTree { .. } | Op::ReadText { .. } => Duration::from_secs(20),
         Op::Launch { .. }
         | Op::LaunchTarget { .. }
@@ -71,6 +75,9 @@ fn io_timeout_error(e: &std::io::Error) -> bool {
 /// like need their turn, and an action that is never sent twice must not be the one to
 /// find that the agent hung up. It is well under the time a connection waits for its turn.
 const IDLE_CLOSE: Duration = Duration::from_millis(750);
+
+/// How often a request that can be stopped looks at the stop switch while it waits.
+const STOP_POLL: Duration = Duration::from_millis(20);
 
 struct Conn {
     stream: TlsStream,
@@ -114,6 +121,8 @@ pub struct RemoteDesktop {
     target: Option<InstalledTarget>,
     /// Whether the agent said it can start installed programs.
     supports_target: bool,
+    /// Whether the agent said it can record several timed frames in one request.
+    supports_record: bool,
 }
 
 impl RemoteDesktop {
@@ -122,7 +131,9 @@ impl RemoteDesktop {
         let endpoint = normalize_endpoint(endpoint);
         let identity = pairing.client_identity()?;
         let conn = open_connection(&endpoint, &identity, &pairing)?;
-        let supports_target = conn.hello.capabilities.iter().any(|x| x == "launch_target");
+        let supports = |what: &str| conn.hello.capabilities.iter().any(|x| x == what);
+        let supports_target = supports("launch_target");
+        let supports_record = supports(CAP_RECORD);
         let conn = Arc::new(Mutex::new(Some(conn)));
         close_when_idle(&conn);
         Ok(Self {
@@ -132,6 +143,7 @@ impl RemoteDesktop {
             next_id: AtomicU64::new(1),
             conn,
             supports_target,
+            supports_record,
             target: None,
         })
     }
@@ -250,6 +262,12 @@ impl RemoteDesktop {
     /// Sends one request. Read-only ops reconnect and retry once; mutating ops report
     /// `DeliveredUnknown` after a send failure so the caller can check the game state.
     pub fn request(&self, op: Op) -> WbResult<Value> {
+        self.request_until(op, None)
+    }
+
+    /// `request`, which gives up with `Stopped` once `stop` is set while the agent is
+    /// still at work. That hangs up on the agent, since its reply would come later.
+    fn request_until(&self, op: Op, stop: Option<&StopSignal>) -> WbResult<Value> {
         let read_only = !op.is_mutating();
         let timeout = timeout_for(&op);
         let mut attempt = 0;
@@ -297,6 +315,24 @@ impl RemoteDesktop {
                 }
                 attempt += 1;
                 continue;
+            }
+            if let Some(stop) = stop {
+                let sent = Instant::now();
+                // A lost connection counts as readable, and the read below reports it.
+                while sent.elapsed() < timeout
+                    && !conn.stream.wait_readable(STOP_POLL).unwrap_or(true)
+                {
+                    if stop.is_stopped() {
+                        *guard = None;
+                        return Err(TypedFailure::new(
+                            "Stopped",
+                            format!("{} was stopped", op.name()),
+                            "start again",
+                        ));
+                    }
+                }
+                conn.stream
+                    .set_read_timeout(Some(timeout.saturating_sub(sent.elapsed()).max(STOP_POLL)));
             }
             let response: Response = match framing::read_json(&mut conn.stream, Some(KIND_RESPONSE))
             {
@@ -427,9 +463,25 @@ impl RemoteDesktop {
     }
 }
 
+fn decode_capture(wire: WireCapture) -> Result<Capture, ControlError> {
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&wire.png)
+        .map_err(|e| ControlError::Failed(format!("agent capture base64 is invalid: {e}")))?;
+    let frame = Frame::from_png(&png)
+        .map_err(|e| ControlError::Failed(format!("agent capture PNG is unreadable: {e}")))?;
+    Ok(Capture {
+        frame,
+        area: wire.area,
+        method: wire.method,
+    })
+}
+
 fn control_error(e: TypedFailure) -> ControlError {
     match e.code.as_str() {
-        "Unsupported" => ControlError::Unsupported(e.message),
+        // Frames too large for one reply still fit one at a time, which is what a caller
+        // does when recording is not supported.
+        "Unsupported" | "RecordingTooLarge" => ControlError::Unsupported(e.message),
+        "Stopped" => ControlError::Stopped,
         "Refused"
         | "ApprovalRequired"
         | "OutsideApprovedWindow"
@@ -484,16 +536,38 @@ impl Desktop for RemoteDesktop {
         let wire: WireCapture = self.call(Op::Capture {
             target: WireCaptureTarget::from(target),
         })?;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(&wire.png)
-            .map_err(|e| ControlError::Failed(format!("agent capture base64 is invalid: {e}")))?;
-        let frame = Frame::from_png(&png)
-            .map_err(|e| ControlError::Failed(format!("agent capture PNG is unreadable: {e}")))?;
-        Ok(Capture {
-            frame,
-            area: wire.area,
-            method: wire.method,
-        })
+        decode_capture(wire)
+    }
+
+    fn record(
+        &mut self,
+        target: &CaptureTarget,
+        due: &[Duration],
+        stop: &StopSignal,
+    ) -> Result<Vec<TimedCapture>, ControlError> {
+        if !self.supports_record {
+            return Err(ControlError::Unsupported(
+                "the paired agent cannot record timed frames. Update makingrest-agent on the game machine".into(),
+            ));
+        }
+        let op = Op::Record {
+            target: WireCaptureTarget::from(target),
+            due_ms: due.iter().map(|d| d.as_millis() as u64).collect(),
+        };
+        let value = self.request_until(op, Some(stop)).map_err(control_error)?;
+        let frames: Vec<WireTimedCapture> = serde_json::from_value(value).map_err(|e| {
+            ControlError::Failed(format!("the agent returned an unexpected result: {e}"))
+        })?;
+        frames
+            .into_iter()
+            .map(|frame| {
+                Ok(TimedCapture {
+                    capture: decode_capture(frame.capture)?,
+                    at: Duration::from_millis(frame.at_ms),
+                    windows: frame.windows,
+                })
+            })
+            .collect()
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), ControlError> {
@@ -1079,4 +1153,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     crate::crypto::hex(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_too_large_for_one_reply_falls_back_to_single_captures() {
+        let of = |code: &str| control_error(TypedFailure::new(code, "why", "what next"));
+        assert!(matches!(
+            of("RecordingTooLarge"),
+            ControlError::Unsupported(_)
+        ));
+        assert!(matches!(of("Stopped"), ControlError::Stopped));
+    }
 }

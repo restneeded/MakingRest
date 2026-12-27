@@ -13,6 +13,7 @@ pub mod schema;
 pub mod stats;
 pub mod store;
 pub mod survival;
+pub mod visual;
 
 pub use diff::{DumpDiff, FieldChange, diff_structs};
 pub use export::{ExportedFact, ImportReport};
@@ -21,3 +22,4 @@ pub use facts::{
 };
 pub use store::BinaryDb;
 pub use survival::{CarryReport, carry_from_signatures, carry_missing_signatures};
+pub use visual::{FactKey, Feature, RoleBinding, VisualStatus};

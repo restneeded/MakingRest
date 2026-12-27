@@ -121,6 +121,27 @@ impl BinaryDb {
         crate::brief::brief(&self.conn, binary_id, goal, max_bytes)
     }
 
+    /// Which visual data of a binary can be read, and what `feature` or a later one that the
+    /// recipe has a role of still needs.
+    pub fn visual_status(
+        &self,
+        binary_id: &str,
+        feature: crate::visual::Feature,
+    ) -> Result<crate::visual::VisualStatus, TypedFailure> {
+        crate::visual::visual_status(&self.conn, binary_id, feature)
+    }
+
+    /// Binds visual roles to stored facts, all of them or none. `true` is for a role that
+    /// was confirmed.
+    pub fn bind_visual_roles(
+        &mut self,
+        binary_id: &str,
+        bindings: Vec<(crate::visual::RoleBinding, bool)>,
+        source: &makingrest_wbcore::Source,
+    ) -> Result<(Vec<facts::FactRecord>, crate::visual::VisualStatus), TypedFailure> {
+        crate::visual::bind_roles(&mut self.conn, binary_id, bindings, source)
+    }
+
     pub fn find(
         &self,
         kind: Option<&str>,

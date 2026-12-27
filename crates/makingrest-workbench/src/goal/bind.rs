@@ -8,9 +8,10 @@ use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure, WbResult};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const BATCH: [&str; 2] = ["batch", "batch_file"];
@@ -63,17 +64,7 @@ struct Binding {
 }
 
 pub fn run(args: BindArgs, session: Option<&WorkbenchSession>) -> WbResult<ExitCode> {
-    let batch = match &args.batch_file {
-        Some(file) => Some(std::fs::read_to_string(file).map_err(|e| {
-            TypedFailure::new(
-                "FileReadFailed",
-                format!("could not read {}: {e}", file.display()),
-                "pass a UTF-8 file with a JSON array of bindings",
-            )
-        })?),
-        None => args.batch,
-    };
-    if let Some(text) = batch {
+    if let Some(text) = batch_text(args.batch, args.batch_file.as_deref())? {
         return bind_batch(&text, args.binary.as_deref(), session);
     }
     let binary_id = target_binary(args.binary.as_deref(), session)?;
@@ -94,6 +85,19 @@ pub fn run(args: BindArgs, session: Option<&WorkbenchSession>) -> WbResult<ExitC
         "fact": fact,
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn batch_text(batch: Option<String>, file: Option<&Path>) -> WbResult<Option<String>> {
+    let Some(file) = file else {
+        return Ok(batch);
+    };
+    std::fs::read_to_string(file).map(Some).map_err(|e| {
+        TypedFailure::new(
+            "FileReadFailed",
+            format!("could not read {}: {e}", file.display()),
+            "pass a UTF-8 file with a JSON array of bindings",
+        )
+    })
 }
 
 /// Checks the whole batch before opening the DB, then stores it in one transaction.
@@ -123,7 +127,10 @@ fn bind_batch(
     Ok(ExitCode::SUCCESS)
 }
 
-fn target_binary(arg: Option<&str>, session: Option<&WorkbenchSession>) -> WbResult<String> {
+pub(super) fn target_binary(
+    arg: Option<&str>,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<String> {
     common::binary_arg(arg, session)?.ok_or_else(|| {
         TypedFailure::new(
             "SessionMissing",
@@ -133,11 +140,14 @@ fn target_binary(arg: Option<&str>, session: Option<&WorkbenchSession>) -> WbRes
     })
 }
 
-fn parse_batch(text: &str) -> WbResult<Vec<Binding>> {
+/// The entries of a batch, which cannot be empty. `example` is one of them as JSON.
+pub(super) fn batch_entries<T: DeserializeOwned>(text: &str, example: &str) -> WbResult<Vec<T>> {
     let invalid = |message: String| {
         TypedFailure::invalid_argument(
             message,
-            "pass a JSON array like [{\"struct\": \"Player\", \"field\": \"health\", \"address\": \"game.exe+0x10\", \"evidence\": \"before,after\"}]; use --batch-file if the shell changes the quotes",
+            format!(
+                "pass a JSON array like [{example}]; use --batch-file if the shell changes the quotes"
+            ),
         )
     };
     // Windows PowerShell starts its UTF-8 files with a byte order mark.
@@ -148,11 +158,24 @@ fn parse_batch(text: &str) -> WbResult<Vec<Binding>> {
     if entries.is_empty() {
         return Err(invalid("the batch has no bindings".into()));
     }
-    let mut bindings = Vec::with_capacity(entries.len());
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(at, entry)| {
+            serde_json::from_value(Value::Object(entry))
+                .map_err(|e| invalid(format!("batch entry {at} is not a binding: {e}")))
+        })
+        .collect()
+}
+
+fn parse_batch(text: &str) -> WbResult<Vec<Binding>> {
+    let requests: Vec<Request> = batch_entries(
+        text,
+        r#"{"struct": "Player", "field": "health", "address": "game.exe+0x10", "evidence": "before,after"}"#,
+    )?;
+    let mut bindings = Vec::with_capacity(requests.len());
     let mut seen = HashMap::new();
-    for (at, entry) in entries.into_iter().enumerate() {
-        let request: Request = serde_json::from_value(Value::Object(entry))
-            .map_err(|e| invalid(format!("batch entry {at} is not a binding: {e}")))?;
+    for (at, request) in requests.into_iter().enumerate() {
         let binding = check(request).map_err(|e| TypedFailure {
             message: format!("batch entry {at}: {}", e.message),
             ..e
@@ -173,8 +196,18 @@ fn check(request: Request) -> WbResult<Binding> {
     let address = AddressRef::parse_loose(&request.address, None).map_err(|e| {
         TypedFailure::invalid_argument(e, "write the address as module+0xRVA or 0xADDRESS")
     })?;
-    let evidence: Vec<String> = request
-        .evidence
+    let evidence = evidence_items(&request.evidence)?;
+    Ok(Binding {
+        struct_name: request.struct_name,
+        field: request.field,
+        address,
+        evidence,
+        confirm: request.confirm,
+    })
+}
+
+pub(super) fn evidence_items(text: &str) -> WbResult<Vec<String>> {
+    let evidence: Vec<String> = text
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -185,13 +218,7 @@ fn check(request: Request) -> WbResult<Binding> {
             "pass --evidence before,after (snapshot tags or read ids)",
         ));
     }
-    Ok(Binding {
-        struct_name: request.struct_name,
-        field: request.field,
-        address,
-        evidence,
-        confirm: request.confirm,
-    })
+    Ok(evidence)
 }
 
 impl Binding {

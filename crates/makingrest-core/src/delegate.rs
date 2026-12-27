@@ -824,6 +824,7 @@ pub fn paired_planner_prompt(
     } else {
         ", then screenshot and ui_tree to look at it; this run cannot click or type there."
     });
+    text.push_str(" For checks after the launch, name the tool that fits: ui_tree for text in the program's interface, and record_screen, with an executor that takes images, for what the program draws itself, such as a game scene or an overlay. It returns four frames timed on the paired machine in one picture.");
     match installed.map(installed_programs) {
         Some(programs) => {
             text.push_str(&format!(" The game is already installed on the paired machine: open_app with {programs} starts it in place there, with no copying, and approves its window, so an executor piece should start it that way rather than build it. Any other program open_app starts must be inside the working directory. Other programs installed on the paired machine cannot be started from this side: say that the person needs to start them there."));
@@ -858,6 +859,117 @@ pub fn guarded_executor_prompt() -> &'static str {
      - A contract that can be checked: the inputs with their types and units, the exact output, and a test that passes or fails on its own.\n\
      - Independent parts apart: geometry and other pure calculation, storage and settings, and UI each go in their own handoff, joined by signatures you fix first.\n\
      When it declines a task, read the reason it gave. Rewrite or split the task once around that objection into a narrow, mechanical handoff with explicit files and an objective test; correct any misunderstanding or missing fact in that handoff. Do not merely hide the work's overall purpose. If no useful narrower task exists, go on with independent work and say that the person can choose another executor with makingrest set-executor. An equivalent task declined again is not handed out again. If the person changes the executor during the run, hand the declined task to the new one as it was."
+}
+
+/// The heading of `visual_stages_prompt`, for finding it in a prompt.
+pub const VISUAL_STAGES_HEADING: &str = "## A goal that draws what the game shows";
+
+/// Whether `goal` asks for drawing on top of the game's view: world positions projected to
+/// the screen, boxes around entities, skeleton displays, or off-screen indicators; or for
+/// what depends on whether the game shows a target: chams, visibility checks, occlusion,
+/// aim targeting and locks, bones, or shooting and locking through walls. Such a goal gets `visual_stages_prompt` in its planner's prompt; any other goal does not.
+pub fn visual_goal(goal: &str) -> bool {
+    // Lowercase words separated by single spaces, with one in front, so a phrase matches
+    // only from the start of a word and a plural still matches ("entity boxes").
+    let mut text = String::from(" ");
+    for c in goal.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            text.push(c);
+        } else if !text.ends_with(' ') {
+            text.push(' ');
+        }
+    }
+    const PHRASES: &[&str] = &[
+        " world to screen",
+        " worldtoscreen",
+        " w2s ",
+        " projected world position",
+        " project world position",
+        " projecting world position",
+        " projects world position",
+        " entity box",
+        " entity bounding box",
+        " esp box",
+        " box esp",
+        " skeleton display",
+        " skeleton esp",
+        " skeleton overlay",
+        " skeleton lines",
+        " display skeleton",
+        " draw skeleton",
+        " render skeleton",
+        " bone esp",
+        " off screen indicator",
+        " offscreen indicator",
+        " off screen arrow",
+        " offscreen arrow",
+        // Chams: models drawn in one appearance when visible and another when occluded.
+        " chams",
+        " cham ",
+        " xqz ",
+        // Visibility checks and occlusion.
+        " visibility check",
+        " visible check",
+        " vis check",
+        " vischeck",
+        " visibility test",
+        " visible test",
+        " visible bone",
+        " visible target",
+        " visible enem",
+        " visible player",
+        " line of sight",
+        " occlu",
+        // Aim targeting and locks.
+        " aimbot",
+        " aim bot",
+        " aim assist",
+        " aim target",
+        " aim lock",
+        " aimlock",
+        " aim at target",
+        " aim at enem",
+        " aim at player",
+        " silent aim",
+        " triggerbot",
+        " trigger bot",
+        " target lock",
+        " lock on target",
+        " lock onto target",
+        // Bones, by the whole word only ("bonus" and "trombone" are not bones).
+        " bone ",
+        " bones ",
+        // Shooting or locking through walls.
+        " shoot through wall",
+        " shoots through wall",
+        " shooting through wall",
+        " shot through wall",
+        " lock through wall",
+        " locks through wall",
+        " locking through wall",
+        " aim through wall",
+        " aims through wall",
+        " aiming through wall",
+        " target through wall",
+        " targeting through wall",
+        " wallbang",
+    ];
+    text.push(' ');
+    PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
+/// Added to the planner's prompt when its goal is a `visual_goal`, so the work is staged
+/// and a failure is found in its stage rather than by rebuilding everything. Executors
+/// never see it; each gets one stage from the planner's handoff.
+pub fn visual_stages_prompt() -> &'static str {
+    "## A goal that draws what the game shows\n\
+     This goal projects world positions to the screen, draws entity boxes, skeletons, chams, or off-screen indicators, or checks visibility to draw, aim at, or lock onto targets. Such work can fail in several separate places, and rebuilding all of it does not tell you which. Work through these stages in order, and hand each executor exactly one stage: never put two stages in one handoff.\n\
+     1. Inputs. Complete the semantic inputs first: every value the drawing needs (the view or view-projection matrix, the screen size, the entity list, positions, bones, and per-bone visibility where the goal uses them), each resolved, named, and stored where the drawing code reads it. Hand out no drawing work before this stage is done.\n\
+     2. Samples. Validate live samples of the matrix and the entities: read the matrix and a few entities and check that they make sense (finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene). Report a sample that fails; do not draw around it.\n\
+     3. Visibility validation (VISIBILITY_VALIDATION). Required after the samples pass and before any rendering or targeting. For each bone or target the goal draws, aims at, or locks onto, collect known visible samples and known occluded samples (the same bone in clear view and behind a wall) and check that the visibility read tells every one of them apart. Require fresh, explicit visibility read per bone for the current frame: never infer visibility from health, team, distance, or whether the point projects onto the screen, and treat visibility that is unknown or stale as not visible. Select targets only after occluded ones are filtered out, and release a lock as soon as its target's visibility becomes unknown, stale, or occluded. A goal that neither draws by visibility nor targets still has this stage confirm that nothing it draws or selects reads visibility.\n\
+     4. Render self-test. Run the renderer's deterministic self-test (fixed shapes at fixed screen positions, with no game data) and see it draw before you debug any input. If it does not draw, the render host is at fault, not the data. For chams, the self-test draws the visible appearance and the occluded appearance as separate fixed cases and tests each independently: one passing never stands in for the other.\n\
+     5. Live check. After launch, take timed screenshots, a few seconds apart and only once the game window has had time to draw, and compare them with what the goal asks to see.\n\
+     When a stage fails, have the executor classify the failure as exactly one of these, with its evidence: DATA_MISSING (an input is absent or unresolved), PROJECTION_INVALID (the inputs are present but projected points are off screen, not finite, or in the wrong place), RENDER_HOST_FAILED (the self-test does not draw, or the overlay or its window does not show), NO_VISIBLE_TARGET (everything works but nothing to draw is in view), VISIBILITY_MISSING (fresh, explicit per-bone visibility is absent, stale, or only inferred from health, team, distance, or projection), or OCCLUDED_TARGET (a target known to be occluded is drawn as visible, selected, or kept locked). Then hand out a narrow fix for that one stage: for VISIBILITY_MISSING, only the per-bone visibility read; for OCCLUDED_TARGET, only the occlusion filter, the target selection, or the lock release. Do not rebuild the inputs, the projection, and the renderer together, and do not redo a stage that has already passed."
 }
 
 /// Told to the planner when the person changes the executor to one that differs in whether
@@ -2401,6 +2513,256 @@ mod tests {
         assert!(!planner_prompt(None, true).contains(heading));
         assert!(!executor_prompt().contains(heading));
         assert!(!executor_goal("t", "g", false).contains(heading));
+    }
+
+    #[test]
+    fn goals_that_draw_on_the_game_view_are_told_apart_from_other_goals() {
+        for goal in [
+            "Project world positions to the screen with the view matrix",
+            "Draw entity boxes around every player",
+            "Add a skeleton display for each enemy",
+            "Show off-screen indicators for enemies behind the camera",
+            "Show OFFSCREEN INDICATORS for teammates",
+            "Fix WorldToScreen so boxes line up",
+            "fix the w2s math",
+            "Implement a world-to-screen function and an ESP box overlay",
+            "draw_skeleton for every entity",
+            "Render skeleton lines between bones",
+        ] {
+            assert!(visual_goal(goal), "{goal}");
+        }
+        for goal in [
+            "say hello",
+            "Add a config loader to src/config.rs",
+            "Create a project skeleton for the CLI",
+            "Fix the bounding box math in geometry.rs",
+            "Scan for the player health offset",
+            "Write a world position logger to a CSV file",
+            "Rename the w2sx helper",
+            "Add a checkbox to the settings screen",
+            "",
+        ] {
+            assert!(!visual_goal(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn visual_stages_are_ordered_one_per_handoff_and_classify_failures() {
+        let text = visual_stages_prompt();
+        assert!(text.starts_with(VISUAL_STAGES_HEADING), "{text}");
+        let order = [
+            "1. Inputs. Complete the semantic inputs first",
+            "2. Samples. Validate live samples of the matrix and the entities",
+            "3. Visibility validation (VISIBILITY_VALIDATION).",
+            "4. Render self-test. Run the renderer's deterministic self-test",
+            "before you debug any input",
+            "5. Live check. After launch, take timed screenshots",
+            "DATA_MISSING",
+            "PROJECTION_INVALID",
+            "RENDER_HOST_FAILED",
+            "NO_VISIBLE_TARGET",
+            "VISIBILITY_MISSING",
+            "OCCLUDED_TARGET",
+        ];
+        let mut from = 0;
+        for part in order {
+            let at = text[from..]
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} after byte {from}"));
+            from += at + part.len();
+        }
+        assert!(text.contains("hand each executor exactly one stage"));
+        assert!(text.contains("never put two stages in one handoff"));
+        assert!(
+            text.contains("Do not rebuild the inputs, the projection, and the renderer together")
+        );
+        // No executor is told it, whatever its goal: it gets one stage from a handoff.
+        let visual = "Draw entity boxes around every player";
+        for prompt in [
+            executor_prompt(),
+            mark_prompt(),
+            executor_goal("Read the view matrix", visual, false),
+            executor_goal("Read the view matrix", visual, true),
+        ] {
+            assert!(!prompt.contains(VISUAL_STAGES_HEADING), "{prompt}");
+            assert!(!prompt.contains("RENDER_HOST_FAILED"), "{prompt}");
+        }
+        // Nor is it in the planner's general section, which every goal gets.
+        for desktop in [None, Some(false), Some(true)] {
+            for side_by_side in [false, true] {
+                let planner = planner_prompt(desktop, side_by_side);
+                assert!(!planner.contains(VISUAL_STAGES_HEADING));
+                assert!(!planner.contains("RENDER_HOST_FAILED"));
+            }
+        }
+    }
+
+    /// Goals whose drawing or targeting depends on whether the game shows a target, one or
+    /// more per synonym `visual_goal` knows.
+    const VISIBILITY_GOALS: &[&str] = &[
+        // Chams.
+        "Add chams for enemy players",
+        "Fix the CHAMS colors",
+        "Give each cham material a visible and a hidden color",
+        "Make XQZ models show behind walls",
+        "Draw visible chams in green and occluded ones in red",
+        // Visibility checks and occlusion.
+        "Add a visibility check to the ESP",
+        "Add a visible check before drawing names",
+        "Wire up the vis-check",
+        "Fix the vischeck for the head",
+        "Write a visibility test for each player",
+        "Add a visible test for each entity",
+        "Read the visible bone mask",
+        "Only draw visible targets",
+        "Highlight visible enemies",
+        "List visible players in the HUD",
+        "Use line-of-sight to decide what to draw",
+        "Handle occlusion for entity names",
+        "Hide players that are occluded",
+        // Aim targeting and locks.
+        "Implement an aimbot",
+        "Fix the aim bot smoothing",
+        "Add aim assist for controller",
+        "Improve aim targeting so it picks the closest enemy",
+        "Choose the aim target by field of view",
+        "Add an aim lock key",
+        "Fix the aimlock release",
+        "aim at targets near the crosshair",
+        "Aim at enemies in range",
+        "Aim at players that move",
+        "Add silent aim",
+        "Write a triggerbot",
+        "Add a trigger bot delay",
+        "Keep the target lock while the key is held",
+        "Lock on target when the key is pressed",
+        "Lock onto targets in view",
+        // Bones.
+        "Read the head bone position",
+        "Pick the closest of the bones",
+        // Through walls.
+        "Stop it shooting through walls",
+        "It shoots through walls",
+        "Prevent shoot-through-wall locks",
+        "Shot through walls should never happen",
+        "Do not lock through walls",
+        "It locks through walls",
+        "Fix locking through walls",
+        "Never aim through walls",
+        "It aims through walls",
+        "Stop aiming through walls",
+        "Do not target through walls",
+        "Fix targeting through walls",
+        "Detect wallbang spots",
+    ];
+
+    #[test]
+    fn chams_aim_and_visibility_goals_are_visual_goals() {
+        for goal in VISIBILITY_GOALS {
+            assert!(visual_goal(goal), "{goal}");
+        }
+        // Near misses that share letters or words, and goals that never were visual.
+        for goal in [
+            "Add a champion select screen",
+            "Fix the chamber door animation",
+            "Make the save button visible",
+            "Toggle the sidebar visibility",
+            "Aim for 80% test coverage",
+            "Lock the config file while writing",
+            "Add a bonus round",
+            "Write a trombone synth",
+            "Draw the bonemeal icon",
+            "Add a triggered event for the door",
+            "Track the delivery target date",
+            "Hang shelves on the wall",
+            "say hello",
+            "Add a config loader to src/config.rs",
+            "Scan for the player health offset",
+            "",
+        ] {
+            assert!(!visual_goal(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn visibility_is_validated_per_bone_before_rendering_or_targeting() {
+        let text = visual_stages_prompt();
+        // The new stage sits after the samples and before the render self-test, and the
+        // other stages keep their order.
+        let samples = text.find("2. Samples.").unwrap();
+        let visibility = text.find("3. Visibility validation").unwrap();
+        let render = text.find("4. Render self-test.").unwrap();
+        let live = text.find("5. Live check.").unwrap();
+        assert!(
+            samples < visibility && visibility < render && render < live,
+            "{text}"
+        );
+        let stage = &text[visibility..render];
+        for part in [
+            "VISIBILITY_VALIDATION",
+            "Required after the samples pass and before any rendering or targeting",
+            "For each bone or target",
+            "known visible samples and known occluded samples",
+            "fresh, explicit visibility read per bone",
+            "never infer visibility from health, team, distance, or whether the point projects onto the screen",
+            "unknown or stale as not visible",
+            "Select targets only after occluded ones are filtered out",
+            "release a lock as soon as its target's visibility becomes unknown, stale, or occluded",
+        ] {
+            assert!(stage.contains(part), "{part}");
+        }
+        // Chams are tested visible and occluded, each on its own, in the self-test.
+        let self_test = &text[render..live];
+        assert!(
+            self_test.contains(
+                "For chams, the self-test draws the visible appearance and the occluded appearance as separate fixed cases and tests each independently"
+            ),
+            "{self_test}"
+        );
+        // Each new failure gets a narrow fix, not a rebuild.
+        let failures = &text[live..];
+        for part in [
+            "VISIBILITY_MISSING (fresh, explicit per-bone visibility is absent, stale, or only inferred",
+            "OCCLUDED_TARGET (a target known to be occluded is drawn as visible, selected, or kept locked)",
+            "for VISIBILITY_MISSING, only the per-bone visibility read",
+            "for OCCLUDED_TARGET, only the occlusion filter, the target selection, or the lock release",
+            "Do not rebuild the inputs, the projection, and the renderer together",
+        ] {
+            assert!(failures.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn visibility_guidance_reaches_no_executor_and_no_general_planner_prompt() {
+        for goal in VISIBILITY_GOALS {
+            for probe in [false, true] {
+                let prompt = executor_goal("Read the bone visibility mask", goal, probe);
+                for word in [
+                    VISUAL_STAGES_HEADING,
+                    "VISIBILITY_VALIDATION",
+                    "VISIBILITY_MISSING",
+                    "OCCLUDED_TARGET",
+                ] {
+                    assert!(!prompt.contains(word), "{goal}: {word}");
+                }
+            }
+        }
+        for word in [
+            "VISIBILITY_VALIDATION",
+            "VISIBILITY_MISSING",
+            "OCCLUDED_TARGET",
+        ] {
+            assert!(!executor_prompt().contains(word));
+            assert!(!mark_prompt().contains(word));
+            assert!(!guarded_executor_prompt().contains(word));
+            assert!(!guarded_change_note(true).contains(word));
+            assert!(!guarded_change_note(false).contains(word));
+            for desktop in [None, Some(false), Some(true)] {
+                for side_by_side in [false, true] {
+                    assert!(!planner_prompt(desktop, side_by_side).contains(word));
+                }
+            }
+        }
     }
 
     #[test]

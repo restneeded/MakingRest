@@ -1,4 +1,4 @@
-//! `makingrest-wb build --spec cheat.toml`
+//! `makingrest-wb build --spec cheat.toml` and `makingrest-wb build --self-test`
 
 pub mod manifest;
 pub mod menu;
@@ -17,9 +17,14 @@ use std::process::ExitCode;
 #[derive(Args)]
 pub struct BuildArgs {
     /// The build spec (cheat.toml).
-    #[arg(long)]
-    pub spec: PathBuf,
-    /// Output directory (default: `<spec dir>/build`).
+    #[arg(long, required_unless_present = "self_test")]
+    pub spec: Option<PathBuf>,
+    /// Build the overlay's self-test instead of a spec. It draws a fixed scene and needs no
+    /// game. Start it with `launch --self-test`.
+    #[arg(long, conflicts_with = "spec")]
+    pub self_test: bool,
+    /// Output directory (default: `<spec dir>/build`, or `overlay-self-test` in the workbench
+    /// folder for the self-test).
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Accepted for compatibility; output is always JSON.
@@ -49,33 +54,64 @@ pub struct BuildSpec {
     /// `<workbench_dir>/menu.json` is used if the run pinned one.
     #[serde(alias = "menu_template")]
     pub menu: Option<String>,
+    /// Builds without any menu, even one the run pinned. Not a spec field.
+    #[serde(skip)]
+    pub no_menu: bool,
     pub target_memprocfs_root: Option<String>,
     pub compile_flags: Vec<String>,
     pub link_flags: Vec<String>,
 }
 
 pub fn run(args: BuildArgs) -> Result<ExitCode, TypedFailure> {
-    let spec_text = std::fs::read_to_string(&args.spec).map_err(|e| {
+    let Some(path) = args.spec else {
+        return build_self_test(&args.out.unwrap_or_else(self_test_dir));
+    };
+    let spec_text = std::fs::read_to_string(&path).map_err(|e| {
         TypedFailure::new(
             "BuildSpecInvalid",
-            format!("could not read build spec {}: {e}", args.spec.display()),
+            format!("could not read build spec {}: {e}", path.display()),
             "pass --spec <cheat.toml>",
         )
     })?;
     let spec: BuildSpec = toml::from_str(&spec_text).map_err(|e| {
         TypedFailure::new(
             "BuildSpecInvalid",
-            format!("{} is not a valid build spec: {e}", args.spec.display()),
+            format!("{} is not a valid build spec: {e}", path.display()),
             "see payload/templates/*/cheat.toml for the fields",
         )
     })?;
-    let spec_dir = args
-        .spec
+    let spec_dir = path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let out_dir = args.out.clone().unwrap_or_else(|| spec_dir.join("build"));
-    build(spec, &args.spec, &spec_dir, &out_dir)
+    let out_dir = args.out.unwrap_or_else(|| spec_dir.join("build"));
+    build(spec, &path, &spec_dir, &out_dir)
+}
+
+/// Where `build --self-test` writes by default, and where `launch --self-test` looks.
+pub fn self_test_dir() -> PathBuf {
+    common::workbench_dir().join("overlay-self-test")
+}
+
+fn build_self_test(out_dir: &Path) -> Result<ExitCode, TypedFailure> {
+    let payload_dir = toolchain::resolve()?.payload_dir;
+    let source = templates::overlay_self_test(payload_dir.as_deref()).ok_or_else(|| {
+        TypedFailure::new(
+            "BuildToolMissing",
+            "the payload has no templates/overlay-d3d11/self_test.cpp",
+            "reinstall MakingRest, or set MAKINGREST_ROOT for a development build",
+        )
+    })?;
+    let spec = BuildSpec {
+        mode: "external".into(),
+        sources: vec![source.to_string_lossy().into_owned()],
+        defines: vec!["WIN32_LEAN_AND_MEAN".into()],
+        output: Some("overlay-self-test.exe".into()),
+        overlay: true,
+        no_menu: true,
+        ..BuildSpec::default()
+    };
+    build(spec, &source, out_dir, out_dir)
 }
 
 /// The menu template the run pinned into its workbench folder, if it has one.
@@ -120,7 +156,9 @@ pub fn build(
         _ => "cheat.dll".into(),
     });
     let out_path = out_dir.join(&output_name);
-    let menu_source = if let Some(rel) = spec
+    let menu_source = if spec.no_menu {
+        None
+    } else if let Some(rel) = spec
         .menu
         .as_deref()
         .map(str::trim)
@@ -163,11 +201,14 @@ pub fn build(
     };
     let effective_overlay = spec.overlay || menu_artifact.is_some();
     let mut sources = resolve_sources(&spec.sources, spec_dir)?;
+    // A staged template source still includes the headers beside it in the template.
+    let mut template_include = None;
     if sources.is_empty()
         && let Some(staged) =
             templates::stage_template_source(template.as_deref(), "main.cpp", out_dir)
     {
         sources.push(staged);
+        template_include = template.clone();
     }
     if sources.is_empty() {
         return Err(TypedFailure::new(
@@ -179,6 +220,11 @@ pub fn build(
     let mut includes = resolve_includes(&spec.includes, spec_dir)?;
     if menu_artifact.is_some() && !includes.iter().any(|include| include == out_dir) {
         includes.push(out_dir.to_path_buf());
+    }
+    if let Some(dir) = template_include
+        && !includes.contains(&dir)
+    {
+        includes.push(dir);
     }
     let mut commands = Vec::new();
     let mut artifacts = Vec::new();

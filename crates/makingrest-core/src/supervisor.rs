@@ -2701,6 +2701,13 @@ impl<'a> Supervisor<'a> {
             stable_prompt,
         );
         let mut base_prompt = stable.text.to_string();
+        // A goal that draws on the game's view has its planner stage the work. It depends on
+        // the goal, so it stays out of the stable text, and comes before the guarded
+        // section so that one can still be taken off the end.
+        if planner && delegate::visual_goal(&contract.goal) {
+            base_prompt.push_str("\n\n");
+            base_prompt.push_str(delegate::visual_stages_prompt());
+        }
         // Last, so a change of executor during the run can add it or take it off again.
         if services
             .executor
@@ -11115,6 +11122,133 @@ mod tests {
             let plain = prompt(false, asks_planner, false);
             assert_eq!(prompt(false, asks_planner, true), plain);
             assert!(!plain.contains("may decline work"));
+        }
+    }
+
+    #[test]
+    fn a_visual_goal_stages_only_the_planners_prompt() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let visual = "Draw entity boxes and a skeleton display over every enemy";
+        let mut prompt = |goal: &str, planner: bool, asks_planner: bool, guarded: bool| {
+            let mut setup = Setup::new(&dir);
+            setup.goal = goal.into();
+            setup.planner = planner;
+            setup.launcher = planner;
+            setup.asks_planner = asks_planner;
+            setup.guarded = guarded;
+            setup.prompt(&mut h).0
+        };
+        let stages = delegate::visual_stages_prompt();
+        // A planner's prompt gains exactly the stages, before the guarded section.
+        let plain = prompt("say hello", true, false, false);
+        assert!(!plain.contains(delegate::VISUAL_STAGES_HEADING));
+        assert_eq!(
+            prompt(visual, true, false, false),
+            format!("{plain}\n\n{stages}")
+        );
+        assert_eq!(
+            prompt(visual, true, false, true),
+            format!(
+                "{plain}\n\n{stages}\n\n{}",
+                delegate::guarded_executor_prompt()
+            )
+        );
+        // A goal that draws nothing leaves the planner's prompt as it was.
+        assert_eq!(
+            prompt("Add a config loader to src/config.rs", true, false, false),
+            plain
+        );
+        assert_eq!(
+            prompt("say hello", true, false, true),
+            format!("{plain}\n\n{}", delegate::guarded_executor_prompt())
+        );
+        // An executor, or a run without a planner, is told nothing of it.
+        for asks_planner in [true, false] {
+            for guarded in [true, false] {
+                let executor = prompt(visual, false, asks_planner, guarded);
+                assert_eq!(executor, prompt("say hello", false, asks_planner, guarded));
+                assert!(!executor.contains(delegate::VISUAL_STAGES_HEADING));
+                assert!(!executor.contains("RENDER_HOST_FAILED"));
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_executor_keeps_a_visual_goals_stages() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut setup = Setup::new(&dir);
+        setup.planner = true;
+        setup.goal = "Show off-screen indicators for enemies".into();
+        setup.with(&mut h, |sup| {
+            let plain = sup.system.text();
+            assert!(plain.ends_with(delegate::visual_stages_prompt()));
+            sup.brief_for_executor(true);
+            assert_eq!(sup.system.text(), format!("{plain}{}", guarded_section()));
+            sup.brief_for_executor(false);
+            assert_eq!(sup.system.text(), plain);
+        });
+    }
+
+    #[test]
+    fn chams_aim_and_visibility_goals_stage_the_planner_in_every_mode() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let goals = [
+            "Add chams for enemy players",
+            "Implement an aimbot with an aim lock key",
+            "Improve aim targeting so it picks the closest enemy",
+            "Add a visibility check to the ESP",
+            "Fix the vis-check for the head bone",
+            "Hide players that are occluded",
+            "Stop it locking through walls",
+        ];
+        let stages = delegate::visual_stages_prompt();
+        let guarded = delegate::guarded_executor_prompt();
+        // No screen, a screen with control, and a screen without.
+        let screens: [Option<fn(&mut DesktopSettings)>; 3] =
+            [None, Some(|_| {}), Some(|d| d.scope.allow_control = false)];
+        for screen in screens {
+            for (planner, side_by_side, asks_planner) in [
+                (true, false, false),
+                (true, true, false),
+                (false, false, false),
+                (false, false, true),
+            ] {
+                for is_guarded in [false, true] {
+                    let mut prompt = |goal: &str| {
+                        let mut setup = Setup::new(&dir);
+                        setup.goal = goal.into();
+                        setup.planner = planner;
+                        setup.launcher = side_by_side;
+                        setup.asks_planner = asks_planner;
+                        setup.guarded = is_guarded;
+                        setup.desktop = screen.map(|change| desktop_of(&dir, change));
+                        setup.prompt(&mut h).0
+                    };
+                    let plain = prompt("say hello");
+                    assert!(!plain.contains("VISIBILITY_VALIDATION"));
+                    for goal in goals {
+                        let text = prompt(goal);
+                        if !planner {
+                            // An executor, or a run without a planner, is told nothing of it.
+                            assert_eq!(text, plain, "{goal}");
+                        } else if is_guarded {
+                            let unguarded = plain
+                                .strip_suffix(&format!("\n\n{guarded}"))
+                                .unwrap_or_else(|| panic!("{plain}"));
+                            assert_eq!(
+                                text,
+                                format!("{unguarded}\n\n{stages}\n\n{guarded}"),
+                                "{goal}"
+                            );
+                        } else {
+                            assert_eq!(text, format!("{plain}\n\n{stages}"), "{goal}");
+                        }
+                    }
+                }
+            }
         }
     }
 

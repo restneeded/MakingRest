@@ -1,5 +1,6 @@
-// A stand-in for the parts of ImGui 1.93.1 that figure.hpp uses. It records calls instead of
-// drawing. The signatures match the real header, including thickness before flags in AddRect.
+// A stand-in for the parts of ImGui 1.93.1 that the overlay's drawing helpers use. It records calls
+// instead of drawing. The signatures match the real header, including thickness before flags in
+// AddRect.
 #pragma once
 
 #include <cstring>

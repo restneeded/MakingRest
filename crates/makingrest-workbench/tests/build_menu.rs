@@ -368,6 +368,144 @@ fn overlay_builds_compile_the_host_and_both_backends() {
     }
 }
 
+const SELF_TEST_SOURCE: &str = "templates/overlay-d3d11/self_test.cpp";
+
+/// Runs the workbench with a fake payload that has the overlay's self-test.
+fn run_self_test_command(env: &Env, args: &[&str]) -> Output {
+    let root = fake_overlay_payload(env);
+    std::fs::write(root.join("payload").join(SELF_TEST_SOURCE), b"").unwrap();
+    env.command(args)
+        .env("MAKINGREST_ROOT", &root)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn build_self_test_compiles_the_overlay_without_a_spec_or_menu() {
+    let env = Env::new();
+    // A menu the run pinned must not end up in the self-test.
+    std::fs::copy(fixture_template(), env.workbench.join("menu.json")).unwrap();
+
+    let built = json(&run_self_test_command(&env, &["build", "--self-test"]));
+    let args = compiler_args(&built);
+    assert_eq!(built["mode"], "external");
+    assert_eq!(built["menu"], Value::Null);
+    assert_eq!(count_ending(&args, SELF_TEST_SOURCE), 1, "{args:?}");
+    for source in OVERLAY_SOURCES {
+        assert_eq!(count_ending(&args, source), 1, "{source}: {args:?}");
+    }
+    assert!(includes(&args, "payload/templates/overlay-d3d11"));
+    assert!(args.contains(&"-DMAKINGREST_OVERLAY".to_string()));
+    assert!(!args.contains(&"-DMAKINGREST_MENU".to_string()));
+    let out = env.workbench.join("overlay-self-test");
+    for file in ["overlay-self-test.exe", "build-manifest.json"] {
+        assert!(out.join(file).is_file(), "{file}");
+    }
+
+    let picked = env.dir.path().join("picked");
+    let picked_arg = picked.to_str().unwrap();
+    json(&run_self_test_command(
+        &env,
+        &["build", "--self-test", "--out", picked_arg],
+    ));
+    assert!(picked.join("overlay-self-test.exe").is_file());
+}
+
+#[test]
+fn ordinary_overlay_builds_leave_the_self_test_out() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, true);
+    let out = dir.join("build");
+    let args = [
+        "build",
+        "--spec",
+        spec.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let args = compiler_args(&json(&run_self_test_command(&env, &args)));
+    assert!(args.contains(&"-DMAKINGREST_OVERLAY".to_string()));
+    assert_eq!(count_ending(&args, "self_test.cpp"), 0, "{args:?}");
+}
+
+#[test]
+fn self_test_arguments_are_checked() {
+    let env = Env::new();
+    for args in [
+        &["build", "--self-test", "--spec", "cheat.toml"][..],
+        &["launch", "--self-test", "--exe", "cheat.exe"],
+        &["launch", "--self-test", "--spec", "cheat.toml"],
+        &["launch", "--self-test", "--manifest", "build-manifest.json"],
+    ] {
+        let out = env.command(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
+        envelope_check::assert_error(&failure);
+        assert_eq!(failure["code"], "InvalidArgument", "{args:?}");
+    }
+
+    // A payload without the source, and a launch before any build.
+    let root = fake_overlay_payload(&env);
+    for (args, code) in [
+        (["build", "--self-test"], "BuildToolMissing"),
+        (["launch", "--self-test"], "BuildManifestMissing"),
+    ] {
+        let mut command = env.command(&args);
+        let out = command.env("MAKINGREST_ROOT", &root).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
+        envelope_check::assert_error(&failure);
+        assert_eq!(failure["code"], code, "{args:?}");
+    }
+}
+
+/// The fake compiler's output is a copy of `where.exe`, so this starts nothing visible.
+#[cfg(windows)]
+#[test]
+fn launch_self_test_starts_the_build_and_passes_its_arguments() {
+    let env = Env::new();
+    json(&run_self_test_command(&env, &["build", "--self-test"]));
+    let exe = env
+        .workbench
+        .join("overlay-self-test/overlay-self-test.exe");
+    let launched = |args: &[&str]| {
+        let launched = json(&env.command(args).output().unwrap());
+        assert_eq!(launched["ok"], true);
+        assert_eq!(launched["remote"], false);
+        assert!(launched["pid"].as_u64().unwrap() > 0);
+        assert_eq!(PathBuf::from(launched["exe"].as_str().unwrap()), exe);
+        launched["args"].clone()
+    };
+    assert_eq!(launched(&["launch", "--self-test"]), serde_json::json!([]));
+    assert_eq!(
+        launched(&["launch", "--self-test", "--args", "--seconds", "3"]),
+        serde_json::json!(["--seconds", "3"])
+    );
+}
+
+/// A program that kept `launch`'s output open would hold up whoever reads it, and a screenshot
+/// could then only be taken after the self-test had closed.
+#[cfg(windows)]
+#[test]
+fn launch_returns_while_the_program_is_still_running() {
+    let env = Env::new();
+    let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe");
+    let started = std::time::Instant::now();
+    let launched = json(
+        &env.command(&["launch", "--exe", ping.to_str().unwrap()])
+            .args(["--args", "-n", "30", "127.0.0.1"])
+            .output()
+            .unwrap(),
+    );
+    let took = started.elapsed();
+    let killed = Command::new("taskkill")
+        .args(["/F", "/PID", &launched["pid"].to_string()])
+        .output()
+        .unwrap();
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    assert!(killed.status.success(), "ping had already ended");
+}
+
 /// Writes `template` to a file and returns its path.
 fn template_file(env: &Env, name: &str, template: &Value) -> String {
     let path = env.dir.path().join(name);
@@ -616,11 +754,14 @@ mod live {
     }
 
     fn run_overlay(exe: &Path, max_frames: &str) -> ExitStatus {
-        let mut child = Command::new(exe)
-            .env("MAKINGREST_OVERLAY_MAX_FRAMES", max_frames)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+        run_until_exit(
+            exe,
+            Command::new(exe).env("MAKINGREST_OVERLAY_MAX_FRAMES", max_frames),
+        )
+    }
+
+    fn run_until_exit(exe: &Path, command: &mut Command) -> ExitStatus {
+        let mut child = command.stdin(Stdio::null()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -657,6 +798,39 @@ mod live {
         let out = build_scaffold(&env, "external", None);
         let status = run_overlay(&out.join("cheat.exe"), "5");
         assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang, sysroot, and ImGui"]
+    fn overlay_self_test_draws_for_the_time_it_is_given() {
+        let env = Env::new();
+        let mut command = env.command(&["build", "--self-test"]);
+        use_staged_toolchain(&env, &mut command);
+        json(&command.output().unwrap());
+        let exe = env
+            .workbench
+            .join("overlay-self-test/overlay-self-test.exe");
+        let run = |args: &[&str]| {
+            let mut command = Command::new(&exe);
+            command
+                .args(args)
+                .env_remove("MAKINGREST_OVERLAY_MAX_FRAMES");
+            run_until_exit(&exe, &mut command).code()
+        };
+
+        let started = Instant::now();
+        assert_eq!(run(&["--seconds", "2"]), Some(0));
+        assert!(started.elapsed() >= Duration::from_secs(2));
+
+        for args in [
+            &["--seconds"][..],
+            &["--seconds", "0"],
+            &["--seconds", "601"],
+            &["--seconds", "2x"],
+            &["--frames", "2"],
+        ] {
+            assert_eq!(run(args), Some(2), "{args:?}");
+        }
     }
 
     #[test]
@@ -910,6 +1084,84 @@ mod live {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Compiles visibility_probe.cpp, which includes this checkout's visibility.hpp by relative
+    /// path, and runs it. It opens no window.
+    #[test]
+    #[ignore = "needs the staged clang and sysroot"]
+    fn visibility_helpers_work_when_compiled() {
+        let env = Env::new();
+        let staged = staged_payload();
+        let sysroot = staged.join("sysroot/win-x64");
+        let exe = env.dir.path().join("visibility_probe.exe");
+        let mut compile = Command::new(staged.join("toolchains/llvm/bin/clang++.exe"));
+        compile
+            .args(["--target=x86_64-pc-windows-msvc", "-std=c++17", "-O2"])
+            .args(["-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-isystem"])
+            .arg(sysroot.join("include"))
+            .arg("-L")
+            .arg(sysroot.join("lib"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/visibility_probe.cpp"))
+            .arg("-o")
+            .arg(&exe);
+        for mut step in [compile, Command::new(&exe)] {
+            let output = step.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{:?}\n{stdout}{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{stdout}");
+        }
+    }
+
+    /// Compiles entity_snapshot_probe.cpp on its own, then with the overlay helpers and the
+    /// recording ImGui stub, and runs both. It reads fake memory and opens no window.
+    #[test]
+    #[ignore = "needs the staged clang and sysroot"]
+    fn entity_snapshots_work_when_compiled() {
+        let env = Env::new();
+        let staged = staged_payload();
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        let sysroot = staged.join("sysroot/win-x64");
+        let templates = repo().join("payload/templates");
+        for overlay in [false, true] {
+            let exe = env.dir.path().join(format!("snapshot_probe_{overlay}.exe"));
+            let mut command = Command::new(staged.join("toolchains/llvm/bin/clang++.exe"));
+            command
+                .args(["--target=x86_64-pc-windows-msvc", "-std=c++17", "-O2"])
+                .args(["-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-isystem"])
+                .arg(sysroot.join("include"))
+                .arg("-L")
+                .arg(sysroot.join("lib"))
+                .arg("-I")
+                .arg(templates.join("external"));
+            if overlay {
+                command
+                    .arg("-DMAKINGREST_OVERLAY")
+                    .arg("-I")
+                    .arg(templates.join("overlay-d3d11"))
+                    .arg("-I")
+                    .arg(support.join("imgui_stub"));
+            }
+            command
+                .arg(support.join("entity_snapshot_probe.cpp"))
+                .arg("-o")
+                .arg(&exe);
+            for mut step in [command, Command::new(&exe)] {
+                let output = step.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "overlay: {overlay}, {:?}\n{}{}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     }
 
     #[test]

@@ -686,6 +686,7 @@ impl AgentServer {
             cert_fp: self.config.identity.fingerprint.clone(),
             capabilities: vec![
                 "screen".into(),
+                CAP_RECORD.into(),
                 "windows".into(),
                 "ui_tree".into(),
                 "input".into(),
@@ -943,19 +944,49 @@ impl AgentServer {
                 // captures to tell whether the screen has settled, so each one is a real
                 // look rather than a frame kept from the last request.
                 let capture = self.desktop.capture_fresh(&target).map_err(desktop_err)?;
-                let png = capture.frame.to_png().map_err(|e| {
-                    TypedFailure::new(
-                        "CaptureEncodeFailed",
-                        format!("could not encode the captured frame: {e}"),
-                        "check the agent's desktop session",
-                    )
-                })?;
-                let wire = WireCapture {
-                    png: base64::engine::general_purpose::STANDARD.encode(png),
-                    area: capture.area,
-                    method: capture.method,
-                };
-                serde_json::to_value(wire).map_err(|e| {
+                serde_json::to_value(wire_capture(capture)?).map_err(|e| {
+                    TypedFailure::new("AgentEncodeFailed", e.to_string(), "report this as a bug")
+                })
+            }
+            Op::Record { target, due_ms } => {
+                if due_ms.is_empty()
+                    || due_ms.len() > MAX_RECORD_FRAMES
+                    || !due_ms.is_sorted()
+                    || due_ms.last().is_some_and(|ms| *ms > MAX_RECORD_MS)
+                {
+                    return Err(TypedFailure::new(
+                        "BadRecording",
+                        format!(
+                            "a recording takes 1 to {MAX_RECORD_FRAMES} times in ascending order, none past {MAX_RECORD_MS} ms"
+                        ),
+                        "ask for fewer frames or a shorter recording",
+                    ));
+                }
+                let target: CaptureTarget = (&target).into();
+                let due: Vec<Duration> = due_ms.into_iter().map(Duration::from_millis).collect();
+                // The harness stops a recording by hanging up, which costs the agent no
+                // more than the rest of these few frames.
+                let taken = makingrest_control::record_frames(
+                    self.desktop.as_mut(),
+                    &target,
+                    &due,
+                    &makingrest_control::StopSignal::default(),
+                )
+                .map_err(desktop_err)?;
+                // Encoding is slow, so it waits until the last frame is in.
+                let mut frames = Vec::with_capacity(taken.len());
+                let mut size = 0;
+                for t in taken {
+                    let frame = WireTimedCapture {
+                        capture: wire_capture(t.capture)?,
+                        at_ms: t.at.as_millis() as u64,
+                        windows: t.windows,
+                    };
+                    size += frame.capture.png.len();
+                    check_recording_size(size)?;
+                    frames.push(frame);
+                }
+                serde_json::to_value(frames).map_err(|e| {
                     TypedFailure::new("AgentEncodeFailed", e.to_string(), "report this as a bug")
                 })
             }
@@ -1095,6 +1126,35 @@ fn is_close_error(e: &std::io::Error) -> bool {
     )
 }
 
+fn wire_capture(capture: makingrest_control::Capture) -> WbResult<WireCapture> {
+    let png = capture.frame.to_png().map_err(|e| {
+        TypedFailure::new(
+            "CaptureEncodeFailed",
+            format!("could not encode the captured frame: {e}"),
+            "check the agent's desktop session",
+        )
+    })?;
+    Ok(WireCapture {
+        png: base64::engine::general_purpose::STANDARD.encode(png),
+        area: capture.area,
+        method: capture.method,
+    })
+}
+
+/// Refuses a recording whose encoded frames add up to more than one reply may hold, with
+/// room left for the window lists. A reply over the limit would only drop the connection,
+/// which tells the harness nothing.
+fn check_recording_size(encoded: usize) -> WbResult<()> {
+    if encoded <= framing::MAX_FRAME_BYTES - 1024 * 1024 {
+        return Ok(());
+    }
+    Err(TypedFailure::new(
+        "RecordingTooLarge",
+        "the recorded frames are too large for one reply",
+        "capture the frames one by one, or record a smaller window",
+    ))
+}
+
 fn desktop_err(e: makingrest_control::ControlError) -> TypedFailure {
     use makingrest_control::ControlError;
     match e {
@@ -1190,5 +1250,17 @@ fn kill_pid(pid: u32) -> WbResult<()> {
             "kill is built for Windows",
             "stop the process manually",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_too_large_for_one_reply_is_refused_by_name() {
+        assert!(check_recording_size(framing::MAX_FRAME_BYTES / 2).is_ok());
+        let refused = check_recording_size(framing::MAX_FRAME_BYTES).unwrap_err();
+        assert_eq!(refused.code, "RecordingTooLarge");
     }
 }

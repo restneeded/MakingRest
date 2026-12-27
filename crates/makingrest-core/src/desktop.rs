@@ -641,6 +641,18 @@ struct Spent {
     settling: Duration,
 }
 
+/// The frames `record_screen` took, shrunk to fit its picture.
+struct Recorded {
+    frames: Vec<Frame>,
+    /// When each was taken, in milliseconds from the start.
+    times: Vec<u64>,
+    /// Of the last frame at full size.
+    hash: String,
+    /// The last capture, without its frame.
+    capture: Capture,
+    window: Option<WindowInfo>,
+}
+
 pub struct DesktopSession {
     guard: Guard,
     settings: DesktopSettings,
@@ -893,7 +905,11 @@ impl DesktopSession {
         }
         if self.paired() {
             let installed = self.guard.installed_target();
-            text.push_str(&paired_prompt(self.allow_control(), installed.as_ref()));
+            text.push_str(&paired_prompt(
+                self.allow_control(),
+                self.images,
+                installed.as_ref(),
+            ));
         }
         text
     }
@@ -1289,29 +1305,20 @@ impl DesktopSession {
     /// `record_screen`: four timed frames of one window in one picture. The last
     /// screenshot stays the one that clicks, zooms, and waits for a region refer to.
     fn record_tool(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
-        let mut which = Which::of(args)?;
-        let (max_w, max_h) = self.settings.max_image;
-        let (cell_w, cell_h) = ((max_w / 2).max(1), (max_h / 2).max(1));
-        let started = Instant::now();
-        let mut frames = Vec::new();
-        let mut times = Vec::new();
-        let mut last = None;
-        for number in 0..RECORD_FRAMES {
-            std::thread::sleep((RECORD_EVERY * number).saturating_sub(started.elapsed()));
-            times.push(started.elapsed().as_millis() as u64);
-            let (mut capture, window) = self.capture_of(&which, true)?;
-            // The rest are of the same window, even when another comes to the front.
-            if let Some(w) = &window {
-                which = Which::Id(w.id);
-            }
-            let frame = std::mem::take(&mut capture.frame);
-            if number + 1 == RECORD_FRAMES {
-                last = Some((frame.screen_hash(), capture, window));
-            }
-            frames.push(frame.fit_into(cell_w, cell_h).0);
-        }
-        let (hash, capture, window) =
-            last.ok_or_else(|| ControlError::Failed("no frame was captured".into()))?;
+        let which = Which::of(args)?;
+        // A paired desktop keeps to the times on its own machine, in one exchange. One
+        // that cannot is captured frame by frame, like this machine's own desktop.
+        let recorded = match self.paired().then(|| self.record_there(&which)) {
+            Some(Err(ControlError::Unsupported(_))) | None => self.record_here(which)?,
+            Some(recorded) => recorded?,
+        };
+        let Recorded {
+            frames,
+            times,
+            hash,
+            capture,
+            window,
+        } = recorded;
         let sheet = contact_sheet(&frames);
         let bytes = sheet
             .to_jpeg(SCREENSHOT_QUALITY)
@@ -1353,6 +1360,86 @@ impl DesktopSession {
                 "area": capture.area,
                 "frames_at_ms": times,
             }),
+        })
+    }
+
+    /// The largest a frame may be in the picture `record_screen` makes.
+    fn record_cell(&self) -> (u32, u32) {
+        let (max_w, max_h) = self.settings.max_image;
+        ((max_w / 2).max(1), (max_h / 2).max(1))
+    }
+
+    /// Takes the frames of `record_screen` one by one, timed on this machine.
+    fn record_here(&mut self, mut which: Which) -> Result<Recorded, ControlError> {
+        let (cell_w, cell_h) = self.record_cell();
+        let started = Instant::now();
+        let mut frames = Vec::new();
+        let mut times = Vec::new();
+        let mut last = None;
+        for number in 0..RECORD_FRAMES {
+            std::thread::sleep((RECORD_EVERY * number).saturating_sub(started.elapsed()));
+            times.push(started.elapsed().as_millis() as u64);
+            let (mut capture, window) = self.capture_of(&which, true)?;
+            // The rest are of the same window, even when another comes to the front.
+            if let Some(w) = &window {
+                which = Which::Id(w.id);
+            }
+            let frame = std::mem::take(&mut capture.frame);
+            if number + 1 == RECORD_FRAMES {
+                last = Some((frame.screen_hash(), capture, window));
+            }
+            frames.push(frame.fit_into(cell_w, cell_h).0);
+        }
+        let (hash, capture, window) =
+            last.ok_or_else(|| ControlError::Failed("no frame was captured".into()))?;
+        Ok(Recorded {
+            frames,
+            times,
+            hash,
+            capture,
+            window,
+        })
+    }
+
+    /// Has the desktop's own machine take the frames of `record_screen`, all of the window
+    /// picked before the first one. The times are the ones measured there.
+    fn record_there(&mut self, which: &Which) -> Result<Recorded, ControlError> {
+        let (cell_w, cell_h) = self.record_cell();
+        let picked = if *which == Which::Front && self.guard.scope().full_desktop() {
+            None
+        } else {
+            Some(self.pick(which)?)
+        };
+        let target = picked
+            .as_ref()
+            .map_or(CaptureTarget::Desktop, |w| CaptureTarget::Window(w.id));
+        let due: Vec<Duration> = (0..RECORD_FRAMES).map(|n| RECORD_EVERY * n).collect();
+        let started = Instant::now();
+        let taken = self.guard.record(&target, &due)?;
+        self.spent.captures += RECORD_FRAMES;
+        self.spent.capturing += started.elapsed();
+        let mut frames = Vec::new();
+        let mut times = Vec::new();
+        let mut last = None;
+        let count = taken.len();
+        for (i, mut shot) in taken.into_iter().enumerate() {
+            times.push(shot.at.as_millis() as u64);
+            let frame = std::mem::take(&mut shot.capture.frame);
+            if i + 1 == count {
+                last = Some((frame.screen_hash(), shot));
+            }
+            frames.push(frame.fit_into(cell_w, cell_h).0);
+        }
+        let (hash, shot) =
+            last.ok_or_else(|| ControlError::Failed("no frame was captured".into()))?;
+        // Its title as of the last frame, as when the frames are taken one by one.
+        let window = picked.map(|w| shot.windows.into_iter().find(|n| n.id == w.id).unwrap_or(w));
+        Ok(Recorded {
+            frames,
+            times,
+            hash,
+            capture: shot.capture,
+            window,
         })
     }
 
@@ -3522,7 +3609,7 @@ impl Drop for DesktopSession {
 /// What a model is told when the screen is a paired desktop on another machine: a
 /// program that is not running there yet is started with open_app, not reported as a
 /// blocker.
-fn paired_prompt(control: bool, installed: Option<&InstalledTarget>) -> String {
+fn paired_prompt(control: bool, images: bool, installed: Option<&InstalledTarget>) -> String {
     let mut text = String::from(
         "\nThe screen is a paired desktop on another machine. If the program the task names is not running there, that is not a blocker: first list_windows to see whether its window is open; if it is not, start it with open_app {\"path\": \"...\"}, which copies a program from the working directory to that machine, starts it there, approves its window, and shows it to you. Then use screenshot and ui_tree to find what you need",
     );
@@ -3530,6 +3617,11 @@ fn paired_prompt(control: bool, installed: Option<&InstalledTarget>) -> String {
         ", and click, type_text, press_key, and desktop_batch to use it, with the window_id open_app gave."
     } else {
         "; mouse and keyboard control is off, so you can only look at it."
+    });
+    text.push_str(if images {
+        " Once it runs, read text in its interface with ui_tree, and check what it draws itself, such as a game scene or an overlay, with record_screen: the paired machine times the four frames, so they show motion and flicker truly."
+    } else {
+        " Once it runs, read text in its interface with ui_tree."
     });
     match installed.map(crate::delegate::installed_programs) {
         Some(programs) => text.push_str(&format!(" The game is already installed on the paired machine: open_app with {programs} starts it in place there, without copying anything, and approves its window. Any other program open_app starts must be inside the working directory. Other programs installed on the paired machine cannot be started from here: say so, with what you saw in list_windows, rather than guessing or driving the screen from a script.")),
@@ -4034,25 +4126,152 @@ mod tests {
 
     #[test]
     fn record_screen_leaves_clicks_on_the_last_screenshot() {
-        let (mut s, fake, _dir) = session(true);
-        s.settings.max_image = (200, 150);
-        assert!(s.call("screenshot", &json!({})).ok);
-        let (view, elements) = (s.view, s.elements.len());
-        assert!(s.call("record_screen", &json!({})).ok);
-        assert_eq!(s.view, view);
-        assert_eq!(s.elements.len(), elements);
-        // The screenshot was at half size, so its (50, 60) is 100 and 120 into the window.
-        let click = s.call("click", &json!({"x": 50, "y": 60}));
-        assert!(click.ok, "{}", click.content);
-        let press = fake
-            .actions()
+        for (mut s, fake, _dir) in [session(true), paired_session(true)] {
+            s.settings.max_image = (200, 150);
+            assert!(s.call("screenshot", &json!({})).ok);
+            let (view, elements) = (s.view, s.elements.len());
+            assert!(s.call("record_screen", &json!({})).ok);
+            assert_eq!(fake.recordings(), u32::from(s.paired()));
+            assert_eq!(s.view, view);
+            assert_eq!(s.elements.len(), elements);
+            // The screenshot was at half size, so its (50, 60) is 100 and 120 into the
+            // window.
+            let click = s.call("click", &json!({"x": 50, "y": 60}));
+            assert!(click.ok, "{}", click.content);
+            let press = fake
+                .actions()
+                .into_iter()
+                .find(|a| matches!(a, Action::Click { .. }))
+                .expect("a click reached the desktop");
+            assert!(
+                matches!(press, Action::Click { x: 200, y: 220, .. }),
+                "{press:?}"
+            );
+        }
+    }
+
+    /// The shade in the middle of each of the four frames of a picture of a 400x300 window.
+    fn shades(image: &ScreenImage) -> Vec<u8> {
+        let sheet = Frame::from_image_bytes(&image.bytes).unwrap();
+        assert_eq!((sheet.width, sheet.height), (800, 600));
+        [(200, 150), (600, 150), (200, 450), (600, 450)]
             .into_iter()
-            .find(|a| matches!(a, Action::Click { .. }))
-            .expect("a click reached the desktop");
-        assert!(
-            matches!(press, Action::Click { x: 200, y: 220, .. }),
-            "{press:?}"
+            .map(|(x, y)| sheet.pixel(x, y).unwrap()[0])
+            .collect()
+    }
+
+    #[test]
+    fn record_screen_on_a_paired_desktop_is_one_recording_made_there() {
+        // An agent that cannot record gives the same picture, one capture at a time.
+        for can_record in [true, false] {
+            let (mut s, fake, _dir) = paired_session(false);
+            fake.draw_over(numbered);
+            if !can_record {
+                fake.refuse_recordings();
+            }
+            let reply = s.call("record_screen", &json!({}));
+            assert!(reply.ok, "{}", reply.content);
+            assert_eq!(fake.recordings(), u32::from(can_record));
+            assert_eq!(fake.captures(), 4);
+            assert_eq!(s.spent.captures, 4);
+            let times: Vec<u64> =
+                serde_json::from_value(reply.extra["frames_at_ms"].clone()).unwrap();
+            assert_eq!(times.len(), 4);
+            for (i, at) in times.iter().enumerate() {
+                assert!(*at >= 250 * i as u64, "{times:?}");
+            }
+            for (i, shade) in shades(&reply.image.unwrap()).into_iter().enumerate() {
+                let wanted = (i as u8 + 1) * 40;
+                assert!(shade.abs_diff(wanted) <= 3, "frame {i}: {shade}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paired_recording_stays_on_the_window_it_began_with() {
+        let (mut s, fake, _dir) = paired_session(false);
+        // Another approved window comes to the front halfway.
+        fake.change_later(
+            Duration::from_millis(350),
+            FakeWindow::new(3, "Helper settings", Rect::new(700, 500, 200, 100)),
         );
+        let reply = s.call("record_screen", &json!({}));
+        assert!(reply.ok, "{}", reply.content);
+        assert!(reply.content.contains("window_id 1"), "{}", reply.content);
+        assert_eq!(reply.extra["area"], json!(Rect::new(100, 100, 400, 300)));
+        assert_eq!(shades(&reply.image.unwrap()).len(), 4);
+        // It did come to the front: a new recording is of that one.
+        let next = s.call("record_screen", &json!({}));
+        assert!(next.content.contains("window_id 3"), "{}", next.content);
+    }
+
+    #[test]
+    fn a_paired_recording_keeps_to_approved_windows_and_stops() {
+        let (mut s, fake, _dir) = paired_session(false);
+        let other = s.call("record_screen", &json!({"window_id": 2}));
+        assert!(other.refused(), "{}", other.content);
+        assert_eq!((fake.recordings(), fake.captures()), (0, 0));
+
+        let stop = s.stop_signal().clone();
+        let person = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            stop.request();
+        });
+        let stopped = s.call("record_screen", &json!({}));
+        person.join().unwrap();
+        assert!(stopped.stopped(), "{}", stopped.content);
+        assert!(fake.captures() < 4, "{}", fake.captures());
+    }
+
+    #[test]
+    fn a_paired_recording_without_an_approved_window_fails_as_a_screenshot_does() {
+        let fake = FakeDesktop::new(vec![FakeWindow::new(
+            2,
+            "Mail",
+            Rect::new(600, 100, 400, 300),
+        )])
+        .paired();
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = DesktopSession::new(
+            Box::new(fake.clone()),
+            DesktopSettings::new(Scope {
+                approvals: vec![Approval::Title("helper".into())],
+                ..Default::default()
+            }),
+            StopSignal::new(),
+            dir.path().join("screens"),
+            dir.path(),
+            true,
+        );
+        let shot = s.call("screenshot", &json!({}));
+        let recording = s.call("record_screen", &json!({}));
+        assert!(!recording.ok && recording.image.is_none());
+        assert_eq!(recording.content, shot.content);
+        assert_eq!((fake.recordings(), fake.captures()), (0, 0));
+    }
+
+    #[test]
+    fn a_paired_prompt_says_what_to_look_with_after_a_launch() {
+        let (mut s, _, _dir) = paired_session(true);
+        let after = "with record_screen: the paired machine times the four frames";
+        assert!(s.prompt().contains(after), "{}", s.prompt());
+        // A model without images is not sent to a picture it cannot see.
+        s.set_images(false);
+        assert!(!s.prompt().contains("record_screen"));
+        assert!(
+            s.prompt()
+                .contains("read text in its interface with ui_tree")
+        );
+        let (here, _, _dir) = session(true);
+        assert!(!here.prompt().contains(after));
+        for control in [true, false] {
+            let planner = crate::delegate::paired_planner_prompt(control, None);
+            assert!(
+                planner.contains("ui_tree for text in the program's interface")
+                    && planner.contains("record_screen, with an executor that takes images"),
+                "{planner}"
+            );
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod bind;
 pub mod diff;
 pub mod plan;
 pub mod rank;
+pub mod visual;
 
 use crate::common;
 use clap::{Args, Subcommand};
@@ -42,6 +43,18 @@ pub enum GoalCmd {
     },
     /// Bind a class/field to an address with snapshot/read evidence.
     Bind(bind::BindArgs),
+    /// Bind the roles of the visual data to stored facts, all of them or none.
+    VisualBind(visual::VisualBindArgs),
+    /// Whether this binary's visual data is READY, or the roles that are missing or invalid.
+    /// VISIBILITY_MISSING is for a recipe that lacks only visibility roles.
+    VisualStatus {
+        #[arg(long)]
+        binary: Option<String>,
+        /// What the data is for: overlay, chams, or aim. Chams and aim need the visibility of
+        /// each entity. A recipe that has a role of a later one is always checked for that.
+        #[arg(long, default_value = "overlay")]
+        feature: makingrest_bindb::Feature,
+    },
 }
 
 pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
@@ -145,5 +158,9 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
             Ok(ExitCode::SUCCESS)
         }
         GoalCmd::Bind(args) => bind::run(args, session.as_ref()),
+        GoalCmd::VisualBind(args) => visual::bind(args, session.as_ref()),
+        GoalCmd::VisualStatus { binary, feature } => {
+            visual::status(binary.as_deref(), feature, session.as_ref())
+        }
     }
 }

@@ -39,6 +39,30 @@ impl TlsStream {
         let _ = sock.set_write_timeout(timeout);
     }
 
+    /// Waits up to `timeout` for the peer to send something or hang up, without reading any
+    /// of it. False when nothing came. The caller sets the read timeout again afterwards.
+    pub fn wait_readable(&self, timeout: Duration) -> std::io::Result<bool> {
+        let sock = match self {
+            TlsStream::Client(s) => &s.sock,
+            TlsStream::Server(s) => &s.sock,
+        };
+        sock.set_read_timeout(Some(timeout))?;
+        match sock.peek(&mut [0]) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         let sock = match self {
             TlsStream::Client(s) => &s.sock,

@@ -25,12 +25,16 @@ pub struct CarryReport {
     pub missing: Vec<String>,
     pub stale: Vec<String>,
     pub changed_type: Vec<String>,
+    /// The visual roles that followed their signatures.
+    #[serde(default)]
+    pub visual_roles: Vec<String>,
 }
 
 /// Relocates `signature` facts from `from_binary` into `to_binary` using `scan`, which
 /// returns every match of the signature's (bytes, mask) in the new binary. A unique match
 /// is stored as an inferred carried fact; ambiguous matches are reported and never
-/// guessed. Signatures that no longer match mark the old fact stale.
+/// guessed. Signatures that no longer match mark the old fact stale. The visual roles that
+/// carried signatures locate follow them.
 pub fn carry_from_signatures<F>(
     conn: &mut Connection,
     from_binary: &str,
@@ -174,6 +178,7 @@ where
             }
         }
     }
+    report.visual_roles = crate::visual::carry_roles(conn, from_binary, to_binary, source)?;
     Ok(report)
 }
 

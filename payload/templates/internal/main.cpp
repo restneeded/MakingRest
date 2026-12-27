@@ -8,7 +8,9 @@
 static void on_frame(makingrest_overlay::State& state) {
     (void)state;
     // Read the bound field here. Draw projected figures, links, and off-screen indicators with
-    // figure.hpp, and pick visible/occluded callback colors with mesh_color.hpp.
+    // figure.hpp, and pick visible/occluded callback colors with mesh_color.hpp. Use
+    // visibility.hpp for explicit per-bone visibility, occlusion-first target selection,
+    // target release, and visible/occluded callbacks.
 }
 #endif
 

@@ -1,6 +1,6 @@
 //! `makingrest-wb launch`
 
-use crate::build::manifest::BuildManifest;
+use crate::build::{self, manifest::BuildManifest};
 use crate::common;
 use clap::Args;
 use makingrest_remote::RemoteDesktop;
@@ -20,6 +20,10 @@ pub struct LaunchArgs {
     /// Build manifest path directly.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
+    /// Start the overlay's self-test that `build --self-test` made. It draws a fixed scene for 10
+    /// seconds; `--args --seconds <1-600>` changes that.
+    #[arg(long, conflicts_with_all = ["exe", "spec", "manifest"])]
+    pub self_test: bool,
     /// Arguments passed to the produced cheat.
     #[arg(long, num_args = 0.., allow_hyphen_values = true)]
     pub args: Vec<String>,
@@ -111,6 +115,7 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
     {
         cmd.current_dir(parent);
     }
+    keep_output_from_children();
     let child = cmd.spawn().map_err(|e| {
         TypedFailure::new(
             "LaunchFailed",
@@ -128,11 +133,45 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Stops programs started after this from inheriting this process's output. A launched program
+/// that holds a pipe open would keep whoever reads `launch`'s output waiting until it closes.
+#[cfg(windows)]
+fn keep_output_from_children() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    for handle in [
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: this only changes a flag on a handle this process owns. It fails harmlessly when
+        // there is no such output.
+        unsafe {
+            let _ = SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+        }
+    }
+}
+
+/// Elsewhere the program's own null output takes the place of these.
+#[cfg(not(windows))]
+fn keep_output_from_children() {}
+
 fn resolve_exe(args: &LaunchArgs) -> Result<PathBuf, TypedFailure> {
     if let Some(exe) = &args.exe {
         return Ok(exe.clone());
     }
-    let manifest_path = if let Some(manifest) = &args.manifest {
+    let manifest_path = if args.self_test {
+        let path = BuildManifest::path_in(&build::self_test_dir());
+        if !path.is_file() {
+            return Err(TypedFailure::new(
+                "BuildManifestMissing",
+                format!("the self-test is not built: {} is missing", path.display()),
+                "run `makingrest-wb build --self-test` first, or pass --manifest for one built with --out",
+            ));
+        }
+        path
+    } else if let Some(manifest) = &args.manifest {
         manifest.clone()
     } else if let Some(spec) = &args.spec {
         let spec_dir = spec
@@ -143,7 +182,7 @@ fn resolve_exe(args: &LaunchArgs) -> Result<PathBuf, TypedFailure> {
     } else {
         return Err(TypedFailure::invalid_argument(
             "no launch target was given",
-            "pass --exe <path>, --spec <cheat.toml>, or --manifest <build-manifest.json>",
+            "pass --exe <path>, --spec <cheat.toml>, --manifest <build-manifest.json>, or --self-test",
         ));
     };
     let manifest = BuildManifest::load(&manifest_path)?;

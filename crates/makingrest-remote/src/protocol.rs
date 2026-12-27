@@ -170,6 +170,25 @@ pub struct WireCapture {
     pub method: String,
 }
 
+/// The `Hello` capability of an agent that knows `Op::Record`.
+pub const CAP_RECORD: &str = "record";
+/// The most frames one `Op::Record` may ask for, and how late the last one may be due. The
+/// agent serves nothing else while it records.
+pub const MAX_RECORD_FRAMES: usize = 16;
+pub const MAX_RECORD_MS: u64 = 10_000;
+
+/// One frame of an `Op::Record` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTimedCapture {
+    #[serde(flatten)]
+    pub capture: WireCapture,
+    /// When the agent really took it, counted from the start of the recording.
+    pub at_ms: u64,
+    /// The agent's windows, front to back, right after it, which tell the harness what to
+    /// blank out.
+    pub windows: Vec<WindowInfo>,
+}
+
 /// UI tree limits in wire form (control's TreeLimits is not Serialize).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTreeLimits {
@@ -240,6 +259,12 @@ pub enum Op {
     },
     Capture {
         target: WireCaptureTarget,
+    },
+    /// Captures `target` anew at each of the `due_ms` times, counted from when the agent
+    /// starts on it, and replies with all the frames in that order.
+    Record {
+        target: WireCaptureTarget,
+        due_ms: Vec<u64>,
     },
     Perform {
         action: Action,
@@ -315,6 +340,7 @@ impl Op {
             Op::Foreground => "foreground",
             Op::Focus { .. } => "focus",
             Op::Capture { .. } => "capture",
+            Op::Record { .. } => "record",
             Op::Perform { .. } => "perform",
             Op::UiTree { .. } => "ui_tree",
             Op::ReadText { .. } => "read_text",
@@ -373,6 +399,10 @@ impl Op {
             | Op::ApproveWindow { window } => Some(*window),
             Op::Capture {
                 target: WireCaptureTarget::Window { id },
+            }
+            | Op::Record {
+                target: WireCaptureTarget::Window { id },
+                ..
             } => Some(*id),
             _ => None,
         }

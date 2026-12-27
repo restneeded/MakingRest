@@ -31,6 +31,7 @@ pub use stop::{HotkeyWatch, STOP_HOTKEY, StopSignal};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -232,6 +233,55 @@ pub struct Capture {
     pub method: String,
 }
 
+/// One frame of a recording made with `Desktop::record`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedCapture {
+    pub capture: Capture,
+    /// How long after the recording began this frame was really taken.
+    pub at: Duration,
+    /// Every window on the desktop, front to back, right after this frame, which tells
+    /// the guard what may have covered it.
+    pub windows: Vec<WindowInfo>,
+}
+
+/// How often a recording that waits for its next frame looks at the stop switch.
+const STOP_POLL: Duration = Duration::from_millis(20);
+
+/// Records `target` on `desktop` with a fresh capture at each of the `due` times, counted
+/// from now. A capture that takes long delays the ones after it but does not move the
+/// times they are due, so delays do not add up. This is `Desktop::record` for a backend
+/// that runs on the machine it shows.
+pub fn record_frames(
+    desktop: &mut dyn Desktop,
+    target: &CaptureTarget,
+    due: &[Duration],
+    stop: &StopSignal,
+) -> Result<Vec<TimedCapture>, ControlError> {
+    let started = Instant::now();
+    let mut frames = Vec::with_capacity(due.len());
+    for due in due {
+        loop {
+            if stop.is_stopped() {
+                return Err(ControlError::Stopped);
+            }
+            let left = due.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(STOP_POLL));
+        }
+        let at = started.elapsed();
+        let capture = desktop.capture_fresh(target)?;
+        let windows = desktop.windows()?;
+        frames.push(TimedCapture {
+            capture,
+            at,
+            windows,
+        });
+    }
+    Ok(frames)
+}
+
 /// A line of text read off the screen by text recognition, for windows such as games
 /// that draw their own interface and expose no accessibility tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +446,22 @@ pub trait Desktop {
     /// keep no frames have nothing to do here.
     fn capture_fresh(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
         self.capture(target)
+    }
+    /// Captures `target` anew at each of the `due` times, counted from when the recording
+    /// begins, and returns the frames in that order. It is for a backend whose machine is
+    /// another one, which can keep to the times there in a single exchange. Any other says
+    /// it is unsupported, and the caller captures the frames one by one. A recording ends
+    /// early with `Stopped` once `stop` is set.
+    fn record(
+        &mut self,
+        target: &CaptureTarget,
+        due: &[Duration],
+        stop: &StopSignal,
+    ) -> Result<Vec<TimedCapture>, ControlError> {
+        let _ = (target, due, stop);
+        Err(ControlError::Unsupported(
+            "this backend leaves timing the frames to the caller".into(),
+        ))
     }
     fn perform(&mut self, action: &Action) -> Result<(), ControlError>;
     fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError>;

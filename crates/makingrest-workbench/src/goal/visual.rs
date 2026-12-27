@@ -1,0 +1,157 @@
+//! The visual data of a binary: binds its roles to stored facts and reports what is missing.
+
+use super::bind::{batch_entries, batch_text, evidence_items, target_binary};
+use crate::common;
+use clap::Args;
+use makingrest_bindb::{FactKey, Feature, RoleBinding};
+use makingrest_wbcore::session::WorkbenchSession;
+use makingrest_wbcore::source::Provenance;
+use makingrest_wbcore::{Source, TypedFailure, WbResult};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Args)]
+pub struct VisualBindArgs {
+    #[arg(long)]
+    binary: Option<String>,
+    /// A JSON array with one object for each role, such as
+    /// `[{"role": "health", "kind": "field", "key": "Player::health", "ty": "f32", "max": 100, "evidence": "read-1"}]`.
+    ///
+    /// Roles: view_matrix, entity_list, list_stride, local_player, world_position (or feet),
+    /// head_position, health, armor, team, name, skeleton_root, bone_links. Chams also need
+    /// visibility, bone_visibility, visibility_generation (or visibility_timestamp), and aim
+    /// needs those and hitbox_bone, view_angles, crosshair.
+    /// `kind` and `key` name the stored fact that locates the role. A place in a module can
+    /// be a binding, a finding, or a signature; an offset into every entity can be a field, a
+    /// binding of a known field, or a signature. A signature also needs `operand`, the byte
+    /// where its instruction has the displacement (`"operand_size": 1` for a short one), and
+    /// for a place in a module `next`, the byte where the next instruction starts.
+    /// `ty` can be left out when the fact has a type of the role. For entity_list and
+    /// skeleton_root it is `ptr`, or `inline` when the array itself is there.
+    /// list_stride takes `stride`, and bone_links takes `links` such as `[[0, 1], [1, 2]]`.
+    /// visibility is a field of every entity, and any value but 0 is visible. bone_visibility
+    /// is a number with a bit for each bone index, or `ptr` or `inline` for an array with a
+    /// byte for each. visibility_generation is a field that changes when the game updates the
+    /// visibility of that entity; it takes `max_age_ms`, and without a change for so long the
+    /// visibility is unknown. hitbox_bone takes `bone`. crosshair is the entity under it (`i32`,
+    /// `u32`, `ptr`) or its place on the screen (`f32[2]`).
+    /// A role that the game does not have is `"absent": true`. An entry can also have
+    /// `"confirm": true`.
+    #[arg(
+        long,
+        value_name = "JSON",
+        required_unless_present = "batch_file",
+        conflicts_with = "batch_file"
+    )]
+    batch: Option<String>,
+    /// The same array read from a file, for shells that change quotes in arguments.
+    #[arg(long, value_name = "FILE")]
+    batch_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    role: String,
+    kind: Option<String>,
+    key: Option<String>,
+    ty: Option<String>,
+    operand: Option<u64>,
+    operand_size: Option<u64>,
+    next: Option<u64>,
+    min: Option<f64>,
+    max: Option<f64>,
+    stride: Option<u64>,
+    links: Option<Vec<(u32, u32)>>,
+    bone: Option<u32>,
+    max_age_ms: Option<u64>,
+    #[serde(default)]
+    absent: bool,
+    evidence: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+pub fn bind(args: VisualBindArgs, session: Option<&WorkbenchSession>) -> WbResult<ExitCode> {
+    // Clap requires one of the two.
+    let text = batch_text(args.batch, args.batch_file.as_deref())?.unwrap_or_default();
+    let requests: Vec<Request> = batch_entries(
+        &text,
+        r#"{"role": "health", "kind": "field", "key": "Player::health", "evidence": "read-1"}"#,
+    )?;
+    let bindings = requests
+        .into_iter()
+        .enumerate()
+        .map(|(at, request)| {
+            check(request).map_err(|e| TypedFailure {
+                message: format!("batch entry {at}: {}", e.message),
+                ..e
+            })
+        })
+        .collect::<WbResult<Vec<_>>>()?;
+    let binary_id = target_binary(args.binary.as_deref(), session)?;
+    let source = Source::new(
+        "goal-visual-bind",
+        common::workbench_version(),
+        Provenance::Derived,
+    )
+    .with_command(common::command_line());
+    let (facts, visual) = common::open_db()?.bind_visual_roles(&binary_id, bindings, &source)?;
+    common::print_json(&json!({
+        "ok": true,
+        "binary_id": binary_id,
+        "count": facts.len(),
+        "facts": facts,
+        "visual": visual,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn check(request: Request) -> WbResult<(RoleBinding, bool)> {
+    let evidence = evidence_items(&request.evidence)?;
+    let source = match (request.kind, request.key) {
+        (Some(kind), Some(key)) => Some(FactKey { kind, key }),
+        (None, None) => None,
+        _ => {
+            return Err(TypedFailure::invalid_argument(
+                format!("{}: kind and key go together", request.role),
+                "pass both from `makingrest-wb db find`",
+            ));
+        }
+    };
+    let confirm = request.confirm || evidence.len() >= 2;
+    let binding = RoleBinding {
+        role: request.role,
+        source,
+        ty: request.ty,
+        operand: request.operand,
+        operand_size: request.operand_size,
+        next: request.next,
+        min: request.min,
+        max: request.max,
+        stride: request.stride,
+        links: request.links,
+        bone: request.bone,
+        max_age_ms: request.max_age_ms,
+        absent: request.absent,
+        evidence,
+    };
+    Ok((binding, confirm))
+}
+
+pub fn status(
+    binary: Option<&str>,
+    feature: Feature,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<ExitCode> {
+    let binary_id = target_binary(binary, session)?;
+    let visual = common::open_db()?.visual_status(&binary_id, feature)?;
+    let mut out = json!({"ok": true, "binary_id": binary_id});
+    if let (Value::Object(out), Value::Object(visual)) = (&mut out, json!(visual)) {
+        out.extend(visual);
+    }
+    common::print_json(&out)?;
+    Ok(ExitCode::SUCCESS)
+}

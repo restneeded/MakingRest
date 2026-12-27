@@ -1,5 +1,6 @@
 use makingrest_control::{
-    Action, CaptureTarget, Desktop, FakeDesktop, FakeWindow, Monitor, MouseButton, Rect, TreeLimits,
+    Action, CaptureTarget, ControlError, Desktop, FakeDesktop, FakeWindow, Monitor, MouseButton,
+    Rect, StopSignal, TreeLimits,
 };
 use makingrest_remote::crypto::TlsIdentity;
 use makingrest_remote::protocol::*;
@@ -8,7 +9,7 @@ use makingrest_remote::{RemoteDesktop, client, framing, transport};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -274,6 +275,111 @@ fn every_remote_capture_is_a_new_look_at_the_screen() {
     });
     assert_ne!(first, second, "the second look got the first one's frame");
     assert_eq!(fixture.probe.captures(), 2);
+}
+
+/// How many `record` and `capture` requests the agent has answered or refused.
+fn looks(fixture: &Fixture) -> (usize, usize) {
+    let log = std::fs::read_to_string(fixture._dir.path().join("agent").join("agent.log")).unwrap();
+    let count = |op: &str| {
+        log.lines()
+            .filter(|line| line.split(|c: char| !c.is_alphanumeric()).any(|w| w == op))
+            .count()
+    };
+    (count("record"), count("capture"))
+}
+
+#[test]
+fn a_recording_is_timed_on_the_agent_and_takes_one_request() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    // Each frame carries its number, and one kept from before would show.
+    fixture.probe.draw_over(|number, frame| {
+        let shade = (number * 40) as u8;
+        frame.fill(
+            Rect::new(0, 0, frame.width, frame.height),
+            [shade, shade, shade, 255],
+        );
+    });
+    fixture.probe.keep_frames(Duration::from_secs(600));
+    let due = [0, 250, 500, 750].map(Duration::from_millis);
+    let (frames, _) = fixture.drive(move |endpoint| {
+        let attempt = client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        let mut d = RemoteDesktop::connect(&endpoint, pairing).map_err(|e| e.to_string())?;
+        d.record(&CaptureTarget::Window(10), &due, &StopSignal::new())
+            .map_err(|e| e.to_string())
+    });
+    assert_eq!(frames.len(), 4);
+    for (i, taken) in frames.iter().enumerate() {
+        let shade = (i as u8 + 1) * 40;
+        assert_eq!(
+            taken.capture.frame.pixel(5, 5),
+            Some([shade, shade, shade, 255]),
+            "frame {i}"
+        );
+        assert_eq!(taken.capture.area, Rect::new(0, 0, 800, 600));
+        assert!(taken.at >= due[i], "frame {i} at {:?}", taken.at);
+        assert_eq!(
+            taken.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+            [10, 11]
+        );
+    }
+    assert!(frames.windows(2).all(|pair| pair[0].at < pair[1].at));
+    assert_eq!(fixture.probe.captures(), 4);
+    assert_eq!(looks(&fixture), (1, 0));
+}
+
+#[test]
+fn a_stopped_recording_returns_at_once_and_the_connection_recovers() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let ((took, stopped, refused), _) = fixture.drive(|endpoint| {
+        let attempt = client::pair_begin(&endpoint).map_err(|e| e.to_string())?;
+        attempt
+            .wait_until_paired(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let pairing = attempt.save().map_err(|e| e.to_string())?;
+        let mut d = RemoteDesktop::connect(&endpoint, pairing).map_err(|e| e.to_string())?;
+        let window = CaptureTarget::Window(10);
+        let stop = StopSignal::new();
+        let person = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.request();
+            })
+        };
+        let started = Instant::now();
+        let due = [Duration::ZERO, Duration::from_millis(2000)];
+        let stopped = matches!(d.record(&window, &due, &stop), Err(ControlError::Stopped));
+        let took = started.elapsed();
+        person.join().unwrap();
+        // The same desktop answers again, and the late frames are not taken for its reply.
+        d.capture_fresh(&window).map_err(|e| e.to_string())?;
+        // Times the agent will not keep are refused before anything is captured.
+        let mut refused = Vec::new();
+        for due_ms in [
+            vec![],
+            vec![500, 0],
+            vec![0, MAX_RECORD_MS + 1],
+            vec![0; 17],
+        ] {
+            let op = Op::Record {
+                target: WireCaptureTarget::from(&window),
+                due_ms,
+            };
+            refused.push(d.request(op).unwrap_err().code);
+        }
+        Ok::<_, String>((took, stopped, refused))
+    });
+    assert!(stopped);
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert_eq!(refused, ["BadRecording"; 4]);
+    // The stopped recording was not asked for a second time.
+    assert_eq!(fixture.probe.captures(), 3);
 }
 
 #[test]

@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
+#include "entity_snapshot.hpp"
 
 #ifdef MAKINGREST_OVERLAY
 #include "overlay.hpp"
@@ -16,8 +17,11 @@ static void on_frame(makingrest_overlay::State& state) {
     (void)state;
     if (!g_process) return;
     // Read the bound field here, for example through the address saved with
-    // `makingrest-wb goal bind`. Draw projected figures, links, and off-screen indicators with
-    // figure.hpp, and pick visible/occluded callback colors with mesh_color.hpp.
+    // `makingrest-wb goal bind`. For many fields per frame, entity_snapshot.hpp reads and
+    // checks them together into one immutable snapshot. Draw projected figures, links, and
+    // off-screen indicators with figure.hpp, and pick visible/occluded callback colors with
+    // mesh_color.hpp. Use visibility.hpp for explicit per-bone visibility, occlusion-first
+    // target selection, target release, and visible/occluded callbacks.
 }
 #endif
 

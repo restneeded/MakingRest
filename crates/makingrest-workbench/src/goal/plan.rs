@@ -41,7 +41,11 @@ pub fn candidates(
     let fields = db.facts_of_kind(binary_id, "field")?;
     let bindings = db.facts_of_kind(binary_id, "binding")?;
     let mut binding_map: HashMap<String, FactRecord> = HashMap::new();
-    for b in bindings {
+    // A visual role only names another fact, which is a candidate itself.
+    for b in bindings
+        .into_iter()
+        .filter(|b| !makingrest_bindb::visual::is_role(b))
+    {
         binding_map.insert(b.key.clone(), b);
     }
     let mut out: Vec<FieldCandidate> = Vec::new();

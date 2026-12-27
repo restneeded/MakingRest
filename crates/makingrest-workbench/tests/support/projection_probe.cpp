@@ -1,10 +1,13 @@
-// Checks projection.hpp and mesh_color.hpp, and figure.hpp against a recording ImGui stub. Compile
-// as C++17 with the overlay-d3d11 template directory and imgui_stub on the include path. Prints one
-// line per check and exits with 1 if any failed.
+// Checks projection.hpp and mesh_color.hpp, and figure.hpp, scene.hpp and self_test_scene.hpp
+// against a recording ImGui stub. Compile as C++17 with the overlay-d3d11 template directory and
+// imgui_stub on the include path. Prints one line per check and exits with 1 if any failed.
 #include "projection.hpp"
 #include "mesh_color.hpp"
 #include "figure.hpp"
+#include "scene.hpp"
+#include "self_test_scene.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -676,6 +679,186 @@ void check_roles() {
                   IM_COL32(255, 0, 0, 255));
 }
 
+// How many of each primitive a scene drew, and how often it called ImGui.
+struct Counts {
+    std::size_t rects, lines, fills, texts, triangles;
+    int imgui_calls;
+};
+
+void expect_scene(const char* name, const makingrest_figure::Scene& scene, const Counts& expected) {
+    imgui_stub::reset();
+    makingrest_figure::draw_scene(scene);
+    const ImDrawList& drawn = imgui_stub::background;
+    const Counts got{drawn.rects.size(), drawn.lines.size(),     drawn.fills.size(),
+                     drawn.texts.size(), drawn.triangles.size(), imgui_stub::imgui_calls};
+    const bool passed = got.rects == expected.rects && got.lines == expected.lines &&
+                        got.fills == expected.fills && got.texts == expected.texts &&
+                        got.triangles == expected.triangles &&
+                        got.imgui_calls == expected.imgui_calls;
+    report(name, passed);
+    if (!passed) {
+        std::printf("     rects %zu, lines %zu, fills %zu, texts %zu, triangles %zu, calls %d\n",
+                    got.rects, got.lines, got.fills, got.texts, got.triangles, got.imgui_calls);
+    }
+}
+
+void check_scenes(float nan, float inf) {
+    using namespace makingrest_figure;
+
+    const float half = 0.5f;
+    const float behind[3] = {0, 0, -4};
+    const float outside_bottom[3] = {10, -1, 4};
+    const float outside_top[3] = {10, 1, 4};
+    const float broken[3] = {nan, 0, 4};
+    const float points[] = {
+        0,    -1, 4,   // 0: (400, 450)
+        0.4f, 1,  4,   // 1: (460, 150)
+        0,    0,  4,   // 2: (400, 300)
+        0,    0,  -4,  // 3: behind the camera
+    };
+    const PointLink good[] = {{0, 1}, {2, 0}};
+    const PointLink half_bad[] = {{3, 0}, {0, 1}, {0, 9}};
+
+    // Each valid figure has an invalid one before it, and 5 to 7 are each only partly valid.
+    const SceneFigure mixed[] = {
+        // 0: no bottom point
+        {nullptr, kTop, Neutral, &half, &half, "lost", "lost"},
+        // 1: box, primary meter, label and one of its three links
+        {kBottom, kTop, Visible, &half, nullptr, "near", nullptr, points, 4, half_bad, 3},
+        // 2: behind the camera, which also means no arrow
+        {behind, behind, Active, &half, &half, "lost", "lost"},
+        // 3: off screen, so only an arrow
+        {outside_bottom, outside_top, Active, &half, &half, "lost", "lost"},
+        // 4: not finite
+        {broken, kTop, Neutral, &half, &half, "lost", "lost"},
+        // 5: box and scalar text, with a bad meter and an empty label
+        {kBottom, kTop, Friendly, &nan, nullptr, "", "far"},
+        // 6: upside down, so only its two links
+        {kTop, kBottom, Neutral, &half, &half, "lost", "lost", points, 4, good, 2},
+        // 7: no points of its own, so only its two links
+        {nullptr, nullptr, Active, nullptr, nullptr, nullptr, nullptr, points, 4, good, 2},
+    };
+    constexpr std::size_t count = sizeof mixed / sizeof mixed[0];
+    const Counts nothing{0, 0, 0, 0, 0, 0};
+    const Counts all{2, 5, 2, 4, 1, 8};
+    const Counts alone[count] = {
+        nothing, {1, 1, 2, 2, 0, 3}, nothing,           {0, 0, 0, 0, 1, 1},
+        nothing, {1, 0, 0, 2, 0, 2}, {0, 2, 0, 0, 0, 1}, {0, 2, 0, 0, 0, 1},
+    };
+
+    Scene scene{kPerspective, kWidth, kHeight, mixed, count};
+    scene.style = {{0.0f, 0.0f, 0.0f, 0.25f}, 2.0f};
+    expect_scene("scene mixed", scene, all);
+
+    // What the mixed scene drew, in order and in each role's color.
+    const ImU32 yellow = IM_COL32(255, 255, 0, 64);
+    const ImU32 green = IM_COL32(0, 255, 0, 64);
+    const ImU32 cyan = IM_COL32(0, 255, 255, 64);
+    const ImU32 red = IM_COL32(255, 0, 0, 64);
+    const ImDrawList drawn = imgui_stub::background;
+    report("scene boxes",
+           drawn.rects.size() == 2 && call_matches(drawn.rects[0], 355, 150, 505, 450, cyan, 2) &&
+               call_matches(drawn.rects[1], 355, 150, 505, 450, green, 2));
+    report("scene links",
+           drawn.lines.size() == 5 && call_matches(drawn.lines[0], 400, 450, 460, 150, cyan, 2) &&
+               call_matches(drawn.lines[1], 400, 450, 460, 150, yellow, 2) &&
+               call_matches(drawn.lines[2], 400, 300, 400, 450, yellow, 2) &&
+               call_matches(drawn.lines[3], 400, 450, 460, 150, red, 2) &&
+               call_matches(drawn.lines[4], 400, 300, 400, 450, red, 2));
+    report("scene meter",
+           drawn.fills.size() == 2 &&
+               call_matches(drawn.fills[0], 348, 150, 352, 450, kMeterDark, 0) &&
+               call_matches(drawn.fills[1], 348, 300, 352, 450, kMeterGreen, 0));
+    report("scene texts", drawn.texts.size() == 4 && drawn.texts[1].text == "near" &&
+                              drawn.texts[1].color == cyan && drawn.texts[3].text == "far" &&
+                              drawn.texts[3].color == green);
+    report("scene arrow", drawn.triangles.size() == 1 &&
+                              std::fabs(drawn.triangles[0].a.x - 787) < 0.01f &&
+                              std::fabs(drawn.triangles[0].a.y - 300) < 0.01f &&
+                              drawn.triangles[0].color == red);
+
+    char name[64];
+    for (std::size_t i = 0; i < count; ++i) {
+        scene.figures = &mixed[i];
+        scene.figure_count = 1;
+        std::snprintf(name, sizeof name, "scene figure %zu alone", i);
+        expect_scene(name, scene, alone[i]);
+    }
+
+    // The same figures draw wherever the invalid ones are.
+    SceneFigure rotated[count];
+    std::copy(mixed, mixed + count, rotated);
+    scene.figures = rotated;
+    scene.figure_count = count;
+    for (std::size_t i = 1; i < count; ++i) {
+        std::rotate(rotated, rotated + 1, rotated + count);
+        std::snprintf(name, sizeof name, "scene starting at figure %zu", i);
+        expect_scene(name, scene, all);
+    }
+
+    // Each switch removes only its own part.
+    scene.figures = mixed;
+    const auto expect_with = [&](const char* label, bool Scene::*flag, bool value,
+                                 const Counts& expected) {
+        Scene changed = scene;
+        changed.*flag = value;
+        expect_scene(label, changed, expected);
+    };
+    // Figures 1 and 5 still have a meter or text, so they still ask for the draw list.
+    expect_with("scene without boxes", &Scene::box, false, {0, 5, 2, 4, 1, 8});
+    expect_with("scene with connectors", &Scene::connector, true, {2, 7, 2, 4, 1, 8});
+    expect_with("scene without meters", &Scene::show_meters, false, {2, 5, 0, 4, 1, 8});
+    expect_with("scene without labels", &Scene::show_label, false, {2, 5, 2, 2, 1, 7});
+    expect_with("scene without scalar text", &Scene::show_scalar, false, {2, 5, 2, 2, 1, 7});
+    expect_with("scene without links", &Scene::show_links, false, {2, 0, 2, 4, 1, 5});
+    expect_with("scene without indicators", &Scene::show_indicators, false, {2, 5, 2, 4, 0, 7});
+
+    Scene changed = scene;
+    changed.style.outline = true;
+    expect_scene("scene with outlines", changed, {4, 5, 2, 4, 1, 8});
+    changed = scene;
+    changed.style.rgba[0] = nan;  // The role replaces it.
+    expect_scene("scene style's own color is unused", changed, all);
+
+    // Nothing to draw: ImGui isn't called.
+    const SceneFigure invalid[] = {mixed[0], mixed[2], mixed[4]};
+    changed = scene;
+    changed.figures = invalid;
+    changed.figure_count = 3;
+    expect_scene("scene of only invalid figures", changed, nothing);
+    changed = scene;
+    changed.figures = nullptr;
+    expect_scene("scene null figures", changed, nothing);
+    changed = scene;
+    changed.figure_count = 0;
+    expect_scene("scene zero figures", changed, nothing);
+    changed = scene;
+    changed.row_major_matrix = nullptr;
+    expect_scene("scene null matrix", changed, nothing);
+    changed = scene;
+    changed.display_width = 0;
+    expect_scene("scene zero width", changed, nothing);
+    changed = scene;
+    changed.display_height = inf;
+    expect_scene("scene infinite height", changed, nothing);
+    changed = scene;
+    changed.style.rgba[3] = nan;
+    expect_scene("scene NaN alpha", changed, nothing);
+    changed = scene;
+    changed.style.thickness = 0;
+    expect_scene("scene zero thickness", changed, nothing);
+
+    // The middle of two points near the float limit is still found.
+    const float largest = std::numeric_limits<float>::max();
+    const float huge_bottom[3] = {largest, -1, 4};
+    const float huge_top[3] = {largest, 1, 4};
+    const SceneFigure huge{huge_bottom, huge_top};
+    changed = scene;
+    changed.figures = &huge;
+    changed.figure_count = 1;
+    expect_scene("scene arrow to a huge position", changed, {0, 0, 0, 0, 1, 1});
+}
+
 struct ColorLog {
     int calls = 0;
     makingrest_mesh_color::Color last{};
@@ -761,6 +944,158 @@ void check_mesh_colors(float nan, float inf) {
     report("mesh null context is passed on",
            apply_appearance(nullptr, count_null_context, appearance, true) &&
                null_context_calls == 1);
+}
+
+// Checks everything the self-test draws. Positions are pixels from the display's center, except for
+// the arrow's, and match the table in the template's README.md.
+void check_self_test() {
+    using namespace makingrest_self_test;
+
+    const ImU32 black = IM_COL32(0, 0, 0, 255);
+    const ImU32 yellow = IM_COL32(255, 255, 0, 255);
+    const ImU32 green = IM_COL32(0, 255, 0, 255);
+    const ImU32 cyan = IM_COL32(0, 255, 255, 255);
+    const ImU32 red = IM_COL32(255, 0, 0, 255);
+    const ImU32 orange = IM_COL32(255, 128, 0, 255);
+    const ImU32 purple = IM_COL32(128, 0, 255, 255);
+
+    struct Shape {
+        float ax, ay, bx, by;
+        ImU32 color;
+    };
+    const Shape boxes[] = {
+        {-275, -150, -125, 150, cyan}, {150, -100, 250, 100, green}, {-185, 195, -135, 295, yellow},
+        {-25, 195, 25, 295, yellow},   {135, 195, 185, 295, yellow},
+    };
+    const Shape lines[] = {
+        {-200, -120, -200, -80, cyan}, {-200, -80, -200, 20, cyan},  {-200, -80, -250, -20, cyan},
+        {-200, -80, -150, -20, cyan},  {-200, 20, -240, 140, cyan}, {-200, 20, -160, 140, cyan},
+    };
+    const Shape fills[] = {
+        {-282, -150, -278, 150, kMeterDark}, {-282, -75, -278, 150, kMeterGreen},
+        {-288, -150, -284, 150, kMeterDark}, {-288, 30, -284, 150, kMeterBlue},
+        {143, -100, 147, 100, kMeterDark},   {143, 50, 147, 100, kMeterGreen},
+    };
+    struct Text {
+        const char* text;
+        float middle, top;
+        ImU32 color;
+    };
+    const Text texts[] = {
+        {"SELF-TEST NEAR", -200, -166, cyan},     {"75 / 40", -200, 153, cyan},
+        {"SELF-TEST FAR", 200, -116, green},      {"25", 200, 103, green},
+        {"SELF-TEST VISIBLE", -160, 179, yellow}, {"SELF-TEST OCCLUDED", 0, 179, yellow},
+        {"SELF-TEST UNKNOWN", 160, 179, yellow},
+    };
+    struct Mesh {
+        float middle;
+        ImU32 color;
+    };
+    const Mesh meshes[] = {{-160, orange}, {0, purple}};  // Nothing at 160, the unknown one.
+
+    const float displays[][2] = {{800, 600},   {1280, 720},  {1920, 1080},
+                                 {2560, 1440}, {3440, 1440}, {1080, 1920}};
+    for (const auto& display : displays) {
+        const float x = display[0] * 0.5f;
+        const float y = display[1] * 0.5f;
+        imgui_stub::reset();
+        draw(display[0], display[1]);
+        const ImDrawList& drawn = imgui_stub::background;
+        const auto check = [&](const char* part, bool passed) {
+            char name[64];
+            std::snprintf(name, sizeof name, "self-test %gx%g %s", display[0], display[1], part);
+            report(name, passed);
+        };
+        const auto at = [&](const ImVec2& p, float px, float py) {
+            return std::fabs(p.x - (x + px)) < 0.01f && std::fabs(p.y - (y + py)) < 0.01f;
+        };
+        const auto shape_is = [&](const StubCall& call, const Shape& s, float grow, ImU32 color,
+                                  float thickness) {
+            return call_matches(call, x + s.ax - grow, y + s.ay - grow, x + s.bx + grow,
+                                y + s.by + grow, color, thickness);
+        };
+
+        // Near: 2 draw lists and 2 texts. Far: 1 and 2. The arrow: 1. Each mesh's box and label: 2.
+        // Each of the two appearance callbacks: 1.
+        check("ImGui calls", imgui_stub::imgui_calls == 16);
+
+        bool passed = drawn.rects.size() == 10;
+        for (std::size_t i = 0; passed && i < 5; ++i) {
+            passed = shape_is(drawn.rects[i * 2], boxes[i], 1, black, 2) &&
+                     shape_is(drawn.rects[i * 2 + 1], boxes[i], 0, boxes[i].color, 2);
+        }
+        check("boxes", passed);
+
+        passed = drawn.lines.size() == 6;
+        for (std::size_t i = 0; passed && i < 6; ++i) {
+            passed = shape_is(drawn.lines[i], lines[i], 0, lines[i].color, 2);
+        }
+        check("skeleton", passed);
+
+        passed = drawn.fills.size() == 6;
+        for (std::size_t i = 0; passed && i < 6; ++i) {
+            passed = shape_is(drawn.fills[i], fills[i], 0, fills[i].color, 0);
+        }
+        check("meters", passed);
+
+        passed = drawn.texts.size() == 14;
+        for (std::size_t i = 0; passed && i < 7; ++i) {
+            const Text& t = texts[i];
+            const float left = t.middle - static_cast<float>(std::strlen(t.text)) * 3.5f;
+            const StubText& shadow = drawn.texts[i * 2];
+            const StubText& text = drawn.texts[i * 2 + 1];
+            passed = shadow.text == t.text && shadow.color == black &&
+                     at(shadow.position, left + 1, t.top + 1) && text.text == t.text &&
+                     text.color == t.color && at(text.position, left, t.top);
+        }
+        check("text", passed);
+
+        // The arrow, then two triangles for each mesh whose visibility is known.
+        passed = drawn.triangles.size() == 5 && drawn.triangles[0].color == red &&
+                 at(drawn.triangles[0].a, x - 13, 0) && at(drawn.triangles[0].b, x - 27, 7) &&
+                 at(drawn.triangles[0].c, x - 27, -7);
+        for (std::size_t i = 0; passed && i < 2; ++i) {
+            const Mesh& m = meshes[i];
+            const StubTriangle& upper = drawn.triangles[1 + i * 2];
+            const StubTriangle& lower = drawn.triangles[2 + i * 2];
+            passed = upper.color == m.color && lower.color == m.color &&
+                     at(upper.a, m.middle, 200) && at(upper.b, m.middle + 20, 245) &&
+                     at(upper.c, m.middle - 20, 245) && at(lower.a, m.middle, 290) &&
+                     at(lower.b, m.middle - 20, 245) && at(lower.c, m.middle + 20, 245);
+        }
+        check("arrow and meshes", passed);
+    }
+
+    // The appearance callback runs once for each known visibility and never for an unknown one.
+    const auto color_is = [](const makingrest_mesh_color::Color& a,
+                             const makingrest_mesh_color::Color& b) {
+        return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+    };
+    ColorLog visible, occluded, unknown;
+    report("self-test visible item, one callback",
+           kMeshItems[0].visibility.state == Visibility::Visible &&
+               apply_item(kMeshItems[0], &visible, log_color) && visible.calls == 1 &&
+               color_is(visible.last, kMeshAppearance.visible));
+    report("self-test occluded item, one callback",
+           kMeshItems[1].visibility.state == Visibility::Occluded &&
+               apply_item(kMeshItems[1], &occluded, log_color) && occluded.calls == 1 &&
+               color_is(occluded.last, kMeshAppearance.occluded));
+    report("self-test visible and occluded colors differ", !color_is(visible.last, occluded.last));
+    report("self-test unknown item, no callback",
+           kMeshItems[2].visibility.state == Visibility::Unknown &&
+               !apply_item(kMeshItems[2], &unknown, log_color) && unknown.calls == 0);
+    ColorLog stale;
+    bool applied = false;
+    for (MeshItem item : kMeshItems) {
+        item.visibility.generation = kGeneration + 1;
+        applied = apply_item(item, &stale, log_color) || applied;
+    }
+    report("self-test stale items, no callback", !applied && stale.calls == 0);
+
+    imgui_stub::reset();
+    draw(0, 600);
+    draw(800, 0);
+    report("self-test empty display", imgui_stub::imgui_calls == 0);
 }
 
 }  // namespace
@@ -866,7 +1201,9 @@ int main() {
     check_indicators(nan, inf);
     check_aspect_ratios();
     check_roles();
+    check_scenes(nan, inf);
     check_mesh_colors(nan, inf);
+    check_self_test();
 
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

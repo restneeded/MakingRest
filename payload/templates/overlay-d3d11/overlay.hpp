@@ -13,7 +13,9 @@
 
 #include "projection.hpp"
 #include "figure.hpp"
+#include "scene.hpp"
 #include "mesh_color.hpp"
+#include "visibility.hpp"
 
 namespace makingrest_overlay {
 

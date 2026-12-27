@@ -5,7 +5,8 @@ use makingrest_wbcore::TypedFailure;
 use rusqlite::Connection;
 
 /// Renders a brief under `max_bytes`. Confirmed and goal-matching facts come first, then
-/// observed, inferred, and refuted. Unknown binaries return `Known: none` with exit 0.
+/// observed, inferred, and refuted. The state of the visual data is above them. Unknown
+/// binaries return `Known: none` with exit 0.
 pub fn brief(
     conn: &Connection,
     binary_id: Option<&str>,
@@ -20,9 +21,6 @@ pub fn brief(
         return Ok(format!("Known: none for {binary_id}\n"));
     }
     let tokens = tokens(goal.unwrap_or(""));
-    for fact in &mut facts {
-        let _ = fact;
-    }
     facts.sort_by(|a, b| {
         let am = matches(&tokens, a);
         let bm = matches(&tokens, b);
@@ -36,6 +34,18 @@ pub fn brief(
     });
 
     let mut out = format!("Binary {} ({} facts)\n", short(binary_id), facts.len());
+    let visual = crate::visual::status_of(&facts);
+    // Half of the budget at most, so that other facts are not crowded out.
+    if let Some(text) = [visual.brief(true), visual.brief(false)]
+        .into_iter()
+        .find(|text| text.len() <= max_bytes / 2 && out.len() + text.len() <= max_bytes)
+    {
+        if visual.ready() && text == visual.brief(true) {
+            // The roles are in the text already.
+            facts.retain(|fact| !crate::visual::is_role(fact));
+        }
+        out.push_str(&text);
+    }
     let mut last_kind = String::new();
     let mut included = 0usize;
     for fact in &facts {

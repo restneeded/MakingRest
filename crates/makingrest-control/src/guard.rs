@@ -23,8 +23,8 @@
 //! * Once the stop signal fires, everything is refused.
 
 use crate::{
-    Action, Capture, CaptureTarget, ControlError, Desktop, STOP_HOTKEY, StopSignal, TreeLimits,
-    UiNode, WindowInfo, parse_combo,
+    Action, Capture, CaptureTarget, ControlError, Desktop, STOP_HOTKEY, StopSignal, TimedCapture,
+    TreeLimits, UiNode, WindowInfo, parse_combo,
 };
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -341,8 +341,14 @@ impl Guard {
     /// Checks that a window is approved, and hands back the window list that says so.
     fn approved_window(&mut self, id: u64) -> Result<Vec<WindowInfo>, ControlError> {
         let all = self.desktop.windows()?;
+        self.check_listed(id, &all)?;
+        Ok(all)
+    }
+
+    /// Checks that a window is approved, going by this window list.
+    fn check_listed(&self, id: u64, all: &[WindowInfo]) -> Result<(), ControlError> {
         match all.iter().find(|w| w.id == id) {
-            Some(w) if self.scope.approves(w, &all) => Ok(all),
+            Some(w) if self.scope.approves(w, all) => Ok(()),
             Some(w) => Err(ControlError::Refused(format!(
                 "window \"{}\" is not one of the approved windows ({})",
                 w.title,
@@ -362,6 +368,38 @@ impl Guard {
         self.capture_with(target, true)
     }
 
+    /// Captures `target` anew at each of the `due` times in one exchange with a backend
+    /// that can do that, such as a paired desktop. Each frame gets the checks and the
+    /// blanking a capture of its own would, going by the windows there were when it was
+    /// taken, so a window that stops being approved halfway ends the recording.
+    pub fn record(
+        &mut self,
+        target: &CaptureTarget,
+        due: &[Duration],
+    ) -> Result<Vec<TimedCapture>, ControlError> {
+        self.listed = None;
+        self.check_stop()?;
+        let (target, chosen) = self.capture_target(target)?;
+        let frames = self.desktop.record(&target, due, &self.stop)?;
+        self.check_stop()?;
+        if frames.len() != due.len() {
+            return Err(ControlError::Failed(format!(
+                "{} frames were asked for and {} came back",
+                due.len(),
+                frames.len()
+            )));
+        }
+        frames
+            .into_iter()
+            .map(|mut taken| {
+                self.check_target(&target, &taken.windows)?;
+                self.mask_unapproved(&target, &mut taken.capture, &taken.windows);
+                taken.capture = clip_capture(taken.capture, chosen)?;
+                Ok(taken)
+            })
+            .collect()
+    }
+
     fn capture_with(
         &mut self,
         target: &CaptureTarget,
@@ -369,28 +407,59 @@ impl Guard {
     ) -> Result<Capture, ControlError> {
         self.listed = None;
         self.check_stop()?;
-        match target {
-            CaptureTarget::Window(id) => {
-                self.approved_window(*id)?;
-            }
-            CaptureTarget::Region(rect) if !self.scope.full_desktop() => {
-                let inside = self
-                    .approved_now()?
-                    .iter()
-                    .any(|w| w.bounds.intersect(rect) == Some(*rect));
-                if !inside {
-                    return Err(ControlError::Refused(format!(
-                        "the region {rect} is not inside an approved window"
-                    )));
-                }
-            }
-            CaptureTarget::Desktop | CaptureTarget::Monitor(_) if !self.scope.full_desktop() => {
-                return Err(ControlError::Refused(
-                    "capturing a whole monitor needs the full desktop approved. Capture an approved window instead".into(),
-                ));
-            }
-            _ => {}
+        let (target, chosen) = self.capture_target(target)?;
+        let mut capture = if fresh {
+            self.desktop.capture_fresh(&target)?
+        } else {
+            self.desktop.capture(&target)?
+        };
+        if !self.scope.full_desktop() && capture.method != "print_window" {
+            let all = self.desktop.windows()?;
+            self.mask_unapproved(&target, &mut capture, &all);
         }
+        clip_capture(capture, chosen)
+    }
+
+    /// Checks that `target` may be captured, going by this window list, which matters
+    /// only for a window or a region.
+    fn check_target(&self, target: &CaptureTarget, all: &[WindowInfo]) -> Result<(), ControlError> {
+        match target {
+            CaptureTarget::Window(id) => self.check_listed(*id, all),
+            _ if self.scope.full_desktop() => Ok(()),
+            CaptureTarget::Region(rect) => {
+                let inside = all.iter().any(|w| {
+                    w.bounds.intersect(rect) == Some(*rect) && self.scope.approves(w, all)
+                });
+                if inside {
+                    return Ok(());
+                }
+                Err(ControlError::Refused(format!(
+                    "the region {rect} is not inside an approved window"
+                )))
+            }
+            CaptureTarget::Desktop | CaptureTarget::Monitor(_) => Err(ControlError::Refused(
+                "capturing a whole monitor needs the full desktop approved. Capture an approved window instead".into(),
+            )),
+        }
+    }
+
+    /// Checks that `target` may be captured, and says what to ask the backend for and
+    /// which monitor to keep to.
+    fn capture_target(
+        &mut self,
+        target: &CaptureTarget,
+    ) -> Result<(CaptureTarget, Option<crate::Rect>), ControlError> {
+        let listed = match target {
+            CaptureTarget::Window(_) => true,
+            CaptureTarget::Region(_) => !self.scope.full_desktop(),
+            _ => false,
+        };
+        let all = if listed {
+            self.desktop.windows()?
+        } else {
+            Vec::new()
+        };
+        self.check_target(target, &all)?;
         let chosen = self.monitor_area()?;
         // The chosen monitor is picked before anything is captured, so what is on the
         // others, or a fault in reading them, has no part in it.
@@ -411,52 +480,18 @@ impl Guard {
             }
             _ => None,
         };
-        let target = narrowed.as_ref().unwrap_or(target);
-        let mut capture = if fresh {
-            self.desktop.capture_fresh(target)?
-        } else {
-            self.desktop.capture(target)?
-        };
-        if !self.scope.full_desktop() {
-            self.mask_unapproved(target, &mut capture)?;
-        }
-        let Some(area) = chosen else {
-            return Ok(capture);
-        };
-        // A monitor capture of the chosen monitor, or anything inside it, is unchanged.
-        if capture.area.intersect(&area) == Some(capture.area) {
-            return Ok(capture);
-        }
-        let Some((local, part)) = crate::clip_to_monitor(capture.area, area) else {
-            return Err(ControlError::Refused(format!(
-                "what was captured ({}) is outside the chosen monitor ({area})",
-                capture.area
-            )));
-        };
-        let frame = capture
-            .frame
-            .crop(local)
-            .map_err(|e| ControlError::Failed(e.to_string()))?;
-        Ok(Capture {
-            frame,
-            area: part,
-            method: capture.method,
-        })
+        Ok((narrowed.unwrap_or_else(|| target.clone()), chosen))
     }
 
-    /// Paints over windows that are not approved and sit in front of what was captured.
+    /// Paints over windows that are not approved and sit in front of what was captured,
+    /// going by the windows there were at that time.
     ///
     /// A window or region capture made from screen pixels shows whatever is on top there.
     /// A window drawn by `PrintWindow` shows only itself, so it needs none of this.
-    fn mask_unapproved(
-        &mut self,
-        target: &CaptureTarget,
-        capture: &mut Capture,
-    ) -> Result<(), ControlError> {
-        if capture.method == "print_window" {
-            return Ok(());
+    fn mask_unapproved(&self, target: &CaptureTarget, capture: &mut Capture, all: &[WindowInfo]) {
+        if self.scope.full_desktop() || capture.method == "print_window" {
+            return;
         }
-        let all = self.desktop.windows()?;
         // Windows are listed front to back, so the ones before the captured window (or
         // the approved window the region lies in) are the ones that can cover it.
         let behind = match target {
@@ -464,14 +499,14 @@ impl Guard {
             CaptureTarget::Region(rect) => all.iter().position(|w| {
                 !w.minimized
                     && w.bounds.intersect(rect) == Some(*rect)
-                    && self.scope.approves(w, &all)
+                    && self.scope.approves(w, all)
             }),
-            _ => return Ok(()),
+            _ => return,
         };
         let front = &all[..behind.unwrap_or(all.len())];
         let area = capture.area;
         for w in front {
-            if w.minimized || self.scope.approves(w, &all) {
+            if w.minimized || self.scope.approves(w, all) {
                 continue;
             }
             if let Some(cover) = w.bounds.intersect(&area) {
@@ -484,7 +519,6 @@ impl Guard {
                 capture.frame.fill(local, MASK);
             }
         }
-        Ok(())
     }
 
     pub fn ui_tree(&mut self, window: u64, limits: TreeLimits) -> Result<UiNode, ControlError> {
@@ -1122,6 +1156,32 @@ fn ambiguous(title: &str, fitting: &[WindowInfo]) -> ControlError {
     ))
 }
 
+/// The part of a capture that lies on the chosen monitor, or all of it when none is chosen.
+fn clip_capture(capture: Capture, chosen: Option<crate::Rect>) -> Result<Capture, ControlError> {
+    let Some(area) = chosen else {
+        return Ok(capture);
+    };
+    // A monitor capture of the chosen monitor, or anything inside it, is unchanged.
+    if capture.area.intersect(&area) == Some(capture.area) {
+        return Ok(capture);
+    }
+    let Some((local, part)) = crate::clip_to_monitor(capture.area, area) else {
+        return Err(ControlError::Refused(format!(
+            "what was captured ({}) is outside the chosen monitor ({area})",
+            capture.area
+        )));
+    };
+    let frame = capture
+        .frame
+        .crop(local)
+        .map_err(|e| ControlError::Failed(e.to_string()))?;
+    Ok(Capture {
+        frame,
+        area: part,
+        method: capture.method,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,6 +1325,75 @@ mod tests {
             assert_eq!(at(400, 200), MASK, "{target:?}: the bank page is hidden");
             assert_ne!(at(200, 200), MASK, "{target:?}: the helper still shows");
         }
+    }
+
+    #[test]
+    fn a_recording_checks_and_blanks_each_frame_by_the_windows_of_its_time() {
+        let times = [0, 60, 120].map(Duration::from_millis);
+        let helper = CaptureTarget::Window(1);
+        let paired = || {
+            let desktop = FakeDesktop::new(vec![FakeWindow::new(
+                1,
+                "MakingRest Helper",
+                Rect::new(100, 100, 400, 300),
+            )])
+            .paired();
+            let probe = desktop.clone();
+            let g = Guard::new(Box::new(desktop), helper_scope(false), StopSignal::new());
+            (g, probe)
+        };
+
+        // The bank page covers the right half of the helper from the second frame on.
+        let (mut g, probe) = paired();
+        probe.change_later(
+            Duration::from_millis(30),
+            FakeWindow::new(2, "Bank - Browser", Rect::new(300, 100, 400, 300)),
+        );
+        let frames = g.record(&helper, &times).unwrap();
+        assert_eq!((probe.recordings(), probe.captures()), (1, 3));
+        let hidden: Vec<bool> = frames
+            .iter()
+            .map(|t| {
+                assert_eq!(t.capture.area, Rect::new(100, 100, 400, 300));
+                assert_ne!(t.capture.frame.pixel(100, 100).unwrap(), MASK);
+                t.capture.frame.pixel(300, 100).unwrap() == MASK
+            })
+            .collect();
+        assert_eq!(hidden, [false, true, true]);
+        for (taken, due) in frames.iter().zip(times) {
+            assert!(taken.at >= due, "{:?} for {due:?}", taken.at);
+        }
+
+        // The window turns into one that is not approved: none of the frames come back.
+        let (mut g, probe) = paired();
+        probe.change_later(
+            Duration::from_millis(30),
+            FakeWindow::new(1, "Bank - Browser", Rect::new(100, 100, 400, 300)),
+        );
+        assert!(matches!(
+            g.record(&helper, &times),
+            Err(ControlError::Refused(_))
+        ));
+
+        // What is not approved, and a stopped run, never get to the backend.
+        let (mut g, probe) = guard(helper_scope(false));
+        for target in [CaptureTarget::Window(2), CaptureTarget::Desktop] {
+            assert!(matches!(
+                g.record(&target, &times),
+                Err(ControlError::Refused(_))
+            ));
+        }
+        // This machine's own desktop has no recordings to give.
+        assert!(matches!(
+            g.record(&helper, &times),
+            Err(ControlError::Unsupported(_))
+        ));
+        g.stop_signal().request();
+        assert!(matches!(
+            g.record(&helper, &times),
+            Err(ControlError::Stopped)
+        ));
+        assert_eq!((probe.recordings(), probe.captures()), (0, 0));
     }
 
     #[test]

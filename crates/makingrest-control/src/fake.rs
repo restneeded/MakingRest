@@ -6,8 +6,8 @@
 //! while the guard owns the other.
 
 use crate::{
-    Action, Capture, CaptureTarget, ControlError, Desktop, Frame, Key, Monitor, Rect, TreeLimits,
-    UiNode, WindowInfo, parse_combo,
+    Action, Capture, CaptureTarget, ControlError, Desktop, Frame, Key, Monitor, Rect, StopSignal,
+    TimedCapture, TreeLimits, UiNode, WindowInfo, parse_combo, record_frames,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -92,6 +92,10 @@ struct State {
     window_lists: u32,
     /// Frames drawn so far. Answers from the kept frame are not counted.
     captures: u32,
+    /// Recordings a paired fake was asked for in one exchange, and whether it is an older
+    /// one that cannot make them.
+    recordings: u32,
+    no_recordings: bool,
     /// Every frame drawn differs from the one before it.
     animating: bool,
     /// Why every capture fails.
@@ -182,6 +186,16 @@ impl FakeDesktop {
     /// How many frames have been drawn for captures.
     pub fn captures(&self) -> u32 {
         self.state.borrow().captures
+    }
+
+    /// How many recordings `record` made. Only a `paired` fake makes any.
+    pub fn recordings(&self) -> u32 {
+        self.state.borrow().recordings
+    }
+
+    /// Makes a `paired` fake one whose agent cannot record, as an older one cannot.
+    pub fn refuse_recordings(&self) {
+        self.state.borrow_mut().no_recordings = true;
     }
 
     /// Makes every capture show something else, the way a game or a video does.
@@ -580,6 +594,19 @@ impl Desktop for FakeDesktop {
     fn capture_fresh(&mut self, target: &CaptureTarget) -> Result<Capture, ControlError> {
         self.state.borrow_mut().kept = None;
         self.capture(target)
+    }
+
+    fn record(
+        &mut self,
+        target: &CaptureTarget,
+        due: &[Duration],
+        stop: &StopSignal,
+    ) -> Result<Vec<TimedCapture>, ControlError> {
+        if self.backend != "remote" || self.state.borrow().no_recordings {
+            return Err(ControlError::Unsupported("the fake cannot record".into()));
+        }
+        self.state.borrow_mut().recordings += 1;
+        record_frames(self, target, due, stop)
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), ControlError> {

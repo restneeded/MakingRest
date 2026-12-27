@@ -56,6 +56,12 @@ pub fn overlay_sources(payload_dir: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// The overlay's self-test program. It has its own `main`, so it is not in `overlay_sources`.
+pub fn overlay_self_test(payload_dir: Option<&Path>) -> Option<PathBuf> {
+    let source = overlay_dir(payload_dir)?.join("self_test.cpp");
+    source.is_file().then_some(source)
+}
+
 pub fn dma_include(payload_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = payload_dir?.join("lib").join("dmalibrary");
     dir.is_dir().then_some(dir)

@@ -2103,6 +2103,36 @@ fn session_init_never_relocates_an_ambiguous_or_missing_signature() {
 }
 
 #[test]
+fn an_updated_binary_keeps_the_visual_roles_its_signatures_locate() {
+    for (offsets, kept) in [(&[0x80][..], true), (&[0x40, 0x80], false), (&[], false)] {
+        let env = Env::new();
+        let game = env.dir.path().join("game.exe");
+        let old = sign_first_version(&env, &game);
+        let batch = r#"[{"role": "view_matrix", "kind": "signature", "key": "health_writer",
+            "ty": "f32[16]", "operand": 3, "next": 7, "evidence": "read-1"}]"#;
+        // The displacement 0x44332211 counts from 0x1027.
+        let bound = env.ok_json(&["goal", "visual-bind", "--batch", batch]);
+        assert_eq!(bound["binary_id"], old.as_str());
+        assert_eq!(bound["visual"]["roles"][0]["at"], "game.exe+0x44333238");
+
+        std::fs::write(&game, image_with_pattern(&SIGNED_CODE, offsets)).unwrap();
+        // Asking about the new file is enough to bring the roles to it.
+        let game = game.to_str().unwrap();
+        let status = env.ok_json(&["goal", "visual-status", "--binary", game]);
+        assert_ne!(status["binary_id"], old.as_str());
+        assert_eq!(status["status"], "INCOMPLETE");
+        assert_eq!(status["invalid"], serde_json::json!([]));
+        let missing = status["missing"].as_array().unwrap();
+        assert_eq!(missing.contains(&"view_matrix".into()), !kept, "{status}");
+        if kept {
+            let role = &status["roles"][0];
+            assert_eq!(role["at"], "game.exe+0x44333298");
+            assert_eq!(role["carried_from"], old.as_str());
+        }
+    }
+}
+
+#[test]
 fn session_init_never_relocates_signatures_from_an_unrelated_path() {
     let env = Env::new();
     let old = sign_first_version(&env, &env.dir.path().join("game.exe"));
