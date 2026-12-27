@@ -340,8 +340,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   that the code adds to the index or subtracts from it is in the cases instead, and an index that leads to the default has no case. A case, and the default, either
   only returns a value or is code without a branch that goes on after the `switch`: assignments, reads and writes through pointers, and direct, import and callback calls, and then `break`, as in
   `case 1: *param_2 = 5; var_1 = 10; break;`. What the cases leave different, also when the default does nothing else, is a variable that each of them sets, with the types that an `if` allows. A case that declares the result of a call has braces around it.
-  All cases that go on have to do so at the same place, with the same stack pointer and x87 stack, and every entry has to lead into the function. A case that
-  falls through into the next one, has a branch or a loop in it, shares only its end with another, or writes or calls something before it returns is refused, and so is a `switch` in a loop, one with a second table for its cases and any other. A parameter
+  A case that goes on with another one, or with the default, has no `break` and is right before that, whatever the order of the table and of the code, as in
+  `case 1: case 2: var_1 = param_2 + 5; default: *param_3 = var_1; break;`. What its end and the label of the next one leave different is a variable that is set before the `switch`, as in `var_1 = param_2;`, and again at the end of that case. The last one of such a row
+  can also write or call something before it returns a value. All cases that go on have to do so at the same place, with the same stack pointer and x87 stack, and so do a case and the label that it falls into, and every entry has to lead into the function. A case that
+  has a branch or a loop in it, shares only its end with another, goes on with one that a third case also goes on with, or writes or calls something before it returns when no other case falls into it is refused, and so is a `switch` in a loop, one with a second table for its cases and any other. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number or
   passed on is refused, and so is a call of a function that does this. One that is returned as it is, also when it is just left in `eax`, gives the function its type.

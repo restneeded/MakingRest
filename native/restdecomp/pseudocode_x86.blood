@@ -6117,47 +6117,133 @@ priv fn Machine.back_to(mut m: Machine, state: view PathState) {
     m.cleared = state.cleared.clone()
 }
 
+/// Where the case that starts with the block `from` leads to through those that it falls into, all of them in `goals`: the block `stop`, one that is no case, or a case
+/// that does not go on.
+priv fn Paths.case_end(p: Paths, goals: [u64], from: u64, stop: u64) -> u64 {
+    let at: u64 = from
+    for _ in 0..goals.len() {
+        if at == stop || !listed(goals, at) || !(p.g.blocks[at].end is .Goto) { return at }
+        at = p.g.succs[at][0]
+    }
+    at
+}
+
 /// Where the cases that start with the blocks `goals` go on after their `switch`, or `NONE` when each of them returns. The last one is the default. Each has to
-/// return, to be that place itself, or to be a block that goes there and that only the `switch`, by its check `at` or its jump `jump`, leads to.
+/// return, to be that place itself, or to be a block that goes there or into one other case, and that only the `switch`, by its check `at` or its jump `jump`, and at most
+/// one other case lead to.
 priv fn Machine.switch_exit(mut m: Machine, p: view Paths, at: u64, jump: u64, goals: Vec<u64>) -> u64 fails { BadImage } {
     let exit: u64 = NONE
-    let goes: bool = false
     for from in goals {
         if !(p.g.blocks[from].end is .Goto) { continue }
-        goes = true
         let to: u64 = p.g.succs[from][0]
         let fits: bool = true
+        // How many cases go right there, and whether one does so without a jump.
+        let count: u64 = 0
+        let falls: bool = false
         for goal in goals {
+            if goal == to { continue }
             let b = p.g.blocks[goal]
-            if goal != to && !(b.end is .Return) && !(b.end is .Goto && p.g.succs[goal][0] == to) { fits = false }
+            let end: u64 = p.case_end(goals, goal, to)
+            if end != to && !(goals.contains(end) && p.g.blocks[end].end is .Return) { fits = false }
+            if !(b.end is .Goto) { continue }
+            if p.g.succs[goal][0] != to { continue }
+            count += 1
+            if !(p.insns[b.last - 1].flow is .Jump { .. }) { falls = true }
         }
-        if fits { exit = to }
+        // The code of the next case right after it, which nothing else goes on with, is that case.
+        if to != goals[goals.len() - 1] && goals.contains(to) && count == 1 && falls { continue }
+        // The first of such places, since the default can go on with another one.
+        if fits && (exit == NONE || p.case_end(goals, to, exit) == exit) { exit = to }
     }
+    let strays: bool = false
     for from in goals {
         if from == exit { continue }
         let b = p.g.blocks[from]
         if b.last > b.first { m.rva = p.insns[b.last - 1].rva }
-        if b.end is .Return { continue }
-        if !(b.end is .Goto) { fail m.refuse("a switch case with a branch") }
-        let to: u64 = p.g.succs[from][0]
-        if to != exit {
-            if goals.contains(to) { fail m.refuse("a switch case that goes on with the next one") }
-            continue
+        if !(b.end is .Return | .Goto) { fail m.refuse("a switch case with a branch") }
+        let count: u64 = 0
+        for before in p.o.preds[from] {
+            if before == at || before == jump { continue }
+            if goals.contains(before) { count += 1 } else if b.end is .Goto { fail m.refuse("a switch case that other code leads to") }
         }
-        if to != goals[goals.len() - 1] && goals.contains(to) && !(p.insns[b.last - 1].flow is .Jump { .. }) {
-            // The code of the next case right after it, which nothing else goes on with.
-            let more: bool = false
-            for goal in goals { if goal != from && goal != to && p.g.blocks[goal].end is .Goto { more = true } }
-            if !more { fail m.refuse("a switch case that goes on with the next one") }
-        }
-        for before in p.o.preds[from] { if before != at && before != jump { fail m.refuse("a switch case that other code leads to") } }
+        // In C only the one right before it can.
+        if count > 1 { fail m.refuse("a switch case that two others go on with") }
+        if b.end is .Goto { if p.g.succs[from][0] != exit && !goals.contains(p.g.succs[from][0]) { strays = true } }
     }
-    if goes && exit == NONE { fail m.refuse("switch cases that do not go on at one place") }
+    if strays { fail m.refuse("switch cases that do not go on at one place") }
     exit
 }
 
+/// The order of the cases `goals` in C, by number, and whether each of these goes on with the one after it. That is the order of their first entries in the table, but
+/// one that goes on with another case is right before that, and the default, with those that lead to it or that it leads to, is last.
+priv fn Machine.case_order(m: Machine, p: view Paths, goals: Vec<u64>, exit: u64) -> Vec<(u64, bool)> fails { BadImage } {
+    let next: Vec<u64> = Vec.filled(goals.len(), NONE)
+    let entered: Vec<bool> = Vec.filled(goals.len(), false)
+    for n in 0..goals.len() {
+        if goals[n] == exit || !(p.g.blocks[goals[n]].end is .Goto) { continue }
+        let to: u64 = p.g.succs[goals[n]][0]
+        if to == exit { continue }
+        for j in 0..goals.len() { if goals[j] == to { next[n] = j; entered[j] = true } }
+    }
+    let order: Vec<(u64, bool)> = []
+    let last: Vec<(u64, bool)> = []
+    for n in 0..goals.len() {
+        if entered[n] { continue }
+        let row: Vec<(u64, bool)> = []
+        let default: bool = false
+        let k: u64 = n
+        while k != NONE {
+            if k + 1 == goals.len() { default = true }
+            row.push((k, next[k] != NONE))
+            k = next[k]
+        }
+        if default { last = move row } else { for one in row { order.push(one) } }
+    }
+    for one in last { order.push(one) }
+    if order.len() != goals.len() { fail m.refuse("switch cases that go on in a circle") }
+    order
+}
+
+/// Goes on in a case that its label and the case before it lead to, after that one was read. `before` is what the label has, and `first` gets the statements before the
+/// `switch` that set the variables for what the two leave different. The case before it, whose statements are `list`, sets them at its end.
+priv fn Machine.fall(mut m: Machine, before: view PathState, mut first: Vec<u64>, mut list: Vec<u64>) fails { BadImage } {
+    if m.regs[ESP] != before.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") }
+    let label: PathState = PathState { regs: before.regs.clone(), slots: before.slots.clone(), flags: .Other, top: before.top, xmm: before.xmm.clone(), cleared: before.cleared.clone() }
+    // A variable from an earlier case in the same row already has what the label has.
+    for r in 0..8u64 {
+        if m.starts_as(m.regs[r], label.regs[r], first)? { label.regs[r] = m.regs[r] }
+        let (x, y): (u64, u64) = (m.xmm[r], label.xmm[r])
+        if m.matches(x, y) { if m.is_set_to(first, m.exprs[x].text, m.exprs[y].text) { label.xmm[r] = x } }
+    }
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    let at: i64 = top
+    while at < 0 {
+        if m.slots.get_cloned(at) is .Some(held) {
+            if m.starts_as(held, label.slots.get_cloned(at) ?? .Lost, first)? { label.slots.insert(at, held) }
+        }
+        at += 4
+    }
+    if m.top != NONE && label.top != NONE { if m.is_set_to(first, m.exprs[m.top].text, m.exprs[label.top].text) { label.top = m.top } }
+    m.flags = .Other
+    m.merge(label, mut first, mut list)?
+}
+
+/// Whether one of the statements `first` sets the variable `name` to `text`.
+priv fn Machine.is_set_to(m: Machine, first: [u64], name: str, text: str) -> bool {
+    for k in first { if name == "var_${m.said[k].set}" && m.said[k].text == text { return true } }
+    false
+}
+
+/// Whether `held` is a variable that one of the statements `first` sets to `other`.
+priv fn Machine.starts_as(m: Machine, held: Held, other: Held, first: [u64]) -> bool fails { BadImage } {
+    if !(held is .Value(_) && other is .Value(_)) && !(held is .Single(_) && other is .Single(_)) { return false }
+    let name: str = m.whole_text(held)?
+    m.is_set_to(first, if name.starts_with("(int)var_") { name[5..].clone() } else { name }, m.whole_text(other)?)
+}
+
 /// Reads the `switch` whose index the block `at` checks, and whose jump is the block `jump`, in code that goes on with the block `follow`. Each of its cases has to be
-/// one block, which does nothing but return a value, or goes on after the `switch` with a `break`. Gives the block after it, or `NONE` when every case returns.
+/// one block, which does nothing but return a value, goes on after the `switch` with a `break`, or falls into one other case, which can also do more before it returns a value.
+/// Gives the block after it, or `NONE` when every case returns.
 /// Several cases, and code outside of it, can share a block that returns, which each then has a copy of.
 priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
     let k: u64 = p.g.blocks[jump].first
@@ -6196,6 +6282,10 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
             if from != at && from != jump && !goals.contains(from) && p.o.rank[from] < p.o.rank[exit] { fail m.refuse("branches that are not nested") }
         }
     }
+    let order: Vec<(u64, bool)> = m.case_order(p, goals, exit)?
+    let places: Vec<u64> = Vec.filled(goals.len(), 0)
+    for n in 0..order.len() { places[order[n].0] = n }
+    for n in 0..labels.len() { labels[n] = (labels[n].0.clone(), places[labels[n].1]) }
     m.flags = .Other
     let before: PathState = m.state()
     let above: Vec<u64> = std.mem.take(mut m.list)
@@ -6204,9 +6294,19 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     let going: Vec<u64> = []
     let states: Vec<PathState> = []
     let calls: u64 = m.calls.len()
+    // What sets the variables for the cases that another one falls into, before the `switch`.
+    let first: Vec<u64> = []
+    let entered: bool = false
     m.nest += 1
-    for to in goals {
-        m.back_to(before)
+    for (place, falls) in order {
+        let to: u64 = goals[place]
+        if entered {
+            let list: Vec<u64> = lists[lists.len() - 1].clone()
+            m.fall(before, mut first, mut list)?
+            lists[lists.len() - 1] = move list
+        } else { m.back_to(before) }
+        let more: bool = entered
+        entered = falls
         if to != exit {
             let b = p.g.blocks[to]
             if b.first < p.insns.len() { m.rva = p.insns[b.first].rva }
@@ -6215,14 +6315,17 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
                 if b.tail != NONE { fail m.refuse("a switch case that does not only return a value") }
                 let returned: bool = m.walk(image, starts, p, to, NONE, false, mut seen, depth)?
                 let list: Vec<u64> = std.mem.take(mut m.list)
-                if !returned || list.len() != 1 || !m.ends.contains(list[0]) || m.said[list[0]].text == "return;" {
+                let last: u64 = if list.len() == 0 { NONE } else { list[list.len() - 1] }
+                if !returned || (list.len() != 1 && !more) || !m.ends.contains(last) || m.said[last].text == "return;" {
                     m.rva = start
                     fail m.refuse("a switch case that does not only return a value")
                 }
+                if list.len() != 1 { for from in p.o.preds[to] { if from != at && from != jump && !goals.contains(from) { fail m.refuse("a switch case that other code leads to") } } }
                 lists.push(list)
                 continue
             }
             let _ = m.block(image, starts, p, to, mut seen, depth)?
+            if falls { lists.push(std.mem.take(mut m.list)); continue }
             if states.len() != 0 { if states[0].regs[ESP] != m.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") } }
         } else if states.len() != 0 { if states[0].regs[ESP] != m.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") } }
         going.push(lists.len())
@@ -6236,10 +6339,11 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     for n in 0..lists.len() {
         let list: Vec<u64> = lists[n].clone()
         if going.contains(n) { m.said.push(Said { text: "break;" }); list.push(m.said.len() - 1) }
-        m.said.push(Said { text: "case", loops: "case", body: list })
+        m.said.push(Said { text: if order[n].1 { "falls" } else { "case" }, loops: "case", body: list })
         body.push(m.said.len() - 1)
     }
     m.list = move above
+    for k in first { m.list.push(k) }
     m.say(Said { text, loops: "switch", labels, body })
     exit
 }
@@ -6545,11 +6649,21 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
         if s.loops == "switch" {
             let body: str = ""
             let empty: bool = true
-            for n in 0..s.body.len() {
+            let count: u64 = s.body.len()
+            // One can read what the one before it sets.
+            for k in 0..count {
+                let n: u64 = count - 1 - k
                 let list: str = m.text(m.said[s.body[n]].body, depth + 1, mut used)
-                if list != "$pad    break;\n" { empty = false } else if n + 1 == s.body.len() { continue }
-                for (label, place) in s.labels { if place == n { body.push("$pad$label:\n") } }
-                body.push(list)
+                if list != "" && list != "$pad    break;\n" { empty = false }
+                else if k == 0 && s.labels[s.labels.len() - 1].1 == n {
+                    // The default does nothing, but C has no label right before the end.
+                    let entered: bool = false
+                    if n != 0 { entered = m.said[s.body[n - 1]].text == "falls" }
+                    if !entered { continue }
+                }
+                let labels: str = ""
+                for (label, place) in s.labels { if place == n { labels.push("$pad$label:\n") } }
+                body = "$labels$list$body"
             }
             if empty { continue }
             mark(s.text, "var_", mut used)
@@ -6832,6 +6946,8 @@ priv fn with_case_blocks(body: str) -> str {
     for k in 0..lines.len() {
         let line: str = lines[k].clone()
         if k != 0 { text.push("\n") }
+        // One that falls into the next one ends at the label of that.
+        if inside && line.ends_with(":") && (line.starts_with("${open}case ") || line == "${open}default:") { text.push("$open}\n"); inside = false }
         text.push(line)
         if inside {
             if line == "$open    break;" || line.starts_with("$open    return") { text.push("\n$open}"); inside = false }
