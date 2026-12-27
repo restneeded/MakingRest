@@ -5099,6 +5099,64 @@ test "an indirect call in a thiscall function of a 32-bit x86 file with an uncle
         assert ran(pair_x86(sets, r.0), ["function", "0x1040"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
+
+test "a thiscall function in a 32-bit x86 file passes its ecx on to a parameter or loaded pointer with a long double argument and result" {
+    // mov ecx, [esp + 4]; push [esp + 20], four times; call 0x1040; ret
+    // 0x1040: sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; fld tbyte ptr [esp + 8]; faddp; ret 16
+    let image = pair_x86("8b4c2404 ff742414 ff742414 ff742414 ff742414 e827000000 c3", "83ec0c db6c2414 db3c24 ff542410 db6c2408 dec1 c21000")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "long double __thiscall sub_1040(int param_1, long double (__thiscall *param_2)(int, long double), long double param_3) {\n    long double call_1 = param_2(param_1, param_3);\n    return call_1 + param_3;\n}\n"
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c
+        == "long double Max(int param_1, int param_2, long double param_3) {\n    long double call_1 = sub_1040(param_1, (long double (__thiscall *)(int, long double))param_2, param_3);\n    return call_1;\n}\n"
+    // mov eax, [ecx]; sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; call [eax + 8]; fld tbyte ptr [esp + 4]; faddp; ret 12, which reads ecx only for the table
+    assert image_c_x86(coded_x86("8b01 83ec0c db6c2410 db3c24 ff5008 db6c2404 dec1 c20c00"))?
+        == "long double __thiscall Max(int* param_1, long double param_2) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    long double call_1 = (*(long double (__thiscall *)(int*, long double))var_2)(param_1, param_2);\n    return call_1 + param_2;\n}\n"
+    // fld tbyte ptr [ecx]; sub esp, 12; fstp tbyte ptr [esp]; call [esp + 16]; add esp, 12; fld tbyte ptr [esp + 8]; faddp; ret 16, where the caller removes the argument
+    assert image_c_x86(coded_x86("db29 83ec0c db3c24 ff542410 83c40c db6c2408 dec1 c21000"))?
+        == "long double __thiscall Max(long double* param_1, long double (*param_2)(long double), long double param_3) {\n    long double var_1;\n\n    var_1 = *param_1;\n    long double call_1 = param_2(var_1);\n    return call_1 + param_3;\n}\n"
+}
+
+test "a fastcall function in a 32-bit x86 file passes its ecx and edx on to a parameter with long double, double and float arguments" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; push [esp + 36], seven times; call 0x1040; ret
+    // 0x1040: mov eax, [esp + 4]; sub esp, 24; fld dword ptr [esp + 52]; fstp dword ptr [esp + 20]; fld qword ptr [esp + 44]; fstp qword ptr [esp + 12];
+    // fld tbyte ptr [esp + 32]; fstp tbyte ptr [esp]; call eax; fld tbyte ptr [esp + 8]; faddp; ret 28
+    let image = pair_x86("8b4c2404 8b542408 ff742424 ff742424 ff742424 ff742424 ff742424 ff742424 ff742424 e817000000 c3",
+        "8b442404 83ec18 d9442434 d95c2414 dd44242c dd5c240c db6c2420 db3c24 ffd0 db6c2408 dec1 c21c00")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "long double __fastcall sub_1040(int param_1, int param_2, long double (__fastcall *param_3)(int, int, long double, double, float), long double param_4, double param_5, float param_6) {\n    long double call_1 = param_3(param_1, param_2, param_4, param_5, param_6);\n    return call_1 + param_4;\n}\n"
+}
+
+test "an indirect call in a thiscall function of a 32-bit x86 file with a long double and another x87 state, type or cleanup is refused" {
+    // mov ecx, [esp + 4]; push [esp + 20], four times; call 0x1040; ret
+    let sets = "8b4c2404 ff742414 ff742414 ff742414 ff742414 e827000000 c3"
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16], and the same with mov ecx, 5 before the call
+    let call = "83ec0c db6c2414 db3c24 ff542410"
+    let set = "83ec0c db6c2414 db3c24 b905000000 ff542410"
+    let refused: [(str, str, str); 7] = [
+        // fld tbyte ptr [esp + 8]; the call; faddp; ret 16, with a value on the x87 stack at the call
+        (sets.clone(), "db6c2408 $call dec1 c21000", "a call with an earlier result on the x87 stack at rva 0x104e"),
+        // The call with ecx; fld tbyte ptr [esp + 8]; faddp; fstp st(0); the call with ecx; inc eax; ret 16, with a `long double` and an `int` as the result
+        (sets.clone(), "$set db6c2408 dec1 ddd8 $set 40 c21000", "a parameter that is called with different types of results at rva 0x106a"),
+        // The call with ecx; push 5; mov ecx, 5; call [esp + 8]; inc eax; ret 16, with an `int` as the argument
+        (sets.clone(), "$set 6a05 b905000000 ff542408 40 c21000", "a parameter that is called with different types of arguments at rva 0x105a"),
+        // The call; add eax, [esp + 8]; ret 16, which also uses a part of the `long double` as an integer
+        (sets.clone(), "$call 03442408 c21000", "a parameter that is a `long double` and also something else at rva 0x1043"),
+        // The call with ecx; add esp, 12; inc eax; ret 16, where the caller removes the argument next to a new ecx
+        (sets.clone(), "$set 83c40c 40 c21000", "an indirect call of a parameter that can have arguments at rva 0x104f"),
+        // The call; fld tbyte ptr [esp + 8]; faddp; ret 12, which leaves a part of the `long double`
+        (sets.clone(), "$call db6c2408 dec1 c20c00", "a return that removes parameters at rva 0x1054"),
+        // The same with ret 16, for push [esp + 16], four times; call 0x1040; ret, which sets no ecx
+        ("ff742410 ff742410 ff742410 ff742410 e82b000000 c3", "$call db6c2408 dec1 c21000", "a return that removes parameters at rva 0x1054"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "0x1040"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
 test "a function in a 32-bit x86 file that does not pass its own ecx on is refused" {
     // mov ecx, [esp + 4]; call 0x1040; ret
     let sets = "8b4c2404 e837000000 c3"

@@ -3703,10 +3703,9 @@ priv fn Machine.is_stdcall(m: Machine) -> bool {
 
 /// Whether the function, read with its first parameters in `ecx` and also `edx`, is a thiscall or a fastcall one that is read here: it uses each of these as an integer of 4 bytes or
 /// a pointer, reads any others on the stack, without one between them that it does not, removes exactly these, and returns what a stdcall one can. `numbers` is whether each parameter
-/// is in the C as a number. One that uses a `long double` cannot also call a parameter or a loaded pointer, as for a stdcall one, and none can call what is in these registers.
+/// is in the C as a number. Unlike a stdcall one, it can use a `long double` and also call a parameter or a loaded pointer, but none can call what is in these registers.
 /// Without any on the stack, its return is as that of a cdecl function, and `calls_with_registers` has to tell.
 priv fn Machine.is_register_call(m: Machine, numbers: [bool]) -> bool {
-    if m.has_tword && m.callees.len() != 0 { return false }
     let kind: str = m.returns.clone() ?? ""
     if !(is_long(kind) || kind is "" | "int" | "unsigned int" | "double" | "float" | "long double") { return false }
     if m.removed() != (m.params.len().to_i64() - m.in_registers.to_i64()) * 4 { return false }
@@ -3715,7 +3714,7 @@ priv fn Machine.is_register_call(m: Machine, numbers: [bool]) -> bool {
         // What is in a register is no `float`, and not the first part of a number that goes on in the next one or in the stack.
         if m.floats.contains(n) || m.doubles.contains(n) || m.longs.contains(n) || m.twords.contains(n) { return false }
     }
-    for n in 1..m.params.len() + 1 { if m.params[n - 1] == "" || (m.functions.contains(n) && (m.has_tword || n <= m.in_registers)) { return false } }
+    for n in 1..m.params.len() + 1 { if m.params[n - 1] == "" || (m.functions.contains(n) && n <= m.in_registers) { return false } }
     true
 }
 
