@@ -3501,6 +3501,47 @@ test "an indirect call in a 32-bit x86 file of a pointer that is loaded through 
     }
 }
 
+test "an indirect call in a 32-bit x86 file through a table that is loaded through ecx has that ecx as its first argument before mixed ones" {
+    let c: str = "int Max(int* param_1, int param_2, double param_3) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    int call_1 = (*(int (__thiscall *)(int*, double, int))var_2)(param_1, param_3, param_2);\n    return call_1 + 1;\n}\n"
+    // push ebp; mov ebp, esp; mov ecx, [ebp + 8]; mov eax, [ecx]; push [ebp + 12]; sub esp, 8; fld qword ptr [ebp + 16]; fstp qword ptr [esp]; call [eax + 8]; inc eax; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b4d08 8b01 ff750c 83ec08 dd4510 dd1c24 ff5008 40 5d c3"))? == c
+    // The same with mov edx, [ecx]; call [edx + 8]
+    assert image_c_x86(coded_x86("55 8bec 8b4d08 8b11 ff750c 83ec08 dd4510 dd1c24 ff5208 40 5d c3"))? == c
+    // mov ecx, [esp + 4]; mov eax, [ecx]; push ecx; call [eax + 8]; inc eax; ret, a stdcall method, which only has it on the stack
+    assert image_c_x86(coded_x86("8b4c2404 8b01 51 ff5008 40 c3"))?
+        == "int Max(int* param_1) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    int call_1 = (*(int (__stdcall *)(int*))var_2)(param_1);\n    return call_1 + 1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file through a table that is loaded through ecx with a float argument and a double result has their types" {
+    // push ebp; mov ebp, esp; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; mov ecx, [ebp + 8]; mov eax, [ecx]; call [eax + 4]; fadd qword ptr [ebp + 16]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 51 d9450c d91c24 8b4d08 8b01 ff5004 dc4510 5d c3"))?
+        == "double Max(int* param_1, float param_2, double param_3) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 4);\n    double call_1 = (*(double (__thiscall *)(int*, float))var_2)(param_1, param_2);\n    return call_1 + param_3;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file through a table that is loaded through ecx is refused when ecx is lost or the convention is unclear" {
+    let refused: [(str, str); 8] = [
+        // mov ecx, [esp + 4]; mov eax, [ecx]; cmp dword ptr [esp + 8], 0; je 0x1014; push 1; call [eax + 8]; inc eax; ret; 0x1014: mov eax, 7; ret, where ecx is from an earlier block
+        ("8b4c2404 8b01 837c240800 7407 6a01 ff5008 40 c3 b807000000 c3", "0x100f"),
+        // push 1; mov ecx, [esp + 8]; mov eax, [ecx]; not ecx; call [eax + 8]; inc eax; ret
+        ("6a01 8b4c2408 8b01 f7d1 ff5008 40 c3", "0x100a"),
+        // push 1; mov ecx, [esp + 8]; mov eax, [ecx + 4]; call [eax + 8]; inc eax; ret, where the table is not at the start
+        ("6a01 8b4c2408 8b4104 ff5008 40 c3", "0x1009"),
+        // push 1; mov ecx, [esp + 8]; mov eax, [ecx]; call [eax + 8]; add esp, 4; inc eax; ret, where the caller removes the 1
+        ("6a01 8b4c2408 8b01 ff5008 83c404 40 c3", "0x1008"),
+        // push 1; mov edx, 2; mov ecx, [esp + 8]; mov eax, [ecx]; call [eax + 8]; inc eax; ret, which can be fastcall
+        ("6a01 ba02000000 8b4c2408 8b01 ff5008 40 c3", "0x100d"),
+        // push [esp + 4]; mov ecx, [esp + 8]; mov eax, [ecx]; call [eax + 8]; inc eax; ret, which can be stdcall
+        ("ff742404 8b4c2408 8b01 ff5008 40 c3", "0x100a"),
+        // mov ecx, [esp + 4]; mov eax, [ecx]; call [eax + 8]; inc eax; ret, with nothing on the stack
+        ("8b4c2404 8b01 ff5008 40 c3", "0x1006"),
+        // The same with mov edx, [ecx]; call [edx + 8]
+        ("8b4c2404 8b11 ff5208 40 c3", "0x1006"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: an indirect call of a loaded pointer that can have arguments at rva ${r.1} is not supported"
+    }
+}
+
 test "indirect calls in a 32-bit x86 file of a loaded pointer that do not agree, or of one that is anything else, are refused" {
     let refused: [(str, str); 9] = [
         // push esi; mov esi, [esp + 8]; call [esi + 4]; push 1; call [esi + 4]; add esp, 4; pop esi; mov eax, 7; ret
