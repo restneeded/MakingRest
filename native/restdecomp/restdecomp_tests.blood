@@ -6903,6 +6903,84 @@ test "a pointer parameter or loaded pointer that a function of a 32-bit x86 file
     }
 }
 
+test "the typed pointer that a call in a 32-bit x86 file gives is read, written and returned with bytes added" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8; add eax, 4; mov ecx, [esp + 12]; mov edx, [eax]; mov [eax + 8], edx; mov edx, [eax + ecx*4];
+    // mov [eax + 4], edx; ret
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    let call = "ff742408 ff742408 e833000000 83c408"
+    let callee = "8b442404 8b4c2408 8908 c3"
+    let c: str = """
+        int* Max(int param_1, int param_2, int param_3) {
+            int var_1;
+            int var_2;
+
+            int* call_1 = sub_1040((int*)param_1, param_2);
+            var_1 = *(int*)((char*)call_1 + 4);
+            *(int*)((char*)call_1 + 12) = var_1;
+            var_2 = ((int*)((char*)call_1 + 4))[param_3];
+            *(int*)((char*)call_1 + 8) = var_2;
+            return (int*)((char*)call_1 + 4);
+        }
+        """
+    assert image_c_x86(pair_x86("$call 83c004 8b4c240c 8b10 895008 8b1488 895004 c3", callee))?.trim() == c.trim()
+    // mov ecx, [esp + 12]; add eax, ecx; mov [eax], ecx; ret
+    assert image_c_x86(pair_x86("$call 8b4c240c 03c1 8908 c3", callee))?
+        == "int* Max(int param_1, int param_2, int param_3) {\n    int* call_1 = sub_1040((int*)param_1, param_2);\n    *(int*)((char*)call_1 + param_3) = param_3;\n    return (int*)((char*)call_1 + param_3);\n}\n"
+    // add eax, 4; ret, which does not tell what is there
+    assert image_c_x86(pair_x86("$call 83c004 c3", callee))?
+        == "void* Max(int param_1, int param_2) {\n    int* call_1 = sub_1040((int*)param_1, param_2);\n    return (void*)((char*)call_1 + 4);\n}\n"
+    // add eax, 4; mov ecx, [esp + 12]; mov byte ptr [eax + ecx], 0, or the same with the registers the other way around; ret
+    // 0x1040: mov eax, [esp + 4]; mov byte ptr [eax], 0; ret
+    for store in ["c6040800", "c6040100"] {
+        let bytes: str = image_c_x86(pair_x86("$call 83c004 8b4c240c $store c3", "8b442404 c60000 c3"))?
+        assert std.text.contains(bytes, "*)((char*)call_1 + 4))[param_3] = 0;\n")
+    }
+}
+
+test "the typed pointer that a call in a 32-bit x86 file gives is read, written and returned with bytes subtracted" {
+    // The same as the first one above with sub eax, 4
+    let c: str = """
+        int* Max(int param_1, int param_2, int param_3) {
+            int var_1;
+            int var_2;
+
+            int* call_1 = sub_1040((int*)param_1, param_2);
+            var_1 = *(int*)((char*)call_1 - 4);
+            *(int*)((char*)call_1 + 4) = var_1;
+            var_2 = ((int*)((char*)call_1 - 4))[param_3];
+            *call_1 = var_2;
+            return (int*)((char*)call_1 - 4);
+        }
+        """
+    assert image_c_x86(pair_x86("ff742408 ff742408 e833000000 83c408 83e804 8b4c240c 8b10 895008 8b1488 895004 c3", "8b442404 8b4c2408 8908 c3"))?.trim() == c.trim()
+}
+
+test "the typed pointer that a call in a 32-bit x86 file gives is not used with bytes added or subtracted as one to another type" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    let call = "ff742408 ff742408 e833000000 83c408"
+    let callee = "8b442404 8b4c2408 8908 c3"
+    for (code, at) in [
+        // add eax, 2; mov eax, [eax], which is in the middle of the number there
+        ("83c002 8b00", "13"),
+        // sub eax, 4; movsx eax, byte ptr [eax + 4]
+        ("83e804 0fbe4004", "13"),
+        // add eax, 4 or sub eax, 4; mov ecx, [esp + 12]; movsx eax, word ptr [eax + ecx*2]
+        ("83c004 8b4c240c 0fbf0448", "17"),
+        ("83e804 8b4c240c 0fbf0448", "17"),
+        // mov ecx, [esp + 12]; add eax, ecx; movsx eax, byte ptr [eax]
+        ("8b4c240c 03c1 0fbe00", "16"),
+    ] {
+        assert ran(pair_x86("$call $code c3", callee), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x10$at is not supported"
+    }
+    // inc eax, which is in the middle of that number; or mov ecx, [esp + 12]; sub eax, ecx, which can be the distance of two pointers; ret
+    for (code, text) in [("40", "+ 1"), ("8b4c240c 2bc1", "- param_3")] {
+        let c: str = image_c_x86(pair_x86("$call $code c3", callee))?
+        assert c.starts_with("int Max(") && c.ends_with("    return (int)call_1 $text;\n}\n")
+    }
+}
+
 test "a sum or difference of numbers that a function of a 32-bit x86 file returns is no pointer" {
     // push [esp + 8], twice; call 0x1040; add esp, 8; mov eax, [eax]; ret
     let call = "ff742408 ff742408 e833000000 83c408 8b00 c3"

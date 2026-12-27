@@ -22,7 +22,7 @@
 /// loaded through a pointer parameter, at an offset or an index, or through any number of other pointers that were loaded so. What is at the address in such a loaded pointer, or at a fixed
 /// positive offset from it, is read and written with a cast to its type. A loop can load the next pointer through the one before, as one that follows a linked list does: the
 /// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. A function of the file that returns such a pointer, a pointer parameter, or one that was loaded outside a loop, as it is or with bytes added or subtracted, has its type as its result,
-/// and code that calls it directly reads and writes through that. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// and code that calls it directly reads and writes through that, also with bytes added or subtracted, and can return it so. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -806,9 +806,24 @@ priv fn Machine.reach(mut m: Machine, k: u64, offset: i64, size: u8, kind: str, 
     }
 }
 
-/// Whether `held` is the typed pointer that a call gave.
+/// Whether `held` is the typed pointer that a call gave, also with bytes added or subtracted. The difference of two is a number.
 priv fn Machine.is_given(m: Machine, held: Held) -> bool {
-    if held is .Value(k) { m.exprs[k].given != NONE } else { false }
+    let .Value(k) = held else { return false }
+    if m.exprs[k].sum is .Some((x, y, minus)) {
+        if minus { return m.is_given(x) && !m.is_given(y) }
+        return m.is_given(x) || m.is_given(y)
+    }
+    m.exprs[k].given != NONE
+}
+
+/// How many bytes `held` is after the pointer that `loaded_base` finds in it, or none when that is not a constant.
+priv fn Machine.bytes_after(m: Machine, held: Held) -> Option<i64> {
+    let .Value(k) = held else { return .None }
+    let .Some((x, y, _)) = m.exprs[k].sum else { return .Some(0) }
+    // `subtract` adds the opposite of a constant.
+    let .Number(b) = y else { return .None }
+    let .Some(before) = m.bytes_after(x) else { return .None }
+    .Some(fit(before + fit(b.to_i64(), 4), 4))
 }
 
 /// The C of the loaded or returned pointer with the index `k` in `exprs`, where it is cast to a pointer or used as one.
@@ -937,6 +952,12 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
     let index: Held = m.regs[at.index.to_u64()]
     let n: u64 = m.whole_parameter(m.regs[at.base.to_u64()])
     let base: str = ""
+    if m.is_given(m.regs[at.base.to_u64()]) {
+        // The index is no pointer then, which without a scale could be the other way around.
+        let other: u64 = m.whole_parameter(index)
+        if size == 1 && other != NONE && m.pointees[other - 1].parts.len() != 0 { return .None }
+        return m.loaded_element(at, size, kind)?
+    }
     if m.is_given(index) {
         // Only without a scale can this be the pointer, and then the base is none.
         if size != 1 || (n != NONE && m.pointees[n - 1].parts.len() != 0) { return .None }
@@ -998,7 +1019,7 @@ priv fn Machine.loaded_place(mut m: Machine, at: Mem, kind: str) -> Option<(u64,
     }
     let walks: u64 = m.exprs[k].walks
     let given: u64 = m.exprs[k].given
-    if !m.exprs[k].loaded && walks == NONE && given == NONE { return .None }
+    if !m.exprs[k].loaded && walks == NONE && given == NONE { return m.moved_place(at, whole, kind)? }
     m.reach(k, offset, at.size, kind, false)
     let to: str = type_of_part(at.size, kind)
     let from: str = m.pointer_text(k)
@@ -1011,6 +1032,24 @@ priv fn Machine.loaded_place(mut m: Machine, at: Mem, kind: str) -> Option<(u64,
         if typed && offset == 0 { return .Some((k, "*$from")) }
     }
     .Some((k, if offset == 0 { "*($to*)$from" } else { "*($to*)((char*)$from + $offset)" }))
+}
+
+/// `loaded_place` for the address `whole` in `exprs`, when that is the typed pointer that a call gave with bytes added or subtracted. Where these are not a
+/// constant it can be anywhere in what is there, so all of that has one type then, as for an index.
+priv fn Machine.moved_place(mut m: Machine, at: Mem, whole: u64, kind: str) -> Option<(u64, str)> fails { BadImage } {
+    if at.index != NO_REG { return .None }
+    let .Some((k, text)) = m.loaded_base(.Value(whole))? else { return .None }
+    let given: u64 = m.exprs[k].given
+    if given == NONE { return .None }
+    let to: str = type_of_part(at.size, kind)
+    let .Some(offset) = m.bytes_after(.Value(whole)) else {
+        let _ = m.aim_given(given, 0, at.size, kind, true)?
+        return .Some((k, "*($to*)($text)"))
+    }
+    let typed: bool = m.aim_given(given, offset, at.size, kind, false)?
+    let from: str = m.pointer_text(k)
+    if offset == 0 { return .Some((k, if typed { "*$from" } else { "*($to*)$from" })) }
+    .Some((k, "*($to*)((char*)$from ${if offset < 0 { "- ${-offset}" } else { "+ $offset" }})"))
 }
 
 /// What `element` or `loaded_place` names now, in a variable, as its index in `exprs`.
@@ -3807,17 +3846,17 @@ priv fn Machine.typed_pointer(m: Machine, text: str) -> Option<Given> {
     .None
 }
 
-/// What `held` is a pointer to when it is a pointer parameter, or one that was loaded outside a loop, with bytes added or subtracted: that pointer, the C of
+/// What `held` is a pointer to when it is a pointer parameter, one that was loaded outside a loop, or one that a call gave, with bytes added or subtracted: that pointer, the C of
 /// `held` as a `char*`, and how many bytes, or none when that is not a constant. The other side of a sum has to be one that `is_offset` allows, and only a
 /// constant is subtracted, since the difference with anything else can be one of two pointers.
 priv fn Machine.moved_pointer(m: Machine, held: Held) -> Option<(Given, str, Option<i64>)> fails { BadImage } {
     let .Value(k) = held else { return .None }
     let .Some((x, y, minus)) = m.exprs[k].sum else {
         let text: str = m.exprs[k].text.clone()
-        // One that a loop changes or a call gave has a cast.
-        if text.starts_with("(") { return .None }
+        // One that a loop changes has a cast too.
+        if text.starts_with("(") && m.exprs[k].given == NONE { return .None }
         let .Some(one) = m.typed_pointer(text) else { return .None }
-        return .Some((one, "(char*)$text", .Some(0)))
+        return .Some((one, "(char*)${m.uncast(text)}", .Some(0)))
     }
     if minus || !m.is_index(held) { return .None }
     if m.is_offset(y) {
