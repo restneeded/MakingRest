@@ -2824,9 +2824,9 @@ test "an indirect call in a 32-bit x86 file of an unknown target or with a wrong
         // push ecx; mov [esp], 0x10001082; call [esp]; pop ecx; ret, after the first instruction of that function
         ("51 c7042482100010 ff1424 59 c3", "an indirect call at rva 0x1008"),
         // call [esp + 4]; ret
-        ("ff542404 c3", "an indirect call at rva 0x1000"),
+        ("ff542404 c3", "an indirect call with a result of unknown type at rva 0x1000"),
         // mov eax, [esp + 4]; call eax; ret
-        ("8b442404 ffd0 c3", "an indirect call at rva 0x1004"),
+        ("8b442404 ffd0 c3", "an indirect call with a result of unknown type at rva 0x1004"),
         // mov eax, [esp + 4]; mov eax, [eax]; call [eax]; ret
         ("8b442404 8b00 ff10 c3", "an indirect call at rva 0x1006"),
         // call eax; ret
@@ -2843,6 +2843,44 @@ test "an indirect call in a 32-bit x86 file of an unknown target or with a wrong
         // 0x1060: mov eax, [esp + 4]; ret 4
         assert ran(indirect_x86(r.0, "b807000000 c3", "8b442404 c20400"), ["function", "Max"])
             == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter without arguments whose result is used is one of a pointer to an int function" {
+    // push ebp; mov ebp, esp; push esi; mov eax, [ebp + 8]; mov esi, [ebp + 12]; call eax; add eax, esi; pop esi; pop ebp; ret
+    let image = coded_x86("55 8bec 56 8b4508 8b750c ffd0 03c6 5e 5d c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "int Max(int (*param_1)(void), int param_2) {\n    int call_1 = param_1();\n    return call_1 + param_2;\n}\n"
+    // Its target is not known.
+    assert f.callees.len() == 0 && f.callee_names.len() == 0 && f.calls.len() == 0
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter without arguments whose result is dropped is one of a pointer to a void function" {
+    // call [esp + 4]; mov eax, 7; ret
+    assert image_c_x86(coded_x86("ff542404 b807000000 c3"))? == "int Max(void (*param_1)(void)) {\n    param_1();\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter that can have arguments or is also something else is refused" {
+    let refused: [(str, str); 6] = [
+        // push 1; call [esp + 8]; add esp, 4; inc eax; ret
+        ("6a01 ff542408 83c404 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1002"),
+        // mov eax, [esp + 4]; push [esp + 8]; call eax; mov eax, 7; ret, where the function removes its argument
+        ("8b442404 ff742408 ffd0 b807000000 c3", "an indirect call of a parameter that can have arguments at rva 0x1008"),
+        // mov ecx, [esp + 8]; call [esp + 4]; inc eax; ret
+        ("8b4c2408 ff542404 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1004"),
+        // mov edx, 1; call [esp + 4]; inc eax; ret
+        ("ba01000000 ff542404 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1005"),
+        // call [esp + 4]; add eax, [esp + 4]; ret
+        ("ff542404 03442404 c3", "a parameter that is called and also something else at rva 0x1000"),
+        // call [esp + 4]; fstp st(0); mov eax, 7; ret, where it gives a `double` or `float`
+        ("ff542404 ddd8 b807000000 c3", ""),
+    ]
+    for r in refused {
+        let said: str = ran(coded_x86(r.0), ["function", "Max"])
+        if r.1 == "" { assert said.starts_with("no pseudocode for this 32-bit x86 function: ") && said.ends_with(" at rva 0x1004 is not supported") }
+        else { assert said == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported" }
     }
 }
 
