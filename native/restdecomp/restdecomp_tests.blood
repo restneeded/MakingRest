@@ -6138,25 +6138,100 @@ test "reversed x87 subtraction and division of long doubles in a 32-bit x86 file
     for c in cases { assert c_x86("$start ${c.0} c3")? == "long double Max(long double param_1, long double param_2) {\n    return ${c.1};\n}\n" }
 }
 
-test "x87 arithmetic on a long double and a double, float, integer or constant in a 32-bit x86 file is refused" {
+test "a double or float next to a long double in a 32-bit x86 file is cast to one, and only rounded first where the code stored it" {
+    // fld tbyte ptr [esp + 4], and then fadd, fmul, fsub, fsubr, fdiv or fdivr of the double or float at [esp + 16]
+    let steps: [(str, str); 6] = [
+        ("44", "param_1 + (long double)param_2"), ("4c", "param_1 * ((long double)param_2)"), ("64", "param_1 - (long double)param_2"),
+        ("6c", "(long double)param_2 - param_1"), ("74", "param_1 / ((long double)param_2)"), ("7c", "(long double)param_2 / param_1"),
+    ]
+    for s in steps {
+        for (first, kind) in [("dc", "double"), ("d8", "float")] {
+            assert c_x86("db6c2404 $first${s.0}2410 c3")? == "long double Max(long double param_1, $kind param_2) {\n    return ${s.1};\n}\n"
+        }
+    }
+    let cases: [(str, str); 12] = [
+        // fld qword ptr [esp + 4]; fld tbyte ptr [esp + 12]; fsubp; ret
+        ("dd442404 db6c240c dee9 c3", "long double Max(double param_1, long double param_2) {\n    return (long double)param_1 - param_2;\n}\n"),
+        // fld qword ptr [esp + 4]; fmul qword ptr [esp + 12]; fld tbyte ptr [esp + 20]; faddp; ret, where the product keeps all its bits
+        ("dd442404 dc4c240c db6c2414 dec1 c3", "long double Max(double param_1, double param_2, long double param_3) {\n    return (long double)param_1 * ((long double)param_2) + param_3;\n}\n"),
+        // The same of two floats, and fld dword ptr [esp + 4]; fadd qword ptr [esp + 8]; fld tbyte ptr [esp + 16]; fmulp; ret
+        ("d9442404 d84c2408 db6c240c dec1 c3", "long double Max(float param_1, float param_2, long double param_3) {\n    return (long double)param_1 * ((long double)param_2) + param_3;\n}\n"),
+        ("d9442404 dc442408 db6c2410 dec9 c3", "long double Max(float param_1, double param_2, long double param_3) {\n    return ((long double)param_1 + (long double)param_2) * param_3;\n}\n"),
+        // fld dword ptr [esp + 4]; fadd dword ptr [esp + 8]; fmul qword ptr [esp + 12]; fld tbyte ptr [esp + 20]; faddp; ret, where a sum of floats is
+        // part of a product of doubles
+        ("d9442404 d8442408 dc4c240c db6c2414 dec1 c3",
+            "long double Max(float param_1, float param_2, double param_3, long double param_4) {\n    return ((long double)param_1 + (long double)param_2) * ((long double)param_3) + param_4;\n}\n"),
+        // sub esp, 8; fld qword ptr [esp + 12]; fmul qword ptr [esp + 20]; fstp qword ptr [esp]; fld qword ptr [esp]; fld tbyte ptr [esp + 28]; faddp;
+        // add esp, 8; ret, where the store rounds the product
+        ("83ec08 dd44240c dc4c2414 dd1c24 dd0424 db6c241c dec1 83c408 c3",
+            "long double Max(double param_1, double param_2, long double param_3) {\n    return (long double)((double)(param_1 * param_2)) + param_3;\n}\n"),
+        // The same of floats, with sub esp, 4
+        ("83ec04 d9442408 d84c240c d91c24 d90424 db6c2410 dec1 83c404 c3",
+            "long double Max(float param_1, float param_2, long double param_3) {\n    return (long double)((float)(param_1 * param_2)) + param_3;\n}\n"),
+        // sub esp, 8; fld qword ptr [esp + 12]; fmul qword ptr [esp + 20]; fld st(0); fstp qword ptr [esp]; fld tbyte ptr [esp + 28]; fmulp;
+        // fadd qword ptr [esp]; add esp, 8; ret, where only the copy in memory is rounded
+        ("83ec08 dd44240c dc4c2414 d9c0 dd1c24 db6c241c dec9 dc0424 83c408 c3",
+            "long double Max(double param_1, double param_2, long double param_3) {\n    return (long double)param_1 * ((long double)param_2) * param_3 + (long double)((double)(param_1 * param_2));\n}\n"),
+        // mov ecx, [esp + 12]; fld qword ptr [esp + 4]; fstp tbyte ptr [ecx]; ret, and the same of a float
+        ("8b4c240c dd442404 db39 c3", "void Max(double param_1, long double* param_2) {\n    *param_2 = (long double)param_1;\n}\n"),
+        ("8b4c2408 d9442404 db39 c3", "void Max(float param_1, long double* param_2) {\n    *param_2 = (long double)param_1;\n}\n"),
+        // mov ecx, [esp + 20]; fld qword ptr [esp + 4]; fadd qword ptr [esp + 12]; fstp tbyte ptr [ecx]; ret
+        ("8b4c2414 dd442404 dc44240c db39 c3", "void Max(double param_1, double param_2, long double* param_3) {\n    *param_3 = (long double)param_1 + (long double)param_2;\n}\n"),
+        // sub esp, 12; fld dword ptr [esp + 16]; fstp tbyte ptr [esp]; fld tbyte ptr [esp]; add esp, 12; ret
+        ("83ec0c d9442410 db3c24 db2c24 83c40c c3", "long double Max(float param_1) {\n    return (long double)param_1;\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+    // fld tbyte ptr [esp + 4]; fmul qword ptr [0x10002360]; ret, of a double in read-only data
+    assert image_c_x86(constant_x86("db6c2404 dc0d60230010 c3"))? == "long double Max(long double param_1) {\n    return param_1 * ((long double)2.0);\n}\n"
+}
+
+test "a store of a long double as a double or float in a 32-bit x86 file is a cast of all of it, and only what is loaded from there is rounded" {
+    let cases: [(str, str); 9] = [
+        // mov ecx, [esp + 16]; fld tbyte ptr [esp + 4]; fstp qword ptr [ecx], or fstp dword ptr [ecx]; ret
+        ("8b4c2410 db6c2404 dd19 c3", "void Max(long double param_1, double* param_2) {\n    *param_2 = (double)param_1;\n}\n"),
+        ("8b4c2410 db6c2404 d919 c3", "void Max(long double param_1, float* param_2) {\n    *param_2 = (float)param_1;\n}\n"),
+        // mov ecx, [esp + 28]; fld tbyte ptr [esp + 4]; fld tbyte ptr [esp + 16]; faddp; fstp qword ptr [ecx], or fstp dword ptr [ecx]; ret
+        ("8b4c241c db6c2404 db6c2410 dec1 dd19 c3", "void Max(long double param_1, long double param_2, double* param_3) {\n    *param_3 = (double)(param_1 + param_2);\n}\n"),
+        ("8b4c241c db6c2404 db6c2410 dec1 d919 c3", "void Max(long double param_1, long double param_2, float* param_3) {\n    *param_3 = (float)(param_1 + param_2);\n}\n"),
+        // mov ecx, [esp + 24]; fld tbyte ptr [esp + 4]; fmul qword ptr [esp + 16]; fstp dword ptr [ecx]; ret, which rounds once
+        ("8b4c2418 db6c2404 dc4c2410 d919 c3", "void Max(long double param_1, double param_2, float* param_3) {\n    *param_3 = (float)(param_1 * ((long double)param_2));\n}\n"),
+        // sub esp, 8; fld tbyte ptr [esp + 12]; fstp qword ptr [esp]; fld qword ptr [esp]; add esp, 8; ret, and the same of a float with sub esp, 4
+        ("83ec08 db6c240c dd1c24 dd0424 83c408 c3", "double Max(long double param_1) {\n    return (double)param_1;\n}\n"),
+        ("83ec04 db6c2408 d91c24 d90424 83c404 c3", "float Max(long double param_1) {\n    return (float)param_1;\n}\n"),
+        // sub esp, 8; fld tbyte ptr [esp + 12]; fld tbyte ptr [esp + 24]; faddp; fstp qword ptr [esp]; fld qword ptr [esp]; fld tbyte ptr [esp + 12];
+        // fmulp; add esp, 8; ret
+        ("83ec08 db6c240c db6c2418 dec1 dd1c24 dd0424 db6c240c dec9 83c408 c3",
+            "long double Max(long double param_1, long double param_2) {\n    return (long double)((double)(param_1 + param_2)) * param_1;\n}\n"),
+        // sub esp, 8; fld tbyte ptr [esp + 12]; fadd st, st(0); fld st(0); fstp qword ptr [esp]; fsub qword ptr [esp]; add esp, 8; ret, which is what
+        // the store rounded off
+        ("83ec08 db6c240c d8c0 d9c0 dd1c24 dc2424 83c408 c3",
+            "long double Max(long double param_1) {\n    return param_1 + param_1 - (long double)((double)(param_1 + param_1));\n}\n"),
+    ]
+    for c in cases { assert c_x86(c.0)? == c.1 }
+}
+
+test "x87 arithmetic on a long double and an integer, an x87 constant or a result that was never rounded to a double or float in a 32-bit x86 file is refused" {
     let refused: Vec<(str, str)> = []
-    // fld tbyte ptr [esp + 4], and then fadd, fmul, fsub, fsubr, fdiv and fdivr of a double, the same of a float, and fiadd and fisubr
-    for code in ["dc442410", "dc4c2410", "dc642410", "dc6c2410", "dc742410", "dc7c2410", "d8442410", "d84c2410", "d8642410", "d86c2410", "d8742410", "d87c2410", "da442410", "da6c2410"] {
-        refused.push(("db6c2404 $code c3", "0x1004"))
-    }
-    // The same first, and then fld qword ptr [esp + 16] or fld dword ptr [esp + 16], and faddp, fsubrp or fdiv st, st(1)
-    for code in ["dd442410", "d9442410"] {
-        for next in ["dec1", "dee1", "d8f1"] { refused.push(("db6c2404 $code $next c3", "0x1008")) }
-    }
-    // fld1 or fldpi; fmulp
-    for code in ["d9e8", "d9eb"] { refused.push(("db6c2404 $code dec9 c3", "0x1006")) }
-    // fld qword ptr [esp + 4]; fld tbyte ptr [esp + 12]; fsubp
-    refused.push(("dd442404 db6c240c dee9 c3", "0x1008"))
-    // fld tbyte ptr [esp + 4]; fld tbyte ptr [esp + 16]; faddp; fadd qword ptr [esp + 28], where a computed one is still a long double
-    refused.push(("db6c2404 db6c2410 dec1 dc44241c c3", "0x100a"))
+    // fld tbyte ptr [esp + 4], and then fiadd and fisubr
+    for code in ["da442410", "da6c2410"] { refused.push(("db6c2404 $code c3", "0x1004")) }
+    // fld1, fldz or fldpi; fmulp
+    for code in ["d9e8", "d9ee", "d9eb"] { refused.push(("db6c2404 $code dec9 c3", "0x1006")) }
+    // fild dword ptr [esp + 4]; fld tbyte ptr [esp + 8]; faddp
+    refused.push(("db442404 db6c2408 dec1 c3", "0x1008"))
+    // fild dword ptr [esp + 4]; fadd qword ptr [esp + 8]; fld tbyte ptr [esp + 16]; faddp
+    refused.push(("db442404 dc442408 db6c2410 dec1 c3", "0x100c"))
+    // fld qword ptr [esp + 4]; fld1; faddp; fld tbyte ptr [esp + 12]; faddp
+    refused.push(("dd442404 d9e8 dec1 db6c240c dec1 c3", "0x100c"))
+    // fld dword ptr [esp + 4]; fld1; faddp; fld tbyte ptr [esp + 8]; faddp
+    refused.push(("d9442404 d9e8 dec1 db6c2408 dec1 c3", "0x100c"))
+    // fld qword ptr [esp + 4] or fld dword ptr [esp + 4]; fsqrt; fld tbyte ptr [esp + 12]; faddp
+    for code in ["dd442404", "d9442404"] { refused.push(("$code d9fa db6c240c dec1 c3", "0x100a")) }
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: x87 arithmetic on a `long double` and another type at rva ${r.1} is not supported"
     }
+    // push [esp + 8] twice; call [cos]; add esp, 8; fld tbyte ptr [esp + 12]; fmulp; ret, as the result can have more bits than a double
+    assert ran(import_x86("ff742408 ff742408 ff1510220010 83c408 db6c240c dec9 c3", "msvcrt.dll", "cos"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: x87 arithmetic on a `long double` and another type at rva 0x1015 is not supported"
 }
 
 test "comparisons, conversions and other x87 instructions of a long double in a 32-bit x86 file, and other uses of it, are refused" {
@@ -6167,18 +6242,16 @@ test "comparisons, conversions and other x87 instructions of a long double in a 
     for code in ["d9e1", "d9e0", "d9fa", "d9fe", "d9fb", "d9f2", "d9fc", "d9f4"] { refused.push(("$start $code c3", "this x87 instruction on a `long double` at rva 0x1004")) }
     // fcomp of a double, ficomp, ftst and fxam
     for code in ["dc5c2410", "da5c2410", "d9e4", "d9e5"] { refused.push(("$start $code c3", "a comparison of a `long double` at rva 0x1004")) }
-    // mov ecx, [esp + 16]; fstp qword ptr [ecx], fstp dword ptr [ecx] or fisttp dword ptr [ecx]
-    for code in ["dd19", "d919", "db09"] { refused.push(("8b4c2410 $start $code c3", "a conversion of a `long double` at rva 0x1008")) }
-    // fstp qword ptr [esp + 4]
-    refused.push(("$start dd5c2404 c3", "a conversion of a `long double` at rva 0x1004"))
+    // mov ecx, [esp + 16]; fisttp dword ptr [ecx]
+    refused.push(("8b4c2410 $start db09 c3", "a conversion of a `long double` at rva 0x1008"))
     // fld tbyte ptr [esp + 16], and then fpatan, fyl2x, fscale and fprem
     for code in ["d9f3", "d9f1", "d9fd", "d9f8"] { refused.push(("$start db6c2410 $code c3", "this x87 instruction on a `long double` at rva 0x1008")) }
     // fucompp and fcompi st(1)
     for code in ["dae9", "dff1"] { refused.push(("$start db6c2410 $code c3", "a comparison of a `long double` at rva 0x1008")) }
-    // mov ecx, [esp + 12]; fld qword ptr [esp + 4], fld dword ptr [esp + 4] or fild dword ptr [esp + 4]; fstp tbyte ptr [ecx]
-    for code in ["dd442404", "d9442404", "db442404"] { refused.push(("8b4c240c $code db39 c3", "a conversion to a `long double` at rva 0x1008")) }
-    // fld tbyte ptr [esp + 16]; faddp; and then fstp qword ptr [esp + 4] or ftst, of a computed one
-    refused.push(("$start db6c2410 dec1 dd5c2404 c3", "a conversion of a `long double` at rva 0x100a"))
+    // mov ecx, [esp + 12]; fild dword ptr [esp + 4]; fstp tbyte ptr [ecx], and fld qword ptr [esp + 4]; fsqrt; fstp tbyte ptr [ecx]
+    refused.push(("8b4c240c db442404 db39 c3", "a conversion to a `long double` at rva 0x1008"))
+    refused.push(("8b4c240c dd442404 d9fa db39 c3", "a conversion to a `long double` at rva 0x100a"))
+    // fld tbyte ptr [esp + 16]; faddp; ftst, of a computed one
     refused.push(("$start db6c2410 dec1 d9e4 c3", "a comparison of a `long double` at rva 0x100a"))
     // mov ecx, [esp + 4]; fld1; fstp tbyte ptr [ecx]
     refused.push(("8b4c2404 d9e8 db39 c3", "a conversion to a `long double` at rva 0x1006"))
