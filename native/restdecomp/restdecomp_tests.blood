@@ -3465,8 +3465,7 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
     let call = "83ec0c db6c2414 db3c24 ff542410"
     let conventions = "a parameter that is called with different calling conventions"
     let results = "a parameter that is called with different types of results"
-    let loaded = "an indirect call of a loaded pointer with a `long double`"
-    let refused: [(str, str); 8] = [
+    let refused: [(str, str); 7] = [
         // The call; inc eax; add esp, 12; ret, where the caller removes it later
         ("$call 40 83c40c c3", "a return with an unbalanced stack at rva 0x1012"),
         // The call; add esp, 12; the call; inc eax; ret, with cdecl first, and the same with stdcall first
@@ -3480,8 +3479,77 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
         ("$call 6a05 ff542408 40 c3", "a parameter that is called with different types of arguments at rva 0x1010"),
         // The call; fld tbyte ptr [esp + 8]; faddp; ret 16, which is stdcall itself
         ("$call db6c2408 dec1 c21000", "a return that removes parameters at rva 0x1014"),
-        // mov eax, [esp + 4]; the call as call [eax]; inc eax; ret, which is neither a parameter nor in a table
-        ("8b442404 83ec0c db6c2414 db3c24 ff10 40 c3", "$loaded at rva 0x100e"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a loaded pointer to a stdcall function with a long double argument and result has a cast to its type" {
+    let load = "    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 8);\n"
+    let cases: [(str, str); 5] = [
+        // push ebp; mov ebp, esp; mov eax, [ebp + 8]; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp]; call [eax + 8];
+        // fld tbyte ptr [ebp + 12]; faddp; pop ebp; ret, where the function removes the 12 bytes
+        ("55 8bec 8b4508 83ec0c db6d0c db3c24 ff5008 db6d0c dec1 5d c3",
+            "long double Max(void* param_1, long double param_2) {\n$load    long double call_1 = (*(long double (__stdcall *)(long double))var_1)(param_2);\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; mov eax, [eax + 8]; test eax, eax; je 0x1019; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call eax;
+        // fstp st(0); 0x1019: mov eax, 7; ret, which drops the result
+        ("8b442404 8b4008 85c0 740e 83ec0c db6c2414 db3c24 ffd0 ddd8 b807000000 c3",
+            "int Max(void* param_1, long double param_2) {\n$load    if (var_1 != 0) {\n        (*(double (__stdcall *)(long double))var_1)(param_2);\n    }\n    return 7;\n}\n"),
+        // mov eax, [esp + 4]; mov edx, [eax]; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [edx + 8]; fld tbyte ptr [esp + 8];
+        // faddp; ret, as for a virtual method
+        ("8b442404 8b10 83ec0c db6c2414 db3c24 ff5208 db6c2408 dec1 c3",
+            "long double Max(int* param_1, long double param_2) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    long double call_1 = (*(long double (__stdcall *)(long double))var_2)(param_2);\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; push 5; call [eax + 8]; fld tbyte ptr [esp + 8]; faddp; ret
+        ("8b442404 6a05 ff5008 db6c2408 dec1 c3",
+            "long double Max(void* param_1, long double param_2) {\n$load    long double call_1 = (*(long double (__stdcall *)(int))var_1)(5);\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [eax]; inc eax; ret
+        ("8b442404 83ec0c db6c2414 db3c24 ff10 40 c3",
+            "int Max(int* param_1, long double param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    int call_1 = (*(int (__stdcall *)(long double))var_1)(param_2);\n    return call_1 + 1;\n}\n"),
+    ]
+    for c in cases { assert image_c_x86(coded_x86(c.0))? == c.1 }
+}
+
+test "an indirect call in a 32-bit x86 file of a loaded pointer to a stdcall void function with an int, a long double, a double, a float and a pointer has their types" {
+    // push [ebp + 40]; sub esp, 24; fld dword ptr [ebp + 36]; fstp dword ptr [esp + 20]; fld qword ptr [ebp + 28]; fstp qword ptr [esp + 12];
+    // fld tbyte ptr [ebp + 16]; fstp tbyte ptr [esp]; push [ebp + 12], for a function that removes the 32 bytes
+    let set = "ff7528 83ec18 d94524 d95c2414 dd451c dd5c240c db6d10 db3c24 ff750c"
+    let types = "int, long double, double, float"
+    let others = "int param_2, long double param_3, double param_4, float param_5"
+    let load = "    var_1 = *(int*)((char*)param_1 + 8);\n"
+    let given = "var_1)(param_2, param_3, param_4, param_5, param_6);"
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; the arguments; call [eax + 8]; mov ecx, [ebp + 40]; fld tbyte ptr [ecx]; fstp tbyte ptr [ecx + 12];
+    // mov eax, [ebp + 12]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b4508 $set ff5008 8b4d28 db29 db790c 8b450c 5d c3"))?
+        == "int Max(void* param_1, $others, long double* param_6) {\n    int var_1;\n    long double var_2;\n\n$load    (*(void (__stdcall *)($types, long double*))$given\n    var_2 = *param_6;\n    *(long double*)((char*)param_6 + 12) = var_2;\n    return param_2;\n}\n"
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; mov eax, [eax + 8]; test eax, eax; je 0x102c; the arguments; call eax; 0x102c: mov eax, 7; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b4508 8b4008 85c0 741f $set ffd0 b807000000 5d c3"))?
+        == "int Max(void* param_1, $others, int param_6) {\n    int var_1;\n\n$load    if (var_1 != 0) {\n        (*(void (__stdcall *)($types, int))$given\n    }\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a loaded pointer to a stdcall function with a long double and another convention, cleanup or result is refused" {
+    // mov eax, [ebp + 8]; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp], and then call [eax + 8]
+    let set = "8b4508 83ec0c db6d0c db3c24"
+    let call = "$set ff5008"
+    let conventions = "a loaded pointer that is called with different calling conventions"
+    let results = "a loaded pointer that is called with different types of results"
+    // Each but the first one is after push ebp; mov ebp, esp
+    let refused: [(str, str); 8] = [
+        // mov eax, [esp + 4]; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [eax + 8]; inc eax; add esp, 12; ret, where the caller removes it later
+        ("8b442404 83ec0c db6c2414 db3c24 ff5008 40 83c40c c3", "a return with an unbalanced stack at rva 0x1015"),
+        // The call; inc eax; leave; ret, which does not show whether the function removed it
+        ("55 8bec $call 40 c9 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x100f"),
+        // The call; add esp, 12; the call; inc eax; pop ebp; ret, with cdecl first, and the same with stdcall first
+        ("55 8bec $call 83c40c $call 40 5d c3", "$conventions at rva 0x1021"),
+        ("55 8bec $call $call 83c40c 40 5d c3", "$conventions at rva 0x101e"),
+        // The call with push 5 before it; the call with mov ecx, 5 before it; inc eax; pop ebp; ret, which is thiscall
+        ("55 8bec $set 6a05 ff5008 $set b905000000 ff5008 40 5d c3", "$conventions at rva 0x1025"),
+        // The call; mov eax, [ebp + 24]; fstp tbyte ptr [eax]; the call; mov eax, [ebp + 24]; fstp qword ptr [eax]; xor eax, eax; pop ebp; ret, with a `double`
+        ("55 8bec $call 8b4518 db38 $call 8b4518 dd18 33c0 5d c3", "$results at rva 0x1023"),
+        // The same with inc eax; pop ebp; ret after the second call, for an `int`
+        ("55 8bec $call 8b4518 db38 $call 40 5d c3", "$results at rva 0x1023"),
+        // The call; mov eax, [ebp + 8]; push 5; call [eax + 8]; inc eax; pop ebp; ret, with an `int` as the argument
+        ("55 8bec $call 8b4508 6a05 ff5008 40 5d c3", "a loaded pointer that is called with different types of arguments at rva 0x1017"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
