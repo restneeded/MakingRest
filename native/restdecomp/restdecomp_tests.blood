@@ -10899,10 +10899,92 @@ test "an index from a pointer parameter in a 32-bit x86 file, or its use as a nu
 }
 
 test "a loop with a break in a 32-bit x86 file is refused" {
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1012; inc eax; cmp eax, 10; je 0x1012;
+    // jmp 0x1006; 0x1012: ret
+    assert ran(coded_x86("8b4c2404 33c0 3bc1 7d08 40 83f80a 7402 ebf4 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a loop that is left from two places at rva 0x100e is not supported"
+}
+
+test "two comparisons that share the else in a 32-bit x86 file are one if on both, in their order" {
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; cmp eax, 5; jle 0x1016; cmp ecx, 3; jge 0x1016; add eax, ecx; jmp 0x1018;
+    // 0x1016: sub eax, ecx; 0x1018: ret
+    let both: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+
+            if (param_1 > 5 && param_2 < 3) {
+                var_1 = param_1 + param_2;
+            } else {
+                var_1 = param_1 - param_2;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("8b442404 8b4c2408 83f805 7e09 83f903 7d04 03c1 eb02 2bc1 c3")?.trim() == both.trim()
+    // The same with cmp ecx, 3; jge 0x1016 before cmp eax, 5; jle 0x1016
+    let turned: str = both.replace("param_1 > 5 && param_2 < 3", "param_2 < 3 && param_1 > 5")
+    assert c_x86("8b442404 8b4c2408 83f903 7d09 83f805 7e04 03c1 eb02 2bc1 c3")?.trim() == turned.trim()
+}
+
+test "two comparisons that share the body of a loop in a 32-bit x86 file are one condition on either" {
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, 10; jl 0x100f; cmp eax, ecx; jge 0x1012; 0x100f: inc eax;
+    // jmp 0x1006; 0x1012: ret
+    let first: str = """
+        int Max(int param_1) {
+            int var_1;
+
+            var_1 = 0;
+            while (var_1 < 10 || var_1 < param_1) {
+                var_1 = var_1 + 1;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 83f80a 7c04 3bc1 7d03 40 ebf4 c3")?.trim() == first.trim()
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: inc eax; cmp eax, 10; jl 0x1006; cmp eax, ecx; jl 0x1006; ret
+    let last: str = """
+        int Max(int param_1) {
+            int var_1;
+
+            var_1 = 0;
+            do {
+                var_1 = var_1 + 1;
+            } while (var_1 < 10 || var_1 < param_1);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 40 83f80a 7cfa 3bc1 7cf6 c3")?.trim() == last.trim()
     // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1014; cmp eax, 10; je 0x1014; inc eax;
-    // jmp 0x1006; nop; nop; 0x1014: ret
-    assert ran(coded_x86("8b4c2404 33c0 3bc1 7d0a 83f80a 7405 40 ebf4 9090 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a loop that is left from two places at rva 0x100d is not supported"
+    // jmp 0x1006; nop; nop; 0x1014: ret, where a break is the same code
+    let left: str = first.replace("var_1 < 10 || var_1 < param_1", "var_1 < param_1 && var_1 != 10")
+    assert c_x86("8b4c2404 33c0 3bc1 7d0a 83f80a 7405 40 ebf4 9090 c3")?.trim() == left.trim()
+}
+
+test "the flags of two joined comparisons in a 32-bit x86 file are not known after them" {
+    // mov ecx, [esp + 4]; xor eax, eax; 0x1006: inc eax; cmp eax, 10; jl 0x1006; cmp eax, ecx; jl 0x1006; je 0x1013;
+    // inc eax; 0x1013: ret
+    assert ran(coded_x86("8b4c2404 33c0 40 83f80a 7cfa 3bc1 7cf6 7401 40 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a branch that is not on a `cmp` or `test` of numbers at rva 0x1010 is not supported"
+}
+
+test "two conditions in a 32-bit x86 file with more than a comparison of integers in the second one are refused" {
+    // mov ecx, [esp + 4]; mov eax, [esp + 8]; test ecx, ecx; je 1f; what is here; add eax, 1; jmp 2f; 1: sub eax, 1; 2: ret
+    let refused: [str; 5] = [
+        // cmp dword ptr [ecx], 3; jne 1f, which reads only when the pointer is not 0
+        "740a 833903 7505",
+        // mov [ecx], eax; cmp eax, 3; jne 1f
+        "740c 8901 83f803 7505",
+        // inc ecx; cmp ecx, 3; jne 1f
+        "740b 41 83f903 7505",
+        // movss xmm0, [esp + 12]; comiss xmm0, [esp + 16]; jbe 1f
+        "7412 f30f1044240c 0f2f442410 7605",
+        // cmp eax, 3; je 1f; cmp eax, 7; je 1f, which are three conditions
+        "740f 83f803 740a 83f807 7405",
+    ]
+    for r in refused {
+        let out: str = ran(coded_x86("8b4c2404 8b442408 85c9 $r 83c001 eb03 83e801 c3"), ["function", "Max"])
+        assert out == "no pseudocode for this 32-bit x86 function: branches that are not nested at rva 0x100a is not supported"
+    }
 }
 
 test "a 32-bit x86 function that is not simple is refused with the reason" {

@@ -311,9 +311,13 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,
   `and`, `or`, `xor`, a `test` of two numbers, or a shift by a constant. Other branches there also need the
   carry, overflow or parity flag, and are refused. So is one right on a shift by a `cl` that is not constant:
-  when that is 0, the flags are older. Conditions that share a side, as `&&` and `||` do, are refused. A loop is a `while`
+  when that is 0, the flags are older. Two such branches in a row that share a side, each right on a `cmp` or `test` of
+  integers of 4 bytes or pointers, are one condition in the order of the code, as in `if (param_1 > 5 && param_2 < 3)`
+  or `while (var_1 < 10 || var_1 < param_1)`, where nested ones are not enough. Such a pair is refused when the second one
+  reads through a pointer or does anything else than load registers and compare, and so are three in a row, and
+  ones on a `float`, a `double` or integers of 8 bytes. A loop is a `while`
   or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
-  only way out and one place goes back. One with a `break`, a `continue` or a `return` is refused. A parameter
+  only way out and one place goes back. One with any other `break`, a `continue` or a `return` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number or
   passed on is refused, and so is a call of a function that does this. One that is returned as it is, also when it is just left in `eax`, gives the function its type.
