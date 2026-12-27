@@ -3,6 +3,7 @@
 use crate::backend::{self, Launched, ResumeRequest, RunSummary, StartRequest};
 use crate::catalog::{self, ProviderModels};
 use crate::defaults::{self, Defaults};
+use crate::diagnostics::{self, DiagnosticsOut};
 use crate::keys::{self, TestResult};
 use crate::memory_view;
 use crate::menu_ai::{self, MenuAiRequest, MenuAiResult};
@@ -1186,6 +1187,22 @@ async fn clear_runs(state: State<'_, AppState>) -> Result<backend::ClearRunsOut,
     Ok(out)
 }
 
+/// Writes a ZIP of recent diagnostics, without anything private, to the path the person
+/// chose. It stays on this computer.
+#[tauri::command]
+async fn export_diagnostics(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<DiagnosticsOut, String> {
+    let dir = state.state_dir.clone();
+    let live: std::collections::HashSet<String> = backend::run_ids(&dir)
+        .into_iter()
+        .take(diagnostics::MAX_RUNS)
+        .filter(|id| state.live(id))
+        .collect();
+    blocking(move || diagnostics::export(&dir, Path::new(&path), |id| live.contains(id))).await
+}
+
 /// Flashes each monitor's number on that monitor.
 #[tauri::command]
 async fn identify_monitors() -> Result<(), String> {
@@ -1270,6 +1287,7 @@ pub fn run_app() {
             agent_pair_confirm,
             agent_unpair,
             readiness,
+            export_diagnostics,
             menu_templates,
             menu_template_save,
             menu_template_check,

@@ -22,6 +22,8 @@
 
 <img src="assets/app-settings.png" alt="Settings: display and model choices" width="640">
 
+**Export diagnostic logs**, under System, saves a ZIP of recent run times, outcomes, and cleaned errors on this computer. Nothing is sent. Look through it before you share it.
+
 ## Command line
 
 ```

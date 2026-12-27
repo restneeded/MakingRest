@@ -4,6 +4,7 @@ mod backend;
 mod catalog;
 mod commands;
 mod defaults;
+mod diagnostics;
 mod keys;
 mod memory_view;
 mod menu_ai;

@@ -1,3 +1,4 @@
+import { save } from "@tauri-apps/plugin-dialog";
 import { api, Defaults, Provider, Settings } from "../api";
 import { h, clear, toast, errorText, applyDisplay } from "../dom";
 import { LOCAL } from "../models";
@@ -7,7 +8,8 @@ import { dmaHelperCard, readinessCard } from "./readiness";
 import type { App } from "../main";
 
 // Settings has five tabs. Model and Behavior hold what every run starts with, in plain
-// words. Keys holds the model keys. System has the readiness checks and the DMA helper.
+// words. Keys holds the model keys. System has the readiness checks, the DMA helper, and the
+// diagnostics export.
 // Advanced keeps the raw config file and the paths.
 
 type Tab = "model" | "behavior" | "keys" | "system" | "advanced";
@@ -305,7 +307,33 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
 function systemTab(): HTMLElement {
   const readyCard = readinessCard();
   const dmaCard = dmaHelperCard(() => readyCard.refresh());
-  return h("div.stack", readyCard.el, dmaCard);
+  return h("div.stack", readyCard.el, dmaCard, diagnosticsCard());
+}
+
+function diagnosticsCard(): HTMLElement {
+  const result = h("div.hint");
+  const button = h("button.btn.btn-line", { type: "button", onclick: async () => {
+    button.disabled = true;
+    clear(result);
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      const path = await save({
+        title: "Export diagnostic logs",
+        defaultPath: `makingrest-diagnostics-${day}.zip`,
+        filters: [{ name: "ZIP archive", extensions: ["zip"] }],
+      });
+      if (!path) return;
+      const out = await api.exportDiagnostics(path);
+      clear(result, `Saved ${out.events} events from ${out.runs} runs to ${out.path}`);
+      toast("Saved the diagnostic logs");
+    } catch (e) {
+      clear(result, h("span.err", errorText(e)));
+    } finally { button.disabled = false; }
+  } }, "Export diagnostic logs") as HTMLButtonElement;
+  return h("div.ready-card.diagnostics-card",
+    h("div.ready-title", h("h3", "Diagnostic logs"),
+      h("div.hint", "Saves a ZIP on this computer with times, outcomes, tool names, and short errors from recent runs. Goals, messages, code, screenshots, memory, and settings are left out, and paths, names, addresses, and keys are removed from errors. Nothing is sent. Look through it before you share it.")),
+    h("div.ready-actions", button), result);
 }
 
 function sourceText(p: Provider, store: string): { text: string; cls: string } {

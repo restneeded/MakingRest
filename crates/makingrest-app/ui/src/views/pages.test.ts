@@ -366,6 +366,39 @@ test("a settings tab that loads late does not replace the one opened since", asy
   assert.ok(!v.page.querySelectorAll("button").some((b) => b.textContent === "Extra high"));
 });
 
+test("diagnostic logs are exported to the file chosen in the Save dialog", async () => {
+  const path = "D:\\Reports\\logs.zip";
+  const saved = later<{ path: string; runs: number; events: number }>();
+  answers = { "plugin:dialog|save": () => path, export_diagnostics: () => saved.promise };
+  const v = await settingsTab("system");
+  const card = () => v.page.all("diagnostics-card")[0];
+  assert.deepEqual(asked("plugin:dialog|save"), [], "nothing is asked before the click");
+  await v.press("Export diagnostic logs");
+  const [{ options }] = asked("plugin:dialog|save");
+  assert.match(options.defaultPath, /^makingrest-diagnostics-\d{4}-\d\d-\d\d\.zip$/);
+  assert.deepEqual(options.filters, [{ name: "ZIP archive", extensions: ["zip"] }]);
+  assert.deepEqual(asked("export_diagnostics"), [{ path }]);
+  const button = card().querySelectorAll("button")[0] as any;
+  assert.ok(button.disabled, "a second export waits for the first");
+  await saved.give({ path, runs: 3, events: 120 });
+  assert.ok(!button.disabled);
+  assert.ok(card().textContent.includes(`Saved 120 events from 3 runs to ${path}`));
+});
+
+test("closing the Save dialog exports nothing, and a failed export says why", async () => {
+  answers = { "plugin:dialog|save": () => null, export_diagnostics: fail("the disk is full") };
+  const v = await settingsTab("system");
+  const card = () => v.page.all("diagnostics-card")[0];
+  await v.press("Export diagnostic logs");
+  assert.deepEqual(asked("export_diagnostics"), []);
+  assert.equal(card().all("err").length, 0);
+
+  answers["plugin:dialog|save"] = () => "D:\\logs.zip";
+  await v.press("Export diagnostic logs");
+  assert.equal(card().all("err")[0].textContent, "the disk is full");
+  assert.ok(!(card().querySelectorAll("button")[0] as any).disabled);
+});
+
 test("key boxes are styled like the other text boxes", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
   const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]

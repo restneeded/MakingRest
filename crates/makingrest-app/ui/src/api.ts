@@ -366,6 +366,8 @@ export const api = {
   agentPairConfirm: (endpoint: string) => invoke<{ paired: boolean; device_id: string; endpoint: string }>("agent_pair_confirm", { endpoint }),
   agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
   readiness: () => invoke<ReadinessReport>("readiness"),
+  /** Writes a ZIP of recent diagnostics, without anything private, to `path`. */
+  exportDiagnostics: (path: string) => invoke<{ path: string; runs: number; events: number }>("export_diagnostics", { path }),
   menuTemplates: () => invoke<MenuTemplateList>("menu_templates"),
   menuTemplateSave: (template: MenuTemplate) => invoke<MenuTemplate>("menu_template_save", { template }),
   /** Checks the saved file, so save edits first. */
