@@ -6279,15 +6279,132 @@ test "scalar SSE comparisons and conversions in a 32-bit x86 file read float and
     assert c_x86("8b4c2404 8b542408 f30f1009 0f2e4904 760e f20f5a12 f30f1111 f20f2c4208 c3 f30f2d4108 c3")?.trim() == narrowed.trim()
 }
 
-test "scalar SSE arithmetic, comparisons and conversions at an index from a pointer parameter in a 32-bit x86 file are refused" {
-    // addss, subss, mulss, divss, minss, maxss, sqrtss, their sd forms, ucomiss, comiss, ucomisd, comisd, cvtss2sd and cvtsd2ss with xmm1, and
-    // cvttss2si, cvtss2si, cvttsd2si and cvtsd2si with ecx
-    for operation in [
-        "f30f58", "f30f5c", "f30f59", "f30f5e", "f30f5d", "f30f5f", "f30f51", "f20f58", "f20f5c", "f20f59", "f20f5e", "f20f5d", "f20f5f", "f20f51",
-        "0f2e", "0f2f", "660f2e", "660f2f", "f30f5a", "f20f5a", "f30f2c", "f30f2d", "f20f2c", "f20f2d",
+test "x87 and scalar SSE arithmetic in a 32-bit x86 file reads float and double operands at an index from a pointer parameter" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; fld dword ptr [ecx + edx*4]; fadd, fsub, fsubr, fmul, fdiv and fdivr dword ptr of the next six;
+    // fstp dword ptr [ecx + edx*4]; movss xmm1, [ecx + edx*4 + 28]; minss, addss, subss, mulss and divss xmm1 with the next five;
+    // sqrtss xmm2, [ecx + edx*4 + 52]; maxss xmm2, [ecx + edx*4 + 56]; addss xmm1, xmm2; movss [ecx + edx*4 + 4], xmm1; ret
+    let floats = "d90491 d8449104 d8649108 d86c910c d84c9110 d8749114 d87c9118 d91c91 f30f104c911c f30f5d4c9120 f30f584c9124 f30f5c4c9128 f30f594c912c f30f5e4c9130 f30f51549134 f30f5f549138 f30f58ca f30f114c9104"
+    let c: str = """
+        void Max(float* param_1, int param_2) {
+            float var_1;
+            float var_2;
+            float var_3;
+            float var_4;
+            float var_5;
+            float var_6;
+            float var_7;
+            float var_8;
+            float var_9;
+            float var_10;
+            float var_11;
+            float var_12;
+            float var_13;
+            float var_14;
+            float var_15;
+
+            var_1 = param_1[param_2];
+            var_2 = param_1[param_2 + 1];
+            var_3 = param_1[param_2 + 2];
+            var_4 = param_1[param_2 + 3];
+            var_5 = param_1[param_2 + 4];
+            var_6 = param_1[param_2 + 5];
+            var_7 = param_1[param_2 + 6];
+            param_1[param_2] = var_7 / ((var_4 - (var_1 + var_2 - var_3)) * var_5 / var_6);
+            var_8 = param_1[param_2 + 7];
+            var_9 = param_1[param_2 + 8];
+            var_10 = param_1[param_2 + 9];
+            var_11 = param_1[param_2 + 10];
+            var_12 = param_1[param_2 + 11];
+            var_13 = param_1[param_2 + 12];
+            var_14 = param_1[param_2 + 13];
+            var_15 = param_1[param_2 + 14];
+            param_1[param_2 + 1] = ((var_8 < var_9 ? var_8 : var_9) + var_10 - var_11) * var_12 / var_13 + (sqrtf(var_14) > var_15 ? sqrtf(var_14) : var_15);
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 $floats c3")?.trim() == c.trim()
+    // The same on qword ptr and with the sd forms, where each offset and the scale are twice as large
+    let doubles = "dd04d1 dc44d108 dc64d110 dc6cd118 dc4cd120 dc74d128 dc7cd130 dd1cd1 f20f104cd138 f20f5d4cd140 f20f584cd148 f20f5c4cd150 f20f594cd158 f20f5e4cd160 f20f5154d168 f20f5f54d170 f20f58ca f20f114cd108"
+    assert c_x86("8b4c2404 8b542408 $doubles c3")?.trim() == std.text.replace(std.text.replace(c, "float", "double"), "sqrtf", "sqrt").trim()
+}
+
+test "x87 and scalar SSE comparisons and conversions in a 32-bit x86 file read float and double operands at an index from a pointer parameter" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov eax, [esp + 12]
+    let start = "8b4c2404 8b542408 8b44240c"
+    // cvtss2sd xmm1, [ecx + eax*4]; comisd xmm1, [edx + eax*8]; jbe to the cvtsd2si; cvttss2si eax, [ecx + eax*4 + 4]; ret;
+    // cvtsd2si eax, [edx + eax*8 + 8]; ret
+    let widened: str = """
+        int Max(float* param_1, double* param_2, int param_3) {
+            float var_1;
+            double var_2;
+            float var_3;
+            double var_4;
+
+            var_1 = param_1[param_3];
+            var_2 = param_2[param_3];
+            if ((double)var_1 > var_2) {
+                var_3 = param_1[param_3 + 1];
+                return (int)var_3;
+            }
+            var_4 = param_2[param_3 + 1];
+            return (int)nearbyint(var_4);
+        }
+        """
+    assert c_x86("$start f30f5a0c81 660f2f0cc2 7607 f30f2c448104 c3 f20f2d44c208 c3")?.trim() == widened.trim()
+    // movss xmm1, [ecx + eax*4]; ucomiss xmm1, [ecx + eax*4 + 4]; jbe to the cvtss2si; cvtsd2ss xmm2, [edx + eax*8];
+    // movss [ecx + eax*4], xmm2; cvttsd2si eax, [edx + eax*8 + 8]; ret; cvtss2si eax, [ecx + eax*4 + 8]; ret
+    let narrowed: str = """
+        int Max(float* param_1, double* param_2, int param_3) {
+            float var_1;
+            float var_2;
+            double var_3;
+            double var_4;
+            float var_5;
+
+            var_1 = param_1[param_3];
+            var_2 = param_1[param_3 + 1];
+            if (var_1 > var_2) {
+                var_3 = param_2[param_3];
+                param_1[param_3] = (float)var_3;
+                var_4 = param_2[param_3 + 1];
+                return (int)var_4;
+            }
+            var_5 = param_1[param_3 + 2];
+            return (int)nearbyintf(var_5);
+        }
+        """
+    assert c_x86("$start f30f100c81 0f2e4c8104 7611 f20f5a14c2 f30f111481 f20f2c44c208 c3 f30f2d448108 c3")?.trim() == narrowed.trim()
+    // fld of [ecx + edx*4] or [ecx + edx*8]; fcomp, or fcom, with the next one; fnstsw ax; sahf; fstp st(0) after fcom; jbe to the second mov;
+    // mov eax, 1; ret; mov eax, 2; ret
+    for (kind, compare) in [
+        ("float", "d90491 d85c9104 dfe0 9e"), ("float", "d90491 d8549104 dfe0 9e ddd8"),
+        ("double", "dd04d1 dc5cd108 dfe0 9e"), ("double", "dd04d1 dc54d108 dfe0 9e ddd8"),
     ] {
-        // mov eax, [esp + 4]; mov ecx, [esp + 8]; xorps xmm1, xmm1; the operation with [eax + ecx*8 + 8]; ret
-        assert ran(coded_x86("8b442404 8b4c2408 0f57c9 ${operation}4cc808 c3"), ["function", "Max"])
+        assert c_x86("8b4c2404 8b542408 $compare 7606 b801000000 c3 b802000000 c3")?
+            == "int Max($kind* param_1, int param_2) {\n    $kind var_1;\n    $kind var_2;\n\n    var_1 = param_1[param_2];\n    var_2 = param_1[param_2 + 1];\n    if (var_1 > var_2) {\n        return 1;\n    }\n    return 2;\n}\n"
+    }
+}
+
+test "x87 and scalar SSE arithmetic, comparisons and conversions in a 32-bit x86 file at an index with another scale, or of an integer, are refused" {
+    // addss, subss, mulss, divss, minss, maxss, sqrtss, ucomiss, comiss and cvtss2sd with xmm1, and cvttss2si and cvtss2si with ecx
+    let floats: Vec<str> = ["f30f58", "f30f5c", "f30f59", "f30f5e", "f30f5d", "f30f5f", "f30f51", "0f2e", "0f2f", "f30f5a", "f30f2c", "f30f2d"]
+    // The same of a double
+    let doubles: Vec<str> = ["f20f58", "f20f5c", "f20f59", "f20f5e", "f20f5d", "f20f5f", "f20f51", "660f2e", "660f2f", "f20f5a", "f20f2c", "f20f2d"]
+    let refused: Vec<str> = []
+    // [eax + ecx + 8], [eax + ecx*2 + 8], and [eax + ecx*8 + 8] of a float or [eax + ecx*4 + 8] of a double
+    for (float, double) in [("08", "08"), ("48", "48"), ("c8", "88")] {
+        for operation in floats { refused.push("0f57c9 ${operation}4c${float}08") }
+        for operation in doubles { refused.push("0f57c9 ${operation}4c${double}08") }
+        // fadd, fmul, fcom, fcomp, fsub, fsubr, fdiv and fdivr
+        for operation in ["44", "4c", "54", "5c", "64", "6c", "74", "7c"] {
+            refused.push("90 d9e8 d8$operation${float}08")
+            refused.push("90 d9e8 dc$operation${double}08")
+        }
+    }
+    // cvtsi2ss and cvtsi2sd xmm1, and fiadd and ficom, with dword ptr [eax + ecx*4 + 8]
+    for operation in ["0f57c9 f30f2a4c8808", "0f57c9 f20f2a4c8808", "90 d9e8 da448808", "90 d9e8 da548808"] { refused.push(operation.clone()) }
+    for code in refused {
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; xorps xmm1, xmm1 or nop; fld1; the operation; ret
+        assert ran(coded_x86("8b442404 8b4c2408 $code c3"), ["function", "Max"])
             == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100b is not supported"
     }
 }

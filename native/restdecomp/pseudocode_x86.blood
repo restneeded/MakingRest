@@ -15,8 +15,8 @@
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
-/// pointer, and each such read is a variable, so that it stays before the writes and calls after it. `fld`, `fstp`, `movss` and `movsd` of
-/// a `float` or `double` at an index from one, times its size, are an element of an array. Anything
+/// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
+/// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array. Anything
 /// else, such as an array of integers, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
@@ -1194,12 +1194,19 @@ priv fn Machine.lifts(mut m: Machine, image: view Image, at: Mem) -> bool fails 
     true
 }
 
+/// The `double` or `float` at `at` that x87 arithmetic or a comparison reads, as its index in `exprs`. One at an index from a pointer
+/// parameter is a new variable.
+priv fn Machine.operand_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails { BadImage } {
+    if m.load_element(at, if at.size == 4 { "float" } else { "double" })? is .Some(value) { return value }
+    if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
+}
+
 /// `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` or `fdivr` of `ST(0)` by the `double` or `float` at `at`. When only one of them is a `float`, it is cast to
 /// a `double`. Each rounds, so the C has all of them, in the order and with the operands of the code, also when both are constants.
 priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     if name == "fadd" { if m.lifts(image, at)? { return } }
-    let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
+    let y: u64 = m.operand_at(image, at)?
     m.top = m.combined(name, m.top, y)?
 }
 
@@ -1394,7 +1401,7 @@ priv fn Machine.arithmetic(mut m: Machine, name: str, first: u64, second: u64) -
 priv fn Machine.compare(mut m: Machine, image: view Image, name: str, at: Mem) fails { BadImage } {
     let x: u64 = m.top
     if x == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
-    let y: u64 = if at.size == 4 { m.single_at(image, at)? } else { m.real_at(image, at)? }
+    let y: u64 = m.operand_at(image, at)?
     m.order(x, y)?
     if name == "fcomp" { m.pop_top()? }
 }
@@ -1641,12 +1648,10 @@ priv fn Machine.join_scalar(mut m: Machine, first: u64, second: u64, mut joined:
 }
 
 /// The `float` or `double`, as `single` says, that a scalar SSE instruction reads from `o`, as its index in `exprs`. Through a pointer
-/// parameter, at a fixed offset or none, it is a new variable. Only `movss` and `movsd` read one at an index.
+/// parameter, at a fixed offset, an index or none, it is a new variable.
 priv fn Machine.scalar(mut m: Machine, image: view Image, name: str, o: Operand, single: bool) -> u64 fails { BadImage } {
     if o is .Mem(at) {
-        if name is "movss" | "movsd" {
-            if m.load_element(at, if single { "float" } else { "double" })? is .Some(value) { return value }
-        }
+        if m.load_element(at, if single { "float" } else { "double" })? is .Some(value) { return value }
         let (n, offset): (u64, i64) = m.pointer(at)?
         if n != NONE {
             let held: Held = m.load(n, offset, if single { 4 } else { 8 }, if single { "float" } else { "double" })?
