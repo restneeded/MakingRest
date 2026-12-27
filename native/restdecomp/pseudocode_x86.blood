@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder, and `idiv` of one that `cdq` extended signed ones. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder, and `idiv` of one that `cdq` extended signed ones. Either also divides a number of 8 bytes in `edx` and `eax` by one of 4. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -279,7 +279,7 @@ priv struct Machine {
     pointees: Vec<Pointee>
     /// By the first of its two parameters, the call or x87 instruction that last used a `double`.
     doubles: Map<u64, u64>
-    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld`, `shrd`, return or branch that last used a `long long`.
+    /// By the first of its two parameters, the call, `adc`, `sbb`, `shld`, `shrd`, `div`, `idiv`, return or branch that last used a `long long`.
     longs: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
@@ -502,6 +502,37 @@ priv fn Machine.divide_signed(mut m: Machine, x: Held, y: Held) -> (Held, Held) 
     }
     let (first, second): (str, str) = (m.c(x, PRODUCT)?, m.c(y, ATOM)?)
     (m.value("$first / $second", PRODUCT)?, m.value("$first % $second", PRODUCT)?)
+}
+
+/// The quotient and the remainder that `div`, or the `signed` one that `idiv`, makes of the number of 8 bytes whose halves are `low` and `high`, and `y`.
+/// The instruction faults when the quotient has more than 4 bytes, so the cast of it loses nothing where the code goes on. None when the two are not one such number.
+priv fn Machine.divide_wide(mut m: Machine, low: Held, high: Held, y: Held, signed: bool) -> Option<(Held, Held)> fails { BadImage } {
+    let name: str = if signed { "idiv" } else { "div" }
+    if y == .Number(0) { fail m.refuse("`$name` by 0") }
+    if high is .Number(d) {
+        // A constant above another number does not say that both are one.
+        let .Number(c) = low else { return .None }
+        let .Number(b) = y else { return .None }
+        if !signed {
+            if d >= b { fail m.refuse("`div` with a quotient of more than 32 bits") }
+            let all: u64 = c | (d << 32)
+            return .Some((.Number(all / b), .Number(all % b)))
+        }
+        let (first, second): (i64, i64) = ((c | (d << 32)).to_i64(), fit(b.to_i64(), 4))
+        if first == i64.MIN || first / second < -0x8000_0000 || first / second > 0x7FFF_FFFF { fail m.refuse("`idiv` with a quotient of more than 32 bits") }
+        return .Some((.Number(truncated(first / second, 4)), .Number(truncated(first % second, 4))))
+    }
+    m.prove(low, high)
+    let .Some((text, level, has_sign)) = m.joined(low, high)? else { return .None }
+    // C divides without a sign when either number has none, so the cast has to be of all of the first one.
+    let first: str = if has_sign != signed { if level < ATOM { "(${wide_type(signed)})($text)" } else { "(${wide_type(signed)})$text" } }
+        else if level < PRODUCT { "($text)" } else { text }
+    if signed {
+        let second: str = m.c(y, ATOM)?
+        return .Some((m.value("(int)($first / $second)", PRODUCT)?, m.value("(int)($first % $second)", PRODUCT)?))
+    }
+    let second: str = m.unsigned(y)?
+    .Some((m.divided("(unsigned int)($first / $second)")?, m.divided("(unsigned int)($first % $second)")?))
 }
 
 /// The number whose C is `text` as an `unsigned int`.
@@ -2275,19 +2306,23 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.write(.Reg { num: 0, size: 4, high: false }, low)?
             m.write(.Reg { num: 2, size: 4, high: false }, high)?
         },
-        // So can its operand. With anything but 0 in edx it divides a number of 8 bytes, and faults when the quotient has more than 4.
+        // So can its operand. With anything but 0 in edx it divides a number of 8 bytes.
         "div" => {
             let y: Held = m.read(i.a)?
-            if m.regs[EDX] != .Number(0) { fail m.refuse("`div` with something else than 0 in edx") }
-            let (quotient, rest): (Held, Held) = m.divide(m.regs[EAX], y)?
+            let (quotient, rest): (Held, Held) = if m.regs[EDX] == .Number(0) { m.divide(m.regs[EAX], y)? } else {
+                let .Some(both) = m.divide_wide(m.regs[EAX], m.regs[EDX], y, false)? else { fail m.refuse("`div` with something else than 0 or the high half of a 64-bit number in edx") }
+                both
+            }
             m.write(.Reg { num: 0, size: 4, high: false }, quotient)?
             m.write(.Reg { num: 2, size: 4, high: false }, rest)?
         },
         "cdq" => { let held: Held = m.sign(m.regs[EAX])?; m.write(.Reg { num: 2, size: 4, high: false }, held)? },
         "idiv" => {
             let y: Held = m.read(i.a)?
-            if !m.extends(m.regs[EAX], m.regs[EDX])? { fail m.refuse("`idiv` with something else than the sign of eax in edx") }
-            let (quotient, rest): (Held, Held) = m.divide_signed(m.regs[EAX], y)?
+            let (quotient, rest): (Held, Held) = if m.extends(m.regs[EAX], m.regs[EDX])? { m.divide_signed(m.regs[EAX], y)? } else {
+                let .Some(both) = m.divide_wide(m.regs[EAX], m.regs[EDX], y, true)? else { fail m.refuse("`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx") }
+                both
+            }
             m.write(.Reg { num: 0, size: 4, high: false }, quotient)?
             m.write(.Reg { num: 2, size: 4, high: false }, rest)?
         },

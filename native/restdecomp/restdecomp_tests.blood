@@ -3206,18 +3206,18 @@ test "the remainder of an unsigned 32-bit div in a 32-bit x86 file is an unsigne
 
 test "a div in a 32-bit x86 file of a number with a high half, another width or by 0 is refused" {
     let refused: [(str, str); 10] = [
-        // mov eax, [esp + 4]; mov edx, [esp + 8]; div dword ptr [esp + 12]; ret
-        ("8b442404 8b542408 f774240c c3", "`div` with something else than 0 in edx at rva 0x1008"),
+        // mov eax, [esp + 8]; mov edx, [esp + 4]; div dword ptr [esp + 12]; ret, with the halves the other way around
+        ("8b442408 8b542404 f774240c c3", "`div` with something else than 0 or the high half of a 64-bit number in edx at rva 0x1008"),
         // mov eax, [esp + 4]; mov edx, 1; div dword ptr [esp + 8]; ret
-        ("8b442404 ba01000000 f7742408 c3", "`div` with something else than 0 in edx at rva 0x1009"),
+        ("8b442404 ba01000000 f7742408 c3", "`div` with something else than 0 or the high half of a 64-bit number in edx at rva 0x1009"),
         // mov eax, [esp + 4]; div dword ptr [esp + 8]; ret, with what edx had at the start
-        ("8b442404 f7742408 c3", "`div` with something else than 0 in edx at rva 0x1004"),
-        // mov eax, [esp + 4]; mul dword ptr [esp + 8]; div dword ptr [esp + 12]; ret
-        ("8b442404 f7642408 f774240c c3", "`div` with something else than 0 in edx at rva 0x1008"),
+        ("8b442404 f7742408 c3", "`div` with something else than 0 or the high half of a 64-bit number in edx at rva 0x1004"),
+        // xor eax, eax; mov edx, 3; mov ecx, 3; div ecx; ret
+        ("33c0 ba03000000 b903000000 f7f1 c3", "`div` with a quotient of more than 32 bits at rva 0x100c"),
         // mov eax, [esp + 4]; xor edx, edx; div dword ptr [esp + 8]; div dword ptr [esp + 8]; ret, with a remainder above the quotient
-        ("8b442404 33d2 f7742408 f7742408 c3", "`div` with something else than 0 in edx at rva 0x100a"),
+        ("8b442404 33d2 f7742408 f7742408 c3", "`div` with something else than 0 or the high half of a 64-bit number in edx at rva 0x100a"),
         // mov eax, [esp + 4]; xor edx, edx; idiv dword ptr [esp + 8]; ret
-        ("8b442404 33d2 f77c2408 c3", "`idiv` with something else than the sign of eax in edx at rva 0x1006"),
+        ("8b442404 33d2 f77c2408 c3", "`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx at rva 0x1006"),
         // mov eax, [esp + 4]; xor edx, edx; div edx; ret
         ("8b442404 33d2 f7f2 c3", "`div` by 0 at rva 0x1006"),
         // mov eax, [esp + 4]; mov ecx, [esp + 8]; xor edx, edx; div cx; ret
@@ -3230,6 +3230,37 @@ test "a div in a 32-bit x86 file of a number with a high half, another width or 
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
+}
+
+test "an unsigned 32-bit div of a 64-bit number in a 32-bit x86 file gives a quotient and a remainder of 32 bits" {
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; div dword ptr [esp + 12]; mov ecx, [esp + 16]; mov [ecx], edx; ret
+    assert c_x86("8b442404 8b542408 f774240c 8b4c2410 8911 c3")?
+        == "unsigned int Max(long long param_1, int param_2, unsigned int* param_3) {\n    *param_3 = (unsigned int)((unsigned long long)param_1 % (unsigned int)param_2);\n    return (unsigned int)((unsigned long long)param_1 / (unsigned int)param_2);\n}\n"
+    // mov eax, [esp + 4]; mul dword ptr [esp + 8]; div dword ptr [esp + 12]; ret
+    assert c_x86("8b442404 f7642408 f774240c c3")?
+        == "unsigned int Max(int param_1, int param_2, int param_3) {\n    return (unsigned int)((unsigned long long)(unsigned int)param_1 * (unsigned int)param_2 / (unsigned int)param_3);\n}\n"
+    // The same with add eax, [esp + 12]; adc edx, 0; mov ecx, 10; div ecx; mov eax, edx, which has a sum
+    assert c_x86("8b442404 f7642408 0344240c 83d200 b90a000000 f7f1 8bc2 c3")?
+        == "unsigned int Max(int param_1, int param_2, int param_3) {\n    return (unsigned int)(((unsigned long long)(unsigned int)param_1 * (unsigned int)param_2 + (unsigned long long)(unsigned int)param_3) % 10u);\n}\n"
+    // call [0x10002210]; mov ecx, 1000; div ecx; ret
+    assert import_c_x86("ff1510220010 b9e8030000 f7f1 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned int Max(void) {\n    unsigned long long call_1 = GetTickCount64();\n    return (unsigned int)(call_1 / 1000u);\n}\n"
+    // xor eax, eax; mov edx, 1; mov ecx, 3; div ecx; ret
+    assert c_x86("33c0 ba01000000 b903000000 f7f1 c3")? == "int Max(void) {\n    return 1431655765;\n}\n"
+}
+
+test "a signed 32-bit idiv of a 64-bit number in a 32-bit x86 file gives a quotient and a remainder of 32 bits" {
+    // mov eax, [esp + 4]; mov edx, [esp + 8]; idiv dword ptr [esp + 12]; mov ecx, [esp + 16]; mov [ecx], edx; ret
+    assert c_x86("8b442404 8b542408 f77c240c 8b4c2410 8911 c3")?
+        == "int Max(long long param_1, int param_2, int* param_3) {\n    *param_3 = (int)(param_1 % param_2);\n    return (int)(param_1 / param_2);\n}\n"
+    // mov eax, [esp + 4]; imul dword ptr [esp + 8]; idiv dword ptr [esp + 12]; ret
+    assert c_x86("8b442404 f76c2408 f77c240c c3")?
+        == "int Max(int param_1, int param_2, int param_3) {\n    return (int)((long long)param_1 * param_2 / param_3);\n}\n"
+    // The same with mul and mov eax, edx, where the product has no sign
+    assert c_x86("8b442404 f7642408 f77c240c 8bc2 c3")?
+        == "int Max(int param_1, int param_2, int param_3) {\n    return (int)((long long)((unsigned long long)(unsigned int)param_1 * (unsigned int)param_2) % param_3);\n}\n"
+    // xor eax, eax; mov edx, -1; mov ecx, 3; idiv ecx; ret
+    assert c_x86("33c0 baffffffff b903000000 f7f9 c3")? == "int Max(void) {\n    return -1431655765;\n}\n"
 }
 
 test "the quotient of a signed 32-bit idiv after cdq in a 32-bit x86 file is an int, also for its caller and a store" {
@@ -3255,17 +3286,23 @@ test "the remainder of a signed 32-bit idiv after cdq in a 32-bit x86 file is an
 }
 
 test "an idiv in a 32-bit x86 file with another high half than the sign of eax, or one that faults, is refused" {
-    let refused: [(str, str); 10] = [
-        // mov eax, [esp + 4]; mov edx, [esp + 8]; idiv dword ptr [esp + 12]; ret
-        ("8b442404 8b542408 f77c240c c3", "`idiv` with something else than the sign of eax in edx at rva 0x1008"),
+    let refused: [(str, str); 13] = [
+        // mov eax, [esp + 8]; mov edx, [esp + 4]; idiv dword ptr [esp + 12]; ret, with the halves the other way around
+        ("8b442408 8b542404 f77c240c c3", "`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx at rva 0x1008"),
+        // mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov edx, [esp + 12]; idiv dword ptr [esp + 16]; ret
+        ("8b442404 f76c2408 8b54240c f77c2410 c3", "`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx at rva 0x100c"),
+        // mov eax, 0x80000000; xor edx, edx; mov ecx, 1; idiv ecx; ret, which is one more than fits
+        ("b800000080 33d2 b901000000 f7f9 c3", "`idiv` with a quotient of more than 32 bits at rva 0x100c"),
+        // xor eax, eax; mov edx, 0x80000000; mov ecx, -1; idiv ecx; ret
+        ("33c0 ba00000080 b9ffffffff f7f9 c3", "`idiv` with a quotient of more than 32 bits at rva 0x100c"),
         // mov eax, [esp + 4]; idiv dword ptr [esp + 8]; ret, with what edx had at the start
-        ("8b442404 f77c2408 c3", "`idiv` with something else than the sign of eax in edx at rva 0x1004"),
+        ("8b442404 f77c2408 c3", "`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx at rva 0x1004"),
         // mov eax, [esp + 4]; cdq; mov eax, [esp + 8]; idiv dword ptr [esp + 12]; ret, with the sign of another number
-        ("8b442404 99 8b442408 f77c240c c3", "`idiv` with something else than the sign of eax in edx at rva 0x1009"),
+        ("8b442404 99 8b442408 f77c240c c3", "`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx at rva 0x1009"),
         // mov eax, -1; xor edx, edx; idiv dword ptr [esp + 4]; ret
-        ("b8ffffffff 33d2 f77c2404 c3", "`idiv` with something else than the sign of eax in edx at rva 0x1007"),
+        ("b8ffffffff 33d2 f77c2404 c3", "`idiv` with something else than the sign of eax or the high half of a 64-bit number in edx at rva 0x1007"),
         // mov eax, [esp + 4]; cdq; div dword ptr [esp + 8]; ret
-        ("8b442404 99 f7742408 c3", "`div` with something else than 0 in edx at rva 0x1005"),
+        ("8b442404 99 f7742408 c3", "`div` with something else than 0 or the high half of a 64-bit number in edx at rva 0x1005"),
         // mov eax, [esp + 4]; cdq; idiv edx; ret
         ("8b442404 99 f7fa c3", "arithmetic on an unknown value at rva 0x1005"),
         // mov eax, [esp + 4]; cdq; xor ecx, ecx; idiv ecx; ret
