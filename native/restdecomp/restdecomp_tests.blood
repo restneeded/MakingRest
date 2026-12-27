@@ -7023,6 +7023,107 @@ test "a pointer parameter or loaded pointer that a function of a 32-bit x86 file
     }
 }
 
+test "a loop in a 32-bit x86 file that goes forward through an array has a typed pointer for the element" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; xor eax, eax; 0x100a: add eax, [ecx]; add ecx, 4; dec edx; jne 0x100a; ret
+    let c: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+            int* var_2;
+            int var_3;
+            int var_4;
+
+            var_1 = 0;
+            var_2 = (int*)param_1;
+            var_3 = param_2;
+            do {
+                var_4 = *var_2;
+                var_1 = var_1 + var_4;
+                var_2 = (int*)((char*)var_2 + 4);
+                var_3 = var_3 - 1;
+            } while (var_3 != 0);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 33c0 0301 83c104 4a 75f8 c3")?.trim() == c.trim()
+    // The same through the typed pointer that a call gives, with a field that is written:
+    // push [esp + 8], twice; call 0x1040; add esp, 8; xor ecx, ecx; mov edx, [esp + 8]; 0x1016: add ecx, [eax]; mov [eax + 4], ecx; add eax, 8; dec edx;
+    // jne 0x1016; mov eax, ecx; ret
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    let given: str = """
+        int Max(int param_1, int param_2) {
+            int* var_1;
+            int var_2;
+            int var_3;
+            int var_4;
+
+            int* call_1 = sub_1040((int*)param_1, param_2);
+            var_1 = (int*)call_1;
+            var_2 = 0;
+            var_3 = param_2;
+            do {
+                var_4 = *var_1;
+                *(int*)((char*)var_1 + 4) = var_2 + var_4;
+                var_1 = (int*)((char*)var_1 + 8);
+                var_2 = var_2 + var_4;
+                var_3 = var_3 - 1;
+            } while (var_3 != 0);
+            return var_2;
+        }
+        """
+    assert image_c_x86(pair_x86("ff742408 ff742408 e833000000 83c408 33c9 8b542408 0308 894804 83c008 4a 75f5 8bc1 c3", "8b442404 8b4c2408 8908 c3"))?.trim() == given.trim()
+}
+
+test "a loop in a 32-bit x86 file that goes backward through an array has a typed pointer for the element" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; xor eax, eax; 0x100a: sub ecx, 4; add eax, [ecx]; dec edx; jne 0x100a; ret
+    let c: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+            void* var_2;
+            int var_3;
+            int var_4;
+
+            var_1 = 0;
+            var_2 = (void*)param_1;
+            var_3 = param_2;
+            do {
+                var_4 = *(int*)((char*)var_2 - 4);
+                var_1 = var_1 + var_4;
+                var_2 = (void*)((char*)var_2 - 4);
+                var_3 = var_3 - 1;
+            } while (var_3 != 0);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 33c0 83e904 0301 4a 75f8 c3")?.trim() == c.trim()
+    // The same with add eax, [ecx] before sub ecx, 4
+    let after: str = std.text.replace(std.text.replace(c, "*(int*)((char*)var_2 - 4)", "*var_2"), "void*", "int*")
+    assert c_x86("8b4c2404 8b542408 33c0 0301 83e904 4a 75f8 c3")?.trim() == after.trim()
+}
+
+test "a pointer that a loop in a 32-bit x86 file moves over elements of two types, or by no constant, is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; xor eax, eax; 0x100a: the code; dec edx; jne 0x100a; ret
+    for (code, at, back) in [
+        // movsx eax, byte ptr [ecx]; add eax, [ecx]; add ecx, 4
+        ("0fbe01 0301 83c104", "0d", "f5"),
+        // sub ecx, 4; mov eax, [ecx]; movsx eax, byte ptr [ecx]
+        ("83e904 8b01 0fbe01", "0f", "f5"),
+        // mov eax, [ecx]; movsx eax, word ptr [ecx + 4]; add ecx, 4 or sub ecx, 4, where another round reads the same place
+        ("8b01 0fbf4104 83c104", "0c", "f4"),
+        ("8b01 0fbf4104 83e904", "0c", "f4"),
+        // mov eax, [ecx]; add ecx, 2, where the next round reads the middle of that number
+        ("8b01 83c102", "0a", "f8"),
+    ] {
+        assert ran(coded_x86("8b4c2404 8b542408 33c0 $code 4a 75$back c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x10$at is not supported"
+    }
+    // push [esp + 8], twice; call 0x1040; add esp, 8; mov edx, [esp + 8]; 0x1014: movsx ecx, byte ptr [eax]; inc eax; dec edx; jne 0x1014; ret
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    assert ran(pair_x86("ff742408 ff742408 e833000000 83c408 8b542408 0fbe08 40 4a 75f9 c3", "8b442404 8b4c2408 8908 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x1014 is not supported"
+    // add eax, [ecx]; add ecx, edx
+    assert ran(coded_x86("8b4c2404 8b542408 33c0 0301 03ca 4a 75f9 c3"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100a is not supported"
+}
 test "a pointer that a loop in a 32-bit x86 file changes and that points to two types is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]; 0x100a: the reads; test ecx, ecx; jne 0x100a; xor eax, eax; ret
     for (reads_it, at, back) in [
