@@ -183,7 +183,7 @@ priv enum Flags {
     Real { x: u64, y: u64 }
     /// Both halves of two integers of 8 bytes, as indexes in `exprs`, and whether each has a sign. Only the branch of a `Pair` reads it.
     Wide { x: u64, y: u64, x_signed: bool, y_signed: bool }
-    /// The two or three comparisons in `joint`. Only the branch of a `Short` reads it.
+    /// The comparisons in `joint`. Only the branch of a `Short` reads it.
     Joint
     /// Anything else.
     Other
@@ -362,7 +362,7 @@ priv struct Pair {
     jump: str
 }
 
-/// Two or three blocks that each compare two numbers of the same kind and share targets, as `&&` and `||` do, which are read as one block.
+/// Blocks that each compare two numbers of the same kind and share targets, as `&&` and `||` do, which are read as one block.
 /// It branches to where the last one does.
 priv struct Short {
     /// The blocks with the comparisons after the first one, which only run when those before do not decide. Nothing else leads to them.
@@ -371,12 +371,26 @@ priv struct Short {
     jumps: Vec<str>
     /// By comparison, whether it counts when its branch is not taken.
     turned: Vec<bool>
-    /// Whether either of the first two is enough, as with `||`, or it needs both.
+    /// By comparison but the last one, how it and those before it are joined with the ones after it.
+    joins: Vec<Link>
+    /// By comparison but the last one, which one runs next when that is not the one right after it, or `NONE` when it decides all.
+    skips: Vec<u64>
+}
+
+/// The `&&` or `||` between two comparisons in a row.
+@derive(Copy, Eq)
+priv struct Link {
+    /// Whether either side is enough, as with `||`, or it needs both.
     any: bool
-    /// The same for the last two of three.
-    then: bool
-    /// Whether the first two of three are one side when `any` and `then` differ, as in `(a || b) && c`. Otherwise the last two are, as in `a || (b && c)`.
-    early: bool
+    /// The sides reach to the next links that have a higher one, or to the ends. So `(a || b) && c` has a lower one first, and `a || (b && c)` a higher one.
+    order: u64
+}
+
+/// A part of a condition in C.
+priv struct Side {
+    text: str
+    /// For more than one comparison, whether `||` joins them and not `&&`.
+    any: Option<bool>
 }
 
 /// The comparisons of a `Short` in their order, once all were read.
@@ -401,7 +415,7 @@ priv struct Paths {
     exit: Vec<u64>
     /// By block, the comparison of 8 bytes that starts at its end.
     pairs: Vec<Option<Pair>>
-    /// By block, the two or three comparisons joined by `&&` or `||` that start at its end.
+    /// By block, the comparisons joined by `&&` or `||` that start at its end.
     shorts: Vec<Option<Short>>
 }
 
@@ -4773,7 +4787,7 @@ priv fn short_of(insns: [Insn], g: view Cfg, pairs: Vec<Option<Pair>>, entries: 
         let any: bool = shared == yes
         // With `||` the first one counts when it goes to the shared target, and with `&&` when it goes on to the second one.
         let counts: u64 = if any { shared } else { second }
-        return .Some(Short { later: [second], jumps: [jump_of(insns, g, pairs, first), jump_of(insns, g, pairs, second)], turned: [g.succs[first][0] != counts, false], any, then: any, early: false })
+        return .Some(Short { later: [second], jumps: [jump_of(insns, g, pairs, first), jump_of(insns, g, pairs, second)], turned: [g.succs[first][0] != counts, false], joins: [Link { any, order: 0 }], skips: [NONE] })
     }
     .None
 }
@@ -4812,7 +4826,7 @@ priv fn short_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: 
     shorts
 }
 
-/// `short_blocks` for two or three comparisons in a row. It first joins all that `&&` and `||` can, so that four or more are known, and stay as they are.
+/// `short_blocks` for any number of comparisons in a row. Each round joins two that can already be joined ones, so all of a row become one.
 priv fn chain_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: [u64]) -> Vec<Option<Short>> {
     let before: Vec<Vec<u64>> = g.succs.clone()
     let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
@@ -4820,8 +4834,7 @@ priv fn chain_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: 
     if entries.len() > 0 { entries[0] = 1 }
     for list in g.succs { for to in list { entries[to] += 1 } }
     let shorts: Vec<Option<Short>> = Vec.filled(g.blocks.len(), .None)
-    // How many comparisons are joined at each block.
-    let counts: Vec<u64> = Vec.filled(g.blocks.len(), 1)
+    let made: u64 = 0
     let more: bool = true
     while more {
         more = false
@@ -4829,10 +4842,8 @@ priv fn chain_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: 
             let .Some(short) = short_of(insns, g, pairs, entries, first) else { continue }
             let second: u64 = short.later[0]
             let shared: u64 = if g.succs[first][0] == second { g.succs[first][1] } else { g.succs[first][0] }
-            let count: u64 = counts[first] + counts[second]
-            if count == 3 { short = chained(first, short, shorts[first].clone(), shorts[second].clone()) }
-            counts[first] = count
-            shorts[first] = .Some(short)
+            made += 1
+            shorts[first] = .Some(chained(short, shorts[first].clone(), shorts[second].clone(), made))
             shorts[second] = .None
             // Both led to that one.
             entries[shared] -= 1
@@ -4844,32 +4855,55 @@ priv fn chain_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: 
     }
     let after: Vec<Vec<u64>> = g.succs.clone()
     g.succs = before
+    // By block, which comparison of its row it is.
+    let places: Vec<u64> = Vec.filled(g.blocks.len(), 0)
     for first in 0..g.blocks.len() {
         let .Some(short) = shorts[first].clone() else { continue }
-        if counts[first] > 3 || listed(skip, first) { shorts[first] = .None; continue }
+        if listed(skip, first) { shorts[first] = .None; continue }
+        for k in 0..short.later.len() { places[short.later[k]] = k + 1 }
+        let skips: Vec<u64> = []
+        let at: u64 = first
+        for k in 0..short.later.len() {
+            let to: u64 = if g.succs[at][0] == short.later[k] { g.succs[at][1] } else { g.succs[at][0] }
+            // Only this row leads to its later ones, and one that goes back to the first one leaves it.
+            skips.push(if places[to] > k { places[to] } else { NONE })
+            at = short.later[k]
+        }
         g.succs[first] = after[first].clone()
         for later in short.later { g.succs[later] = [] }
+        short.skips = skips
+        shorts[first] = .Some(short)
     }
     shorts
 }
 
-/// The three comparisons of `short`, one side of which is itself two: `left` when these start at its block, or else `right`.
-priv fn chained(first: u64, short: Short, left: Option<Short>, right: Option<Short>) -> Short {
+/// All the comparisons of `short`, whose first one stands for those of `left` and whose second one for those of `right`, if there are any.
+/// `order` is higher than those in both.
+priv fn chained(short: Short, left: Option<Short>, right: Option<Short>, order: u64) -> Short {
     let turned: bool = short.turned[0]
+    let out: Short = Short { later: [], jumps: [], turned: [], joins: [], skips: [] }
     if left is .Some(l) {
-        // When the two count for the branch that is not taken, that is their opposite: that of `a && b` is `!a || !b`.
-        return Short {
-            later: [l.later[0], short.later[0]], jumps: [l.jumps[0].clone(), l.jumps[1].clone(), short.jumps[1].clone()]
-            turned: [l.turned[0] != turned, l.turned[1] != turned, false], any: l.any != turned, then: short.any, early: true
-        }
+        // When these count for the branch that is not taken, that is their opposite: that of `a && b` is `!a || !b`.
+        for one in l.later { out.later.push(one) }
+        for one in l.jumps { out.jumps.push(one.clone()) }
+        for one in l.turned { out.turned.push(one != turned) }
+        for one in l.joins { out.joins.push(Link { any: one.any != turned, order: one.order }) }
+    } else {
+        out.jumps.push(short.jumps[0].clone())
+        out.turned.push(turned)
     }
+    out.later.push(short.later[0])
+    out.joins.push(Link { any: short.joins[0].any, order })
     if right is .Some(r) {
-        return Short {
-            later: [short.later[0], r.later[0]], jumps: [short.jumps[0].clone(), r.jumps[0].clone(), r.jumps[1].clone()]
-            turned: [turned, r.turned[0], r.turned[1]], any: short.any, then: r.any, early: false
-        }
+        for one in r.later { out.later.push(one) }
+        for one in r.jumps { out.jumps.push(one.clone()) }
+        for one in r.turned { out.turned.push(one) }
+        for one in r.joins { out.joins.push(one) }
+    } else {
+        out.jumps.push(short.jumps[1].clone())
+        out.turned.push(short.turned[1])
     }
-    short.clone()
+    out
 }
 
 /// Whether the reason `why` is that the paths of the function are none of an `if` or a loop with one comparison.
@@ -4955,19 +4989,20 @@ priv fn Machine.finish_pair(mut m: Machine, image: view Image, starts: [Function
 priv fn Machine.finish_short(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, short: Short, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
     let first: Flags = m.flags
     let flags: Vec<Flags> = [first]
-    // What is known when any of them can be the last one that ran.
-    let sure: Vec<Held> = m.regs.clone()
-    let (scalars, top): (Vec<u64>, u64) = (m.xmm.clone(), m.top)
-    let below: Vec<u64> = m.below.clone()
+    let (top, below): (u64, Vec<u64>) = (m.top, m.below.clone())
     let count: u64 = m.list.len()
+    // By comparison, what is known when one that is not right before it leads there. The last one is for the code after them all.
+    let ways: Vec<Option<(Vec<Held>, Vec<u64>)>> = Vec.filled(short.later.len() + 2, .None)
     m.split = at
     for k in 0..short.later.len() {
-        // The third one of `(a || b) && c` also runs right after the first one. Otherwise it only does after the second one.
-        if k == 1 && short.early && short.any != short.then {
-            m.regs = sure.clone()
-            m.xmm = scalars.clone()
-            m.status = .None
-        }
+        let to: u64 = if short.skips[k] == NONE { ways.len() - 1 } else { short.skips[k] }
+        let (regs, xmm): (Vec<Held>, Vec<u64>) = (m.regs.clone(), m.xmm.clone())
+        m.meet_way(ways[to].clone())
+        ways[to] = .Some((m.regs.clone(), m.xmm.clone()))
+        m.regs = regs
+        m.xmm = xmm
+        // In `(a || b) && c` the last one also runs right after the first one.
+        m.meet_way(ways[k + 1].clone())
         let _ = m.block(image, starts, p, short.later[k], mut seen, depth)?
         if m.list.len() != count { fail m.refuse("a second condition that reads through a pointer") }
         let alike: bool = match first {
@@ -4981,19 +5016,20 @@ priv fn Machine.finish_short(mut m: Machine, image: view Image, starts: [Functio
         if kept { for j in 0..below.len() { if m.below[j] != below[j] { kept = false } } }
         if !kept { fail m.refuse("a second condition that changes the x87 stack") }
         flags.push(m.flags)
-        let (regs, xmm): (Vec<Held>, Vec<u64>) = (m.regs.clone(), m.xmm.clone())
-        m.maybe_loaded(sure)
-        sure = m.regs.clone()
-        m.regs = regs
-        for r in 0..8u64 { if xmm[r] != scalars[r] { scalars[r] = NONE } }
     }
+    m.meet_way(ways[ways.len() - 1].clone())
     // An x87 status is of the last one only when that ran.
     m.status = .None
     m.split = NONE
     m.joint = .Some(Joint { flags, short: short.clone() })
     m.flags = .Joint
-    m.regs = sure
-    m.xmm = scalars
+}
+
+/// Forgets what is not the same in the registers when another path, which left `way` in them, also leads here.
+priv fn Machine.meet_way(mut m: Machine, way: Option<(Vec<Held>, Vec<u64>)>) {
+    let .Some((regs, xmm)) = way else { return }
+    m.maybe_loaded(regs)
+    for r in 0..8u64 { if m.xmm[r] != xmm[r] { m.xmm[r] = NONE } }
 }
 
 /// Forgets the registers that a second comparison loaded, which had `before` until then: the code only loads them when the first one does not decide.
@@ -5004,25 +5040,38 @@ priv fn Machine.maybe_loaded(mut m: Machine, before: Vec<Held>) {
     }
 }
 
-/// The condition of the branch `name` in C, or the opposite of it. For two or three comparisons it is that of all, in their order.
+/// The condition of the branch `name` in C, or the opposite of it. For joined comparisons it is that of all, in their order.
 priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadImage } {
     if m.flags is .Joint {
         let .Some(joint) = m.joint.clone() else { fail m.refuse("two conditions here") }
         let short: Short = joint.short
-        let sides: Vec<str> = []
-        for k in 0..joint.flags.len() { sides.push(m.comparison(joint.flags[k], short.jumps[k], short.turned[k] != not)?) }
-        // The opposite of `a && b` is `!a || !b`.
-        let (any, then): (bool, bool) = (short.any != not, short.then != not)
-        if sides.len() == 2 { return both(sides[0], sides[1], any) }
-        if any == then { return "${both(sides[0], sides[1], any)}${if any { " || ${sides[2]}" } else { " && ${grouped(sides[2])}" }}" }
-        if short.early { return both("(${both(sides[0], sides[1], any)})", sides[2], then) }
-        return both(sides[0], "(${both(sides[1], sides[2], then)})", any)
+        let sides: Vec<Side> = []
+        // Those whose right side can still go on.
+        let open: Vec<Link> = []
+        for k in 0..joint.flags.len() {
+            sides.push(Side { text: m.comparison(joint.flags[k], short.jumps[k], short.turned[k] != not)?, any: .None })
+            while open.len() > 0 {
+                let link: Link = open[open.len() - 1]
+                if k < short.joins.len() { if short.joins[k].order < link.order { break } }
+                let _ = (try open.pop()).ok()
+                let .Some(two) = (try sides.pop()).ok() else { break }
+                let .Some(one) = (try sides.pop()).ok() else { break }
+                // The opposite of `a && b` is `!a || !b`.
+                let any: bool = link.any != not
+                sides.push(Side { text: "${side_text(one, any)}${if any { " || " } else { " && " }}${side_text(two, any)}", any: .Some(any) })
+            }
+            if k < short.joins.len() { open.push(short.joins[k]) }
+        }
+        return sides[0].text.clone()
     }
     m.comparison(m.flags, name, not)?
 }
 
-/// Either or both of the conditions `one` and `two` in C.
-priv fn both(one: str, two: str, any: bool) -> str { if any { "$one || $two" } else { "${grouped(one)} && ${grouped(two)}" } }
+/// The condition `side` as a side of `||` when `any`, or else of `&&`.
+priv fn side_text(side: Side, any: bool) -> str {
+    if side.any is .Some(own) { return if own == any { side.text.clone() } else { "(${side.text})" } }
+    if any { side.text.clone() } else { grouped(side.text) }
+}
 
 /// The comparison `text` as a side of `&&`. Only the `x < y || x > y` of two floating numbers needs parentheses there.
 priv fn grouped(text: str) -> str { if std.text.contains(text, " || ") && !is_grouped(text) { "($text)" } else { text.clone() } }
@@ -5934,15 +5983,27 @@ priv fn Machine.stepped_text(m: Machine, text: str) -> str {
 
 /// The condition `text`, where such a pointer is compared with 0 as it is.
 priv fn Machine.tested(m: Machine, text: str) -> str {
-    for both in [" && ", " || "] {
-        let at: u64 = std.text.find(text, both) ?? NONE
-        if at != NONE { return "${m.tested(text[..at].clone())}$both${m.tested(text[at + both.len()..].clone())}" }
+    let out: str = ""
+    let rest: str = text.clone()
+    while true {
+        let (one, two): (u64, u64) = (std.text.find(rest, " && ") ?? NONE, std.text.find(rest, " || ") ?? NONE)
+        let at: u64 = if one < two { one } else { two }
+        if at == NONE { break }
+        out.push(m.tested_one(rest[..at].clone()))
+        out.push(if one < two { " && " } else { " || " })
+        rest = rest[at + 4..].clone()
     }
-    // The parentheses around two of three conditions are not of the first or last one of these.
+    out.push(m.tested_one(rest))
+    out
+}
+
+/// `tested` for one comparison, with the parentheses next to it.
+priv fn Machine.tested_one(m: Machine, text: str) -> str {
+    // The parentheses around some of the conditions are not of the first or last one of these.
     let open: i64 = 0
     for c in std.bytes.of_str(text) { if c == '(' { open += 1 } else if c == ')' { open -= 1 } }
-    if open > 0 && text.starts_with("(") { return "(${m.tested(text[1..].clone())}" }
-    if open < 0 && text.ends_with(")") { return "${m.tested(text[..text.len() - 1].clone())})" }
+    if open > 0 && text.starts_with("(") { return "(${m.tested_one(text[1..].clone())}" }
+    if open < 0 && text.ends_with(")") { return "${m.tested_one(text[..text.len() - 1].clone())})" }
     for end in [" != 0", " == 0"] { if text.ends_with(end) { return "${m.uncast(text[..text.len() - end.len()].clone())}$end" } }
     text.clone()
 }
@@ -6235,7 +6296,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     }
 }
 
-/// `read_x86`, where `chains` says whether `&&` and `||` join up to three comparisons and not only two.
+/// `read_x86`, where `chains` says whether `&&` and `||` join any number of comparisons and not only two.
 priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span: Span, chains: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let insns: Vec<Insn> = []

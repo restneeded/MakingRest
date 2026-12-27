@@ -10969,7 +10969,7 @@ test "the flags of two joined comparisons in a 32-bit x86 file are not known aft
 
 test "two conditions in a 32-bit x86 file with more than a comparison of integers in the second one are refused" {
     // mov ecx, [esp + 4]; mov eax, [esp + 8]; test ecx, ecx; je 1f; what is here; add eax, 1; jmp 2f; 1: sub eax, 1; 2: ret
-    let refused: [str; 5] = [
+    let refused: [str; 4] = [
         // cmp dword ptr [ecx], 3; jne 1f, which reads only when the pointer is not 0
         "740a 833903 7505",
         // mov [ecx], eax; cmp eax, 3; jne 1f
@@ -10978,8 +10978,6 @@ test "two conditions in a 32-bit x86 file with more than a comparison of integer
         "740b 41 83f903 7505",
         // movss xmm0, [esp + 12]; comiss xmm0, [esp + 16]; jbe 1f
         "7412 f30f1044240c 0f2f442410 7605",
-        // cmp eax, 3; je 1f; cmp eax, 7; je 1f; cmp eax, 9; je 1f, which are four conditions
-        "7414 83f803 740f 83f807 740a 83f809 7405",
     ]
     for r in refused {
         let out: str = ran(coded_x86("8b4c2404 8b442408 85c9 $r 83c001 eb03 83e801 c3"), ["function", "Max"])
@@ -11061,7 +11059,7 @@ test "two conditions in a 32-bit x86 file on different kinds of numbers, or with
     // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]
     let real = "f30f10442404 0f2f442408"
     // mov eax, [esp + 8]; cmp eax, [esp + 16]; ja else; jb next; mov eax, [esp + 4]; cmp eax, [esp + 12]; jae else
-    let refused: [(str, str); 7] = [
+    let refused: [(str, str); 6] = [
         // The first; jbe else; cmp dword ptr [esp + 12], 3; jne else
         ("$real 760e 837c240c03 7507", nested.clone()),
         // The comparison of 8 bytes; cmp dword ptr [esp + 20], 3; jne else
@@ -11072,8 +11070,6 @@ test "two conditions in a 32-bit x86 file on different kinds of numbers, or with
         ("8b4c240c $real 7612 f30f1001 0f2f442410 7607", nested.clone()),
         // The first; jbe else; movss xmm0, [esp + 12]; addss xmm0, xmm0; comiss xmm0, [esp + 16]; jbe else
         ("$real 7618 f30f1044240c f30f58c0 0f2f442410 7607", nested.clone()),
-        // The first; jbe else; comiss xmm0, [esp + 12]; jbe else; comiss xmm0, [esp + 16]; jbe else; comiss xmm0, [esp + 20]; jbe else, which are four conditions
-        ("$real 761c 0f2f44240c 7615 0f2f442410 760e 0f2f442414 7607", nested.clone()),
         // The comparison of 8 bytes; mov eax, [esp + 20]; cmp eax, [esp + 28]; ja else; jb then; mov eax, [esp + 24]; cmp eax, [esp + 32]; jae else,
         // with the low halves first
         ("8b442408 3b442410 7729 720a 8b442404 3b44240c 731d 8b442414 3b44241c 7713 720a 8b442418 3b442420 7307", "a comparison of something else than both halves of two 64-bit numbers"),
@@ -11129,7 +11125,7 @@ test "three floating or 64-bit comparisons that share sides of a loop in a 32-bi
 
 test "three conditions in a 32-bit x86 file of different kinds, that are no && and ||, or that do more than compare, are refused" {
     // cmp dword ptr [esp + 4], 5; what is here; then: mov eax, 1; jmp end; else: mov eax, 2; end: ret
-    let refused: [str; 8] = [
+    let refused: [str; 7] = [
         // jle else; cmp dword ptr [esp + 8], 3; jae else; movss xmm0, [esp + 12]; comiss xmm0, [esp + 16]; jbe else
         "7e1b 837c240803 7314 f30f1044240c 0f2f442410 7607",
         // jle else; movss xmm0, [esp + 12]; comiss xmm0, [esp + 16]; jbe else; cmp dword ptr [esp + 8], 3; jae else
@@ -11144,8 +11140,84 @@ test "three conditions in a 32-bit x86 file of different kinds, that are no && a
         "7e19 8944240c 837c240803 730e 837c240c07 7407",
         // jg third; mov eax, [esp + 8]; cmp eax, 3; jae else; third: cmp eax, 7; je else, where the third one can run without the load
         "7f09 8b442408 83f803 730c 83f807 7407",
-        // jle else; cmp dword ptr [esp + 8], 3; jb then; cmp dword ptr [esp + 12], 7; je else; cmp dword ptr [esp + 16], 9; jne else, which are four conditions
-        "7e1c 837c240803 720e 837c240c07 740e 837c241009 7507",
+    ]
+    for r in refused {
+        let out: str = ran(coded_x86("837c240405 $r b801000000 eb05 b802000000 c3"), ["function", "Max"])
+        assert out.starts_with("no pseudocode for this 32-bit x86 function: branches that are not nested at rva ")
+    }
+}
+
+test "four or more integer comparisons that share sides in a 32-bit x86 file are one if, in their order, grouping and sign" {
+    let rest = ") {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+    // mov eax, 1; jmp end; else: mov eax, 2; end: ret
+    let end = "b801000000 eb05 b802000000 c3"
+    let (a, b, c, d): (str, str, str, str) = ("param_1 > 5", "(unsigned int)param_2 < 3u", "param_3 != 7", "param_4 == 9")
+    let four = "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n\n    if ("
+    // The first three branches: jg or jle, jb or jae, and jne or je, to a later comparison, the body or the else
+    let cases: [(str, str, str, str); 5] = [
+        ("7e1c", "7315", "740e", "$a && $b && $c && $d"), ("7f15", "720e", "7507", "$a || $b || $c || $d"),
+        ("7e07", "7207", "740e", "(($a && $b) || $c) && $d"), ("7e1c", "7207", "740e", "$a && ($b || $c) && $d"),
+        ("7e1c", "720e", "740e", "$a && ($b || ($c && $d))"),
+    ]
+    for k in cases {
+        // cmp dword ptr [esp + 4], 5; the first branch; cmp dword ptr [esp + 8], 3; the second one; cmp dword ptr [esp + 12], 7; the third one;
+        // cmp dword ptr [esp + 16], 9; jne else
+        assert c_x86("837c240405 ${k.0} 837c240803 ${k.1} 837c240c07 ${k.2} 837c241009 7507 $end")? == "$four${k.3}$rest"
+    }
+    // The same comparisons with jg third; jae else; jne then; jne else; cmp dword ptr [esp + 20], 2; jl else
+    assert c_x86("837c240405 7f07 837c240803 731c 837c240c07 750e 837c241009 750e 837c241402 7c07 $end")?
+        == "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n    int var_1;\n\n    if (($a || $b) && ($c || ($d && param_5 >= 2))$rest"
+    // cmp dword ptr [esp + 4], 5; jle else; mov eax, [esp + 8]; cmp eax, 3; jb last; cmp eax, 9; jne else; last: cmp eax, [esp + 12]; je else, where the
+    // last one always runs after the load
+    assert c_x86("837c240405 7e1b 8b442408 83f803 7205 83f809 750d 3b44240c 7407 $end")?
+        == "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if ($a && ($b || param_2 == 9) && param_2 != param_3$rest"
+    // Twelve of cmp dword ptr [esp + 4], a number; je else
+    let far: [str; 12] = ["54", "4d", "46", "3f", "38", "31", "2a", "23", "1c", "15", "0e", "07"]
+    let numbers: [str; 12] = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "0a", "0b", "0c"]
+    let (code, all): (str, str) = ("", "")
+    for k in 0..12u64 {
+        code.push("837c2404${numbers[k]} 74${far[k]} ")
+        all.push("${if k == 0 { "" } else { " && " }}param_1 != ${k + 1}")
+    }
+    assert c_x86("$code$end")? == "int Max(int param_1) {\n    int var_1;\n\n    if ($all$rest"
+}
+
+test "four floating or 64-bit comparisons that share sides of a loop in a 32-bit x86 file are the condition of a while or a do" {
+    // push ecx; movss xmm0, [esp + 8]; 0x1007: comiss xmm0, [esp + 12]; jae 0x1015; comiss xmm0, [esp + 16]; jnp 0x1023;
+    // 0x1015: comiss xmm0, [esp + 20]; jbe 0x102b; comiss xmm0, [esp + 24]; je 0x102b; 0x1023: addss xmm0, [esp + 28]; jmp 0x1007;
+    // 0x102b: movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 f30f10442408 0f2f44240c 7307 0f2f442410 7b0e 0f2f442414 760f 0f2f442418 7408 f30f5844241c ebdc f30f110424 d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3, float param_4, float param_5, float param_6) {\n    float var_1;\n\n    var_1 = param_1;\n    while ((!(var_1 >= param_2) && !isunordered(var_1, param_3)) || (var_1 > param_4 && (var_1 < param_5 || var_1 > param_5))) {\n        var_1 = var_1 + param_6;\n    }\n    return var_1;\n}\n"
+    let unsigned = "(unsigned long long)var_1 < (unsigned long long)param_"
+    for c in [("72", "77", unsigned), ("7c", "7f", "var_1 < param_")] {
+        let (less, more): (str, str) = (c.0, c.1)
+        // xor eax, eax; xor edx, edx; 0x1004: add eax, 1; adc edx, 0; cmp edx, [esp + 8]; jb 0x1026; ja 0x1018; cmp eax, [esp + 4]; jb 0x1026;
+        // 0x1018: cmp edx, [esp + 16]; ja 0x1042; jb 0x1026; cmp eax, [esp + 12]; jae 0x1042; 0x1026: cmp edx, [esp + 24]; jb 0x1004; ja 0x1034;
+        // cmp eax, [esp + 20]; jb 0x1004; 0x1034: cmp edx, [esp + 32]; jb 0x1004; ja 0x1042; cmp eax, [esp + 28]; jb 0x1004; 0x1042: ret
+        assert c_x86("31c0 31d2 83c001 83d200 3b542408 ${less}16 ${more}06 3b442404 720e 3b542410 ${more}24 ${less}06 3b44240c 731c 3b542418 ${less}d8 ${more}06 3b442414 72d0 3b542420 ${less}ca ${more}06 3b44241c 72c2 c3")?
+            == "long long Max(long long param_1, long long param_2, long long param_3, long long param_4) {\n    long long var_1;\n\n    var_1 = 0;\n    do {\n        var_1 = var_1 + 1;\n    } while ((${c.2}1 || ${c.2}2) && (${c.2}3 || ${c.2}4));\n    return var_1;\n}\n"
+    }
+}
+
+test "four conditions in a 32-bit x86 file of different kinds, that are no && and ||, or that do more than compare, are refused" {
+    // cmp dword ptr [esp + 4], 5; what is here; then: mov eax, 1; jmp end; else: mov eax, 2; end: ret
+    let refused: [str; 7] = [
+        // jle else; cmp dword ptr [esp + 8], 3; jae else; cmp dword ptr [esp + 12], 7; je else; movss xmm0, [esp + 16]; comiss xmm0, [esp + 20]; jbe else
+        "7e22 837c240803 731b 837c240c07 7414 f30f10442410 0f2f442414 7607",
+        // The same three; mov eax, [esp + 24]; cmp eax, [esp + 32]; ja else; jb then; mov eax, [esp + 20]; cmp eax, [esp + 28]; jae else
+        "7e2b 837c240803 7324 837c240c07 741d 8b442418 3b442420 7713 720a 8b442414 3b44241c 7307",
+        // jle else; cmp dword ptr [esp + 8], 3; jae else; mov ecx, [esp + 12]; cmp ecx, 7; je else; cmp dword ptr [ecx], 9; jne else
+        "7e1c 837c240803 7315 8b4c240c 83f907 740c 833909 7507",
+        // The first three; mov [esp + 8], eax; cmp dword ptr [esp + 16], 9; jne else
+        "7e20 837c240803 7319 837c240c07 7412 89442408 837c241009 7507",
+        // The first three; inc eax; cmp dword ptr [esp + 16], 9; jne else
+        "7e1d 837c240803 7316 837c240c07 740f 40 837c241009 7507",
+        // jle else; cmp dword ptr [esp + 8], 3; jae last; cmp dword ptr [esp + 12], 7; je else; jmp then; last: cmp dword ptr [esp + 16], 9; jne else,
+        // which is `a && (b ? c : d)`
+        "7e1e 837c240803 7309 837c240c07 7410 eb07 837c241009 7507",
+        // jg third; mov eax, [esp + 8]; cmp eax, 3; jae else; third: cmp eax, 7; je else; cmp dword ptr [esp + 16], 9; jne else, where the third one can
+        // run without the load
+        "7f09 8b442408 83f803 7313 83f807 740e 837c241009 7507",
     ]
     for r in refused {
         let out: str = ran(coded_x86("837c240405 $r b801000000 eb05 b802000000 c3"), ["function", "Max"])
