@@ -2969,7 +2969,7 @@ test "an indirect call in a 32-bit x86 file of a pointer to a void stdcall funct
 }
 
 test "an indirect call in a 32-bit x86 file of a parameter whose arguments the caller can still remove, or that has two conventions, is refused" {
-    let refused: [(str, str); 10] = [
+    let refused: [(str, str); 7] = [
         // push ebp; mov ebp, esp; push 1; push 2; call [ebp + 8]; inc eax; leave; ret, where leave can remove them
         ("55 8bec 6a01 6a02 ff5508 40 c9 c3", "an indirect call of a parameter that can have arguments at rva 0x1007"),
         // The same with mov esp, ebp; pop ebp
@@ -2983,17 +2983,70 @@ test "an indirect call in a 32-bit x86 file of a parameter whose arguments the c
         ("6a01 ff542408 50 ff54240c 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1007"),
         // push 1; call [esp + 8]; call [esp + 8]; inc eax; ret, where the 1 can be for either
         ("6a01 ff542408 ff542408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1006"),
-        // fld dword ptr [esp + 8]; push ecx; fstp dword ptr [esp]; call [esp + 8]; inc eax; ret, with a `float`
-        ("d9442408 51 d91c24 ff542408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1008"),
-        // push 1; call [esp + 8]; fstp st(0); mov eax, 7; ret, with a `double` result
-        ("6a01 ff542408 ddd8 b807000000 c3", "an indirect call of a parameter that can have arguments at rva 0x1002"),
-        // push 1; call [esp + 8]; add eax, 1; adc edx, 0; ret, with a `long long` result
-        ("6a01 ff542408 83c001 83d200 c3", "an indirect call of a parameter that can have arguments at rva 0x1002"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
+
+test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function with float and double arguments or results has their types" {
+    // push ebp; mov ebp, esp; push ecx; fld dword ptr [ebp + 28]; fstp dword ptr [esp]; push [ebp + 24]; sub esp, 8; fld qword ptr [ebp + 16];
+    // fstp qword ptr [esp]; push [ebp + 12]; call [ebp + 8]; fadd qword ptr [ebp + 16]; mov ecx, [ebp + 12]; fstp qword ptr [ecx]; mov eax, 7; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 51 d9451c d91c24 ff7518 83ec08 dd4510 dd1c24 ff750c ff5508 dc4510 8b4d0c dd19 b807000000 5d c3"))?
+        == "int Max(double (__stdcall *param_1)(double*, double, int, float), double* param_2, double param_3, int param_4, float param_5) {\n    double call_1 = param_1(param_2, param_3, param_4, param_5);\n    *param_2 = call_1 + param_3;\n    return 7;\n}\n"
+    // push ebp; mov ebp, esp; push [ebp + 16]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [ebp + 8];
+    // mov eax, [ebp + 16]; fstp dword ptr [eax]; fld dword ptr [eax]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec ff7510 51 d9450c d91c24 ff5508 8b4510 d918 d900 5d c3"))?
+        == "float Max(float (__stdcall *param_1)(float, float*), float param_2, float* param_3) {\n    float var_1;\n\n    float call_1 = param_1(param_2, param_3);\n    *param_3 = call_1;\n    var_1 = *param_3;\n    return var_1;\n}\n"
+    // fld qword ptr [esp + 8]; sub esp, 8; fstp qword ptr [esp]; call [esp + 12]; mov eax, 7; ret, and the same with fstp st(0) after the call
+    assert image_c_x86(coded_x86("dd442408 83ec08 dd1c24 ff54240c b807000000 c3"))?
+        == "int Max(void (__stdcall *param_1)(double), double param_2) {\n    param_1(param_2);\n    return 7;\n}\n"
+    assert image_c_x86(coded_x86("dd442408 83ec08 dd1c24 ff54240c ddd8 b807000000 c3"))?
+        == "int Max(double (__stdcall *param_1)(double), double param_2) {\n    param_1(param_2);\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function with a signed or unsigned 64-bit result has its type" {
+    // push ebp; mov ebp, esp; push [ebp + 20]; sub esp, 8; fld qword ptr [ebp + 12]; fstp qword ptr [esp]; call [ebp + 8];
+    // add eax, [ebp + 24]; adc edx, [ebp + 28]; shrd eax, edx, 3; sar edx, 3; mov ecx, [ebp + 32]; mov [ecx], eax; mov [ecx + 4], edx; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec ff7514 83ec08 dd450c dd1c24 ff5508 034518 13551c 0facd003 c1fa03 8b4d20 8901 895104 5d c3"))?
+        == "long long Max(long long (__stdcall *param_1)(double, int), double param_2, int param_3, long long param_4, long long* param_5) {\n    long long call_1 = param_1(param_2, param_3);\n    *param_5 = (call_1 + param_4) >> 3;\n    return (call_1 + param_4) >> 3;\n}\n"
+    // push ebp; mov ebp, esp; push [ebp + 16]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [ebp + 8];
+    // mov ecx, [ebp + 16]; shrd eax, edx, 4; shr edx, 4; mov [ecx], eax; mov [ecx + 4], edx; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec ff7510 51 d9450c d91c24 ff5508 8b4d10 0facd004 c1ea04 8901 895104 5d c3"))?
+        == "unsigned long long Max(unsigned long long (__stdcall *param_1)(float, unsigned long long*), float param_2, unsigned long long* param_3) {\n    unsigned long long call_1 = param_1(param_2, param_3);\n    *param_3 = call_1 >> 4;\n    return call_1 >> 4;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function with floating or 64-bit types and an unclear convention or result is refused" {
+    let refused: [(str, str); 11] = [
+        // push ebp; mov ebp, esp; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [ebp + 8]; fadd dword ptr [ebp + 12]; leave; ret
+        ("55 8bec 51 d9450c d91c24 ff5508 d8450c c9 c3", "an indirect call of a parameter that can have arguments at rva 0x100a"),
+        // push ebp; mov ebp, esp; push 1; call [ebp + 8]; add eax, 1; adc edx, 0; leave; ret
+        ("55 8bec 6a01 ff5508 83c001 83d200 c9 c3", "an indirect call of a parameter that can have arguments at rva 0x1005"),
+        // fld qword ptr [esp + 8]; sub esp, 8; fstp qword ptr [esp]; call [esp + 12]; inc eax; add esp, 8; ret, where the caller removes it later
+        ("dd442408 83ec08 dd1c24 ff54240c 40 83c408 c3", "a return with an unbalanced stack at rva 0x1012"),
+        // push 1; call [esp + 8]; sub esp, 4; fstp dword ptr [esp]; call [esp + 12]; inc eax; ret, which can be `param_2(param_1(), 1)`
+        ("6a01 ff542408 83ec04 d91c24 ff54240c 40 c3", "an indirect call of a parameter that can have arguments at rva 0x100c"),
+        // push 1; call [esp + 8]; fstp st(0); push 1; call [esp + 8]; add esp, 4; fstp st(0); mov eax, 7; ret
+        ("6a01 ff542408 ddd8 6a01 ff542408 83c404 ddd8 b807000000 c3", "a parameter that is called with different calling conventions at rva 0x100a"),
+        // push 1; call [esp + 8]; add esp, 4; push 1; call [esp + 8]; add eax, 1; adc edx, 0; ret
+        ("6a01 ff542408 83c404 6a01 ff542408 83c001 83d200 c3", "a parameter that is called with different calling conventions at rva 0x100b"),
+        // push 1; call [esp + 8]; fstp st(0); push 1; call [esp + 8]; inc eax; ret, with a `double` and an `int`
+        ("6a01 ff542408 ddd8 6a01 ff542408 40 c3", "a parameter that is called with different types of results at rva 0x100a"),
+        // push 1; call [esp + 8]; mov eax, [esp + 8]; fstp dword ptr [eax]; push 1; call [esp + 8]; fadd st(0), st(0); ret, with a `float` and a `double`
+        ("6a01 ff542408 8b442408 d918 6a01 ff542408 d8c0 c3", "a parameter that is called with different types of results at rva 0x100e"),
+        // push 1; call [esp + 8]; push 1; call [esp + 8]; add eax, 1; adc edx, 0; ret, with nothing and a `long long`
+        ("6a01 ff542408 6a01 ff542408 83c001 83d200 c3", "a parameter that is called with different types of results at rva 0x1008"),
+        // push esi; push edi; push 1; call [esp + 16]; shrd eax, edx, 1; sar edx, 1; mov esi, eax; mov edi, edx; push 1; mov edx, [esp + 16]; call edx;
+        // shrd eax, edx, 1; shr edx, 1; add eax, esi; adc edx, edi; pop edi; pop esi; ret, where only the first one has a sign
+        ("56 57 6a01 ff542410 0facd001 c1fa01 8bf0 8bfa 6a01 8b542410 ffd2 0facd001 c1ea01 03c6 13d7 5f 5e c3", "a parameter that is called with different types of results at rva 0x1019"),
+        // push [esp + 12]; call [esp + 8]; fld dword ptr [esp + 8]; sub esp, 4; fstp dword ptr [esp]; call [esp + 8]; inc eax; ret, with an `int` and a `float`
+        ("ff74240c ff542408 d9442408 83ec04 d91c24 ff542408 40 c3", "a parameter that is called with different types of arguments at rva 0x1012"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a parameter with pointers whose types do not agree is refused" {
     let refused: [(str, str); 4] = [
         // push [esp + 8]; call [esp + 8]; add esp, 4; push [esp + 12]; call [esp + 8]; add esp, 4; mov ecx, [esp + 8]; mov eax, [ecx];
