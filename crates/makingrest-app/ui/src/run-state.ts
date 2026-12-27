@@ -64,12 +64,20 @@ export interface Budget { maxSteps?: number; maxTime?: string; }
 export interface ResumeChanges extends Budget {
   /** Another game folder, or empty text to go on without one. */
   gameDir?: string;
+  /** Another folder to work in. */
+  workdir?: string;
 }
 
 /** The game folder to resume with, or undefined when it is the one the run has. */
 export function changedGameDir(stored: string | null | undefined, text: string): string | undefined {
   const dir = text.trim();
   return dir === (stored ?? "").trim() ? undefined : dir;
+}
+
+/** The work folder to resume in, or undefined when the box is empty or names the one the run
+ *  has: a run always works somewhere. */
+export function changedWorkdir(stored: string | null | undefined, text: string): string | undefined {
+  return changedGameDir(stored, text) || undefined;
 }
 
 /** The limits to resume with, from what the person typed. An empty box keeps the stored

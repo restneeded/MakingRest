@@ -37,6 +37,7 @@ makingrest run --goal "Make the tests pass" --verify "cargo test" --model <provi
 | Message or continue a run | `makingrest say <id> "<message>"` |
 | Stop, then resume | `makingrest stop --run <id>`, `makingrest resume --run <id>` |
 | Give a run more steps | `makingrest resume --run <id> --max-steps <new total>` |
+| Continue a run in another folder | `makingrest resume --run <id> --workdir <full path>` (moves no files) |
 | Read the log | `makingrest log --run <id>` |
 | See every option | `makingrest <command> --help` |
 

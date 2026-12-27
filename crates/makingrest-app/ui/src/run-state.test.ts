@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { changedGameDir, endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, toolCallTotal, type RunMetrics } from "./run-state.ts";
+import { changedGameDir, changedWorkdir, endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, toolCallTotal, type RunMetrics } from "./run-state.ts";
 
 const metrics = (over: Partial<RunMetrics> = {}): RunMetrics => ({
   steps: 50, model_calls: 50, delegated_model_calls: 0, tool_calls: 61, delegated_tool_calls: 0,
@@ -32,6 +32,12 @@ test("a resume changes the game folder only when the box says something else", (
   assert.equal(changedGameDir(null, "  "), undefined);
   assert.equal(changedGameDir(null, "D:\\Games\\Demo"), "D:\\Games\\Demo");
   assert.equal(changedGameDir("D:\\Games\\Demo", ""), "");
+});
+
+test("a resume changes the work folder only when the box names another one", () => {
+  assert.equal(changedWorkdir("C:\\Projects\\Demo", " C:\\Projects\\Demo "), undefined);
+  assert.equal(changedWorkdir("C:\\Projects\\Demo", "  "), undefined);
+  assert.equal(changedWorkdir("C:\\Projects\\Demo", " D:\\Demo "), "D:\\Demo");
 });
 
 test("a run out of steps needs a new limit above what it used", () => {

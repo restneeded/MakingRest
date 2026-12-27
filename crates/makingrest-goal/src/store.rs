@@ -983,6 +983,17 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Replaces the folder the run works in, when a resume names another one.
+    pub fn save_workdir(&self, run_id: &str, workdir: &Path) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE runs SET workdir = ?1, updated_at = ?2 WHERE run_id = ?3",
+                params![workdir.to_string_lossy(), now_ms(), run_id],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
     /// Replaces the stored contract, for example when a resume sets a new step limit.
     pub fn save_contract(&self, run_id: &str, contract: &Value) -> Result<(), StoreError> {
         self.conn
@@ -1632,6 +1643,28 @@ mod tests {
             let resumed = store.run(&format!("{end}-resumed")).unwrap().unwrap();
             assert_eq!(resumed.status, RunStatus::Running, "{end}");
         }
+    }
+
+    #[test]
+    fn a_rebuilt_run_works_in_the_folder_its_last_resume_named() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            dir.path(),
+            "moved",
+            &[
+                ("run_started", started("g")),
+                ("run_resumed", json!({"workdir": "/moved"})),
+                ("run_resumed", json!({"session": 3})),
+            ],
+        );
+        write_log(dir.path(), "kept", &[("run_started", started("g"))]);
+        let store = TaskStore::open(&dir.path().join("goals.db")).unwrap();
+        let workdir = |id: &str| store.run(id).unwrap().unwrap().workdir;
+        assert_eq!(workdir("moved"), Path::new("/moved"));
+        assert_eq!(workdir("kept"), Path::new("/work"));
+        store.save_workdir("kept", Path::new("/other")).unwrap();
+        assert_eq!(workdir("kept"), Path::new("/other"));
+        assert_eq!(workdir("moved"), Path::new("/moved"));
     }
 
     #[test]

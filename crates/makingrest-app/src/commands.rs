@@ -334,9 +334,10 @@ struct SendResult {
 /// has ended or stopped is continued with it, as a follow up. With `executor`, the message
 /// goes to that executor of the planner's run instead, which reads it at its next step.
 /// `max_steps` and `max_time` are the new limits of a run that is continued; one that has
-/// used up its limits is not continued without them. `game_dir` changes its game folder,
-/// as in a resume.
+/// used up its limits is not continued without them. `game_dir` and `workdir` change its
+/// folders, as in a resume.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn send_message(
     state: State<'_, AppState>,
     id: String,
@@ -345,6 +346,7 @@ async fn send_message(
     max_steps: Option<u32>,
     max_time: Option<String>,
     game_dir: Option<String>,
+    workdir: Option<String>,
 ) -> Result<SendResult, String> {
     if !backend::valid_run_id(&id) {
         return Err(format!("`{id}` is not a run id"));
@@ -368,11 +370,13 @@ async fn send_message(
         max_steps,
         max_time,
         game_dir,
+        workdir,
         ..ResumeRequest::default()
     };
     if !state.live(&id) {
         // Asked first, like the limits, so no message waits for a run that did not go on.
         backend::checked_game_dir(request.game_dir.as_deref().unwrap_or_default())?;
+        backend::checked_workdir(&request)?;
         let dir = state.state_dir.clone();
         let request = request.clone();
         blocking(move || {

@@ -201,6 +201,93 @@ fn a_run_reads_the_selected_game_folder_and_never_writes_there() {
     assert_eq!(started["data"]["settings"]["game_dir"], json!(game.path()));
 }
 #[test]
+fn a_resume_goes_on_in_another_work_folder_and_keeps_it() {
+    let [old, new, scripts, state] = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let script = scripts.path().join("model.json");
+    let session = |name: &str| {
+        let command = format!("echo {name} > from-shell.txt");
+        [
+            call("write_file", json!({"path": name, "content": name})),
+            call("shell", json!({"command": command})),
+            call("finish", json!({"summary": name})),
+        ]
+    };
+    // After each session, the finish audit has its one question.
+    let mut replies = Vec::new();
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        replies.extend(session(name));
+        replies.push(json!({"text": "nothing to add"}));
+    }
+    fs::write(&script, serde_json::to_string(&replies).unwrap()).unwrap();
+    let out = makingrest(
+        &[
+            "run",
+            "--goal",
+            "write some files",
+            "--model",
+            &format!("fake:{}", script.display()),
+            "--workdir",
+            old.path().to_str().unwrap(),
+        ],
+        state.path(),
+    );
+    assert_eq!(out.status.code(), Some(8), "{}", shown(&out));
+    let run = only_run_id(state.path());
+    let stored = || {
+        let tasks = makingrest_goal::TaskStore::open(&state.path().join("goals.db")).unwrap();
+        tasks.run(&run).unwrap().unwrap().workdir
+    };
+    let before = stored();
+    let resume = |more: &[&str]| {
+        let mut args = vec!["resume", "--run", &run];
+        args.extend(more);
+        makingrest(&args, state.path())
+    };
+
+    let new_dir = new.path().to_str().unwrap();
+    let gone = new.path().join("gone");
+    let gone = gone.to_str().unwrap();
+    for (more, why) in [
+        (vec!["--workdir", "somewhere"], "has to be a full path"),
+        (vec!["--workdir", gone], "does not exist"),
+        // Refused only after the new folder was stored.
+        (
+            vec!["--workdir", new_dir, "--game-dir", gone],
+            "does not exist",
+        ),
+    ] {
+        let refused = resume(&more);
+        assert!(!refused.status.success(), "{}", shown(&refused));
+        assert!(shown(&refused).contains(why), "{}", shown(&refused));
+        assert_eq!(stored(), before, "{more:?}");
+    }
+
+    let moved = resume(&["--workdir", new_dir]);
+    assert_eq!(moved.status.code(), Some(8), "{}", shown(&moved));
+    assert_eq!(stored(), new.path());
+    // The next resume names no folder and stays in the new one.
+    let stayed = resume(&[]);
+    assert_eq!(stayed.status.code(), Some(8), "{}", shown(&stayed));
+    assert_eq!(stored(), new.path());
+    for name in ["two.txt", "three.txt", "from-shell.txt"] {
+        assert!(new.path().join(name).exists(), "{name}");
+    }
+    let log = state.path().join("runs").join(&run).join("events.jsonl");
+    let resumed_in: Vec<Value> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["kind"] == "run_resumed")
+        .map(|event| event["data"]["workdir"].clone())
+        .collect();
+    assert_eq!(resumed_in, [json!(new.path()), json!(new.path())]);
+    // No files are moved, in either direction.
+    assert!(old.path().join("one.txt").exists());
+    assert!(!new.path().join("one.txt").exists());
+    assert!(!old.path().join("two.txt").exists());
+}
+
+#[test]
 fn a_planner_hands_off_two_steps_across_a_resume() {
     let work = tempfile::tempdir().unwrap();
     let scripts = tempfile::tempdir().unwrap();

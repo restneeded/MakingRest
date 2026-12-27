@@ -2222,6 +2222,7 @@ pub fn resume_run(
             "game_id": sup.state.game_id,
             "game": sup.state.game_name,
             "game_dir": sup.settings.game_dir,
+            "workdir": sup.ctx.workdir.display().to_string(),
             "target_hash": sup.state.target_hash,
         }),
     )?;

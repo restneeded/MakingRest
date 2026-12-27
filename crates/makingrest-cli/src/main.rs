@@ -425,6 +425,9 @@ struct ResumeArgs {
     /// Replace the game install folder planners and executors may read.
     #[arg(long, value_name = "DIR")]
     game_dir: Option<PathBuf>,
+    /// Full path of another folder for the run to work in, from now on. No files are moved.
+    #[arg(long, value_name = "DIR")]
+    workdir: Option<PathBuf>,
     /// Turn the workbench guidance off for the rest of the run.
     #[arg(long, conflicts_with = "workbench")]
     no_workbench: bool,
@@ -2138,6 +2141,7 @@ fn cmd_say(args: SayArgs) -> Result<ExitCode, String> {
         menu_template: None,
         game: None,
         game_dir: None,
+        workdir: None,
         no_workbench: false,
         workbench: false,
         state_dir: args.state_dir,
@@ -2382,7 +2386,77 @@ fn cmd_set_planner(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_resume(args: ResumeArgs) -> Result<ExitCode, String> {
+/// The folder a resumed run moves to. It is kept with the run, so it has to be named in
+/// full: a relative one would depend on where the resume was typed.
+fn checked_workdir(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err(format!(
+            "working directory {} has to be a full path",
+            dir.display()
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "working directory {} does not exist",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// How often a run has been resumed, by its log.
+fn resumes(log_path: &Path) -> Result<usize, String> {
+    let events = read_events(log_path).map_err(|e| e.to_string())?;
+    Ok(events
+        .iter()
+        .filter(|e| e.kind == EventKind::RunResumed)
+        .count())
+}
+
+/// Continues a run. A new working folder is stored first, so everything the resume sets up
+/// comes from the updated record. If the run does not go on, it gets back the one it had.
+fn cmd_resume(mut args: ResumeArgs) -> Result<ExitCode, String> {
+    let Some(workdir) = args.workdir.take() else {
+        return resume_stored(args);
+    };
+    checked_workdir(&workdir)?;
+    let run = args.run.clone();
+    if !valid_run_id(&run) {
+        return Err(format!("`{run}` is not a run id"));
+    }
+    let state_dir = state_dir_or_default(args.state_dir.clone())?;
+    let log_path = paths::events_path(&state_dir, &run);
+    let goals = state_dir.join(GOALS_DB);
+    // Refused by the resume itself, which says why. Nothing is stored for it.
+    if !log_path.exists() || !goals.is_file() || inbox::is_live(&paths::run_dir(&state_dir, &run)) {
+        return resume_stored(args);
+    }
+    let resumed_before = resumes(&log_path)?;
+    let tasks = TaskStore::open(&goals).map_err(|e| e.to_string())?;
+    let Some(record) = tasks.run(&run).map_err(|e| e.to_string())? else {
+        return resume_stored(args);
+    };
+    tasks
+        .save_workdir(&run, &workdir)
+        .map_err(|e| e.to_string())?;
+    drop(tasks);
+    resume_stored(args).map_err(|e| {
+        // Once the run has gone on, it has worked in the new folder and stays there.
+        if resumes(&log_path).is_ok_and(|now| now > resumed_before) {
+            return e;
+        }
+        let undone =
+            TaskStore::open(&goals).and_then(|tasks| tasks.save_workdir(&run, &record.workdir));
+        match undone {
+            Ok(()) => e,
+            Err(undo) => {
+                format!("{e}\nThe run's working directory could not be put back: {undo}")
+            }
+        }
+    })
+}
+
+fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
     if !valid_run_id(&args.run) {
         return Err(format!("`{}` is not a run id", args.run));
     }

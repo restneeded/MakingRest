@@ -67,7 +67,13 @@ fn add(run: &mut Option<LoggedRun>, kind: &str, mut data: Value, seq: u64, at_ms
         return;
     };
     match kind {
-        "run_resumed" => run.end = None,
+        "run_resumed" => {
+            run.end = None;
+            // A resume can move the run to another folder.
+            if data["workdir"].is_string() {
+                run.started["workdir"] = data["workdir"].take();
+            }
+        }
         "run_ended" => {
             let status = RunStatus::from_end(data["end"].as_str().unwrap_or_default());
             run.end = Some((status, data["detail"].as_str().map(str::to_string)));

@@ -122,11 +122,56 @@ test("the top bar and the end of the run say whose tool calls they count", async
   assert.match(alone.page.textContent, /2 steps \u00b7 1 tool calls \u00b7/);
 });
 
+test("a resume keeps or changes the work folder", async () => {
+  answers = { "plugin:dialog|open": () => "E:\\Moved", resume_run: () => "demo-run", send_message: () => ({ queued: false, continued: true }) };
+  const stopped = async () => {
+    const v = await stoppedRun("D:\\Games\\Demo");
+    const work = v.page.all("resume-work")[0];
+    return { ...v, work, workField: work.parent as FakeElement };
+  };
+  const kept = await stopped();
+  assert.equal(kept.work.value, "C:\\Projects\\Demo");
+  await kept.press("Resume");
+  assert.equal(asked("resume_run")[0].request.workdir, undefined);
+
+  // A run always works somewhere, so an empty box changes nothing.
+  const emptied = await stopped();
+  emptied.work.type("");
+  await emptied.press("Resume");
+  assert.equal(asked("resume_run")[0].request.workdir, undefined);
+
+  const changed = await stopped();
+  await changed.press("Browse", changed.workField);
+  assert.equal(asked("plugin:dialog|open")[0].options.directory, true);
+  assert.equal(asked("plugin:dialog|open")[0].options.defaultPath, "C:\\Projects\\Demo");
+  assert.equal(changed.work.value, "E:\\Moved");
+  await changed.press("Resume");
+  assert.equal(asked("resume_run")[0].request.workdir, "E:\\Moved");
+  assert.equal(asked("resume_run")[0].request.game_dir, undefined);
+
+  const told = await stopped();
+  told.work.type("E:\\Moved");
+  told.page.all("say-input")[0].type("go on");
+  await told.press("Send");
+  assert.equal(asked("send_message")[0].workdir, "E:\\Moved");
+  assert.equal(asked("send_message")[0].gameDir, null);
+});
+
+test("a refused work folder is explained and left in the box", async () => {
+  answers = { resume_run: () => { throw "The work folder D:\\Gone does not exist or is not a folder."; } };
+  const v = await stoppedRun(null);
+  v.page.all("resume-work")[0].type("D:\\Gone");
+  await v.press("Resume");
+  assert.match((document.body as unknown as FakeElement).children.at(-1)!.textContent, /D:\\Gone does not exist/);
+  assert.equal(v.page.all("resume-work")[0].value, "D:\\Gone");
+});
+
 test("a run that is going does not offer another game folder", async () => {
   const detail = await preview("run_detail", { id: "demo-run" });
   answers = { run_detail: () => ({ ...detail, summary: { ...detail.summary, live: true } }) };
   const { page } = await open((app) => runView(app, "demo-run"));
   assert.equal(page.all("resume-game").length, 0);
+  assert.equal(page.all("resume-work").length, 0);
 });
 
 test("a resume keeps, changes, or clears the game folder", async () => {

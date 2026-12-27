@@ -307,11 +307,11 @@ export const api = {
   // control: true turns the mouse and keyboard on, false turns them off, null keeps
   // what the run had. What is left out of `changes` stays as it was.
   resume: (run: string, control: boolean | null, changes: ResumeChanges = {}) =>
-    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: changes.maxSteps, max_time: changes.maxTime, game_dir: changes.gameDir } }),
+    invoke<string>("resume_run", { request: { run, allow_control: control === true, no_allow_control: control === false, max_steps: changes.maxSteps, max_time: changes.maxTime, game_dir: changes.gameDir, workdir: changes.workdir } }),
   /** With `executor`, the message goes to that executor of the planner's run. `changes`
    *  are for a run that is not going and is continued with the message. */
   send: (id: string, text: string, executor?: number, changes: ResumeChanges = {}) =>
-    invoke<SendResult>("send_message", { id, text, executor: executor ?? null, maxSteps: changes.maxSteps ?? null, maxTime: changes.maxTime ?? null, gameDir: changes.gameDir ?? null }),
+    invoke<SendResult>("send_message", { id, text, executor: executor ?? null, maxSteps: changes.maxSteps ?? null, maxTime: changes.maxTime ?? null, gameDir: changes.gameDir ?? null, workdir: changes.workdir ?? null }),
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   /** Changes the executor model of a planner's run: now when it is going, else for its resume. */
   setExecutor: (id: string, model: string) => invoke<string>("set_executor", { id, model }),

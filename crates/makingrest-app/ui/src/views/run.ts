@@ -4,7 +4,7 @@ import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import { modelPicker } from "../model-picker";
-import { changedGameDir, metricRows, resumeBudget, runLabel, spentLimits, toolCallTotal, type ResumeChanges, type RunMetrics } from "../run-state.ts";
+import { changedGameDir, changedWorkdir, metricRows, resumeBudget, runLabel, spentLimits, toolCallTotal, type ResumeChanges, type RunMetrics } from "../run-state.ts";
 import type { Provider } from "../api";
 import type { App } from "../main";
 
@@ -372,7 +372,7 @@ export function runView(app: App, id: string): HTMLElement {
     // Time spent working: the hours a stopped run waited for its resume are not its own.
     const active = duration(m.active_ms + (running ? Math.max(0, Date.now() - s.last_event_ms) : 0));
     const key = JSON.stringify([running, s.status, s.end, s.id, m.steps, toolCallTotal(m), active,
-      s.resumable, s.max_steps, s.max_wall_secs, s.game_dir, stopping, d.run_dir]);
+      s.resumable, s.max_steps, s.max_wall_secs, s.game_dir, s.workdir, stopping, d.run_dir]);
     if (key === barKey) return;
     barKey = key;
     clear(bar,
@@ -402,6 +402,9 @@ export function runView(app: App, id: string): HTMLElement {
   // The game folder to resume with, starting from the one the run has.
   let resumeGame = "";
   let resumeGameFor: string | null = null;
+  // The work folder, the same way.
+  let resumeWork = "";
+  let resumeWorkFor: string | null = null;
   let limitInputs: Partial<Record<"steps" | "time", HTMLInputElement>> = {};
   function limitField(kind: "steps" | "time", s: RunDetail["summary"], spent: boolean): HTMLElement {
     const steps = kind === "steps";
@@ -439,13 +442,31 @@ export function runView(app: App, id: string): HTMLElement {
       } }, "Browse"));
   }
 
+  /** The folder the run works in, which a stopped run can change. */
+  function workField(s: RunDetail["summary"]): HTMLElement {
+    const stored = s.workdir || "";
+    if (resumeWorkFor !== stored) { resumeWorkFor = stored; resumeWork = stored; }
+    const input = h("input.mono.resume-work", {
+      type: "text", value: resumeWork, placeholder: stored || "unchanged",
+      title: "The run works in this folder from now on. No files are moved. Leave it empty to keep the one it has.",
+      oninput: (e: Event) => { resumeWork = (e.target as HTMLInputElement).value; },
+      onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") { e.preventDefault(); void resume(null); } },
+    }) as HTMLInputElement;
+    return h("div.resume-limit", h("span", "Work folder"), input,
+      h("button.btn.btn-line", { type: "button", onclick: async () => {
+        const f = await open({ directory: true, multiple: false, defaultPath: resumeWork || s.workdir });
+        if (typeof f === "string") { resumeWork = f; input.value = f; }
+      } }, "Browse"));
+  }
+
   /** The changes the person asked for, or null after saying what is missing. */
   function askedChanges(): ResumeChanges | null {
     if (!detail) return {};
     const asked = resumeBudget(detail.summary, resumeSteps, resumeTime);
     if ("budget" in asked) {
       const gameDir = resumeGameFor === null ? undefined : changedGameDir(detail.summary.game_dir, resumeGame);
-      return gameDir === undefined ? asked.budget : { ...asked.budget, gameDir };
+      const workdir = resumeWorkFor === null ? undefined : changedWorkdir(detail.summary.workdir, resumeWork);
+      return { ...asked.budget, ...(gameDir === undefined ? {} : { gameDir }), ...(workdir === undefined ? {} : { workdir }) };
     }
     toast(asked.error, true);
     const input = limitInputs[asked.field];
@@ -479,6 +500,7 @@ export function runView(app: App, id: string): HTMLElement {
       h("div.more-body.head-actions",
         s.resumable && !running && !spent.steps ? limitField("steps", s, false) : null,
         s.resumable && !running && !spent.time ? limitField("time", s, false) : null,
+        s.resumable && !running ? workField(s) : null,
         s.resumable && !running ? gameField(s) : null,
         s.resumable && !running ? h("button.btn.btn-line", { onclick: () => resume(true) }, "With control") : null,
         s.resumable && !running ? h("button.btn.btn-line", { onclick: () => resume(false) }, "Without control") : null,
