@@ -323,8 +323,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   two pointer parameters that were both read or written through before and have the same type. A `float` or `double` that a
   side computes stays in a variable, which rounds it. Two sides that leave different types in `ST(0)`, or a number there that
   x87 did not round yet, are refused. A side can also be one call whose result is all that it picks, as in
-  `return param_1 != 0 && param_2 < 3 ? sub_1040(param_3) : param_4`. It stays an `if`
-  when a side does anything else, such as a store, a second call or a sum with the result, or when a side or the condition
+  `return param_1 != 0 && param_2 < 3 ? sub_1040(param_3) : param_4`, or another such choice of the same type, as in
+  `return param_1 != 0 ? (param_2 > 5 ? param_3 : param_4) : param_5`. It stays an `if`
+  when a side does anything else, such as a store, a second call or a sum with the result, or when the condition
   has a `? :` itself. A loop is a `while` or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
   only way out and one place goes back. One with any other `break`, a `continue` or a `return` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read

@@ -11805,3 +11805,60 @@ test "an if on two conditions in a 32-bit x86 file whose second one does more th
         assert std.text.contains(refused, r.1)
     }
 }
+
+test "an if in a 32-bit x86 file whose side only picks one of two integers itself is a ? : in a ? :" {
+    let head = "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n"
+    // cmp [esp + 4], 0; je else; cmp [esp + 8], 5; jle second; mov eax, [esp + 12]; jmp end; second: mov eax, [esp + 16]; jmp end; else: mov eax, [esp + 20]; end:
+    let first = "837c240400 7413 837c240805 7e06 8b44240c eb0a 8b442410 eb04 8b442414"
+    // cmp [esp + 4], 0; je else; mov eax, [esp + 12]; jmp end; else: cmp [esp + 8], 5; jle second; mov eax, [esp + 16]; jmp end; second: mov eax, [esp + 20]; end:
+    let second = "837c240400 7406 8b44240c eb11 837c240805 7e06 8b442410 eb04 8b442414"
+    let rows: [(str, str); 2] = [
+        (first.clone(), "param_1 != 0 ? (param_2 > 5 ? param_3 : param_4) : param_5"),
+        (second.clone(), "param_1 != 0 ? param_3 : (param_2 > 5 ? param_4 : param_5)"),
+    ]
+    for r in rows {
+        // ret, and imul eax, [esp + 4]; ret
+        assert c_x86("${r.0} c3")? == "${head}    return ${r.1};\n}\n"
+        let more = c_x86("${r.0} 0faf442404 c3")?
+        assert std.text.contains(more, " = ${r.1};\n    return var_") && !std.text.contains(more, "if (")
+        // Only the variable of all of it is left.
+        assert more.split("    int var_").len() == 2
+    }
+}
+
+test "an if in a 32-bit x86 file whose side picks the floating result of a callback or another number is a ? : in the variable that rounds it" {
+    // sub esp, 4; cmp [esp + 20], 0; je else; cmp [esp + 24], 5; jle second; push ecx; fld dword ptr [esp + 16]; fstp dword ptr [esp]; call [esp + 12]; add esp, 4;
+    // fstp dword ptr [esp]; jmp end; second: fld dword ptr [esp + 16]; fstp dword ptr [esp]; jmp end; else: fld dword ptr [esp + 12]; fstp dword ptr [esp]; end:
+    // fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("83ec04 837c241400 7424 837c241805 7e14 51 d9442410 d91c24 ff54240c 83c404 d91c24 eb10 d9442410 d91c24 eb07 d944240c d91c24 d90424 83c404 c3")?
+        == "float Max(float (*param_1)(float), float param_2, float param_3, int param_4, int param_5) {\n    float var_2;\n\n    var_2 = param_4 != 0 ? (param_5 > 5 ? param_1(param_2) : param_3) : param_2;\n    return var_2;\n}\n"
+}
+
+test "a ? : in a ? : in a 32-bit x86 file that is computed stays in the variable that rounds it, and one that does more or has another type is none" {
+    // push ecx; cmp [esp + 8], 0; je else; cmp [esp + 12], 5; jle second; fld dword ptr [esp + 16]; fadd dword ptr [esp + 20]; fstp dword ptr [esp]; jmp end;
+    // second: fld dword ptr [esp + 16]; fstp dword ptr [esp]; jmp end; else: fld dword ptr [esp + 20]; fstp dword ptr [esp]; end: fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 837c240800 741d 837c240c05 7e0d d9442410 d8442414 d91c24 eb10 d9442410 d91c24 eb07 d9442414 d91c24 d90424 83c404 c3")?
+        == "float Max(int param_1, int param_2, float param_3, float param_4) {\n    float var_2;\n\n    var_2 = param_1 != 0 ? (param_2 > 5 ? param_3 + param_4 : param_3) : param_4;\n    return var_2;\n}\n"
+    // cmp [esp + 4], 0; je else; cmp [esp + 8], 5; jle second; mov ecx, [esp + 12]; mov dword ptr [ecx], 1; mov eax, 3; jmp end; second: mov eax, 4; jmp end;
+    // else: mov eax, 5; end: ret
+    let stores = c_x86("837c240400 741f 837c240805 7e11 8b4c240c c70101000000 b803000000 eb0c b804000000 eb05 b805000000 c3")?
+    assert std.text.contains(stores, "if (param_1 != 0) {") && std.text.contains(stores, "if (param_2 > 5) {") && !std.text.contains(stores, " ? ")
+    let types = "a branch that leaves one of two types on the x87 stack"
+    // Each after cmp [esp + 4], 0; je else; cmp [esp + 8], 5; jle second
+    let rows: [(str, str); 3] = [
+        // fld dword ptr [esp + 12]; jmp end; second: fld qword ptr [esp + 16]; jmp end; else: fld dword ptr [esp + 12]; end: ret
+        ("7413 837c240805 7e06 d944240c eb0a dd442410 eb04 d944240c c3", types.clone()),
+        // The same with second: fld dword ptr [esp + 20] and else: fld qword ptr [esp + 24]
+        ("7413 837c240805 7e06 d944240c eb0a d9442414 eb04 dd442418 c3", types.clone()),
+        // fld qword ptr [esp + 12]; fadd qword ptr [esp + 20]; jmp end; second: fld qword ptr [esp + 12]; jmp end; else: fld qword ptr [esp + 20]; end: ret
+        ("7417 837c240805 7e0a dd44240c dc442414 eb0a dd44240c eb04 dd442414 c3", "a branch that leaves a number that is not rounded on the x87 stack"),
+    ]
+    for r in rows {
+        let refused: str = ""
+        let _ = c_x86("837c240400 ${r.0}") catch {
+            BadImage { reason } => { refused = reason; "" },
+            NoFunction { .. } => "",
+        }
+        assert std.text.contains(refused, r.1)
+    }
+}
