@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -110,6 +110,8 @@ priv struct Expr {
     halves: Option<(Held, Held)> = .None
     /// The bitwise operation that gave this number, `&`, `|` or `^`, and its operands. It can be half of one on 8 bytes.
     bits: Option<(str, Held, Held)> = .None
+    /// The quotient or remainder of `div` that this number is, as the `unsigned int` that C has before the cast to `int`.
+    divided: Option<str> = .None
 }
 
 /// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
@@ -458,6 +460,23 @@ priv fn Machine.product(mut m: Machine, x: Held, y: Held, signed: bool) -> (Held
     let second: str = if signed { m.c(y, ATOM)? } else { m.unsigned(y)? }
     let .Value(all) = m.value("(${wide_type(signed)})$first * $second", PRODUCT)? else { fail m.refuse("this product") }
     m.split(all, NONE, signed)?
+}
+
+/// The quotient and the remainder that `div` makes of `x`, with 0 above it, and `y`. Both fit in 4 bytes then.
+priv fn Machine.divide(mut m: Machine, x: Held, y: Held) -> (Held, Held) fails { BadImage } {
+    if y is .Number(b) {
+        if b == 0 { fail m.refuse("`div` by 0") }
+        if x is .Number(a) { return (.Number(a / b), .Number(a % b)) }
+    }
+    let (first, second): (str, str) = (m.unsigned(x)?, m.unsigned(y)?)
+    (m.divided("$first / $second")?, m.divided("$first % $second")?)
+}
+
+/// The number whose C is `text` as an `unsigned int`.
+priv fn Machine.divided(mut m: Machine, text: str) -> Held fails { BadImage } {
+    let held: Held = m.value("(int)($text)", PRODUCT)?
+    if held is .Value(k) { m.exprs[k].divided = .Some(text.clone()) }
+    held
 }
 
 /// `and`, `or` or `xor`, whose C is `sign`.
@@ -2224,6 +2243,14 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             m.write(.Reg { num: 0, size: 4, high: false }, low)?
             m.write(.Reg { num: 2, size: 4, high: false }, high)?
         },
+        // So can its operand. With anything but 0 in edx it divides a number of 8 bytes, and faults when the quotient has more than 4.
+        "div" => {
+            let y: Held = m.read(i.a)?
+            if m.regs[EDX] != .Number(0) { fail m.refuse("`div` with something else than 0 in edx") }
+            let (quotient, rest): (Held, Held) = m.divide(m.regs[EAX], y)?
+            m.write(.Reg { num: 0, size: 4, high: false }, quotient)?
+            m.write(.Reg { num: 2, size: 4, high: false }, rest)?
+        },
         "and" | "or" | "xor" => {
             let x: Held = m.read(i.a)?
             let y: Held = m.read(i.b)?
@@ -2476,8 +2503,10 @@ priv fn Machine.half(m: Machine, held: Held) -> Option<Half> {
 }
 
 /// The C of `held` as an `unsigned int`, when it is the low half of what `fistp` or `fisttp` stored in 8 bytes: that is how a
-/// `double` is converted to one. The cast to `long long` in it stays, so it is also right for a negative number.
+/// `double` is converted to one. The cast to `long long` in it stays, so it is also right for a negative number. So it is when
+/// `held` is a quotient or remainder of `div`.
 priv fn Machine.cut_unsigned(m: Machine, held: Held) -> Option<str> fails { BadImage } {
+    if held is .Value(k) { if m.exprs[k].divided.clone() is .Some(text) { return .Some(text) } }
     if m.half(held) is .Some(half) {
         if half.call == NONE && !half.high { return .Some("(unsigned int)${m.c(.Value(half.all), ATOM)?}") }
     }
@@ -2969,6 +2998,7 @@ priv fn Machine.fresh(mut m: Machine, like: Held) -> (u64, Held) fails { BadImag
 
 priv fn Machine.unsigned(m: Machine, held: Held) -> str fails { BadImage } {
     if held is .Number(n) { return "${n}u" }
+    if held is .Value(k) { if m.exprs[k].divided.clone() is .Some(text) { return "($text)" } }
     "(unsigned int)${m.c(held, ATOM)?}"
 }
 

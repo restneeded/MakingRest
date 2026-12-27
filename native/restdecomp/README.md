@@ -223,6 +223,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   number that is known to have 8 bytes, to 8 bytes in a row are one, as in `*param_3 = (long long)param_1 * param_2` of a `long long* param_3`, or an `unsigned long long*` for one without a sign. They stay two of 4 bytes when a call, a branch or another
   read or write through a pointer is between them, or when anything else in the function uses only a part of these bytes. So do two constants, and two parameters that nothing else says are one. `imul` with one operand is the
   signed product, as in `(long long)param_1 * param_2`, and such a function returns a `long long`. Either of 8 or 16 bits is refused, and so is a branch on the flags after it.
+  `div` of 32 bits is an unsigned division when `edx` is known to be 0 before it, as after `xor edx, edx`. The quotient in `eax` is `(unsigned int)param_1 / (unsigned int)param_2` and the remainder in `edx` the same
+  with `%`. A function that returns either returns an `unsigned int`, and so does a store of one through a pointer write one. With anything else in `edx` it divides a number of 64 bits, which is refused, and so are `idiv`,
+  a `div` of 8 or 16 bits or by a constant 0, and a branch on the flags after it.
   `and`, `or` or `xor` of the low halves and the same one of the high halves of two such integers are one operation, as in `(call_1 & param_1) | (param_2 ^ call_1)`, in either order, with any other code between them, and also
   with a constant, whose halves can differ. Nothing but their use links the two, so they are only one where both results are used as one integer of 8 bytes: in another such operation, sum, shift, comparison or argument, or when a function
   returns with them in `edx` and `eax`. When only two parameters in a row say so, and the function also uses one of the halves as a number, they stay operations on an `int`. So do any other two halves of parameters, and a return with
