@@ -6190,8 +6190,8 @@ test "a float or double at an index from a pointer parameter in a 32-bit x86 fil
     // mov eax, [ecx + 4]; movss xmm1, [ecx + edx*4]; ret, and the other way around
     refused.push(("$start 8b4104 f30f100c91 c3", "a pointer to two types at rva 0x100b"))
     refused.push(("$start f30f100c91 8b4104 c3", "a pointer to two types at rva 0x100d"))
-    // movss xmm1, [ecx + edx*4]; mov eax, ecx; ret
-    refused.push(("$start f30f100c91 8bc1 c3", "a parameter that is a pointer and also a number at rva 0x1008"))
+    // movss xmm1, [ecx + edx*4]; lea eax, [ecx + 1]; ret
+    refused.push(("$start f30f100c91 8d4101 c3", "a parameter that is a pointer and also a number at rva 0x1008"))
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
@@ -6826,6 +6826,75 @@ test "a pointer that a function of a 32-bit x86 file returns with two types, or 
     for (access, at) in [("0fbe00", "10"), ("f30f104804", "10"), ("8b4c240c 0fbf0448", "14")] {
         assert ran(pair_x86("ff742408 ff742408 e833000000 83c408 $access c3", "$FIND_X86 c3"), ["function", "Max"])
             == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x10$at is not supported"
+    }
+}
+
+test "a pointer parameter that a function of a 32-bit x86 file returns as it is has its type for the code that calls it" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8; mov ecx, [esp + 12]; mov edx, [eax + ecx*4]; mov [eax + 8], edx; mov eax, edx; ret
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    let image = pair_x86("ff742408 ff742408 e833000000 83c408 8b4c240c 8b1488 895008 8bc2 c3", "8b442404 8b4c2408 8908 c3")
+    let c: str = """
+        int Max(int param_1, int param_2, int param_3) {
+            int var_1;
+
+            int* call_1 = sub_1040((int*)param_1, param_2);
+            var_1 = call_1[param_3];
+            *(int*)((char*)call_1 + 8) = var_1;
+            return var_1;
+        }
+        """
+    assert image_c_x86(image)?.trim() == c.trim()
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "int* sub_1040(int* param_1, int param_2) {\n    *param_1 = param_2;\n    return param_1;\n}\n"
+}
+
+test "a pointer that a function of a 32-bit x86 file loads outside a loop and returns has its type for the code that calls it" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8; mov ecx, [esp + 12]; mov edx, [eax + ecx*4]; mov [eax + 8], edx; mov eax, edx; ret
+    let call = "ff742408 ff742408 e833000000 83c408 8b4c240c 8b1488 895008 8bc2 c3"
+    let c: str = """
+        int Max(int param_1, int param_2, int param_3) {
+            int var_1;
+
+            int* call_1 = sub_1040((void*)param_1, param_2);
+            var_1 = call_1[param_3];
+            *(int*)((char*)call_1 + 8) = var_1;
+            return var_1;
+        }
+        """
+    // mov eax, [esp + 4]; mov eax, [eax + 4]; mov ecx, [esp + 8]
+    let start = "8b442404 8b4004 8b4c2408"
+    let load: str = "*(int*)((char*)param_1 + 4)"
+    for (code, text) in [
+        // mov [eax], ecx
+        ("8908", "    int var_1;\n\n    var_1 = $load;\n    *(int*)var_1 = param_2;\n"),
+        // 0x104b: mov [eax + ecx*4 - 4], ecx; dec ecx; jne 0x104b
+        ("894c88fc 49 75f9", "    int var_1;\n    int var_2;\n\n    var_1 = $load;\n    var_2 = param_2;\n    do {\n        ((int*)var_1)[var_2 - 1] = var_2;\n        var_2 = var_2 - 1;\n    } while (var_2 != 0);\n"),
+    ] {
+        let image = pair_x86(call, "$start $code c3")
+        assert image_c_x86(image)?.trim() == c.trim()
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "int* sub_1040(void* param_1, int param_2) {\n$text    return (int*)var_1;\n}\n"
+    }
+}
+
+test "a pointer parameter or loaded pointer that a function of a 32-bit x86 file returns with two types is not used as one" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8
+    let call = "ff742408 ff742408 e833000000 83c408"
+    let refused: [(str, str, str); 5] = [
+        // movsx eax, byte ptr [eax]; ret, where 0x1040 returns its parameter after mov [eax], ecx, or what it loaded from there
+        ("0fbe00", "8b442404 8b4c2408 8908 c3", "a pointer to two types at rva 0x1010"),
+        ("0fbe00", "8b442404 8b4004 8b4c2408 8908 c3", "a pointer to two types at rva 0x1010"),
+        // mov eax, [eax]; ret, where 0x1040 loads a pointer, with mov ecx, [eax]; movsx edx, byte ptr [eax]; ret
+        ("8b00", "8b442404 8b4004 8b08 0fbe10 c3", "a value used as a pointer at rva 0x1010"),
+        // The same where it loads one and only returns it
+        ("8b00", "8b442404 8b4004 c3", "a value used as a pointer at rva 0x1010"),
+        // 0x1040: mov eax, [esp + 4]; mov ecx, [eax]; test ecx, ecx; jne over the ret; mov eax, [esp + 8]; mov byte ptr [eax], 0; ret
+        ("8b00", "8b442404 8b08 85c9 7501 c3 8b442408 c60000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1008"),
+    ]
+    for r in refused {
+        assert ran(pair_x86("$call ${r.0} c3", r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
     }
 }
 
@@ -7477,8 +7546,8 @@ test "an index from a pointer parameter in a 32-bit x86 file, or its use as a nu
         ("8b4c2404 8b41fc c3", "a value used as a pointer at rva 0x1004"),
         // mov ecx, [esp + 4]; mov eax, [ecx + 4]; movsx edx, word ptr [ecx + 6]; ret, which overlap
         ("8b4c2404 8b4104 0fbf5106 c3", "a pointer to two types at rva 0x1007"),
-        // mov eax, [esp + 4]; inc [eax]; ret, which leaves the pointer in eax
-        ("8b442404 ff00 c3", "a parameter that is a pointer and also a number at rva 0x1004"),
+        // mov eax, [esp + 4]; inc [eax]; inc eax; ret
+        ("8b442404 ff00 40 c3", "a parameter that is a pointer and also a number at rva 0x1004"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"

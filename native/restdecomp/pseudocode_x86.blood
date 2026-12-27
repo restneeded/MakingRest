@@ -21,7 +21,7 @@
 /// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted, or one that is
 /// loaded through a pointer parameter, at an offset or an index, or through any number of other pointers that were loaded so. What is at the address in such a loaded pointer, or at a fixed
 /// positive offset from it, is read and written with a cast to its type. A loop can load the next pointer through the one before, as one that follows a linked list does: the
-/// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. A function of the file that returns such a pointer has its type as its result,
+/// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. A function of the file that returns such a pointer, a pointer parameter as it is, or one that was loaded outside a loop, has its type as its result,
 /// and code that calls it directly reads and writes through that. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
@@ -237,9 +237,9 @@ priv struct Pointee {
     rva: u64 = 0
 }
 
-/// The typed pointer that a call gave.
+/// The typed pointer that a call gave, or that a function can return.
 priv struct Given {
-    /// Its type in C, which is that of the function.
+    /// Its type in C, which is that of the function for a call.
     kind: str
     /// What the function and the code after the call read and write through it.
     to: Pointee
@@ -363,6 +363,9 @@ priv struct Machine {
     aims: Vec<Pointee>
     /// By number of the call, the typed pointers that calls gave.
     given: Map<u64, Given>
+    /// By number of the variable, what is read and written through the pointers that the code loaded outside a loop. The kind is `int`, as the variable is,
+    /// or nothing for one that points to two types, which is no typed pointer.
+    reached: Map<u64, Given>
     /// The returns, as indexes in `said`.
     ends: Vec<u64>
     /// What the function returns a pointer to, once all of it was read.
@@ -787,6 +790,20 @@ priv fn Machine.aim_given(mut m: Machine, call: u64, offset: i64, size: u8, kind
     same
 }
 
+/// Notes what is read or written through the loaded pointer with the index `k` in `exprs`, as `aim` does. Each access has a cast of its own, so two types
+/// are not refused here, but then the function does not return it as a pointer.
+priv fn Machine.reach(mut m: Machine, k: u64, offset: i64, size: u8, kind: str, indexed: bool) {
+    if !m.exprs[k].loaded || m.exprs[k].walks != NONE { return }
+    for j in 0..m.vars.len() {
+        if m.exprs[k].text != "var_${j + 1}" { continue }
+        let one: Given = m.reached.get_cloned(j + 1) ?? Given { kind: "int", to: Pointee {} }
+        let to: Pointee = one.to.clone()
+        let fits: bool = one.kind != "" && aimed(mut to, offset, size, kind, indexed)
+        m.reached.insert(j + 1, Given { kind: if fits { "int" } else { "" }, to })
+        return
+    }
+}
+
 /// Whether `held` is the typed pointer that a call gave.
 priv fn Machine.is_given(m: Machine, held: Held) -> bool {
     if held is .Value(k) { m.exprs[k].given != NONE } else { false }
@@ -890,6 +907,7 @@ priv fn Machine.loaded_element(mut m: Machine, at: Mem, size: u8, kind: str) -> 
     if !m.is_index(index) || m.is_given(index) { return .None }
     let walks: u64 = m.exprs[pointer].walks
     if walks != NONE { m.aim(walks, 0, size, kind, true)? }
+    m.reach(pointer, 0, size, kind, true)
     let given: u64 = m.exprs[pointer].given
     let typed: bool = if given == NONE { false } else { m.aim_given(given, 0, size, kind, true)? }
     let element: str = type_of_part(size, kind)
@@ -979,6 +997,7 @@ priv fn Machine.loaded_place(mut m: Machine, at: Mem, kind: str) -> Option<(u64,
     let walks: u64 = m.exprs[k].walks
     let given: u64 = m.exprs[k].given
     if !m.exprs[k].loaded && walks == NONE && given == NONE { return .None }
+    m.reach(k, offset, at.size, kind, false)
     let to: str = type_of_part(at.size, kind)
     let from: str = m.pointer_text(k)
     if walks != NONE {
@@ -3767,10 +3786,19 @@ priv fn Machine.gives(mut m: Machine, kind: str, text: str) fails { BadImage } {
     m.ends.push(m.said.len() - 1)
 }
 
-/// The type and what is there of the typed pointer that `text` is the cast to `int` of: one that a loop changes, or that a call gave.
+/// The type and what is there of the typed pointer that `text` is the cast to `int` of: one that a loop changes, or that a call gave. A pointer parameter
+/// and a pointer that was loaded outside a loop have no such cast.
 priv fn Machine.typed_pointer(m: Machine, text: str) -> Option<Given> {
     for k in 0..m.vars.len() { if m.vars[k] == "*" && text == "(int)var_${k + 1}" { return .Some(Given { kind: pointer_type(m.aims[k]), to: m.aims[k].clone() }) } }
     for k in 1..m.calls.len() + 1 { if text == "(int)call_$k" { return m.given.get_cloned(k) } }
+    for k in 0..m.params.len() {
+        if m.pointees[k].parts.len() != 0 && text == "param_${k + 1}" { return .Some(Given { kind: pointer_type(m.pointees[k]), to: m.pointees[k].clone() }) }
+    }
+    for k in 1..m.vars.len() + 1 {
+        if text != "var_$k" { continue }
+        let .Some(one) = m.reached.get_cloned(k) else { return .None }
+        return if one.kind == "" { .None } else { .Some(one) }
+    }
     .None
 }
 
@@ -3897,9 +3925,11 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
     let can: Vec<bool> = Vec.filled(before.len(), false)
     let walks: Vec<bool> = Vec.filled(before.len(), false)
     let pointees: Vec<Pointee> = m.pointees.clone()
+    let reached: Map<u64, Given> = m.reached.clone()
     for k in 0..before.len() { zeros.push(cleared.contains(if k < 8 { k.to_i64() } else { places[k - 8] })) }
     for _ in 0..PASSES {
         m.forget(vars)
+        m.reached = reached.clone()
         m.calls.truncate(calls)
         m.flags = .Other
         m.list = []
@@ -4408,6 +4438,10 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     for n in 1..m.params.len() + 1 { if m.pointees[n - 1].stride != 0 { plain = std.text.replace(plain, "param_$n[", "[") } }
     // A pointer that a loop changes can also start with it.
     for n in 1..m.params.len() + 1 { if m.pointees[n - 1].parts.len() != 0 { plain = std.text.replace(plain, "*)param_$n;", ";") } }
+    // The function can also return it as the pointer that it is.
+    if m.gives_to is .Some(_) {
+        for n in 1..m.params.len() + 1 { if m.pointees[n - 1].parts.len() != 0 { plain = std.text.replace(plain, "return param_$n;", "") } }
+    }
     mark(std.text.replace(std.text.replace(std.text.replace(plain, "(char*)param_", ""), "*param_", ""), "#param_", ""), "param_", mut numbers)
     // The second half of a `double` is nowhere in the C, so that is also not the first of another one.
     for n in 1..m.params.len() {
@@ -4464,7 +4498,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), ends: [], gives_to: .None, nest: depth, loops: 0
+        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], gives_to: .None, nest: depth, loops: 0
         returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
