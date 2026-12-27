@@ -1,5 +1,5 @@
 // Readable names for model specs. The raw provider:model text only shows in Advanced.
-import type { Provider } from "./api";
+import type { ClaudeState, Provider } from "./api";
 
 export interface ModelChoice { spec: string; name: string; note: string; }
 
@@ -13,6 +13,17 @@ export const KNOWN: ModelChoice[] = [
 
 /** Servers on this computer. Their key is optional. */
 export const LOCAL = ["ollama", "lmstudio", "vllm", "llamacpp"];
+
+/** Runs through the Claude Code program here, so it needs a setup and no key. */
+export const CLAUDE = "claude-agent";
+let claudeState: ClaudeState | null = null;
+
+/** Keeps what the app last said of Claude Code. True when that is news. */
+export function setClaudeState(state: ClaudeState): boolean {
+  const news = state !== claudeState;
+  claudeState = state;
+  return news;
+}
 
 function words(id: string): string {
   const last = id.split("/").pop() || id;
@@ -34,6 +45,7 @@ export function describe(spec: string, providers: Provider[]): ModelChoice {
   if (spec === "fake") return { spec, name: "Practice model", note: "scripted, no provider" };
   const name = providerOf(spec);
   const model = spec.slice(name.length + 1);
+  if (name === CLAUDE) return { spec, name: /claude/.test(model) ? words(model.replace(/^.*?(?=claude)/, "")) : `Claude ${words(model)}`.trim(), note: "through Claude Code" };
   const about = providers.find((p) => p.name === name)?.about || name;
   return { spec, name: words(model) || spec, note: `through ${about}` };
 }
@@ -44,16 +56,18 @@ export function choices(suggestions: string[], providers: Provider[], extra: (st
   return [...new Set(specs)].map((s) => describe(s, providers));
 }
 
-/** Empty when the model is ready, otherwise a plain sentence about its key. */
+/** Empty when the model is ready, otherwise a plain sentence about what is missing. */
 export function keyProblem(spec: string, providers: Provider[]): string {
   if (!spec || spec === "fake") return "";
   const p = providers.find((x) => x.name === providerOf(spec));
   if (!p) return `MakingRest does not know the provider ${providerOf(spec)}.`;
+  // Before the app has said, or when it could not tell, the run itself finds out.
+  if (p.name === CLAUDE) return !claudeState || claudeState === "ready" || claudeState === "unknown" ? "" : "Set up Claude Code in Settings, Keys first.";
   if (p.key_source === "missing" && !LOCAL.includes(p.name)) return `Add your ${p.about} key in Settings first.`;
   return "";
 }
 
 export function label(c: ModelChoice, providers: Provider[]): string {
-  const missing = keyProblem(c.spec, providers) ? ", key needed" : "";
+  const missing = keyProblem(c.spec, providers) ? (providerOf(c.spec) === CLAUDE ? ", setup needed" : ", key needed") : "";
   return `${c.name} (${c.note}${missing})`;
 }

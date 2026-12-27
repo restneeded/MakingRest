@@ -16,6 +16,7 @@
 //! * Replies stream as server sent events when `stream` is on. The events are put back
 //!   together into the same JSON a plain request returns, so one parser reads both.
 
+use crate::capabilities::raised_output_limit;
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::media::parse_data_url;
 use crate::registry::ProviderSettings;
@@ -27,6 +28,9 @@ use crate::{
 use serde_json::{Map, Value, json};
 
 pub const API_VERSION: &str = "2023-06-01";
+
+/// The smallest thinking budget the API takes.
+const LEAST_THINKING: u32 = 1024;
 
 #[derive(Debug)]
 pub struct Anthropic {
@@ -40,6 +44,12 @@ pub struct Anthropic {
     effort: Option<Effort>,
     /// The API's own reply limit for this model, when MakingRest knows it.
     output_limit: Option<u32>,
+    /// Whether the config file sets the reply limit, which is then never raised.
+    limit_configured: bool,
+    /// The reply limit asked for after a reply was cut off.
+    raised: Option<u32>,
+    /// Ask for the least thinking in place of the configured amount.
+    think_less: bool,
     stream: bool,
     prompt_cache: bool,
     capabilities: Capabilities,
@@ -72,6 +82,10 @@ impl Anthropic {
             url: format!("{base}/v1/messages"),
             thinking: claude.thinking(),
             output_limit: claude.output_limit(),
+            limit_configured: settings.max_output_tokens.is_some()
+                || settings.extra_body.contains_key("max_tokens"),
+            raised: None,
+            think_less: false,
             model,
             http: Http::new(settings.timeout, headers).with_secret(settings.api_key.as_ref()),
             extra_body: settings.extra_body,
@@ -117,7 +131,7 @@ impl Anthropic {
             .map(|(role, content)| json!({ "role": role, "content": content }))
             .collect();
 
-        let mut max_tokens = self.capabilities.max_output_tokens;
+        let mut max_tokens = self.raised.unwrap_or(self.capabilities.max_output_tokens);
         let mut body = json!({ "model": self.model, "messages": messages });
         if !system.is_empty() {
             let mut block = json!({ "type": "text", "text": system.join("\n\n") });
@@ -142,12 +156,18 @@ impl Anthropic {
                 } else {
                     json!({ "type": "adaptive" })
                 };
-                if let Some(effort) = self.effort {
+                if let Some(mut effort) = self.effort {
+                    if self.think_less {
+                        effort = Effort::Low;
+                    }
                     body["output_config"] = json!({ "effort": effort.as_str() });
                 }
             }
             ClaudeThinking::Budget | ClaudeThinking::None => {
-                if let Some(budget) = self.thinking_budget {
+                if let Some(mut budget) = self.thinking_budget {
+                    if self.think_less {
+                        budget = budget.min(LEAST_THINKING);
+                    }
                     // The budget counts against max_tokens, so leave room for the visible
                     // reply, within what the model allows.
                     let wanted = max_tokens.saturating_add(budget);
@@ -242,6 +262,30 @@ impl ModelProvider for Anthropic {
 
     fn require_tool_calls(&mut self, on: bool) {
         self.require_tool = on;
+    }
+
+    /// Only up to a limit MakingRest knows, since the API refuses more. A reply that long
+    /// needs streaming.
+    fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
+        if self.limit_configured || !self.stream {
+            return None;
+        }
+        let used = reply.usage.map_or(0, |u| u.completion_tokens);
+        let asked = self.raised.unwrap_or(self.capabilities.max_output_tokens);
+        let limit = raised_output_limit(Some(self.output_limit?), Some(asked), used)?;
+        self.raised = Some(limit);
+        Some(limit)
+    }
+
+    fn think_less(&mut self, on: bool) -> bool {
+        self.think_less = on
+            && match self.thinking {
+                ClaudeThinking::Adaptive { .. } => self.effort.is_some_and(|e| e != Effort::Low),
+                ClaudeThinking::Budget | ClaudeThinking::None => {
+                    self.thinking_budget.is_some_and(|b| b > LEAST_THINKING)
+                }
+            };
+        self.think_less
     }
 
     fn complete_live(
@@ -722,6 +766,43 @@ mod tests {
         let body = current("claude-opus-4-6", "http://unused").request_body(&request());
         assert_eq!(body["thinking"], json!({"type": "adaptive"}));
         assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn a_cut_off_reply_raises_the_limit_within_what_the_model_allows() {
+        let cut_off = |used: u64| ModelResponse {
+            message: Message::assistant(None, vec![]),
+            finish_reason: Some("max_tokens".into()),
+            usage: Some(Usage {
+                completion_tokens: used,
+                ..Usage::default()
+            }),
+        };
+        let mut p = current("claude-opus-4-6", "http://unused");
+        p.stream = true;
+        p.effort = Some(Effort::Max);
+        assert_eq!(p.request_body(&request())["max_tokens"], 64_000);
+        assert_eq!(p.raise_output_limit(&cut_off(64_000)), Some(128_000));
+        assert!(p.think_less(true));
+        let body = p.request_body(&request());
+        assert_eq!(body["max_tokens"], 128_000);
+        assert_eq!(body["output_config"]["effort"], "low");
+        p.think_less(false);
+        assert_eq!(p.request_body(&request())["output_config"]["effort"], "max");
+        assert_eq!(p.raise_output_limit(&cut_off(128_000)), None);
+
+        // Already at its limit, set in the config file, or a limit nobody knows.
+        let mut full = current("claude-3-5-haiku-20241022", "http://unused");
+        full.stream = true;
+        assert_eq!(full.raise_output_limit(&cut_off(8_192)), None);
+        let mut set = current("claude-opus-4-6", "http://unused");
+        set.stream = true;
+        set.limit_configured = true;
+        assert_eq!(set.raise_output_limit(&cut_off(64_000)), None);
+        let mut unknown = provider("http://unused");
+        unknown.stream = true;
+        unknown.output_limit = None;
+        assert_eq!(unknown.raise_output_limit(&cut_off(1_000)), None);
     }
 
     #[test]

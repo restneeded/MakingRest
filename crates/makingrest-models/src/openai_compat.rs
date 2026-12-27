@@ -10,7 +10,8 @@
 //! off by a gateway that drops a connection that stays quiet for minutes. The chunks are
 //! put back together into the reply a plain request returns.
 
-use crate::http::{HeaderValue, Http, Secret, merge_extra};
+use crate::capabilities::{output_limit, raised_output_limit};
+use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
     Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
@@ -32,6 +33,14 @@ pub struct OpenAiCompatible {
     /// `max_completion_tokens` for OpenAI and Azure, `max_tokens` elsewhere.
     max_tokens_field: &'static str,
     max_tokens: Option<u32>,
+    /// The model's own reply limit, when its provider publishes it.
+    output_limit: Option<u32>,
+    /// The reply limit asked for after a reply was cut off, when the config sets none.
+    raised: Option<u32>,
+    /// The server refused a raised limit, so it is not asked for one again.
+    raise_refused: bool,
+    /// Ask for low effort in place of the configured one.
+    think_less: bool,
     /// `reasoning_effort`, or OpenRouter's `reasoning.effort`, when the config sets one.
     effort: Option<(&'static str, &'static str)>,
     capabilities: Capabilities,
@@ -75,6 +84,10 @@ impl OpenAiCompatible {
             } else {
                 "max_tokens"
             },
+            output_limit: output_limit(&settings.provider, &model),
+            raised: None,
+            raise_refused: false,
+            think_less: false,
             model,
             url,
             send_model,
@@ -107,13 +120,17 @@ impl OpenAiCompatible {
             request,
             self.passback,
         );
-        if let Some(limit) = self.max_tokens {
+        if let Some(limit) = self.max_tokens.or(self.raised) {
             body[self.max_tokens_field] = json!(limit);
         }
         if self.require_tool && !request.tools.is_empty() {
             body["tool_choice"] = json!("required");
         }
-        match self.effort {
+        let effort = match self.effort {
+            Some((field, _)) if self.think_less => Some((field, openai_effort(Effort::Low))),
+            other => other,
+        };
+        match effort {
             Some(("reasoning", level)) => body["reasoning"] = json!({ "effort": level }),
             Some((field, level)) => body[field] = json!(level),
             None => {}
@@ -147,6 +164,29 @@ impl ModelProvider for OpenAiCompatible {
         self.require_tool = on;
     }
 
+    fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
+        let configured = self.max_tokens.is_some()
+            || MAX_TOKENS_FIELDS
+                .iter()
+                .any(|field| self.extra_body.contains_key(*field));
+        if configured || self.raise_refused {
+            return None;
+        }
+        let used = reply.usage.map_or(0, |u| u.completion_tokens);
+        let limit = raised_output_limit(self.output_limit, self.raised, used)?;
+        self.raised = Some(limit);
+        Some(limit)
+    }
+
+    fn think_less(&mut self, on: bool) -> bool {
+        let low = openai_effort(Effort::Low);
+        self.think_less = on
+            && self
+                .effort
+                .is_some_and(|(field, level)| level != low && !self.extra_body.contains_key(field));
+        self.think_less
+    }
+
     fn complete_live(
         &mut self,
         request: &ModelRequest,
@@ -176,6 +216,28 @@ impl ModelProvider for OpenAiCompatible {
                         && tool_choice_refused(&error) =>
                 {
                     self.require_tool = false;
+                }
+                // This server has the newer name for the reply limit.
+                Err(error)
+                    if self.max_tokens_field == "max_tokens"
+                        && body.get("max_tokens").is_some()
+                        && wants_newer_limit_field(&error) =>
+                {
+                    self.max_tokens_field = "max_completion_tokens";
+                }
+                // It does not take the raised limit, or not one that high. Its default
+                // was good enough for every reply before the one that was cut off. A limit
+                // from the config file is never dropped like this.
+                Err(error) if self.raised.is_some() && limit_refused(&error) => {
+                    self.raised = None;
+                    self.raise_refused = true;
+                }
+                // The model has no low effort. Go on with the configured one.
+                Err(error)
+                    if self.think_less
+                        && (refused(&error, "effort") || refused(&error, "reasoning")) =>
+                {
+                    self.think_less = false;
                 }
                 // The reasoning sent back no longer matches the conversation. Send this
                 // one request again without it; the next one carries it as usual.
@@ -227,6 +289,45 @@ fn refused(error: &ModelError, word: &str) -> bool {
             ..
         } => body.to_ascii_lowercase().contains(word),
         ModelError::Rejected(message) => message.to_ascii_lowercase().contains(word),
+        _ => false,
+    }
+}
+
+/// The names of the reply limit in a request.
+const MAX_TOKENS_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
+
+/// Whether `error` says to send `max_completion_tokens` in place of `max_tokens`, as
+/// OpenAI's reasoning models do. An error that only names both, about a limit that is too
+/// high, does not count.
+fn wants_newer_limit_field(error: &ModelError) -> bool {
+    refused(error, "max_completion_tokens")
+        && ["unsupported", "not supported", "instead"]
+            .iter()
+            .any(|word| refused(error, word))
+}
+
+/// Whether `error` is about the reply limit asked for. OpenRouter answers 402 when the
+/// account cannot pay for a reply that long.
+fn limit_refused(error: &ModelError) -> bool {
+    let about_limit = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        [
+            "max_tokens",
+            "max_completion_tokens",
+            "max tokens",
+            "output tokens",
+            "in the completion",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+    };
+    match error {
+        ModelError::Http {
+            status: 400 | 402 | 422,
+            body,
+            ..
+        } => about_limit(body),
+        ModelError::Rejected(message) => about_limit(message),
         _ => false,
     }
 }
@@ -567,10 +668,16 @@ fn message_json(message: &Message, passback: ReasoningPassback, latest: bool) ->
                     .tool_calls
                     .iter()
                     .map(|call| {
+                        // Arguments cut off in the middle are not JSON, and many servers
+                        // refuse a conversation that has them.
+                        let arguments = match serde_json::from_str::<Value>(&call.arguments) {
+                            Ok(_) => call.arguments.clone(),
+                            Err(_) => arguments_object(&call.arguments).to_string(),
+                        };
                         json!({
                             "id": call.id,
                             "type": "function",
-                            "function": { "name": call.name, "arguments": call.arguments },
+                            "function": { "name": call.name, "arguments": arguments },
                         })
                     })
                     .collect();
@@ -844,6 +951,172 @@ mod tests {
             tools: vec![],
         };
         assert!(fresh.request_body(&bare).get("tool_choice").is_none());
+    }
+
+    /// A reply cut off after `used` tokens of thinking.
+    fn cut_off(used: u64) -> ModelResponse {
+        parse_response(&json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "content": null, "reasoning_content": "First I" }
+            }],
+            "usage": { "prompt_tokens": 70_000, "completion_tokens": used }
+        }))
+        .unwrap()
+    }
+
+    fn answer() -> String {
+        json!({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}).to_string()
+    }
+
+    fn refusal(message: &str) -> String {
+        json!({"error": {"message": message}}).to_string()
+    }
+
+    #[test]
+    fn a_cut_off_reply_raises_the_limit_to_the_models_own_and_no_higher() {
+        assert!(cut_off(900).only_thinking());
+        let mut known = OpenAiCompatible::new(
+            "gemma-4-26b-storyteller",
+            settings("refuseless", "http://x"),
+        );
+        let request = sample_request();
+        assert!(known.request_body(&request).get("max_tokens").is_none());
+        assert_eq!(known.raise_output_limit(&cut_off(900)), Some(32_768));
+        assert_eq!(known.request_body(&request)["max_tokens"], 32_768);
+        // Already at the most the model allows.
+        assert_eq!(known.raise_output_limit(&cut_off(32_768)), None);
+        assert_eq!(known.request_body(&request)["max_tokens"], 32_768);
+
+        let mut unknown = OpenAiCompatible::new("m", settings("silkcompute", "http://x"));
+        assert_eq!(unknown.raise_output_limit(&cut_off(20_000)), Some(40_000));
+        assert_eq!(unknown.request_body(&request)["max_tokens"], 40_000);
+    }
+
+    #[test]
+    fn a_configured_limit_is_kept_when_a_reply_is_cut_off() {
+        let mut s = settings("refuseless", "http://x");
+        s.max_output_tokens = Some(2_000);
+        let mut provider = OpenAiCompatible::new("glm-5.3-abliterated", s);
+        assert_eq!(provider.raise_output_limit(&cut_off(2_000)), None);
+        assert_eq!(
+            provider.request_body(&sample_request())["max_tokens"],
+            2_000
+        );
+
+        let mut s = settings("openrouter", "http://x");
+        s.extra_body.insert("max_tokens".into(), json!(3_000));
+        let mut provider = OpenAiCompatible::new("m", s);
+        assert_eq!(provider.raise_output_limit(&cut_off(3_000)), None);
+        assert_eq!(
+            provider.request_body(&sample_request())["max_tokens"],
+            3_000
+        );
+    }
+
+    #[test]
+    fn a_raised_limit_the_server_refuses_is_dropped_for_good() {
+        for (status, message) in [
+            (400, "Unsupported parameter: max_tokens"),
+            (
+                400,
+                "'max_tokens' or 'max_completion_tokens' is too large: 32768. This model's maximum context length is 32768 tokens",
+            ),
+            (
+                402,
+                "This request requires more credits, or fewer max_tokens.",
+            ),
+        ] {
+            let (base, seen) = serve(vec![(status, refusal(message)), (200, answer())]);
+            let mut provider = OpenAiCompatible::new("m", settings("lab", &base));
+            provider.raise_output_limit(&cut_off(900)).unwrap();
+            let reply = provider.complete(&sample_request()).unwrap();
+            assert_eq!(reply.message.text(), "ok");
+            assert_eq!(seen.recv().unwrap().body["max_tokens"], 32_768);
+            let again = seen.recv().unwrap().body;
+            for field in MAX_TOKENS_FIELDS {
+                assert!(again.get(field).is_none(), "{message}: {field}");
+            }
+            assert_eq!(provider.raise_output_limit(&cut_off(900)), None);
+        }
+    }
+
+    #[test]
+    fn a_configured_limit_moves_to_the_newer_field_but_is_never_dropped() {
+        let newer = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+        let (base, seen) = serve(vec![
+            (400, refusal(newer)),
+            (200, answer()),
+            (400, refusal("max_completion_tokens is too large")),
+        ]);
+        let mut s = settings("lab", &base);
+        s.max_output_tokens = Some(2_000);
+        let mut provider = OpenAiCompatible::new("m", s);
+        provider.complete(&sample_request()).unwrap();
+        assert_eq!(seen.recv().unwrap().body["max_tokens"], 2_000);
+        let again = seen.recv().unwrap().body;
+        assert!(again.get("max_tokens").is_none());
+        assert_eq!(again["max_completion_tokens"], 2_000);
+        // The person set it, so they get to see that it does not work.
+        assert!(provider.complete(&sample_request()).is_err());
+    }
+
+    #[test]
+    fn thinking_less_lowers_a_configured_effort_and_gives_way_when_refused() {
+        let (base, seen) = serve(vec![
+            (
+                400,
+                refusal("reasoning_effort 'low' is not available for this model"),
+            ),
+            (200, answer()),
+        ]);
+        let mut s = settings("lab", &base);
+        s.effort = Some(Effort::Max);
+        let mut provider = OpenAiCompatible::new("m", s);
+        assert!(provider.think_less(true));
+        provider.complete(&sample_request()).unwrap();
+        assert_eq!(seen.recv().unwrap().body["reasoning_effort"], "low");
+        assert_eq!(seen.recv().unwrap().body["reasoning_effort"], "high");
+
+        assert!(provider.think_less(true));
+        provider.think_less(false);
+        assert_eq!(
+            provider.request_body(&sample_request())["reasoning_effort"],
+            "high"
+        );
+        // With no effort configured the server may not take one, so none is sent.
+        let mut plain = OpenAiCompatible::new("m", settings("lab", &base));
+        assert!(!plain.think_less(true));
+        assert!(
+            plain
+                .request_body(&sample_request())
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn arguments_cut_off_in_the_middle_go_back_as_valid_json() {
+        let call = |id: &str, arguments: &str| ToolCall {
+            id: id.into(),
+            name: "write_file".into(),
+            arguments: arguments.into(),
+        };
+        let whole = r#"{"path": "a.txt"}"#;
+        let body = request_body(
+            None,
+            &ModelRequest {
+                messages: vec![Message::assistant(
+                    None,
+                    vec![call("c1", whole), call("c2", r#"{"path": "b.txt", "cont"#)],
+                )],
+                tools: vec![],
+            },
+            ReasoningPassback::None,
+        );
+        let calls = &body["messages"][0]["tool_calls"];
+        assert_eq!(calls[0]["function"]["arguments"], whole);
+        assert_eq!(calls[1]["function"]["arguments"], "{}");
     }
 
     #[test]

@@ -325,6 +325,8 @@ pub struct ModelEntry {
     pub reasoning: Option<bool>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
+    /// Whether the model keeps its refusals, which changes how a planner briefs it.
+    pub guarded: Option<bool>,
     pub thinking_budget: Option<u32>,
     pub effort: Option<Effort>,
     /// US dollars per million input tokens. With `output_price`, sets the price the
@@ -345,6 +347,7 @@ impl ModelEntry {
             reasoning: self.reasoning,
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,
+            guarded: self.guarded,
             price: match (self.input_price, self.output_price) {
                 (Some(input), Some(output)) => {
                     Some(Price::from_dollars(input, output, self.cached_price))

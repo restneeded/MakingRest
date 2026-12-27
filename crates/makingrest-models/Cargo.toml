@@ -17,5 +17,20 @@ ureq.workspace = true
 # Saved model keys live in Windows Credential Manager.
 keyring = { version = "3", features = ["windows-native"] }
 
+# Job objects, so ending Claude Code ends everything it started.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+]
+
 [dev-dependencies]
 tempfile.workspace = true
+
+# Stands in for the `claude` program in tests. It is not part of any package.
+[[bin]]
+name = "makingrest-claude-fixture"
+path = "tests/fixtures/claude.rs"

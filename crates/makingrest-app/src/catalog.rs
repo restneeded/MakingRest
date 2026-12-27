@@ -7,7 +7,9 @@
 //! `models/<id>`. A failure for one provider is reported on that provider only.
 
 use crate::backend::load_config;
+use crate::claude_setup;
 use crate::keys::env_var;
+use makingrest_models::claude_cli::{self, ClaudeStatus};
 use makingrest_models::keys;
 use makingrest_models::registry::{self, ProviderKind};
 use serde::Serialize;
@@ -252,6 +254,8 @@ pub fn fetch(
             }
             all
         }
+        // It is a program and has no address to ask. See `claude_models`.
+        ProviderKind::ClaudeAgent => Vec::new(),
     };
     Ok(dedupe(models))
 }
@@ -298,15 +302,42 @@ fn run_job(job: &Job) -> Option<ProviderModels> {
     Some(out)
 }
 
-/// Lists the models of every provider that is ready: hosted ones that have a key, and
-/// local servers that are running. All providers are asked at the same time.
+/// The models of Claude Code when it is installed and signed in, and nothing otherwise.
+fn claude_models(status: &ClaudeStatus, about: &str) -> Option<ProviderModels> {
+    let models = claude_setup::models(status)?;
+    Some(ProviderModels {
+        provider: "claude-agent".into(),
+        about: about.into(),
+        models: models
+            .iter()
+            .map(|(id, name)| ModelEntry {
+                name: Some(name.to_string()),
+                ..ModelEntry::plain(id)
+            })
+            .collect(),
+        error: None,
+        note: Some(
+            "Uses the account Claude Code is set up with, which decides which of these work."
+                .into(),
+        ),
+    })
+}
+
+/// Lists the models of every provider that is ready: hosted ones that have a key, local
+/// servers that are running, and Claude Code when it is signed in. All are asked at the
+/// same time.
 pub fn list_all(state_dir: &Path) -> Result<Vec<ProviderModels>, String> {
     let config = load_config(state_dir)?;
     let store = keys::system_store();
     let env = keys::lookup(&config, store.as_ref(), &env_var);
     let vars = keys::key_vars(&config);
     let api_version = env(registry::AZURE_API_VERSION_ENV);
-    let jobs: Vec<Job> = registry::list_providers(&config, &env)
+    let providers = registry::list_providers(&config, &env);
+    let claude = providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::ClaudeAgent)
+        .map(|p| p.about.clone());
+    let jobs: Vec<Job> = providers
         .into_iter()
         .filter_map(|info| {
             let base = info.base_url.clone()?;
@@ -330,12 +361,15 @@ pub fn list_all(state_dir: &Path) -> Result<Vec<ProviderModels>, String> {
         })
         .collect();
     let results: Vec<Option<ProviderModels>> = std::thread::scope(|scope| {
+        let claude =
+            claude.map(|about| scope.spawn(move || claude_models(&claude_cli::status(), &about)));
         let handles: Vec<_> = jobs
             .iter()
             .map(|job| scope.spawn(move || run_job(job)))
             .collect();
-        handles
+        claude
             .into_iter()
+            .chain(handles)
             .map(|h| h.join().unwrap_or(None))
             .collect()
     });
@@ -504,6 +538,26 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("Could not reach"));
         assert!(!err.contains("k-secret"));
+    }
+
+    #[test]
+    fn claude_models_are_listed_only_when_it_is_signed_in() {
+        use makingrest_models::claude_cli::ClaudeState;
+        let mut status = ClaudeStatus {
+            state: ClaudeState::NotSignedIn,
+            version: None,
+            plan: None,
+            account: None,
+        };
+        assert!(claude_models(&status, "Claude").is_none());
+        status.state = ClaudeState::Ready;
+        let listed = claude_models(&status, "Claude").unwrap();
+        assert_eq!(listed.provider, "claude-agent");
+        assert!(ids(&listed.models).starts_with(&["opus", "sonnet"]));
+        assert_eq!(
+            listed.models[0].name.as_deref(),
+            Some("Claude Opus, latest")
+        );
     }
 
     #[test]

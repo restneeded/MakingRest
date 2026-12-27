@@ -1,5 +1,5 @@
 // Development browser preview, enabled by main.ts only with ?mock=1.
-import type { MenuTemplate, UpdateStatus } from "./api";
+import type { ClaudeSetup, MenuTemplate, UpdateStatus } from "./api";
 import { mockMenus } from "./mock-menus.ts";
 
 const defaults = {
@@ -89,6 +89,15 @@ function updateStep(): UpdateStatus {
   return { ...update };
 }
 
+// A setup that goes one step on each time it is asked about.
+const claude: ClaudeSetup = { state: "not_installed", version: null, plan: null, account: null, working: false };
+function claudeStep(): ClaudeSetup {
+  const now = { ...claude };
+  if (claude.working) Object.assign(claude, claude.state === "not_installed"
+    ? { state: "not_signed_in", version: "2.1.358" } : { state: "ready", plan: "pro", account: "plan", working: false });
+  return now;
+}
+
 Object.assign(window, {
   __TAURI_INTERNALS__: {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -114,6 +123,8 @@ Object.assign(window, {
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];
         case "list_windows": return { windows: [] };
         case "readiness": return { ready: true, summary: "Ready", checked_at_ms: Date.now(), items: [] };
+        case "claude_status": return claudeStep();
+        case "claude_setup": claude.working = true; return { ...claude };
         case "update_status": return updateStep();
         case "update_check": return { ...Object.assign(update, { phase: "available", latest: "2.1.0", error: null }) };
         case "update_download": return { ...Object.assign(update, { phase: "downloading", received: 0 }) };

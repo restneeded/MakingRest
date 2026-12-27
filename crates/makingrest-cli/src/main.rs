@@ -3433,7 +3433,10 @@ fn cmd_providers(state_dir: Option<PathBuf>, config: Option<PathBuf>) -> Result<
             (Some(var), false) => format!("key {var} is not set"),
             (None, _) => "no key".to_string(),
         };
-        let url = p.base_url.as_deref().unwrap_or("(needs a base URL)");
+        let url = match p.kind {
+            registry::ProviderKind::ClaudeAgent => "(the claude program)",
+            _ => p.base_url.as_deref().unwrap_or("(needs a base URL)"),
+        };
         let origin = if p.from_config && registry::find_preset(&p.name).is_some() {
             format!("{}, changed in config", p.about)
         } else {

@@ -4,7 +4,9 @@
 
 use crate::draft::Draft;
 use crate::eventlog::{EventKind, EventLog, EventLogError};
-use makingrest_models::{Message, ModelError, ModelProvider, ModelRequest, ModelResponse};
+use makingrest_models::{
+    ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse, Role,
+};
 use makingrest_tools::{ToolContext, Toolbox};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -56,6 +58,13 @@ fn max_attempts(error: &ModelError) -> u32 {
 }
 
 const NUDGE: &str = "Your last reply had no tool call. Use a tool to make progress, or call finish with a short summary if the goal is met.";
+
+/// Sent after a reply that was cut off at the output token limit.
+const CUT_OFF: &str = "Your last reply was cut off at the output token limit. Any tool calls in it were not run, since their arguments may be incomplete. Make smaller calls, for example write a large file in several parts, and keep the text around them short.";
+const CUT_OFF_CALL: &str = "not run: the reply was cut off at the output token limit, so these arguments may be incomplete";
+/// Goes with the one retry of a reply that spent its whole output limit on thinking. It is
+/// not kept in the conversation.
+const ANSWER_NOW: &str = "Your last try at this reply used up the output token limit on thinking and ended before an answer or a tool call. Think only briefly this time, then answer or make the next tool call right away.";
 
 /// Limits on a run. There is no money budget. Steps and wall clock time are the limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +221,7 @@ pub fn run(
                 }
             };
 
+        let cut_off = response.truncated();
         let reply = response.message;
         let text = reply.text();
         log.append(
@@ -233,6 +243,26 @@ pub fn run(
         let calls = reply.tool_calls.clone();
         messages.push(reply);
 
+        if cut_off {
+            // Every call still gets an answer, so the conversation stays valid.
+            for call in &calls {
+                log.append(
+                    EventKind::ToolResult,
+                    json!({ "step": steps, "id": call.id, "name": call.name, "ok": false, "content": CUT_OFF_CALL, "truncated": true }),
+                )?;
+                messages.push(Message::tool_outcome(&call.id, CUT_OFF_CALL, false));
+            }
+            idle_replies += 1;
+            if idle_replies >= MAX_IDLE_REPLIES {
+                break RunEnd::ModelStopped { last_text: text };
+            }
+            log.append(
+                EventKind::UserMessage,
+                json!({ "from": "runtime", "text": CUT_OFF }),
+            )?;
+            messages.push(Message::user(CUT_OFF));
+            continue;
+        }
         if calls.is_empty() {
             idle_replies += 1;
             if idle_replies >= MAX_IDLE_REPLIES {
@@ -305,6 +335,10 @@ pub fn run(
 /// the wall clock budget. The wait between tries ends early, without another try, when
 /// `stop` says the run should stop. A streaming reply's pieces go to `draft`, which starts
 /// over with each try. The outer `Result` is for log failures only.
+///
+/// A reply cut off at the output limit raises that limit for the requests after it, where
+/// the provider can. One that was all thinking is also asked for once more, with less
+/// thinking and a note to answer now. A second one is returned as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_with_retry(
     model: &mut dyn ModelProvider,
@@ -318,18 +352,66 @@ pub(crate) fn complete_with_retry(
 ) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
     let mut attempt = 1;
     let mut waited = Duration::ZERO;
-    loop {
-        if attempt > 1
-            && let Some(draft) = draft.as_deref_mut()
-        {
+    let mut first = true;
+    // The request that asks for a short answer, and what the reply before it cost.
+    let mut concise: Option<(ModelRequest, Option<u64>)> = None;
+    let answer = loop {
+        if !first && let Some(draft) = draft.as_deref_mut() {
             draft.restart();
         }
+        first = false;
+        let sent = concise.as_ref().map_or(request, |(request, _)| request);
         let reply = match draft.as_deref_mut() {
-            Some(draft) => model.complete_live(request, &mut |delta| draft.add(delta)),
-            None => model.complete(request),
+            Some(draft) => model.complete_until(sent, Some(&mut |delta| draft.add(delta)), stop),
+            None => model.complete_until(sent, None, stop),
         };
         match reply {
-            Ok(response) => return Ok(Ok(response)),
+            Ok(mut response) => {
+                let raised = if response.truncated() {
+                    model.raise_output_limit(&response)
+                } else {
+                    None
+                };
+                let price = model.capabilities().price;
+                if concise.is_none()
+                    && response.only_thinking()
+                    && start.elapsed() < budget.max_wall
+                    && !stop()
+                {
+                    let cost = response.usage.and_then(|u| u.cost_at(price));
+                    log.append(
+                        EventKind::ModelError,
+                        json!({
+                            "step": step,
+                            "attempt": attempt,
+                            "message": "the reply used up the output token limit on thinking, before any answer or tool call",
+                            "truncated": true,
+                            "retrying": true,
+                            "reasoning": response.message.reasoning,
+                            "usage": response.usage.map(|u| json!({
+                                "prompt_tokens": u.prompt_tokens,
+                                "completion_tokens": u.completion_tokens,
+                                "cached_tokens": u.cached_tokens,
+                                "cost_micros": cost,
+                            })),
+                            "output_limit": raised,
+                            "less_thinking": model.think_less(true),
+                        }),
+                    )?;
+                    concise = Some((asking_for_an_answer(request), cost));
+                    continue;
+                }
+                // The first reply was paid for too. Its tokens stay out of the counts,
+                // which also say how full the context is; the log has them.
+                if let Some((_, Some(spent))) = concise
+                    && let Some(usage) = response.usage.as_mut()
+                {
+                    usage.cost_micros = Some(spent + usage.cost_at(price).unwrap_or(0));
+                }
+                break Ok(response);
+            }
+            // Asked for, so it is no trouble with the model to put in the log.
+            Err(ModelError::Stopped) => break Err(ModelError::Stopped),
             Err(error) => {
                 let wait = retry_wait(&error, attempt);
                 let time_left = budget.max_wall.saturating_sub(start.elapsed());
@@ -350,13 +432,34 @@ pub(crate) fn complete_with_retry(
                     }),
                 )?;
                 if !retrying || !sleep_unless(wait, stop) {
-                    return Ok(Err(error));
+                    break Err(error);
                 }
                 waited += wait;
                 attempt += 1;
             }
         }
+    };
+    if concise.is_some() {
+        model.think_less(false);
     }
+    Ok(answer)
+}
+
+/// `request` with a note at its end to think briefly and answer. The note joins a message
+/// from the user that is already last, since some models want the roles to alternate.
+fn asking_for_an_answer(request: &ModelRequest) -> ModelRequest {
+    let mut request = request.clone();
+    match request.messages.last_mut() {
+        Some(last) if last.role == Role::User => match last.content.last_mut() {
+            Some(ContentPart::Text(text)) => {
+                text.push_str("\n\n");
+                text.push_str(ANSWER_NOW);
+            }
+            _ => last.content.push(ContentPart::Text(ANSWER_NOW.into())),
+        },
+        _ => request.messages.push(Message::user(ANSWER_NOW)),
+    }
+    request
 }
 
 /// Sleeps for `wait`, checking `stop` along the way. Returns false when it stopped early.
@@ -504,6 +607,201 @@ mod tests {
             .filter(|e| e.kind == EventKind::UserMessage && e.data["from"] == "runtime")
             .count();
         assert_eq!(nudges, 1);
+    }
+
+    /// Runs `script` and returns the model, the log, and the report.
+    fn run_script(script: Value, dir: &Path) -> (FakeModel, InMemoryEventLog, RunReport) {
+        let mut model = FakeModel::from_json(&script.to_string()).unwrap();
+        let mut log = InMemoryEventLog::new();
+        let report = run(
+            &mut model,
+            &Toolbox::standard(),
+            &ToolContext::new(dir),
+            &mut log,
+            &settings("g", 10),
+        )
+        .unwrap();
+        (model, log, report)
+    }
+
+    fn thinking_only() -> Value {
+        json!({
+            "reasoning": "Let me think about every case.",
+            "finish_reason": "length",
+            "usage": {"prompt_tokens": 70_000, "completion_tokens": 900, "cost_micros": 40},
+        })
+    }
+
+    fn finish() -> Value {
+        json!({
+            "tool_calls": [{"name": "finish", "arguments": {"summary": "done"}}],
+            "usage": {"prompt_tokens": 70_000, "completion_tokens": 50, "cost_micros": 5},
+        })
+    }
+
+    #[test]
+    fn a_reply_that_was_all_thinking_is_asked_for_again_with_a_note_to_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, log, report) = run_script(json!([thinking_only(), finish()]), dir.path());
+        assert_eq!(
+            report.end,
+            RunEnd::Finished {
+                summary: "done".into()
+            }
+        );
+        assert_eq!(report.steps, 1, "the retry is the same step");
+        let asked = model.requests();
+        assert_eq!(asked.len(), 2);
+        assert_ne!(asked[0], asked[1], "never the same request again");
+        assert!(
+            asked[1]
+                .messages
+                .last()
+                .unwrap()
+                .text()
+                .contains(ANSWER_NOW)
+        );
+        assert_eq!(asked[0].messages.len(), asked[1].messages.len());
+
+        let errors: Vec<_> = log
+            .events()
+            .iter()
+            .filter(|e| e.kind == EventKind::ModelError)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].data["truncated"], true);
+        assert_eq!(errors[0].data["retrying"], true);
+        assert_eq!(errors[0].data["usage"]["completion_tokens"], 900);
+    }
+
+    #[test]
+    fn replies_that_are_all_thinking_are_retried_once_each_and_then_the_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Value::Array(vec![thinking_only(); 10]);
+        let (model, _, report) = run_script(script, dir.path());
+        assert_eq!(
+            report.end,
+            RunEnd::ModelStopped {
+                last_text: String::new()
+            }
+        );
+        let asked = model.requests();
+        assert_eq!(asked.len(), 4, "two steps, each tried twice");
+        for pair in asked.windows(2) {
+            assert_ne!(pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    fn a_cut_off_answer_is_kept_and_not_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, log, report) = run_script(
+            json!([{"text": "The first half of", "finish_reason": "length"}, finish()]),
+            dir.path(),
+        );
+        assert_eq!(report.steps, 2);
+        let next = &model.requests()[1].messages;
+        assert_eq!(next[next.len() - 2].text(), "The first half of");
+        assert_eq!(next[next.len() - 1].text(), CUT_OFF);
+        assert!(!kinds(&log).contains(&EventKind::ModelError));
+    }
+
+    #[test]
+    fn tool_calls_in_a_cut_off_reply_are_answered_but_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _, report) = run_script(
+            json!([
+                {
+                    "tool_calls": [{"name": "write_file", "arguments": {"path": "half.txt", "content": "cut"}}],
+                    "finish_reason": "max_tokens"
+                },
+                finish(),
+            ]),
+            dir.path(),
+        );
+        assert!(matches!(report.end, RunEnd::Finished { .. }));
+        assert!(!dir.path().join("half.txt").exists());
+        let next = &model.requests()[1].messages;
+        let answer = &next[next.len() - 2];
+        assert_eq!(answer.role, Role::Tool);
+        assert!(answer.is_error);
+    }
+
+    /// Records what it is asked to change, and answers from a script.
+    struct Adjustable {
+        inner: FakeModel,
+        raised: u32,
+        less: Vec<bool>,
+        /// Whether less thinking was on for each request.
+        sent_with_less: Vec<bool>,
+    }
+
+    impl ModelProvider for Adjustable {
+        fn name(&self) -> &str {
+            "adjustable"
+        }
+
+        fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.sent_with_less
+                .push(self.less.last().copied().unwrap_or(false));
+            self.inner.complete(request)
+        }
+
+        fn raise_output_limit(&mut self, _: &ModelResponse) -> Option<u32> {
+            self.raised += 1;
+            Some(131_072)
+        }
+
+        fn think_less(&mut self, on: bool) -> bool {
+            self.less.push(on);
+            on
+        }
+    }
+
+    #[test]
+    fn the_retry_thinks_less_with_more_room_and_counts_what_both_replies_cost() {
+        let script = json!([thinking_only(), finish(), finish()]).to_string();
+        let mut model = Adjustable {
+            inner: FakeModel::from_json(&script).unwrap(),
+            raised: 0,
+            less: vec![],
+            sent_with_less: vec![],
+        };
+        let mut log = InMemoryEventLog::new();
+        let request = ModelRequest {
+            messages: vec![Message::user("go")],
+            tools: vec![],
+        };
+        let mut ask = |model: &mut Adjustable, stop: bool| {
+            complete_with_retry(
+                model,
+                &request,
+                &mut log,
+                1,
+                Instant::now(),
+                settings("g", 5).budget,
+                &|| stop,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let reply = ask(&mut model, false);
+        assert_eq!(reply.message.tool_calls.len(), 1);
+        let usage = reply.usage.unwrap();
+        assert_eq!(usage.cost_micros, Some(45));
+        assert_eq!(usage.completion_tokens, 50);
+        ask(&mut model, false);
+        assert_eq!(model.raised, 1);
+        assert_eq!(model.less, [true, false]);
+        assert_eq!(model.sent_with_less, [false, true, false]);
+
+        // A run that is stopping does not pay for another try.
+        model.inner = FakeModel::from_json(&json!([thinking_only()]).to_string()).unwrap();
+        assert!(ask(&mut model, true).only_thinking());
+        let retry = &log.events()[0].data;
+        assert_eq!(retry["output_limit"], 131_072);
+        assert_eq!(retry["less_thinking"], true);
     }
 
     /// Fails once with a rate limit, then hands over to the hello demo script.

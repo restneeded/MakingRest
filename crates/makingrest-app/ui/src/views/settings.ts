@@ -1,10 +1,11 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, Defaults, Provider, Settings } from "../api";
 import { h, clear, toast, errorText, applyDisplay } from "../dom";
-import { LOCAL } from "../models";
+import { CLAUDE, LOCAL } from "../models";
 import { modelPicker } from "../model-picker";
 import { monitorPicker } from "../monitor-picker";
 import { dmaHelperCard, readinessCard } from "./readiness";
+import { claudeCard } from "./claude";
 import { updateCard } from "./update";
 import type { App } from "../main";
 
@@ -352,6 +353,7 @@ function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
   const rank = (p: Provider) => { const i = order.indexOf(p.name); return i < 0 ? order.length + (LOCAL.includes(p.name) ? 1 : 0) : i; };
   const rows = s.providers.filter((p) => p.api_key_env).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   return h("div.stack", { style: "gap:calc(18px * var(--space))" },
+    claudeCard(),
     h("div.card", rows.map((p) => keyRow(p, s, done))),
     h("div.section-title", { style: "margin-top:calc(14px * var(--space))" }, h("h2", "Search keys")),
     h("div.card", s.search_keys.map((k) => keyRow({
@@ -416,7 +418,7 @@ function advancedTab(app: App, s: Settings, reload: () => void): HTMLElement {
         h("tbody", s.providers.map((p) => h("tr",
           h("td", h("span.mono", { style: "font-weight:600" }, p.name), h("span.sub", p.about)),
           h("td.mono", { style: "color:var(--ink-3)" }, p.kind),
-          h("td.mono", { style: "color:var(--ink-3);overflow-wrap:anywhere" }, p.base_url || "needs a base URL"),
+          h("td.mono", { style: "color:var(--ink-3);overflow-wrap:anywhere" }, p.base_url || (p.name === CLAUDE ? "runs on this computer" : "needs a base URL")),
           h("td", p.api_key_env ? h("span", h("span.mono", p.api_key_env), h("span.sub", sourceText(p, s.key_store).text)) : h("span.mute", "no key needed")))))))),
     h("section",
       h("div.section-title", h("span.num", "II"), h("h2", "Where things live")),

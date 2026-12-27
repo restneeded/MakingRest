@@ -71,7 +71,7 @@ default_model = "qwen3-32b"
 | `effort`, `thinking_budget` | As for a model, below |
 | `reasoning_passback` | `details` (default), `content`, or `none`. Use `content` if the server wants `reasoning_content` back |
 | `prompt_cache` | Anthropic only. `false` turns caching off |
-| `capabilities` | `tools`, `images`, `reasoning`, `context_window`, and `max_output_tokens` for all its models |
+| `capabilities` | `tools`, `images`, `reasoning`, `context_window`, `max_output_tokens`, and `guarded` for all its models |
 
 ### OpenAI, Anthropic, and Gemini
 
@@ -111,8 +111,18 @@ output_price = 0.90
 | `context_window` | Tokens it can hold | 128,000 if hosted, 8,192 if local |
 | `max_output_tokens` | Longest reply | 8,192 if hosted, 4,096 if local |
 | `tools` | Takes tool calls, which a run needs | Yes |
+| `guarded` | May decline a task. A planner gives such an executor smaller, more exact tasks | Yes, unless the name says refusals were removed, as `uncensored` or `abliterated` does |
 | `effort` | `low`, `medium`, `high`, `xhigh`, or `max` | The model's own default |
 | `thinking_budget` | Thinking tokens, for Gemini and Claude before 4.6 | None |
+
+`guarded` changes only what the planner is told, never the executor's own prompt. Set it for a custom endpoint whose model name does not say:
+
+```toml
+[models."lab:house-tune"]
+guarded = false
+```
+
+If a guarded executor declines a task, the planner rewrites or splits it once around the stated reason, without hiding what the work is for. After that it carries on with the rest and reports what was declined. To give the task to another model, change the executor with `makingrest set-executor`. One that is not guarded then takes the declined task as it was, without counting as a repeat.
 
 ## Which setting wins
 
@@ -139,6 +149,7 @@ For model keys, see [providers.md](providers.md#built-in-providers).
 | `MAKINGREST_POWERSHELL` | PowerShell program to run. Default: PowerShell 7 if installed |
 | `MAKINGREST_SHELL_HOST=0` | Start a new PowerShell for each command |
 | `MAKINGREST_GHIDRA_PROCESSES` | Most Ghidra processes at once. Default: one per core, from 2 to 4. Fewer run when memory is short |
+| `MAKINGREST_CLAUDE_CLI` | Claude Code program for [Claude Code (local)](providers.md#claude-code-local). Default: where its installer puts it, or on `PATH` |
 | `MAKINGREST_CONFIG` | Another config file |
 | `MAKINGREST_HOME` | Another state folder |
 

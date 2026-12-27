@@ -22,6 +22,9 @@ pub struct Capabilities {
     /// set in the config file. A provider that reports the cost of each reply, as
     /// OpenRouter does, needs none.
     pub price: Option<Price>,
+    /// Keeps its safety training, so it may decline a task. A planner is told how to
+    /// brief such an executor. False for models whose refusals were removed.
+    pub guarded: bool,
 }
 
 impl Default for Capabilities {
@@ -33,6 +36,7 @@ impl Default for Capabilities {
             context_window: 32_768,
             max_output_tokens: 4_096,
             price: None,
+            guarded: true,
         }
     }
 }
@@ -84,6 +88,8 @@ pub struct CapabilityOverrides {
     pub reasoning: Option<bool>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
+    /// Whether the model may decline a task, for one whose name does not say.
+    pub guarded: Option<bool>,
     /// Set from the prices on a model's config entry, not read on its own.
     #[serde(skip)]
     pub price: Option<Price>,
@@ -108,6 +114,9 @@ impl Capabilities {
         }
         if let Some(v) = o.price {
             self.price = Some(v);
+        }
+        if let Some(v) = o.guarded {
+            self.guarded = v;
         }
         self
     }
@@ -144,6 +153,7 @@ fn caps(
         context_window,
         max_output_tokens,
         price: None,
+        guarded: true,
     }
 }
 
@@ -191,7 +201,28 @@ pub fn builtin(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
     if local || model.to_ascii_lowercase().ends_with(":free") {
         found.price = Some(Price::FREE);
     }
+    found.guarded = guarded(kind, model);
     found
+}
+
+/// Whether `model` keeps its refusals. Only a name that says they were removed counts:
+/// the provider does not, since hosts of such models also serve ordinary ones. The
+/// makers' own APIs and Azure serve only their guarded models, whatever a deployment is
+/// called.
+fn guarded(kind: ProviderKind, model: &str) -> bool {
+    if kind != ProviderKind::OpenAiCompat {
+        return true;
+    }
+    let full = model.to_ascii_lowercase();
+    let name = full.rsplit('/').next().unwrap_or(&full);
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
+    !words.any(|word| {
+        matches!(word, "uncensored" | "unrestricted" | "obliteratus")
+            || word.starts_with("abliterat")
+            // Trained without refusals: Dolphin, and the security tuned Ergo.
+            || word.starts_with("dolphin")
+            || word == "ergo"
+    })
 }
 
 fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
@@ -200,6 +231,10 @@ fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
     let m = full.rsplit('/').next().unwrap_or(&full).to_string();
     let has = |needle: &str| m.contains(needle);
 
+    // Claude Code's names for the newest model of each family, which carry no version.
+    if kind == ProviderKind::ClaudeAgent && !has("claude") {
+        return caps(true, true, 1_000_000, 64_000);
+    }
     if kind == ProviderKind::Anthropic || has("claude") {
         let claude = Claude::parse(&m);
         return caps(
@@ -262,6 +297,62 @@ fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
         return caps(images, reasoning, 8_192, 4_096);
     }
     caps(true, reasoning, 128_000, 8_192)
+}
+
+/// The most tokens one reply can have, thinking included, for models whose provider
+/// publishes it. `None` when MakingRest does not know: a guess is never used as a limit.
+pub fn output_limit(provider: &str, model: &str) -> Option<u32> {
+    let full = model.to_ascii_lowercase();
+    let m = full.rsplit('/').next().unwrap_or(&full);
+    if provider == "refuseless" {
+        // https://docs.refuseless.com/api/models, read 27 December 2026.
+        return match m {
+            "minimax-m3.1-flash" => Some(512_000),
+            "gemma-4-26b-storyteller" => Some(32_768),
+            "glm-5.3-abliterated"
+            | "glm-5.3-flash-abliterated"
+            | "deepseek-v4.1-flash-abliterated"
+            | "deepseek-v4.1-flash-abliterated-fast"
+            | "deepseek-v4.1-flash-fast"
+            | "kimi-k3.1-pro"
+            | "kimi-k3.1-pro-abliterated" => Some(131_072),
+            _ => None,
+        };
+    }
+    if m.contains("claude") {
+        return Claude::parse(m).output_limit();
+    }
+    if (m.starts_with("gemini-2.5") || m.starts_with("gemini-3")) && !m.contains("image") {
+        return Some(65_536);
+    }
+    if m.starts_with("gpt-5") && !m.contains("chat") {
+        return Some(128_000);
+    }
+    if m.starts_with("gpt-4.1") {
+        return Some(32_768);
+    }
+    if m.starts_with("gpt-4o") {
+        return Some(16_384);
+    }
+    None
+}
+
+/// The least and the most to ask for when a reply was cut off and the model's own limit
+/// is not known.
+const UNKNOWN_LIMIT_ASK: (u32, u32) = (32_768, 131_072);
+
+/// The output limit to ask for after a reply of `used` tokens was cut off with `asked` as
+/// its limit: the model's own `limit`, or twice what was used when that is not known.
+/// `None` when that is no more than the last reply had.
+pub(crate) fn raised_output_limit(
+    limit: Option<u32>,
+    asked: Option<u32>,
+    used: u64,
+) -> Option<u32> {
+    let used = u32::try_from(used).unwrap_or(u32::MAX);
+    let (least, most) = UNKNOWN_LIMIT_ASK;
+    let want = limit.unwrap_or_else(|| used.saturating_mul(2).clamp(least, most));
+    (want > used.max(asked.unwrap_or(0))).then_some(want)
 }
 
 /// How a Claude model takes its thinking settings.
@@ -389,6 +480,38 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_limits_are_the_published_ones_and_never_a_guess() {
+        let refuseless = |model| output_limit("refuseless", model);
+        assert_eq!(refuseless("deepseek-v4.1-flash-abliterated"), Some(131_072));
+        assert_eq!(refuseless("minimax-m3.1-flash"), Some(512_000));
+        assert_eq!(refuseless("gemma-4-26b-storyteller"), Some(32_768));
+        assert_eq!(refuseless("a-model-added-later"), None);
+        assert_eq!(
+            output_limit("silkcompute", "deepseek-v4.1-flash-1214-uncensored"),
+            None
+        );
+        assert_eq!(output_limit("openrouter", "openai/gpt-4o"), Some(16_384));
+        assert_eq!(output_limit("anthropic", "claude-opus-4-1"), Some(32_000));
+    }
+
+    #[test]
+    fn a_raised_limit_stays_within_the_model_and_is_always_more_than_before() {
+        // Known: the model's own limit, never more.
+        assert_eq!(raised_output_limit(Some(32_768), None, 900), Some(32_768));
+        assert_eq!(raised_output_limit(Some(32_768), None, 32_768), None);
+        assert_eq!(raised_output_limit(Some(32_768), Some(32_768), 900), None);
+        // Not known: twice what was used, within bounds.
+        assert_eq!(raised_output_limit(None, None, 900), Some(32_768));
+        assert_eq!(raised_output_limit(None, None, 30_000), Some(60_000));
+        assert_eq!(
+            raised_output_limit(None, Some(60_000), 60_000),
+            Some(120_000)
+        );
+        assert_eq!(raised_output_limit(None, None, 200_000), None);
+        assert_eq!(raised_output_limit(None, Some(32_768), 900), None);
+    }
 
     #[test]
     fn free_and_local_models_cost_nothing_and_others_have_no_guessed_price() {
@@ -586,6 +709,19 @@ mod tests {
     }
 
     #[test]
+    fn claude_agent_names_get_the_current_models_and_full_ids_their_own() {
+        for alias in ["opus", "sonnet", "haiku", "fable"] {
+            let c = builtin(ProviderKind::ClaudeAgent, alias, false);
+            assert!(c.images && c.reasoning && c.tools && c.guarded, "{alias}");
+            assert_eq!(c.context_window, 1_000_000, "{alias}");
+            // The plan covers it, so it is neither free nor priced here.
+            assert_eq!(c.price, None, "{alias}");
+        }
+        let older = builtin(ProviderKind::ClaudeAgent, "claude-haiku-4-5", false);
+        assert_eq!(older.context_window, 200_000);
+    }
+
+    #[test]
     fn unknown_models_take_images_when_hosted_but_not_when_local() {
         let hosted = builtin(ProviderKind::OpenAiCompat, "acme-chat-7", false);
         assert!(hosted.images);
@@ -634,6 +770,59 @@ mod tests {
         assert!(changed.images);
         assert_eq!(changed.tools, base.tools);
         assert_eq!(changed.max_output_tokens, base.max_output_tokens);
+    }
+
+    #[test]
+    fn hosted_and_plain_local_models_are_guarded() {
+        for model in [
+            "openai/gpt-5",
+            "anthropic/claude-sonnet-4.5",
+            "x-ai/grok-4.7",
+            "minimax/minimax-m4",
+            "qwen-4-max",
+            "gpt-oss-120b",
+            "deepseek-chat",
+            "acme-chat-7",
+            // Close to a known name, but not one.
+            "censored-7b",
+            "ergonomic-7b",
+            // Only the model's own name counts, not its vendor's.
+            "uncensored-labs/qwen-4-max",
+        ] {
+            assert!(
+                builtin(ProviderKind::OpenAiCompat, model, false).guarded,
+                "{model}"
+            );
+        }
+        assert!(builtin(ProviderKind::OpenAiCompat, "qwen3:8b", true).guarded);
+        assert!(builtin(ProviderKind::Anthropic, "claude-opus-5-5", false).guarded);
+        assert!(builtin(ProviderKind::Gemini, "gemini-3-pro", false).guarded);
+        // An Azure deployment may have any name; the model behind it is Azure's.
+        assert!(builtin(ProviderKind::AzureOpenai, "my-uncensored", false).guarded);
+        assert!(Capabilities::default().guarded);
+    }
+
+    #[test]
+    fn models_with_refusals_removed_are_unguarded() {
+        for model in [
+            "glm-5.4-uncensored",
+            "glm-5.3-flash-abliterated",
+            "abliteration-abliterated-model-large-v2",
+            "deepseek-v4-1-flash-1214-unrestricted",
+            "obliteratus-kimi-k3-1-pro",
+            "venice-uncensored-1-2",
+            "ergo-1.0-cyber",
+            "huihui-ai/Qwen3-32B-Abliterated",
+            "cognitivecomputations/dolphin3.0-mistral-24b",
+            "llama2-uncensored:7b",
+        ] {
+            for local in [true, false] {
+                assert!(
+                    !builtin(ProviderKind::OpenAiCompat, model, local).guarded,
+                    "{model}"
+                );
+            }
+        }
     }
 
     #[test]

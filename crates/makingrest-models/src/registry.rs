@@ -18,7 +18,7 @@ use crate::Effort;
 use crate::capabilities::{self, Capabilities};
 use crate::config::Config;
 use crate::http::{HeaderValue, Secret};
-use crate::{Anthropic, Gemini, ModelError, ModelProvider, OpenAiCompatible};
+use crate::{Anthropic, ClaudeAgent, Gemini, ModelError, ModelProvider, OpenAiCompatible};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::fmt;
@@ -42,6 +42,9 @@ pub enum ProviderKind {
     Anthropic,
     /// Google Gemini `generateContent`.
     Gemini,
+    /// The Claude Code program on this machine. It has no base URL and takes no key from
+    /// here: it uses the account it is set up with.
+    ClaudeAgent,
 }
 
 impl fmt::Display for ProviderKind {
@@ -51,6 +54,7 @@ impl fmt::Display for ProviderKind {
             ProviderKind::AzureOpenai => "azure_openai",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
+            ProviderKind::ClaudeAgent => "claude_agent",
         })
     }
 }
@@ -198,6 +202,14 @@ pub const PRESETS: &[Preset] = &[
         Some("MISTRAL_API_KEY"),
         true,
         "Mistral",
+    ),
+    preset(
+        "claude-agent",
+        ProviderKind::ClaudeAgent,
+        None,
+        None,
+        false,
+        "Claude Code (local)",
     ),
     preset(
         "ollama",
@@ -350,6 +362,7 @@ impl Resolved {
             }
             ProviderKind::Anthropic => Box::new(Anthropic::new(model, settings)),
             ProviderKind::Gemini => Box::new(Gemini::new(model, settings)),
+            ProviderKind::ClaudeAgent => Box::new(ClaudeAgent::new(model, settings)),
         }
     }
 }
@@ -425,6 +438,8 @@ pub fn resolve(
         .or(preset.map(|p| p.kind))
         .unwrap_or(ProviderKind::OpenAiCompat);
 
+    // A program on this machine, not a server: it has no address and is given no key.
+    let program = kind == ProviderKind::ClaudeAgent;
     let base_url = overrides
         .base_url
         .clone()
@@ -432,14 +447,18 @@ pub fn resolve(
         .or_else(|| entry.base_url.clone())
         .or_else(|| preset.and_then(|p| p.base_url).map(str::to_string))
         .map(|u| u.trim().trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| {
-            ModelError::Config(format!(
+        .filter(|u| !u.is_empty());
+    let base_url = match base_url {
+        _ if program => String::new(),
+        Some(url) => url,
+        None => {
+            return Err(ModelError::Config(format!(
                 "provider `{provider}` has no base URL. Pass --base-url, set {}, or set base_url under [providers.{provider}]",
                 base_url_env(provider)
-            ))
-        })?;
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            )));
+        }
+    };
+    if !program && !base_url.starts_with("http://") && !base_url.starts_with("https://") {
         return Err(ModelError::Config(format!(
             "base URL for `{provider}` must start with http:// or https://"
         )));
@@ -449,7 +468,8 @@ pub fn resolve(
         .api_key_env
         .clone()
         .or_else(|| entry.api_key_env.clone())
-        .or_else(|| preset.and_then(|p| p.api_key_env).map(str::to_string));
+        .or_else(|| preset.and_then(|p| p.api_key_env).map(str::to_string))
+        .filter(|_| !program);
     let key_required = overrides.api_key_env.is_some()
         || entry.api_key_env.is_some()
         || preset.is_some_and(|p| p.key_required);
@@ -484,7 +504,13 @@ pub fn resolve(
         .copied()
         .unwrap_or_default();
     let local = capabilities::is_local_server(provider, &base_url);
-    let capabilities = capabilities::builtin(kind, &model, local)
+    let mut known = capabilities::builtin(kind, &model, local);
+    if provider == "refuseless"
+        && let Some(limit) = capabilities::output_limit(provider, &model)
+    {
+        known.max_output_tokens = limit;
+    }
+    let capabilities = known
         .apply(&entry.capabilities)
         .apply(&model_entry.overrides());
     let max_output_tokens = model_entry
@@ -544,12 +570,15 @@ pub fn list_providers(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> 
                 .and_then(|e| e.kind)
                 .or(preset.map(|p| p.kind))
                 .unwrap_or(ProviderKind::OpenAiCompat);
+            let program = kind == ProviderKind::ClaudeAgent;
             let base_url = env_value(env, &base_url_env(&name))
                 .or_else(|| entry.and_then(|e| e.base_url.clone()))
-                .or_else(|| preset.and_then(|p| p.base_url).map(str::to_string));
+                .or_else(|| preset.and_then(|p| p.base_url).map(str::to_string))
+                .filter(|_| !program);
             let api_key_env = entry
                 .and_then(|e| e.api_key_env.clone())
-                .or_else(|| preset.and_then(|p| p.api_key_env).map(str::to_string));
+                .or_else(|| preset.and_then(|p| p.api_key_env).map(str::to_string))
+                .filter(|_| !program);
             let key_set = api_key_env
                 .as_deref()
                 .is_some_and(|v| env_value(env, v).is_some());
@@ -739,6 +768,35 @@ api_key_env = "GEMINI_API_KEY"
     }
 
     #[test]
+    fn claude_agent_takes_no_address_and_no_key_even_when_they_are_set() {
+        let env = [
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("CLAUDE_AGENT_BASE_URL", "https://elsewhere.example"),
+        ];
+        for model in ["opus", "sonnet"] {
+            let r = resolve_with(&format!("claude-agent:{model}"), "", &env).unwrap();
+            assert_eq!(r.settings.kind, ProviderKind::ClaudeAgent);
+            assert_eq!(r.settings.base_url, "");
+            assert!(r.settings.api_key.is_none());
+            assert_eq!(r.settings.capabilities.context_window, 1_000_000);
+            assert!(r.settings.capabilities.images);
+            assert_eq!(r.build().name(), format!("claude-agent:{model}"));
+        }
+        let named = Overrides {
+            api_key_env: Some("ANTHROPIC_API_KEY".into()),
+            ..Default::default()
+        };
+        let config = Config::parse("[providers.claude-agent]\ndefault_model = \"sonnet\"\n");
+        let r = resolve("claude-agent", &config.unwrap(), &env_of(&env), &named).unwrap();
+        assert_eq!(r.model, "sonnet");
+        assert!(r.settings.api_key.is_none());
+        let listed = list_providers(&Config::default(), &env_of(&env));
+        let info = listed.iter().find(|p| p.name == "claude-agent").unwrap();
+        assert_eq!((&info.api_key_env, info.key_set), (&None, false));
+        assert_eq!(info.base_url, None);
+    }
+
+    #[test]
     fn model_ids_keep_their_own_colons_and_slashes() {
         let r = resolve_with("ollama:qwen2.5-coder:14b", "", &[]).unwrap();
         assert_eq!(r.model, "qwen2.5-coder:14b");
@@ -895,6 +953,64 @@ max_output_tokens = 1024
         assert_eq!(llava.settings.capabilities.context_window, 4096);
         assert!(llava.settings.capabilities.images);
         assert_eq!(llava.settings.max_output_tokens, Some(1024));
+    }
+
+    #[test]
+    fn refuseless_models_show_their_published_output_limit_and_the_config_wins() {
+        let config = r#"
+[models."refuseless:kimi-k3.1-pro"]
+max_output_tokens = 9000
+"#;
+        let env = [("REFUSELESS_API_KEY", "k")];
+        let settings = |model: &str| {
+            resolve_with(&format!("refuseless:{model}"), config, &env)
+                .unwrap()
+                .settings
+        };
+        let glm = settings("glm-5.3-abliterated");
+        assert_eq!(glm.capabilities.max_output_tokens, 131_072);
+        assert_eq!(
+            glm.max_output_tokens, None,
+            "the API's default is the limit"
+        );
+        let kimi = settings("kimi-k3.1-pro");
+        assert_eq!(kimi.capabilities.max_output_tokens, 9000);
+        assert_eq!(kimi.max_output_tokens, Some(9000));
+    }
+
+    #[test]
+    fn guarded_can_be_set_for_a_provider_and_for_one_of_its_models() {
+        let config = r#"
+[providers.lab]
+base_url = "http://10.0.0.5:8000/v1"
+
+[providers.lab.capabilities]
+guarded = false
+
+[models."lab:stock-7b"]
+guarded = true
+
+[providers.plain]
+base_url = "http://10.0.0.6:8000/v1"
+
+[models."plain:house-tune"]
+guarded = false
+
+[models."plain:kept-uncensored"]
+guarded = true
+"#;
+        let guarded = |spec: &str| {
+            resolve_with(spec, config, &[])
+                .unwrap()
+                .settings
+                .capabilities
+                .guarded
+        };
+        assert!(!guarded("lab:house-tune"), "the provider's setting");
+        assert!(guarded("lab:stock-7b"), "the model's wins over it");
+        assert!(guarded("plain:other"), "an unknown model is guarded");
+        assert!(!guarded("plain:house-tune"));
+        assert!(guarded("plain:kept-uncensored"), "and wins over the name");
     }
 
     #[test]

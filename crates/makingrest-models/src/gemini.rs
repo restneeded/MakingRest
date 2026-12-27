@@ -13,6 +13,7 @@
 //! * Replies stream from `streamGenerateContent` as server sent events when `stream` is
 //!   on. Each event carries the next parts; text parts are joined back together.
 
+use crate::capabilities::{output_limit, raised_output_limit};
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::media::{mime_from_url, parse_data_url};
 use crate::registry::ProviderSettings;
@@ -56,6 +57,9 @@ const SCHEMA_KEYS: &[&str] = &[
     "maximum",
 ];
 
+/// A thinking budget every Gemini model that thinks accepts.
+const LITTLE_THINKING: u32 = 1024;
+
 #[derive(Debug)]
 pub struct Gemini {
     label: String,
@@ -66,6 +70,12 @@ pub struct Gemini {
     extra_body: Map<String, Value>,
     thinking_budget: Option<u32>,
     max_output_tokens: Option<u32>,
+    /// The model's own reply limit, when MakingRest knows it.
+    output_limit: Option<u32>,
+    /// The reply limit asked for after a reply was cut off, when the config sets none.
+    raised: Option<u32>,
+    /// Ask for little thinking in place of the configured budget.
+    think_less: bool,
     capabilities: Capabilities,
     /// Send `toolConfig` with mode `ANY` when tools are on offer.
     require_tool: bool,
@@ -98,6 +108,9 @@ impl Gemini {
             extra_body: settings.extra_body,
             thinking_budget: settings.thinking_budget,
             max_output_tokens: settings.max_output_tokens,
+            output_limit: output_limit(&settings.provider, &path_model),
+            raised: None,
+            think_less: false,
             capabilities: settings.capabilities,
             require_tool: false,
             needs_signatures: !["gemini-1", "gemini-2"]
@@ -168,10 +181,13 @@ impl Gemini {
             }
         }
         let mut generation = Map::new();
-        if let Some(limit) = self.max_output_tokens {
+        if let Some(limit) = self.max_output_tokens.or(self.raised) {
             generation.insert("maxOutputTokens".into(), json!(limit));
         }
-        if let Some(budget) = self.thinking_budget {
+        if let Some(mut budget) = self.thinking_budget {
+            if self.think_less {
+                budget = budget.min(LITTLE_THINKING);
+            }
             generation.insert(
                 "thinkingConfig".into(),
                 json!({ "thinkingBudget": budget, "includeThoughts": true }),
@@ -273,6 +289,25 @@ impl ModelProvider for Gemini {
 
     fn require_tool_calls(&mut self, on: bool) {
         self.require_tool = on;
+    }
+
+    /// Only up to a limit MakingRest knows, since the API refuses more.
+    fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
+        // `generationConfig` from the config file replaces the one built here.
+        if self.max_output_tokens.is_some() || self.extra_body.contains_key("generationConfig") {
+            return None;
+        }
+        let used = reply.usage.map_or(0, |u| u.completion_tokens);
+        let limit = raised_output_limit(Some(self.output_limit?), self.raised, used)?;
+        self.raised = Some(limit);
+        Some(limit)
+    }
+
+    fn think_less(&mut self, on: bool) -> bool {
+        self.think_less = on
+            && !self.extra_body.contains_key("generationConfig")
+            && self.thinking_budget.is_some_and(|b| b > LITTLE_THINKING);
+        self.think_less
     }
 
     fn complete_live(
@@ -587,6 +622,52 @@ mod tests {
                 "$schema": "http://json-schema.org/draft-07/schema#"
             }),
         }]
+    }
+
+    #[test]
+    fn a_cut_off_reply_raises_the_limit_within_what_the_model_allows() {
+        let cut_off = |used: u64| ModelResponse {
+            message: Message::assistant(None, vec![]),
+            finish_reason: Some("MAX_TOKENS".into()),
+            usage: Some(Usage {
+                completion_tokens: used,
+                ..Usage::default()
+            }),
+        };
+        let request = ModelRequest {
+            messages: vec![Message::user("go")],
+            tools: vec![],
+        };
+        let model = |limit: Option<u32>| {
+            let mut s = ProviderSettings::new("gemini", ProviderKind::Gemini, "http://unused");
+            s.max_output_tokens = limit;
+            s.thinking_budget = Some(20_000);
+            Gemini::new("gemini-2.5-pro", s)
+        };
+        let mut p = model(None);
+        let before = p.request_body(&request);
+        assert!(before["generationConfig"].get("maxOutputTokens").is_none());
+        assert_eq!(p.raise_output_limit(&cut_off(8_192)), Some(65_536));
+        assert!(p.think_less(true));
+        let generation = &p.request_body(&request)["generationConfig"];
+        assert_eq!(generation["maxOutputTokens"], 65_536);
+        assert_eq!(
+            generation["thinkingConfig"]["thinkingBudget"],
+            LITTLE_THINKING
+        );
+        assert_eq!(p.raise_output_limit(&cut_off(65_536)), None);
+
+        let mut set = model(Some(2_000));
+        assert_eq!(set.raise_output_limit(&cut_off(2_000)), None);
+        assert_eq!(
+            set.request_body(&request)["generationConfig"]["maxOutputTokens"],
+            2_000
+        );
+        assert_eq!(
+            provider("http://unused").raise_output_limit(&cut_off(900)),
+            None,
+            "a model whose limit is not known"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // Typed wrappers for the commands in src/commands.rs.
 import { invoke } from "@tauri-apps/api/core";
+import { setClaudeState } from "./models";
 import type { ResumeChanges, RunMetrics } from "./run-state.ts";
 
 export interface Overview { version: string; state_dir: string; cli: string | null; desktop_dir: string; platform: string; }
@@ -317,8 +318,24 @@ export interface ProviderModels { provider: string; about: string; models: Model
 export interface KeyTest { ok: boolean; message: string; }
 export interface WindowInfo { id: number; title: string; process_name: string; minimized: boolean; foreground: boolean; }
 
+/** Where the setup of Claude Code stands. */
+export type ClaudeState = "not_installed" | "not_signed_in" | "ready" | "unknown";
+/** What Claude Code is signed in with. Any of them works. */
+export type ClaudeAccount = "plan" | "api_key" | "bedrock" | "vertex" | "foundry" | "other";
+export type ClaudeStep = "install" | "sign_in";
+export interface ClaudeSetup {
+  state: ClaudeState; version: string | null; plan: string | null; account: ClaudeAccount | null;
+  /** The setup terminal is still open. */
+  working: boolean;
+}
+
 // The live model catalog is asked for once per session. Refresh and any key change ask again.
 let catalogCache: Promise<ProviderModels[]> | null = null;
+
+function noteClaude(setup: ClaudeSetup): ClaudeSetup {
+  if (setClaudeState(setup.state)) catalogCache = null;
+  return setup;
+}
 
 export const api = {
   catalog: (refresh = false) => {
@@ -402,6 +419,9 @@ export const api = {
   agentPairConfirm: (endpoint: string) => invoke<{ paired: boolean; device_id: string; endpoint: string }>("agent_pair_confirm", { endpoint }),
   agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
   readiness: () => invoke<ReadinessReport>("readiness"),
+  claudeStatus: () => invoke<ClaudeSetup>("claude_status").then(noteClaude),
+  /** Opens a terminal for `step`. `claudeStatus` tells how it goes. */
+  claudeSetup: (step: ClaudeStep) => invoke<ClaudeSetup>("claude_setup", { step }).then(noteClaude),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),
   /** Starts the download. `updateStatus` tells how it goes. */

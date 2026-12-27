@@ -2,6 +2,7 @@
 
 mod backend;
 mod catalog;
+mod claude_setup;
 mod commands;
 mod defaults;
 mod diagnostics;

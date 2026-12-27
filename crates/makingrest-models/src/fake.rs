@@ -2,7 +2,8 @@
 //! proves that the loop, the tools, and the log work. It is meant for tests and CI.
 
 use crate::{
-    Capabilities, Message, ModelError, ModelProvider, ModelRequest, ModelResponse, ToolCall, Usage,
+    Capabilities, Message, ModelError, ModelProvider, ModelRequest, ModelResponse, Reasoning,
+    ReasoningFormat, ToolCall, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,6 +13,9 @@ use serde_json::{Value, json};
 pub struct FakeStep {
     #[serde(default)]
     pub text: Option<String>,
+    /// What the model thought before it answered.
+    #[serde(default)]
+    pub reasoning: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<FakeToolCall>,
     /// Token usage to report with this reply, for tests of the counters.
@@ -50,6 +54,8 @@ pub struct FakeModel {
     /// Whether to keep each request, which tests read back. A script run from the CLI
     /// does not, so a long scripted run measures the harness rather than the copies.
     keep: bool,
+    /// Whether it says it is guarded. A script declines nothing, so it is not by default.
+    guarded: bool,
 }
 
 impl FakeModel {
@@ -60,7 +66,14 @@ impl FakeModel {
             requests: Vec::new(),
             streamed: Vec::new(),
             keep: true,
+            guarded: false,
         }
+    }
+
+    /// Says it keeps its refusals, as most hosted models do.
+    pub fn guarded(mut self) -> Self {
+        self.guarded = true;
+        self
     }
 
     /// Keeps no copy of the requests it gets.
@@ -118,6 +131,7 @@ impl ModelProvider for FakeModel {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             images: true,
+            guarded: self.guarded,
             ..Capabilities::default()
         }
     }
@@ -167,7 +181,13 @@ fn response(step: FakeStep, turn: usize) -> ModelResponse {
         })
         .collect();
     ModelResponse {
-        message: Message::assistant(step.text, tool_calls),
+        message: Message::assistant(step.text, tool_calls).with_reasoning(step.reasoning.map(
+            |text| Reasoning {
+                format: ReasoningFormat::OpenAiCompat,
+                text: Some(text),
+                blocks: vec![],
+            },
+        )),
         finish_reason: Some(step.finish_reason.unwrap_or_else(|| "stop".into())),
         usage: step.usage.map(|u| Usage {
             prompt_tokens: u.prompt_tokens,
@@ -286,6 +306,7 @@ impl ModelProvider for ReactiveModel {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             images: true,
+            guarded: false,
             ..Capabilities::default()
         }
     }

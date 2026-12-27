@@ -190,6 +190,9 @@ pub fn probe(
             .get(&format!("{base}/models"))
             .set("Authorization", &format!("Bearer {key}"))
             .call(),
+        (_, ProviderKind::ClaudeAgent) => {
+            return Err("Claude Code uses its own account and takes no key here.".into());
+        }
     };
     match result {
         Ok(_) if provider == "openrouter" => Ok(format!("{OPENROUTER_TEST_MODEL} answered.")),

@@ -2,7 +2,7 @@
 // provider, with a search box and a way to type a model ID that is not listed.
 import { api, ProviderModels, Provider } from "./api";
 import { h, clear, errorText } from "./dom";
-import { choices, describe, label } from "./models";
+import { CLAUDE, choices, describe, label } from "./models";
 
 export interface PickerOptions {
   /** The chosen spec, or empty for the first row. */
@@ -122,7 +122,7 @@ export function modelPicker(opts: PickerOptions): Picker {
       }
     }
     if (catalog && !catalog.length && !loading) {
-      rows.push(h("div.picker-note", "No provider has a key yet. Add one in Settings under Keys, or type provider:model above."));
+      rows.push(h("div.picker-note", "No provider is ready yet. Add a key or set up Claude Code in Settings under Keys, or type provider:model above."));
     }
     if (q && !shown && !suggested.length && !typed.includes(":")) {
       rows.push(h("div.picker-note", "Nothing matches that search."));
@@ -137,7 +137,7 @@ export function modelPicker(opts: PickerOptions): Picker {
     if (colon > 0 && known.has(text.slice(0, colon)) && text.slice(colon + 1).trim()) return [text];
     if (colon > 0 && !known.has(text.slice(0, colon))) return [];
     const ready = (catalog ?? []).map((g) => g.provider);
-    const names = ready.length ? ready : opts.providers().filter((p) => p.key_source !== "missing").map((p) => p.name);
+    const names = ready.length ? ready : opts.providers().filter((p) => p.key_source !== "missing" && p.name !== CLAUDE).map((p) => p.name);
     return names.map((n) => `${n}:${text}`);
   }
 

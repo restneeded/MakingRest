@@ -2,7 +2,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, BrokenMenuTemplate, Defaults, GameSummary, MenuTemplate, Provider, StartRequest, WindowInfo } from "../api";
 import { h, clear, toast, errorText } from "../dom";
-import { describe, keyProblem } from "../models";
+import { CLAUDE, describe, keyProblem, providerOf } from "../models";
 import { modelPicker } from "../model-picker";
 import { monitorPicker } from "../monitor-picker";
 import type { App } from "../main";
@@ -126,6 +126,9 @@ export function newRunView(app: App): HTMLElement {
     renderModeHint();
     renderGameOptions();
     renderPaired();
+    if ([d.model, d.executor, def.model, def.executor].some((spec) => spec && providerOf(spec) === CLAUDE)) {
+      api.claudeStatus().then(() => { modelPick.update(); executorPick.update(); showModelHint(); showExecutorHint(); }).catch(() => {});
+    }
   }).catch((e) => clear(summary, h("span.err", errorText(e))));
 
   // ----- start -----

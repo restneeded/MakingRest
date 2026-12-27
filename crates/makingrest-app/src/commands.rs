@@ -2,6 +2,7 @@
 
 use crate::backend::{self, Launched, ResumeRequest, RunSummary, StartRequest};
 use crate::catalog::{self, ProviderModels};
+use crate::claude_setup::{ClaudeSetup, ClaudeSetupState, SetupStep};
 use crate::defaults::{self, Defaults};
 use crate::diagnostics::{self, DiagnosticsOut};
 use crate::keys::{self, TestResult};
@@ -32,6 +33,7 @@ pub struct AppState {
     /// The model catalog from the last listing, kept until Refresh or a key change.
     catalog: Mutex<Option<Vec<ProviderModels>>>,
     updater: Arc<Updater>,
+    claude: Arc<ClaudeSetupState>,
 }
 
 impl AppState {
@@ -1290,6 +1292,29 @@ fn supported() -> Result<(), String> {
     }
 }
 
+/// Whether Claude Code is installed and signed in. The window asks again while the setup
+/// terminal is open.
+#[tauri::command]
+async fn claude_status(state: State<'_, AppState>) -> Result<ClaudeSetup, String> {
+    let claude = state.claude.clone();
+    let (setup, changed) = blocking(move || Ok(claude.status())).await?;
+    if changed {
+        state.forget_catalog();
+    }
+    Ok(setup)
+}
+
+/// Opens a terminal that installs Claude Code or signs in to it.
+#[tauri::command]
+async fn claude_setup(state: State<'_, AppState>, step: SetupStep) -> Result<ClaudeSetup, String> {
+    let claude = state.claude.clone();
+    blocking(move || {
+        claude.open(step)?;
+        Ok(claude.status().0)
+    })
+    .await
+}
+
 /// Flashes each monitor's number on that monitor.
 #[tauri::command]
 async fn identify_monitors() -> Result<(), String> {
@@ -1328,6 +1353,7 @@ pub fn run_app() {
             launched: Mutex::new(HashMap::new()),
             catalog: Mutex::new(None),
             updater,
+            claude: Arc::default(),
         })
         .invoke_handler(tauri::generate_handler![
             overview,
@@ -1393,6 +1419,8 @@ pub fn run_app() {
             update_download,
             update_cancel,
             update_install,
+            claude_status,
+            claude_setup,
             menu_templates,
             menu_template_save,
             menu_template_check,

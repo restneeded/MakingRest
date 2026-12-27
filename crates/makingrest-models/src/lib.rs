@@ -8,6 +8,7 @@
 //!   such as Ollama, LM Studio, vLLM, and llama.cpp.
 //! * `Anthropic` speaks the Anthropic Messages API.
 //! * `Gemini` speaks the Google Gemini `generateContent` API.
+//! * `ClaudeAgent` runs the person's own Claude Code install, with the account it has.
 //! * `FakeModel` replays a script, for tests and CI.
 //!
 //! `registry` turns a `provider:model` spec and the optional config file into a ready
@@ -16,6 +17,8 @@
 
 mod anthropic;
 pub mod capabilities;
+mod claude_agent;
+pub mod claude_cli;
 pub mod config;
 mod fake;
 mod gemini;
@@ -29,6 +32,7 @@ mod testutil;
 
 pub use anthropic::Anthropic;
 pub use capabilities::{Capabilities, Claude, ClaudeThinking};
+pub use claude_agent::{ALIASES as CLAUDE_ALIASES, ClaudeAgent};
 pub use config::Config;
 pub use fake::{FakeModel, FakeStep, FakeToolCall, ReactiveModel, ReactiveRule};
 pub use gemini::Gemini;
@@ -266,6 +270,18 @@ impl ModelResponse {
         )
     }
 
+    /// The reply was cut off before it said anything: no answer and no tool call, only
+    /// thinking or nothing at all. Thinking and the answer share one output limit.
+    pub fn only_thinking(&self) -> bool {
+        let text = self.message.text();
+        let text = text.trim();
+        // Some local servers leave the thinking in the text, between tags.
+        let unfinished_thought = text.starts_with("<think>") && !text.contains("</think>");
+        self.truncated()
+            && self.message.tool_calls.is_empty()
+            && (text.is_empty() || unfinished_thought)
+    }
+
     /// The provider declined to answer, for safety or policy reasons.
     pub fn refused(&self) -> bool {
         matches!(
@@ -303,6 +319,8 @@ pub enum ModelError {
     /// The provider answered, but with an error object instead of a completion.
     Rejected(String),
     BadResponse(String),
+    /// The caller asked to stop while the reply was being written.
+    Stopped,
     ScriptExhausted,
 }
 
@@ -422,6 +440,7 @@ impl fmt::Display for ModelError {
             ModelError::BadResponse(m) => {
                 write!(f, "unexpected response from the model provider: {m}")
             }
+            ModelError::Stopped => write!(f, "stopped before the model answered"),
             ModelError::ScriptExhausted => write!(f, "the fake model has no scripted replies left"),
         }
     }
@@ -495,6 +514,21 @@ pub trait ModelProvider {
         let _ = on;
     }
 
+    /// Asks for longer replies from the next request on, after `reply` was cut off at the
+    /// output limit. Returns the new limit, or `None` when there is nothing to raise: the
+    /// config file sets the limit, the model allows no more, or the API cannot say it.
+    fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
+        let _ = reply;
+        None
+    }
+
+    /// While on, asks for less thinking than the config file does, for the one retry after
+    /// a reply that was all thinking. Returns whether requests change.
+    fn think_less(&mut self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+
     /// `complete`, passing pieces of the reply to `live` as they arrive when the provider
     /// streams. Providers that do not stream answer the same way `complete` does.
     fn complete_live(
@@ -504,6 +538,22 @@ pub trait ModelProvider {
     ) -> Result<ModelResponse, ModelError> {
         let _ = live;
         self.complete(request)
+    }
+
+    /// `complete`, or `complete_live` when `live` is given, giving up with
+    /// `ModelError::Stopped` soon after `stop` turns true. Providers that cannot break off
+    /// a request finish it first.
+    fn complete_until(
+        &mut self,
+        request: &ModelRequest,
+        live: Option<&mut dyn FnMut(LiveDelta)>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<ModelResponse, ModelError> {
+        let _ = stop;
+        match live {
+            Some(live) => self.complete_live(request, live),
+            None => self.complete(request),
+        }
     }
 }
 
@@ -559,6 +609,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_cut_off_reply_that_says_nothing_counts_as_only_thinking() {
+        let reply = |text: Option<&str>, calls: Vec<ToolCall>, reason: &str| ModelResponse {
+            message: Message::assistant(text.map(str::to_string), calls),
+            finish_reason: Some(reason.into()),
+            usage: None,
+        };
+        let call = ToolCall {
+            id: "c".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+        };
+        assert!(reply(None, vec![], "length").only_thinking());
+        assert!(reply(Some(" \n"), vec![], "MAX_TOKENS").only_thinking());
+        assert!(reply(Some("<think>so first"), vec![], "length").only_thinking());
+        assert!(!reply(Some("<think>a</think>The answer"), vec![], "length").only_thinking());
+        assert!(!reply(Some("The answer is"), vec![], "length").only_thinking());
+        assert!(!reply(None, vec![call], "length").only_thinking());
+        assert!(!reply(None, vec![], "stop").only_thinking());
+    }
+
+    #[test]
     fn only_transient_errors_are_retryable() {
         let http = |status| ModelError::Http {
             status,
@@ -573,6 +644,7 @@ mod tests {
         assert!(!http(400).is_retryable());
         assert!(!ModelError::MissingKey("OPENAI_API_KEY".into()).is_retryable());
         assert!(!ModelError::ScriptExhausted.is_retryable());
+        assert!(!ModelError::Stopped.is_retryable());
     }
 
     #[test]

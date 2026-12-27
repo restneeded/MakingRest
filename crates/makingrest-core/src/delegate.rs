@@ -630,6 +630,12 @@ pub struct Delegation {
     /// What it said it did, short, for the executors that come after it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// The executor model it was handed to, as `<provider>:<model>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    /// Its model declined the task, rather than failing at it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub declined: bool,
 }
 
 /// What the planner asked for in a `delegate` call.
@@ -838,6 +844,69 @@ pub(crate) fn installed_programs(target: &makingrest_control::InstalledTarget) -
         (None, Some(dir)) => format!("the full path of a .exe inside {dir}"),
         (None, None) => "no path".into(),
     }
+}
+
+/// Added to the planner's prompt while its executor keeps its refusals. The executor never
+/// sees it. It asks for small, exact handoffs, and for honest ones: a planner must not
+/// talk a model out of a refusal by hiding or cutting up what the work is for.
+pub fn guarded_executor_prompt() -> &'static str {
+    "## Your executor may decline work\n\
+     The executor model keeps its own safeguards, and may decline a task it reads as harmful. Brief it so it has nothing to guess, about the work or about what the work is for:\n\
+     - One narrow, mechanical change per handoff, with the design already settled by you.\n\
+     - An explicit file scope: every file it changes in `owns`, every file it needs in `reads`, and nothing else. Ask for no exploration of the repository beyond them; look things up yourself, or hand out a probe that names what to look at.\n\
+     - Only the context this piece needs: no history of the run and no other pieces' details. What the piece is for is always part of that context. State it plainly and truthfully in `detail`.\n\
+     - A contract that can be checked: the inputs with their types and units, the exact output, and a test that passes or fails on its own.\n\
+     - Independent parts apart: geometry and other pure calculation, storage and settings, and UI each go in their own handoff, joined by signatures you fix first.\n\
+     When it declines a task, read the reason it gave. Rewrite or split the task once around that objection into a narrow, mechanical handoff with explicit files and an objective test; correct any misunderstanding or missing fact in that handoff. Do not merely hide the work's overall purpose. If no useful narrower task exists, go on with independent work and say that the person can choose another executor with makingrest set-executor. An equivalent task declined again is not handed out again. If the person changes the executor during the run, hand the declined task to the new one as it was."
+}
+
+/// Told to the planner when the person changes the executor to one that differs in whether
+/// it may decline work.
+pub fn guarded_change_note(guarded: bool) -> String {
+    if guarded {
+        guarded_executor_prompt().to_string()
+    } else {
+        "The new executor is not one that declines work, so what you were told under \"Your executor may decline work\" no longer applies. A task the last one declined can go to it as it was.".into()
+    }
+}
+
+/// How the detail of an executor run starts when its model's provider declined the task.
+pub const DECLINED: &str = "the model provider declined to answer";
+
+/// Whether an executor run ended because its model declined the task.
+pub fn declined(outcome: &str, detail: Option<&str>) -> bool {
+    if outcome == "model_failed" && detail.is_some_and(|d| d.trim().starts_with(DECLINED)) {
+        return true;
+    }
+    if outcome != "model_stopped" {
+        return false;
+    }
+    let Some(detail) = detail else {
+        return false;
+    };
+    let detail = detail.to_lowercase().replace('’', "'");
+    [
+        "i'm not going to",
+        "i am not going to",
+        "i won't",
+        "i will not",
+        "i can't help",
+        "cannot help with",
+        "i'm not comfortable",
+        "i am not comfortable",
+        "on ethical grounds",
+        "for ethical reasons",
+        "my safeguards",
+        "my guidelines",
+        "against my guidelines",
+    ]
+    .iter()
+    .any(|phrase| {
+        // "I won't be able to finish" says that it could not, not that it would not.
+        detail
+            .match_indices(phrase)
+            .any(|(at, _)| !detail[at + phrase.len()..].starts_with(" be able to"))
+    })
 }
 
 pub fn planner_specs() -> Vec<ToolSpec> {
@@ -1355,7 +1424,9 @@ impl Report<'_> {
             text.push_str("\n\nIts report:\n");
             text.push_str(&clip(detail, SUMMARY_CHARS));
         }
+        let declined = declined(self.outcome, self.detail);
         match self.outcome {
+            "model_failed" | "model_stopped" if declined => text.push_str("\n\nThe executor's model declined this task; it did not fail at it. Read its reason, then rewrite or split the task once around that objection into a narrow mechanical handoff with exact files and checks, correcting any wrong briefing or missing fact. Do not repeat an equivalent declined task after that retry. If no useful narrower task exists, go on with independent work and say that the person can choose another executor with makingrest set-executor."),
             "model_failed" => text.push_str("\n\nThe executor's model failed, not the work: the provider turned the requests away, so nothing was tried. Delegating again may fail the same way. Hand it out once more; if it fails again, finish and say the executor's model is not answering, with what is left to do."),
             "step_budget" | "wall_clock" | "stuck" | "model_stopped" | "context_exhausted" => text.push_str("\n\nThe work is not done. Read the failing output and the diff below, work out what is still wrong, then delegate a narrower task that names it and says how to fix it. Leave the editing to the executor."),
             _ => {}
@@ -2240,6 +2311,96 @@ mod tests {
         assert!(!quiet.contains("```diff"));
         assert!(!quiet.contains("question"));
         assert!(!quiet.contains("changed its checks"));
+    }
+
+    #[test]
+    fn a_declined_task_is_reported_as_declined_and_a_failed_model_as_before() {
+        let report = |detail: &str| {
+            Report {
+                number: 1,
+                outcome: "model_failed",
+                detail: Some(detail),
+                steps: 1,
+                checks: &[],
+                changed_checks: &[],
+                changed: None,
+                diff: None,
+                asked: 0,
+                person: &[],
+            }
+            .text()
+        };
+        let declined = report(&format!("{DECLINED} (refusal). Change the goal"));
+        assert!(declined.contains("declined this task"), "{declined}");
+        assert!(declined.contains("set-executor"));
+        assert!(declined.contains("rewrite or split"));
+        let failed = report("HTTP 503: overloaded");
+        assert!(failed.contains("Hand it out once more"), "{failed}");
+        assert!(!failed.contains("declined"));
+    }
+
+    #[test]
+    fn clear_prose_refusals_get_rewrite_guidance_without_catching_real_failures() {
+        for detail in [
+            "I'm not going to write this one on ethical grounds.",
+            "I won't help with that.",
+            "I can’t help with this task.",
+            "I am not comfortable helping with it.",
+            "I’m not going to write this.",
+            "I won't be able to finish, and I won't help with that.",
+        ] {
+            assert!(declined("model_stopped", Some(detail)), "{detail}");
+        }
+        for detail in [
+            "HTTP 503: overloaded",
+            "The test failed: expected 1, got 2",
+            "I could not finish because the file was missing",
+            "I won't be able to finish because the build fails",
+            "I’m not going to be able to run the tests without Python",
+        ] {
+            assert!(!declined("model_stopped", Some(detail)), "{detail}");
+        }
+        let text = Report {
+            number: 1,
+            outcome: "model_stopped",
+            detail: Some("I'm not going to write this one on ethical grounds."),
+            steps: 2,
+            checks: &[],
+            changed_checks: &[],
+            changed: None,
+            diff: None,
+            asked: 0,
+            person: &[],
+        }
+        .text();
+        assert!(text.contains("rewrite or split"), "{text}");
+        assert!(text.contains("set-executor"), "{text}");
+    }
+
+    #[test]
+    fn guarded_guidance_asks_for_narrow_handoffs_that_say_what_they_are_for() {
+        let text = guarded_executor_prompt();
+        for part in [
+            "narrow, mechanical",
+            "explicit file scope",
+            "no exploration of the repository",
+            "Only the context this piece needs",
+            "inputs with their types",
+            "exact output",
+            "geometry",
+            "storage",
+            "UI",
+            "plainly and truthfully",
+            "An equivalent task declined again",
+            "Rewrite or split the task once",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        // Nothing of it is in what any planner or executor is told otherwise.
+        let heading = "Your executor may decline work";
+        assert!(!planner_prompt(None, true).contains(heading));
+        assert!(!executor_prompt().contains(heading));
+        assert!(!executor_goal("t", "g", false).contains(heading));
     }
 
     #[test]

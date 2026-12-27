@@ -108,6 +108,9 @@ const AUDIT_PICTURES: usize = 2;
 const SHOW_IT: &str = "Do what is left, then show each of these with a result from after your last file change: a command that succeeds, log output, a screenshot, or a test of the real thing, whichever it needs. Commands an executor ran count. Edits, notes, and your summary are not evidence. If one cannot be done or shown here, call finish again and say why: the person then decides.";
 /// After this many replies in a row with no tool call, the run ends.
 const MAX_IDLE_REPLIES: u32 = 2;
+/// Replies in a row cut off at the output token limit before the run ends: the first, and
+/// the one adjusted try after it.
+const MAX_TRUNCATED_REPLIES: u32 = 2;
 const NUDGE: &str = "Your last reply had no tool call. Use a tool to make progress, or call finish with a short summary if you believe the goal is met.";
 /// Sent after a plain reply to the person, so the next model call has a user turn to answer.
 /// The nudge, with what the model just wrote when it said what it meant to do next, since
@@ -924,6 +927,12 @@ fn stable_prompt(inputs: &StableInputs) -> Stable {
         text: prompt.into(),
         profile: initial_profile(inputs.workbench.as_ref(), inputs.profile_control),
     }
+}
+
+/// What a planner's system prompt ends with, before the card, while its executor keeps its
+/// refusals.
+fn guarded_section() -> String {
+    format!("\n\n{}", delegate::guarded_executor_prompt())
 }
 
 /// Added to the report of an executor run the person stopped on its own.
@@ -2691,7 +2700,15 @@ impl<'a> Supervisor<'a> {
             },
             stable_prompt,
         );
-        let base_prompt = stable.text.to_string();
+        let mut base_prompt = stable.text.to_string();
+        // Last, so a change of executor during the run can add it or take it off again.
+        if services
+            .executor
+            .as_deref()
+            .is_some_and(|e| e.capabilities().guarded)
+        {
+            base_prompt.push_str(&guarded_section());
+        }
         let mut prompt = base_prompt.clone();
         let scope = Scope::Project(
             settings
@@ -3162,6 +3179,7 @@ impl<'a> Supervisor<'a> {
         match made {
             Ok(model) => {
                 let name = model.name().to_string();
+                let guarded = model.capabilities().guarded;
                 self.own_executor = Some(model);
                 self.settings.executor_spec = Some(spec.clone());
                 let stored = serde_json::to_value(&self.settings)
@@ -3174,6 +3192,7 @@ impl<'a> Supervisor<'a> {
                 self.pending_notes.push(format!(
                     "The person changed the executor model to {name}. Executors you hand work to from now on run on it; one already working keeps its model."
                 ));
+                self.brief_for_executor(guarded);
             }
             Err(error) => {
                 // The request already stored the new spec; put back the one in use.
@@ -3187,6 +3206,32 @@ impl<'a> Supervisor<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Makes the system prompt fit an executor that is `guarded` or not, and tells the
+    /// planner when that changed. The note is what it goes by for now: the conversation
+    /// keeps its first message until it is compacted, so the provider's cache still holds.
+    fn brief_for_executor(&mut self, guarded: bool) {
+        let section = guarded_section();
+        let base = match self.base_prompt.strip_suffix(&section) {
+            Some(base) if !guarded => base.to_string(),
+            None if guarded => format!("{}{section}", self.base_prompt),
+            _ => return,
+        };
+        self.base_prompt = base;
+        self.system = Message::system(self.prompt_with_card(&self.card));
+        self.pending_notes
+            .push(delegate::guarded_change_note(guarded));
+    }
+
+    /// The system prompt with `card` after it.
+    fn prompt_with_card(&self, card: &Card) -> String {
+        let mut prompt = self.base_prompt.clone();
+        if !card.text.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&card.text);
+        }
+        prompt
     }
 
     fn save(&mut self) -> Result<(), SupervisorError> {
@@ -4145,6 +4190,9 @@ impl<'a> Supervisor<'a> {
     fn drive(&mut self) -> Result<Outcome, SupervisorError> {
         // Set when the provider refused a request and the same step goes again.
         let mut same_step_retry = false;
+        // Replies in a row cut off at the output token limit. Not saved, so a resumed run
+        // gets its one adjusted try again.
+        let mut truncated_replies = 0u32;
         loop {
             if self.stop_requested() {
                 return Ok(Self::stopped());
@@ -4206,6 +4254,7 @@ impl<'a> Supervisor<'a> {
             let stop = move || signals.iter().any(StopSignal::is_stopped);
             let mut draft = Draft::new(self.settings.run_dir.as_deref(), step)
                 .for_executor(self.settings.executor_of.as_ref().map(|e| e.number));
+            let asked_at = self.log.len();
             let response = complete_with_retry(
                 &mut *self.model,
                 &request,
@@ -4301,7 +4350,8 @@ impl<'a> Supervisor<'a> {
                 }
                 return Ok(Outcome::ModelFailed {
                     message: format!(
-                        "the model provider declined to answer ({}). Change the goal or try another model, then continue with makingrest resume",
+                        "{} ({}). Change the goal or try another model, then continue with makingrest resume",
+                        delegate::DECLINED,
                         response.finish_reason.as_deref().unwrap_or("refusal")
                     ),
                 });
@@ -4316,20 +4366,32 @@ impl<'a> Supervisor<'a> {
                         json!({"truncated": true}),
                     )?;
                 }
+                // A reply that was all thinking had its adjusted try inside
+                // `complete_with_retry`, which logs the reply it dropped.
+                let dropped = self
+                    .log
+                    .read_from(asked_at)?
+                    .iter()
+                    .filter(|e| e.kind == EventKind::ModelError && e.data["truncated"] == true)
+                    .count() as u32;
+                truncated_replies += 1 + dropped;
+                let give_up = truncated_replies >= MAX_TRUNCATED_REPLIES;
                 self.event(
                     EventKind::ModelError,
-                    json!({"step": step, "message": "the reply hit the output token limit", "truncated": true, "retrying": false}),
+                    json!({"step": step, "message": "the reply hit the output token limit", "truncated": true, "retrying": !give_up}),
                 )?;
-                if calls.is_empty() {
-                    self.state.idle_replies += 1;
-                    if self.state.idle_replies >= MAX_IDLE_REPLIES {
-                        return Ok(Outcome::ModelStopped { last_text: text });
-                    }
+                if give_up {
+                    return Ok(Outcome::ModelFailed {
+                        message: format!(
+                            "{truncated_replies} replies in a row were cut off at the output token limit, so the run stopped rather than keep asking. Raise max_output_tokens for this model, lower its effort, or try another model, then continue with makingrest resume"
+                        ),
+                    });
                 }
                 self.say("runtime", TRUNCATED.into())?;
                 self.save()?;
                 continue;
             }
+            truncated_replies = 0;
             let recent = self.recent_descriptions();
             let project = self.project_key();
             let mut ctx = Ctx {
@@ -4935,6 +4997,7 @@ impl<'a> Supervisor<'a> {
             task: ask.task.clone(),
             step: ask.step,
             owns: ask.owns.clone(),
+            executor: self.settings.executor_spec.clone(),
             ..Delegation::default()
         });
         self.state.hands_on_refused = 0;
@@ -5087,6 +5150,8 @@ impl<'a> Supervisor<'a> {
             .len()
             .saturating_sub(PERSON_MESSAGES_KEPT);
         self.state.person_messages.drain(..extra);
+        let declined = delegate::declined(label, report.outcome.detail());
+        self.note_declined(number, declined);
         self.finish_delegation(number, label, report.steps, child_state.tokens)?;
         self.note_summary(number, report.outcome.detail());
         let status = if done {
@@ -5095,7 +5160,8 @@ impl<'a> Supervisor<'a> {
             StepStatus::Failed
         };
         self.set_step_status(ask.step, status, label)?;
-        if !done && !matches!(report.outcome, Outcome::Stopped { .. }) {
+        // A declined task is not one to look into and split; its report says what to do.
+        if !done && !declined && !matches!(report.outcome, Outcome::Stopped { .. }) {
             self.after_failed_handoff(label);
         }
         self.answer(
@@ -5532,6 +5598,7 @@ impl<'a> Supervisor<'a> {
                 step: ask.step,
                 worktree: Some(place.tree.to_string_lossy().into_owned()),
                 owns: ask.owns.clone(),
+                executor: self.settings.executor_spec.clone(),
                 ..Delegation::default()
             });
             self.state.hands_on_refused = 0;
@@ -5807,6 +5874,10 @@ impl<'a> Supervisor<'a> {
                     )?;
                 }
             }
+            self.note_declined(
+                follower.number,
+                delegate::declined(label, detail.as_deref()),
+            );
             self.finish_delegation(follower.number, label, summary.steps, summary.tokens)?;
             self.note_summary(follower.number, summary.detail.as_deref());
             // Several executors may share a phase: it is done only when none failed.
@@ -5821,10 +5892,18 @@ impl<'a> Supervisor<'a> {
                 self.set_step_status(run.step, status, label)?;
             }
         }
-        // One the person stopped is not a failure to look into.
+        // One the person stopped is not a failure to look into, nor is a declined one.
+        let declined = |f: &Follower| {
+            self.state
+                .delegations
+                .iter()
+                .any(|d| d.number == f.number && d.declined)
+        };
         let failed = followers
             .iter()
-            .find(|f| !f.person_stopped && !matches!(f.outcome(), "verified" | "finished"))
+            .find(|f| {
+                !f.person_stopped && !matches!(f.outcome(), "verified" | "finished") && !declined(f)
+            })
             .map(|f| f.outcome().to_string());
         let reports = reports.join("\n\n---\n\n");
         let report = if lone {
@@ -6564,6 +6643,17 @@ impl<'a> Supervisor<'a> {
             },
             verdict,
         ))
+    }
+
+    fn note_declined(&mut self, number: u32, declined: bool) {
+        if let Some(d) = self
+            .state
+            .delegations
+            .iter_mut()
+            .find(|d| d.number == number)
+        {
+            d.declined = declined;
+        }
     }
 
     fn finish_delegation(
@@ -9270,8 +9360,24 @@ impl<'a> Supervisor<'a> {
     /// once with what happened then, so the planner changes something before trying again.
     /// When the retry that warning let through failed too, it is refused every time. One
     /// such task holds back all of `asks`, so the planner sends a whole batch again.
+    ///
+    /// A task an earlier executor declined does not count once the person has changed to
+    /// one that is not guarded: that is no failure of the task, and the new one never saw it.
     fn repeats_a_failure(&mut self, asks: &[delegate::DelegateArgs]) -> Option<String> {
-        let runs = &self.state.delegations;
+        let unguarded = self
+            .own_executor
+            .as_deref()
+            .or(self.executor.as_deref())
+            .is_some_and(|e| !e.capabilities().guarded);
+        let current = &self.settings.executor_spec;
+        let runs: Vec<Delegation> = self
+            .state
+            .delegations
+            .iter()
+            .filter(|d| !(unguarded && d.declined && d.executor != *current))
+            .cloned()
+            .collect();
+        let runs = &runs;
         let mut warned = Vec::new();
         let mut problems = Vec::new();
         for (i, ask) in asks.iter().enumerate() {
@@ -9281,7 +9387,18 @@ impl<'a> Supervisor<'a> {
                 Some(repeat) => {
                     let (number, steps) = (repeat.last.number, repeat.last.steps);
                     let outcome = repeat.last.outcome.as_deref().unwrap_or_default();
-                    if repeat.retried {
+                    if repeat.last.declined {
+                        if repeat.retried {
+                            format!(
+                                "the executor's model declined nearly the same task, last as executor run {number}, after it was sent once more. An equivalent task is not handed out again, though a genuinely narrower mechanical piece may still go out. Go on with the work that does not depend on it, and say when you finish that it was declined."
+                            )
+                        } else {
+                            warned.push(number);
+                            format!(
+                                "the executor's model declined nearly the same task as executor run {number}. Rewrite or split it once around the stated objection into a narrow mechanical handoff with exact files and checks, correcting any wrong briefing or missing fact: it goes through once more, and not again if that fails too. Otherwise leave it, and say when you finish that it was declined."
+                            )
+                        }
+                    } else if repeat.retried {
                         format!(
                             "nearly the same task has already failed {} times, last as executor run {number}, which ended {outcome} after {steps} steps. It is not handed out again, reworded or not. Read that report and hand out something different: a smaller piece, or another approach.",
                             repeat.failures
@@ -10238,10 +10355,8 @@ impl<'a> Supervisor<'a> {
         if card.text == self.card.text {
             return Ok(());
         }
-        let mut prompt = self.base_prompt.clone();
+        let prompt = self.prompt_with_card(&card);
         if !card.text.is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(&card.text);
             self.state.budget.used += card.tokens;
             self.note_injection(InjectionPhase::Compaction, &card.text, &card.rows)?;
         }
@@ -10651,6 +10766,8 @@ mod tests {
         goal: String,
         settings: SupervisorSettings,
         planner: bool,
+        /// The planner's executor, or the executor's own model, keeps its refusals.
+        guarded: bool,
         launcher: bool,
         asks_planner: bool,
         desktop: Option<DesktopSession>,
@@ -10663,6 +10780,7 @@ mod tests {
                 goal: "say hello".into(),
                 settings: settings(),
                 planner: false,
+                guarded: false,
                 launcher: false,
                 asks_planner: false,
                 desktop: None,
@@ -10679,6 +10797,14 @@ mod tests {
             };
             let (mut model, mut executor, mut planner) =
                 (script(json!([])), script(json!([])), script(json!([])));
+            if self.guarded {
+                // A guarded planner is no reason for the guidance, only its executor is.
+                (model, executor) = if self.planner {
+                    (model, executor.guarded())
+                } else {
+                    (model.guarded(), executor)
+                };
+            }
             let services = Services {
                 model: &mut model,
                 tools: &h.tools,
@@ -10964,6 +11090,85 @@ mod tests {
             assert_eq!(again, prompt, "{name}");
             seen.push((name, prompt));
         }
+    }
+
+    #[test]
+    fn a_guarded_executor_adds_its_guidance_to_the_planners_prompt_and_nothing_else() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut prompt = |planner: bool, asks_planner: bool, guarded: bool| {
+            let mut setup = Setup::new(&dir);
+            setup.planner = planner;
+            setup.launcher = planner;
+            setup.asks_planner = asks_planner;
+            setup.guarded = guarded;
+            setup.prompt(&mut h).0
+        };
+        let unguarded = prompt(true, false, false);
+        assert_eq!(
+            prompt(true, false, true),
+            format!("{unguarded}\n\n{}", delegate::guarded_executor_prompt())
+        );
+        assert!(!unguarded.contains("may decline work"));
+        // The executor's own prompt, and that of a run without one, are the same bytes.
+        for asks_planner in [true, false] {
+            let plain = prompt(false, asks_planner, false);
+            assert_eq!(prompt(false, asks_planner, true), plain);
+            assert!(!plain.contains("may decline work"));
+        }
+    }
+
+    #[test]
+    fn a_guarded_planner_with_an_unguarded_executor_gets_no_guidance() {
+        let mut h = Harness::new();
+        let ctx = ToolContext::new(h.dir.path().to_path_buf());
+        let mut model = script(json!([])).guarded();
+        let mut executor = script(json!([]));
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let sup = Supervisor::new(
+            services,
+            "run-1",
+            GoalContract::new("g", 5, 60),
+            settings(),
+            RunState::default(),
+        );
+        assert!(!sup.system.text().contains("may decline work"));
+    }
+
+    #[test]
+    fn changing_the_executor_adds_the_guidance_or_takes_it_off() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut setup = Setup::new(&dir);
+        setup.planner = true;
+        setup.with(&mut h, |sup| {
+            let plain = sup.system.text();
+            sup.brief_for_executor(false);
+            assert_eq!(sup.system.text(), plain);
+            assert!(sup.pending_notes.is_empty());
+            sup.brief_for_executor(true);
+            assert!(sup.system.text().contains("may decline work"));
+            sup.brief_for_executor(true);
+            assert_eq!(sup.pending_notes.len(), 1, "told once");
+            sup.brief_for_executor(false);
+            assert_eq!(sup.system.text(), plain);
+            assert_eq!(sup.pending_notes.len(), 2);
+            assert!(sup.pending_notes[1].contains("no longer applies"));
+        });
     }
 
     #[test]
@@ -11817,6 +12022,111 @@ mod tests {
         }
         // A narrower task does.
         assert!(said(6).contains("Executor run 3"), "{}", said(6));
+    }
+
+    #[test]
+    fn a_declined_handoff_can_be_rewritten_or_split_once() {
+        let mut h = Harness::new();
+        let ask =
+            json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]});
+        let mut planner = script(json!([
+            call("delegate", ask.clone()),
+            call("delegate", ask.clone()),
+            call("delegate", ask.clone()),
+            call("delegate", ask),
+            call("finish", json!({"summary": "It was declined."})),
+        ]));
+        let decline = json!({"text": "I can't help with that.", "finish_reason": "refusal"});
+        let mut executor = script(json!([decline, decline])).guarded();
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let contract = GoalContract::new("create done.txt", 30, 600);
+        start_run(services, "run-1", contract, &[], settings()).unwrap();
+        let results: Vec<String> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|r| r["name"] == "delegate")
+            .map(|r| r["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(results.len(), 4, "{results:?}");
+        assert!(results[0].contains("declined this task"), "{}", results[0]);
+        assert!(
+            results[1].contains("Rewrite or split it once"),
+            "{}",
+            results[1]
+        );
+        assert!(results[2].contains("declined this task"), "{}", results[2]);
+        assert!(
+            results[3].contains("not handed out again"),
+            "{}",
+            results[3]
+        );
+        assert_eq!(
+            executor.requests().len(),
+            2,
+            "tried once more and no further"
+        );
+        // The executor was told nothing of how its planner briefs it.
+        for request in executor.requests() {
+            for message in &request.messages {
+                assert!(!message.text().contains("may decline work"));
+            }
+        }
+        for i in 0..planner.requests().len() {
+            let told = user_texts(&planner, i).join("\n");
+            assert!(!told.contains("hand out a narrower plan"), "{told}");
+        }
+    }
+
+    #[test]
+    fn only_another_unguarded_executor_gets_a_declined_task_unchanged() {
+        let task = "Create done.txt containing yes.";
+        let ask = || {
+            let args = json!({"task": task, "checks": [file_exists_check()]});
+            [delegate::parse_delegate(&args, 0).unwrap()]
+        };
+        // Whether it goes straight out, with the spec of the executor now in use.
+        let goes = |guarded: bool, spec: &str, declined: bool| {
+            let mut h = Harness::new();
+            let dir = h.dir.path().to_path_buf();
+            let mut setup = Setup::new(&dir);
+            setup.planner = true;
+            setup.guarded = guarded;
+            let mut out = false;
+            setup.with(&mut h, |sup| {
+                sup.settings.executor_spec = Some(spec.into());
+                sup.state.delegations = [1, 2]
+                    .map(|n| Delegation {
+                        executor: Some("fake:first".into()),
+                        declined,
+                        ..ended(n, task, "model_failed")
+                    })
+                    .to_vec();
+                sup.state.repeats_refused = vec![1];
+                out = sup.repeats_a_failure(&ask()).is_none();
+            });
+            out
+        };
+        assert!(goes(false, "fake:second", true));
+        assert!(!goes(true, "fake:second", true), "another guarded one");
+        assert!(!goes(false, "fake:first", true), "the one that declined it");
+        assert!(
+            !goes(false, "fake:second", false),
+            "a real failure still counts"
+        );
     }
 
     fn ended(number: u32, task: &str, outcome: &str) -> Delegation {
@@ -13267,6 +13577,124 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("cut off at the output token limit"))
         );
+    }
+
+    /// A scripted model that can raise its output limit, and keeps the limit each request
+    /// went out with.
+    struct Capped {
+        inner: FakeModel,
+        limit: Option<u32>,
+        sent: Vec<Option<u32>>,
+    }
+
+    impl Capped {
+        fn new(steps: Vec<Value>) -> Self {
+            Self {
+                inner: script(Value::Array(steps)),
+                limit: None,
+                sent: vec![],
+            }
+        }
+    }
+
+    impl ModelProvider for Capped {
+        fn name(&self) -> &str {
+            "capped"
+        }
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            self.inner.capabilities()
+        }
+        fn complete(
+            &mut self,
+            request: &ModelRequest,
+        ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+            self.sent.push(self.limit);
+            self.inner.complete(request)
+        }
+        fn raise_output_limit(&mut self, _: &makingrest_models::ModelResponse) -> Option<u32> {
+            self.limit = Some(self.limit.map_or(32_768, |limit| limit * 2));
+            self.limit
+        }
+    }
+
+    fn cut_off_write(file: &str) -> Value {
+        json!({
+            "tool_calls": [{"name": "write_file", "arguments": {"path": file, "content": "cut"}}],
+            "finish_reason": "length"
+        })
+    }
+
+    fn assert_repeated_truncation(report: &SupervisedReport) {
+        assert!(
+            matches!(&report.outcome, Outcome::ModelFailed { message }
+                if message.contains("2 replies in a row were cut off at the output token limit")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_cut_off_tool_calls_get_one_adjusted_retry_and_never_run() {
+        let mut h = Harness::new();
+        let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+        let mut model = Capped::new(files.iter().map(|f| cut_off_write(f)).collect());
+        let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+
+        assert_repeated_truncation(&report);
+        assert_eq!(
+            model.sent,
+            [None, Some(32_768)],
+            "one retry, with more room"
+        );
+        let asked = model.inner.requests();
+        assert_eq!(asked.len(), 2);
+        assert_ne!(asked[0], asked[1]);
+        assert!(user_texts(&model.inner, 1).iter().any(|t| t == TRUNCATED));
+        for file in files {
+            assert!(!h.path(file).exists(), "{file} was written");
+        }
+        // Both calls are answered, so the conversation is valid when the run resumes.
+        let results = h.events(EventKind::ToolResult);
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|r| r["truncated"] == true && r["ok"] == false)
+        );
+        let retrying: Vec<bool> = h
+            .events(EventKind::ModelError)
+            .iter()
+            .map(|e| e["retrying"] == true)
+            .collect();
+        assert_eq!(retrying, [true, false]);
+    }
+
+    #[test]
+    fn repeated_replies_that_are_all_thinking_get_one_adjusted_retry() {
+        let mut h = Harness::new();
+        let thinking = json!({"reasoning": "Let me see.", "finish_reason": "length"});
+        let mut model = Capped::new(vec![thinking; 5]);
+        let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+        assert_repeated_truncation(&report);
+        assert_eq!(model.sent, [None, Some(32_768)]);
+        let asked = model.inner.requests();
+        assert_ne!(asked[0], asked[1]);
+    }
+
+    #[test]
+    fn a_whole_reply_between_cut_off_ones_starts_the_count_again() {
+        let mut h = Harness::new();
+        let whole = |file: &str| call("write_file", json!({"path": file, "content": "whole"}));
+        let mut model = Capped::new(vec![
+            cut_off_write("cut1.txt"),
+            whole("one.txt"),
+            cut_off_write("cut2.txt"),
+            whole("two.txt"),
+            call("finish", json!({"summary": "done"})),
+        ]);
+        let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+        assert_needs_review(&report, "done");
+        assert!(h.path("one.txt").exists() && h.path("two.txt").exists());
+        assert!(!h.path("cut1.txt").exists() && !h.path("cut2.txt").exists());
     }
 
     #[test]
@@ -16237,7 +16665,8 @@ mod tests {
         let second = script(json!([
             call("write_file", json!({"path": "b.txt", "content": "b"})),
             call("finish", json!({"summary": "made b"})),
-        ]));
+        ]))
+        .guarded();
         let mut s = in_run_dir(&h);
         s.executor_spec = Some("fake:first.json".into());
         let launcher = SwapLauncher {
@@ -16300,6 +16729,12 @@ mod tests {
             told.contains("The person changed the executor model"),
             "{told}"
         );
+        // The new one is guarded: the planner is told, and only it.
+        let system = planner.requests()[0].messages[0].text();
+        assert!(!system.contains("may decline work"));
+        assert!(told.contains("may decline work"), "{told}");
+        let executors = serde_json::to_string(&h.events(EventKind::Executor)).unwrap();
+        assert!(!executors.contains("may decline work"));
         assert!(!h.path("rd/executor_model.request").exists());
     }
 

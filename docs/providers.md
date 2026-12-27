@@ -104,13 +104,14 @@ Sources: [OpenRouter](https://openrouter.ai/api/v1/models), [OrcaRouter](https:/
 | Together AI | `TOGETHER_API_KEY` | `together:<model>` |
 | DeepSeek | `DEEPSEEK_API_KEY` | `deepseek:deepseek-flash` |
 | Mistral | `MISTRAL_API_KEY` | `mistral:<model>` |
+| Claude Code (local) | none, uses the account in Claude Code | `claude-agent:opus` |
 | Ollama, port 11434 | none needed | `ollama:llama3.2` |
 | LM Studio, port 1234 | none needed | `lmstudio:qwen2.5-coder-7b-instruct` |
 | vLLM, port 8000 | none needed | `vllm:<model>` |
 | llama.cpp, port 8080 | none needed | `llamacpp:<model>` |
 | Any OpenAI compatible server | the one you name | `compat:<model>` with `--base-url <url> --api-key-env <NAME>` |
 
-OpenAI, Anthropic, and Gemini are not built in, but a few lines in the config file [add them](config.md#openai-anthropic-and-gemini).
+The OpenAI, Anthropic, and Gemini APIs are not built in, but a few lines in the config file [add them](config.md#openai-anthropic-and-gemini).
 
 ## Setting a key
 
@@ -135,7 +136,33 @@ OpenAI, Anthropic, and Gemini are not built in, but a few lines in the config fi
 | OrcaRouter | Its OrcaCyber models need [business verification](https://docs.orcarouter.ai/getting-started/cyber-models) |
 | Venice | Models come and go, so check the [current ids](https://api.venice.ai/api/v1/models). Its own system prompt is turned off |
 | Azure OpenAI | Set `AZURE_OPENAI_ENDPOINT` to `https://<resource>.openai.azure.com` and `AZURE_OPENAI_API_VERSION` to a version such as `2024-10-21`. For the v1 API, leave the version unset and add `/openai/v1` to the endpoint |
+| Claude Code (local) | Runs Claude Code on this computer. See [below](#claude-code-local) |
 | Local servers | Start the server first and [set the context window](config.md#models), or 8,192 tokens is assumed. Small models often handle tool calls badly |
+
+### Claude Code (local)
+
+MakingRest runs the unmodified Claude Code program on this computer, with the account you set up in it. Your messages still go to Anthropic or your cloud provider. MakingRest is not made or endorsed by Anthropic. Read [Anthropic's terms for Claude Code](https://code.claude.com/docs/en/legal-and-compliance) first: they limit how a plan may be used from other software.
+
+| Account | How to set it up |
+| --- | --- |
+| Claude plan or Console account | **Sign in** in the app, or `claude auth login` |
+| API key | `ANTHROPIC_API_KEY`, or `apiKeyHelper` in Claude Code's settings |
+| Amazon Bedrock, Google Vertex AI, Microsoft Foundry | As in [Claude Code's guide](https://code.claude.com/docs/en/third-party-integrations) |
+
+| Step | In the app | In a terminal |
+| --- | --- | --- |
+| 1. Install | Settings, Keys, **Install Claude Code** | The [official installer](https://code.claude.com/docs/en/setup) |
+| 2. Sign in, unless another account is set up | **Sign in**, then finish in the terminal and browser that open | `claude auth login` |
+| 3. Pick a model | Settings, Model | `--model claude-agent:sonnet` |
+
+- Models: `opus`, `sonnet`, `haiku`, `fable`, or a full id such as `claude-opus-5-6` or your cloud provider's. Your account decides which work.
+- Claude Code picks the account. With `ANTHROPIC_API_KEY` set it uses that key and not your plan, and the key is billed. The card in Settings, Keys shows which kind is in use.
+- Claude Code keeps its own credentials, and MakingRest does not read them.
+- On a cloud provider, a short name can mean an older model with a smaller context. Use the full id there.
+- Claude Code's own tools, plugins, hooks, and MCP servers are off, so only MakingRest's tools run.
+- With a plan, runs count toward its limits. A run ends when the limit is reached.
+- If `claude` is not found, set `MAKINGREST_CLAUDE_CLI` to its full path.
+- Claude keeps its normal refusals.
 
 ## Costs
 
@@ -143,6 +170,7 @@ OpenAI, Anthropic, and Gemini are not built in, but a few lines in the config fi
 | --- | --- |
 | On OpenRouter | What OpenRouter reports |
 | On a local server, or an OpenRouter id ending in `:free` | $0 |
+| Claude Code (local) | Claude Code's estimate at API prices. A plan is not billed by it |
 | Any other | Only after you [set its prices](config.md#models) |
 
 "At least" means only some replies had a cost.
