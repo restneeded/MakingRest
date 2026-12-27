@@ -211,6 +211,16 @@ table.list td { padding: calc(14px * var(--space)); border-bottom: 1px solid var
 table.list tr.click { cursor: pointer; transition: background .15s; }
 table.list tr.click:hover td { background: var(--bg-2); }
 td.goal-cell { font-family: var(--ser); font-size: calc(17px * var(--text)); line-height: 1.35; letter-spacing: -.005em; }
+.run-name { display: flex; align-items: flex-start; gap: calc(8px * var(--space)); min-width: 0; }
+.run-name > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.rename-btn {
+  display: inline-flex; flex-shrink: 0; border: 0; border-radius: 2px; background: transparent; cursor: pointer;
+  padding: calc(5px * var(--space)); color: var(--mute); transition: color .2s var(--ease), background .2s var(--ease);
+}
+.rename-btn:hover { color: var(--ink); background: var(--bg-2); }
+.rename-box { display: flex; flex: 1; align-items: center; gap: calc(6px * var(--space)); min-width: 0; max-width: 900px; font-family: var(--sans); letter-spacing: 0; }
+.rename-box input { flex: 1; min-width: 0; }
+.run-head .rename-btn, .run-head .rename-box { margin-top: calc(12px * var(--space)); }
 td .sub { display: block; font-family: var(--sans); font-size: calc(12.5px * var(--text)); color: var(--mute); margin-top: calc(3px * var(--space)); }
 .tabs { display: flex; gap: calc(22px * var(--space)); border-bottom: 1px solid var(--line); margin-bottom: calc(18px * var(--space)); }
 .tabs button { border: 0; background: transparent; padding: calc(10px * var(--space)) 0; cursor: pointer; color: var(--mute); font-weight: 500; position: relative; }

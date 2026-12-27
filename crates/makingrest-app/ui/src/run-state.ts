@@ -113,6 +113,14 @@ export function resumeBudget(s: Limits, stepsText: string, timeText: string): { 
   return { budget };
 }
 
+/** Longest name of a run, in characters. The backend cuts what is longer. */
+export const TITLE_MAX = 120;
+
+/** What a run is called wherever it is listed: its name, or its goal until it has one. */
+export function runTitle(r: { title?: string | null; goal: string }): string {
+  return r.title || r.goal || "Untitled run";
+}
+
 /** A count over the whole run, naming the executors' part when they had one. */
 function withExecutors(all: number, delegated: number, unit = ""): string {
   return all.toLocaleString("en-US") + unit + (delegated ? ` (${delegated.toLocaleString("en-US")} by executors)` : "");

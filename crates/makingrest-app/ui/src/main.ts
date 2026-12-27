@@ -5,6 +5,7 @@ import "@fontsource/instrument-serif/latin-400-italic.css";
 import "./style.css";
 import { api, Overview, RunSummary } from "./api";
 import { h, clear, status, short, toast, applyDisplay } from "./dom";
+import { runTitle } from "./run-state.ts";
 import { newRunView } from "./views/new-run";
 import { runView } from "./views/run";
 import { runsView } from "./views/runs";
@@ -83,14 +84,20 @@ async function boot() {
     }));
   }
 
+  // Two reads can end out of order; an older one does not replace what a newer one drew.
+  let sideAsked = 0;
+  let sideShown = 0;
   async function refreshSide() {
+    const asked = ++sideAsked;
     let runs: RunSummary[] = [];
     try { runs = await api.activeRuns(); } catch { /* the list is a convenience */ }
+    if (asked < sideShown) return;
+    sideShown = asked;
     const active = runs.filter((r) => r.live || r.status === "running").slice(0, 4);
     if (!active.length) { clear(live); return; }
     clear(live, h("div.label", "Running now"), active.map((r) =>
-      h("button.run-chip", { onclick: () => app.go({ view: "run", id: r.id }) },
-        h("span.g", short(r.goal, 60)), status("running"))));
+      h("button.run-chip", { title: short(runTitle(r), 300), onclick: () => app.go({ view: "run", id: r.id }) },
+        h("span.g", short(runTitle(r), 60)), status("running"))));
   }
 
   const app: App = {

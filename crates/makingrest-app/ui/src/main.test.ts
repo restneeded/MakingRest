@@ -54,6 +54,24 @@ test("the sidebar asks for the running runs only", () => {
   assert.ok(!calls.includes("list_runs"));
 });
 
+test("a name given in the list shows in the sidebar at once", async () => {
+  const now = backend.invoke;
+  backend.invoke = async (command: string, args: any) => command === "active_runs"
+    ? (await preview("list_runs")).slice(0, 1).map((r: any) => ({ ...r, live: true })) : now(command, args);
+  await go("Runs");
+  const rename = async (name: string) => {
+    root.all("rename-btn")[0].fire("click");
+    const box = root.all("rename-box")[0].querySelector("input")!;
+    box.value = name;
+    box.fire("keydown", { key: "Enter" });
+    await settled();
+    return root.all("run-chip")[0].all("g")[0].textContent;
+  };
+  assert.equal(await rename("Aim menu"), "Aim menu");
+  assert.equal(await rename(""), "Create a player cheat menu");
+  backend.invoke = now;
+});
+
 test("a menu with unsaved changes is left only when that is confirmed", async () => {
   await go("Menus");
   await go("Runs");

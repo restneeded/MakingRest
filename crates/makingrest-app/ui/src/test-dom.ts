@@ -85,6 +85,7 @@ export class FakeElement extends FakeNode {
     if (done) this.fire("change");
   }
   focus() {}
+  select() {}
   getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; }
 
   /** Every element inside with the class, in page order. */

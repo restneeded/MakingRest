@@ -1,6 +1,7 @@
 // Development browser preview, enabled by main.ts only with ?mock=1.
 import type { ClaudeSetup, MenuTemplate, UpdateStatus } from "./api";
 import { mockMenus } from "./mock-menus.ts";
+import { TITLE_MAX } from "./run-state.ts";
 
 const defaults = {
   model: "openrouter:test", executor: null, effort: null, executor_effort: null,
@@ -39,7 +40,7 @@ const tokens = {
   memory: { start: 0, step: 0, stuck: 0, compaction: 0, pull: 0, game: 0, profile: 0, injections: 0 },
 };
 const runSummary = {
-  id: "demo-run", goal: "Create a player cheat menu", status: "verified", detail: null,
+  id: "demo-run", title: null as string | null, goal: "Create a player cheat menu", status: "verified", detail: null,
   model: "openrouter:test", workdir: "C:\\Projects\\Demo", game_dir: "C:\\Games\\Demo", project: "Demo", started_ms: Date.now() - 8000,
   last_event_ms: Date.now(), steps: 2, tool_calls: 1, checks_total: 1, checks_passed: 1,
   resumable: true, live: false, end: "verified", max_steps: null, max_wall_secs: null, tokens, roles: [], executor: null,
@@ -112,6 +113,11 @@ Object.assign(window, {
         case "list_runs": return [runSummary, spentSummary];
         case "active_runs": return [];
         case "run_detail": return args?.id === spentSummary.id ? spentDetail : runDetail;
+        case "rename_run": {
+          const title = [...String(args.title).trim()].slice(0, TITLE_MAX).join("").trim() || null;
+          for (const run of [runSummary, spentSummary]) if (run.id === args.id) run.title = title;
+          return title;
+        }
         case "watch_run": return new Promise(() => {});
         case "run_draft": return { draft: null, stamp: "demo" };
         case "model_suggestions": return ["openrouter:test"];

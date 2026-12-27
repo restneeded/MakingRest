@@ -7,7 +7,7 @@ use base64::Engine;
 use makingrest_core::eventlog::{Event, EventKind, read_events_page, read_events_tail};
 use makingrest_core::usage::{RoleTokens, RunMetrics, TokenStats};
 use makingrest_core::{draft, inbox, paths};
-use makingrest_goal::{RunStatus, TaskStatus, TaskStore};
+use makingrest_goal::{RunStatus, TITLE_FILE, TaskStatus, TaskStore, clean_title};
 use makingrest_memory::{
     MemoryRecord, MemoryStore, RecordId, Scope, SqliteStore, estimate_tokens, render_compact_line,
 };
@@ -728,6 +728,8 @@ pub fn launch(
 pub struct RunSummary {
     pub id: String,
     pub goal: String,
+    /// The name a person gave the run, shown in place of the goal.
+    pub title: Option<String>,
     /// running, interrupted, verified, finished, needs_review, stopped, stuck, failed, or
     /// the Phase 1 end reason for runs without a task store record.
     pub status: String,
@@ -829,6 +831,40 @@ pub fn open_tasks(state_dir: &Path) -> Option<TaskStore> {
     path.is_file()
         .then(|| TaskStore::open(&path).ok())
         .flatten()
+}
+
+/// The name in a run's folder, which is the one that counts, or the stored one when the
+/// file cannot be read.
+fn run_title(state_dir: &Path, id: &str, stored: Option<&str>) -> Option<String> {
+    makingrest_goal::read_title(&paths::run_dir(state_dir, id))
+        .unwrap_or_else(|_| stored.map(str::to_string))
+}
+
+/// Names a run, or with an empty name lets it go by its goal again, and returns the name
+/// as it was kept. Its goal, conversation, and event log are not touched, so the run may be
+/// going at the time.
+pub fn rename_run(state_dir: &Path, id: &str, title: &str) -> Result<Option<String>, String> {
+    if !valid_run_id(id) {
+        return Err(format!("`{id}` is not a run id"));
+    }
+    let run_dir = paths::run_dir(state_dir, id);
+    if !run_dir.is_dir() {
+        return Err(format!("There is no run {id}. It may have been deleted."));
+    }
+    // One rename at a time, so the file and the store end with the same name.
+    static RENAMING: Mutex<()> = Mutex::new(());
+    let _one = RENAMING.lock().unwrap_or_else(|e| e.into_inner());
+    let title = clean_title(title);
+    let before = run_title(state_dir, id, None);
+    let failed = |e: String| format!("Could not rename the run: {e}");
+    makingrest_goal::write_title(&run_dir, title.as_deref()).map_err(|e| failed(e.to_string()))?;
+    if let Some(tasks) = open_tasks(state_dir)
+        && let Err(e) = tasks.save_title(id, title.as_deref())
+    {
+        let _ = makingrest_goal::write_title(&run_dir, before.as_deref());
+        return Err(failed(e.to_string()));
+    }
+    Ok(title)
 }
 
 /// Executor run ids a planner started in processes of their own, by the marker file in
@@ -1337,6 +1373,11 @@ pub fn summarize(state_dir: &Path, id: &str, tasks: Option<&TaskStore>, live: bo
     let mut summary = RunSummary {
         id: id.to_string(),
         goal: field("goal"),
+        title: run_title(
+            state_dir,
+            id,
+            record.as_ref().and_then(|r| r.title.as_deref()),
+        ),
         status: String::new(),
         end: ended
             .filter(|_| !live)
@@ -1620,8 +1661,8 @@ fn event_out(e: Event) -> EventOut {
 }
 
 /// A short string that changes whenever there is something new to show for a run: an
-/// event, a change to the reply being written, or a message sent or read. The window waits
-/// for it to change instead of reading the whole run every second.
+/// event, a change to the reply being written, a message sent or read, or a new name. The
+/// window waits for it to change instead of reading the whole run every second.
 pub fn run_stamp(state_dir: &Path, id: &str) -> String {
     let run_dir = paths::run_dir(state_dir, id);
     let file = |path: &Path| {
@@ -1635,9 +1676,10 @@ pub fn run_stamp(state_dir: &Path, id: &str) -> String {
         .map(|d| file(&draft::draft_path(d)))
         .collect();
     format!(
-        "{:?}/{:?}/{inbox}/{executors:?}",
+        "{:?}/{:?}/{inbox}/{executors:?}/{:?}",
         file(&paths::events_path(state_dir, id)),
         file(&draft::draft_path(&run_dir)),
+        file(&run_dir.join(TITLE_FILE)),
     )
 }
 
@@ -3261,6 +3303,70 @@ mod tests {
         .unwrap();
         let fresh = summarize(state, id, None, true);
         assert_eq!((fresh.goal.as_str(), fresh.steps), ("new", 0));
+    }
+
+    #[test]
+    fn a_run_is_renamed_while_it_goes_and_after_without_touching_its_goal_or_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (id, other) = ("20261207T143100Z-3f2c", "20261207T143200Z-4a1b");
+        for (run, goal) in [(id, "make a menu"), (other, "map the player")] {
+            fs::create_dir_all(paths::run_dir(state, run)).unwrap();
+            let line = json!({"seq": 0, "at_ms": 5, "kind": "run_started", "data": {"goal": goal}});
+            fs::write(paths::events_path(state, run), format!("{line}\n")).unwrap();
+        }
+        let log = fs::read(paths::events_path(state, id)).unwrap();
+        let shown = |run: &str, tasks: Option<&TaskStore>, live: bool| {
+            let s = summarize(state, run, tasks, live);
+            (s.goal, s.title)
+        };
+        let named = |goal: &str, title: Option<&str>| (goal.to_string(), title.map(str::to_string));
+
+        // Without a task store, as for a run from before there was one.
+        assert_eq!(shown(id, None, true), named("make a menu", None));
+        let stamp = run_stamp(state, id);
+        assert_eq!(
+            rename_run(state, id, "  Меню 🎯 ").unwrap().as_deref(),
+            Some("Меню 🎯")
+        );
+        assert_ne!(run_stamp(state, id), stamp, "an open page hears of it");
+        assert_eq!(shown(id, None, true), named("make a menu", Some("Меню 🎯")));
+        assert_eq!(shown(other, None, true), named("map the player", None));
+
+        // A store made later reads it from the folder, and both follow the next name.
+        let tasks = TaskStore::open(&state.join(GOALS_DB)).unwrap();
+        let stored = || tasks.run(id).unwrap().unwrap().title;
+        assert_eq!(stored().as_deref(), Some("Меню 🎯"));
+        let long = rename_run(state, id, &"n".repeat(900)).unwrap().unwrap();
+        assert_eq!(long.len(), makingrest_goal::TITLE_MAX);
+        assert_eq!(stored(), Some(long.clone()));
+        assert_eq!(
+            shown(id, Some(&tasks), false),
+            named("make a menu", Some(&long))
+        );
+
+        // Two runs named at the same time each keep their own.
+        std::thread::scope(|s| {
+            for run in [id, other] {
+                s.spawn(move || {
+                    for n in 0..20 {
+                        rename_run(state, run, &format!("{run} {n}")).unwrap();
+                    }
+                });
+            }
+        });
+        for run in [id, other] {
+            let last = Some(format!("{run} 19"));
+            assert_eq!(shown(run, Some(&tasks), false).1, last);
+            assert_eq!(tasks.run(run).unwrap().unwrap().title, last);
+        }
+
+        assert_eq!(rename_run(state, id, " \t ").unwrap(), None);
+        assert_eq!(shown(id, Some(&tasks), false), named("make a menu", None));
+        assert_eq!(stored(), None);
+        assert_eq!(fs::read(paths::events_path(state, id)).unwrap(), log);
+        assert!(rename_run(state, "../runs", "x").is_err());
+        assert!(rename_run(state, "20261207T143300Z-0000", "x").is_err());
     }
 
     #[test]

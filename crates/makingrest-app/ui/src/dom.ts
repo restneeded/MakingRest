@@ -63,7 +63,8 @@ export function duration(ms: number): string {
 
 export function short(text: string, max: number): string {
   const flat = (text || "").replace(/\s+/g, " ").trim();
-  return flat.length > max ? flat.slice(0, max - 1) + "\u2026" : flat;
+  // The cut may fall inside a character made of two halves, such as an emoji.
+  return flat.length > max ? flat.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "") + "\u2026" : flat;
 }
 
 /** 12345 as 12.3k, 1234567 as 1.23M. */

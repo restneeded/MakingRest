@@ -524,6 +524,18 @@ async fn set_planner(
         .map(|out| out.trim().to_string())
 }
 
+/// Names a run, running or not. An empty name lets it go by its goal again. Returns the
+/// name as it was kept.
+#[tauri::command]
+async fn rename_run(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+) -> Result<Option<String>, String> {
+    let dir = state.state_dir.clone();
+    blocking(move || backend::rename_run(&dir, &id, &title)).await
+}
+
 /// Asks a running run to compact its conversation at the start of its next step.
 #[tauri::command]
 async fn compact_run(state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -1372,6 +1384,7 @@ pub fn run_app() {
             stop_run,
             set_executor,
             set_planner,
+            rename_run,
             compact_run,
             list_windows,
             memory_history,

@@ -1,6 +1,7 @@
 import { api, RunSummary } from "../api";
 import { h, clear, status, short, when, errorText, toast } from "../dom";
-import { runLabel, spentLimits } from "../run-state.ts";
+import { runLabel, runTitle, spentLimits } from "../run-state.ts";
+import { renameBox, renameButton } from "./rename";
 import type { App } from "../main";
 
 type Filter = "all" | "active" | "attention" | "done";
@@ -20,6 +21,11 @@ export function runsView(app: App): HTMLElement {
   let filter: Filter = "all";
   let timer = 0;
   let lastKey = "";
+  // The run being renamed and its box. The list is not drawn again under what is typed.
+  let editing = "";
+  let editor: HTMLElement | null = null;
+  // Counts names saved here, so a list read before one was saved does not put it back.
+  let renames = 0;
 
   const isActive = (r: RunSummary) => r.live || r.status === "running";
   const pick: Record<Filter, (r: RunSummary) => boolean> = {
@@ -34,15 +40,18 @@ export function runsView(app: App): HTMLElement {
     clear(tabs, names.map(([f, label]) =>
       h(`button${filter === f ? ".on" : ""}`, { onclick: () => { filter = f; render(); } }, label, h("span.count", String(runs.filter(pick[f]).length)))));
     const shown = runs.filter(pick[filter]);
+    if (!shown.some((r) => r.id === editing)) editing = "";
     if (!shown.length) {
       clear(table, h("div.empty", h("div.big", runs.length ? "Nothing here" : "No runs yet"),
         runs.length ? "Try another tab." : h("button.btn.btn-dark", { style: "margin-top:calc(14px * var(--space))", onclick: () => app.go({ view: "new" }) }, "Start a run")));
       return;
     }
     clear(table, h("table.list",
-      h("thead", h("tr", h("th", "Goal"), h("th", "Checks"), h("th", "Steps"), h("th", "Status"), h("th", { style: "width:1%" }))),
+      h("thead", h("tr", h("th", "Run"), h("th", "Checks"), h("th", "Steps"), h("th", "Status"), h("th", { style: "width:1%" }))),
       h("tbody", shown.map((r) => h("tr.click", { onclick: () => app.go({ view: "run", id: r.id }) },
-        h("td.goal-cell", short(r.goal || "Untitled run", 140), h("span.sub", `${when(r.started_ms)} \u00b7 ${r.id}`)),
+        h("td.goal-cell",
+          r.id === editing ? editor : h("div.run-name", h("span", { title: r.title ? short(r.goal, 600) : null }, short(runTitle(r), 140)), renameButton(() => rename(r))),
+          h("span.sub", `${when(r.started_ms)} \u00b7 ${r.id}`)),
         h("td", r.checks_total ? `${r.checks_passed} / ${r.checks_total}` : h("span.mute", "—")),
         h("td", String(r.steps)),
         h("td", status(isActive(r) ? "running" : r.status, runLabel(r)), r.resumable && !isActive(r) && r.status !== "finished" && r.status !== "verified" ? h("span.sub", resumeNote(r)) : null),
@@ -54,9 +63,25 @@ export function runsView(app: App): HTMLElement {
         }, "Delete")))))));
   }
 
+  function rename(r: RunSummary) {
+    const box = renameBox(r, (title) => {
+      if (title !== undefined) {
+        renames++;
+        runs = runs.map((x) => x.id === r.id ? { ...x, title } : x);
+        app.refreshSide();
+      }
+      // Another run's box may have been opened while this one was saving.
+      if (editor === box) editing = "";
+      render();
+    });
+    editing = r.id;
+    editor = box;
+    render();
+  }
+
   async function removeRun(r: RunSummary) {
     if (isActive(r)) return;
-    const name = short(r.goal || "Untitled run", 80);
+    const name = short(runTitle(r), 80);
     if (!window.confirm(`Delete run "${name}"? This removes its run folder, executor folders, and task rows; memory stays.`)) return;
     try {
       await api.deleteRun(r.id);
@@ -93,17 +118,19 @@ export function runsView(app: App): HTMLElement {
       return;
     }
     try {
+      const asked = renames;
       const next = await api.runs();
-      const key = JSON.stringify(next.map((r) => [r.id, r.status, r.end, r.live, r.steps, r.max_steps, r.checks_passed, r.resumable]));
+      if (asked !== renames) for (const r of next) r.title = runs.find((x) => x.id === r.id)?.title;
+      const key = JSON.stringify(next.map((r) => [r.id, r.title, r.status, r.end, r.live, r.steps, r.max_steps, r.checks_passed, r.resumable]));
       if (key !== lastKey) {
         runs = next;
         lastKey = key;
-        render();
+        if (!next.some((r) => r.id === editing)) render();
       }
     } catch (e) {
       // The next list that loads replaces the error, even when no run changed.
       lastKey = "";
-      clear(table, h("div.notice.err", errorText(e)));
+      if (!editing) clear(table, h("div.notice.err", errorText(e)));
     }
     timer = window.setTimeout(load, 4000);
   }

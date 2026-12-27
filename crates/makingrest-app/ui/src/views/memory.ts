@@ -13,7 +13,7 @@ import {
   TargetFact,
 } from "../api";
 import { h, clear, status, when, ago, toast, errorText, short } from "../dom";
-import { runLabel } from "../run-state.ts";
+import { runLabel, runTitle } from "../run-state.ts";
 import type { App } from "../main";
 
 type Tab = "games" | "playbook" | "runs";
@@ -386,7 +386,7 @@ export function memoryView(app: App): HTMLElement {
             : runsError ? `Could not read the runs: ${runsError}` : "Loading runs\u2026");
         }
         return gameRuns.map((r) => h("div.note.mem-run-row", { onclick: () => openRunInTab(r.id) },
-            h("div.k", h("span.label", short(r.goal || "Untitled run", 80)), status(r.status, runLabel(r))),
+            h("div.k", h("span.label", short(runTitle(r), 80)), status(r.status, runLabel(r))),
             h("div.mute", { style: "font-size:calc(12px * var(--text))" },
               `${when(r.started_ms)} · ${r.workbench_mode || "no mode"}${r.target_hash ? ` · target ${hashShort(r.target_hash, 10)}` : ""}`)));
       };
@@ -813,7 +813,7 @@ export function memoryView(app: App): HTMLElement {
     const filtered = runsForFilter();
     const game = runGameFilter ? games.find((g) => g.id === runGameFilter) : null;
     const picker = h("select", { onchange: (e: Event) => { runId = (e.target as HTMLSelectElement).value; loadRun(); } },
-      filtered.length ? filtered.map((r) => h("option", { value: r.id }, `${short(r.goal || "Untitled run", 70)} · ${when(r.started_ms)}`)) : h("option", { value: "" }, "No runs yet")) as HTMLSelectElement;
+      filtered.length ? filtered.map((r) => h("option", { value: r.id }, `${short(runTitle(r), 70)} · ${when(r.started_ms)}`)) : h("option", { value: "" }, "No runs yet")) as HTMLSelectElement;
     if (!filtered.some((r) => r.id === runId)) runId = filtered[0]?.id || "";
     picker.value = runId;
     clear(bar, picker, game ? h("span.chip", `Linked to ${game.name}`) : null, game ? h("button.btn.btn-quiet", { onclick: () => { runGameFilter = null; runId = ""; renderRuns(); } }, "Show every run") : null);
@@ -828,7 +828,7 @@ export function memoryView(app: App): HTMLElement {
       clear(list, filtered.map((r) => h(`div.mem-item${r.id === runId ? ".on" : ""}`, {
         onclick: () => { runId = r.id; picker.value = runId; renderRunList(); loadRun(); },
       },
-        h("div.top", h("span.label", short(r.goal || "Untitled run", 90)), status(r.status, runLabel(r))),
+        h("div.top", h("span.label", short(runTitle(r), 90)), status(r.status, runLabel(r))),
         h("div.mem-meta",
           h("span", when(r.started_ms)),
           r.game ? h("span", r.game) : null,
@@ -864,7 +864,7 @@ export function memoryView(app: App): HTMLElement {
         h("div.card",
           h("div.card-head",
             h("div", h("div.label", "Run memory"),
-              h("h3", { style: "font-size:calc(18px * var(--text));margin-top:4px" }, short(summary?.goal || runId, 120)),
+              h("h3", { style: "font-size:calc(18px * var(--text));margin-top:4px" }, short(summary?.title || summary?.goal || runId, 120)),
               h("div.mute", { style: "font-size:calc(12px * var(--text))" }, `${runId}${gameName ? ` · ${gameName}` : ""}${mem.mode ? ` · ${mem.mode}` : ""}${mem.target_hash ? ` · sha256:${hashShort(mem.target_hash)}` : ""}`)),
             summary ? status(summary.status, runLabel(summary)) : null),
           h("div.card-pad", h("div.stack", { style: "gap:calc(12px * var(--space))" },

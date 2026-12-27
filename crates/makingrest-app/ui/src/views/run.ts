@@ -4,7 +4,8 @@ import { runMemoryCard } from "./memory";
 import { Timeline, nowLine, paneGrip, planPanel, setResultReader } from "./steps";
 import { h, clear, status, short, when, duration, toast, errorText, count, costText } from "../dom";
 import { modelPicker } from "../model-picker";
-import { changedGameDir, changedWorkdir, metricRows, resumeBudget, runLabel, spentLimits, toolCallTotal, type ResumeChanges, type RunMetrics } from "../run-state.ts";
+import { changedGameDir, changedWorkdir, metricRows, resumeBudget, runLabel, runTitle, spentLimits, toolCallTotal, type ResumeChanges, type RunMetrics } from "../run-state.ts";
+import { renameBox, renameButton } from "./rename";
 import type { Provider } from "../api";
 import type { App } from "../main";
 
@@ -336,25 +337,47 @@ export function runView(app: App, id: string): HTMLElement {
   // The head is drawn apart from the bar, and only when what it shows changes, so the
   // executor picker in it is not taken out of the page each second while the run goes.
   let headKey = "";
+  let renaming = false;
+  /** Counts names saved here, so a read that left before one was saved does not put it back. */
+  let renames = 0;
+  function rename(nameBox: HTMLElement) {
+    if (!detail) return;
+    renaming = true;
+    clear(nameBox, renameBox(detail.summary, (title) => {
+      renaming = false;
+      headKey = "";
+      if (!detail) return;
+      if (title !== undefined) {
+        renames++;
+        detail.summary.title = title;
+        app.refreshSide();
+      }
+      renderHead(detail);
+    }));
+  }
+
   function renderHead(d: RunDetail) {
     renderBar(d);
     const s = d.summary;
     const running = s.live || s.status === "running";
-    const key = JSON.stringify([s.goal, s.model, s.executor, s.workdir, s.game_dir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile, s.remote_target, s.remote_game_dir]);
+    const key = JSON.stringify([s.goal, s.title, s.model, s.executor, s.workdir, s.game_dir, s.project, s.detail, s.started_ms, running || s.resumable, s.workbench_mode, s.menu_template, s.game, s.profile, s.remote_target, s.remote_game_dir]);
     // Not while the picker is open: taking it out of the page would close what the
-    // person is typing into. It is drawn when the list closes.
-    if (key === headKey || planner.pick.isOpen() || executor.pick.isOpen()) return;
+    // person is typing into. It is drawn when the list closes. The box for a new name is
+    // left alone the same way.
+    if (key === headKey || renaming || planner.pick.isOpen() || executor.pick.isOpen()) return;
     headKey = key;
-    const goal = s.goal || "Untitled run";
-    const goalNode = goal.length > 160
+    const name = runTitle(s);
+    // A run with a name of its own still has its goal under it.
+    const goalNode = name.length > 160 || (s.title && s.goal)
       ? h("details.run-goal",
-          h("summary", { title: "Show or hide the full goal" }, h("h1", short(goal, 220))),
-          h("div.run-goal-full", goal))
-      : h("h1", goal);
+          h("summary", { title: "Show or hide the full goal" }, h("h1", short(name, 220))),
+          h("div.run-goal-full", s.goal))
+      : h("h1", name);
+    const nameBox: HTMLElement = h("div.run-name", goalNode, renameButton(() => rename(nameBox)));
     clear(headBox, h("header.head.run-head",
       h("div",
         h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
-        goalNode,
+        nameBox,
         h("div.meta",
           planner.meta(s.executor ? "Planner" : "Model", s.model, running || s.resumable,
             "Change the model of this conversation. A running run uses it from its next step; a stopped one when resumed."),
@@ -570,7 +593,7 @@ export function runView(app: App, id: string): HTMLElement {
   async function deleteThis() {
     const s = detail?.summary;
     if (!s || s.live || s.status === "running") return;
-    const name = short(s.goal || "Untitled run", 80);
+    const name = short(runTitle(s), 80);
     if (!window.confirm(`Delete run "${name}"? This removes its run folder, executor folders, and task rows; memory stays.`)) return;
     try {
       await api.deleteRun(id);
@@ -661,9 +684,9 @@ export function runView(app: App, id: string): HTMLElement {
     try {
       const next = await api.watch(id, stamp);
       if (left || token !== watchToken) return;
-      const [events, , inbox] = stamp.split("/");
-      const [events2, , inbox2] = next.split("/");
-      if (next !== stamp && events === events2 && inbox === inbox2) {
+      const [events, , inbox, , title] = stamp.split("/");
+      const [events2, , inbox2, , title2] = next.split("/");
+      if (next !== stamp && events === events2 && inbox === inbox2 && title === title2) {
         const r = await api.draft(id);
         if (left || token !== watchToken) return;
         stamp = r.stamp;
@@ -685,6 +708,7 @@ export function runView(app: App, id: string): HTMLElement {
     try {
       const asked = generation;
       const changesAsked = [planner.changes, executor.changes];
+      const renamesAsked = renames;
       const d = await api.run(id, nextSeq, nextSeq === 0 && !wholeRun ? OPEN_TAIL : undefined);
       if (left) return false;
       if (asked !== generation) { again = true; return false; }
@@ -695,6 +719,7 @@ export function runView(app: App, id: string): HTMLElement {
       if ((changesAsked[1] !== executor.changes || executor.busy) && d.summary.executor && executor.shown) {
         d.summary.executor = executor.shown;
       }
+      if (renamesAsked !== renames && detail) d.summary.title = detail.summary.title;
       detail = d;
       stamp = d.stamp;
       draft = d.draft;
@@ -756,7 +781,10 @@ export function runView(app: App, id: string): HTMLElement {
       return true;
     } catch (e) {
       if (left) return false;
-      clear(headBox, h("div.notice.err", errorText(e)));
+      if (!renaming) {
+        clear(headBox, h("div.notice.err", errorText(e)));
+        headKey = "";
+      }
       barKey = "";
       timer = window.setTimeout(poll, 4000);
       return false;

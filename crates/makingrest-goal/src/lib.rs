@@ -11,6 +11,7 @@ mod git;
 mod replay;
 mod requirements;
 mod store;
+mod title;
 #[cfg(feature = "verifier")]
 mod verify;
 
@@ -25,5 +26,6 @@ pub use requirements::{
 pub use store::{
     CheckUpdate, Checkpoint, Claim, RunRecord, RunStatus, StoreError, Task, TaskStatus, TaskStore,
 };
+pub use title::{TITLE_FILE, TITLE_MAX, clean_title, read_title, write_title};
 #[cfg(feature = "verifier")]
 pub use verify::{Verdict, VerifyError, run_verifier, syntax_problem};

@@ -3,6 +3,7 @@
 //! stands, so `makingrest resume` can pick it up after a kill.
 
 use crate::replay::{LoggedRun, read_runs};
+use crate::title::{clean_title, read_title};
 use crate::{GoalContract, LedgerItem, RequirementStatus, Verifier};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS runs (
   detail TEXT,
   state TEXT NOT NULL DEFAULT '{}',
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  title TEXT
 );
 CREATE TABLE IF NOT EXISTS tasks (
   run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -215,6 +217,8 @@ pub struct Task {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     pub run_id: String,
+    /// The name a person gave the run, shown in place of its goal.
+    pub title: Option<String>,
     pub contract: GoalContract,
     pub workdir: PathBuf,
     pub project: String,
@@ -500,29 +504,39 @@ impl TaskStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         for (run_id, logged) in &runs {
-            let stored: Option<String> = tx
-                .query_row(
-                    "SELECT status FROM runs WHERE run_id = ?1",
-                    params![run_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db)?;
-            match (&stored, &logged.end) {
-                (None, _) => Self::insert_logged_run(&tx, run_id, logged)?,
-                // The backup was taken before the run ended.
-                (Some(stored), Some((status, _))) if stored != status.as_str() => {}
-                _ => {
-                    // It may still be from before a check was changed.
-                    Self::apply_logged_check_updates(&tx, run_id, logged)?;
-                    continue;
-                }
+            Self::rebuild_run(&tx, run_id, logged)?;
+            // The name in the run's folder is newer than the one in a backup. An executor
+            // inside its planner's process has no folder, and a file that cannot be read
+            // says nothing.
+            let run_dir = runs_dir.join(run_id);
+            if run_dir.is_dir()
+                && let Ok(title) = read_title(&run_dir)
+            {
+                Self::put_title(&tx, run_id, title.as_deref())?;
             }
-            Self::apply_logged_check_updates(&tx, run_id, logged)?;
-            Self::apply_logged_outcome(&tx, run_id, logged)?;
-            Self::apply_logged_ledger(&tx, run_id, logged)?;
         }
         tx.commit().map_err(db)
+    }
+
+    fn rebuild_run(tx: &Connection, run_id: &str, logged: &LoggedRun) -> Result<(), StoreError> {
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        match (&stored, &logged.end) {
+            (None, _) => Self::insert_logged_run(tx, run_id, logged)?,
+            // The backup was taken before the run ended.
+            (Some(stored), Some((status, _))) if stored != status.as_str() => {}
+            // It may still be from before a check was changed.
+            _ => return Self::apply_logged_check_updates(tx, run_id, logged),
+        }
+        Self::apply_logged_check_updates(tx, run_id, logged)?;
+        Self::apply_logged_outcome(tx, run_id, logged)?;
+        Self::apply_logged_ledger(tx, run_id, logged)
     }
 
     fn apply_logged_check_updates(
@@ -784,7 +798,29 @@ impl TaskStore {
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
         conn.execute_batch(SCHEMA).map_err(db)?;
+        Self::add_title_column(&conn)?;
         Ok(Self { conn, path: None })
+    }
+
+    /// Stores made before runs could be named have no column for it.
+    fn add_title_column(conn: &Connection) -> Result<(), StoreError> {
+        let there = || -> Result<bool, StoreError> {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name = 'title')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db)
+        };
+        if there()? {
+            return Ok(());
+        }
+        match conn.execute("ALTER TABLE runs ADD COLUMN title TEXT", []) {
+            Ok(_) => Ok(()),
+            // Another process opened the same store and added it first.
+            Err(_) if there()? => Ok(()),
+            Err(e) => Err(db(e)),
+        }
     }
 
     /// Writes a new run and its task list.
@@ -896,7 +932,7 @@ impl TaskStore {
         let row = self
             .conn
             .query_row(
-                "SELECT contract, workdir, project, model, settings, status, detail, state, created_at, updated_at FROM runs WHERE run_id = ?1",
+                "SELECT contract, workdir, project, model, settings, status, detail, state, created_at, updated_at, title FROM runs WHERE run_id = ?1",
                 params![run_id],
                 |row| {
                     Ok((
@@ -910,6 +946,7 @@ impl TaskStore {
                         row.get::<_, String>(7)?,
                         row.get::<_, i64>(8)?,
                         row.get::<_, i64>(9)?,
+                        row.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
@@ -926,12 +963,14 @@ impl TaskStore {
             state,
             created,
             updated,
+            title,
         )) = row
         else {
             return Ok(None);
         };
         Ok(Some(RunRecord {
             run_id: run_id.to_string(),
+            title,
             contract: serde_json::from_str(&contract).map_err(json_error)?,
             workdir: PathBuf::from(workdir),
             project,
@@ -969,6 +1008,28 @@ impl TaskStore {
                 params![state.to_string(), now_ms(), run_id],
             )
             .map_err(db)?;
+        Ok(())
+    }
+
+    /// Names a run, or with None or an empty name lets it go by its goal again. Nothing
+    /// else about the run changes, so this is safe while a process is running it. Returns
+    /// the name as it was kept.
+    pub fn save_title(
+        &self,
+        run_id: &str,
+        title: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let title = title.and_then(clean_title);
+        Self::put_title(&self.conn, run_id, title.as_deref())?;
+        Ok(title)
+    }
+
+    fn put_title(conn: &Connection, run_id: &str, title: Option<&str>) -> Result<(), StoreError> {
+        conn.execute(
+            "UPDATE runs SET title = ?1 WHERE run_id = ?2",
+            params![title, run_id],
+        )
+        .map_err(db)?;
         Ok(())
     }
 
@@ -1577,6 +1638,104 @@ mod tests {
                 store.run("plan").unwrap().unwrap().status,
                 RunStatus::Finished
             );
+        }
+    }
+
+    fn title_of(store: &TaskStore, id: &str) -> Option<String> {
+        store.run(id).unwrap().unwrap().title
+    }
+
+    #[test]
+    fn a_title_changes_nothing_else_about_its_run_or_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        write_planner_log(dir.path());
+        let store = TaskStore::open(&path).unwrap();
+        // One run is still going and the other has ended.
+        for (id, status) in [("plan", RunStatus::Running), ("plan-x2", RunStatus::Stuck)] {
+            let before = store.run(id).unwrap().unwrap();
+            assert_eq!((before.status, &before.title), (status, &None));
+            let kept = store.save_title(id, Some("  Меню 🎯 メニュー \n")).unwrap();
+            assert_eq!(kept.as_deref(), Some("Меню 🎯 メニュー"));
+            let mut after = store.run(id).unwrap().unwrap();
+            assert_eq!(after.title.take(), kept);
+            assert_eq!(after, before);
+        }
+        store.save_title("plan", Some("Only this one")).unwrap();
+        assert_eq!(title_of(&store, "plan").as_deref(), Some("Only this one"));
+        assert_eq!(
+            title_of(&store, "plan-x2").as_deref(),
+            Some("Меню 🎯 メニュー")
+        );
+        assert_eq!(title_of(&store, "plan-x1"), None);
+
+        let long = store.save_title("plan", Some(&"é".repeat(400))).unwrap();
+        assert_eq!(long.unwrap().chars().count(), crate::TITLE_MAX);
+        // Going on with the run, in another process, keeps its name.
+        store.save_title("plan", Some("Kept")).unwrap();
+        drop(store);
+        let store = TaskStore::open(&path).unwrap();
+        store
+            .set_run_status("plan", RunStatus::Stopped, None)
+            .unwrap();
+        store
+            .set_run_status("plan", RunStatus::Running, None)
+            .unwrap();
+        assert_eq!(title_of(&store, "plan").as_deref(), Some("Kept"));
+        assert_eq!(store.save_title("plan", Some("  ")).unwrap(), None);
+        assert_eq!(title_of(&store, "plan"), None);
+    }
+
+    #[test]
+    fn a_store_from_before_titles_gets_the_column_and_keeps_its_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        write_planner_log(dir.path());
+        drop(TaskStore::open(&path).unwrap());
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE runs DROP COLUMN title")
+            .unwrap();
+        drop(old);
+        let store = TaskStore::open(&path).unwrap();
+        assert_planner_rebuilt(&store);
+        assert_eq!(title_of(&store, "plan"), None);
+        store.save_title("plan", Some("Named")).unwrap();
+        drop(store);
+        let store = TaskStore::open(&path).unwrap();
+        assert_eq!(title_of(&store, "plan").as_deref(), Some("Named"));
+    }
+
+    #[test]
+    fn a_rebuilt_store_takes_titles_from_the_run_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.db");
+        write_planner_log(dir.path());
+        write_log(
+            dir.path(),
+            "other",
+            &[("run_started", started("another goal"))],
+        );
+        let folder = dir.path().join("runs").join("plan");
+        crate::write_title(&folder, Some("Меню 🎯")).unwrap();
+        let store = TaskStore::open(&path).unwrap();
+        assert_planner_rebuilt(&store);
+        assert_eq!(title_of(&store, "plan").as_deref(), Some("Меню 🎯"));
+        assert_eq!(
+            store.run("plan").unwrap().unwrap().contract.goal,
+            contract().goal
+        );
+        for other in ["plan-x1", "other"] {
+            assert_eq!(title_of(&store, other), None, "{other}");
+        }
+        drop(store);
+
+        // Renamed since the backup was taken, then given its goal back.
+        for title in [Some("Newer"), None] {
+            assert!(path.with_extension("bak").is_file());
+            crate::write_title(&folder, title).unwrap();
+            std::fs::write(&path, vec![0u8; 8192]).unwrap();
+            let store = TaskStore::open(&path).unwrap();
+            assert_eq!(title_of(&store, "plan").as_deref(), title);
         }
     }
 

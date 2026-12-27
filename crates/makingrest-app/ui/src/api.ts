@@ -48,6 +48,8 @@ export interface ProfileView {
 export interface DeleteRunOut { removed: boolean; }
 export interface ClearRunsOut { removed: string[]; running: string[]; }
 export interface RunSummary {
+  /** The name a person gave the run, shown in place of the goal. */
+  title?: string | null;
   id: string; goal: string; status: string; detail: string | null; model: string; workdir: string;
   project: string | null; started_ms: number; last_event_ms: number; steps: number; tool_calls: number;
   checks_total: number; checks_passed: number; resumable: boolean; live: boolean;
@@ -368,6 +370,8 @@ export const api = {
   imagePreview: (path: string) => invoke<string>("image_preview", { path }),
   /** Changes the executor model of a planner's run: now when it is going, else for its resume. */
   setExecutor: (id: string, model: string) => invoke<string>("set_executor", { id, model }),
+  /** Names a run, or with an empty name lets it go by its goal again. Gives the name as kept. */
+  renameRun: (id: string, title: string) => invoke<string | null>("rename_run", { id, title }),
   setPlanner: (id: string, model: string) => invoke<string>("set_planner", { id, model }),
   /** Stops the run, or with `executor` only that executor of it. */
   stop: (id: string, executor?: number) => invoke<string>("stop_run", { id, executor: executor ?? null }),

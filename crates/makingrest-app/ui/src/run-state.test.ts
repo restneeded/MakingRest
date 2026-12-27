@@ -1,10 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { changedGameDir, changedWorkdir, endLabel, metricRows, parseTime, resumeBudget, runLabel, spentLimits, toolCallTotal, type RunMetrics } from "./run-state.ts";
+import { changedGameDir, changedWorkdir, endLabel, metricRows, parseTime, resumeBudget, runLabel, runTitle, spentLimits, toolCallTotal, type RunMetrics } from "./run-state.ts";
 
 const metrics = (over: Partial<RunMetrics> = {}): RunMetrics => ({
   steps: 50, model_calls: 50, delegated_model_calls: 0, tool_calls: 61, delegated_tool_calls: 0,
   compactions: 0, delegated_runs: 0, sessions: 1, active_ms: 60_000, ...over,
+});
+
+test("a run is called by its name, or by its goal until it has one", () => {
+  assert.equal(runTitle({ title: "Aim menu", goal: "Make a menu" }), "Aim menu");
+  for (const title of [undefined, null, ""]) assert.equal(runTitle({ title, goal: "Make a menu" }), "Make a menu");
+  assert.equal(runTitle({ goal: "" }), "Untitled run");
 });
 
 test("every end reason has a plain label, and an unknown one is still shown", () => {
