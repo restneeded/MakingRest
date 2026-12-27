@@ -49,12 +49,61 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+      # Without Ghidra, Visual Studio or a network: which databases get built and reused, what a
+      # failed one does to the others, and how the live tests get the installer.
+      - name: Test the build scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-build-scripts.ps1
+
+  # Making these takes most of an hour in total, so each group has its own job and cache. The key
+  # is the content they are made of. It is saved at once, whatever happens to the installer.
+  function-ids:
+    name: function IDs (${{ matrix.group }})
+    # Like the installer: the vs2022 databases are made of the Visual Studio its sysroot is from.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [vs2022, mingw6, mingw12, mingw14, mingw16]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the cache key
+        id: plan
+        shell: pwsh
+        run: |
+          $databases = @(./scripts/build-function-ids.ps1 -Names ${{ matrix.group }} -Plan)
+          $key = @($databases | ForEach-Object { "$($_.Id)-$($_.Key)" }) -join '-'
+          "key=function-ids-$key" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: target/payload-cache/${{ matrix.group }}_*.fidbf
+          key: ${{ steps.plan.outputs.key }}
+      - name: Make the databases
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/build-function-ids.ps1 -Names ${{ matrix.group }}
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target/payload-cache/${{ matrix.group }}_*.fidbf
+          key: ${{ steps.plan.outputs.key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: function-ids-${{ matrix.group }}
+          path: target/payload-cache/${{ matrix.group }}_*.fidbf
+          if-no-files-found: error
+          retention-days: 1
 
   installer:
     name: windows installer
+    needs: function-ids
     # Pinned: the payload needs Visual Studio 2022 and the WDK kernel headers, and the
     # windows-latest image has neither.
     runs-on: windows-2022
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -63,11 +112,24 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: crates/makingrest-app/ui/package-lock.json
-      - name: Cache the bundled payload downloads
-        uses: actions/cache@v4
+      # Only the downloads that ship or build what ships. The rest has caches of its own.
+      - name: Restore the bundled payload downloads
+        id: downloads
+        uses: actions/cache/restore@v4
         with:
+          path: &downloads |
+            target/payload-cache/*
+            !target/payload-cache/*.fidbf
+            !target/payload-cache/rust-mingw-*
+            !target/payload-cache/*.7z
+            !target/payload-cache/git-sdk-*
+          key: payload-downloads-lazarus2.2.6-${{ hashFiles('payload/pins.toml', 'scripts/build-cheat-engine.ps1') }}
+      # A database with another key than the build expects is made again there.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: function-ids-*
           path: target/payload-cache
-          key: payload-${{ hashFiles('payload/pins.toml', 'scripts/build-cheat-engine.ps1', 'scripts/build-restdecomp.ps1') }}
+          merge-multiple: true
       - name: Install the pinned Lazarus toolchain
         shell: pwsh
         run: |
@@ -97,13 +159,45 @@ jobs:
           }
           $installers = @(Get-ChildItem target/installer-output/*-setup.exe -ErrorAction SilentlyContinue)
           if ($installers.Count -ne 2) { throw "expected two installers, found $($installers.Count)" }
-      # The live tests compile this checkout's templates; the loop after them uses only staged
+      - name: Save the bundled payload downloads
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+      # The live tests below run what this holds. They are jobs of their own, so that one can run
+      # again without another build.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: makingrest-windows-installer
+          path: target/installer-output/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+          # The installers are compressed already.
+          compression-level: 0
+
+  live-menus:
+    name: live menu tests
+    needs: installer
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: makingrest-windows-installer
+          path: target/installer-output
+      - name: Unpack the installer
+        shell: pwsh
+        run: ./scripts/expand-installer.ps1 -Out target/installed
+      # The live tests compile this checkout's templates; the loop after them uses only shipped
       # files, so a payload that ships old templates or an old workbench fails here too.
-      - name: Test generated menu overlays with the staged toolchain
+      - name: Test generated menu overlays with the shipped toolchain
         shell: pwsh
         timeout-minutes: 20
         run: |
-          $payload = 'target/installer-stage/payload'
+          $payload = 'target/installed/payload'
           $required = @(
             "$payload/bin/makingrest-wb.exe",
             "$payload/toolchains/llvm/bin/clang++.exe",
@@ -114,7 +208,7 @@ jobs:
           foreach ($path in $required) {
             if (-not (Test-Path $path)) { throw "required staged menu build file missing: $path" }
           }
-          $env:MAKINGREST_ROOT = (Resolve-Path target/installer-stage).Path
+          $env:MAKINGREST_ROOT = (Resolve-Path target/installed).Path
           cargo test -p makingrest-workbench --locked --test build_menu live:: -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw "live menu tests failed with $LASTEXITCODE" }
 
@@ -138,32 +232,90 @@ jobs:
             }
             if ($overlay.ExitCode -ne 0) { throw "the generated $name overlay exited $($overlay.ExitCode)" }
           }
-      - name: Test live Ghidra and dnSpy from the staged payload
+
+  live-analysis:
+    name: live Ghidra and dnSpy tests
+    needs: installer
+    runs-on: windows-2022
+    # The Ghidra tests queue for memory: 16 minutes on an idle desktop with 24 threads, more here.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: makingrest-windows-installer
+          path: target/installer-output
+      - name: Unpack the installer
+        shell: pwsh
+        run: ./scripts/expand-installer.ps1 -Out target/installed
+      # The tests link programs with the libraries the MinGW databases are made of.
+      - uses: actions/cache/restore@v4
+        id: libraries
+        with:
+          path: target/payload-cache
+          key: function-id-libraries-${{ hashFiles('scripts/function-id-libraries.ps1') }}
+      - name: Get the MinGW libraries
+        shell: pwsh
+        run: ./scripts/build-function-ids.ps1 -LibrariesOnly
+      - uses: actions/cache/save@v4
+        if: steps.libraries.outputs.cache-hit != 'true'
+        with:
+          path: target/payload-cache
+          key: function-id-libraries-${{ hashFiles('scripts/function-id-libraries.ps1') }}
+      - name: Test live Ghidra and dnSpy from the shipped payload
         shell: pwsh
         run: |
           $required = @(
-            'target/installer-stage/payload/tools/ghidra/support/analyzeHeadless.bat',
-            'target/installer-stage/payload/tools/jdk/bin/java.exe',
-            'target/installer-stage/payload/tools/dnspyex/dnSpy.Console.exe'
+            'target/installed/payload/tools/ghidra/support/analyzeHeadless.bat',
+            'target/installed/payload/tools/jdk/bin/java.exe',
+            'target/installed/payload/tools/dnspyex/dnSpy.Console.exe'
           )
           foreach ($path in $required) {
             if (-not (Test-Path $path)) { throw "required staged analysis tool missing: $path" }
           }
-          $env:MAKINGREST_ROOT = (Resolve-Path target/installer-stage).Path
-          cargo test -p makingrest-re --test live_ghidra --test live_il2cpp --test managed -- --ignored --nocapture
+          $env:MAKINGREST_ROOT = (Resolve-Path target/installed).Path
+          cargo test -p makingrest-re --locked --no-fail-fast --test live_ghidra --test live_il2cpp --test managed -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw "live Ghidra/dnSpy tests failed with $LASTEXITCODE" }
-      - uses: actions/upload-artifact@v4
+
+  # RestDecomp does not ship, so no installer waits for it. This tests it against Capstone and the
+  # Rust PE parser, and through the re_* engine without Ghidra. The installer has the LLVM that it
+  # is built with.
+  restdecomp:
+    name: RestDecomp
+    needs: installer
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
           name: makingrest-windows-installer
-          path: target/installer-output/*-setup.exe
-          if-no-files-found: error
-          retention-days: 14
-      # RestDecomp does not ship, so it is built only after the installers are uploaded. This tests
-      # it against Capstone and the Rust PE parser, and through the re_* engine without Ghidra.
-      - name: Build and test RestDecomp apart from the installers
+          path: target/installer-output
+      - name: Unpack the installer
         shell: pwsh
         run: |
-          ./scripts/build-restdecomp.ps1 -Test
+          ./scripts/expand-installer.ps1 -Out target/installed
+          "MAKINGREST_ROOT=$((Resolve-Path target/installed).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/cache/restore@v4
+        id: restdecomp
+        with:
+          path: target/restdecomp
+          key: restdecomp-${{ hashFiles('native/restdecomp/**', '!native/restdecomp/**/*.md', 'scripts/build-restdecomp.ps1', 'payload/pins.toml') }}
+      # Its own tests are part of the build, so a cached one has passed them.
+      - name: Build RestDecomp
+        if: steps.restdecomp.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/build-restdecomp.ps1 -Test
+      - uses: actions/cache/save@v4
+        if: steps.restdecomp.outputs.cache-hit != 'true'
+        with:
+          path: target/restdecomp
+          key: ${{ steps.restdecomp.outputs.cache-primary-key }}
+      - name: Test RestDecomp
+        shell: pwsh
+        run: |
           $env:MAKINGREST_RESTDECOMP = (Resolve-Path target/restdecomp/restdecomp.exe).Path
           foreach ($name in 'ntdll.dll', 'ucrtbase.dll', 'shell32.dll') {
             $env:MAKINGREST_RESTDECOMP_BINARY = Join-Path $env:SystemRoot "System32\$name"

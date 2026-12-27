@@ -28,6 +28,9 @@ The install root is `MAKINGREST_ROOT`, or the nearest folder at or above the exe
 - To sign, set `MAKINGREST_SIGN_COMMAND` to a command with `%1` for the file. Sign the standalone DMA helper installer separately.
 - `scripts/test-packaging.ps1` runs at the end and fails the build if a Ghidra or JDK file is missing from the main installer, or if either installer holds RestDecomp. It needs 7-Zip.
 - [RestDecomp](../native/restdecomp/README.md) is unfinished and does not ship. `scripts/build-restdecomp.ps1` builds it into `target\restdecomp`, apart from the payload.
+- `scripts/build-function-ids.ps1` makes the databases with which Ghidra names the C++ runtime. Each takes minutes, so they are made at the same time and cached. The key covers Ghidra, the build script and the libraries, and `-Plan` shows it.
+- `scripts/expand-installer.ps1 -Out <dir>` unpacks the main installer and verifies its payload. Set `MAKINGREST_ROOT` to that folder to run the live tests against it. CI does this in jobs of their own, so a failed one can run again without another build.
+- `scripts/test-build-scripts.ps1` tests all this in seconds, without Ghidra.
 - The DMA agent must match the harness version. After an upgrade, copy the new one to the game PC.
 
 The main installer is about 445 MB, and the payload 1.45 GB on disk.
