@@ -164,7 +164,7 @@ function Find-7Zip {
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path $candidate)) { return $candidate }
     }
-    throw '7-Zip (7z.exe) is needed to unpack raw .xz payload archives'
+    throw '7-Zip (7z.exe) is needed to unpack .xz and .7z payload archives'
 }
 
 foreach ($prop in $pins.entries.PSObject.Properties) {
@@ -367,8 +367,18 @@ function Get-ArchiveLibraries($Pin) {
     $folder = Join-Path $Cache "libraries-$($Pin.sha256.Substring(0, 12))"
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $folder | Out-Null
-    & $sevenZip -xf $archive -C $folder @($names | ForEach-Object { '--include'; "*/$_" })
-    if ($LASTEXITCODE -ne 0) { throw "tar failed to extract $archive" }
+    # Not with the tar of Windows: that of Windows Server 2022 cannot read these on its own, and
+    # hangs with the xz it finds in the PATH.
+    $zip7 = Find-7Zip
+    $packed = $archive
+    if ($archive.EndsWith('.tar.xz')) {
+        & $zip7 x -y "-o$folder" $archive | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract $archive" }
+        $packed = Join-Path $folder ([IO.Path]::GetFileNameWithoutExtension($archive))
+    }
+    & $zip7 x -y -r "-o$folder" $packed @names | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7-Zip failed to extract $packed" }
+    if ($packed -ne $archive) { Remove-Item -Force $packed }
     foreach ($name in $names) {
         $library = @(Get-ChildItem $folder -Recurse -File | Where-Object { $_.Name -eq $name })
         if ($library.Count -ne 1) { throw "$($Pin.archive) has no $name" }
