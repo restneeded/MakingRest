@@ -6174,7 +6174,7 @@ test "movss and movsd through pointer parameters in a 32-bit x86 file, at fixed 
     assert image_c_x86(constant_x86(constants))?.trim() == stored.trim()
 }
 
-test "a float or double at an index from a pointer parameter in a 32-bit x86 file with another scale, a computed index or another type there is refused" {
+test "a float or double at an index from a pointer parameter in a 32-bit x86 file with another scale or another type there is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]
     let start = "8b4c2404 8b542408"
     let refused: Vec<(str, str)> = []
@@ -6187,8 +6187,6 @@ test "a float or double at an index from a pointer parameter in a 32-bit x86 fil
         // xorps xmm1, xmm1; movss or movsd of it, xmm1
         for store in ["f30f110c$float", "f20f110c$double"] { refused.push(("$start 0f57c9 $store c3", "a value used as a pointer at rva 0x100b")) }
     }
-    // add edx, [esp + 12]; movss xmm1, [ecx + edx*4]; ret
-    refused.push(("$start 0354240c f30f100c91 c3", "a value used as a pointer at rva 0x100c"))
     // mov eax, [ecx + 4]; movss xmm1, [ecx + edx*4]; ret, and the other way around
     refused.push(("$start 8b4104 f30f100c91 c3", "a pointer to two types at rva 0x100b"))
     refused.push(("$start f30f100c91 8b4104 c3", "a pointer to two types at rva 0x100d"))
@@ -6257,7 +6255,7 @@ test "a loop in a 32-bit x86 file reads and writes integers at its index from a 
     assert c_x86("8b4c2404 33c0 33d2 030491 890491 42 3b542408 7cf3 c3")?.trim() == c.trim()
 }
 
-test "an integer at an index from a pointer parameter in a 32-bit x86 file with another scale, a computed index, another type there or only half of it is refused" {
+test "an integer at an index from a pointer parameter in a 32-bit x86 file with another scale, another type there or only half of it is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]
     let start = "8b4c2404 8b542408"
     let refused: Vec<(str, str)> = []
@@ -6266,8 +6264,6 @@ test "an integer at an index from a pointer parameter in a 32-bit x86 file with 
     for access in ["0fbe0451", "0fbf0411", "0fbf0491", "8b0411", "8b0451", "df2c91", "c6045101", "66c704910100", "c7041101000000", "c7045101000000"] {
         refused.push(("$start $access c3", "a value used as a pointer at rva 0x1008"))
     }
-    // add edx, [esp + 12]; mov eax, [ecx + edx*4]; ret
-    refused.push(("$start 0354240c 8b0491 c3", "a value used as a pointer at rva 0x100c"))
     // movsx eax, byte ptr [ecx + edx]; movzx eax, byte ptr [ecx + edx]; ret
     refused.push(("$start 0fbe0411 0fb60411 c3", "a pointer to two types at rva 0x100c"))
     // mov eax, [ecx + edx*4]; movsx eax, word ptr [ecx + edx*2], or movss xmm1, [ecx + edx*4]; ret
@@ -6278,6 +6274,61 @@ test "an integer at an index from a pointer parameter in a 32-bit x86 file with 
     // mov eax, [ecx + edx*8]; mov ecx, [esp + 12]; mov [ecx], eax; xor eax, eax; ret
     refused.push(("$start 8b04d1 8b4c240c 8901 33c0 c3", "a part of a 64-bit number at rva 0x1013"))
     refused.push(("$start c744d10401000000 c3", "a part of a 64-bit number at rva 0x1010"))
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an index that 32-bit x86 code computes by adding and subtracting is the same sum in the C of an integer element" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    // movsx, movzx or mov eax, of the next element; mov of al, ax or eax to the one before
+    let rows: [(str, str); 5] = [
+        ("signed char", "0fbe441101 884411ff"), ("unsigned char", "0fb6441101 884411ff"),
+        ("short", "0fbf445102 66894451fe"), ("unsigned short", "0fb7445102 66894451fe"), ("int", "8b449104 894491fc"),
+    ]
+    // add edx, [esp + 12]; sub edx, [esp + 16], and mov eax, [esp + 12]; add eax, [esp + 16]; sub edx, eax
+    for (code, index) in [("0354240c 2b542410", "param_2 + param_3 - param_4"), ("8b44240c 03442410 2bd0", "param_2 - (param_3 + param_4)")] {
+        for r in rows {
+            assert c_x86("$start $code ${r.1} c3")?
+                == "int Max(${r.0}* param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n\n    var_1 = param_1[$index + 1];\n    param_1[$index - 1] = var_1;\n    return var_1;\n}\n"
+        }
+        // mov eax, [ecx + edx*8]; mov edx, [ecx + edx*8 + 4]; ret
+        assert c_x86("$start $code 8b04d1 8b54d104 c3")?
+            == "long long Max(long long* param_1, int param_2, int param_3, int param_4) {\n    long long var_1;\n\n    var_1 = param_1[$index];\n    return var_1;\n}\n"
+    }
+    // movsx eax, byte ptr [edx], which says that edx is the pointer; add ecx, [esp + 12]; mov byte ptr [ecx + edx], 1; ret
+    assert c_x86("$start 0fbe02 034c240c c6041101 c3")?
+        == "int Max(int param_1, signed char* param_2, int param_3) {\n    int var_1;\n\n    var_1 = *param_2;\n    param_2[param_1 + param_3] = 1;\n    return var_1;\n}\n"
+}
+
+test "a loop in a 32-bit x86 file reads and writes a float or double at an index that it computes by adding" {
+    // mov ecx, [esp + 4]; xor edx, edx; 0x1006: mov eax, edx; add eax, [esp + 12]; fld dword ptr [ecx + eax*4] or qword ptr [ecx + eax*8]; fchs;
+    // fstp of the one before; inc edx; cmp edx, [esp + 8]; jl 0x1006; xor eax, eax; ret
+    for (kind, load, store) in [("float", "d90481", "d95c81fc"), ("double", "dd04c1", "dd5cc1f8")] {
+        assert c_x86("8b4c2404 33d2 8bc2 0344240c $load d9e0 $store 42 3b542408 7cea 33c0 c3")?
+            == "int Max($kind* param_1, int param_2, int param_3) {\n    int var_1;\n    $kind var_2;\n\n    var_1 = 0;\n    do {\n        var_2 = param_1[var_1 + param_3];\n        param_1[var_1 + param_3 - 1] = -var_2;\n        var_1 = var_1 + 1;\n    } while (var_1 < param_2);\n    return 0;\n}\n"
+    }
+}
+
+test "an index that 32-bit x86 code computes with anything but adding and subtracting, or from the pointer, is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    let refused: Vec<(str, str)> = []
+    // mov eax, [ecx + edx*4]; movss xmm1, [ecx + edx*4], with movss [ecx], xmm1, since a load that nothing reads is not in the C; fld qword ptr [ecx + edx*8]
+    for access in ["8b0491", "f30f100c91 f30f1109", "dd04d1"] {
+        // imul edx, [esp + 12], also with inc edx; lea edx, [edx + edx*2]; shl edx, 1, also with add edx, [esp + 12]; and edx, [esp + 12]; not edx;
+        // add ecx, [esp + 12], which leaves no parameter in the base
+        for (code, at) in [("0faf54240c", "d"), ("0faf54240c 42", "e"), ("8d1452", "b"), ("d1e2", "a"), ("d1e2 0354240c", "e"), ("2354240c", "c"), ("f7d2", "a"), ("034c240c", "c")] {
+            refused.push(("$start $code $access c3", "a value used as a pointer at rva 0x100$at"))
+        }
+        // add edx, ecx
+        refused.push(("$start 03d1 $access c3", "a parameter that is a pointer and also a number at rva 0x100a"))
+    }
+    // add edx, [esp + 12]; mov eax, [ecx + edx*2], or movss xmm1, [ecx + edx*8]; ret
+    for access in ["8b0451", "f30f100cd1"] { refused.push(("$start 0354240c $access c3", "a value used as a pointer at rva 0x100c")) }
+    // add ecx, [esp + 12]; movsx eax, byte ptr [ecx + edx], where either can have the pointer; ret
+    refused.push(("$start 034c240c 0fbe0411 c3", "a value used as a pointer at rva 0x100c"))
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }

@@ -17,8 +17,8 @@
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
-/// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Anything
-/// else, such as an index that the code computes, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. The index can be a sum or
+/// difference that the code computes. Anything else, such as an index with a product or shift, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -116,6 +116,8 @@ priv struct Expr {
     bits: Option<(str, Held, Held)> = .None
     /// The quotient or remainder of `div` that this number is, as the `unsigned int` that C has before the cast to `int`.
     divided: Option<str> = .None
+    /// It is a sum or difference of 4 bytes of nothing but constants, numbers that are an `ATOM`, and others like it, so it can be an index.
+    sum: bool = false
 }
 
 /// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
@@ -446,6 +448,23 @@ priv fn Machine.c(m: Machine, held: Held, level: u64) -> str fails { BadImage } 
     }
 }
 
+/// Whether `held` is a number that can be an index: one the code did not compute here, or only by adding and subtracting such numbers.
+priv fn Machine.is_index(m: Machine, held: Held) -> bool {
+    match held {
+        .Number(_) => true,
+        .Value(k) => m.exprs[k].level == ATOM || m.exprs[k].sum,
+        _ => false,
+    }
+}
+
+/// The sum or difference of `x` and `y`, whose C is `text`.
+priv fn Machine.summed(mut m: Machine, move text: str, level: u64, x: Held, y: Held) -> Held fails { BadImage } {
+    let sum: bool = m.is_index(x) && m.is_index(y)
+    let held: Held = m.value(move text, level)?
+    if held is .Value(k) { m.exprs[k].sum = sum }
+    held
+}
+
 priv fn Machine.add(mut m: Machine, x: Held, y: Held) -> Held fails { BadImage } {
     if x is .Number(a) {
         if y is .Number(b) { return .Number((a + b) & LOW_32) }
@@ -456,15 +475,15 @@ priv fn Machine.add(mut m: Machine, x: Held, y: Held) -> Held fails { BadImage }
     if y is .Number(b) {
         if b == 0 { return x }
         let v: i64 = fit(b.to_i64(), 4)
-        if v < 0 && v != -0x8000_0000 { return m.value("${m.c(x, SUM)?} - ${-v}", SUM)? }
+        if v < 0 && v != -0x8000_0000 { return m.summed("${m.c(x, SUM)?} - ${-v}", SUM, x, y)? }
     }
-    m.value("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM)?
+    m.summed("${m.c(x, SUM)?} + ${m.c(y, PRODUCT)?}", SUM, x, y)?
 }
 
 priv fn Machine.subtract(mut m: Machine, x: Held, y: Held) -> Held fails { BadImage } {
     if y is .Number(b) { return m.add(x, .Number(0u64.wrapping_sub(b) & LOW_32))? }
-    if x == .Number(0) { return m.value("-${m.c(y, ATOM)?}", PRODUCT)? }
-    m.value("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM)?
+    if x == .Number(0) { return m.summed("-${m.c(y, ATOM)?}", PRODUCT, x, y)? }
+    m.summed("${m.c(x, SUM)?} - ${m.c(y, PRODUCT)?}", SUM, x, y)?
 }
 
 priv fn Machine.multiply(mut m: Machine, x: Held, y: Held) -> Held fails { BadImage } {
@@ -689,7 +708,7 @@ priv fn place_c(n: u64, offset: i64, kind: str) -> str {
 }
 
 /// The C of the number of `size` bytes, of the C type `kind` if that is known, that a memory operand names at an index from a pointer parameter, and that
-/// parameter. The index is a number the code did not compute here, times the size of one, and the operand can add a constant to it.
+/// parameter. The index is one that `is_index` allows, times the size of one, and the operand can add a constant to it.
 priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<(u64, str)> fails { BadImage } {
     if at.index == NO_REG || at.base == NO_REG || at.segment != 0 || at.base_size == 2 || at.scale != size { return .None }
     let index: Held = m.regs[at.index.to_u64()]
@@ -700,14 +719,11 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
         if other != NONE && (n == NONE || (m.pointees[n - 1].parts.len() == 0 && m.pointees[other - 1].parts.len() != 0)) {
             index = m.regs[at.base.to_u64()]
             n = other
+            // A computed number in the base can also have the pointer in it, so only a parameter that already was one is one here.
+            if index is .Value(k) { if m.exprs[k].level != ATOM && m.pointees[n - 1].parts.len() == 0 { return .None } }
         }
     }
-    if n == NONE { return .None }
-    match index {
-        .Number(_) => {},
-        .Value(k) => if m.exprs[k].level != ATOM { return .None },
-        _ => return .None,
-    }
+    if n == NONE || !m.is_index(index) { return .None }
     if m.pointees[n - 1].stride == 0 {
         m.pointees[n - 1].stride = size
         for k in 0..m.pointees[n - 1].parts.len() { m.agree(n, m.pointees[n - 1].parts[k].size, m.pointees[n - 1].parts[k].kind.clone())? }
@@ -2475,7 +2491,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
             // A sum with 0, or of two constants, is no new number, but `adc` needs one to find its low half again.
             if m.carries {
                 if held is .Number(_) { held = m.value(m.c(held, BITS)?, ATOM)? }
-                else if held is .Value(k) { if k < before { held = m.value(m.exprs[k].text.clone(), m.exprs[k].level)? } }
+                else if held is .Value(k) { if k < before { held = m.summed(m.exprs[k].text.clone(), m.exprs[k].level, held, .Number(0))? } }
             }
             m.write(i.a, held)?
             m.flags = result_flags(held)
