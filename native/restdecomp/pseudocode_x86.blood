@@ -5632,6 +5632,9 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         at += 4
     }
     let above: Vec<u64> = std.mem.take(mut m.list)
+    // Those of the loop around this one wait until this one was read.
+    let breaks: Vec<Cut> = std.mem.take(mut m.breaks)
+    let turns: Vec<(u64, bool)> = std.mem.take(mut m.turns)
     let (vars, calls, real): (u64, u64, u64) = (m.vars.len(), m.calls.len(), m.top)
     let changes: Vec<Change> = Vec.filled(before.len(), .Kept)
     // The same for the `xmm` registers.
@@ -5852,6 +5855,8 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             m.flags = .Other
         }
         m.meet_breaks(top, places, round, names)?
+        m.breaks = std.mem.take(mut breaks)
+        m.turns = std.mem.take(mut turns)
         return p.exit[head]
     }
     fail m.refuse("a loop that changes this much")
@@ -6840,8 +6845,10 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             m.rva = insns[g.blocks[b].last - 1].rva
             if !o.dominates(to, b) { fail m.refuse("a loop with two starts") }
             if latch[to] != NONE {
-                if !breaks || !o.dominates(latch[to], b) { fail m.refuse("a loop that goes back from two places") }
-                back[to].push(latch[to])
+                // All ways out of a loop in this one are one place.
+                let (one, two): (u64, u64) = (o.step_in(latch[to], to), o.step_in(b, to))
+                if !breaks || !o.dominates(one, two) { fail m.refuse("a loop that goes back from two places") }
+                if one != two { back[to].push(latch[to]) }
             }
             latch[to] = b
         }
@@ -6900,11 +6907,9 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             }
         }
         if nexts.len() + early.len() == 0 { continue }
-        for other in o.list {
-            if other != head && latch[other] != NONE && (o.in_loop(other, head) || o.in_loop(head, other)) { fail m.refuse("a `break` or `continue` in nested loops") }
-        }
         for turn in nexts {
             m.rva = insns[g.blocks[turn].last - 1].rva
+            if o.inner[turn] != head { fail m.refuse("a `continue` of a loop around its own") }
             if !(g.blocks[turn].end is .Branch) || g.succs[turn].len() != 2 { fail m.refuse("a `continue` without a comparison") }
             for to in g.succs[turn] { if !o.in_loop(to, head) { fail m.refuse("a `continue` that also leaves the loop") } }
             for k in g.blocks[turn].first..g.blocks[turn].last {
@@ -6915,11 +6920,14 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
         let to: u64 = exit[head]
         for b in early {
             m.rva = insns[g.blocks[b].last - 1].rva
+            if o.inner[b] != head { fail m.refuse("a `break` of a loop around its own") }
             for k in g.blocks[b].first..g.blocks[b].last {
                 if insns[k].flow is .Call { .. } | .CallIndirect { fail m.refuse("a `break` with a call before its comparison") }
             }
             broken[b] = head
             // The `break` leads there as the test does, so that it is no place where an `if` ends.
+            // One that goes back to the start of the loop around this one was not counted.
+            if o.rank[to] < o.rank[b] { continue }
             entries[to] -= 1
             if entries[to] == 1 {
                 let kept: Vec<u64> = []

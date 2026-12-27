@@ -34,6 +34,14 @@ pub fn Order.in_loop(o: Order, block: u64, head: u64) -> bool {
     false
 }
 
+/// `block`, which is in the loop of `head`, or the first block of the outermost loop inside that one that has it.
+pub fn Order.step_in(o: Order, block: u64, head: u64) -> u64 {
+    let at: u64 = o.inner[block]
+    if at == NONE || at == head { return block }
+    while o.outer[at] != NONE && o.outer[at] != head { at = o.outer[at] }
+    at
+}
+
 /// The loop that `block` and all loops around it are in at the outermost, as far as known.
 priv fn outermost(inner: [u64], outer: [u64], block: u64) -> u64 {
     let at: u64 = inner[block]
