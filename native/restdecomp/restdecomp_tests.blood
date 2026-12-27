@@ -4287,6 +4287,75 @@ test "indirect calls in a 32-bit x86 file of one entry of a table that do not ag
     }
 }
 
+test "indirect calls in a 32-bit x86 file of pointers from a table at a constant address with the index in ecx have a cast to their mixed signatures" {
+    // push ebp; mov ebp, esp; mov ecx, [ebp + 8]; push [ebp + 24]; sub esp, 8; fld qword ptr [ebp + 16]; fstp qword ptr [esp]; push [ebp + 12];
+    // mov eax, [ecx*4 + 0x10002380]; call eax; add esp, 16; mov ecx, [ebp + 8]; push eax; call [ecx*4 + 0x10002384]; add esp, 4; inc eax; pop ebp; ret
+    let c: str = """
+        int Max(int param_1, int param_2, double param_3, int param_4) {
+            int var_1;
+            int var_2;
+
+            var_1 = ((int*)0x10002380)[param_1];
+            int call_1 = (*(int (*)(int, double, int))var_1)(param_2, param_3, param_4);
+            var_2 = ((int*)0x10002384)[param_1];
+            int call_2 = (*(int (*)(int))var_2)(call_1);
+            return call_2 + 1;
+        }
+        """
+    let image = coded_x86("55 8bec 8b4d08 ff7518 83ec08 dd4510 dd1c24 ff750c 8b048d80230010 ffd0 83c410 8b4d08 50 ff148d84230010 83c404 40 5d c3")
+    put_words(mut image, 0x2380, [0x1000_1080, 0x1000_1090, 0x1000_10A0])
+    assert image_c_x86(image)?.trim() == c.trim()
+    let entry: str = "    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    int call_1 = "
+    // mov ecx, [esp + 4]; mov eax, [ecx*4 + 0x10002380]; mov ecx, [esp + 8]; call eax; inc eax; ret, where an argument takes the place of the index
+    assert image_c_x86(coded_x86("8b4c2404 8b048d80230010 8b4c2408 ffd0 40 c3"))?
+        == "int Max(int param_1, int param_2) {\n${entry}(*(int (__thiscall *)(int))var_1)(param_2);\n    return call_1 + 1;\n}\n"
+    // mov edx, [esp + 4]; mov eax, [edx*4 + 0x10002380]; mov ecx, [esp + 8]; mov edx, [esp + 12]; call eax; inc eax; ret
+    assert image_c_x86(coded_x86("8b542404 8b049580230010 8b4c2408 8b54240c ffd0 40 c3"))?
+        == "int Max(int param_1, int param_2, int param_3) {\n${entry}(*(int (__fastcall *)(int, int))var_1)(param_2, param_3);\n    return call_1 + 1;\n}\n"
+    // mov edx, [esp + 4]; mov ecx, [esp + 8]; mov edx, [edx*4 + 0x10002380]; call edx; inc eax; ret, where the pointer takes the place of the index
+    assert image_c_x86(coded_x86("8b542404 8b4c2408 8b149580230010 ffd2 40 c3"))?
+        == "int Max(int param_1, int param_2) {\n${entry}(*(int (__thiscall *)(int))var_1)(param_2);\n    return call_1 + 1;\n}\n"
+    // mov edx, [esp + 4]; mov ecx, [edx*4 + 0x10002380]; call ecx; inc eax; ret
+    assert image_c_x86(coded_x86("8b542404 8b0c9580230010 ffd1 40 c3"))?
+        == "int Max(int param_1) {\n${entry}(*(int (*)(void))var_1)();\n    return call_1 + 1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer from a table at a constant address with the index in edx and a double result has a cast to its type" {
+    // push ebp; mov ebp, esp; mov edx, [ebp + 8]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; mov eax, [edx*4 + 0x10002380]; call eax;
+    // add esp, 4; fadd qword ptr [ebp + 16]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b5508 51 d9450c d91c24 8b049580230010 ffd0 83c404 dc4510 5d c3"))?
+        == "double Max(int param_1, float param_2, double param_3) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    double call_1 = (*(double (*)(float))var_1)(param_2);\n    return call_1 + param_3;\n}\n"
+    // push ebp; mov ebp, esp; mov edx, [ebp + 8]; push [ebp + 12]; mov eax, [edx*4 + 0x10002380]; call eax; fadd qword ptr [ebp + 16]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 8b5508 ff750c 8b049580230010 ffd0 dc4510 5d c3"))?
+        == "double Max(int param_1, int param_2, double param_3) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    double call_1 = (*(double (__stdcall *)(int))var_1)(param_2);\n    return call_1 + param_3;\n}\n"
+    // mov edx, [esp + 4]; call [edx*4 + 0x10002380], or mov eax, [edx*4 + 0x10002380]; call eax; fadd qword ptr [esp + 8]; ret
+    for code in ["ff149580230010", "8b049580230010 ffd0"] {
+        assert image_c_x86(coded_x86("8b542404 $code dc442408 c3"))?
+            == "double Max(int param_1, double param_2) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    double call_1 = (*(double (*)(void))var_1)();\n    return call_1 + param_2;\n}\n"
+    }
+}
+
+test "indirect calls in a 32-bit x86 file of an entry of a table whose index in ecx or edx can be an argument are refused" {
+    let refused: [(str, str); 6] = [
+        // mov ecx, [esp + 4]; push [esp + 8]; mov eax, [ecx*4 + 0x10002380]; call eax; inc eax; ret, which is stdcall or thiscall
+        ("8b4c2404 ff742408 8b048d80230010 ffd0 40 c3", "0x100f"),
+        // The same with call [ecx*4 + 0x10002380]
+        ("8b4c2404 ff742408 ff148d80230010 40 c3", "0x1008"),
+        // mov edx, [esp + 4]; mov ecx, [esp + 8]; mov eax, [edx*4 + 0x10002380]; call eax; inc eax; ret, which is thiscall or fastcall
+        ("8b542404 8b4c2408 8b049580230010 ffd0 40 c3", "0x100f"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov eax, [ecx*4 + 0x10002380]; call eax; inc eax; ret, where edx is only of use to a fastcall one
+        ("8b4c2404 8b542408 8b048d80230010 ffd0 40 c3", "0x100f"),
+        // mov edx, [esp + 4]; mov eax, [edx*4 + 0x10002380]; mov edx, [esp + 4]; call eax; inc eax; ret, which sets edx again for the call
+        ("8b542404 8b049580230010 8b542404 ffd0 40 c3", "0x100f"),
+        // mov ecx, [esp + 4]; push [esp + 8]; mov eax, [ecx*4 + 0x10002380]; mov ecx, [esp + 8]; call eax; add esp, 4; inc eax; ret, which sets ecx again
+        ("8b4c2404 ff742408 8b048d80230010 8b4c2408 ffd0 83c404 40 c3", "0x1013"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: an indirect call of a loaded pointer that can have arguments at rva ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a function of mixed signature that only a pointer reaches is a direct call" {
     // push ebp; mov ebp, esp; mov eax, 0x10001080; push [ebp + 20]; push [ebp + 16]; push [ebp + 12]; push [ebp + 8]; call eax;
     // mov eax, 7; pop ebp; ret
