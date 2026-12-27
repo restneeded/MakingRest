@@ -270,6 +270,16 @@ priv struct Four {
     rva: u64
 }
 
+/// A read or write of 4 bytes at an index times 8 from a pointer.
+@derive(Copy, Eq)
+priv struct Indexed {
+    /// What the registers of the pointer and the index have.
+    base: Held
+    index: Held
+    offset: i64
+    rva: u64
+}
+
 /// What a parameter points to.
 priv struct Pointee {
     /// What is read or written there, or nothing when the parameter is no pointer.
@@ -495,6 +505,10 @@ priv struct Machine {
     split_loads: bool
     /// The C of the pointer, and the offset, of each integer of 8 bytes that `halves` says is there.
     whole_at: Vec<(str, i64)>
+    /// The reads and writes of 4 bytes at an index times 8.
+    indexed: Vec<Indexed>
+    /// The instructions of those that are half of an element that starts 4 bytes after a multiple of 8.
+    shifted: Vec<u64>
     /// Whether an `adc` or `sbb` can use the carry flag of the instruction being read.
     carries: bool
     /// The instruction being read.
@@ -1364,14 +1378,35 @@ priv fn Machine.half_fixed(mut m: Machine, at: Mem) -> Option<(u64, u64, bool)> 
     .Some((n, m.places.len() - 1, high))
 }
 
+/// The instructions in `indexed` that read or write half of an element that starts 4 bytes after a multiple of 8. Each other half at the same index from the
+/// same pointer has to be there too, which it cannot be both for these elements and for those that start at a multiple of 8.
+priv fn Machine.shifted_halves(m: Machine) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for one in m.indexed {
+        let whole: bool = true
+        for x in m.indexed {
+            if !m.same(x.base, one.base) || !m.same(x.index, one.index) { continue }
+            let other: i64 = if x.offset % 8 != 0 { x.offset + 4 } else { x.offset - 4 }
+            let there: bool = false
+            for y in m.indexed { if y.offset == other && m.same(y.base, one.base) && m.same(y.index, one.index) { there = true; break } }
+            if !there { whole = false; break }
+        }
+        if whole { out.push(one.rva) }
+    }
+    out
+}
+
 /// The integer of 8 bytes at an index that a memory operand of 4 bytes names half of: the parameter, its index in `places`, and whether that is the
-/// high half. The offset tells, since the elements of such an array start at a multiple of 8. Without an index it is what `half_fixed` gives.
+/// high half. The offset tells, since the elements of such an array start at a multiple of 8, or 4 bytes after one for those in `shifted`. Without an
+/// index it is what `half_fixed` gives.
 priv fn Machine.half_element(mut m: Machine, at: Mem, kind: str) -> Option<(u64, u64, bool)> fails { BadImage } {
     if at.index == NO_REG { return m.half_fixed(at)? }
-    if at.scale != 8 || at.size != 4 { return .None }
+    if at.scale != 8 || at.size != 4 || at.base == NO_REG { return .None }
     let offset: i64 = fit(at.disp, 4)
     if offset % 4 != 0 { return .None }
+    m.indexed.push(Indexed { base: m.regs[at.base.to_u64()], index: m.regs[at.index.to_u64()], offset, rva: m.rva })
     let high: bool = offset % 8 != 0
+    for rva in m.shifted { if rva == m.rva { high = offset % 8 == 0; break } }
     let whole: Mem = at
     if high { whole.disp = offset - 4 }
     let .Some((n, text)) = m.element(whole, 8, kind)? else { return .None }
@@ -5874,7 +5909,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
-        returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], carries: false, rva
+        returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], indexed: [], shifted: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
@@ -5903,10 +5938,13 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let halves: Vec<Halves> = []
     let split_loads: bool = false
     let whole_reason: str = ""
+    // Only all the halves at an index tell where the elements start, so it starts again with those that do not start at a multiple of 8.
+    let shifted: Vec<u64> = []
     while true {
         let m: Machine = machine_at(span.start, depth)
         m.in_registers = in_registers
         m.split_loads = split_loads
+        m.shifted = shifted.clone()
         for h in halves {
             m.halves.push(Halves { low: h.low, high: h.high, n: h.n, offset: h.offset })
             // A write can be before the loads.
@@ -5929,6 +5967,13 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
         let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, mut seen, depth) catch {
             BadImage { reason: why } => {
+                let moved: bool = false
+                for rva in m.shifted_halves() {
+                    let known: bool = false
+                    for old in shifted { if old == rva { known = true } }
+                    if !known { shifted.push(rva); moved = true }
+                }
+                if moved { continue }
                 if !split_loads {
                     let more: bool = false
                     for h in m.found {

@@ -9215,6 +9215,81 @@ test "an integer at an index from a pointer parameter in a 32-bit x86 file with 
     }
 }
 
+test "a signed 64-bit integer that a 32-bit x86 file loads by its halves at an index and an offset from a pointer is one variable in arithmetic" {
+    let c: str = """
+        long long Max(long long* param_1, int param_2, long long param_3) {
+            long long var_1;
+
+            var_1 = @;
+            return var_1 # param_3;
+        }
+        """
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    // The low and the high half at [ecx + edx*8] and 4, 4 and 8, 12 and 16, and -4 and 0
+    for (low, high, place) in [
+        ("44d100", "54d104", "param_1[param_2]"), ("44d104", "54d108", "((long long*)((char*)param_1 + 4))[param_2]"),
+        ("44d10c", "54d110", "((long long*)((char*)param_1 + 12))[param_2]"), ("44d1fc", "54d100", "((long long*)((char*)param_1 - 4))[param_2]"),
+    ] {
+        // mov eax, low; mov edx, high; add eax, [esp + 12]; adc edx, [esp + 16], or sub and sbb; ret
+        for (code, sign) in [("0344240c 13542410", "+"), ("2b44240c 1b542410", "-")] {
+            assert image_c_x86(constant_x86("$start 8b$low 8b$high $code c3"))?.trim() == std.text.replace(std.text.replace(c, "@", place), "#", sign).trim()
+        }
+    }
+    // mov ecx, [esp + 4]; mov edx, 3; mov eax, [ecx + edx*8 + 4]; mov edx, [ecx + edx*8 + 8]; ret
+    assert c_x86("8b4c2404 ba03000000 8b44d104 8b54d108 c3")?
+        == "long long Max(long long* param_1) {\n    long long var_1;\n\n    var_1 = ((long long*)((char*)param_1 + 4))[3];\n    return var_1;\n}\n"
+    // The halves at 4 and 8; cmp edx, [esp + 16]; ja or jg else; jb or jl then; cmp eax, [esp + 12]; jae else; then: mov eax, 1; ret; else: mov eax, 2; ret
+    for (more, less, check) in [("77", "72", "(unsigned long long)var_1 < (unsigned long long)param_3"), ("7f", "7c", "var_1 < param_3")] {
+        assert c_x86("$start 8b44d104 8b54d108 3b542410 ${more}0e ${less}06 3b44240c 7306 b801000000 c3 b802000000 c3")?
+            == "int Max(long long* param_1, int param_2, long long param_3) {\n    long long var_1;\n\n    var_1 = ((long long*)((char*)param_1 + 4))[param_2];\n    if ($check) {\n        return 1;\n    }\n    return 2;\n}\n"
+    }
+}
+
+test "an unsigned 64-bit integer that a 32-bit x86 file stores by its halves at a computed index from a computed pointer is one store" {
+    // push esi; mov ecx, [esp + 8]; add ecx, [esp + 16]; mov esi, [esp + 12]; add esi, [esp + 20]
+    let start = "56 8b4c2408 034c2410 8b74240c 03742414"
+    for (low, high, place) in [
+        ("44f100", "54f104", "((long long*)((char*)param_1 + param_3))[param_2 + param_4]"),
+        ("44f104", "54f108", "((long long*)((char*)param_1 + param_3 + 4))[param_2 + param_4]"),
+    ] {
+        // mov eax, low; mov edx, high; shrd eax, edx, 5; shr edx, 5; mov low, eax; mov high, edx; xor eax, eax; pop esi; ret
+        assert image_c_x86(constant_x86("$start 8b$low 8b$high 0facd005 c1ea05 89$low 89$high 33c0 5e c3"))?
+            == "int Max(long long* param_1, int param_2, int param_3, int param_4) {\n    long long var_1;\n\n    var_1 = $place;\n    $place = (unsigned long long)var_1 >> 5;\n    return 0;\n}\n"
+        // mov eax, [esp + 24]; mul dword ptr [esp + 28]; mov high, edx; mov low, eax; xor eax, eax; pop esi; ret
+        assert image_c_x86(constant_x86("$start 8b442418 f764241c 89$high 89$low 33c0 5e c3"))?
+            == "int Max(unsigned long long* param_1, int param_2, int param_3, int param_4, int param_5, int param_6) {\n    $place = (unsigned long long)(unsigned int)param_5 * (unsigned int)param_6;\n    return 0;\n}\n"
+    }
+}
+
+test "a part of a 64-bit integer at an index in a 32-bit x86 file, one with another scale or another type there is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    // add eax, [esp + 12]; adc edx, [esp + 16]
+    let sum = "0344240c 13542410"
+    let refused: [(str, str); 8] = [
+        // mov eax, [ecx + edx*8 + 4], without the other half; ret
+        ("$start 8b44d104 c3", "a return of half of a 64-bit result with something else in edx at rva 0x100c"),
+        // mov eax, [ecx + edx*8 + 4]; mov edx, [ecx + edx*8 + 12], with a gap, and the sum
+        ("$start 8b44d104 8b54d10c $sum c3", "`adc` of something else than the high half of a 64-bit number at rva 0x1014"),
+        // mov eax, [ecx + edx*8 + 8]; mov edx, [ecx + edx*8 + 4], the other way around
+        ("$start 8b44d108 8b54d104 $sum c3", "`adc` of something else than the high half of a 64-bit number at rva 0x1014"),
+        // mov eax, [ecx + edx*8 + 4]; mov edx, [ecx + edx*8 + 8]; the sum; mov edx, [esp + 8]; mov [ecx + edx*8 + 4], eax; xor eax, eax; ret, which stores the low half
+        ("$start 8b44d104 8b54d108 $sum 8b542408 8944d104 33c0 c3", "a part of a 64-bit number at rva 0x1022"),
+        // mov eax, [ecx + edx*4]; mov edx, [ecx + edx*4 + 4], and the sum
+        ("$start 8b0491 8b549104 $sum c3", "`adc` of something else than the high half of a 64-bit number at rva 0x1013"),
+        // mov eax, [ecx + edx*2]; mov edx, [ecx + edx*2 + 4], and the sum
+        ("$start 8b0451 8b545104 $sum c3", "a value used as a pointer at rva 0x1008"),
+        // movsx eax, word ptr [ecx]; mov eax, [ecx + edx*8 + 4]; mov edx, [ecx + edx*8 + 8]; ret
+        ("$start 0fbf01 8b44d104 8b54d108 c3", "a pointer to two types at rva 0x100b"),
+        // fld qword ptr [ecx + edx*8 + 4]; fstp st(0); mov eax, [ecx + edx*8 + 4]; mov edx, [ecx + edx*8 + 8]; ret
+        ("$start dd44d104 ddd8 8b44d104 8b54d108 c3", "a pointer to two types at rva 0x100e"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "an index that 32-bit x86 code computes by adding and subtracting is the same sum in the C of an integer element" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]
     let start = "8b4c2404 8b542408"
