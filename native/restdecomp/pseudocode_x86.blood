@@ -18,7 +18,7 @@
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. The index can be one that
-/// the code computes with sums, differences, products of 4 bytes, shifts, `and`, `or` and `xor`. Anything else, such as an index with a quotient or `not`, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -116,7 +116,7 @@ priv struct Expr {
     bits: Option<(str, Held, Held)> = .None
     /// The quotient or remainder of `div` that this number is, as the `unsigned int` that C has before the cast to `int`.
     divided: Option<str> = .None
-    /// It is a sum, difference, product, shift or bitwise operation of 4 bytes of nothing but constants, numbers that are an `ATOM`, and others like it, so it can be an index.
+    /// It is a sum, difference, product, quotient, remainder, shift or bitwise operation of 4 bytes of nothing but constants, numbers that are an `ATOM`, and others like it, so it can be an index.
     index: bool = false
 }
 
@@ -448,7 +448,7 @@ priv fn Machine.c(m: Machine, held: Held, level: u64) -> str fails { BadImage } 
     }
 }
 
-/// Whether `held` is a number that can be an index: one the code did not compute here, or only by adding, subtracting, multiplying, shifting
+/// Whether `held` is a number that can be an index: one the code did not compute here, or only by adding, subtracting, multiplying, dividing, shifting
 /// and bitwise operations on such numbers. One that turned out to be half of a number of 8 bytes is none.
 priv fn Machine.is_index(m: Machine, held: Held) -> bool {
     match held {
@@ -515,7 +515,11 @@ priv fn Machine.divide(mut m: Machine, x: Held, y: Held) -> (Held, Held) fails {
         if x is .Number(a) { return (.Number(a / b), .Number(a % b)) }
     }
     let (first, second): (str, str) = (m.unsigned(x)?, m.unsigned(y)?)
-    (m.divided("$first / $second")?, m.divided("$first % $second")?)
+    let index: bool = m.is_index(x) && m.is_index(y)
+    let (quotient, rest): (Held, Held) = (m.divided("$first / $second")?, m.divided("$first % $second")?)
+    if quotient is .Value(k) { m.exprs[k].index = index }
+    if rest is .Value(k) { m.exprs[k].index = index }
+    (quotient, rest)
 }
 
 /// What `cdq` leaves in `edx` for `x` in `eax`.
@@ -545,7 +549,7 @@ priv fn Machine.divide_signed(mut m: Machine, x: Held, y: Held) -> (Held, Held) 
         }
     }
     let (first, second): (str, str) = (m.c(x, PRODUCT)?, m.c(y, ATOM)?)
-    (m.value("$first / $second", PRODUCT)?, m.value("$first % $second", PRODUCT)?)
+    (m.computed("$first / $second", PRODUCT, x, y)?, m.computed("$first % $second", PRODUCT, x, y)?)
 }
 
 /// The quotient and the remainder that `div`, or the `signed` one that `idiv`, makes of the number of 8 bytes whose halves are `low` and `high`, and `y`.
@@ -2558,7 +2562,7 @@ priv fn Machine.step(mut m: Machine, image: view Image, i: Insn) fails { BadImag
         },
         "not" => {
             let x: Held = m.read(i.a)?
-            let held: Held = if x is .Number(n) { .Number(n ^ LOW_32) } else { m.value("~${m.c(x, ATOM)?}", PRODUCT)? }
+            let held: Held = if x is .Number(n) { .Number(n ^ LOW_32) } else { m.computed("~${m.c(x, ATOM)?}", PRODUCT, x, x)? }
             m.write(i.a, held)?
         },
         "shl" | "shr" | "sar" => {

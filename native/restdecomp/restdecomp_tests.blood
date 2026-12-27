@@ -6346,15 +6346,69 @@ test "a loop in a 32-bit x86 file reads and writes a float or double at an index
     }
 }
 
+test "an index that 32-bit x86 code computes with a quotient, a remainder or not is the same expression in the C of an integer element" {
+    // mov ecx, [esp + 4]; mov eax, [esp + 8]
+    let start = "8b4c2404 8b442408"
+    // movsx, movzx or mov eax, of the next element; mov of al, ax or eax to the one before
+    let rows: [(str, str); 5] = [
+        ("signed char", "0fbe441101 884411ff"), ("unsigned char", "0fb6441101 884411ff"),
+        ("short", "0fbf445102 66894451fe"), ("unsigned short", "0fb7445102 66894451fe"), ("int", "8b449104 894491fc"),
+    ]
+    // xor edx, edx; div dword ptr [esp + 12], or cdq; idiv dword ptr [esp + 12], each also with mov edx, eax for the quotient, and idiv with not edx;
+    // not eax; cdq; idiv dword ptr [esp + 12]; mov edx, eax; imul edx, [esp + 12]
+    for (code, index) in [
+        ("33d2 f774240c 8bd0", "(int)((unsigned int)param_2 / (unsigned int)param_3)"), ("33d2 f774240c", "(int)((unsigned int)param_2 % (unsigned int)param_3)"),
+        ("99 f77c240c 8bd0", "param_2 / param_3"), ("99 f77c240c", "param_2 % param_3"), ("99 f77c240c f7d2", "~(param_2 % param_3)"),
+        ("f7d0 99 f77c240c 8bd0 0faf54240c", "~param_2 / param_3 * param_3"),
+    ] {
+        for r in rows {
+            assert c_x86("$start $code ${r.1} c3")?
+                == "int Max(${r.0}* param_1, int param_2, int param_3) {\n    int var_1;\n\n    var_1 = param_1[$index + 1];\n    param_1[$index - 1] = var_1;\n    return var_1;\n}\n"
+        }
+        // mov eax, [ecx + edx*8]; mov edx, [ecx + edx*8 + 4]; ret
+        assert c_x86("$start $code 8b04d1 8b54d104 c3")?
+            == "long long Max(long long* param_1, int param_2, int param_3) {\n    long long var_1;\n\n    var_1 = param_1[$index];\n    return var_1;\n}\n"
+    }
+}
+
+test "a float or double at an index that 32-bit x86 code computes with a quotient, a remainder or not is an element" {
+    // mov ecx, [esp + 4]; mov eax, [esp + 8]
+    let start = "8b4c2404 8b442408"
+    // fld of the element; fchs; fstp of the one before, and the same with movss or movsd of xmm1 without the fchs
+    let rows: [(str, str, str); 4] = [
+        ("float", "d90491 d9e0 d95c91fc", "-"), ("double", "dd04d1 d9e0 dd5cd1f8", "-"),
+        ("float", "f30f100c91 f30f114c91fc", ""), ("double", "f20f100cd1 f20f114cd1f8", ""),
+    ]
+    // xor edx, edx; div dword ptr [esp + 12]; mov edx, eax, or cdq; idiv dword ptr [esp + 12], also with not edx
+    for (code, index) in [
+        ("33d2 f774240c 8bd0", "(int)((unsigned int)param_2 / (unsigned int)param_3)"), ("99 f77c240c", "param_2 % param_3"), ("99 f77c240c f7d2", "~(param_2 % param_3)"),
+    ] {
+        for r in rows {
+            // xor eax, eax; ret
+            assert c_x86("$start $code ${r.1} 33c0 c3")?
+                == "int Max(${r.0}* param_1, int param_2, int param_3) {\n    ${r.0} var_1;\n\n    var_1 = param_1[$index];\n    param_1[$index - 1] = ${r.2}var_1;\n    return 0;\n}\n"
+        }
+    }
+}
+
 test "an index that 32-bit x86 code computes with any other operation, or from the pointer, is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]
     let start = "8b4c2404 8b542408"
     let refused: Vec<(str, str)> = []
-    // mov eax, [ecx + edx*4]; movss xmm1, [ecx + edx*4], with movss [ecx], xmm1, since a load that nothing reads is not in the C; fld qword ptr [ecx + edx*8]
-    for access in ["8b0491", "f30f100c91 f30f1109", "dd04d1"] {
-        // not edx, also with imul edx, [esp + 12]; add ecx, [esp + 12] or imul ecx, [esp + 12], which leave no parameter in the base
-        for (code, at) in [("f7d2", "a"), ("f7d2 0faf54240c", "f"), ("034c240c", "c"), ("0faf4c240c", "d")] {
-            refused.push(("$start $code $access c3", "a value used as a pointer at rva 0x100$at"))
+    // mov eax, [ecx + edx*4]; movss xmm1, [ecx + edx*4], with movss [ecx], xmm1, since a load that nothing reads is not in the C; fld qword ptr [ecx + edx*8]; fstp qword ptr [ecx]
+    for access in ["8b0491", "f30f100c91 f30f1109", "dd04d1 dd19"] {
+        // add ecx, [esp + 12]; imul ecx, [esp + 12]; not ecx, which leave no parameter in the base; mov eax, [esp + 8]; mov edx, [esp + 12];
+        // div or idiv dword ptr [esp + 16], which divides a number of 8 bytes
+        for (code, at) in [("034c240c", "0c"), ("0faf4c240c", "0d"), ("f7d1", "0a"), ("8b442408 8b54240c f7742410", "14"), ("8b442408 8b54240c f77c2410", "14")] {
+            refused.push(("$start $code $access c3", "a value used as a pointer at rva 0x10$at"))
+        }
+        // mov edx, ecx; not edx; mov eax, ecx with xor edx, edx; div dword ptr [esp + 12], or cdq; idiv dword ptr [esp + 12], each also with mov edx, eax;
+        // mov eax, edx with xor edx, edx; div ecx, or cdq; idiv ecx
+        for (code, at) in [
+            ("8bd1 f7d2", "0c"), ("8bc1 33d2 f774240c", "10"), ("8bc1 33d2 f774240c 8bd0", "12"), ("8bc1 99 f77c240c", "0f"), ("8bc1 99 f77c240c 8bd0", "11"),
+            ("8bc2 33d2 f7f1", "0e"), ("8bc2 99 f7f9", "0d"),
+        ] {
+            refused.push(("$start $code $access c3", "a parameter that is a pointer and also a number at rva 0x10$at"))
         }
         // add edx, ecx, also with shl edx, 1; imul, and, or and xor edx, ecx; mov edx, ecx with sar or shr edx, 2
         for (code, at) in [("03d1", "a"), ("03d1 d1e2", "c"), ("0fafd1", "b"), ("23d1", "a"), ("0bd1", "a"), ("33d1", "a"), ("8bd1 c1fa02", "d"), ("8bd1 c1ea02", "d")] {
