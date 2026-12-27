@@ -21,6 +21,7 @@
 //! `Embedder` is an optional retrieval term. Nothing implements it, so it is off.
 
 mod attempts;
+mod brief_cache;
 mod briefing;
 mod candidates;
 mod canonical;

@@ -17,4 +17,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 makingrest-wbcore.workspace = true
+# `trace` counts the statements a cached brief saves.
+rusqlite = { workspace = true, features = ["trace"] }
 tempfile.workspace = true

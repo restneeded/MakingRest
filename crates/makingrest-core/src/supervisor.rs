@@ -49,6 +49,7 @@ use crate::parallel::{
     self, COLLECT_TOOL, ExecutorLaunch, Follower, Job, JobExecutor, Launcher, MAX_PARALLEL,
     PARALLEL_TOOL, STATUS_TOOL,
 };
+use crate::prompt_memo::{self, ScreenInput, Stable, StableInputs};
 use crate::replay::{
     GAME_BRIEF_AGAIN, drop_game_briefs, is_game_brief, png_data_url, replay, unanswered_calls,
 };
@@ -754,8 +755,11 @@ fn profile_key(profile: &makingrest_wbcore::ToolProfile) -> String {
 
 /// The profile at the start of a new or pre-profile run: the stored profile when present,
 /// else a fallback resolved from the workbench mode and menu settings.
-fn initial_profile(settings: &SupervisorSettings) -> Option<makingrest_wbcore::ToolProfile> {
-    let wb = settings.workbench.as_ref()?;
+fn initial_profile(
+    workbench: Option<&makingrest_wbcore::WorkbenchSettings>,
+    allow_control: bool,
+) -> Option<makingrest_wbcore::ToolProfile> {
+    let wb = workbench?;
     if let Some(profile) = &wb.profile {
         return Some(profile.clone());
     }
@@ -768,10 +772,7 @@ fn initial_profile(settings: &SupervisorSettings) -> Option<makingrest_wbcore::T
             target_kind: None,
             menu_template: wb.menu_template.is_some(),
             visual_goal: false,
-            allow_control: settings
-                .desktop
-                .as_ref()
-                .is_some_and(|d| d.scope.allow_control),
+            allow_control,
         },
     ))
 }
@@ -854,6 +855,64 @@ fn system_prompt(workdir: &Path, planner: bool) -> String {
         workdir.display(),
         std::env::consts::OS,
     )
+}
+
+/// Builds the part of the system prompt that stays the same for a whole run, and the
+/// profile a fresh run starts with. It reads nothing but `inputs`, which `prompt_memo`
+/// keys the result on, and facts that hold for the whole process, such as the shell.
+fn stable_prompt(inputs: &StableInputs) -> Stable {
+    #[cfg(test)]
+    tests::STABLE_BUILDS.with(|n| n.set(n.get() + 1));
+    let planner = inputs.planner;
+    let mut prompt = system_prompt(Path::new(&inputs.workdir), planner);
+    if let Some(dir) = &inputs.game_dir {
+        prompt.push_str(&format!(
+            "\nGame files directory: {}. Every planner and executor may read this folder and its files, but never write there. Use this exact path for game binaries and related files; do not search other drives or folders for the game.\n",
+            Path::new(dir).display()
+        ));
+    }
+    // Cheat workflow comes before the longer delegation and analysis instructions so the
+    // planner sees the goal, exact helper commands, and build/launch/verify order first.
+    if let Some(workbench) = &inputs.workbench {
+        let guidance = makingrest_wbcore::prompt(workbench);
+        if !guidance.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&guidance);
+            if planner {
+                prompt.push_str("\n- As planner, use `workbench` and `re_*` for read-only inspection yourself. Delegate session init, signature creation, builds, launches, memory writes, and other changes to an executor.\n");
+            }
+        }
+    }
+    prompt.push_str("\n\n");
+    match &inputs.screen {
+        ScreenInput::Planner {
+            control,
+            side_by_side,
+        } => {
+            prompt.push_str(&delegate::planner_prompt(*control, *side_by_side));
+            if *side_by_side {
+                prompt.push_str("\n\n");
+                prompt.push_str(&parallel::background_prompt());
+            }
+        }
+        ScreenInput::Desktop(text) => prompt.push_str(text),
+        ScreenInput::None => prompt.push_str(crate::desktop::NO_SCREEN_PROMPT),
+    }
+    if inputs.asks_planner {
+        prompt.push_str("\n\n");
+        prompt.push_str(&delegate::executor_prompt());
+    }
+    if inputs.marks_plan {
+        prompt.push_str("\n\n");
+        prompt.push_str(&delegate::mark_prompt());
+    }
+    // Binary analysis is always on; its guidance stays byte-stable for the run.
+    prompt.push_str("\n\n");
+    prompt.push_str(&crate::re_profile::prompt(planner, inputs.parallel));
+    Stable {
+        text: prompt.into(),
+        profile: initial_profile(inputs.workbench.as_ref(), inputs.profile_control),
+    }
 }
 
 /// Added to the report of an executor run the person stopped on its own.
@@ -2559,27 +2618,8 @@ impl<'a> Supervisor<'a> {
             }
         }
         specs.extend(runtime_specs(!contract.criteria.is_empty()));
-        let mut prompt = system_prompt(&services.ctx.workdir, planner);
-        if let Some(dir) = &settings.game_dir {
-            prompt.push_str(&format!(
-                "\nGame files directory: {}. Every planner and executor may read this folder and its files, but never write there. Use this exact path for game binaries and related files; do not search other drives or folders for the game.\n",
-                dir.display()
-            ));
-        }
-        // Cheat workflow comes before the longer delegation and analysis instructions so the
-        // planner sees the goal, exact helper commands, and build/launch/verify order first.
-        if let Some(workbench) = &settings.workbench {
-            let guidance = makingrest_wbcore::prompt(workbench);
-            if !guidance.is_empty() {
-                prompt.push_str("\n\n");
-                prompt.push_str(&guidance);
-                if planner {
-                    prompt.push_str("\n- As planner, use `workbench` and `re_*` for read-only inspection yourself. Delegate session init, signature creation, builds, launches, memory writes, and other changes to an executor.\n");
-                }
-            }
-        }
         let parallel = specs.iter().any(|s| s.name == parallel::PARALLEL_TOOL);
-        if planner {
+        let screen = if planner {
             // The planner hands desktop work to the executor, so it gets no desktop tools.
             specs.extend(delegate::planner_specs());
             // Side by side work gives each executor a copy of the repository, since file
@@ -2588,44 +2628,56 @@ impl<'a> Supervisor<'a> {
             // The screen is not shared: side by side executors run without the mouse and
             // keyboard, and desktop work goes through delegate.
             let side_by_side = services.launcher.is_some();
-            prompt.push_str("\n\n");
-            prompt.push_str(&delegate::planner_prompt(
-                services
+            if side_by_side {
+                specs.push(parallel::spec());
+                parallel::offer_background(&mut specs);
+            }
+            ScreenInput::Planner {
+                control: services
                     .desktop
                     .as_deref()
                     .map(DesktopSession::allow_control),
                 side_by_side,
-            ));
-            if side_by_side {
-                specs.push(parallel::spec());
-                parallel::offer_background(&mut specs);
-                prompt.push_str("\n\n");
-                prompt.push_str(&parallel::background_prompt());
             }
         } else if let Some(desktop) = services.desktop.as_deref() {
             specs.extend(desktop.specs());
-            prompt.push_str("\n\n");
-            prompt.push_str(&desktop.prompt());
+            ScreenInput::Desktop(desktop.prompt())
         } else {
-            prompt.push_str("\n\n");
-            prompt.push_str(crate::desktop::NO_SCREEN_PROMPT);
-        }
-        if services.planner.is_some() {
+            ScreenInput::None
+        };
+        let asks_planner = services.planner.is_some();
+        if asks_planner {
             specs.extend(delegate::executor_specs());
-            prompt.push_str("\n\n");
-            prompt.push_str(&delegate::executor_prompt());
         }
         // Marking is for a task that came with a plan. Offered without one, models called
         // it anyway and were told there was nothing to mark.
-        if settings.executor_of.is_some() && contract.goal.contains(delegate::PLAN_MARKER) {
+        let marks_plan =
+            settings.executor_of.is_some() && contract.goal.contains(delegate::PLAN_MARKER);
+        if marks_plan {
             specs.push(delegate::mark_spec());
-            prompt.push_str("\n\n");
-            prompt.push_str(&delegate::mark_prompt());
         }
-        // Binary analysis is always on; its guidance stays byte-stable for the run.
-        prompt.push_str("\n\n");
-        prompt.push_str(&crate::re_profile::prompt(planner, parallel));
-        let base_prompt = prompt.clone();
+        let stable = prompt_memo::stable(
+            StableInputs {
+                workdir: prompt_memo::spelled(&services.ctx.workdir),
+                planner,
+                game_dir: settings.game_dir.as_deref().map(prompt_memo::spelled),
+                workbench: settings
+                    .workbench
+                    .as_ref()
+                    .map(prompt_memo::workbench_inputs),
+                profile_control: settings
+                    .desktop
+                    .as_ref()
+                    .is_some_and(|d| d.scope.allow_control),
+                screen,
+                parallel,
+                asks_planner,
+                marks_plan,
+            },
+            stable_prompt,
+        );
+        let base_prompt = stable.text.to_string();
+        let mut prompt = base_prompt.clone();
         let scope = Scope::Project(
             settings
                 .project_id
@@ -2641,16 +2693,13 @@ impl<'a> Supervisor<'a> {
             state.game_brief = None;
             state.game_brief_key = None;
         }
-        // A selected game preloads its profile and current target before the first call.
-        if !game_disabled
-            && state.game_id.is_none()
-            && let Some(gid) = settings.game_id.as_deref()
-            && let Ok(Some(game)) = services.memory.game_profile(gid)
-        {
-            state.game_id = Some(game.id.clone());
-            state.game_name = Some(game.name);
-        }
-        if let Some(gid) = state.game_id.clone()
+        // A selected game preloads its profile and current target before the first call. A
+        // resumed run goes by the game its state carries.
+        let game_id = state
+            .game_id
+            .clone()
+            .or_else(|| settings.game_id.clone().filter(|_| !game_disabled));
+        if let Some(gid) = game_id
             && let Ok(Some(game)) = services.memory.game_profile(&gid)
         {
             state.game_id = Some(game.id.clone());
@@ -2705,7 +2754,7 @@ impl<'a> Supervisor<'a> {
         // Seed the tool profile from the stored workbench settings when this is a fresh
         // or pre-profile run; a resumed run keeps the profile its state already carries.
         if state.tool_profile.is_none() {
-            if let Some(profile) = initial_profile(&settings) {
+            if let Some(profile) = stable.profile {
                 state.tool_profile_key = Some(profile_key(&profile));
                 state.tool_profile = Some(profile);
             }
@@ -3448,8 +3497,8 @@ impl<'a> Supervisor<'a> {
         if self.state.game_brief_key.as_deref() == Some(key.as_str()) {
             return Ok(None);
         }
-        let brief = match self.render_game_brief(&game_id, budget) {
-            Ok(brief) => brief,
+        let full = match self.render_game_brief(&game_id, GAME_BRIEF_TOKENS) {
+            Ok(full) => full,
             Err(error) => {
                 // Such as a corrupt binary.db. Remembered, so it is reported once.
                 self.state.game_brief_key = Some(key);
@@ -3457,13 +3506,16 @@ impl<'a> Supervisor<'a> {
                 return Ok(None);
             }
         };
-        let full = if budget == GAME_BRIEF_TOKENS {
-            brief.text.clone()
+        let full_text = full.text.clone();
+        // Each render reads the whole game from both databases, so the full brief is only
+        // rendered again, shorter, when it does not fit.
+        let brief = if full.tokens <= budget {
+            full
         } else {
-            self.render_game_brief(&game_id, GAME_BRIEF_TOKENS)?.text
+            self.render_game_brief(&game_id, budget)?
         };
         self.log_game_brief(&brief)?;
-        self.state.game_brief = Some(full);
+        self.state.game_brief = Some(full_text);
         self.state.game_brief_key = Some(key);
         if !brief.text.is_empty() {
             self.pending_notes.push(brief.text.clone());
@@ -3480,6 +3532,8 @@ impl<'a> Supervisor<'a> {
 
     /// The game brief as the store has it now.
     fn render_game_brief(&self, game_id: &str, budget: usize) -> Result<GameBrief, MemoryError> {
+        #[cfg(test)]
+        tests::BRIEF_RENDERS.with(|n| n.set(n.get() + 1));
         let memory = TargetMemory::new(&*self.memory, self.binary_db_path().as_deref());
         memory.game_brief(
             game_id,
@@ -10556,7 +10610,463 @@ mod tests {
     use super::*;
     use crate::eventlog::InMemoryEventLog;
     use makingrest_models::{FakeModel, FakeStep};
+    use std::cell::Cell;
     use std::path::PathBuf;
+
+    thread_local! {
+        /// How often this test's thread built the stable prompt text.
+        pub(super) static STABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
+        /// How often it read a game and rendered its brief.
+        pub(super) static BRIEF_RENDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// What `f` returns, and how much it added to `counter`.
+    fn counted<T>(
+        counter: &'static std::thread::LocalKey<Cell<usize>>,
+        f: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        let before = counter.get();
+        let out = f();
+        (out, counter.get() - before)
+    }
+
+    /// The choices of a run that is only constructed, never started.
+    struct Setup {
+        workdir: PathBuf,
+        goal: String,
+        settings: SupervisorSettings,
+        planner: bool,
+        launcher: bool,
+        asks_planner: bool,
+        desktop: Option<DesktopSession>,
+    }
+
+    impl Setup {
+        fn new(workdir: &Path) -> Self {
+            Self {
+                workdir: workdir.to_path_buf(),
+                goal: "say hello".into(),
+                settings: settings(),
+                planner: false,
+                launcher: false,
+                asks_planner: false,
+                desktop: None,
+            }
+        }
+
+        /// Constructs the run on `h`'s stores and hands it to `f`.
+        fn with<T>(mut self, h: &mut Harness, f: impl FnOnce(&mut Supervisor) -> T) -> T {
+            let ctx = ToolContext::new(self.workdir);
+            let launcher = FakeLauncher {
+                writes: Vec::new(),
+                logs: PathBuf::new(),
+                launched: Default::default(),
+            };
+            let (mut model, mut executor, mut planner) =
+                (script(json!([])), script(json!([])), script(json!([])));
+            let services = Services {
+                model: &mut model,
+                tools: &h.tools,
+                ctx: &ctx,
+                log: &mut h.log,
+                tasks: &mut h.tasks,
+                memory: &mut h.memory,
+                desktop: self.desktop.as_mut(),
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: if self.planner {
+                    Some(&mut executor)
+                } else {
+                    None
+                },
+                planner: if self.asks_planner {
+                    Some(&mut planner)
+                } else {
+                    None
+                },
+                launcher: if self.launcher { Some(&launcher) } else { None },
+            };
+            f(&mut Supervisor::new(
+                services,
+                "run-1",
+                GoalContract::new(self.goal, 5, 60),
+                self.settings,
+                RunState::default(),
+            ))
+        }
+
+        /// The system prompt, and how often its stable part was built for it.
+        fn prompt(self, h: &mut Harness) -> (String, usize) {
+            counted(&STABLE_BUILDS, || self.with(h, |sup| sup.system.text()))
+        }
+    }
+
+    fn desktop_of(dir: &Path, change: impl FnOnce(&mut DesktopSettings)) -> DesktopSession {
+        let mut settings = desktop_settings();
+        change(&mut settings);
+        DesktopSession::new(
+            Box::new(makingrest_control::FakeDesktop::new(Vec::new())),
+            settings,
+            StopSignal::new(),
+            dir.join("screens"),
+            dir,
+            true,
+        )
+    }
+
+    /// A stored game with one confirmed fact. Returns its id and target hash.
+    fn game_with_a_fact(h: &mut Harness) -> (String, String) {
+        let hash = "ab".repeat(32);
+        let id = h
+            .memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.clone(),
+                    path: "C:\\Games\\Demo\\demo.exe".into(),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap()
+            .game_id
+            .unwrap();
+        note_offset(h, &hash, "Player.hp", "+0x10 f32");
+        (id, hash)
+    }
+
+    fn note_offset(h: &mut Harness, hash: &str, key: &str, value: &str) {
+        h.memory
+            .re_note_fact(&makingrest_memory::NewFact {
+                target_hash: hash,
+                kind: makingrest_memory::ReFactKind::Offset,
+                key,
+                value,
+                status: makingrest_memory::ReStatus::Confirmed,
+                evidence_id: Some("ev_1"),
+                run_id: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn constructing_the_same_run_again_reuses_its_stable_prompt_and_profile() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        for planner in [true, false] {
+            let setup = |workbench_dir: &str, goal: &str| {
+                let mut setup = Setup::new(&dir);
+                setup.planner = planner;
+                setup.launcher = planner;
+                setup.asks_planner = !planner;
+                setup.desktop = Some(desktop_of(&dir, |_| {}));
+                setup.goal = goal.into();
+                setup.settings.workbench = Some(makingrest_wbcore::WorkbenchSettings {
+                    workbench_dir: Some(workbench_dir.into()),
+                    ..Default::default()
+                });
+                setup
+            };
+            let read = |sup: &mut Supervisor| (sup.system.text(), sup.state.tool_profile.clone());
+            let (first, built) =
+                counted(&STABLE_BUILDS, || setup("run-a", "one").with(&mut h, read));
+            assert_eq!(built, 1);
+            assert!(first.1.is_some(), "a fresh run starts with a profile");
+            // Another run has its own workbench folder and its own task, and neither is in
+            // the stable text.
+            let (again, built) =
+                counted(&STABLE_BUILDS, || setup("run-b", "two").with(&mut h, read));
+            assert_eq!(built, 0, "nothing was built or resolved again");
+            assert_eq!(again, first);
+        }
+    }
+
+    #[test]
+    fn every_choice_a_run_is_constructed_with_changes_its_prompt() {
+        use makingrest_wbcore::{Mode, WorkbenchSettings};
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let other = tempfile::tempdir().unwrap();
+        let (game_id, _) = game_with_a_fact(&mut h);
+        // A game's stored engine reaches the prompt through the profile.
+        let mut game_profile = |engine: &str| {
+            h.memory
+                .game_update(
+                    &game_id,
+                    &makingrest_memory::GamePatch {
+                        engine: Some(engine.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            makingrest_wbcore::resolve(&profile_inputs(
+                &h.memory,
+                Mode::External,
+                Some(&game_id),
+                false,
+                false,
+                false,
+            ))
+        };
+        let (unity, dotnet) = (game_profile("unity_il2cpp"), game_profile("dotnet"));
+        let workbench = |change: &dyn Fn(&mut WorkbenchSettings)| {
+            let mut settings = WorkbenchSettings::default();
+            change(&mut settings);
+            Some(settings)
+        };
+        let plan = format!("say hello\n\n{}\n1. Say it", delegate::PLAN_MARKER);
+
+        type Change<'a> = Box<dyn Fn(&mut Setup) + 'a>;
+        let screen = |change: fn(&mut DesktopSettings), images: bool| -> Change {
+            let dir = &dir;
+            Box::new(move |s| {
+                let mut desktop = desktop_of(dir, change);
+                desktop.set_images(images);
+                s.desktop = Some(desktop);
+            })
+        };
+        let changes: Vec<(&str, Change)> = vec![
+            ("nothing", Box::new(|_| {})),
+            ("workdir", Box::new(|s| s.workdir = other.path().into())),
+            (
+                "game folder",
+                Box::new(|s| s.settings.game_dir = Some("C:\\Games\\Demo".into())),
+            ),
+            (
+                "another game folder",
+                Box::new(|s| s.settings.game_dir = Some("C:\\Games\\Other".into())),
+            ),
+            (
+                "workbench",
+                Box::new(|s| s.settings.workbench = workbench(&|_| {})),
+            ),
+            (
+                "workbench mode",
+                Box::new(|s| s.settings.workbench = workbench(&|w| w.mode = Mode::Dma)),
+            ),
+            (
+                "menu template",
+                Box::new(|s| {
+                    s.settings.workbench = workbench(&|w| w.menu_template = Some("classic".into()))
+                }),
+            ),
+            (
+                "overlay",
+                Box::new(|s| {
+                    s.settings.workbench = workbench(&|w| w.overlay_process = Some("o.exe".into()))
+                }),
+            ),
+            (
+                "a Unity game",
+                Box::new(|s| {
+                    s.settings.workbench = workbench(&|w| w.profile = Some(unity.clone()))
+                }),
+            ),
+            (
+                "the game's engine corrected",
+                Box::new(|s| {
+                    s.settings.workbench = workbench(&|w| w.profile = Some(dotnet.clone()))
+                }),
+            ),
+            ("screen", screen(|_| {}, true)),
+            ("screen, a model without images", screen(|_| {}, false)),
+            (
+                "screen without control",
+                screen(|d| d.scope.allow_control = false, true),
+            ),
+            (
+                "screen without control or images",
+                screen(|d| d.scope.allow_control = false, false),
+            ),
+            (
+                "another window",
+                screen(
+                    |d| {
+                        d.scope.approvals = vec![makingrest_control::Approval::Title("mail".into())]
+                    },
+                    true,
+                ),
+            ),
+            (
+                "every monitor",
+                screen(
+                    |d| d.scope.monitor = makingrest_control::MonitorChoice::All,
+                    true,
+                ),
+            ),
+            ("planner", Box::new(|s| s.planner = true)),
+            (
+                "planner, side by side",
+                Box::new(|s| {
+                    s.planner = true;
+                    s.launcher = true;
+                }),
+            ),
+            (
+                "planner, screen",
+                Box::new(|s| {
+                    s.planner = true;
+                    s.desktop = Some(desktop_of(&dir, |_| {}));
+                }),
+            ),
+            (
+                "planner, screen without control",
+                Box::new(|s| {
+                    s.planner = true;
+                    s.desktop = Some(desktop_of(&dir, |d| d.scope.allow_control = false));
+                }),
+            ),
+            ("an executor's planner", Box::new(|s| s.asks_planner = true)),
+            (
+                "an executor's plan",
+                Box::new(|s| {
+                    s.goal = plan.clone();
+                    s.settings.executor_of = Some(ExecutorOf {
+                        run: "planner".into(),
+                        number: 1,
+                        planner: None,
+                    });
+                }),
+            ),
+        ];
+
+        let mut seen: Vec<(&str, String)> = Vec::new();
+        for (name, change) in &changes {
+            let setup = || {
+                let mut setup = Setup::new(&dir);
+                change(&mut setup);
+                setup
+            };
+            let (prompt, built) = setup().prompt(&mut h);
+            assert_eq!(built, 1, "{name} is built, not taken from another run");
+            if let Some((same, _)) = seen.iter().find(|(_, text)| *text == prompt) {
+                panic!("{name} has the prompt of {same}");
+            }
+            let (again, built) = setup().prompt(&mut h);
+            assert_eq!(built, 0, "{name} is kept");
+            assert_eq!(again, prompt, "{name}");
+            seen.push((name, prompt));
+        }
+    }
+
+    #[test]
+    fn side_by_side_analysis_is_an_input_of_a_planners_prompt() {
+        let text = |parallel| {
+            stable_prompt(&StableInputs {
+                workdir: "w".into(),
+                planner: true,
+                game_dir: None,
+                workbench: None,
+                profile_control: false,
+                screen: ScreenInput::Planner {
+                    control: None,
+                    side_by_side: true,
+                },
+                parallel,
+                asks_planner: false,
+                marks_plan: false,
+            })
+            .text
+        };
+        assert_ne!(text(true), text(false));
+    }
+
+    #[test]
+    fn whether_the_run_may_control_the_screen_reaches_the_profile_it_starts_with() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut profile = |allow_control: bool| {
+            let mut setup = Setup::new(&dir);
+            setup.settings.workbench = Some(Default::default());
+            let mut desktop = desktop_settings();
+            desktop.scope.allow_control = allow_control;
+            setup.settings.desktop = Some(desktop);
+            let expected = initial_profile(setup.settings.workbench.as_ref(), allow_control);
+            let got = counted(&STABLE_BUILDS, || {
+                setup.with(&mut h, |sup| sup.state.tool_profile.clone())
+            });
+            assert_eq!(got.0, expected);
+            got.1
+        };
+        // The session is not given, so the prompts are the same and only the setting differs.
+        assert_eq!((profile(true), profile(false)), (1, 1));
+        assert_eq!((profile(true), profile(false)), (0, 0));
+    }
+
+    #[test]
+    fn a_changed_game_fact_is_in_the_next_runs_brief() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let (game_id, hash) = game_with_a_fact(&mut h);
+        let brief = |h: &mut Harness| {
+            let mut setup = Setup::new(&dir);
+            setup.settings.game_id = Some(game_id.clone());
+            counted(&BRIEF_RENDERS, || {
+                setup.with(h, |sup| {
+                    assert_eq!(sup.state.target_hash.as_deref(), Some(hash.as_str()));
+                    sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)
+                        .unwrap()
+                        .unwrap();
+                    // The one shown for this game and target is not rendered again.
+                    assert!(
+                        sup.maybe_inject_game_brief(GAME_BRIEF_TOKENS)
+                            .unwrap()
+                            .is_none()
+                    );
+                    (sup.system.text(), sup.pending_notes.join("\n"))
+                })
+            })
+        };
+        let ((system, before), renders) = brief(&mut h);
+        assert_eq!(renders, 1);
+        assert!(before.contains("+0x10 f32"), "{before}");
+        assert!(
+            !system.contains("+0x10 f32"),
+            "the brief is not kept with it"
+        );
+
+        note_offset(&mut h, &hash, "Player.hp", "+0x24 f32");
+        let ((_, after), _) = brief(&mut h);
+        assert!(after.contains("+0x24 f32"), "{after}");
+        assert_ne!(after, before);
+    }
+
+    #[test]
+    fn a_game_brief_that_fits_a_smaller_room_is_rendered_once() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let (game_id, hash) = game_with_a_fact(&mut h);
+        for i in 0..6 {
+            note_offset(&mut h, &hash, &format!("Player.field{i}"), "+0x40 f32");
+        }
+        let shown = |h: &mut Harness, room: usize| {
+            let mut setup = Setup::new(&dir);
+            setup.settings.game_id = Some(game_id.clone());
+            counted(&BRIEF_RENDERS, || {
+                setup.with(h, |sup| {
+                    let brief = sup.maybe_inject_game_brief(room).unwrap().unwrap();
+                    (brief, sup.state.game_brief.clone().unwrap())
+                })
+            })
+        };
+        let ((full, _), _) = shown(&mut h, GAME_BRIEF_TOKENS);
+        assert!(full.tokens < GAME_BRIEF_TOKENS);
+
+        let ((fits, kept), renders) = shown(&mut h, full.tokens);
+        assert_eq!(renders, 1);
+        assert_eq!((&fits.text, &kept), (&full.text, &full.text));
+
+        let ((cut, kept), renders) = shown(&mut h, full.tokens / 2);
+        assert_eq!(renders, 2);
+        assert!(cut.tokens <= full.tokens / 2);
+        assert_ne!(cut.text, full.text);
+        assert_eq!(
+            kept, full.text,
+            "the full brief is what later ones are compared with"
+        );
+    }
 
     #[test]
     fn without_its_planner_an_executor_gets_one_stretch_for_progress() {

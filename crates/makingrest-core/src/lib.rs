@@ -32,6 +32,8 @@ mod memory_glue;
 #[cfg(feature = "agent")]
 pub mod parallel;
 pub mod paths;
+#[cfg(feature = "agent")]
+mod prompt_memo;
 pub mod quirks;
 pub mod re_profile;
 #[cfg(feature = "agent")]

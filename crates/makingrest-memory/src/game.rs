@@ -5,6 +5,7 @@
 //! findings, and crashes). `TargetMemory` reads both behind one view and renders the
 //! deterministic game brief a cheat run receives.
 
+use crate::brief_cache::{self, BriefCache, BriefKey, Generation};
 use crate::briefing::{estimate_tokens, render_compact_line};
 use crate::identity::{
     file_name, install_root, is_distinctive_launcher, is_generic_module, module_name,
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Token cap of the game brief injected at run start or on target detection.
 pub const GAME_BRIEF_TOKENS: usize = 500;
@@ -1701,6 +1703,8 @@ impl<'a> TargetMemory<'a> {
     /// Renders the compact deterministic game brief within `budget` tokens. It covers the
     /// current build of every module. `target_hash` is the module in use: it is named in
     /// the header and goes first among equals, but hides nothing.
+    ///
+    /// The same request over unchanged databases is answered from a process wide cache.
     pub fn game_brief(
         &self,
         game_id: &str,
@@ -1709,10 +1713,64 @@ impl<'a> TargetMemory<'a> {
         mode: Option<&str>,
         budget: usize,
     ) -> Result<GameBrief, MemoryError> {
+        self.game_brief_from(
+            &brief_cache::SHARED,
+            game_id,
+            target_hash,
+            goal,
+            mode,
+            budget,
+        )
+    }
+
+    pub(crate) fn game_brief_from(
+        &self,
+        cache: &BriefCache,
+        game_id: &str,
+        target_hash: Option<&str>,
+        goal: Option<&str>,
+        mode: Option<&str>,
+        budget: usize,
+    ) -> Result<GameBrief, MemoryError> {
+        self.check_db()?;
+        let key = self.brief_generations().map(|(memory, binary)| BriefKey {
+            memory,
+            binary,
+            game_id: game_id.to_string(),
+            target_hash: target_hash.map(str::to_string),
+            goal: goal.map(str::to_string),
+            mode: mode.map(str::to_string),
+            budget,
+        });
+        if let Some(key) = &key
+            && let Some(brief) = cache.get(key, Instant::now())
+        {
+            return Ok(brief);
+        }
         let loaded = self
             .load_game(game_id)?
             .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{game_id}`")))?;
-        self.render_game_brief(&loaded, target_hash, goal, mode, budget)
+        let brief = self.render_game_brief(&loaded, target_hash, goal, mode, budget)?;
+        // A write during the load may be missing from this brief, so it is not kept.
+        if let Some(key) = key
+            && self.brief_generations() == Some((key.memory, key.binary))
+        {
+            cache.put(key, brief.clone(), Instant::now());
+        }
+        Ok(brief)
+    }
+
+    /// The content of both databases, or None when either cannot be told.
+    fn brief_generations(&self) -> Option<(Generation, Option<Generation>)> {
+        let memory = brief_cache::generation(&self.store.conn, brief_cache::MEMORY_TABLES)?;
+        let binary = match &self.db {
+            Some(db) => Some(brief_cache::generation(
+                db.conn(),
+                brief_cache::BINARY_TABLES,
+            )?),
+            None => None,
+        };
+        Some((memory, binary))
     }
 
     fn render_game_brief(
