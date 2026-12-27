@@ -21,7 +21,7 @@
 /// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted, or one that is
 /// loaded through a pointer parameter, at an offset or an index, or through any number of other pointers that were loaded so. What is at the address in such a loaded pointer, or at a fixed
 /// positive offset from it, is read and written with a cast to its type. A loop can load the next pointer through the one before, as one that follows a linked list does: the
-/// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. A function of the file that returns such a pointer, a pointer parameter as it is, or one that was loaded outside a loop, has its type as its result,
+/// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. A function of the file that returns such a pointer, a pointer parameter, or one that was loaded outside a loop, as it is or with bytes added or subtracted, has its type as its result,
 /// and code that calls it directly reads and writes through that. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
@@ -368,6 +368,8 @@ priv struct Machine {
     reached: Map<u64, Given>
     /// The returns, as indexes in `said`.
     ends: Vec<u64>
+    /// By return, as its index in `said`, the sum in `exprs` that it gives, which can be a pointer with a number of bytes added or subtracted.
+    sums: Map<u64, u64>
     /// What the function returns a pointer to, once all of it was read.
     gives_to: Option<Pointee>
     /// How many branches and calls this is in.
@@ -3768,6 +3770,9 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         text = "return $low;"
     }
     m.gives(kind, text)?
+    if m.regs[EAX] is .Value(k) {
+        if m.exprs[k].sum is .Some(_) && text == "return ${m.exprs[k].text};" { m.sums.insert(m.said.len() - 1, k) }
+    }
 }
 
 /// Returns with the statement `text`, which has the C type `kind`, or nothing.
@@ -3802,9 +3807,63 @@ priv fn Machine.typed_pointer(m: Machine, text: str) -> Option<Given> {
     .None
 }
 
+/// What `held` is a pointer to when it is a pointer parameter, or one that was loaded outside a loop, with bytes added or subtracted: that pointer, the C of
+/// `held` as a `char*`, and how many bytes, or none when that is not a constant. The other side of a sum has to be one that `is_offset` allows, and only a
+/// constant is subtracted, since the difference with anything else can be one of two pointers.
+priv fn Machine.moved_pointer(m: Machine, held: Held) -> Option<(Given, str, Option<i64>)> fails { BadImage } {
+    let .Value(k) = held else { return .None }
+    let .Some((x, y, minus)) = m.exprs[k].sum else {
+        let text: str = m.exprs[k].text.clone()
+        // One that a loop changes or a call gave has a cast.
+        if text.starts_with("(") { return .None }
+        let .Some(one) = m.typed_pointer(text) else { return .None }
+        return .Some((one, "(char*)$text", .Some(0)))
+    }
+    if minus || !m.is_index(held) { return .None }
+    if m.is_offset(y) {
+        if m.moved_pointer(x)? is .Some((one, text, far)) {
+            let .Number(b) = y else { return .Some((one, "$text + ${m.c(y, PRODUCT)?}", .None)) }
+            let v: i64 = fit(b.to_i64(), 4)
+            let now: Option<i64> = if far is .Some(before) { .Some(before + v) } else { .None }
+            if v < 0 && v != -0x8000_0000 { return .Some((one, "$text - ${-v}", now)) }
+            return .Some((one, "$text + ${m.c(y, PRODUCT)?}", now))
+        }
+    }
+    if !m.is_offset(x) { return .None }
+    let .Some((one, text, _)) = m.moved_pointer(y)? else { return .None }
+    .Some((one, "$text + ${m.c(x, PRODUCT)?}", .None))
+}
+
+/// What is `far` bytes after a pointer to `to`, or somewhere in it when that is not known. None when it is in the middle of a number there. An array has the
+/// same elements everywhere, and what is before the new address is left out.
+priv fn moved_to(to: Pointee, far: Option<i64>) -> Option<Pointee> {
+    if to.stride != 0 {
+        if far is .Some(by) { if by % to.stride.to_i64() != 0 { return .None } }
+        return .Some(Pointee { parts: [Part { offset: 0, size: to.stride, kind: to.element.clone() }], stride: to.stride, element: to.element.clone() })
+    }
+    let parts: Vec<Part> = []
+    let .Some(by) = far else { return .Some(Pointee {}) }
+    for part in to.parts {
+        let offset: i64 = part.offset - by
+        if offset < 0 && offset + part.size.to_i64() > 0 { return .None }
+        if offset >= 0 { parts.push(Part { offset, size: part.size, kind: part.kind.clone() }) }
+    }
+    .Some(Pointee { parts })
+}
+
+/// The typed pointer that the return with the index `k` in `said` gives, whose C is `text`, and its C as a pointer. The type of one with bytes added or
+/// subtracted is nothing, so it always has a cast.
+priv fn Machine.returned_pointer(m: Machine, k: u64, text: str) -> Option<(Given, str)> fails { BadImage } {
+    if m.typed_pointer(text) is .Some(one) { return .Some((one, m.uncast(text))) }
+    let .Some(sum) = m.sums.get_cloned(k) else { return .None }
+    let .Some((one, moved, far)) = m.moved_pointer(.Value(sum))? else { return .None }
+    let .Some(to) = moved_to(one.to, far) else { return .None }
+    .Some((Given { kind: "", to }, "($moved)"))
+}
+
 /// Finds what the function returns a pointer to, when each return gives a typed one or 0, and these agree. The returns then have no cast to `int`.
 /// If not, it returns an `int`, and nothing is read or written through the result of a call of it.
-priv fn Machine.give_pointer(mut m: Machine) {
+priv fn Machine.give_pointer(mut m: Machine) fails { BadImage } {
     if (m.returns.clone() ?? "") != "int" { return }
     let all: Pointee = Pointee {}
     let found: Vec<(u64, str, str)> = []
@@ -3812,13 +3871,13 @@ priv fn Machine.give_pointer(mut m: Machine) {
         let text: str = m.said[k].text.clone()
         if text == "return 0;" { continue }
         let value: str = text[7..text.len() - 1].clone()
-        let .Some(one) = m.typed_pointer(value) else { return }
+        let .Some((one, shown)) = m.returned_pointer(k, value)? else { return }
         for part in one.to.parts { if !noted(mut all, part.offset, part.size, part.kind) { return } }
         if one.to.stride != 0 {
             if all.stride != 0 && all.stride != one.to.stride { return }
             all.stride = one.to.stride
         }
-        found.push((k, one.kind.clone(), m.uncast(value)))
+        found.push((k, one.kind.clone(), shown))
     }
     if found.len() == 0 || !is_even(mut all) { return }
     let kind: str = pointer_type(all)
@@ -4421,7 +4480,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     // A `return` without a value says nothing at the end.
     if kind == "" { let _ = m.list.try_pop() }
     m.join_stores()?
-    m.give_pointer()
+    m.give_pointer()?
     let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
     let body: str = m.without_dropped(m.text(m.list, 1, mut used))
     // What is not in the C, such as a variable that nothing reads, does not make a parameter one.
@@ -4498,7 +4557,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], gives_to: .None, nest: depth, loops: 0
+        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0
         returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }

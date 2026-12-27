@@ -6879,6 +6879,53 @@ test "a pointer that a function of a 32-bit x86 file loads outside a loop and re
     }
 }
 
+test "a pointer parameter or loaded pointer that a function of a 32-bit x86 file returns with bytes added or subtracted is one for the code that calls it" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8; mov ecx, [esp + 12]; mov edx, [eax + ecx*4]; mov [eax + 8], edx; mov eax, edx; ret
+    let call = "ff742408 ff742408 e833000000 83c408 8b4c240c 8b1488 895008 8bc2 c3"
+    let load: str = "    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 4);\n"
+    let cases: [(str, str, str, str); 4] = [
+        // mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax + 4], ecx; add eax, 4; ret
+        ("8b442404 8b4c2408 894804 83c004 c3", "void*", "int*", "    *(int*)((char*)param_1 + 4) = param_2;\n    return (int*)((char*)param_1 + 4);\n"),
+        // The same with mov [eax + ecx*4], ecx; lea eax, [eax + ecx*4]
+        ("8b442404 8b4c2408 890c88 8d0488 c3", "int*", "int*", "    param_1[param_2] = param_2;\n    return (int*)((char*)param_1 + param_2 * 4);\n"),
+        // mov eax, [esp + 4]; mov eax, [eax + 4]; mov ecx, [esp + 8]; mov [eax + ecx*4], ecx; sub eax, 4; ret
+        ("8b442404 8b4004 8b4c2408 890c88 83e804 c3", "void*", "int*", "$load    ((int*)var_1)[param_2] = param_2;\n    return (int*)((char*)var_1 - 4);\n"),
+        // The same with mov [eax], ecx, which does not tell what is 4 bytes before that
+        ("8b442404 8b4004 8b4c2408 8908 83e804 c3", "void*", "void*", "$load    *(int*)var_1 = param_2;\n    return (void*)((char*)var_1 - 4);\n"),
+    ]
+    for (code, takes, gives, text) in cases {
+        let image = pair_x86(call, code)
+        let array: str = if gives == "int*" { "call_1" } else { "((int*)call_1)" }
+        assert image_c_x86(image)? == "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    $gives call_1 = sub_1040(($takes)param_1, param_2);\n    var_1 = $array[param_3];\n    *(int*)((char*)call_1 + 8) = var_1;\n    return var_1;\n}\n"
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "$gives sub_1040($takes param_1, int param_2) {\n$text}\n"
+    }
+}
+
+test "a sum or difference of numbers that a function of a 32-bit x86 file returns is no pointer" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8; mov eax, [eax]; ret
+    let call = "ff742408 ff742408 e833000000 83c408 8b00 c3"
+    for callee in [
+        // mov eax, [esp + 4]; add eax, [esp + 8]; ret
+        "8b442404 03442408 c3",
+        // mov ecx, [esp + 4]; mov eax, [ecx]; add eax, [ecx + 4]; ret
+        "8b4c2404 8b01 034104 c3",
+        // mov eax, [esp + 4]; mov eax, [eax + 4]; add eax, 4; ret, where nothing is read or written through what was loaded
+        "8b442404 8b4004 83c004 c3",
+        // mov eax, [esp + 4]; mov eax, [eax + 4]; mov ecx, [esp + 8]; mov [eax], ecx; inc eax; ret, which is in the middle of that number
+        "8b442404 8b4004 8b4c2408 8908 40 c3",
+        // The same with sub eax, ecx, which can be the distance of two pointers
+        "8b442404 8b4004 8b4c2408 8908 2bc1 c3",
+    ] {
+        let image = pair_x86(call, callee)
+        assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1010 is not supported"
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        assert analyze_x86(whole, 0x1040, 0)?.pseudo_c.starts_with("int sub_1040(")
+    }
+}
+
 test "a pointer parameter or loaded pointer that a function of a 32-bit x86 file returns with two types is not used as one" {
     // push [esp + 8], twice; call 0x1040; add esp, 8
     let call = "ff742408 ff742408 e833000000 83c408"
