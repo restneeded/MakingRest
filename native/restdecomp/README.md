@@ -149,8 +149,10 @@ method is anywhere else in the data, or methods of two classes get the object, t
 
 Such a method there that overrides one of a base class, in the same entry of its vtable, has the types of that one for parameters that it does not read, and
 an object of its own class even when it does not use that. A result of only 0.0 or 1.0 is a `float` if that one gives a `float`, one that is always 0 can be its pointer, and
-bytes and 16-bit fields that are only written have its sign. What the code of the method itself tells stays as it is. This needs classes with at most one base
-each, both methods in one entry of one vtable only, and the same number of bytes of parameters. Methods of classes with several bases take nothing from another.
+bytes and 16-bit fields that are only written have its sign. What the code of the method itself tells stays as it is. This needs both methods in one entry of one vtable only,
+and the same number of bytes of parameters. With several bases, the RTTI tells which of them has its vtable at the same place in the object. A method in the vtable
+of a base at an offset gets a pointer to that base and not to the start of its object, so it takes the types of the other parameters and of the result, but its object
+has no class or fields. Classes with virtual bases, and those where two bases have a vtable at the same place, take nothing.
 
 An x64 method that overrides one of a base class does the same, under the same conditions, and also has the class of its object if the other one gives types:
 `f64 sub_1200(N::C* param_1, f64 param_2, i32* param_3)`. A result that is only a cleared `xmm0` is an `f32` or `f64` if that one gives one, and one that is always 0

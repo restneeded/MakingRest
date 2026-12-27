@@ -5232,6 +5232,93 @@ test "a method in a 32-bit x86 file takes no types from another when a method is
     put_words(mut alone, 0x2768, [1])
     assert method_c_x86(alone) == "no pseudocode for this 32-bit x86 function: arithmetic on an unknown value at rva 0x1060 is not supported"
 }
+
+/// `override_x86` where `game::Player` has the base class `game::Thing` first and `game::Actor` at 8, so the methods at 0x1060 and 0x1040 are in vtables for that place.
+/// The methods at 0x1120 and 0x1100 are the first ones of `game::Player` and `game::Thing`, whose vtables are at 0x2A20 and 0x29A0. `game::Boss` has `game::Player`
+/// at 16, and its vtable for `game::Actor`, which is at 24 there, has the method at 0x1140.
+priv fn second_x86(base: str, own: str) -> Vec<u8> {
+    let image: Vec<u8> = override_x86(base, own)
+    put(mut image, 0x1100, bytes_of(REAL_X86))
+    // mov eax, [ecx + 4]; ret 4
+    put(mut image, 0x1120, bytes_of("8b4104 c20400"))
+    // mov eax, [ecx + 4]; ret 16
+    put(mut image, 0x1140, bytes_of("8b4104 c21000"))
+    // So that they are known functions: call 0x1120; call 0x1140; ret
+    put(mut image, 0x1160, bytes_of("e8bbffffff e8d6ffffff c3"))
+    put_class_x86(mut image, 0x2900, 0, ".?AVThing@game@@")
+    put_words(mut image, 0x29A0, [0x1000_1100])
+    put_words(mut image, 0x2704, [8])
+    put_words(mut image, 0x2764, [1, 3])
+    put_words(mut image, 0x2778, [2])
+    put_words(mut image, 0x2800, [0x1000_2774, 0x1000_2974, 0x1000_2A40])
+    put_words(mut image, 0x2A00, [0, 0, 0, 0x1000_2740, 0x1000_2760, 0, 0, 0x1000_2A00, 0x1000_1120])
+    put_words(mut image, 0x2A40, [0x1000_2640, 0, 8, 0xFFFF_FFFF, 0, 0x40, 0x1000_2660])
+    put_class_x86(mut image, 0x2B00, 24, ".?AVBoss@game@@")
+    put_words(mut image, 0x2B64, [1, 4, 0x1000_2A80])
+    put_words(mut image, 0x2B78, [3])
+    put_words(mut image, 0x2A80, [0x1000_2B74, 0x1000_2AA0, 0x1000_2AC0, 0x1000_2AE0])
+    put_words(mut image, 0x2AA0, [0x1000_2740, 2, 16, 0xFFFF_FFFF, 0, 0x40, 0x1000_2760])
+    put_words(mut image, 0x2AC0, [0x1000_2940, 0, 16, 0xFFFF_FFFF, 0, 0x40, 0x1000_2960])
+    put_words(mut image, 0x2AE0, [0x1000_2640, 0, 24, 0xFFFF_FFFF, 0, 0x40, 0x1000_2660])
+    put_words(mut image, 0x2BA0, [0x1000_1140])
+    image
+}
+
+test "a method in a 32-bit x86 file has the types of the one that it overrides in a base class at an offset" {
+    // mov eax, [ecx + 4]; ret 16
+    let image = second_x86(MIXED_X86, "8b4104 c21000")
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+    // It gets a pointer to the base, so what it reads there is no field of its class.
+    let second: str = analyze_x86(whole, 0x1060, 0)?.pseudo_c.clone()
+    assert second.contains("int __thiscall sub_1060(void* param_1, double param_2, int* param_3, float param_4) {")
+    assert second.contains("*(int*)((char*)param_1 + 4)") && !second.contains("game::")
+    // The first entry for the start of the object overrides that of the other base class.
+    let first: str = analyze_x86(whole, 0x1120, 0)?.pseudo_c.clone()
+    assert first.contains("int __thiscall sub_1120(game::Player* param_1, float param_2) {") && first.contains("param_1->field_4")
+    // The nearest one is that of `game::Player`, which has its types from `game::Actor`.
+    let third: str = analyze_x86(whole, 0x1140, 0)?.pseudo_c.clone()
+    assert third.contains("int __thiscall sub_1140(void* param_1, double param_2, int* param_3, float param_4) {") && !third.contains("game::")
+    // It does not use its object: xor eax, eax; ret 16
+    let unused = second_x86(MIXED_X86, "33c0 c21000")
+    let other = Image { bytes: unused.view_of(), pe: open_code(unused)?, names: names_of([], []) }
+    assert analyze_x86(other, 0x1060, 0)?.pseudo_c == "int __thiscall sub_1060(int* param_1, double param_2, int* param_3, float param_4) {\n    return 0;\n}\n"
+    assert analyze_x86(other, 0x1140, 0)?.pseudo_c.contains("sub_1140(void* param_1, double param_2, int* param_3, float param_4) {")
+}
+
+/// Whether the method at 0x1060 of `second_x86` takes nothing from another once `words` are at `at`.
+priv fn takes_none_x86(at: u64, words: [u32]) -> bool {
+    // mov eax, [ecx + 4]; ret 16
+    let image = second_x86(MIXED_X86, "8b4104 c21000")
+    put_words(mut image, at, words)
+    method_c_x86(image) == "no pseudocode for this 32-bit x86 function: arithmetic on an unknown value at rva 0x1060 is not supported"
+}
+
+test "a method in a 32-bit x86 file takes no types from another when its class has a virtual base" {
+    let cases: [(u64, [u32]); 4] = [
+        // The class says so, or its base class at 8 is in a virtual one or at an index in its table, or the other base class is.
+        (0x2764, [3]), (0x2A4C, [0]), (0x2A50, [4]), (0x2980, [0]),
+    ]
+    for (at, words) in cases { assert takes_none_x86(at, words) }
+}
+
+test "a method in a 32-bit x86 file takes no types from another when the base class at an offset is not certain or a method is shared" {
+    let cases: [(u64, [u32]); 11] = [
+        // The base class, or the vtable of the method, is at another place.
+        (0x2A48, [12]), (0x2704, [12]),
+        // Both base classes have a vtable at 8, or `game::Actor` has two.
+        (0x297C, [8]), (0x2840, [0, 0, 0, 0x1000_2640, 0x1000_2660, 0, 0, 0x1000_2840, 0x1000_1000]),
+        // The list of base classes does not fit together.
+        (0x2778, [1]), (0x2978, [2]),
+        // The method, or the one that it overrides, is in two entries of its vtable, or in one for another place too.
+        (0x27A4, [0x1000_1060]), (0x26A4, [0x1000_1040]), (0x2A24, [0x1000_1060]), (0x29A4, [0x1000_1040]),
+        // It is somewhere without a name.
+        (0x2880, [0x1000_1060]),
+    ]
+    for (at, words) in cases { assert takes_none_x86(at, words) }
+    // It stores the vtable for that place, as a destructor does. mov dword ptr [ecx], 0x100027a0; mov eax, [ecx + 4]; ret 16
+    assert method_c_x86(second_x86(MIXED_X86, "c701a0270010 8b4104 c21000")).starts_with("no pseudocode for this 32-bit x86 function: ")
+}
+
 /// `Max`, which calls a function at 0x1040 that stores two vtables of `game::Player` in an object, and their RTTI.
 priv fn with_player_x86() -> Vec<u8> {
     // call 0x1040; ret
@@ -12949,6 +13036,92 @@ test "a method takes no types from another when a method is shared or the base c
         let c: str = analyzed(image, 0x1200)?.pseudo_c.clone()
         assert !c.contains("Player") && !c.contains("param_2")
     }
+}
+
+/// `with_override` where `game::Player` has the base class `game::Thing` first and `game::Actor` at 8, so the methods at 0x1200 and 0x1160 are in vtables for that place.
+/// The methods at 0x1320 and 0x1300 are the first ones of `game::Player` and `game::Thing`, whose vtables are at 0x2178 and 0x20B8. `game::Boss` has `game::Player`
+/// at 16, and its vtable for `game::Actor`, which is at 24 there, has the method at 0x1340.
+priv fn with_second(base: str, own: str) -> Vec<u8> {
+    let image: Vec<u8> = with_override(base, own)
+    put(mut image, 0x1300, bytes_of(REAL))
+    // mov eax, [rcx + 0x18]; ret
+    put(mut image, 0x1320, bytes_of("8b4118 c3"))
+    put(mut image, 0x1340, bytes_of("8b4118 c3"))
+    put_words(mut image, 0x2000, [1, 0, 0, 0x2020, 0x2060, 0x2000])
+    put(mut image, 0x2030, ".?AVThing@game@@")
+    put_words(mut image, 0x2060, [0, 0, 1, 0x20A0, 0x2020, 0, 0, 0xFFFF_FFFF, 0, 0x40, 0x2060])
+    put_words(mut image, 0x20A0, [0x2070])
+    put_words(mut image, 0x20B0, [0x8000_2000, 1, 0x8000_1300, 1])
+    put_words(mut image, 0x2704, [8])
+    put_words(mut image, 0x2764, [1, 3])
+    put_words(mut image, 0x2774, [2])
+    put_words(mut image, 0x27A0, [0x2770, 0x2070, 0x21A0])
+    put_words(mut image, 0x2150, [1, 0, 0, 0x2720, 0x2760, 0x2150, 0, 0, 0x8000_2150, 1, 0x8000_1320, 1])
+    put_words(mut image, 0x21A0, [0x2620, 0, 8, 0xFFFF_FFFF, 0, 0x40, 0x2660])
+    put_words(mut image, 0x2220, [1, 24, 0, 0x2240, 0x2270, 0x2220])
+    put(mut image, 0x2250, ".?AVBoss@game@@")
+    put_words(mut image, 0x2270, [0, 1, 4, 0x2280, 0x2290, 0x22B0, 0x22D0, 0x21C0])
+    put_words(mut image, 0x2290, [0x2240, 3, 0, 0xFFFF_FFFF, 0, 0x40, 0x2270])
+    put_words(mut image, 0x22B0, [0x2720, 2, 16, 0xFFFF_FFFF, 0, 0x40, 0x2760])
+    put_words(mut image, 0x22D0, [0x2020, 0, 16, 0xFFFF_FFFF, 0, 0x40, 0x2060])
+    put_words(mut image, 0x21C0, [0x2620, 0, 24, 0xFFFF_FFFF, 0, 0x40, 0x2660])
+    put_words(mut image, 0x22F0, [0x8000_2220, 1, 0x8000_1340, 1])
+    image
+}
+
+test "a method has the types of the one that it overrides in a base class at an offset" {
+    // mov eax, [rcx + 0x18]; ret
+    let image = with_second(MIXED, "8b4118 c3")
+    // It gets a pointer to the base, so what it reads there is no field of its class.
+    let second: str = analyzed(image, 0x1200)?.pseudo_c.clone()
+    assert second.contains("i32 sub_1200(u8* param_1, f64 param_2, i32* param_3, f32 param_4) {") && !second.contains("game::")
+    // The first entry for the start of the object overrides that of the other base class.
+    let first: str = analyzed(image, 0x1320)?.pseudo_c.clone()
+    assert first.contains("i32 sub_1320(game::Player* param_1, f32 param_2) {") && first.contains("param_1->field_18")
+    // The nearest one is that of `game::Player`, which has its types from `game::Actor`.
+    let third: str = analyzed(image, 0x1340)?.pseudo_c.clone()
+    assert third.contains("i32 sub_1340(u8* param_1, f64 param_2, i32* param_3, f32 param_4) {") && !third.contains("game::")
+    // It does not use its object: ret
+    let unused: str = analyzed(with_second(MIXED, "c3"), 0x1200)?.pseudo_c.clone()
+    assert unused.contains(" sub_1200(u8* param_1, f64 param_2, i32* param_3, f32 param_4) {")
+    // Its result is a float as that of the other one. xorps xmm0, xmm0; ret
+    assert analyzed(with_second(REAL, "0f57c0 c3"), 0x1200)?.pseudo_c.trim() == "f32 sub_1200(u8* param_1, f32 param_2) {\n    return 0.0f;\n}"
+}
+
+/// Whether the method at 0x1200 of `with_second` takes nothing from another once `words` are at `at`.
+priv fn takes_none(at: u64, words: [u32]) -> bool fails { BadImage, NoFunction } {
+    // mov eax, [rcx + 0x18]; ret
+    let image = with_second(MIXED, "8b4118 c3")
+    put_words(mut image, at, words)
+    let c: str = analyzed(image, 0x1200)?.pseudo_c.clone()
+    c.contains("sub_1200(") && !c.contains("game::") && !c.contains("param_2")
+}
+
+test "a method takes no types from another when its class has a virtual base" {
+    let cases: [(u64, [u32]); 4] = [
+        // The class says so, or its base class at 8 is in a virtual one or at an index in its table, or the other base class is.
+        (0x2764, [3]), (0x21AC, [0]), (0x21B0, [4]), (0x207C, [0]),
+    ]
+    for (at, words) in cases { assert takes_none(at, words)? }
+}
+
+test "a method takes no types from another when the base class at an offset is not certain or a method is shared" {
+    let cases: [(u64, [u32]); 11] = [
+        // The base class, or the vtable of the method, is at another place.
+        (0x21A8, [16]), (0x2704, [16]),
+        // Both base classes have a vtable at 8, or `game::Actor` has two.
+        (0x2078, [8]), (0x27D0, [1, 0, 0, 0x2620, 0x2660, 0x27D0, 0x8000_27D0, 1, 0x8000_1000, 1]),
+        // The list of base classes does not fit together.
+        (0x2774, [1]), (0x2074, [2]),
+        // The method, or the one that it overrides, is in two entries of its vtable, or in one for another place too.
+        (0x27C0, [0x8000_1200, 1]), (0x26C0, [0x8000_1160, 1]), (0x2180, [0x8000_1200, 1]), (0x20C0, [0x8000_1160, 1]),
+        // It is somewhere without a name.
+        (0x27F0, [0x8000_1200, 1]),
+    ]
+    for (at, words) in cases { assert takes_none(at, words)? }
+    // It stores the vtable for that place, as a destructor does. lea rax, [rip + 0x15b1] (0x27B8); mov [rcx], rax; mov eax, [rcx + 0x18]; ret
+    let c: str = analyzed(with_second(MIXED, "488d05b1150000 488901 8b4118 c3"), 0x1200)?.pseudo_c.clone()
+    assert c.contains("&game::Player::vftable_8") && !c.contains("param_2")
 }
 
 test "RTTI names the vtables of templates and of classes in unnamed namespaces" {

@@ -962,10 +962,10 @@ priv fn Speech.take_class(mut w: Speech, class: str) {
     w.find_fields()
 }
 
-/// What this method, which gets an object of `class`, has for those that override it.
+/// What this method, which gets an object of `class`, has for those that override it. An empty `class` is that of a base at an offset, whose fields are not known.
 pub fn Speech.shared(mut w: Speech, class: str) -> Option<Inherited> {
     if !w.is_plain_method() { return .None }
-    w.take_class(class)
+    if class != "" { w.take_class(class) }
     let result: str = w.result()
     if w.gives == "" {
         // A pointer that comes back is a number in the C. All returns but those of 0 have to give the same type.
@@ -991,7 +991,7 @@ priv fn is_vector(kind: str) -> bool { !kind.ends_with("*") && (kind.starts_with
 
 /// Gives this method of `class` the types of the one that it overrides, where its own code tells none. Callers remove the arguments in x64
 /// code, so nothing shows how many there are. If both read a parameter, but not in the same kind of register or not as the same floating
-/// type, one of them was not understood, and nothing is taken.
+/// type, one of them was not understood, and nothing is taken. An empty `class` is as for `shared`.
 pub fn Speech.inherit(mut w: Speech, class: str, from: Inherited) {
     if !w.is_plain_method() { return }
     let own: Vec<str> = w.kinds()
@@ -1001,8 +1001,8 @@ pub fn Speech.inherit(mut w: Speech, class: str, from: Inherited) {
     }
     w.given = from.kinds.clone()
     if w.given.len() == 0 { w.given.push("") }
-    w.given[0] = "$class*"
-    w.take_class(class)
+    w.given[0] = if class == "" { "u8*" } else { "$class*" }
+    if class != "" { w.take_class(class) }
     let object: str = "$class*"
     for n in 0..w.fields.len() {
         let f: Field = w.fields[n].clone()

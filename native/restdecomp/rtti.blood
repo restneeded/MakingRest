@@ -114,14 +114,8 @@ priv fn is_method_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
     false
 }
 
-/// The RVA of the one vtable that has the method at `rva` in a 32-bit x86 file, when objects of its class start with it. None when the address is also
-/// anywhere else in the data: a class that shares or inherits the method can have it there.
-priv fn method_table_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
-    let (table, _): (u64, Vec<u64>) = method_slots(bytes, pe, rva)?
-    .Some(table)
-}
-
-/// What `method_table_x86` says of the method at `rva` in a file of either kind, with the RVA of each entry of that vtable that has the method.
+/// The RVA of the one vtable that has the method at `rva` in a file of either kind, also of one for a base at an offset, and of each entry there that has it.
+/// None when the address is also anywhere else in the data: a class that shares or inherits the method can have it there.
 priv fn method_slots(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(u64, Vec<u64>)> {
     let address: u64 = pe.header.image_base + rva
     let x86: bool = is_x86(pe)
@@ -142,59 +136,89 @@ priv fn method_slots(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(u
         }
     }
     if found == 0 { return .None }
-    let _ = vtable_class(bytes, pe, found)?
     .Some((found, slots))
 }
 
-/// The type descriptors of the class with the vtable at `table`, which comes first, and of its base classes, from the nearest one. None unless each of them has
-/// at most one base, at the start of the object.
-priv fn lineage(bytes: [u8], pe: view binfmt.PeFile, table: u64) -> Option<Vec<u64>> {
+/// One class in the list of base classes of another, which starts with that other class itself.
+priv struct BaseClass {
+    /// Its type descriptor.
+    described: u64
+    /// Where it is in an object of the other class.
+    at: u64
+    /// The index in the list after its own base classes, which follow it there.
+    end: u64
+}
+
+/// The class with the vtable at `table`, which comes first, and all of its base classes, each before its own. None if any of them is a virtual one, whose place
+/// can be another in a derived class.
+priv fn lineage(bytes: [u8], pe: view binfmt.PeFile, table: u64) -> Option<Vec<BaseClass>> {
     let locator: u64 = pointed(bytes, pe, table - if is_x86(pe) { 4 } else { 8 })?
     let hierarchy: u64 = rtti_link(bytes, pe, locator + 16)?
     let count: u64 = u32_at(bytes, pe, hierarchy + 8)?
     if u32_at(bytes, pe, hierarchy)? != 0 || count == 0 || count > BASE_CAP { return .None }
+    // Whether it has virtual bases.
+    if (u32_at(bytes, pe, hierarchy + 4)? & 2) != 0 { return .None }
     let list: u64 = rtti_link(bytes, pe, hierarchy + 12)?
-    let out: Vec<u64> = []
+    let out: Vec<BaseClass> = []
+    // Those that the next one is in, from the outermost.
+    let around: Vec<u64> = []
     for k in 0..count {
         let one: u64 = rtti_link(bytes, pe, list + k * 4)?
-        // How many bases it has itself, and then its place in the object, which is not in a virtual base.
-        if u32_at(bytes, pe, one + 4)? != count - 1 - k || u32_at(bytes, pe, one + 8)? != 0 { return .None }
+        // How many classes after it are its bases, and then its place in the object, which is not in a virtual base.
+        let end: u64 = k + 1 + u32_at(bytes, pe, one + 4)?
+        let at: u64 = u32_at(bytes, pe, one + 8)?
         if u32_at(bytes, pe, one + 12)? != 0xFFFF_FFFF || u32_at(bytes, pe, one + 16)? != 0 { return .None }
-        out.push(rtti_link(bytes, pe, one)?)
+        while around.len() != 0 {
+            if out[around[around.len() - 1]].end > k { break }
+            let _ = around.try_pop()
+        }
+        if around.len() == 0 {
+            if k != 0 || end != count || at != 0 { return .None }
+        } else {
+            let outer: u64 = around[around.len() - 1]
+            if end > out[outer].end || at < out[outer].at { return .None }
+        }
+        out.push(BaseClass { described: rtti_link(bytes, pe, one)?, at, end })
+        around.push(k)
     }
-    if out[0] != rtti_link(bytes, pe, locator + 12)? { return .None }
+    if out[0].described != rtti_link(bytes, pe, locator + 12)? { return .None }
     .Some(out)
 }
 
-/// The class of the method at `rva`, and the RVA of the method that it overrides: the one in the same entry of the vtable of the nearest
-/// base class that has one. Only when each class there has at most one base, at the start of the object, and both methods are in one entry of one vtable only.
+/// The class of the method at `rva`, and the RVA of the method that it overrides: the one in the same entry of the vtable that the nearest base class
+/// with one has at the same place in the object. A method in a vtable for a base at an offset gets a pointer to that base and not to the start of its
+/// object, so its class is empty then. Only when no other base class has a vtable at that place, and both methods are in one entry of one vtable only.
 priv fn overridden(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(str, u64)> {
     let (own, slots): (u64, Vec<u64>) = method_slots(bytes, pe, rva)?
     if slots.len() != 1 { return .None }
-    let class: str = vtable_class(bytes, pe, own)?
-    let bases: Vec<u64> = lineage(bytes, pe, own)?
+    let place: u64 = u32_at(bytes, pe, pointed(bytes, pe, own - if is_x86(pe) { 4 } else { 8 })? + 4)?
+    let class: str = if place == 0 { vtable_class(bytes, pe, own)? } else { "" }
+    let bases: Vec<BaseClass> = lineage(bytes, pe, own)?
+    let table: u64 = 0
+    let end: u64 = 0
     for k in 1..bases.len() {
-        let table: u64 = 0
-        for (one, _) in vtables_of(bytes, pe, bases[k]) {
-            if table != 0 { return .None }
-            table = one
-        }
+        // The bases of the one that was found are further away.
+        if k < end || bases[k].at > place { continue }
+        let all: Vec<u64> = vtables_of(bytes, pe, bases[k].described, place - bases[k].at)
         // The compiler can leave out the vtable of a class that nothing makes an object of.
-        if table == 0 { continue }
-        let slot: u64 = table + (slots[0] - own)
-        let (home, _): (u64, str) = method_entry(bytes, pe, slot)?
-        if home != table { return .None }
-        let target: u64 = pointed(bytes, pe, slot)?
-        let (only, all): (u64, Vec<u64>) = method_slots(bytes, pe, target)?
-        if only != table || all.len() != 1 { return .None }
-        return .Some((class, target))
+        if all.len() == 0 { continue }
+        if all.len() != 1 || table != 0 { return .None }
+        table = all[0]
+        end = bases[k].end
     }
-    .None
+    if table == 0 { return .None }
+    let slot: u64 = table + (slots[0] - own)
+    let (home, _): (u64, str) = method_entry(bytes, pe, slot)?
+    if home != table { return .None }
+    let target: u64 = pointed(bytes, pe, slot)?
+    let (only, all): (u64, Vec<u64>) = method_slots(bytes, pe, target)?
+    if only != table || all.len() != 1 { return .None }
+    .Some((class, target))
 }
 
-/// Every vtable for the start of an object of the class with the type descriptor at `described`, and that class.
-priv fn vtables_of(bytes: [u8], pe: view binfmt.PeFile, described: u64) -> Vec<(u64, str)> {
-    let out: Vec<(u64, str)> = []
+/// Every vtable for what is at `offset` in an object of the class with the type descriptor at `described`.
+priv fn vtables_of(bytes: [u8], pe: view binfmt.PeFile, described: u64, offset: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
     let base: u64 = pe.header.image_base
     let end: u64 = base + pe.header.size_of_image.to_u64()
     let x86: bool = is_x86(pe)
@@ -206,9 +230,9 @@ priv fn vtables_of(bytes: [u8], pe: view binfmt.PeFile, described: u64) -> Vec<(
             let value: u64 = if x86 { (binfmt.u32_le(data, k * 4) ?? break).to_u64() } else { binfmt.u64_le(data, k * 8) ?? break }
             if value <= base || value >= end { continue }
             if (rtti_link(bytes, pe, value - base + 12) ?? continue) != described { continue }
+            if (u32_at(bytes, pe, value - base + 4) ?? continue) != offset { continue }
             let rva: u64 = s.virtual_address.to_u64() + (k + 1) * size
-            let .Some(class) = vtable_class(bytes, pe, rva) else { continue }
-            out.push((rva, class))
+            if vtable_name(bytes, pe, rva) is .Some(_) { out.push(rva) }
         }
     }
     out

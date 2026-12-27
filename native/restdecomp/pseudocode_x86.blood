@@ -502,7 +502,7 @@ priv struct Machine {
     known: Vec<(str, u64)> = []
     /// Where this function starts when it is a thiscall one, or 0.
     own: u64 = 0
-    /// By method, what `method_table_x86` found, or 0.
+    /// By method, the one vtable that `method_slots` found, or 0.
     homes: Map<u64, u64> = Map.new()
     /// The entry of a vtable, as `N::C::vftable[1]`, that the call which is being read goes through, or nothing.
     method: str = ""
@@ -579,7 +579,9 @@ priv struct Machine {
     class: str = ""
     /// Whether only the vtable that the function is in tells that class.
     inherent: bool = false
-    /// The class of the method that the function is, and what the one that it overrides tells about its types.
+    /// Whether the function is a method in a vtable for a base at an offset, so that it gets a pointer to that base in `ecx`, which has no class here.
+    inner: bool = false
+    /// The class of the method that the function is, or nothing for one that gets a base at an offset, and what the one that it overrides tells about its types.
     heir: Option<(str, Shared)> = .None
     /// Whether such a method was read without its object in `ecx`, which it does not use, and whether that is right because it cannot be read with it.
     skips: bool = false
@@ -1904,10 +1906,11 @@ priv fn Machine.called_object(m: Machine, o: Operand) -> Option<(str, u64)> {
     .Some((table[..table.len() - 2].clone(), offset))
 }
 
-/// What `method_table_x86` finds for the method at `rva`, or 0.
+/// The one vtable that has the method at `rva`, or 0.
 priv fn Machine.method_home(mut m: Machine, image: view Image, rva: u64) -> u64 {
     if m.homes.get_cloned(rva) is .Some(old) { return old }
-    let table: u64 = method_table_x86(image.bytes, image.pe, rva) ?? 0
+    let table: u64 = 0
+    if method_slots(image.bytes, image.pe, rva) is .Some((one, _)) { table = one }
     m.homes.insert(rva, table)
     table
 }
@@ -1919,7 +1922,8 @@ priv fn Machine.object_table(mut m: Machine, image: view Image, object: str) -> 
     for (one, rva) in m.known.clone() {
         if one != object { continue }
         let table: u64 = m.method_home(image, rva)
-        if table == 0 { continue }
+        // What a method of a base at an offset gets is not the start of the object.
+        if table == 0 || vtable_class(image.bytes, image.pe, table) is .None { continue }
         if rva == m.own { return .Some(table) }
         if found != 0 && found != table { return .None }
         found = table
@@ -3899,7 +3903,7 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
 
 /// What the function that was read into `m` has for those that override it. None when it is no method of one class, or one that stores a vtable, as constructors and destructors do.
 priv fn Machine.shared(m: Machine) -> Option<Shared> {
-    if m.in_registers != 1 || !m.inherent || m.class == "" { return .None }
+    if m.in_registers != 1 || !(m.inner || (m.inherent && m.class != "")) { return .None }
     let words: Vec<Word> = []
     for n in 1..m.params.len() + 1 {
         let (kind, size): (str, u64) = if m.twords.contains(n) { ("long double", 3) } else if m.doubles.contains(n) { ("double", 2) } else if m.longs.contains(n) { (wide_type(true), 2) }
@@ -3907,7 +3911,7 @@ priv fn Machine.shared(m: Machine) -> Option<Shared> {
         if m.doubles.contains(n - 1) || m.longs.contains(n - 1) || m.twords.contains(n - 1) || (n > 1 && m.twords.contains(n - 2)) { kind = "" }
         words.push(Word { kind, size, to: m.pointees[n - 1].clone(), called: m.functions.get_cloned(n) })
     }
-    let fields: Vec<Part> = if m.pointees[0].stride == 0 { m.pointees[0].parts.clone() } else { [] }
+    let fields: Vec<Part> = if m.pointees[0].stride == 0 && !m.inner { m.pointees[0].parts.clone() } else { [] }
     .Some(Shared { returns: m.returns.clone() ?? "", points: m.gives_to.clone(), words, fields })
 }
 
@@ -3919,7 +3923,7 @@ priv fn Machine.inherit(mut m: Machine, image: view Image, starts: [FunctionStar
     if alone {
         // A search of the data for each function takes long, and what has parameters that it does not remove is no method.
         if m.stays || (m.removed() == 0 && (m.params.len() != 0 || m.calls.len() != 0)) { return }
-    } else if !m.inherent && (m.class != "" || m.pointees[0].parts.len() != 0) { return }
+    } else if !m.inherent && !m.inner && (m.class != "" || m.pointees[0].parts.len() != 0) { return }
     let .Some((class, target)) = overridden(image.bytes, image.pe, rva) else { return }
     if import_behind_x86(image, target) is .Some(_) { return }
     let .Some(callee) = method_callee(image, starts, target, mut seen, depth) else { return }
@@ -3970,11 +3974,12 @@ priv fn Machine.take_shared(mut m: Machine, numbers: [bool]) {
         if numbers[1] { return }
         // All that is known is that it starts with its vtable.
         m.pointees[0].parts.push(Part { offset: 0, size: 4, kind: "int" })
+        if class == "" { m.inner = true; return }
         m.class = class
         m.inherent = true
         return
     }
-    if m.pointees[0].stride != 0 { return }
+    if class == "" || m.pointees[0].stride != 0 { return }
     for k in 0..m.pointees[0].parts.len() {
         for part in from.fields {
             if part.offset != m.pointees[0].parts[k].offset || part.size != m.pointees[0].parts[k].size { continue }
@@ -7676,7 +7681,12 @@ priv fn Machine.find_class(mut m: Machine, image: view Image) {
         if m.own == 0 || m.pointees[0].parts.len() == 0 { return }
         let table: u64 = m.method_home(image, m.own)
         if table == 0 { return }
-        m.class = vtable_class(image.bytes, image.pe, table) ?? return
+        let .Some(one) = vtable_class(image.bytes, image.pe, table) else {
+            // A destructor stores vtables too.
+            m.inner = stores.len() == 0
+            return
+        }
+        m.class = one
         m.inherent = true
         return
     }
