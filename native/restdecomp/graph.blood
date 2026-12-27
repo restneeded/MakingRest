@@ -210,24 +210,21 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
     g.tables = move tables
     for (first, k) in checks { join_checks(mut g, block_of[first], block_of[k]) }
     if is_x86(src.pe) {
-        for k in 0..insns.len() { if bit_test(insns, k) is .Some(bits) { switch_on_bits(mut g, insns, bits, block_of[bits.check], block_of[k]) } }
+        for k in 0..insns.len() { if bit_test(insns, k) is .Some(bits) { switch_on_bits(mut g, bits, block_of[bits.check], block_of[k]) } }
     }
     g
 }
 
 /// Makes the block `jump`, which ends with the bit test `bits` of 32-bit x86 code, a switch whose cases are the bits that are set. `at` is the block with the first check of
-/// its index. Only when both ways do nothing but return in one block, and the index that has no bit set goes to the same place as one that the checks stop.
-priv fn switch_on_bits(mut g: Cfg, insns: [Insn], bits: BitTest, at: u64, jump: u64) {
+/// its index. Only when both ways stay in the function, and the index that has no bit set goes to the same place as one that the checks stop. What the two do there is read as with a table.
+priv fn switch_on_bits(mut g: Cfg, bits: BitTest, at: u64, jump: u64) {
     if !(g.blocks[jump].end is .Branch) || g.succs[jump].len() != 2 || !checks_join(g, at, jump) { return }
     let way: u64 = if bits.taken { 0 } else { 1 }
     let case: u64 = g.succs[jump][way]
     let other: u64 = g.succs[jump][1 - way]
     if other != g.succs[at][0] || case == other { return }
-    for to in [case, other] {
-        let b = g.blocks[to]
-        if !(b.end is .Return) || b.tail != NONE || b.last <= b.first { return }
-        if !(insns[b.last - 1].flow is .Return) { return }
-    }
+    // A branch out of the function has an empty block.
+    for to in [case, other] { if g.blocks[to].last <= g.blocks[to].first { return } }
     let t: Table = Table { to: [], map: [], at: NONE, map_at: NONE, index: NONE, other: NONE, low: bits.low, register: bits.index, load: bits.load }
     for n in bits.low..bits.high + 1 { t.to.push(if ((bits.mask >> n.to_u64()) & 1) != 0 { case } else { other }) }
     if !t.to.contains(case) { return }

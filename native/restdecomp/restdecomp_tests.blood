@@ -13276,7 +13276,7 @@ test "a test of a bit in a 32-bit x86 file can have a moved index, whose cases s
 }
 
 test "a test of a bit in a 32-bit x86 file with an unknown mask, an index that is not checked or another place to go to is refused" {
-    let rows: [(str, str); 9] = [
+    let rows: [(str, str); 8] = [
         // mov ecx, [esp + 4]; cmp ecx, 9; ja default; mov edx, [esp + 8]; bt edx, ecx; jae default; mov eax, 10; ret; default: mov eax, -1; ret
         ("8b4c2404 83f909 770f 8b542408 0fa3ca 7306 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x100d"),
         // The same with mov edx, 0x20a; bt eax, ecx
@@ -13289,14 +13289,95 @@ test "a test of a bit in a 32-bit x86 file with an unknown mask, an index that i
         ("8b4c2404 83f909 7716 ba0a020000 0fa3ca 7306 b80a000000 c3 b8ffffffff c3 b805000000 c3", "`bt` at rva 0x100e"),
         // ja and jae into the middle of the last mov
         ("8b4c2404 83f909 7711 ba0a020000 0fa3ca 7307 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x100e"),
-        // The case goes on: mov eax, 10; jmp 0x1020; default: mov eax, -1; ret; 0x1020: inc eax; ret
-        ("8b4c2404 83f909 7711 ba0a020000 0fa3ca 7307 b80a000000 eb06 b8ffffffff c3 40 c3", "`bt` at rva 0x100e"),
         // The case writes: mov edx, [esp + 8]; mov dword ptr [edx], 1; mov eax, 10; ret
         ("8b4c2404 83f909 771a ba0a020000 0fa3ca 7310 8b542408 c70201000000 b80a000000 c3 b8ffffffff c3", "a switch case that does not only return a value at rva 0x1013"),
         // The case returns the mask register: mov eax, edx; ret
         ("8b4c2404 83f909 770d ba0a020000 0fa3ca 7303 8bc2 c3 b8ffffffff c3", "a return of an unknown value at rva 0x1015"),
     ]
     for r in rows { assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported" }
+}
+
+test "the case and the default of a test of a bit in a 32-bit x86 file can have assignments, pointer accesses and calls" {
+    // push esi; mov esi, [esp + 12]; mov ecx, [esp + 8]; cmp ecx, 9; ja 0x102e; mov edx, 0x20a; bt edx, ecx; jae 0x102e; mov ecx, [esp + 16]; mov dword ptr [ecx], 5; push esi; call 0x1100;
+    // add esp, 4; inc eax; jmp end; 0x102e: mov ecx, [esp + 16]; mov eax, [ecx + 4]; end: pop esi; ret
+    let image = coded_x86("56 8b74240c 8b4c2408 83f909 7720 ba0a020000 0fa3ca 7316 8b4c2410 c70105000000 56 e8d8000000 83c404 40 eb07 8b4c2410 8b4104 5e c3")
+    // mov eax, [esp + 4]; imul eax, [esp + 4]; ret
+    put(mut image, 0x1100, bytes_of("8b442404 0faf442404 c3"))
+    let c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_2;
+
+            switch (param_1) {
+            case 1:
+            case 3:
+            case 9: {
+                *param_3 = 5;
+                int call_1 = sub_1100(param_2);
+                var_2 = call_1 + 1;
+                break;
+            }
+            default:
+                var_1 = *(int*)((char*)param_3 + 4);
+                var_2 = var_1;
+                break;
+            }
+            return var_2;
+        }
+        """
+    assert image_c_x86(image)?.trim() == c.trim()
+    // mov ecx, [esp + 4]; cmp ecx, 9; ja 0x101a; mov edx, 0x20a; bt edx, ecx; jae 0x101a; mov eax, 10; jmp 0x1020; 0x101a: mov eax, -1; ret; 0x1020: inc eax; ret
+    assert c_x86("8b4c2404 83f909 7711 ba0a020000 0fa3ca 7307 b80a000000 eb06 b8ffffffff c3 40 c3")?
+        == "int Max(int param_1) {\n    switch (param_1) {\n    case 1:\n    case 3:\n    case 9:\n        break;\n    default:\n        return -1;\n    }\n    return 11;\n}\n"
+}
+
+test "the case of a test of a bit in a 32-bit x86 file can have a loop and a break, and fall into the default" {
+    // mov eax, [esp + 8]; mov ecx, [esp + 4]; cmp ecx, 9; ja 0x1021; mov edx, 0x20a; bt edx, ecx; jae 0x1021; 0x1017: add eax, eax; dec ecx; jne 0x1017; cmp eax, 100; jg end; 0x1021: add eax, 10; end: ret
+    let c: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+            int var_2;
+            int var_3;
+            int var_5;
+
+            var_3 = param_2;
+            switch (param_1) {
+            case 1:
+            case 3:
+            case 9:
+                var_1 = param_2;
+                var_2 = param_1;
+                do {
+                    var_1 = var_1 + var_1;
+                    var_2 = var_2 - 1;
+                } while (var_2 != 0);
+                if (var_1 > 100) {
+                    var_5 = var_1;
+                    break;
+                }
+                var_3 = var_1;
+            default:
+                var_5 = var_3 + 10;
+                break;
+            }
+            return var_5;
+        }
+        """
+    assert c_x86("8b442408 8b4c2404 83f909 7714 ba0a020000 0fa3ca 730a 01c0 49 75fb 83f864 7f03 83c00a c3")?.trim() == c.trim()
+}
+
+test "a case of a test of a bit in a 32-bit x86 file that shares only a part, that other code leads to or that leaves the stack pointer different is refused" {
+    let rows: [(str, str); 4] = [
+        // mov ecx, [esp + 4]; cmp ecx, 9; ja default; mov edx, 0x20a; bt edx, ecx; jae default; mov eax, [esp + 8]; cmp eax, 5; jg both; mov eax, 1; jmp end;
+        // default: mov eax, [esp + 12]; cmp eax, 6; jg both; mov eax, 2; jmp end; both: imul eax, eax; end: inc eax; ret
+        ("8b4c2404 83f909 771a ba0a020000 0fa3ca 7310 8b442408 83f805 7f17 b801000000 eb13 8b44240c 83f806 7f07 b802000000 eb03 0fafc0 40 c3", "switch cases that do not go on at one place at rva 0x102a"),
+        // cmp dword ptr [esp + 8], 0; je case; the same checks; case: mov eax, [esp + 12]; mov dword ptr [eax], 1; jmp end; default: mov eax, [esp + 12]; mov dword ptr [eax], 2; end: ret
+        ("837c240800 7413 8b4c2404 83f909 7716 ba0a020000 0fa3ca 730c 8b44240c c70001000000 eb0a 8b44240c c70002000000 c3", "branches that are not nested at rva 0x1005"),
+        // The same checks; push [esp + 8]; call 0x1100; three nop, or add esp, 8; jmp end; default: xor eax, eax; end: ret
+        ("8b4c2404 83f909 7718 ba0a020000 0fa3ca 730e ff742408 e8e4000000 909090 eb02 31c0 c3", "a switch case that changes the stack pointer at rva 0x1021"),
+        ("8b4c2404 83f909 7718 ba0a020000 0fa3ca 730e ff742408 e8e4000000 83c408 eb02 31c0 c3", "a switch case that changes the stack pointer at rva 0x1021"),
+    ]
+    for r in rows { assert switch_refused(r.0, []) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported" }
 }
 
 test "cases of a switch in a 32-bit x86 file with assignments, pointer accesses and calls end with a break at its end" {
