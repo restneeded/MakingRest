@@ -3342,10 +3342,6 @@ test "an indirect call in a 32-bit x86 file of a parameter with a long double an
     // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; fld tbyte ptr [esp]; fstp st(0); call [esp + 16]; add esp, 12; inc eax; ret,
     // where it can be a variable
     refused.push(("83ec0c db6c2414 db3c24 db2c24 ddd8 ff542410 83c40c 40 c3", "$unclear at rva 0x100f"))
-    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; mov ecx, 5; mov edx, 6; call [esp + 16]; inc eax; ret, which is fastcall
-    refused.push(("83ec0c db6c2414 db3c24 b905000000 ba06000000 ff542410 40 c3", "an indirect call of a parameter with a `long double` that is fastcall at rva 0x1014"))
-    // mov ecx, 5; mov edx, 6; call [esp + 4]; fld tbyte ptr [esp + 8]; faddp; ret, which is fastcall with one as its result
-    refused.push(("b905000000 ba06000000 ff542404 db6c2408 dec1 c3", "an indirect call of a parameter with a `long double` that is fastcall at rva 0x100a"))
     // mov eax, [esp + 4]; call [eax]; fld tbyte ptr [esp + 8]; faddp; ret, which is no parameter
     refused.push(("8b442404 ff10 db6c2408 dec1 c3", "an indirect call of a loaded pointer with a `long double` at rva 0x1004"))
     for r in refused {
@@ -3484,7 +3480,7 @@ test "an indirect call in a 32-bit x86 file of a pointer to a thiscall function 
     let pushed = "83ec0c db6c2414 db3c24 6a05 ff542414"
     let conventions = "a parameter that is called with different calling conventions"
     let results = "a parameter that is called with different types of results"
-    let refused: [(str, str); 8] = [
+    let refused: [(str, str); 7] = [
         // The call; add esp, 12; inc eax; ret, where the caller removes it, so `ecx` is for nothing
         ("$call 83c40c 40 c3", "an indirect call of a parameter that can have arguments at rva 0x100f"),
         // The call; the pushed one; inc eax; ret, which is stdcall, and the same with add esp, 16 after it, which is cdecl
@@ -3496,8 +3492,6 @@ test "an indirect call in a 32-bit x86 file of a pointer to a thiscall function 
         ("$call 8b442414 db38 $call 40 c3", "$results at rva 0x1028"),
         // The call; push 5; mov ecx, 5; call [esp + 8]; inc eax; ret, with an `int` as the argument
         ("$call 6a05 b905000000 ff542408 40 c3", "a parameter that is called with different types of arguments at rva 0x101a"),
-        // mov eax, [esp + 4]; the call with mov edx, 6 as call [eax*4 + 0x10002380]; inc eax; ret, which is a fastcall one in a table
-        ("8b442404 83ec0c db6c2414 db3c24 b905000000 ba06000000 ff148580230010 40 c3", "an indirect call of a loaded pointer with a `long double` that is fastcall at rva 0x1018"),
         // mov ecx, [esp + 4]; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; mov eax, [ecx]; call [eax + 8]; add esp, 12; inc eax; ret, which is cdecl
         ("8b4c2404 83ec0c db6c2414 db3c24 8b01 ff5008 83c40c 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1010"),
     ]
@@ -3506,6 +3500,91 @@ test "an indirect call in a 32-bit x86 file of a pointer to a thiscall function 
     }
 }
 
+test "an indirect call in a 32-bit x86 file of a pointer to a fastcall function with a long double argument and result has their types" {
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; mov ecx, 5; mov edx, 6; call [esp + 16], where the function removes the 12 bytes
+    let set = "83ec0c db6c2414 db3c24 b905000000 ba06000000"
+    let call = "$set ff542410"
+    let pointer = "long double (__fastcall *param_1)(int, int, long double), long double param_2"
+    let made = "long double call_1 = param_1(5, 6, param_2);"
+    let cases: [(str, str); 9] = [
+        // sub esp, 12; fld tbyte ptr [esp + 28]; fstp tbyte ptr [esp]; mov edx, [esp + 24]; mov ecx, [esp + 20]; call [esp + 16]; mov ecx, [esp + 8];
+        // fstp tbyte ptr [ecx]; xor eax, eax; ret
+        ("83ec0c db6c241c db3c24 8b542418 8b4c2414 ff542410 8b4c2408 db39 33c0 c3",
+            "int Max(long double (__fastcall *param_1)(long double*, int, long double), long double* param_2, int param_3, long double param_4) {\n    long double call_1 = param_1(param_2, param_3, param_4);\n    *param_2 = call_1;\n    return 0;\n}\n"),
+        // The call; fld tbyte ptr [esp + 8]; fmulp; ret
+        ("$call db6c2408 dec9 c3", "long double Max($pointer) {\n    $made\n    return call_1 * param_2;\n}\n"),
+        // cmp dword ptr [esp + 4], 0; jne 0x100c; fld tbyte ptr [esp + 8]; ret; 0x100c: the call; fld tbyte ptr [esp + 8]; faddp; ret
+        ("837c240400 7505 db6c2408 c3 $call db6c2408 dec1 c3",
+            "long double Max($pointer) {\n    if (param_1 == 0) {\n        return param_2;\n    }\n    $made\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; test eax, eax; je 0x1020; the call as call eax; fstp st(0); 0x1020: mov eax, 7; ret, which drops the result
+        ("8b442404 85c0 7418 $set ffd0 ddd8 b807000000 c3",
+            "int Max(double (__fastcall *param_1)(int, int, long double), long double param_2) {\n    if (param_1 != 0) {\n        param_1(5, 6, param_2);\n    }\n    return 7;\n}\n"),
+        // The call; fstp st(0); the call; mov ecx, [esp + 20]; fstp tbyte ptr [ecx]; xor eax, eax; ret, where the second one shows the type of the first
+        ("$call ddd8 $call 8b4c2414 db39 33c0 c3",
+            "int Max($pointer, long double* param_3) {\n    param_1(5, 6, param_2);\n    long double call_2 = param_1(5, 6, param_2);\n    *param_3 = call_2;\n    return 0;\n}\n"),
+        // mov ecx, 5; mov edx, 6; call [esp + 4]; fld tbyte ptr [esp + 8]; faddp; ret
+        ("b905000000 ba06000000 ff542404 db6c2408 dec1 c3",
+            "long double Max(long double (__fastcall *param_1)(int, int), long double param_2) {\n    long double call_1 = param_1(5, 6);\n    return call_1 + param_2;\n}\n"),
+        // The call; inc eax; ret
+        ("$call 40 c3", "int Max(int (__fastcall *param_1)(int, int, long double), long double param_2) {\n    int call_1 = param_1(5, 6, param_2);\n    return call_1 + 1;\n}\n"),
+        // mov eax, [esp + 4]; the call as call [eax]; fld tbyte ptr [esp + 8]; faddp; ret
+        ("8b442404 $set ff10 db6c2408 dec1 c3",
+            "long double Max(int* param_1, long double param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    long double call_1 = (*(long double (__fastcall *)(int, int, long double))var_1)(5, 6, param_2);\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; the call as call [eax*4 + 0x10002380]; fld tbyte ptr [esp + 8]; faddp; ret
+        ("8b442404 $set ff148580230010 db6c2408 dec1 c3",
+            "long double Max(int param_1, long double param_2) {\n    int var_1;\n\n    var_1 = ((int*)0x10002380)[param_1];\n    long double call_1 = (*(long double (__fastcall *)(int, int, long double))var_1)(5, 6, param_2);\n    return call_1 + param_2;\n}\n"),
+    ]
+    for c in cases { assert image_c_x86(coded_x86(c.0))? == c.1 }
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to a fastcall void function with integers, a long double, a double, a float and a pointer has their types" {
+    // push [ebp + 44]; sub esp, 24; fld dword ptr [ebp + 40]; fstp dword ptr [esp + 20]; fld qword ptr [ebp + 32]; fstp qword ptr [esp + 12];
+    // fld tbyte ptr [ebp + 20]; fstp tbyte ptr [esp]; mov edx, [ebp + 16]; mov ecx, [ebp + 12]; call [ebp + 8], where the function removes the 28 bytes
+    let call = "ff752c 83ec18 d94528 d95c2414 dd4520 dd5c240c db6d14 db3c24 8b5510 8b4d0c ff5508"
+    let types = "int, int, long double, double, float"
+    let others = "int param_2, int param_3, long double param_4, double param_5, float param_6"
+    let given = "param_1(param_2, param_3, param_4, param_5, param_6, param_7);"
+    // push ebp; mov ebp, esp; the call; mov ecx, [ebp + 44]; fld tbyte ptr [ecx]; fstp tbyte ptr [ecx + 12]; mov eax, [ebp + 12]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec $call 8b4d2c db29 db790c 8b450c 5d c3"))?
+        == "int Max(void (__fastcall *param_1)($types, long double*), $others, long double* param_7) {\n    long double var_1;\n\n    $given\n    var_1 = *param_7;\n    *(long double*)((char*)param_7 + 12) = var_1;\n    return param_2;\n}\n"
+    // push ebp; mov ebp, esp; cmp dword ptr [ebp + 8], 0; je 0x102c; the call; 0x102c: mov eax, 7; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 837d0800 7423 $call b807000000 5d c3"))?
+        == "int Max(void (__fastcall *param_1)($types, int), $others, int param_7) {\n    if (param_1 != 0) {\n        $given\n    }\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to a fastcall function with a long double and another convention, cleanup or result is refused" {
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; mov ecx, 5; mov edx, 6; call [esp + 16]
+    let set = "83ec0c db6c2414 db3c24 b905000000 ba06000000"
+    let call = "$set ff542410"
+    // The same with push 6 for the second mov, and call [esp + 20], and with push 6; push 5 for both, and call [esp + 24]
+    let one = "83ec0c db6c2414 db3c24 6a06 b905000000 ff542414"
+    let pushed = "83ec0c db6c2414 db3c24 6a06 6a05 ff542418"
+    let conventions = "a parameter that is called with different calling conventions"
+    let results = "a parameter that is called with different types of results"
+    let refused: [(str, str); 9] = [
+        // The call; add esp, 12; inc eax; ret, where the caller removes it, so `ecx` and `edx` are for nothing
+        ("$call 83c40c 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1014"),
+        // The call; the one with one push; inc eax; ret, which is thiscall
+        ("$call $one 40 c3", "$conventions at rva 0x1029"),
+        // The call; the pushed one; inc eax; ret, which is stdcall, and the same with add esp, 20 after it, which is cdecl
+        ("$call $pushed 40 c3", "$conventions at rva 0x1026"),
+        ("$call $pushed 83c414 40 c3", "$conventions at rva 0x1026"),
+        // The call; mov eax, [esp + 20]; fstp tbyte ptr [eax]; the call; mov eax, [esp + 20]; fstp qword ptr [eax]; xor eax, eax; ret, with a `double`
+        ("$call 8b442414 db38 $call 8b442414 dd18 33c0 c3", "$results at rva 0x1032"),
+        // The same with inc eax; ret after the second call, for an `int`
+        ("$call 8b442414 db38 $call 40 c3", "$results at rva 0x1032"),
+        // The call; push 5; mov ecx, 5; mov edx, 6; call [esp + 8]; inc eax; ret, with an `int` as the argument on the stack
+        ("$call 6a05 b905000000 ba06000000 ff542408 40 c3", "a parameter that is called with different types of arguments at rva 0x1024"),
+        // mov eax, [esp + 4]; the call as call [eax*4 + 0x10002380]; add esp, 12; inc eax; ret, which is cdecl
+        ("8b442404 $set ff148580230010 83c40c 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1018"),
+        // mov ecx, [esp + 4]; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; mov edx, 6; mov eax, [ecx]; call [eax + 8]; inc eax; ret,
+        // where `ecx` can be only what the pointer was loaded through
+        ("8b4c2404 83ec0c db6c2414 db3c24 ba06000000 8b01 ff5008 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1015"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
 test "an indirect call in a 32-bit x86 file of a parameter with a long double in one call and another type in the next is refused" {
     let arguments = "a parameter that is called with different types of arguments"
     let results = "a parameter that is called with different types of results"
