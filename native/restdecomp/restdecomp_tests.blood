@@ -3060,6 +3060,55 @@ test "an indirect call in a 32-bit x86 file of a parameter with results of diffe
     }
 }
 
+test "an indirect call in a 32-bit x86 file of a parameter whose signed 64-bit result is computed with, shifted, stored and returned is one of a pointer to a long long function" {
+    // push ebp; mov ebp, esp; push [ebp + 20]; sub esp, 8; fld qword ptr [ebp + 12]; fstp qword ptr [esp]; call [ebp + 8]; add esp, 12;
+    // add eax, [ebp + 24]; adc edx, [ebp + 28]; shrd eax, edx, 3; sar edx, 3; mov ecx, [ebp + 32]; mov [ecx], eax; mov [ecx + 4], edx; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec ff7514 83ec08 dd450c dd1c24 ff5508 83c40c 034518 13551c 0facd003 c1fa03 8b4d20 8901 895104 5d c3"))?
+        == "long long Max(long long (*param_1)(double, int), double param_2, int param_3, long long param_4, long long* param_5) {\n    long long call_1 = param_1(param_2, param_3);\n    *param_5 = (call_1 + param_4) >> 3;\n    return (call_1 + param_4) >> 3;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter whose unsigned 64-bit result is shifted, compared, stored and returned is one of a pointer to an unsigned long long function" {
+    // push ebp; mov ebp, esp; push [ebp + 16]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [ebp + 8]; add esp, 8;
+    // mov ecx, [ebp + 16]; shrd eax, edx, 4; shr edx, 4; cmp edx, 1; ja 0x1029; jb 0x102e; cmp eax, 0; jbe 0x102e;
+    // 0x1029: mov [ecx], eax; mov [ecx + 4], edx; 0x102e: pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec ff7510 51 d9450c d91c24 ff5508 83c408 8b4d10 0facd004 c1ea04 83fa01 7707 720a 83f800 7605 8901 895104 5d c3"))?
+        == "unsigned long long Max(unsigned long long (*param_1)(float, unsigned long long*), float param_2, unsigned long long* param_3) {\n    unsigned long long call_1 = param_1(param_2, param_3);\n    if ((call_1 >> 4) > 4294967296) {\n        *param_3 = call_1 >> 4;\n    }\n    return call_1 >> 4;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter whose high half is used alone, apart from the low one or in a later block is refused" {
+    let refused: [(str, str); 3] = [
+        // call [esp + 4]; mov eax, edx; ret
+        ("ff542404 8bc2 c3", "an indirect call with a result of unknown type at rva 0x1000"),
+        // call [esp + 4]; mov ecx, [esp + 8]; mov [ecx], eax; mov [ecx + 8], edx; mov eax, 7; ret, which can be a `struct` of two numbers
+        ("ff542404 8b4c2408 8901 895108 b807000000 c3", "an indirect call with a result of unknown type at rva 0x1000"),
+        // call [esp + 4]; test eax, eax; jne 0x100b; xor eax, eax; ret; 0x100b: mov eax, edx; ret
+        ("ff542404 85c0 7503 33c0 c3 8bc2 c3", "a return of an unknown value at rva 0x100d"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with a 64-bit result and one of another type is refused" {
+    let refused: [(str, str); 5] = [
+        // push esi; call [esp + 8]; mov esi, eax; call [esp + 8]; add eax, esi; adc edx, 0; pop esi; ret, with an `int` first
+        ("56 ff542408 8bf0 ff542408 03c6 83d200 5e c3", "a parameter that is called with different types of results at rva 0x1007"),
+        // call [esp + 4]; fstp st(0); call [esp + 4]; add eax, 1; adc edx, 0; ret, with a `double` first
+        ("ff542404 ddd8 ff542404 83c001 83d200 c3", "a parameter that is called with different types of results at rva 0x1006"),
+        // push esi; push edi; call [esp + 12]; mov esi, eax; mov edi, edx; mov edx, [esp + 12]; call edx; add esi, eax; mov eax, esi; mov edx, edi;
+        // pop edi; pop esi; ret, with an `int` last
+        ("56 57 ff54240c 8bf0 8bfa 8b54240c ffd2 03f0 8bc6 8bd7 5f 5e c3", "a parameter that is called with different types of results at rva 0x100e"),
+        // The same with fstp st(0) instead of the add, with a `double` last
+        ("56 57 ff54240c 8bf0 8bfa 8b54240c ffd2 ddd8 8bc6 8bd7 5f 5e c3", "a parameter that is called with different types of results at rva 0x100e"),
+        // push esi; push edi; call [esp + 12]; shrd eax, edx, 1; sar edx, 1; mov esi, eax; mov edi, edx; mov edx, [esp + 12]; call edx;
+        // shrd eax, edx, 1; shr edx, 1; add eax, esi; adc edx, edi; pop edi; pop esi; ret, where only the first one has a sign
+        ("56 57 ff54240c 0facd001 c1fa01 8bf0 8bfa 8b54240c ffd2 0facd001 c1ea01 03c6 13d7 5f 5e c3", "a parameter that is called with different types of results at rva 0x1015"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a pointer to a void function that a test for 0 skips is in an if" {
     // mov eax, [esp + 4]; test eax, eax; je 0x100a; call eax; 0x100a: mov eax, 7; ret
     assert image_c_x86(coded_x86("8b442404 85c0 7402 ffd0 b807000000 c3"))?
