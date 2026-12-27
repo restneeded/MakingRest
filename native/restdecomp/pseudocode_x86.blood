@@ -10,7 +10,7 @@
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
-/// while the control word that the function set makes that truncate. `fld` and `fstp` of 10 bytes copy a `long double`, which is a parameter of three slots, on the stack, or what a pointer parameter points to at its address or a fixed offset, and can be returned. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and another one, a `double` or a `float`, which has a cast to `long double`, also of each operand when it was computed on the x87 stack and not stored. `fstp` of one as a `double` or `float` is a cast of all of it. The comparisons below take one too, except `fxam`, and cast the other side to it. Any other use of one is refused, also arithmetic with one and an integer, a constant that x87 made or the result of a call that was not stored. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float` or `double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. When nothing removes its arguments and the stack is right without that, it is a pointer to a stdcall function, with the same arguments and results. When the block also sets `ecx` before the call and nothing reads that, it is a pointer to a thiscall function, with that, an integer of 4 bytes or a pointer parameter, as its first argument, and with the same others and results. When it sets `edx` so too, it is a pointer to a fastcall function, with these two, each an integer of 4 bytes or a pointer parameter, as its first arguments, and with the same others and results. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. One through a pointer that the code loads at a fixed offset from a pointer parameter, or from one that was loaded so, has the same arguments, results and conventions, with a cast of that to its type. When it is loaded through a pointer parameter in `ecx`, without arguments on the stack or with ones that nothing removes, that is also the first argument of a thiscall function. So it is when that is a table of them, which a register was loaded with right at the address in `ecx`, and the call goes through that register. A branch on a
+/// while the control word that the function set makes that truncate. `fld` and `fstp` of 10 bytes copy a `long double`, which is a parameter of three slots, on the stack, or what a pointer parameter points to at its address or a fixed offset, and can be returned. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and another one, a `double` or a `float`, which has a cast to `long double`, also of each operand when it was computed on the x87 stack and not stored. So has an integer of `fild`, `fiadd` and so on, with or without a sign, and a constant that x87 made is one with all its bits. `fstp` of one as a `double` or `float` is a cast of all of it, and so is `fisttp`, or `fistp` that truncates, to an integer. The comparisons below take one too, except `fxam`, and cast the other side to it. Any other use of one is refused, also arithmetic with one and the result of a call or of any other x87 instruction that was not stored. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float` or `double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. When nothing removes its arguments and the stack is right without that, it is a pointer to a stdcall function, with the same arguments and results. When the block also sets `ecx` before the call and nothing reads that, it is a pointer to a thiscall function, with that, an integer of 4 bytes or a pointer parameter, as its first argument, and with the same others and results. When it sets `edx` so too, it is a pointer to a fastcall function, with these two, each an integer of 4 bytes or a pointer parameter, as its first arguments, and with the same others and results. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. One through a pointer that the code loads at a fixed offset from a pointer parameter, or from one that was loaded so, has the same arguments, results and conventions, with a cast of that to its type. When it is loaded through a pointer parameter in `ecx`, without arguments on the stack or with ones that nothing removes, that is also the first argument of a thiscall function. So it is when that is a table of them, which a register was loaded with right at the address in `ecx`, and the call goes through that register. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -117,14 +117,16 @@ priv struct Expr {
     half: Option<Half> = .None
     /// It is a `float`.
     single: bool = false
-    /// It is a `long double`, of 80 bits. Only a copy of all of it, a cast from and to a `float` or `double`, arithmetic and comparisons are read here.
+    /// It is a `long double`, of 80 bits. Only a copy of all of it, a cast from and to a `float`, `double` or integer, arithmetic and comparisons are read here.
     tword: bool = false
-    /// It is in `ST(0)` or below without being a `float` or `double` that the code rounded or only copied, nor a sum, difference, product or quotient of such: a constant or
-    /// integer that x87 made, the result of a call or of any other instruction, or what was computed with one. So what it is as a `long double` is not known.
+    /// It is in `ST(0)` or below without being an integer, a constant that x87 made, or a `float` or `double` that the code rounded or only copied, nor a sum, difference, product or
+    /// quotient of such: the result of a call or of any other instruction, or what was computed with one. So what it is as a `long double` is not known.
     vague: bool = false
+    /// The `long double` constant that `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` or `fldln2` made, which has more bits than the `double` in `text`, until `fstp` rounds it. Otherwise empty.
+    exact: str = ""
     /// The code computed it and then rounded it to its type. The C needs a cast to that type before one to `long double`, which would keep all bits that x87 has.
     rounds: bool = false
-    /// The same number after `fstp` rounded it, when it is a computed `double` on the x87 stack, or `NONE`.
+    /// The same number after `fstp` rounded it, when it is a computed `double`, an integer or a constant on the x87 stack, or `NONE`.
     stored: u64 = NONE
     /// It is the 1 or 0 of `fld1` or `fldz`, or the 0 of an `xmm` register that was cleared, which is the same as a `float` and as a `double`, so it has the type of what it is used with.
     either: bool = false
@@ -1587,18 +1589,20 @@ priv fn Machine.deep(m: Machine, far: u64) -> u64 {
     if far > m.below.len() { NONE } else { m.below[m.below.len() - far] }
 }
 
-/// `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` or `fldln2`, which push a constant. The C has the `double` nearest to it.
+/// `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` or `fldln2`, which push a constant. The C has the `double` nearest to it, and next to a
+/// `long double` the 21 digits that give all 64 bits of the mantissa. x87 rounds these to the nearest, so while it truncates they are not known. 1 and 0 always are.
 priv fn Machine.push_constant(mut m: Machine, name: str) fails { BadImage } {
-    let text: str = match name {
-        "fld1" => "1.0",
-        "fldz" => "0.0",
-        "fldpi" => "3.141592653589793",
-        "fldl2e" => "1.4426950408889634",
-        "fldl2t" => "3.321928094887362",
-        "fldlg2" => "0.3010299956639812",
-        _ => "0.6931471805599453",
+    let (text, exact): (str, str) = match name {
+        "fld1" => ("1.0", ""),
+        "fldz" => ("0.0", ""),
+        "fldpi" => ("3.141592653589793", "3.14159265358979323846L"),
+        "fldl2e" => ("1.4426950408889634", "1.44269504088896340736L"),
+        "fldl2t" => ("3.321928094887362", "3.32192809488736234787L"),
+        "fldlg2" => ("0.3010299956639812", "0.301029995663981195214L"),
+        _ => ("0.6931471805599453", "0.693147180559945309417L"),
     }
-    m.exprs.push(Expr { text, level: ATOM, either: name is "fld1" | "fldz", vague: true })
+    let either: bool = name is "fld1" | "fldz"
+    m.exprs.push(Expr { text, level: ATOM, either, vague: m.cuts && !either, exact: if m.cuts { "" } else { exact } })
     m.push_top(m.exprs.len() - 1)?
 }
 
@@ -1786,12 +1790,24 @@ priv fn Machine.widened(mut m: Machine, value: u64) -> u64 fails { BadImage } {
     value
 }
 
-/// The value with the index `value` in `exprs` as a `long double`, which has every `float` and `double`. The x87 stack does not round a computed one to
-/// its type, so that is computed from its operands as `long double` instead, and only one that the code stored in between is rounded first. One that is
-/// `vague` or an integer is refused as `other`.
+/// The value with the index `value` in `exprs` as a `long double`, which has every `float`, `double` and integer that x87 loads, with its sign or without. The x87 stack
+/// does not round a computed one to its type, so that is computed from its operands as `long double` instead, and only one that the code stored in between is
+/// rounded first. A constant that x87 made has all its bits. One that is `vague` is refused as `other`.
 priv fn Machine.lengthened(mut m: Machine, value: u64, other: str) -> u64 fails { BadImage } {
     if m.exprs[value].tword { return value }
-    if m.exprs[value].vague || m.exprs[value].whole is .Some(_) { fail m.refuse(other) }
+    if m.exprs[value].either || m.exprs[value].exact != "" {
+        let text: str = if m.exprs[value].either { "${std.text.replace(m.exprs[value].text, "f", "")}L" } else { m.exprs[value].exact.clone() }
+        m.exprs.push(Expr { text, level: ATOM, tword: true })
+        return m.exprs.len() - 1
+    }
+    if m.exprs[value].vague { fail m.refuse(other) }
+    // Not a cast of the cast to `double`, which can round one of 8 bytes.
+    if m.exprs[value].whole is .Some(held) {
+        let _ = m.value("(long double)${m.c(held, ATOM)?}", PRODUCT)?
+        let cast: u64 = m.exprs.len() - 1
+        m.exprs[cast].tword = true
+        return cast
+    }
     if m.exprs[value].made.clone() is .Some((name, x, y)) {
         let a: u64 = m.lengthened(x, other)?
         let b: u64 = if y == x { a } else { m.lengthened(y, other)? }
@@ -1869,7 +1885,7 @@ priv fn Machine.compute(mut m: Machine, image: view Image, name: str, at: Mem) f
 }
 
 /// `fiadd`, `fisub`, `fisubr`, `fimul`, `fidiv` or `fidivr` of `ST(0)` by the signed integer of 2 or 4 bytes at `at`, which a `double` has as it
-/// is. So it is cast to one, and so is a `float` in `ST(0)`.
+/// is. So it is cast to one, and so is a `float` in `ST(0)`. Next to a `long double` it is cast to that.
 priv fn Machine.compute_whole(mut m: Machine, i: Insn, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`${i.name}` with nothing on the x87 stack") }
     let name: str = match i.name { "fiadd" => "fadd", "fisub" => "fsub", "fisubr" => "fsubr", "fimul" => "fmul", "fidiv" => "fdiv", _ => "fdivr" }
@@ -1898,7 +1914,8 @@ priv fn Machine.between(mut m: Machine, i: Insn, num: u8) fails { BadImage } {
 
 /// The x87 instruction `name` on two values, as indexes in `exprs`, as they are on the x87 stack. `fsubr` and
 /// `fdivr` are `fsub` and `fdiv` with the operands swapped. A `long double` only adds, subtracts, multiplies and divides, and
-/// the C then computes with all 80 bits as x87 does. A `float` or `double` next to it has a cast of its own, and anything else is refused.
+/// the C then computes with all 80 bits as x87 does. A `float`, `double` or integer next to it has a cast of its own, and a constant that x87 made
+/// has all its bits. Anything else is refused.
 priv fn Machine.combined(mut m: Machine, name: str, first: u64, second: u64) -> u64 fails { BadImage } {
     let basic: bool = name is "fadd" | "fsub" | "fsubr" | "fmul" | "fdiv" | "fdivr"
     let tword: bool = m.exprs[first].tword || m.exprs[second].tword
@@ -1914,7 +1931,7 @@ priv fn Machine.combined(mut m: Machine, name: str, first: u64, second: u64) -> 
         return value
     }
     let vague: bool = !basic
-    for operand in [first, second] { if m.exprs[operand].vague || m.exprs[operand].whole is .Some(_) { vague = true } }
+    for operand in [first, second] { if m.exprs[operand].vague { vague = true } }
     let (x, y): (u64, u64) = (first, second)
     if m.exprs[y].single { x = m.lowered(x) }
     if m.exprs[x].single { y = m.lowered(y) }
@@ -2111,27 +2128,14 @@ priv fn Machine.examine(mut m: Machine, name: str) fails { BadImage } {
     m.order(x, m.exprs.len() - 1)?
 }
 
-/// The value with the index `value` in `exprs` as the `long double` that a comparison with one has. x87 has 0, 1 and every integer of `fild`
-/// or `ficom` as it is, and so does a `long double`. All others are as in arithmetic with one.
-priv fn Machine.compared_long(mut m: Machine, value: u64) -> u64 fails { BadImage } {
-    if m.exprs[value].either {
-        m.exprs.push(Expr { text: "${std.text.replace(m.exprs[value].text, "f", "")}L", level: ATOM, tword: true })
-        return m.exprs.len() - 1
-    }
-    if m.exprs[value].whole is .Some(held) {
-        m.exprs.push(Expr { text: "(long double)${m.c(held, ATOM)?}", level: PRODUCT, tword: true })
-        return m.exprs.len() - 1
-    }
-    m.lengthened(value, "a comparison of a `long double` and another type")?
-}
-
 /// Puts the comparison of two values, as indexes in `exprs`, in the x87 status word. When only one of them is a `float`, it is cast to a `double`,
 /// and when only one is a `long double`, the other one is cast to that.
 priv fn Machine.order(mut m: Machine, first: u64, second: u64) fails { BadImage } {
     let (x, y): (u64, u64) = (first, second)
     if m.exprs[x].tword || m.exprs[y].tword {
-        x = m.compared_long(x)?
-        y = m.compared_long(y)?
+        let other = "a comparison of a `long double` and another type"
+        x = m.lengthened(x, other)?
+        y = m.lengthened(y, other)?
         m.status = .Some((x, y))
         return
     }
@@ -2166,6 +2170,12 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
         value = m.widened(from)?
         // This is a computed `float` that was made again as a `double`.
         if !(m.exprs[from].made is .None) { m.exprs[value].rounds = true }
+        // What was computed with an integer or constant still has it as x87 does, so the rounded one is another. It has one index for all stores too.
+        else if value == from && (m.exprs[from].either || m.exprs[from].exact != "" || m.exprs[from].whole is .Some(_)) {
+            m.exprs.push(Expr { text: m.exprs[from].text.clone(), level: m.exprs[from].level, rounds: m.exprs[from].exact != "" })
+            value = m.exprs.len() - 1
+            m.exprs[from].stored = value
+        }
     }
     m.pop_top()?
     // A copy that is still in an x87 register stays as it was.
@@ -2174,8 +2184,6 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
         value = m.exprs.len() - 1
     }
     m.exprs[value].vague = false
-    // The store rounds an integer of 8 bytes, so what is loaded from there is no longer it.
-    m.exprs[value].whole = .None
     // What is loaded from there is a `double` in the code, also next to a `float`.
     m.exprs[value].either = false
     if m.store_element(at, "double", value)? { return }
@@ -2262,8 +2270,8 @@ priv fn Machine.push_tword(mut m: Machine, at: Mem) fails { BadImage } {
     m.push_top(value)?
 }
 
-/// `fstp` to the `long double` at `at`: a slot of the function itself, or what a parameter points to. It keeps all 80 bits, so a `float` or
-/// `double` is cast to one as for arithmetic with one, and anything else is refused.
+/// `fstp` to the `long double` at `at`: a slot of the function itself, or what a parameter points to. It keeps all 80 bits, so a `float`,
+/// `double`, integer or constant is one as for arithmetic with one, and anything else is refused.
 priv fn Machine.pop_tword(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
     m.has_tword = true
@@ -2324,9 +2332,13 @@ priv fn Machine.whole_at(mut m: Machine, at: Mem) -> u64 fails { BadImage } {
     value
 }
 
-/// `fild` of the signed integer of 2, 4 or 8 bytes at `at`.
+/// `fild` of the signed integer of 2, 4 or 8 bytes at `at`. Another value can only be on the x87 stack with a `long double` there.
 priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
-    if m.top != NONE || m.below.len() != 0 || m.above.len() != 0 { fail m.refuse("more than one value on the x87 stack") }
+    if m.top != NONE || m.below.len() != 0 || m.above.len() != 0 {
+        let long: bool = m.top != NONE && m.exprs[m.top].tword
+        for other in m.below { if m.top != NONE && other != NONE { if m.exprs[other].tword { long = true } } }
+        if !long { fail m.refuse("more than one value on the x87 stack") }
+    }
     let value: u64 = m.whole_at(at)?
     m.push_top(value)?
 }
@@ -2335,7 +2347,6 @@ priv fn Machine.push_whole(mut m: Machine, at: Mem) fails { BadImage } {
 priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`$name` with nothing on the x87 stack") }
     if name == "fistp" && !m.cuts { fail m.refuse("`fistp` that is not known to truncate") }
-    if m.exprs[m.top].tword { fail m.refuse("a conversion of a `long double`") }
     let value: u64 = if m.exprs[m.top].made is .None { m.top } else { m.widened(m.top)? }
     m.pop_top()?
     let kind: str = match at.size { 2 => "short", 8 => "long long", _ => "int" }
