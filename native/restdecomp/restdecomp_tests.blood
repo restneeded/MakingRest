@@ -5457,6 +5457,61 @@ test "an unsigned 64-bit integer in a 32-bit x86 file that x87 loads and correct
         == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100c is not supported"
 }
 
+test "an unsigned 64-bit sum in a 32-bit x86 file that x87 loads is cast to a signed number as a whole" {
+    let cases: [(str, str, str); 4] = [
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; add ecx, [esp + 12]; adc edx, 0
+        ("8b4c2404 8b542408 034c240c 83d200", "long long param_1, int param_2", "((long long)(param_1 + (unsigned long long)(unsigned int)param_2))"),
+        // the same with sub and sbb
+        ("8b4c2404 8b542408 2b4c240c 83da00", "long long param_1, int param_2", "((long long)(param_1 - (unsigned long long)(unsigned int)param_2))"),
+        // mov ecx, [esp + 4]; xor edx, edx; add ecx, [esp + 8]; adc edx, [esp + 12], which starts with a cast
+        ("8b4c2404 33d2 034c2408 1354240c", "int param_1, long long param_2", "((long long)((unsigned long long)(unsigned int)param_1 + param_2))"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; add ecx, [esp + 12]; adc edx, [esp + 16], which has a sign already
+        ("8b4c2404 8b542408 034c240c 13542410", "long long param_1, long long param_2", "(param_1 + param_2)"),
+    ]
+    for i in cases {
+        // push edx; push ecx; fild qword ptr [esp]; add esp, 8; ret
+        assert c_x86("${i.0} 52 51 df2c24 83c408 c3")? == "double Max(${i.1}) {\n    return (double)${i.2};\n}\n"
+    }
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; add ecx, [esp + 12]; adc edx, 0; push edx; push ecx; fild qword ptr [esp];
+    // add esp, 8; mov ecx, [esp + 16]; fisttp qword ptr [ecx]; ret
+    assert c_x86("8b4c2404 8b542408 034c240c 83d200 52 51 df2c24 83c408 8b4c2410 dd09 c3")?
+        == "void Max(long long param_1, int param_2, long long* param_3) {\n    *param_3 = (long long)((long long)(param_1 + (unsigned long long)(unsigned int)param_2));\n}\n"
+}
+
+test "an unsigned 64-bit product or result of a call in a 32-bit x86 file that x87 loads is cast to a signed number as a whole" {
+    // push edx; push eax; fild qword ptr [esp]; add esp, 8; mov ecx, [esp + 12]; fstp qword ptr [ecx]; xor eax, eax; ret
+    let load: str = "52 50 df2c24 83c408 8b4c240c dd19 33c0 c3"
+    // mov eax, [esp + 4]; mul dword ptr [esp + 8]
+    assert c_x86("8b442404 f7642408 $load")?
+        == "int Max(int param_1, int param_2, double* param_3) {\n    *param_3 = (double)((long long)((unsigned long long)(unsigned int)param_1 * (unsigned int)param_2));\n    return 0;\n}\n"
+    let cases: [(str, str); 4] = [
+        // A name needs no parentheses.
+        ("", "call_1"),
+        // add eax, 5; adc edx, 0
+        ("83c005 83d200", "(call_1 + 5)"),
+        // sub eax, [esp + 4]; sbb edx, 0
+        ("2b442404 83da00", "(call_1 - (unsigned long long)(unsigned int)param_1)"),
+        // and eax, 255; xor edx, edx; add eax, [esp + 4]; adc edx, 0
+        ("25ff000000 33d2 03442404 83d200", "((call_1 & 255) + (unsigned long long)(unsigned int)param_1)"),
+    ]
+    for i in cases {
+        // push [esp + 8], twice; call 0x1040; add esp, 8
+        // 0x1040: mov eax, [esp + 4]; mul dword ptr [esp + 8]; ret
+        let image = pair_x86("ff742408 ff742408 e833000000 83c408 ${i.0} $load", "8b442404 f7642408 c3")
+        assert image_c_x86(image)?
+            == "int Max(int param_1, int param_2, double* param_3) {\n    unsigned long long call_1 = sub_1040(param_1, param_2);\n    *param_3 = (double)((long long)${i.1});\n    return 0;\n}\n"
+    }
+}
+
+test "an unsigned 64-bit sum in a 32-bit x86 file that x87 loads and corrects by its sign bit has no signed cast" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; add ecx, [esp + 12]; adc edx, 0; push edx; push ecx; shr edx, 31; fild qword ptr [esp];
+    // fadd dword ptr [edx*4 + 0x10002360]; add esp, 8; ret
+    let image: Vec<u8> = coded_x86("8b4c2404 8b542408 034c240c 83d200 52 51 c1ea1f df2c24 d8049560230010 83c408 c3")
+    put_words(mut image, 0x2360, [0, 0x5F80_0000])
+    assert image_c_x86(image)?
+        == "double Max(long long param_1, int param_2) {\n    return (double)(param_1 + (unsigned long long)(unsigned int)param_2);\n}\n"
+}
+
 test "a double in a 32-bit x86 file that x87 truncates to 64 bits for the low half is cast to an unsigned int, for a return and a store" {
     // sub esp, 8; fld qword ptr [esp + 12]; fisttp qword ptr [esp]; mov eax, [esp]; add esp, 8; ret
     assert c_x86("83ec08 dd44240c dd0c24 8b0424 83c408 c3")?

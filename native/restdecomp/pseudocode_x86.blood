@@ -1359,12 +1359,14 @@ priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
     if high == .Number(0) && !(low is .Number(_)) { return m.value(m.unsigned(low)?, PRODUCT)? }
     m.meet(low, high)?
     let held: Held = low
-    let known: bool = false
-    if m.both(low, high) is .Some(half) { if half.signed { held = .Value(half.all); known = true } }
-    if !known {
+    if m.both(low, high) is .Some(half) {
+        // The cast has to be of all of an unsigned number, also of a sum.
+        held = .Value(half.all)
+        if !half.signed { held = m.value("(long long)${m.c(held, ATOM)?}", PRODUCT)? }
+    } else {
         let text: str = m.wide(low, high)?
-        // Only halves that are joined have an operator outside of parentheses.
-        held = m.value(if text.starts_with("(unsigned long long)") { "(long long)($text)" } else { "(long long)$text" }, PRODUCT)?
+        // Two constants are one, and other halves are joined with operators.
+        held = m.value(if low is .Number(_) && high is .Number(_) { "(long long)$text" } else { "(long long)($text)" }, PRODUCT)?
     }
     if held is .Value(k) { m.exprs[k].halves = .Some((low, high)) }
     held
