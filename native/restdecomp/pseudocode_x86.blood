@@ -10,7 +10,7 @@
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
-/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes and pointer parameters that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. A branch on a
+/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float` or `double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -317,7 +317,7 @@ priv struct Machine {
     regs: Vec<Held>
     /// By distance from the return address, always a multiple of 4.
     slots: Map<i64, Held>
-    /// By distance from the return address, the `push` of this block that last wrote there. Any other write there loses it.
+    /// By distance from the return address, the `push` of this block that last wrote there, or the store of a `float` or `double` through `esp`. Any other write there loses it, and so does a load of a `float` or `double` from there.
     pushed: Map<i64, u64>
     /// The registers, by number, and stack slots of the function itself, by distance, that have the 0 of an `xor` of a register with itself.
     cleared: Vec<i64>
@@ -334,8 +334,8 @@ priv struct Machine {
     floats: Map<u64, u64>
     /// By parameter that is called, that call, whether the code computes with a result, which is only known at the end, and the type of each argument, which is `int` until then.
     functions: Map<u64, (u64, bool, Vec<str>)>
-    /// By number of the call of a parameter, that parameter, and for each argument the parameter that it is as it is, or `NONE`.
-    passed: Map<u64, (u64, Vec<u64>)>
+    /// By number of the call of a parameter, that parameter, and for each argument the parameter that it is as it is, or `NONE`, and its type when that is no pointer.
+    passed: Map<u64, (u64, Vec<(u64, str)>)>
     /// The `double` or `float` in `ST(0)`, as its index in `exprs`, or `NONE` when it is empty. `ffree` can empty it above others.
     top: u64
     /// Those in the x87 registers below it, with `ST(1)` last. No block ends and no call is made with any.
@@ -1506,7 +1506,23 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
     second.disp += 4
     let low: Held = m.read(.Mem(first))?
     let high: Held = m.read(.Mem(second))?
+    m.unpush(at)?
     m.real(low, high, "a load of a `double` that was not stored as one")?
+}
+
+/// Notes that a `float` or `double` was stored at `at` on the stack. Through `esp` that is how one is pushed, after a `sub` or a `push` that makes room.
+priv fn Machine.push_stored(mut m: Machine, at: Mem) fails { BadImage } {
+    if at.base != 4 || at.index != NO_REG { return }
+    let .Stack(slot) = m.address(at)? else { return }
+    m.pushed.insert(slot, m.rva)
+    if at.size == 8 { m.pushed.insert(slot + 4, m.rva) }
+}
+
+/// Notes that the `float` or `double` at `at` on the stack was loaded, so it can be a variable of the function and not an argument.
+priv fn Machine.unpush(mut m: Machine, at: Mem) fails { BadImage } {
+    let .Stack(slot) = m.address(at)? else { return }
+    if at.size == 8 { let _ = m.pushed.remove(slot + 4) }
+    let _ = m.pushed.remove(slot)
 }
 
 /// Puts a value, as its index in `exprs`, on the x87 stack, which has 8 registers.
@@ -2052,6 +2068,7 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
     second.disp += 4
     m.write(.Mem(first), .Real { value, high: false })?
     m.write(.Mem(second), .Real { value, high: true })?
+    m.push_stored(at)?
 }
 
 /// The `float` at `at`, as its index in `exprs`: a parameter, one that was stored on the stack, or a constant.
@@ -2061,6 +2078,7 @@ priv fn Machine.single_at(mut m: Machine, image: view Image, at: Mem) -> u64 fai
     if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva, 4)? }
     m.on_stack(at)?
     let held: Held = m.read(.Mem(at))?
+    m.unpush(at)?
     m.single(held, "a load of a `float` that was not stored as one")?
 }
 
@@ -2089,6 +2107,7 @@ priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
     }
     m.on_stack(at)?
     m.write(.Mem(at), .Single(value))?
+    m.push_stored(at)?
 }
 
 /// The signed integer of 8 bytes at `at`: what a parameter points to, or two stack slots, as for an argument of a call. With 0 in
@@ -2279,13 +2298,17 @@ priv fn Machine.scalar_step(mut m: Machine, image: view Image, i: Insn) fails { 
         return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: if single { 4 } else { 8 }, held: .Lost }) })
     }
     m.on_stack(at)?
-    if single { return m.write(i.a, .Single(value))? }
+    if single {
+        m.write(i.a, .Single(value))?
+        return m.push_stored(at)?
+    }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
     second.disp += 4
     m.write(.Mem(first), .Real { value, high: false })?
     m.write(.Mem(second), .Real { value, high: true })?
+    m.push_stored(at)?
 }
 
 /// `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` or `cvtsd2ss`, each of which is a cast in C. An integer is a signed one of 4 bytes. The two
@@ -3271,24 +3294,38 @@ priv fn Machine.can_be_argument(m: Machine, at: i64) -> bool {
     !(held == .Entry(3) || held == .Entry(5) || held == .Entry(6) || held == .Entry(7))
 }
 
-/// The integers of 4 bytes from `top` on, when they are exactly the `removed` ones that the caller removes. More than one must all be
-/// pushed in this block, since the caller can also remove a variable of its own along with them. None for anything else.
-priv fn Machine.integers(m: Machine, top: i64, removed: u64) -> Option<Vec<Held>> {
+/// The arguments from `top` on, when they have exactly the `removed` times 4 bytes that the caller removes: integers of 4 bytes, and each `float` or
+/// `double` that was stored there, which is given as its low half. More than one integer, and any `float` or `double`, must be pushed in this block,
+/// since the caller can also remove a variable of its own along with them. None for anything else.
+priv fn Machine.pushed_arguments(m: Machine, top: i64, removed: u64) -> Option<Vec<Held>> {
     let given: Vec<Held> = []
     let at: i64 = top
+    let end: i64 = top + removed.to_i64() * 4
     while m.can_be_argument(at) {
-        if given.len() == removed || (removed > 1 && !m.pushed.contains(at)) { return .None }
+        if at >= end || (removed > 1 && !m.pushed.contains(at)) { return .None }
         let held: Held = m.slots.get_cloned(at)?
+        if held is .Single(_) {
+            if !m.pushed.contains(at) { return .None }
+            given.push(held)
+            at += 4
+            continue
+        }
+        if held is .Real { value, high: false } {
+            if !m.pushed.contains(at) || !m.pushed.contains(at + 4) || m.slots.get_cloned(at + 4)? != (.Real { value, high: true }) { return .None }
+            given.push(held)
+            at += 8
+            continue
+        }
         if !(held is .Number(_) | .Value(_)) { return .None }
         // Both halves of a number of 8 bytes can be one argument.
         if given.len() > 0 { if m.both(given[given.len() - 1], held) is .Some(_) { return .None } }
         given.push(held)
         at += 4
     }
-    if given.len() == removed { .Some(given) } else { .None }
+    if at == end { .Some(given) } else { .None }
 }
 
-/// A call of parameter `n` through `o`, without arguments, or with integers of 4 bytes and pointer parameters when the caller removes just those right
+/// A call of parameter `n` through `o`, without arguments, or with integers of 4 bytes, pointer parameters and stored `float` and `double` numbers when the caller removes just those right
 /// after it, as `removed` counts them. Nothing else tells how many a pointer takes, so it is refused when something more that can be one
 /// is on top of the stack or in a register that other conventions use for that.
 priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64) fails { BadImage } {
@@ -3296,7 +3333,7 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64)
     let clear: bool = true
     let given: Vec<Held> = []
     if m.can_be_argument(top) {
-        if m.integers(top, removed) is .Some(all) { given = all.clone() } else { clear = false }
+        if m.pushed_arguments(top, removed) is .Some(all) { given = all.clone() } else { clear = false }
     }
     for r in [1u64, EDX] {
         if m.regs[r] == .Lost || m.regs[r] == .Entry(r) { continue }
@@ -3309,19 +3346,32 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64)
         if o is .Reg { num, .. } { through = num.to_u64() == r }
         if !through { clear = false }
     }
-    for value in m.xmm { if value != NONE { clear = false } }
+    for value in m.xmm {
+        if value == NONE { continue }
+        // The code can have stored an argument from there.
+        let passed: bool = false
+        for held in given { if held == .Single(value) || held == (.Real { value, high: false }) { passed = true } }
+        if !passed { clear = false }
+    }
     if !clear { fail m.refuse("an indirect call of a parameter that can have arguments") }
     let casts: Vec<str> = []
     let takes: Vec<str> = []
-    let from: Vec<u64> = []
+    let from: Vec<(u64, str)> = []
     for held in given {
+        if held is .Single(_) | .Real { .. } {
+            let kind: str = if held is .Single(_) { "float" } else { "double" }
+            casts.push(kind.clone())
+            takes.push(kind.clone())
+            from.push((NONE, kind))
+            continue
+        }
         let text: str = m.c(held, BITS)?
         if m.stepped_text(text) != text { fail m.refuse("an indirect call of a parameter with a pointer as its argument") }
         // What is read or written through a parameter can still follow, so only the end tells whether it is a pointer.
         let whole: u64 = m.whole_parameter(held)
         casts.push(if whole == NONE { "" } else { "@" })
         takes.push("int")
-        from.push(whole)
+        from.push((whole, "int"))
     }
     if m.functions.get_cloned(n) is .Some((_, _, before)) {
         if before.len() != given.len() { fail m.refuse("a parameter that is called with different numbers of arguments") }
@@ -3341,9 +3391,9 @@ priv fn Machine.type_arguments(mut m: Machine) fails { BadImage } {
         let .Some((n, from)) = m.passed.get_cloned(k) else { continue }
         let .Some((rva, gives, before)) = m.functions.get_cloned(n) else { continue }
         let takes: Vec<str> = []
-        for whole in from {
+        for (whole, kind) in from {
             let pointer: bool = whole != NONE && m.pointees[whole - 1].parts.len() != 0
-            takes.push(if pointer { pointer_type(m.pointees[whole - 1]) } else { "int" })
+            takes.push(if pointer { pointer_type(m.pointees[whole - 1]) } else { kind.clone() })
         }
         if known.contains(n) && takes != before {
             m.rva = m.calls[k - 1].from_rva
