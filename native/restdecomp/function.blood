@@ -115,6 +115,10 @@ priv struct Dense {
     low: i64
     /// The first of the branches that check the index.
     check: u64
+    /// The register with the index.
+    index: u8
+    /// The first instruction that reads the table: the jump, or what makes its address before it.
+    load: u64
 }
 
 /// The largest number of entries less one that a 32-bit x86 table is read for.
@@ -122,6 +126,19 @@ priv const LAST_CASE: i64 = 1023
 
 /// The largest number of instructions that check and move the index of a 32-bit x86 table.
 priv const CHECKS: u64 = 12
+
+/// The largest number of instructions that make the address for a jump through a register from a 32-bit x86 table.
+priv const LOADS: u64 = 3
+
+/// What is right before `jmp reg` when that adds an entry of a table to a constant.
+@derive(Copy)
+priv struct Relative {
+    /// The register with the index, and where the entry for 0 is.
+    index: u8
+    table: i64
+    /// The constant.
+    base: u64
+}
 
 /// What the instruction `i` compares the register `num` with, or does so by its flags, and what it adds to it. The last one says whether the carry flag is of that comparison too.
 priv fn checked_index(i: Insn, num: u8) -> Option<(i64, i64, bool)> {
@@ -177,35 +194,85 @@ priv fn index_range(insns: [Insn], first: u64, k: u64, num: u8) -> Option<(i64, 
     .Some((low, high))
 }
 
+/// What the instructions from `first` up to the jump `k` add for it, when that is all they do: `mov a, [reg*4 + table]`, `add a, base` and `jmp a`. The constant can also be in a register, which one of them sets
+/// and which `[b + reg*4 + n]` can have too, and the `add` can be the one that reads the table.
+priv fn relative_entry(insns: [Insn], first: u64, k: u64) -> Option<Relative> {
+    let .Reg { num: goal, size: 4, .. } = insns[k].a else { return .None }
+    // The registers with the constant, the entry and the sum of both.
+    let (fixed, entry, sum): (u8, u8, u8) = (NO_REG, NO_REG, NO_REG)
+    let out: Relative = Relative { index: NO_REG, table: 0, base: 0 }
+    for i in insns[first..k] {
+        let .Reg { num: to, size: 4, .. } = i.a else { return .None }
+        if sum != NO_REG || !i.known || to == 4 || !(i.name is "mov" | "add") { return .None }
+        let adds: bool = i.name == "add"
+        match i.b {
+            .Imm { value, .. } => {
+                if fixed != NO_REG || adds != (to == entry) { return .None }
+                out.base = truncated(value, 4)
+                if adds { sum = to } else { fixed = to }
+            },
+            .Mem(m) => {
+                if entry != NO_REG || m.index == NO_REG || m.index == fixed || m.scale != 4 || m.size != 4 || m.segment != 0 { return .None }
+                if m.base != NO_REG && m.base != fixed { return .None }
+                // A `mov` over the constant leaves nothing to add, and an `add` to anything else is not of these two.
+                if adds != (to == fixed) { return .None }
+                out.index = m.index
+                out.table = m.disp + if m.base == NO_REG { 0 } else { out.base.to_i64() }
+                entry = to
+                if adds { sum = to }
+            },
+            .Reg { num: from, size: 4, .. } => {
+                if !adds || fixed == NO_REG || entry == NO_REG || !((to == fixed && from == entry) || (to == entry && from == fixed)) { return .None }
+                sum = to
+            },
+            _ => return .None,
+        }
+    }
+    if sum == NO_REG || sum != goal { return .None }
+    .Some(out)
+}
+
 /// The table of the instruction `k` when that is `jmp dword ptr [reg*4 + table]`, right after branches to one place that let only some numbers of `reg` through: `cmp reg, last` and `ja`, or signed ones for both
 /// ends. The code can also add a constant to `reg` before, between and after these. The table has an address in the file for each index that gets there, or it is none.
+/// The same for `jmp reg` when each entry is a distance from one address in the code, as `relative_entry` finds it, which also wraps around at 32 bits.
 priv fn dense_table(bytes: [u8], pe: view binfmt.PeFile, insns: [Insn], k: u64) -> Option<Dense> {
     if !(insns[k].flow is .JumpIndirect) { return .None }
-    let .Mem(m) = insns[k].a else { return .None }
-    if m.base != NO_REG || m.index == NO_REG || m.scale != 4 || m.size != 4 || m.segment != 0 { return .None }
-    let check: u64 = k
+    let base: u64 = pe.header.image_base
+    let load: u64 = k
+    let from: Relative = Relative { index: NO_REG, table: 0, base: 0 }
+    if insns[k].a is .Mem(m) {
+        if m.base != NO_REG || m.index == NO_REG || m.scale != 4 || m.size != 4 || m.segment != 0 { return .None }
+        from.index = m.index
+        from.table = m.disp
+    } else {
+        for n in 2..LOADS + 1 {
+            if load != k || n > k { break }
+            if relative_entry(insns, k - n, k) is .Some(found) { from = found; load = k - n }
+        }
+        if load == k || from.base < base || !is_code(pe, from.base - base) { return .None }
+    }
+    let check: u64 = load
     let other: u64 = NONE
-    while check > 0 && k - check < CHECKS {
+    while check > 0 && load - check < CHECKS {
         check -= 1
         let .Branch { target } = insns[check].flow else {
-            let _ = checked_index(insns[check], m.index)?
+            let _ = checked_index(insns[check], from.index)?
             continue
         }
         if other != NONE && target != other { return .None }
         other = target
         // The last ones that are enough. Any before these are an `if` of their own.
-        let .Some((low, high)) = index_range(insns, check, k, m.index) else { continue }
-        let base: u64 = pe.header.image_base
-        let address: u64 = truncated(m.disp + low * 4, 4)
+        let .Some((low, high)) = index_range(insns, check, load, from.index) else { continue }
+        let address: u64 = truncated(from.table + low * 4, 4)
         if address < base { return .None }
         let at: u64 = address - base
         let to: Vec<u64> = []
         for n in 0..(high - low).to_u64() + 1 {
-            let entry: u64 = u32_at(bytes, pe, at + n * 4)?
+            let entry: u64 = (u32_at(bytes, pe, at + n * 4)? + from.base) & 0xFFFF_FFFF
             if entry < base { return .None }
             to.push(entry - base)
         }
-        return .Some(Dense { at, to, low, check })
+        return .Some(Dense { at, to, low, check, index: from.index, load })
     }
     .None
 }
@@ -226,7 +293,7 @@ priv fn scan_to(bytes: [u8], pe: view binfmt.PeFile, rva: u64, next: Option<u64>
         starts.push(at)
         if x86 && i.flow is .JumpIndirect {
             let last: Vec<Insn> = []
-            for before in starts[starts.len() - std.num.min(starts.len(), CHECKS + 2)..] { last.push(decode_x86(bytes[..code.end], code.start + (before - rva), before)) }
+            for before in starts[starts.len() - std.num.min(starts.len(), CHECKS + LOADS + 2)..] { last.push(decode_x86(bytes[..code.end], code.start + (before - rva), before)) }
             if dense_table(bytes, pe, last, last.len() - 1) is .Some(dense) {
                 let inside: bool = true
                 for to in dense.to { if to < rva || to >= limit { inside = false } }

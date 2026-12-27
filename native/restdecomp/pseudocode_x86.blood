@@ -6454,11 +6454,13 @@ priv fn Machine.starts_as(m: Machine, held: Held, other: Held, first: [u64]) -> 
 /// Several cases, and code outside of it, can share a block that returns, which each then has a copy of.
 priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
     let k: u64 = p.g.blocks[jump].last - 1
-    let .Mem(from) = p.insns[k].a else { fail m.refuse("a jump") }
-    let index: u64 = from.index.to_u64()
+    let table: u64 = p.g.blocks[jump].table
+    let index: u64 = p.g.tables[table].register.to_u64()
+    // From here on the code only makes the address that it jumps to.
+    let load: u64 = p.g.tables[table].load
     // What the index register has in the default. The code can change it between the checks and after them, and when they do not all leave the same there, it is not known.
     let past: Held = m.regs[index]
-    for n in p.g.blocks[jump].first..k {
+    for n in p.g.blocks[jump].first..load {
         let i: view Insn = p.insns[n]
         m.rva = i.rva
         if i.flow is .Branch { .. } { if m.regs[index] != past { past = .Lost } }
@@ -6476,15 +6478,17 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
         added = (added + n) & LOW_32
     }
     let text: str = m.c(value, BITS)?
+    // The default has the other registers of that as they were, and the cases do not read them.
+    let kept: Vec<Held> = m.regs.clone()
+    for n in load..k { m.write(p.insns[n].a, .Lost)? }
     let other: u64 = p.g.succs[at][0]
     let goals: Vec<u64> = []
     let labels: Vec<(str, u64)> = []
-    let table: u64 = p.g.blocks[jump].table
     let low: i64 = p.g.tables[table].low
     for n in 0..p.g.tables[table].to.len() {
         let to: u64 = p.g.tables[table].to[n]
         // A gap in the cases leads there too.
-        if to == other { if m.regs[index] != past { past = .Lost }; continue }
+        if to == other { if m.regs[index] != past { past = .Lost }; kept = m.regs.clone(); continue }
         let place: u64 = goals.len()
         for j in 0..goals.len() { if goals[j] == to { place = j } }
         if place == goals.len() { goals.push(to) }
@@ -6508,6 +6512,7 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     m.flags = .Other
     let before: PathState = m.state()
     let outside: PathState = m.state()
+    outside.regs = move kept
     outside.regs[index] = past
     let above: Vec<u64> = std.mem.take(mut m.list)
     // By case, its statements. After those come the ones that each `break` in an `if` still gets.

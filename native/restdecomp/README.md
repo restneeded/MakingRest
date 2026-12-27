@@ -338,7 +338,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   right after a call, one that goes on with the loop around its own or one that skips the test of a `do` is refused. In nested loops each `break` and `continue` is one of the innermost loop around it. A `jmp` through a table of
   addresses, right after `cmp` of the index with its last value and `ja`, is a `switch`, as in `switch (param_1) { case 1: case 3: return 10; default: return -1; }`. The check
   can also be of both ends with signed branches to the same place: `jg` for the last value, and `jl`, `jle` or `js` for the first, in any order. A `jg` alone lets negative numbers through, so it is refused. The code can move the index with `inc`, `dec`, `add` or `sub` before, between and
-  after the checks, but every number that they let through has to have an entry in the table. When the default reads an index that these leave different, it is refused. A constant
+  after the checks, but every number that they let through has to have an entry in the table. When the default reads an index that these leave different, it is refused. The table can also
+  have distances from one constant address in the code, as in `mov eax, [eax*4 + table]`, `add eax, base` and `jmp eax`, right after the checks. The constant can be in a register that is set there, and the table can be at a distance from it too. A register
+  that this changes is unknown in the cases. One with a constant that is not in the code, or that is set before the checks, is refused. A constant
   that the code adds to the index or subtracts from it is in the cases instead, and an index that leads to the default has no case. A case, and the default, either
   only returns a value or is code that goes on after the `switch`: assignments, reads and writes through pointers, and direct, import and callback calls, and then `break`, as in
   `case 1: *param_2 = 5; var_1 = 10; break;`. What the cases leave different, also when the default does nothing else, is a variable that each of them sets, with the types that an `if` allows. A case that declares the result of a call outside of any `if` has braces around it.

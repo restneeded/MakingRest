@@ -51,6 +51,9 @@ pub struct Table {
     pub other: u64
     /// The value that the first of `to` is for.
     pub low: i64 = 0
+    /// In 32-bit x86 code, the register with the index, and the first instruction that reads the table.
+    pub register: u8 = NO_REG
+    pub load: u64 = NONE
 }
 
 pub struct Cfg {
@@ -100,7 +103,20 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
         match i.flow {
             .Next | .Call { .. } | .CallIndirect => continue,
             .Branch { target } | .Jump { target } => if at_rva.get_cloned(target) is .Some(to) { starts[to] = true; if to == 0 { again = true } },
-            .JumpIndirect => if is_switch(src.bytes, start + (i.rva - span.start), i) {
+            .JumpIndirect => if is_x86(src.pe) {
+                if dense_table(src.bytes, src.pe, insns, k) is .Some(dense) {
+                    let t: Table = Table { to: [], map: [], at: dense.at, map_at: NONE, index: NONE, other: NONE, low: dense.low, register: dense.index, load: dense.load }
+                    // Every entry has to lead to an instruction of the function, and the table is none of these.
+                    let fits: bool = dense.at >= span.end || dense.at + dense.to.len() * 4 <= span.start
+                    for to in dense.to { if at_rva.get_cloned(to) is .Some(insn) { t.to.push(insn) } else { fits = false } }
+                    if fits {
+                        for insn in t.to { starts[insn] = true; if insn == 0 { again = true } }
+                        jumps.insert(k, tables.len())
+                        tables.push(move t)
+                        if dense.check + 1 < k { checks.push((dense.check, k)) }
+                    }
+                }
+            } else if is_switch(src.bytes, start + (i.rva - span.start), i) {
                 let (table, map) = table_before(insns, known, k)
                 if table != NONE {
                     let t: Table = Table { to: [], map: [], at: table, map_at: map, index: NONE, other: NONE }
@@ -129,19 +145,6 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
                         }
                     }
                     if t.to.len() > 0 { jumps.insert(k, tables.len()); tables.push(move t) }
-                }
-            } else if is_x86(src.pe) {
-                if dense_table(src.bytes, src.pe, insns, k) is .Some(dense) {
-                    let t: Table = Table { to: [], map: [], at: dense.at, map_at: NONE, index: NONE, other: NONE, low: dense.low }
-                    // Every entry has to lead to an instruction of the function, and the table is none of these.
-                    let fits: bool = dense.at >= span.end || dense.at + dense.to.len() * 4 <= span.start
-                    for to in dense.to { if at_rva.get_cloned(to) is .Some(insn) { t.to.push(insn) } else { fits = false } }
-                    if fits {
-                        for insn in t.to { starts[insn] = true; if insn == 0 { again = true } }
-                        jumps.insert(k, tables.len())
-                        tables.push(move t)
-                        if dense.check + 1 < k { checks.push((dense.check, k)) }
-                    }
                 }
             },
             _ => {},

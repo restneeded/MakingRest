@@ -13007,6 +13007,199 @@ test "a jump through a table in a 32-bit x86 file whose signed checks or moved i
     }
 }
 
+/// Entries for the case addresses `to` in a table of distances from `base`, which can be negative.
+priv fn put_distances(mut image: Vec<u8>, rva: u64, base: u32, to: [u32]) {
+    for n in 0..to.len() { put_words(mut image, rva + n * 4, [to[n].wrapping_sub(base)]) }
+}
+
+test "a switch in a 32-bit x86 file can add an entry of its table to a constant address in the code" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 12]; mov eax, [esp + 8]; cmp ecx, 3; ja 0x102f; mov ecx, [ecx*4 + 0x10002380]; add ecx, 0x10001000; jmp ecx; 0x1020: add eax, 5; mov [edx], eax; jmp end;
+    // 0x1027: lea eax, [eax + eax*2]; 0x102a: add eax, 7; jmp end; 0x102f: xor eax, eax; end: add eax, 1; ret
+    let image = coded_x86("8b4c2404 8b54240c 8b442408 83f903 771e 8b0c8d80230010 81c100100010 ffe1 83c005 8902 eb0a 8d0440 83c007 eb02 31c0 83c001 c3")
+    put_words(mut image, 0x2380, [0x20, 0x27, 0x2F, 0x2A])
+    let c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_3;
+
+            var_1 = param_2;
+            switch (param_1) {
+            case 0:
+                *param_3 = param_2 + 5;
+                var_3 = param_2 + 5;
+                break;
+            case 1:
+                var_1 = param_2 + param_2 * 2;
+            case 3:
+                var_3 = var_1 + 7;
+                break;
+            default:
+                var_3 = 0;
+                break;
+            }
+            return var_3 + 1;
+        }
+        """
+    assert image_c_x86(image)?.trim() == c.trim()
+    // The same with addresses, and jmp [ecx*4 + 0x10002380] before 8 bytes that nothing gets to
+    let absolute = coded_x86("8b4c2404 8b54240c 8b442408 83f903 771e ff248d80230010 9090909090909090 83c005 8902 eb0a 8d0440 83c007 eb02 31c0 83c001 c3")
+    put_words(mut absolute, 0x2380, [0x1000_1020, 0x1000_1027, 0x1000_102F, 0x1000_102A])
+    assert image_c_x86(absolute)?.trim() == c.trim()
+}
+
+test "a switch in a 32-bit x86 file whose table has distances can have a moved index, several labels for a case and a gap" {
+    // mov eax, [esp + 4]; mov ecx, [esp + 8]; mov edx, [esp + 12]; cmp eax, 10; jl 0x1036; cmp eax, 14; jg 0x1036; sub eax, 10; mov eax, [eax*4 + 0x10002380]; add eax, 0x10001038; jmp eax;
+    // 0x1027: add ecx, 5; mov [edx], ecx; jmp end; 0x102e: lea ecx, [ecx + ecx*2]; 0x1031: add ecx, 7; jmp end; 0x1036: xor ecx, ecx; end: lea eax, [ecx + 1]; ret
+    let image = coded_x86("8b442404 8b4c2408 8b54240c 83f80a 7c25 83f80e 7f20 83e80a 8b048580230010 0538100010 ffe0 83c105 890a eb0a 8d0c49 83c107 eb02 31c9 8d4101 c3")
+    // Each is before 0x1038, so the distances are negative.
+    put_distances(mut image, 0x2380, 0x1000_1038, [0x1000_1027, 0x1000_102E, 0x1000_1036, 0x1000_1031, 0x1000_1027])
+    let c: str = """
+        int Max(int param_1, int param_2, int* param_3) {
+            int var_1;
+            int var_3;
+
+            var_1 = param_2;
+            switch (param_1) {
+            case 10:
+            case 14:
+                *param_3 = param_2 + 5;
+                var_3 = param_2 + 5;
+                break;
+            case 11:
+                var_1 = param_2 + param_2 * 2;
+            case 13:
+                var_3 = var_1 + 7;
+                break;
+            default:
+                var_3 = 0;
+                break;
+            }
+            return var_3 + 1;
+        }
+        """
+    assert image_c_x86(image)?.trim() == c.trim()
+}
+
+/// The function of `four_cases` with `load`, which ends with a jump, after cmp eax, 3; ja default, for a table at 0x2380 of the distances from `base` to its cases.
+priv fn four_distances(load: str, base: u32) -> Vec<u8> {
+    let code: Vec<u8> = bytes_of(load)
+    let start: u32 = 0x1000_1009 + code.len().to_u32()
+    let image = coded_x86("8b442404 83f803 77${std.enc.hex_str([code.len().to_u8() + 24])} $load b80a000000 c3 b814000000 c3 b81e000000 c3 b828000000 c3 b8ffffffff c3")
+    put_distances(mut image, 0x2380, base, [start, start + 6, start + 12, start + 18])
+    image
+}
+
+test "the constant that a 32-bit x86 file adds to an entry of a switch table can be in a register" {
+    let c: str = "int Max(int param_1) {\n    switch (param_1) {\n    case 0:\n        return 10;\n    case 1:\n        return 20;\n    case 2:\n        return 30;\n    case 3:\n        return 40;\n    default:\n        return -1;\n    }\n}\n"
+    let rows: [(str, u32); 7] = [
+        // mov eax, [eax*4 + table]; add eax, 0x10001009; jmp eax
+        ("8b048580230010 0509100010 ffe0", 0x1000_1009),
+        // mov ecx, 0x10001009; mov eax, [eax*4 + table]; add eax, ecx; jmp eax
+        ("b909100010 8b048580230010 01c8 ffe0", 0x1000_1009),
+        // mov edx, [eax*4 + table]; mov eax, 0x10001009; add eax, edx; jmp eax
+        ("8b148580230010 b809100010 01d0 ffe0", 0x1000_1009),
+        // mov ecx, 0x10001009; add ecx, [eax*4 + table]; jmp ecx
+        ("b909100010 030c8580230010 ffe1", 0x1000_1009),
+        // mov ecx, 0x10001100; mov eax, [ecx + eax*4 + 0x1280]; add eax, ecx; jmp eax
+        ("b900110010 8b848180120000 01c8 ffe0", 0x1000_1100),
+        // mov ecx, 0x10001100; mov edx, [ecx + eax*4 + 0x1280]; add ecx, edx; jmp ecx
+        ("b900110010 8b948180120000 01d1 ffe1", 0x1000_1100),
+        // mov ecx, 0x10001100; add ecx, [ecx + eax*4 + 0x1280]; jmp ecx
+        ("b900110010 038c8180120000 ffe1", 0x1000_1100),
+    ]
+    for (load, base) in rows { assert image_c_x86(four_distances(load, base))? == c }
+    // mov ecx, [esp + 8]; mov eax, [esp + 4]; cmp eax, 3; ja 0x1023; mov ecx, 0x10001000; mov eax, [eax*4 + 0x10002380]; add eax, ecx; jmp eax; 0x101d: mov eax, 10; ret; 0x1023: mov eax, ecx; ret
+    let image = coded_x86("8b4c2408 8b442404 83f803 7716 b900100010 8b048580230010 01c8 ffe0 b80a000000 c3 8bc1 c3")
+    // The check leaves the parameter in ecx.
+    put_words(mut image, 0x2380, [0x1D, 0x1D, 0x1D, 0x1D])
+    assert image_c_x86(image)? == "int Max(int param_1, int param_2) {\n    switch (param_1) {\n    case 0:\n    case 1:\n    case 2:\n    case 3:\n        return 10;\n    default:\n        return param_2;\n    }\n}\n"
+    // From the table it has the constant there instead.
+    put_words(mut image, 0x2380, [0x1D, 0x1D, 0x1D, 0x23])
+    assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: a return of an unknown value at rva 0x1025 is not supported"
+}
+
+test "a switch in a loop of a 32-bit x86 file can have a table of distances" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 12]; xor eax, eax; 0x100a: dec ecx; cmp ecx, 3; ja 0x102f; mov ecx, [ecx*4 + 0x10002380]; add ecx, 0x10001000; jmp ecx; 0x101f: add eax, 5; jmp end;
+    // 0x1024: add eax, 9; jmp end; 0x1029: mov eax, 7; ret; 0x102f: add eax, 1; end: mov ecx, [edx]; add edx, 4; test ecx, ecx; jne 0x100a; ret
+    let image = coded_x86("8b4c2404 8b54240c 31c0 49 83f903 771f 8b0c8d80230010 81c100100010 ffe1 83c005 eb0e 83c009 eb09 b807000000 c3 83c001 8b0a 83c204 85c9 75cf c3")
+    put_words(mut image, 0x2380, [0x1F, 0x24, 0x29, 0x24])
+    let c: str = """
+        int Max(int param_1, int param_2, int param_3) {
+            int var_1;
+            int var_2;
+            int* var_3;
+            int var_5;
+            int var_6;
+
+            var_1 = 0;
+            var_2 = param_1;
+            var_3 = (int*)param_3;
+            do {
+                switch (var_2) {
+                case 1:
+                    var_5 = var_1 + 5;
+                    break;
+                case 2:
+                case 4:
+                    var_5 = var_1 + 9;
+                    break;
+                case 3:
+                    return 7;
+                default:
+                    var_5 = var_1 + 1;
+                    break;
+                }
+                var_6 = *var_3;
+                var_1 = var_5;
+                var_2 = var_6;
+                var_3 = (int*)((char*)var_3 + 4);
+            } while (var_2 != 0);
+            return var_1;
+        }
+        """
+    assert image_c_x86(image)?.trim() == c.trim()
+}
+
+test "a table of distances in a 32-bit x86 file with the wrong constant, or an entry that leads to no code of the function, is refused" {
+    let refused = "no pseudocode for this 32-bit x86 function:"
+    // The base that the table is for, and what the code does with it
+    let rows: [(str, u32, str); 11] = [
+        // mov eax, [eax*4 + table]; add eax, base; jmp eax, one byte too far, and 0x1000 too far, which is behind the code
+        ("8b048580230010 050a100010 ffe0", 0x1000_1009, "a jump at rva 0x1015"),
+        ("8b048580230010 0509200010 ffe0", 0x1000_1009, "a jump at rva 0x1015"),
+        // The same with the right distances from an address that is not in the code, and from one before the file
+        ("8b048580230010 0580230010 ffe0", 0x1000_2380, "a jump at rva 0x1015"),
+        ("8b048580230010 0500100000 ffe0", 0x1000, "a jump at rva 0x1015"),
+        // mov eax, [eax*4 + table]; add eax, ecx; jmp eax, with an unknown ecx
+        ("8b048580230010 01c8 ffe0", 0x1000_1009, "arithmetic on an unknown value at rva 0x1010"),
+        // mov ecx, base; mov eax, [eax*4 + table]; add eax, edx; jmp eax
+        ("b909100010 8b048580230010 01d0 ffe0", 0x1000_1009, "arithmetic on an unknown value at rva 0x1015"),
+        // mov ecx, base; mov eax, [eax*4 + table]; add eax, ecx; jmp ecx
+        ("b909100010 8b048580230010 01c8 ffe1", 0x1000_1009, "a jump at rva 0x1017"),
+        // mov eax, base; add eax, [eax*4 + table]; jmp eax, whose index is the base
+        ("b809100010 03048580230010 ffe0", 0x1000_1009, "memory outside the stack at rva 0x100e"),
+        // mov ecx, [ecx*4 + table]; add ecx, base; jmp ecx, whose index is not what cmp has
+        ("8b0c8d80230010 81c109100010 ffe1", 0x1000_1009, "arithmetic on an unknown value at rva 0x1009"),
+        // mov eax, [eax*4 + table]; sub eax, base; jmp eax
+        ("8b048580230010 2d09100010 ffe0", 0x1000_1009, "a jump at rva 0x1015"),
+        // mov eax, [eax*4 + table]; jmp eax, without a constant
+        ("8b048580230010 ffe0", 0, "a jump at rva 0x1010"),
+    ]
+    for r in rows {
+        assert ran(four_distances(r.0, r.1), ["function", "Max"]) == "$refused ${r.2} is not supported"
+    }
+    // The last entry leads to data, before the file or into the middle of an instruction, or is the address of the case itself
+    for last in [0x1000_2300u32, 0xFFF_FFF0, 0x1000_102A, 0x2000_2032] {
+        let image = four_distances("8b048580230010 0509100010 ffe0", 0x1000_1009)
+        put_distances(mut image, 0x238C, 0x1000_1009, [last])
+        assert ran(image, ["function", "Max"]) == "$refused a jump at rva 0x1015 is not supported"
+    }
+    // cmp dword ptr [esp + 8], 0; je 0x1010; cmp eax, 3; ja 0x1036; 0x1010: mov eax, [eax*4 + table]; add eax, 0x10001000; jmp eax, which can also have an index that nothing checked
+    let around = coded_x86("8b442404 837c240800 7405 83f803 7726 8b048580230010 0500100010 ffe0 b80a000000 c3 b814000000 c3 b81e000000 c3 b828000000 c3 b8ffffffff c3")
+    put_words(mut around, 0x2380, [0x1E, 0x24, 0x2A, 0x30])
+    assert ran(around, ["function", "Max"]) == "$refused a jump at rva 0x101c is not supported"
+}
+
 test "cases of a switch in a 32-bit x86 file with assignments, pointer accesses and calls end with a break at its end" {
     // push esi; mov esi, [esp + 12]; mov eax, [esp + 8]; dec eax; cmp eax, 4; ja 0x104e; jmp [eax*4 + 0x10002380]; 0x1016: lea eax, [esi + esi*2]; jmp end;
     // 0x101b: mov ecx, [esp + 16]; mov dword ptr [ecx], 5; mov eax, [ecx + 4]; jmp end; 0x102a: push esi; call 0x1100; add esp, 4; jmp end;
