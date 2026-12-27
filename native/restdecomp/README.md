@@ -231,7 +231,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   uses one of the halves alone, or another return does not agree. The same goes for two parameters in a row as they are on one path and constants for both halves on the other, as in `var_1 = param_2;` and `var_1 = 0;`. So a function that
   returns an `int`, and leaves the parameter after it and a constant in `edx`, also gets that type.
   Bitwise operations on both halves of such parameters, also with constants for both halves, go with constants in the same way, as in `var_1 = param_2 & param_3;` and `var_1 = 5;`, or `var_1 = var_1 ^ param_2;` in a loop that starts at 0.
-  They stay `int` when the halves have different operations, or when an operand is not two parameters in a row, which includes a masked low half under a cleared high one. A path that has only 4 bytes, the halves the other way around or those of two numbers
+  They stay `int` when the halves have different operations, or when an operand is not two parameters in a row.
+  A masked low half under a high one that `xor` cleared also goes with constants for both halves, as in `var_1 = (unsigned long long)(unsigned int)(param_2 & 255);` and `var_1 = -5;`, and the variable is an
+  `unsigned long long`. The high constant cannot be 0, since that half is then the same on both sides, as in a function that returns an `int`: with 5 or 0 on the other path they stay `int`. A path that has only 4 bytes, the halves the other way around or those of two numbers
   makes no such variable, and neither does a result of 4 bytes with 0 as its high half, or a masked low half of one of 8.
   Branches on `cmp` or `test` of the high halves and then of the low ones are one comparison of two such integers in an `if` or loop, as in `param_1 < param_2`, or
   `(unsigned long long)param_1 < (unsigned long long)param_2` for `ja` and `jb` on the high halves. The branches have to go the right way for every order of both halves, and the low ones are always

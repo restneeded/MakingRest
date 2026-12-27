@@ -1702,7 +1702,7 @@ priv fn Machine.is_unproven(m: Machine, low: Held, high: Held) -> bool {
 }
 
 /// Whether two paths, or a loop before and after a round, leave the halves of two different integers of 8 bytes in the same two places, `x` and `y`.
-/// Both halves have to differ, or a place that never changes could go with any other one. Constants on one side only go with a known number, or with two parameters in a row or bitwise operations on such.
+/// Both halves have to differ, or a place that never changes could go with any other one. Constants on one side only go with a known number, with two parameters in a row or bitwise operations on such, or with a masked number under a cleared register. So the high one of constants is not 0 with that.
 /// The answer is `true` for a guess, when nothing but parameters and cleared registers says so.
 priv fn Machine.differ(m: Machine, x: (Held, Held), x_zero: bool, y: (Held, Held), y_zero: bool) -> Option<bool> {
     if m.same(x.0, y.0) || m.same(x.1, y.1) { return .None }
@@ -1713,7 +1713,8 @@ priv fn Machine.differ(m: Machine, x: (Held, Held), x_zero: bool, y: (Held, Held
     // A variable that is a guess itself says no more about another one.
     if first == KNOWN || second == KNOWN { return .Some((first != KNOWN || m.is_unproven(x.0, x.1)) && (second != KNOWN || m.is_unproven(y.0, y.1))) }
     if first == GUESS && second == GUESS { return .Some(true) }
-    let fixed: bool = (first == GUESS && m.of_rows(x.0, x.1) && are_numbers(y)) || (second == GUESS && m.of_rows(y.0, y.1) && are_numbers(x))
+    // A guess with 0 as its high half is a masked number under a cleared register.
+    let fixed: bool = (first == GUESS && (x.1 == .Number(0) || m.of_rows(x.0, x.1)) && are_numbers(y)) || (second == GUESS && (y.1 == .Number(0) || m.of_rows(y.0, y.1)) && are_numbers(x))
     if fixed { .Some(true) } else { .None }
 }
 
