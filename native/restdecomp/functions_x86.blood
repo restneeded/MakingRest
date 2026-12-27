@@ -7,7 +7,7 @@ namespace restdecomp
 pub struct FunctionStart {
     pub rva: u64
     pub name: str
-    /// How it is known: `export` or `call`.
+    /// How it is known: `export` or `call`, or `pointer` while the pseudocode of a caller is made.
     pub source: str
 }
 
@@ -90,6 +90,54 @@ priv fn holder_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Opti
     let span = scan_to(image.bytes, image.pe, starts[lo - 1].rva, next)?
     if rva >= span.end { return .None }
     .Some((lo - 1, span))
+}
+
+/// Whether `starts` has `rva`.
+priv fn is_start(starts: [FunctionStart], rva: u64) -> bool {
+    let n: u64 = starts_to(starts, rva)
+    n > 0 && starts[n - 1].rva == rva
+}
+
+/// Whether a function that `starts` lacks can start at `rva`, which the code calls through a constant pointer. That has to be an
+/// instruction outside of the known functions, right after the end of other code or the filler that follows it. The target of a
+/// jump or branch is refused, as it can be in the middle of a function that is not known.
+priv fn enters_x86(image: view Image, starts: [FunctionStart], rva: u64) -> bool {
+    if rva > 0xFFFF_FFFF || !is_code(image.pe, rva) || holder_x86(image, starts, rva) is .Some(_) { return false }
+    let found: bool = false
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let base: u64 = s.virtual_address.to_u64()
+        let ended: bool = true
+        let at: u64 = 0
+        while at < code.len() {
+            let i = decode_x86(code, at, base + at)
+            if i.rva == rva {
+                if !ended { return false }
+                found = true
+            }
+            match i.flow {
+                .Jump { target } | .Branch { target } => { if target == rva { return false } },
+                _ => {},
+            }
+            ended = match i.flow {
+                .Jump { .. } | .JumpIndirect | .Return | .Trap => true,
+                _ => ended && i.name == "nop",
+            }
+            at += i.len
+        }
+    }
+    found
+}
+
+/// `starts` with a function at `rva`, which it lacks.
+priv fn with_start(starts: [FunctionStart], rva: u64) -> Vec<FunctionStart> {
+    let n: u64 = starts_to(starts, rva)
+    let out: Vec<FunctionStart> = []
+    for s in starts[..n] { out.push(s.clone()) }
+    out.push(FunctionStart { rva, name: "sub_${std.text.fmt_hex_u64(rva, 1)}", source: "pointer" })
+    for s in starts[n..] { out.push(s.clone()) }
+    out
 }
 
 /// The start of the known function that holds `rva`.

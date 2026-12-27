@@ -10,7 +10,7 @@
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
-/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file. A branch on a
+/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -3196,8 +3196,9 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
 }
 
 /// The known function of the file that an indirect call through `o` calls: a register, or a stack slot of the function itself, that
-/// holds the address of its start as a constant on every path. None for anything else, also a jump to an import.
-priv fn Machine.known_target(m: Machine, image: view Image, starts: [FunctionStart], o: Operand) -> Option<u64> {
+/// holds the address of its start as a constant on every path. It can also be one that `starts` lacks, when a function can start there.
+/// None for anything else, also a jump to an import.
+priv fn Machine.known_target(m: Machine, image: view Image, starts: [FunctionStart], o: Operand, seen: Map<u64, Option<Callee>>) -> Option<u64> {
     let held: Held = .Lost
     match o {
         .Reg { num, size, .. } => { if size == 4 { held = m.regs[num.to_u64()] } },
@@ -3216,9 +3217,9 @@ priv fn Machine.known_target(m: Machine, image: view Image, starts: [FunctionSta
     let base: u64 = image.pe.header.image_base
     if address < base { return .None }
     let target: u64 = address - base
-    let n: u64 = starts_to(starts, target)
-    if n == 0 || starts[n - 1].rva != target || import_behind_x86(image, target) is .Some(_) { return .None }
-    .Some(target)
+    if import_behind_x86(image, target) is .Some(_) { return .None }
+    // One that was read before passed this then.
+    if is_start(starts, target) || seen.contains(target) || enters_x86(image, starts, target) { .Some(target) } else { .None }
 }
 
 /// A call through the slot of an import, `call [slot]`. Any other indirect call that `known_target` does not know is refused.
@@ -4384,8 +4385,15 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
         match i.flow {
             .Return => { m.leave(i)?; returned = true },
             .Call { target } => m.call(image, starts, target, mut seen, depth)?,
-            .CallIndirect => match m.known_target(image, starts, i.a) {
-                .Some(target) => m.call(image, starts, target, mut seen, depth)?,
+            .CallIndirect => match m.known_target(image, starts, i.a, seen) {
+                .Some(target) => {
+                    if is_start(starts, target) {
+                        m.call(image, starts, target, mut seen, depth)?
+                    } else {
+                        let more: Vec<FunctionStart> = with_start(starts, target)
+                        m.call(image, more, target, mut seen, depth)?
+                    }
+                },
                 .None => m.call_slot(image, i.a)?,
             },
             .Branch { .. } => {},
