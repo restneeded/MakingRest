@@ -13,7 +13,7 @@
 /// while the control word that the function set makes that truncate. `fld` and `fstp` of 10 bytes copy a `long double`, which is a parameter of three slots, on the stack, or what a pointer parameter points to at its address or a fixed offset, and can be returned. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and another one, a `double` or a `float`, which has a cast to `long double`, also of each operand when it was computed on the x87 stack and not stored. So has an integer of `fild`, `fiadd` and so on, with or without a sign, and a constant that x87 made is one with all its bits. `fstp` of one as a `double` or `float` is a cast of all of it, and so is `fisttp`, or `fistp` that truncates, to an integer. The comparisons below take one too, except `fxam`, and cast the other side to it. The math instructions below are the `long double` functions of `<math.h>` for one, such as `sqrtl`, also when only one of two operands is one. Any other use of one is refused, also arithmetic with one and a `double` or `float` result of a call that was not stored. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, also with bytes added or subtracted, pointers that direct calls gave, and each `float`, `double` or `long double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, a `long double` when it stores all 10 bytes of that or uses it with another one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. When nothing removes its arguments and the stack is right without that, it is a pointer to a stdcall function, with the same arguments and results. When the block also sets `ecx` before the call and nothing reads that, it is a pointer to a thiscall function, with that, an integer of 4 bytes or a pointer parameter, as its first argument, and with the same others and results. When it sets `edx` so too, it is a pointer to a fastcall function, with these two, each an integer of 4 bytes or a pointer parameter, as its first arguments, and with the same others and results. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. One through a pointer that the code loads at a fixed offset from a pointer parameter, or from one that was loaded so, has the same arguments, results and conventions, also with a `long double`, with a cast of that to its type. When it is loaded through a pointer parameter in `ecx`, without arguments on the stack or with ones that nothing removes, that is also the first argument of a thiscall function. So it is when that is a table of them, which a register was loaded with right at the address in `ecx`, and the call goes through that register. One through a pointer that the call, or a `mov` before it, loads from a table at a constant address in the file, at an index times 4, has the same arguments, results and conventions too, also with a `long double`. An index that is still in `ecx` or `edx` is no argument when the caller removes those on the stack, and neither is one in `edx` without an argument in `ecx`. Any other one there can be an argument and is refused, and so is any other use of such a table. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
-/// Two such branches on integers of 4 bytes that share a target, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough.
+/// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
@@ -362,7 +362,7 @@ priv struct Pair {
     jump: str
 }
 
-/// Two blocks that each compare two integers of 4 bytes and share a target, as `&&` and `||` do, which are read as one block.
+/// Two blocks that each compare two numbers of the same kind and share a target, as `&&` and `||` do, which are read as one block.
 /// It branches to where `second` does.
 priv struct Short {
     /// The block with the second comparison, which only runs when the first one does not decide. Nothing else leads to it.
@@ -4708,32 +4708,82 @@ priv fn pair_blocks(insns: [Insn], mut g: Cfg, skip: [u64]) -> Vec<Option<Pair>>
     pairs
 }
 
-/// Whether the block `at` ends with a comparison of two integers and a branch on their order or on whether they are the same.
-priv fn ends_compared(insns: [Insn], g: view Cfg, at: u64) -> bool {
-    let b = g.blocks[at]
-    if !(b.end is .Branch) || b.tail != NONE || g.succs[at].len() != 2 || b.last < b.first + 2 { return false }
-    insns[b.last - 2].name is "cmp" | "test" && condition_of(insns, g, at) is "e" | "ne" | "l" | "ge" | "le" | "g" | "b" | "ae" | "be" | "a" | "s" | "ns"
+/// What the comparison at the end of a block is of.
+@derive(Copy, Eq)
+priv enum Compares {
+    /// Integers of 4 bytes, or pointers.
+    Four
+    /// Integers of 8 bytes, by their halves.
+    Eight
+    /// `float`, `double` or `long double`.
+    Floating
 }
 
-/// The two comparisons that start at the end of the block `first`, when one side of its branch only leads to another comparison, and
-/// the other side is also one of that.
-priv fn short_of(insns: [Insn], g: view Cfg, entries: [u64], first: u64) -> Option<Short> {
-    if !ends_compared(insns, g, first) { return .None }
+/// What the block `at` compares right before the branch at its end, when that is on the order of two numbers, on whether they are the
+/// same, or on whether one is a NaN.
+priv fn ends_compared(insns: [Insn], g: view Cfg, pairs: Vec<Option<Pair>>, at: u64) -> Option<Compares> {
+    let b = g.blocks[at]
+    if !(b.end is .Branch) || b.tail != NONE || g.succs[at].len() != 2 || b.last < b.first + 2 { return .None }
+    if pairs[at] is .Some(_) { return .Some(.Eight) }
+    let cc: str = condition_of(insns, g, at)
+    if insns[b.last - 2].name is "cmp" | "test" {
+        return if cc is "e" | "ne" | "l" | "ge" | "le" | "g" | "b" | "ae" | "be" | "a" | "s" | "ns" { .Some(.Four) } else { .None }
+    }
+    if !(cc is "e" | "ne" | "b" | "ae" | "be" | "a" | "p" | "np") { return .None }
+    let k: u64 = b.last - 1
+    while k > b.first {
+        k -= 1
+        if insns[k].name is "sahf" | "fcomi" | "fcompi" | "fucomi" | "fucompi" | "ucomiss" | "comiss" | "ucomisd" | "comisd" { return .Some(.Floating) }
+        // These keep the flags.
+        if !(insns[k].name is "mov" | "fstp") { return .None }
+    }
+    .None
+}
+
+/// Whether the block `at`, which ends with a comparison of floating numbers, only loads registers for that.
+priv fn only_compares_floating(insns: [Insn], g: view Cfg, at: u64) -> bool {
+    let b = g.blocks[at]
+    for k in b.first..b.last - 1 {
+        let fits: bool = match insns[k].name {
+            "fld" | "fldz" | "fld1" | "ftst" | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "fnstsw" | "sahf" => true,
+            "fcomi" | "fcompi" | "fucomi" | "fucompi" | "ucomiss" | "comiss" | "ucomisd" | "comisd" => true,
+            "movss" | "movsd" | "xorps" | "xorpd" | "pxor" | "fstp" => insns[k].a is .Reg { .. },
+            "mov" => if insns[k].a is .Reg { num, size: 4, .. } { num.to_u64() != ESP } else { false },
+            _ => false,
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// The two comparisons that start at the end of the block `first`, when one side of its branch only leads to another comparison of the
+/// same kind, and the other side is also one of that.
+priv fn short_of(insns: [Insn], g: view Cfg, pairs: Vec<Option<Pair>>, entries: [u64], first: u64) -> Option<Short> {
+    let .Some(kind) = ends_compared(insns, g, pairs, first) else { return .None }
     for side in 0..2u64 {
         let (second, shared): (u64, u64) = (g.succs[first][side], g.succs[first][1 - side])
-        if second == first || second == shared || entries[second] != 1 || !ends_compared(insns, g, second) || !only_compares(insns, g, second) { continue }
+        if second == first || second == shared || entries[second] != 1 || ends_compared(insns, g, pairs, second) != .Some(kind) { continue }
+        // The other blocks of one of 8 bytes were checked when it was found.
+        let only: bool = if kind == .Floating { only_compares_floating(insns, g, second) } else { only_compares(insns, g, second) }
+        if !only { continue }
         let (yes, no): (u64, u64) = (g.succs[second][0], g.succs[second][1])
         if yes == no || (shared != yes && shared != no) { continue }
         let any: bool = shared == yes
         // With `||` the first one counts when it goes to the shared target, and with `&&` when it goes on to the second one.
         let counts: u64 = if any { shared } else { second }
-        return .Some(Short { second, one: "j${condition_of(insns, g, first)}", two: "j${condition_of(insns, g, second)}", turned: g.succs[first][0] != counts, any })
+        return .Some(Short { second, one: jump_of(insns, g, pairs, first), two: jump_of(insns, g, pairs, second), turned: g.succs[first][0] != counts, any })
     }
     .None
 }
 
-/// Finds every two comparisons in the graph that `&&` or `||` can join, except those that start in the blocks `skip` or are of `pairs`, and
-/// makes one branch of each. Three in a row stay as they are.
+/// The branch at the end of the block `at`, which for a comparison of 8 bytes is that of all of it.
+priv fn jump_of(insns: [Insn], g: view Cfg, pairs: Vec<Option<Pair>>, at: u64) -> str {
+    if pairs[at].clone() is .Some(pair) { return pair.jump }
+    insns[g.blocks[at].last - 1].name.clone()
+}
+
+/// Finds every two comparisons in the graph that `&&` or `||` can join, except those that start in the blocks `skip`, and
+/// makes one branch of each. One of `pairs` counts as one comparison. Three in a row stay as they are.
 priv fn short_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: [u64]) -> Vec<Option<Short>> {
     let found: Vec<Option<Short>> = Vec.filled(g.blocks.len(), .None)
     let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
@@ -4743,9 +4793,7 @@ priv fn short_blocks(insns: [Insn], mut g: Cfg, pairs: Vec<Option<Pair>>, skip: 
     // How many of those found each block is in.
     let uses: Vec<u64> = Vec.filled(g.blocks.len(), 0)
     for first in 0..g.blocks.len() {
-        if pairs[first] is .Some(_) { continue }
-        let .Some(short) = short_of(insns, g, entries, first) else { continue }
-        if pairs[short.second] is .Some(_) { continue }
+        let .Some(short) = short_of(insns, g, pairs, entries, first) else { continue }
         uses[first] += 1
         uses[short.second] += 1
         found[first] = .Some(short)
@@ -4770,10 +4818,7 @@ priv fn is_tangled(why: str) -> bool {
 }
 
 /// The branch at the end of the block `at`.
-priv fn Paths.jump(p: Paths, at: u64) -> str {
-    if p.pairs[at].clone() is .Some(pair) { return pair.jump }
-    p.insns[p.g.blocks[at].last - 1].name.clone()
-}
+priv fn Paths.jump(p: Paths, at: u64) -> str { jump_of(p.insns, p.g, p.pairs, at) }
 
 /// The two numbers that were compared.
 priv fn Machine.compared(m: Machine) -> Option<(Held, Held)> {
@@ -4847,17 +4892,29 @@ priv fn Machine.finish_pair(mut m: Machine, image: view Image, starts: [Function
 priv fn Machine.finish_short(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, short: Short, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
     let first: Flags = m.flags
     let before: Vec<Held> = m.regs.clone()
+    let (scalars, top): (Vec<u64>, u64) = (m.xmm.clone(), m.top)
+    let below: Vec<u64> = m.below.clone()
     let count: u64 = m.list.len()
     m.split = at
     let _ = m.block(image, starts, p, short.second, mut seen, depth)?
     if m.list.len() != count { fail m.refuse("a second condition that reads through a pointer") }
-    for flags in [first, m.flags] {
-        if !(flags is .Compare { .. } | .Test { .. } | .Result { .. }) { fail m.refuse("two conditions that are not both on integers of 4 bytes") }
+    let alike: bool = match first {
+        .Compare { .. } | .Test { .. } | .Result { .. } => m.flags is .Compare { .. } | .Test { .. } | .Result { .. },
+        .Real { .. } => m.flags is .Real { .. },
+        .Wide { .. } => m.flags is .Wide { .. },
+        .Joint | .Other => false,
     }
+    if !alike { fail m.refuse("two conditions on numbers of different kinds") }
+    let kept: bool = m.top == top && m.below.len() == below.len()
+    if kept { for k in 0..below.len() { if m.below[k] != below[k] { kept = false } } }
+    if !kept { fail m.refuse("a second condition that changes the x87 stack") }
+    // An x87 status is of the second one only when that ran.
+    m.status = .None
     m.split = NONE
     m.joint = .Some(Joint { first, second: m.flags, short: short.clone() })
     m.flags = .Joint
     m.maybe_loaded(before)
+    for r in 0..8u64 { if m.xmm[r] != scalars[r] { m.xmm[r] = NONE } }
 }
 
 /// Forgets the registers that a second comparison loaded, which had `before` until then: the code only loads them when the first one does not decide.
@@ -4875,10 +4932,14 @@ priv fn Machine.condition(m: Machine, name: str, not: bool) -> str fails { BadIm
         let one: str = m.comparison(joint.first, joint.short.one, joint.short.turned != not)?
         let two: str = m.comparison(joint.second, joint.short.two, not)?
         // The opposite of `a && b` is `!a || !b`.
-        return "$one ${if joint.short.any != not { "||" } else { "&&" }} $two"
+        if joint.short.any != not { return "$one || $two" }
+        return "${grouped(one)} && ${grouped(two)}"
     }
     m.comparison(m.flags, name, not)?
 }
+
+/// The comparison `text` as a side of `&&`. Only the `x < y || x > y` of two floating numbers needs parentheses there.
+priv fn grouped(text: str) -> str { if std.text.contains(text, " || ") && !text.starts_with("!(") { "($text)" } else { text.clone() } }
 
 /// `condition` for one comparison, which left `flags`.
 priv fn Machine.comparison(m: Machine, flags: Flags, name: str, not: bool) -> str fails { BadImage } {
@@ -6112,7 +6173,8 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
         let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, shorts, mut seen, depth) catch {
             BadImage { reason: why } => {
-                if m.split != NONE { separate.push(m.split); continue }
+                // One of the two can still turn out to be no comparison of 8 bytes, which is not about joining them.
+                if m.split != NONE && m.odd == NONE { separate.push(m.split); continue }
                 if !joins && is_tangled(why) { joins = true; continue }
                 let moved: bool = false
                 for rva in m.shifted_halves() {

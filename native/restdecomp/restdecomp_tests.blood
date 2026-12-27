@@ -10987,6 +10987,104 @@ test "two conditions in a 32-bit x86 file with more than a comparison of integer
     }
 }
 
+test "two floating comparisons that share a side in a 32-bit x86 file are one if on both or either, and hold for a NaN as the code does" {
+    // Each branch, and what holds when it is not taken
+    let cases: [(str, str); 8] = [
+        ("76", "a > b"), ("72", "a >= b"), ("74", "a < b || a > b"), ("77", "!(a > b)"), ("73", "!(a >= b)"), ("75", "!(a < b || a > b)"),
+        ("7a", "!isunordered(a, b)"), ("7b", "isunordered(a, b)"),
+    ]
+    // The type, both comparisons, and how far the first branch goes to the else or to the body
+    let kinds: [(str, str, str, str, str); 4] = [
+        // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8], and the same with [esp + 12] and [esp + 16]
+        ("float", "f30f10442404 0f2f442408", "f30f1044240c 0f2f442410", "14", "0d"),
+        // movsd xmm0, [esp + 4]; ucomisd xmm0, [esp + 12], and the same with [esp + 20] and [esp + 28]
+        ("double", "f20f10442404 660f2e44240c", "f20f10442414 660f2e44241c", "15", "0e"),
+        // fld tbyte ptr [esp + 16]; fld tbyte ptr [esp + 4]; fcompp; fnstsw ax; sahf, and the same with [esp + 40] and [esp + 28]
+        ("long double", "db6c2410 db6c2404 ded9 dfe0 9e", "db6c2428 db6c241c ded9 dfe0 9e", "16", "0f"),
+        // The same with fucompi st(1); fstp st(0)
+        ("long double", "db6c2410 db6c2404 dfe9 ddd8", "db6c2428 db6c241c dfe9 ddd8", "15", "0e"),
+    ]
+    for k in kinds {
+        let head = "int Max(${k.0} param_1, ${k.0} param_2, ${k.0} param_3, ${k.0} param_4) {\n    int var_1;\n\n    if ("
+        let rest = ") {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+        for i in 0..8u64 {
+            let j: u64 = (i + 3) % 8
+            let one: str = cases[i].1.replace("a", "param_1").replace("b", "param_2")
+            let two: str = cases[j].1.replace("a", "param_3").replace("b", "param_4")
+            // The first comparison; a branch to the else; the second one; a branch to the else; mov eax, 1; jmp to the ret; else: mov eax, 2; ret
+            let left: str = if cases[i].0 == "74" { "($one)" } else { one.clone() }
+            let right: str = if cases[j].0 == "74" { "($two)" } else { two.clone() }
+            assert c_x86("${k.1} ${cases[i].0}${k.3} ${k.2} ${cases[j].0}07 b801000000 eb05 b802000000 c3")? == "$head$left && $right$rest"
+            // The same with the opposite of the first branch to mov eax, 1
+            let opposite: [str; 8] = ["77", "73", "75", "76", "72", "74", "7b", "7a"]
+            assert c_x86("${k.1} ${opposite[i]}${k.4} ${k.2} ${cases[j].0}07 b801000000 eb05 b802000000 c3")? == "$head$one || $two$rest"
+        }
+    }
+}
+
+test "two floating comparisons that share a side of a loop in a 32-bit x86 file are the condition of a while or a do" {
+    // push ecx; movss xmm0, [esp + 8]; 0x1007: comiss xmm0, [esp + 12]; jae 0x101d; comiss xmm0, [esp + 16]; jp 0x101d; addss xmm0, [esp + 20];
+    // jmp 0x1007; 0x101d: movss [esp], xmm0; fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("51 f30f10442408 0f2f44240c 730f 0f2f442410 7a08 f30f58442414 ebea f30f110424 d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3, float param_4) {\n    float var_1;\n\n    var_1 = param_1;\n    while (!(var_1 >= param_2) && !isunordered(var_1, param_3)) {\n        var_1 = var_1 + param_4;\n    }\n    return var_1;\n}\n"
+    // The same with 0x1007: addss xmm0, [esp + 20]; comiss xmm0, [esp + 12]; ja 0x1007; comiss xmm0, [esp + 16]; jb 0x1007
+    assert c_x86("51 f30f10442408 f30f58442414 0f2f44240c 77f3 0f2f442410 72ec f30f110424 d90424 83c404 c3")?
+        == "float Max(float param_1, float param_2, float param_3, float param_4) {\n    float var_1;\n\n    var_1 = param_1;\n    do {\n        var_1 = var_1 + param_4;\n    } while (var_1 > param_2 || !(var_1 >= param_3));\n    return var_1;\n}\n"
+}
+
+test "two 64-bit comparisons that share the body of a loop in a 32-bit x86 file are one condition on either, with their sign" {
+    let head = "long long Max(long long param_1, long long param_2) {\n    long long var_1;\n\n    var_1 = 0;\n"
+    let unsigned = "(unsigned long long)var_1 < (unsigned long long)param_1 || (unsigned long long)var_1 < (unsigned long long)param_2"
+    for c in [("72", "77", unsigned), ("7c", "7f", "var_1 < param_1 || var_1 < param_2")] {
+        let (less, more): (str, str) = (c.0, c.1)
+        // xor eax, eax; xor edx, edx; 0x1004: cmp edx, [esp + 8]; jb 0x1020; ja 0x1012; cmp eax, [esp + 4]; jb 0x1020;
+        // 0x1012: cmp edx, [esp + 16]; ja 0x1028; jb 0x1020; cmp eax, [esp + 12]; jae 0x1028; 0x1020: add eax, 1; adc edx, 0; jmp 0x1004; 0x1028: ret
+        assert c_x86("31c0 31d2 3b542408 ${less}16 ${more}06 3b442404 720e 3b542410 ${more}10 ${less}06 3b44240c 7308 83c001 83d200 ebdc c3")?
+            == "${head}    while (${c.2}) {\n        var_1 = var_1 + 1;\n    }\n    return var_1;\n}\n"
+        // xor eax, eax; xor edx, edx; 0x1004: add eax, 1; adc edx, 0; cmp edx, [esp + 8]; jb 0x1004; ja 0x1018; cmp eax, [esp + 4]; jb 0x1004;
+        // 0x1018: cmp edx, [esp + 16]; jb 0x1004; ja 0x1026; cmp eax, [esp + 12]; jb 0x1004; 0x1026: ret
+        assert c_x86("31c0 31d2 83c001 83d200 3b542408 ${less}f4 ${more}06 3b442404 72ec 3b542410 ${less}e6 ${more}06 3b44240c 72de c3")?
+            == "${head}    do {\n        var_1 = var_1 + 1;\n    } while (${c.2});\n    return var_1;\n}\n"
+    }
+}
+
+test "a signed and an unsigned 64-bit comparison that share the else in a 32-bit x86 file are one if on both" {
+    // mov eax, [esp + 8]; cmp eax, [esp + 16]; jg else; jl next; mov eax, [esp + 4]; cmp eax, [esp + 12]; jae else;
+    // next: mov eax, [esp + 24]; cmp eax, [esp + 32]; jb else; ja then; mov eax, [esp + 20]; cmp eax, [esp + 28]; jbe else;
+    // then: mov eax, 1; jmp end; else: mov eax, 2; end: ret
+    assert c_x86("8b442408 3b442410 7f29 7c0a 8b442404 3b44240c 731d 8b442418 3b442420 7213 770a 8b442414 3b44241c 7607 b801000000 eb05 b802000000 c3")?
+        == "int Max(long long param_1, long long param_2, long long param_3, long long param_4) {\n    int var_1;\n\n    if (param_1 < param_2 && (unsigned long long)param_3 > (unsigned long long)param_4) {\n        var_1 = 1;\n    } else {\n        var_1 = 2;\n    }\n    return var_1;\n}\n"
+}
+
+test "two conditions in a 32-bit x86 file on different kinds of numbers, or with more than a comparison in the second one, are refused" {
+    let nested = "branches that are not nested"
+    // movss xmm0, [esp + 4]; comiss xmm0, [esp + 8]
+    let real = "f30f10442404 0f2f442408"
+    // mov eax, [esp + 8]; cmp eax, [esp + 16]; ja else; jb next; mov eax, [esp + 4]; cmp eax, [esp + 12]; jae else
+    let refused: [(str, str); 7] = [
+        // The first; jbe else; cmp dword ptr [esp + 12], 3; jne else
+        ("$real 760e 837c240c03 7507", nested.clone()),
+        // The comparison of 8 bytes; cmp dword ptr [esp + 20], 3; jne else
+        ("8b442408 3b442410 771a 720a 8b442404 3b44240c 730e 837c241403 7507", nested.clone()),
+        // The comparison of 8 bytes; movss xmm0, [esp + 20]; comiss xmm0, [esp + 24]; jbe else
+        ("8b442408 3b442410 7720 720a 8b442404 3b44240c 7314 f30f10442414 0f2f442418 7607", nested.clone()),
+        // mov ecx, [esp + 12]; the first; jbe else; movss xmm0, [ecx]; comiss xmm0, [esp + 16]; jbe else, which reads only when the first one holds
+        ("8b4c240c $real 7612 f30f1001 0f2f442410 7607", nested.clone()),
+        // The first; jbe else; movss xmm0, [esp + 12]; addss xmm0, xmm0; comiss xmm0, [esp + 16]; jbe else
+        ("$real 7618 f30f1044240c f30f58c0 0f2f442410 7607", nested.clone()),
+        // The first; jbe else; comiss xmm0, [esp + 12]; jbe else; comiss xmm0, [esp + 16]; jbe else, which are three conditions
+        ("$real 7615 0f2f44240c 760e 0f2f442410 7607", nested.clone()),
+        // The comparison of 8 bytes; mov eax, [esp + 20]; cmp eax, [esp + 28]; ja else; jb then; mov eax, [esp + 24]; cmp eax, [esp + 32]; jae else,
+        // with the low halves first
+        ("8b442408 3b442410 7729 720a 8b442404 3b44240c 731d 8b442414 3b44241c 7713 720a 8b442418 3b442420 7307", "a comparison of something else than both halves of two 64-bit numbers"),
+    ]
+    for r in refused {
+        // then: mov eax, 1; jmp end; else: mov eax, 2; end: ret
+        let out: str = ran(coded_x86("${r.0} b801000000 eb05 b802000000 c3"), ["function", "Max"])
+        assert out.starts_with("no pseudocode for this 32-bit x86 function: ${r.1} at rva ")
+    }
+}
+
 test "a 32-bit x86 function that is not simple is refused with the reason" {
     let refused: [(str, str); 6] = [
         // call 0x1040; ret

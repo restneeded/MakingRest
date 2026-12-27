@@ -313,9 +313,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   carry, overflow or parity flag, and are refused. So is one right on a shift by a `cl` that is not constant:
   when that is 0, the flags are older. Two such branches in a row that share a side, each right on a `cmp` or `test` of
   integers of 4 bytes or pointers, are one condition in the order of the code, as in `if (param_1 > 5 && param_2 < 3)`
-  or `while (var_1 < 10 || var_1 < param_1)`, where nested ones are not enough. Such a pair is refused when the second one
+  or `while (var_1 < 10 || var_1 < param_1)`, where nested ones are not enough. So are two on integers of 8 bytes, with or
+  without a sign, and two on a `float`, `double` or `long double`, which hold for a NaN as the code does, as in
+  `if (!(param_1 >= param_2) && param_3 > param_4)`. Such a pair is refused when the second one
   reads through a pointer or does anything else than load registers and compare, and so are three in a row, and
-  ones on a `float`, a `double` or integers of 8 bytes. A loop is a `while`
+  two on different ones of these three kinds. A loop is a `while`
   or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
   only way out and one place goes back. One with any other `break`, a `continue` or a `return` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
