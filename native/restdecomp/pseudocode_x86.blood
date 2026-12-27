@@ -16,7 +16,7 @@
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
 /// One comparison, or any number that `&&` and `||` join, that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that. A side can be one call whose result it is, or another `? :` in parentheses.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
-/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A parameter whose address, or a fixed offset after it, is read or written is a
+/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, when no call is before it and that block is not the one after a loop around it. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Without an index, two loads of 4 bytes next to each other through one pointer are one of 8 where both are used as one number, or returned with nothing else that reads the high one, and two `int` otherwise. The index can be one that
@@ -24,7 +24,7 @@
 /// loaded through a pointer parameter, at an offset or an index, or through any number of other pointers that were loaded so. What is at the address in such a loaded pointer, or at a fixed
 /// positive offset from it, is read and written with a cast to its type. A loop can load the next pointer through the one before, as one that follows a linked list does, or add or subtract a number of bytes, a constant or one made from parameters, as one that goes through an array or the rows of one does: the
 /// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. A function of the file that returns such a pointer, a pointer parameter, or one that was loaded outside a loop, as it is or with bytes added or subtracted, has its type as its result,
-/// and code that calls it directly reads and writes through that, also with bytes added or subtracted, and can return it so. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with any other break, is refused by name and never guessed.
+/// and code that calls it directly reads and writes through that, also with bytes added or subtracted, and can return it so. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with any other break or return, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -434,6 +434,8 @@ priv struct Paths {
     exit: Vec<u64>
     /// By block, the first one of the loop that it leaves with a `break`, or `NONE`.
     broken: Vec<u64>
+    /// By block in a loop, the one that a side of its branch goes to and that only returns, or `NONE`.
+    ended: Vec<u64>
     /// By block, whether one side of its branch is a `continue`.
     turns: Vec<bool>
     /// By block, the comparison of 8 bytes that starts at its end.
@@ -3008,6 +3010,9 @@ priv fn Machine.forget(mut m: Machine, count: u64) {
     let fours: Vec<Four> = []
     for f in m.fours { if f.set <= count { fours.push(Four { value: f.value, set: f.set, from: f.from.clone(), n: f.n, offset: f.offset, rva: f.rva }) } }
     m.fours = move fours
+    let left: Vec<(Halves, u64)> = []
+    for (one, set) in m.left { if set <= count { left.push((Halves { low: one.low, high: one.high, n: one.n, offset: one.offset }, set)) } }
+    m.left = move left
     let whole_at: Vec<(str, i64)> = []
     for (from, offset) in m.whole_at { if (std.text.find(from, "var_") ?? NONE) != 0 { whole_at.push((from.clone(), offset)) } }
     for (from, offset) in m.whole_at { for k in 1..count + 1 { if from == "var_$k" { whole_at.push((from.clone(), offset)) } } }
@@ -5657,11 +5662,16 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
     let probes: bool = m.probes
     let pointees: Vec<Pointee> = m.pointees.clone()
     let reached: Map<u64, Given> = m.reached.clone()
+    // A `return` in the loop is also read again.
+    let returns: Option<str> = m.returns.clone()
+    let ended: u64 = m.ends.len()
     for k in 0..before.len() { zeros.push(cleared.contains(if k < 8 { k.to_i64() } else { places[k - 8] })) }
     for pass in 0..PASSES {
         m.probes = probes || pass == 0
         m.forget(vars)
         m.reached = reached.clone()
+        m.returns = returns.clone()
+        m.ends.truncate(ended)
         m.calls.truncate(calls)
         m.flags = .Other
         m.breaks = []
@@ -6105,6 +6115,31 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             let state: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
             m.breaks.push(Cut { state, said: m.said.len() - 1 })
             at = if leaves { p.g.succs[at][1] } else { p.g.succs[at][0] }
+            continue
+        }
+        if p.ended[at] != NONE {
+            let leaves: bool = p.g.succs[at][0] == p.ended[at]
+            let next: u64 = if leaves { p.g.succs[at][1] } else { p.g.succs[at][0] }
+            if next != follow && p.entries[next] > 1 { fail m.refuse("branches that are not nested") }
+            let text: str = m.condition(p.jump(at), !leaves)?
+            let not: str = m.condition(p.jump(at), leaves)?
+            if m.flags is .Wide { .. } | .Joint { m.flags = .Other }
+            // What follows goes on with what was there before the `return`, which nothing goes on after.
+            let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
+            let above: Vec<u64> = std.mem.take(mut m.list)
+            m.nest += 1
+            if !m.walk(image, starts, p, p.ended[at], NONE, false, mut seen, depth)? { fail m.refuse("code that does not return") }
+            m.nest -= 1
+            let body: Vec<u64> = std.mem.take(mut m.list)
+            m.list = move above
+            m.say(Said { text, not, body })
+            m.regs = before.regs.clone()
+            m.slots = before.slots.clone()
+            m.flags = before.flags
+            m.top = before.top
+            m.xmm = before.xmm.clone()
+            m.cleared = before.cleared.clone()
+            at = next
             continue
         }
 
@@ -6680,7 +6715,7 @@ priv fn machine_at(rva: u64, depth: u64) -> Machine {
 }
 
 /// Reads the function at `starts[index]`, whose range is `span`. Three comparisons in a row are only joined when it cannot be read otherwise, and
-/// when that does not work either, the first reason stays. So it is with a `break` or a `continue`, which `&&` or `||` in the test of the loop can look like.
+/// when that does not work either, the first reason stays. So it is with a `break`, a `continue` or a `return` in a loop, which `&&` or `||` in the test of the loop can look like.
 priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     read_joined(image, starts, index, span, false, false, mut seen, depth) catch {
         BadImage { reason: why } => {
@@ -6700,7 +6735,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     }
 }
 
-/// `read_x86`, where `chains` says whether `&&` and `||` join any number of comparisons and not only two, and `breaks` whether a loop can have any `break` and `continue`.
+/// `read_x86`, where `chains` says whether `&&` and `||` join any number of comparisons and not only two, and `breaks` whether a loop can have any `break`, `continue` and `return`.
 priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span: Span, chains: bool, breaks: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let insns: Vec<Insn> = []
@@ -6824,7 +6859,16 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
     fail NoFunction { rva: span.start }
 }
 
-/// The C of the function `name`, whose graph is `g` with the comparisons `pairs` and `shorts`. `breaks` says whether a loop can have any `break` and `continue`.
+/// Takes one of the ways to the block `to` out of `entries`. With only one more it is no place where an `if` ends.
+priv fn skip_entry(o: view Order, mut entries: Vec<u64>, mut kids: Vec<Vec<u64>>, to: u64) {
+    entries[to] -= 1
+    if entries[to] != 1 { return }
+    let kept: Vec<u64> = []
+    for k in kids[o.idom[to]] { if k != to { kept.push(k) } }
+    kids[o.idom[to]] = move kept
+}
+
+/// The C of the function `name`, whose graph is `g` with the comparisons `pairs` and `shorts`. `breaks` says whether a loop can have any `break`, `continue` and `return`.
 priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart], name: str, move insns: Vec<Insn>, move g: Cfg, move pairs: Vec<Option<Pair>>, move shorts: Vec<Option<Short>>, breaks: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> str fails { BadImage } {
     let o = order_of(g.succs)
     let kids: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
@@ -6833,6 +6877,7 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
     let left: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
     let exit: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
     let broken: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
+    let ended: Vec<u64> = Vec.filled(g.blocks.len(), NONE)
     let turns: Vec<bool> = Vec.filled(g.blocks.len(), false)
     // By first block of a loop, those before `latch` that also go back to it.
     let back: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
@@ -6855,28 +6900,56 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
     }
     for head in o.list {
         if latch[head] == NONE { continue }
-        // The blocks that leave it, all to the same place.
-        let exits: Vec<u64> = []
+        // The blocks that leave it, and where to.
+        let exits: Vec<(u64, u64)> = []
         for b in o.list {
             if !o.in_loop(b, head) { continue }
             for to in g.succs[b] {
                 if o.in_loop(to, head) { continue }
                 m.rva = insns[g.blocks[b].last - 1].rva
-                if exits.len() != 0 && (!breaks || to != exit[head]) { fail m.refuse("a loop that is left from two places") }
-                exits.push(b)
-                exit[head] = to
+                if exits.len() != 0 && !breaks { fail m.refuse("a loop that is left from two places") }
+                exits.push((b, to))
             }
         }
         if exits.len() == 0 {
             m.rva = insns[g.blocks[latch[head]].last - 1].rva
             fail m.refuse("a loop without an end")
         }
-        // The one at the end is the test, or else the one at the start, and each other one is a `break`.
-        // With a `continue` that goes right to the start, the test is there.
-        left[head] = if back[head].len() == 0 && exits.contains(latch[head]) { latch[head] } else if exits.contains(head) { head } else { exits[0] }
-        if left[head] != head && left[head] != latch[head] { fail m.refuse("a loop that is left in its middle") }
+        // The one at the end is the test, or else the one at the start, and each other one is a `break` when it goes to the same place, or
+        // a `return` when it goes to a block that only returns. With a `continue` that goes right to the start, the test is there.
+        let tests: bool = false
+        for at in [if back[head].len() == 0 { latch[head] } else { head }, head] {
+            if left[head] != NONE { break }
+            let goal: u64 = NONE
+            for (b, to) in exits { if b == at { goal = to } }
+            if goal == NONE { continue }
+            tests = true
+            let fits: bool = true
+            for (_, to) in exits {
+                if to == goal { continue }
+                if !(g.blocks[to].end is .Return) || g.blocks[to].tail != NONE { fits = false }
+                // That is the place after a loop around this one.
+                let around: u64 = o.outer[head]
+                while around != NONE { if exit[around] == to { fits = false }; around = o.outer[around] }
+            }
+            if fits { left[head] = at; exit[head] = goal }
+        }
+        if !tests { fail m.refuse("a loop that is left in its middle") }
+        if left[head] == NONE { fail m.refuse("a loop that is left from two places") }
         let early: Vec<u64> = []
-        for b in exits { if b != left[head] { early.push(b) } }
+        for (b, to) in exits {
+            if b == left[head] { continue }
+            if to == exit[head] { early.push(b); continue }
+            // One in a loop inside this one is a `return` of that.
+            if o.inner[b] != head { continue }
+            m.rva = insns[g.blocks[b].last - 1].rva
+            for k in g.blocks[b].first..g.blocks[b].last {
+                if insns[k].flow is .Call { .. } | .CallIndirect { fail m.refuse("a `return` in a loop with a call before its comparison") }
+            }
+            ended[b] = to
+            // Each of them has the code there to itself.
+            skip_entry(o, mut entries, mut kids, to)
+        }
         // Whether every round gets to each `break`, except those that a `continue` ends.
         let always: bool = true
         for b in early { if !o.dominates(b, latch[head]) { always = false } }
@@ -6928,15 +7001,15 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             // The `break` leads there as the test does, so that it is no place where an `if` ends.
             // One that goes back to the start of the loop around this one was not counted.
             if o.rank[to] < o.rank[b] { continue }
-            entries[to] -= 1
-            if entries[to] == 1 {
-                let kept: Vec<u64> = []
-                for k in kids[o.idom[to]] { if k != to { kept.push(k) } }
-                kids[o.idom[to]] = move kept
-            }
+            skip_entry(o, mut entries, mut kids, to)
         }
     }
-    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, turns, pairs, shorts }
+    for b in o.list {
+        if ended[b] == NONE { continue }
+        m.rva = insns[g.blocks[b].last - 1].rva
+        if entries[ended[b]] > 1 { fail m.refuse("a `return` in a loop that other paths share") }
+    }
+    let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, ended, turns, pairs, shorts }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
     m.result(name)?
 }
