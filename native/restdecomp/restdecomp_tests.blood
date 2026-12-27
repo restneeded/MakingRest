@@ -10884,11 +10884,69 @@ test "an index from a pointer parameter in a 32-bit x86 file, or its use as a nu
     }
 }
 
-test "a loop with a break in a 32-bit x86 file is refused" {
+test "a while with a break in a 32-bit x86 file keeps its test and the number that the break leaves" {
     // mov ecx, [esp + 4]; xor eax, eax; 0x1006: cmp eax, ecx; jge 0x1012; inc eax; cmp eax, 10; je 0x1012;
     // jmp 0x1006; 0x1012: ret
-    assert ran(coded_x86("8b4c2404 33c0 3bc1 7d08 40 83f80a 7402 ebf4 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a loop that is left from two places at rva 0x100e is not supported"
+    let c: str = """
+        int Max(int param_1) {
+            int var_1;
+
+            var_1 = 0;
+            while (var_1 < param_1) {
+                if (var_1 + 1 == 10) {
+                    var_1 = var_1 + 1;
+                    break;
+                }
+                var_1 = var_1 + 1;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 3bc1 7d08 40 83f80a 7402 ebf4 c3")?.trim() == c.trim()
+    // The same with cmp eax, [esp + 8]; jge 0x1018 as a second test
+    let both: str = c.replace("int param_1", "int param_1, int param_2").replace("var_1 < param_1", "var_1 < param_1 && var_1 < param_2")
+    assert c_x86("8b4c2404 33c0 3bc1 7d0e 3b442408 7d08 40 83f80a 7402 ebee c3")?.trim() == both.trim()
+}
+
+test "a do with a break in a 32-bit x86 file keeps the rest of its body and its test" {
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; 0x1008: add eax, edx; cmp eax, 100; jg 0x1014; inc edx; cmp edx, ecx; jl 0x1008; 0x1014: ret
+    let c: str = """
+        int Max(int param_1) {
+            int var_1;
+            int var_2;
+
+            var_1 = 0;
+            var_2 = 0;
+            do {
+                if (var_1 + var_2 > 100) {
+                    var_1 = var_1 + var_2;
+                    break;
+                }
+                var_1 = var_1 + var_2;
+                var_2 = var_2 + 1;
+            } while (var_2 < param_1);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 33d2 03c2 83f864 7f05 42 3bd1 7cf4 c3")?.trim() == c.trim()
+}
+
+test "a break in nested loops, or with a call in its condition, in a 32-bit x86 file is refused" {
+    let refused: [(str, str); 3] = [
+        // mov ecx, [esp + 4]; xor eax, eax; 0x1006: xor edx, edx; 0x1008: inc eax; cmp eax, 100; jg 0x1013; inc edx; cmp edx, ecx; jl 0x1008;
+        // 0x1013: cmp eax, 50; jl 0x1006; ret, where the inner one has it
+        ("8b4c2404 33c0 33d2 40 83f864 7f05 42 3bd1 7cf5 83f832 7cee c3", "0x1011"),
+        // mov ecx, [esp + 4]; xor eax, eax; 0x1006: xor edx, edx; 0x1008: inc eax; inc edx; cmp edx, ecx; jl 0x1008; cmp eax, 100; jg 0x1019; inc eax;
+        // cmp eax, 50; jl 0x1006; 0x1019: ret, where the outer one has it
+        ("8b4c2404 33c0 33d2 40 42 3bd1 7cfa 83f864 7f06 40 83f832 7ced c3", "0x1017"),
+        // push esi; xor esi, esi; 0x1003: call 0x1040; test eax, eax; je 0x1013; inc esi; cmp esi, [esp + 8]; jl 0x1003; 0x1013: mov eax, esi; pop esi; ret
+        ("56 33f6 e838000000 85c0 7407 46 3b742408 7cf0 8bc6 5e c3", "0x1011"),
+    ]
+    for r in refused {
+        // The function at 0x1040: mov eax, 42; ret
+        assert ran(pair_x86(r.0, "b82a000000 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a loop that is left from two places at rva ${r.1} is not supported"
+    }
 }
 
 test "two comparisons that share the else in a 32-bit x86 file are one ? : on both, in their order" {
