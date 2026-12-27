@@ -18,6 +18,25 @@ export interface TokenStats {
   /** Memory text put in front of the model, by phase. */
   memory: { start: number; step: number; stuck: number; compaction: number; pull: number; game: number; profile: number; injections: number };
 }
+export type UpdatePhase = "idle" | "checking" | "current" | "available" | "downloading" | "cancelling" | "verifying" | "ready" | "installing";
+export interface UpdateStatus {
+  /** Whether this app can update itself: only the Windows app can. */
+  supported: boolean;
+  phase: UpdatePhase; current: string; latest: string | null;
+  /** Bytes of the installer. */
+  received: number; size: number;
+  /** Why the last step did not work. */
+  error: string | null;
+  /** How the install that ended before this start of the app went. */
+  last: LastInstall | null;
+}
+export interface LastInstall {
+  version: string; ok: boolean;
+  /** Why it failed, or what is not right although it worked. */
+  message: string | null;
+  /** The file with everything the installer said. */
+  log: string;
+}
 export type ModeName = "external" | "internal" | "dma";
 export interface ProfileItem { id: string; label: string; detail: string; }
 export interface ProfileGroup { id: string; title: string; items: ProfileItem[]; }
@@ -383,6 +402,13 @@ export const api = {
   agentPairConfirm: (endpoint: string) => invoke<{ paired: boolean; device_id: string; endpoint: string }>("agent_pair_confirm", { endpoint }),
   agentUnpair: (endpoint?: string) => invoke<{ unpaired: boolean }>("agent_unpair", { endpoint: endpoint ?? null }),
   readiness: () => invoke<ReadinessReport>("readiness"),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateCheck: () => invoke<UpdateStatus>("update_check"),
+  /** Starts the download. `updateStatus` tells how it goes. */
+  updateDownload: () => invoke<UpdateStatus>("update_download"),
+  updateCancel: () => invoke<UpdateStatus>("update_cancel"),
+  /** Starts the downloaded installer. The app closes once that runs, so this only comes back when it does not. */
+  updateInstall: () => invoke<void>("update_install"),
   /** Writes a ZIP of recent diagnostics, without anything private, to `path`. */
   exportDiagnostics: (path: string) => invoke<{ path: string; runs: number; events: number }>("export_diagnostics", { path }),
   menuTemplates: () => invoke<MenuTemplateList>("menu_templates"),

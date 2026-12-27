@@ -9,6 +9,7 @@ use crate::memory_view;
 use crate::menu_ai::{self, MenuAiRequest, MenuAiResult};
 use crate::menu_check::{self, MenuCheck};
 use crate::readiness::{self as ready, ReadinessReport};
+use crate::updater::{self, UpdateStatus, Updater};
 use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
 use makingrest_remote::PairingAttempt;
@@ -30,6 +31,7 @@ pub struct AppState {
     launched: Mutex<HashMap<String, Launched>>,
     /// The model catalog from the last listing, kept until Refresh or a key change.
     catalog: Mutex<Option<Vec<ProviderModels>>>,
+    updater: Arc<Updater>,
 }
 
 impl AppState {
@@ -1244,6 +1246,50 @@ async fn export_diagnostics(
     blocking(move || diagnostics::export(&dir, Path::new(&path), |id| live.contains(id))).await
 }
 
+/// How far the app's own update is. The window asks again while a step is going on.
+#[tauri::command]
+fn update_status(state: State<'_, AppState>) -> UpdateStatus {
+    state.updater.status()
+}
+
+/// Looks at the latest release on GitHub.
+#[tauri::command]
+async fn update_check(state: State<'_, AppState>) -> Result<UpdateStatus, String> {
+    supported()?;
+    let updater = state.updater.clone();
+    blocking(move || Ok(updater.check())).await
+}
+
+#[tauri::command]
+fn update_download(state: State<'_, AppState>) -> Result<UpdateStatus, String> {
+    supported()?;
+    updater::start_download(&state.updater)
+}
+
+#[tauri::command]
+fn update_cancel(state: State<'_, AppState>) -> UpdateStatus {
+    state.updater.cancel()
+}
+
+/// Starts the downloaded installer and, once that runs, closes the app so its files can be
+/// replaced. The installer shows nothing, and opens MakingRest again when it is done or failed.
+#[tauri::command]
+async fn update_install(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    supported()?;
+    let updater = state.updater.clone();
+    blocking(move || updater.install()).await?;
+    app.exit(0);
+    Ok(())
+}
+
+fn supported() -> Result<(), String> {
+    if updater::SUPPORTED {
+        Ok(())
+    } else {
+        Err("Only the Windows app can update itself.".into())
+    }
+}
+
 /// Flashes each monitor's number on that monitor.
 #[tauri::command]
 async fn identify_monitors() -> Result<(), String> {
@@ -1263,12 +1309,25 @@ fn desktop_folder() -> PathBuf {
 
 pub fn run_app() {
     let state_dir = paths::default_state_dir().unwrap_or_else(|| PathBuf::from(".makingrest"));
+    let updater = Arc::new(Updater::new());
+    // How the last update went, and then what it, or one that was never finished, left behind.
+    let installing = updater.settle();
+    let leftovers = updater.clone();
+    std::thread::spawn(move || {
+        if installing {
+            while leftovers.settle() {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        leftovers.clean(None);
+    });
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             state_dir,
             launched: Mutex::new(HashMap::new()),
             catalog: Mutex::new(None),
+            updater,
         })
         .invoke_handler(tauri::generate_handler![
             overview,
@@ -1329,6 +1388,11 @@ pub fn run_app() {
             agent_unpair,
             readiness,
             export_diagnostics,
+            update_status,
+            update_check,
+            update_download,
+            update_cancel,
+            update_install,
             menu_templates,
             menu_template_save,
             menu_template_check,

@@ -1,5 +1,5 @@
 // Development browser preview, enabled by main.ts only with ?mock=1.
-import type { MenuTemplate } from "./api";
+import type { MenuTemplate, UpdateStatus } from "./api";
 import { mockMenus } from "./mock-menus.ts";
 
 const defaults = {
@@ -77,6 +77,18 @@ const spentDetail = {
   ],
 };
 
+// An update that downloads a quarter each time it is asked about. The preview cannot install it.
+const update: UpdateStatus = {
+  supported: true, phase: "idle", current: "2.0.4", latest: null, received: 0, size: 444_994_876, error: null, last: null,
+};
+function updateStep(): UpdateStatus {
+  if (update.phase === "downloading") {
+    update.received = Math.min(update.size, update.received + update.size / 4);
+    if (update.received === update.size) update.phase = "ready";
+  } else if (update.phase === "cancelling") Object.assign(update, { phase: "available", received: 0 });
+  return { ...update };
+}
+
 Object.assign(window, {
   __TAURI_INTERNALS__: {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -102,6 +114,11 @@ Object.assign(window, {
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];
         case "list_windows": return { windows: [] };
         case "readiness": return { ready: true, summary: "Ready", checked_at_ms: Date.now(), items: [] };
+        case "update_status": return updateStep();
+        case "update_check": return { ...Object.assign(update, { phase: "available", latest: "2.1.0", error: null }) };
+        case "update_download": return { ...Object.assign(update, { phase: "downloading", received: 0 }) };
+        case "update_cancel": return { ...Object.assign(update, { phase: "cancelling" }) };
+        case "update_install": throw "The preview cannot install an update.";
         default: return null;
       }
     },

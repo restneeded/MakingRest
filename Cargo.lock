@@ -2225,6 +2225,7 @@ dependencies = [
  "makingrest-tools",
  "makingrest-wbcore",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "tauri",

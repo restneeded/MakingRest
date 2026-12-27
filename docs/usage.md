@@ -22,6 +22,8 @@
 
 <img src="assets/app-settings.png" alt="Settings: display and model choices" width="640">
 
+**App update**, under System, checks the latest release when you press Check for updates. It downloads the installer, compares it with the release's checksum, and installs it when you press Install and restart. MakingRest then closes, the installer works without showing a window, and MakingRest opens again by itself and says how it went. If the update did not finish, the card says why and names the log, `install.log` or `last-install.log` in `%LOCALAPPDATA%\MakingRest\cache\updates`. The DMA helper on the game PC is updated with its own installer.
+
 **Export diagnostic logs**, under System, saves a ZIP of recent run times, outcomes, and cleaned errors on this computer. Nothing is sent. Look through it before you share it.
 
 ## Command line

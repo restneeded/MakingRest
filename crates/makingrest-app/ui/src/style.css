@@ -643,6 +643,10 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
 .dma-code { min-height: calc(18px * var(--text)); white-space: pre-wrap; overflow-wrap: anywhere; }
 .dma-code:empty { display: none; }
 
+.update-bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+.update-bar > div { height: 100%; background: var(--ink); transition: width .3s linear; }
+.update-bar.busy > div { width: 100% !important; animation: beat 1.4s steps(2, jump-none) infinite; }
+
 /* ---------- menu builder ---------- */
 .menu-page { padding: calc(12px * var(--space)) calc(28px * var(--space)); }
 .menu-page .head { margin-bottom: calc(18px * var(--space)); }

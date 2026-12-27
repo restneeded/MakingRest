@@ -8,7 +8,8 @@ import { FakeElement } from "./test-dom.ts";
 let confirmed = true;
 let questions = 0;
 const root = new FakeElement("div");
-const store = { getItem: () => null, setItem() {}, removeItem() {} };
+const kept = new Map<string, string>();
+const store = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => { kept.set(k, v); }, removeItem: (k: string) => { kept.delete(k); } };
 Object.assign(FakeElement.prototype, { scrollTo() {}, removeAttribute() {} });
 Object.assign(document, {
   body: new FakeElement("body"), documentElement: new FakeElement("html"), hidden: false,
@@ -71,4 +72,16 @@ test("a menu with unsaved changes is left only when that is confirmed", async ()
   assert.deepEqual([page(), questions], ["Runs", 2]);
   await go("Memory");
   assert.deepEqual([page(), questions], ["Memory", 2], "the question goes with the page");
+});
+
+test("the app opens on the update when that did not finish", async () => {
+  backend.invoke = async (command: string, args: any) => {
+    const answer = await preview(command, args);
+    return command !== "update_status" ? answer
+      : { ...answer, last: { version: "2.1.0", ok: false, message: "The disk is full.", log: "install.log" } };
+  };
+  await load("./main.ts");
+  await settled();
+  assert.equal(page(), "Settings");
+  assert.match(root.textContent, /The update to 2\.1\.0 did not finish\. The disk is full\./);
 });

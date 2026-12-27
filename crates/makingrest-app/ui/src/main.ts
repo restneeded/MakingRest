@@ -12,6 +12,7 @@ import { memoryView } from "./views/memory";
 import { menuBuilderView } from "./views/menu-builder";
 import { openOnboarding } from "./views/onboarding";
 import { settingsView } from "./views/settings";
+import { announceUpdate } from "./views/update";
 
 export type Route = { view: "new" } | { view: "runs" } | { view: "run"; id: string } | { view: "memory" } | { view: "menus" } | { view: "settings" };
 
@@ -123,6 +124,11 @@ async function boot() {
   window.addEventListener("unhandledrejection", (e) => toast(String(e.reason), true));
   app.go({ view: "new" });
   if (localStorage.getItem("makingrest.onboarding") !== "1") openOnboarding(app);
+  void api.updateStatus().then((update) => {
+    if (!announceUpdate(update)) return;
+    sessionStorage.setItem("settings-tab", "system");
+    app.go({ view: "settings" });
+  }).catch(() => { /* the card in Settings tells */ });
   refreshSide();
   // A hidden window has nobody to show the counts to; it catches up when shown again.
   setInterval(() => { if (!document.hidden) refreshSide(); }, 5000);

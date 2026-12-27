@@ -5,11 +5,12 @@ import { LOCAL } from "../models";
 import { modelPicker } from "../model-picker";
 import { monitorPicker } from "../monitor-picker";
 import { dmaHelperCard, readinessCard } from "./readiness";
+import { updateCard } from "./update";
 import type { App } from "../main";
 
 // Settings has five tabs. Model and Behavior hold what every run starts with, in plain
-// words. Keys holds the model keys. System has the readiness checks, the DMA helper, and the
-// diagnostics export.
+// words. Keys holds the model keys. System has the app's update, the readiness checks, the
+// DMA helper, and the diagnostics export.
 // Advanced keeps the raw config file and the paths.
 
 type Tab = "model" | "behavior" | "keys" | "system" | "advanced";
@@ -57,7 +58,7 @@ export function settingsView(app: App): HTMLElement {
         leaveGuard = made.guard;
         clear(body, made.el);
       }
-      else if (tab === "system") { leaveGuard = () => true; clear(body, systemTab()); }
+      else if (tab === "system") { leaveGuard = () => true; clear(body, systemTab(app)); }
       else if (tab === "keys") {
         leaveGuard = () => true;
         clear(body, keysTab(settings, (s) => { settings = s; show(); }));
@@ -304,10 +305,10 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
   return { el: content, guard };
 }
 
-function systemTab(): HTMLElement {
+function systemTab(app: App): HTMLElement {
   const readyCard = readinessCard();
   const dmaCard = dmaHelperCard(() => readyCard.refresh());
-  return h("div.stack", readyCard.el, dmaCard, diagnosticsCard());
+  return h("div.stack", updateCard(app.overview.version), readyCard.el, dmaCard, diagnosticsCard());
 }
 
 function diagnosticsCard(): HTMLElement {
