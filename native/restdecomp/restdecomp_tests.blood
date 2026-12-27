@@ -3613,7 +3613,7 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
     let call = "83ec0c db6c2414 db3c24 ff542410"
     let conventions = "a parameter that is called with different calling conventions"
     let results = "a parameter that is called with different types of results"
-    let refused: [(str, str); 7] = [
+    let refused: [(str, str); 6] = [
         // The call; inc eax; add esp, 12; ret, where the caller removes it later
         ("$call 40 83c40c c3", "a return with an unbalanced stack at rva 0x1012"),
         // The call; add esp, 12; the call; inc eax; ret, with cdecl first, and the same with stdcall first
@@ -3625,8 +3625,6 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
         ("$call 8b442414 db38 $call 40 c3", "$results at rva 0x101e"),
         // The call; push 5; call [esp + 8]; inc eax; ret, with an `int` as the argument
         ("$call 6a05 ff542408 40 c3", "a parameter that is called with different types of arguments at rva 0x1010"),
-        // The call; fld tbyte ptr [esp + 8]; faddp; ret 16, which is stdcall itself
-        ("$call db6c2408 dec1 c21000", "a return that removes parameters at rva 0x1014"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
@@ -4731,6 +4729,72 @@ test "a direct stdcall call in a 32-bit x86 file of a function with a long doubl
     }
 }
 
+test "a stdcall function in a 32-bit x86 file calls a parameter with a long double argument and result" {
+    // push [esp + 16], four times; call 0x1040; ret 16
+    // 0x1040: sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; fld tbyte ptr [esp + 8]; faddp; ret 16, where both functions remove their own arguments
+    let image = pair_x86("ff742410 ff742410 ff742410 ff742410 e82b000000 c21000", "83ec0c db6c2414 db3c24 ff542410 db6c2408 dec1 c21000")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "long double __stdcall sub_1040(long double (__stdcall *param_1)(long double), long double param_2) {\n    long double call_1 = param_1(param_2);\n    return call_1 + param_2;\n}\n"
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c
+        == "long double __stdcall Max(int param_1, long double param_2) {\n    long double call_1 = sub_1040((long double (__stdcall *)(long double))param_1, param_2);\n    return call_1;\n}\n"
+    // The same as 0x1040 with add esp, 12 after the call, which is then cdecl
+    assert image_c_x86(coded_x86("83ec0c db6c2414 db3c24 ff542410 83c40c db6c2408 dec1 c21000"))?
+        == "long double __stdcall Max(long double (*param_1)(long double), long double param_2) {\n    long double call_1 = param_1(param_2);\n    return call_1 + param_2;\n}\n"
+    // push 5; call [0x10002210]; fld tbyte ptr [esp + 4]; ret 12, through the slot of an import
+    assert image_c_x86(windows_x86("6a05 ff1510220010 db6c2404 c20c00", "Sleep"))?
+        == "void __stdcall Sleep(DWORD dwMilliseconds);\n\nlong double __stdcall Max(long double param_1) {\n    Sleep(5);\n    return param_1;\n}\n"
+}
+
+test "a stdcall function in a 32-bit x86 file calls a loaded pointer with an int, a long double, a double, a float and a pointer" {
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; push [ebp + 40]; sub esp, 24; fld dword ptr [ebp + 36]; fstp dword ptr [esp + 20]; fld qword ptr [ebp + 28];
+    // fstp qword ptr [esp + 12]; fld tbyte ptr [ebp + 16]; fstp tbyte ptr [esp]; push [ebp + 12]; call [eax + 8]
+    let call = "55 8bec 8b4508 ff7528 83ec18 d94524 d95c2414 dd451c dd5c240c db6d10 db3c24 ff750c ff5008"
+    let c: str = """
+        long double __stdcall Max(void* param_1, int param_2, long double param_3, double param_4, float param_5, long double* param_6) {
+            int var_1;
+            long double var_2;
+
+            var_1 = *(int*)((char*)param_1 + 8);
+            long double call_1 = (*(long double (CONVENTION*)(int, long double, double, float, long double*))var_1)(param_2, param_3, param_4, param_5, param_6);
+            var_2 = *param_6;
+            return call_1 + var_2;
+        }
+        """
+    // mov ecx, [ebp + 40]; fld tbyte ptr [ecx]; faddp; pop ebp; ret 36, and the same with add esp, 32 right after the call
+    let end = "8b4d28 db29 dec1 5d c22400"
+    assert image_c_x86(coded_x86("$call $end"))?.trim() == std.text.replace(c, "CONVENTION", "__stdcall ").trim()
+    assert image_c_x86(coded_x86("$call 83c420 $end"))?.trim() == std.text.replace(c, "CONVENTION", "").trim()
+}
+
+test "an indirect call in a stdcall function of a 32-bit x86 file with a long double and another x87 state, type or cleanup is refused" {
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]
+    let call = "83ec0c db6c2414 db3c24 ff542410"
+    let refused: [(str, str); 9] = [
+        // fld tbyte ptr [esp + 8]; the call; faddp; ret 16, with a value on the x87 stack at the call
+        ("db6c2408 $call dec1 c21000", "a call with an earlier result on the x87 stack at rva 0x100e"),
+        // The call; fld tbyte ptr [esp + 8]; faddp; the call; fld tbyte ptr [esp + 8]; faddp; faddp; ret 16, with the first sum there at the second call
+        ("$call db6c2408 dec1 $call db6c2408 dec1 dec1 c21000", "a call with an earlier result on the x87 stack at rva 0x101e"),
+        // The call; fld tbyte ptr [esp + 8]; faddp; ret 12 or ret 20, which is a slot less or more than the parameters
+        ("$call db6c2408 dec1 c20c00", "a return that removes parameters at rva 0x1014"),
+        ("$call db6c2408 dec1 c21400", "a return that removes parameters at rva 0x1014"),
+        // The call; inc eax; add esp, 12; ret 16, where the caller removes the argument later
+        ("$call 40 83c40c c21000", "a return with an unbalanced stack at rva 0x1012"),
+        // The call; add esp, 12; the call; inc eax; ret 16, with cdecl and stdcall
+        ("$call 83c40c $call 40 c21000", "a parameter that is called with different calling conventions at rva 0x101b"),
+        // The call; fld tbyte ptr [esp + 8]; faddp; fstp st(0); the call; inc eax; ret 16, with a `long double` and an `int` as the result
+        ("$call db6c2408 dec1 ddd8 $call 40 c21000", "a parameter that is called with different types of results at rva 0x1020"),
+        // The call; push 5; call [esp + 8]; inc eax; ret 16, with an `int` as the argument
+        ("$call 6a05 ff542408 40 c21000", "a parameter that is called with different types of arguments at rva 0x1010"),
+        // The call; add eax, [esp + 8]; ret 16, which also uses a part of the `long double` as an integer
+        ("$call 03442408 c21000", "a parameter that is a `long double` and also something else at rva 0x1003"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a direct stdcall call in a 32-bit x86 file of a function on integers has its parameters in order" {
     // push [esp + 4]; push [esp + 12]; call 0x1040; add eax, [esp + 4]; ret 8, which passes them the other way around
     // 0x1040: mov eax, [esp + 4]; sub eax, [esp + 8]; ret 8
@@ -5136,7 +5200,7 @@ test "an indirect call in a thiscall function of a 32-bit x86 file with a long d
     // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16], and the same with mov ecx, 5 before the call
     let call = "83ec0c db6c2414 db3c24 ff542410"
     let set = "83ec0c db6c2414 db3c24 b905000000 ff542410"
-    let refused: [(str, str, str); 7] = [
+    let refused: [(str, str, str); 6] = [
         // fld tbyte ptr [esp + 8]; the call; faddp; ret 16, with a value on the x87 stack at the call
         (sets.clone(), "db6c2408 $call dec1 c21000", "a call with an earlier result on the x87 stack at rva 0x104e"),
         // The call with ecx; fld tbyte ptr [esp + 8]; faddp; fstp st(0); the call with ecx; inc eax; ret 16, with a `long double` and an `int` as the result
@@ -5149,8 +5213,6 @@ test "an indirect call in a thiscall function of a 32-bit x86 file with a long d
         (sets.clone(), "$set 83c40c 40 c21000", "an indirect call of a parameter that can have arguments at rva 0x104f"),
         // The call; fld tbyte ptr [esp + 8]; faddp; ret 12, which leaves a part of the `long double`
         (sets.clone(), "$call db6c2408 dec1 c20c00", "a return that removes parameters at rva 0x1054"),
-        // The same with ret 16, for push [esp + 16], four times; call 0x1040; ret, which sets no ecx
-        ("ff742410 ff742410 ff742410 ff742410 e82b000000 c3", "$call db6c2408 dec1 c21000", "a return that removes parameters at rva 0x1054"),
     ]
     for r in refused {
         assert ran(pair_x86(r.0, r.1), ["function", "0x1040"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"

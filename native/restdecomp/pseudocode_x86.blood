@@ -491,9 +491,6 @@ priv struct Machine {
     floats: Map<u64, u64>
     /// By the first of its three parameters, the x87 instruction that last loaded a `long double`.
     twords: Map<u64, u64>
-    /// Whether the function loads, stores or passes on a `long double`, also through a pointer, or calls one that returns it. It is not read as a stdcall
-    /// one then when it calls any pointer.
-    has_tword: bool
     /// By parameter that is called, that call, the type of its result, which is empty for none, `DROPPED`, one of 8 bytes, or an `int` that is only known at the end, the type of each argument, which is `int` until then, and its convention. A loaded function pointer has a number from `CALLED` on.
     functions: Map<u64, (u64, str, Vec<str>, Convention)>
     /// The `place` of each loaded function pointer that is called. All that are loaded from one place count as the same, so their calls have to agree.
@@ -2527,7 +2524,6 @@ priv fn tword_slots(at: Mem) -> [Mem; 3] {
 /// `fld` of the `long double` at `at`: what a pointer parameter points to, at a fixed offset or none, a parameter, or one that was stored on the stack.
 /// Through a pointer it also has 12 bytes, so what else is there cannot overlap the last 2, which C does not keep.
 priv fn Machine.push_tword(mut m: Machine, at: Mem) fails { BadImage } {
-    m.has_tword = true
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         if m.load(n, offset, 12, "long double")? is .Value(value) { m.exprs[value].tword = true; m.push_top(value)? }
@@ -2547,7 +2543,6 @@ priv fn Machine.push_tword(mut m: Machine, at: Mem) fails { BadImage } {
 /// `double`, integer or constant is one as for arithmetic with one, and anything else is refused.
 priv fn Machine.pop_tword(mut m: Machine, at: Mem) fails { BadImage } {
     if m.top == NONE { fail m.refuse("`fstp` with nothing on the x87 stack") }
-    m.has_tword = true
     let value: u64 = m.lengthened(m.top, "a conversion to a `long double`")?
     m.pop_top()?
     let (n, offset): (u64, i64) = m.pointer(at)?
@@ -3688,12 +3683,8 @@ priv fn Machine.removed(m: Machine) -> i64 {
 
 /// Whether the function is a stdcall one that is read here: it removes exactly the parameters that it reads, without
 /// one between them that it does not, and returns nothing, an integer of 4 or 8 bytes, or a `double`, `float` or `long double` in `ST(0)`.
-/// One that uses a `long double` cannot also call a parameter or a loaded pointer.
+/// It can also call a parameter or a loaded pointer.
 priv fn Machine.is_stdcall(m: Machine) -> bool {
-    if m.has_tword {
-        if m.callees.len() != 0 { return false }
-        for n in 1..m.params.len() + 1 { if m.functions.contains(n) { return false } }
-    }
     let kind: str = m.returns.clone() ?? ""
     if !(is_long(kind) || kind is "" | "int" | "unsigned int" | "double" | "float" | "long double") || m.removed() != m.params.len().to_i64() * 4 { return false }
     // Both halves of a `double` have a type here, and so have all three parts of a `long double`.
@@ -3703,7 +3694,7 @@ priv fn Machine.is_stdcall(m: Machine) -> bool {
 
 /// Whether the function, read with its first parameters in `ecx` and also `edx`, is a thiscall or a fastcall one that is read here: it uses each of these as an integer of 4 bytes or
 /// a pointer, reads any others on the stack, without one between them that it does not, removes exactly these, and returns what a stdcall one can. `numbers` is whether each parameter
-/// is in the C as a number. Unlike a stdcall one, it can use a `long double` and also call a parameter or a loaded pointer, but none can call what is in these registers.
+/// is in the C as a number. Like a stdcall one, it can also call a parameter or a loaded pointer, but none can call what is in these registers.
 /// Without any on the stack, its return is as that of a cdecl function, and `calls_with_registers` has to tell.
 priv fn Machine.is_register_call(m: Machine, numbers: [bool]) -> bool {
     let kind: str = m.returns.clone() ?? ""
@@ -4562,7 +4553,6 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
             continue
         }
         if callee.casts[k] == "long double" {
-            m.has_tword = true
             let middle: Held = m.argument(at)?
             let high: Held = m.argument(at + 4)?
             at += 8
@@ -4604,7 +4594,6 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
     let result: str = "call_$call"
     if callee.real || callee.single || callee.tword {
         m.regs[EAX] = .Lost
-        if callee.tword { m.has_tword = true }
         // A `long double` has all that x87 can leave there, and the others can have more bits than their type.
         m.exprs.push(Expr { text: result.clone(), level: ATOM, single: callee.single, tword: callee.tword, vague: !callee.tword })
         m.top = m.exprs.len() - 1
@@ -7639,7 +7628,7 @@ priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Ve
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        breaks: [], turns: [], resumed: [], out: NONE, leaving: [], around: [], cased: false, early: false, picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
+        breaks: [], turns: [], resumed: [], out: NONE, leaving: [], around: [], cased: false, early: false, picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
         returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, joint: .None, split: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], indexed: [], shifted: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
