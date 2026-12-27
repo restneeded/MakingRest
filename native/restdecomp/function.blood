@@ -251,30 +251,68 @@ priv fn dense_table(bytes: [u8], pe: view binfmt.PeFile, insns: [Insn], k: u64) 
         }
         if load == k || from.base < base || !is_code(pe, from.base - base) { return .None }
     }
+    let (check, low, high) = index_checks(insns, load, from.index)?
+    let address: u64 = truncated(from.table + low * 4, 4)
+    if address < base { return .None }
+    let at: u64 = address - base
+    let to: Vec<u64> = []
+    for n in 0..(high - low).to_u64() + 1 {
+        let entry: u64 = (u32_at(bytes, pe, at + n * 4)? + from.base) & 0xFFFF_FFFF
+        if entry < base { return .None }
+        to.push(entry - base)
+    }
+    .Some(Dense { at, to, low, check, index: from.index, load })
+}
+
+/// The first of the branches to one place that check the register `num` right before the instruction `load`, and the lowest and the highest number that they let through to it.
+priv fn index_checks(insns: [Insn], load: u64, num: u8) -> Option<(u64, i64, i64)> {
     let check: u64 = load
     let other: u64 = NONE
     while check > 0 && load - check < CHECKS {
         check -= 1
         let .Branch { target } = insns[check].flow else {
-            let _ = checked_index(insns[check], from.index)?
+            let _ = checked_index(insns[check], num)?
             continue
         }
         if other != NONE && target != other { return .None }
         other = target
         // The last ones that are enough. Any before these are an `if` of their own.
-        let .Some((low, high)) = index_range(insns, check, load, from.index) else { continue }
-        let address: u64 = truncated(from.table + low * 4, 4)
-        if address < base { return .None }
-        let at: u64 = address - base
-        let to: Vec<u64> = []
-        for n in 0..(high - low).to_u64() + 1 {
-            let entry: u64 = (u32_at(bytes, pe, at + n * 4)? + from.base) & 0xFFFF_FFFF
-            if entry < base { return .None }
-            to.push(entry - base)
-        }
-        return .Some(Dense { at, to, low, check, index: from.index, load })
+        let .Some((low, high)) = index_range(insns, check, load, num) else { continue }
+        return .Some((check, low, high))
     }
     .None
+}
+
+/// The test of a bit of a constant, by an index that was checked, in 32-bit x86 code.
+@derive(Copy)
+priv struct BitTest {
+    /// The bit n is set when the index n is one of the cases.
+    mask: u64
+    /// The lowest and the highest index that get there.
+    low: i64
+    high: i64
+    /// The first of the branches that check the index, the register with it, and the instruction that sets the one with the mask.
+    check: u64
+    index: u8
+    load: u64
+    /// Whether the branch is taken when the bit is set.
+    taken: bool
+}
+
+/// What the branch `k` tests when that is `jb` or `jae` right after `mov reg, mask` and `bt reg, index`, and these are right after checks that only let an index from 0 to 31 through.
+/// `bt` itself takes any other one modulo 32.
+priv fn bit_test(insns: [Insn], k: u64) -> Option<BitTest> {
+    if k < 4 || !(insns[k].flow is .Branch { .. }) || !(insns[k].name is "jb" | "jae") { return .None }
+    let load: u64 = k - 2
+    if !insns[load].known || insns[load].name != "mov" || !insns[k - 1].known || insns[k - 1].name != "bt" { return .None }
+    let .Reg { num: holds, size: 4, .. } = insns[load].a else { return .None }
+    let .Imm { value, .. } = insns[load].b else { return .None }
+    let .Reg { num: tested, size: 4, .. } = insns[k - 1].a else { return .None }
+    let .Reg { num: index, size: 4, .. } = insns[k - 1].b else { return .None }
+    if tested != holds || index == holds || holds == 4 { return .None }
+    let (check, low, high) = index_checks(insns, load, index)?
+    if low < 0 || high > 31 { return .None }
+    .Some(BitTest { mask: truncated(value, 4), low, high, check, index, load, taken: insns[k].name == "jb" })
 }
 
 /// The same for x64 or 32-bit x86 code, where the next function that is known starts at `next`.

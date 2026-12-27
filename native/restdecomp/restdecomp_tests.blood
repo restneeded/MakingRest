@@ -13262,6 +13262,43 @@ test "a table of distances in a 32-bit x86 file with the wrong constant, or an e
     assert ran(around, ["function", "Max"]) == "$refused a jump at rva 0x101c is not supported"
 }
 
+test "a test of a bit of a constant in a 32-bit x86 file whose two ways only return is a switch" {
+    // mov ecx, [esp + 4]; cmp ecx, 9; ja 0x1019; mov edx, 0x120a; bt edx, ecx; jae 0x1019; mov eax, 10; ret; 0x1019: mov eax, -1; ret. No index gets to the bit 12.
+    assert c_x86("8b4c2404 83f909 7710 ba0a120000 0fa3ca 7306 b80a000000 c3 b8ffffffff c3")? == "int Max(int param_1) {\n    switch (param_1) {\n    case 1:\n    case 3:\n    case 9:\n        return 10;\n    default:\n        return -1;\n    }\n}\n"
+}
+
+test "a test of a bit in a 32-bit x86 file can have a moved index, whose cases share what they return" {
+    let c: str = "int Max(int param_1, int param_2) {\n    switch (param_1) {\n    case 10:\n    case 12:\n    case 30:\n        return param_2;\n    default:\n        return -1;\n    }\n}\n"
+    // mov ecx, [esp + 4]; add ecx, -10; cmp ecx, 20; ja 0x1016; mov edx, 0x100005; bt edx, ecx; jb 0x101c; 0x1016: mov eax, -1; ret; 0x101c: mov eax, [esp + 8]; ret
+    assert c_x86("8b4c2404 83c1f6 83f914 770a ba05001000 0fa3ca 7206 b8ffffffff c3 8b442408 c3")? == c
+    // The same with cmp ecx, 10; jl 0x101b; cmp ecx, 30; jg 0x101b; sub ecx, 10
+    assert c_x86("8b4c2404 83f90a 7c12 83f91e 7f0d 83e90a ba05001000 0fa3ca 7206 b8ffffffff c3 8b442408 c3")? == c
+}
+
+test "a test of a bit in a 32-bit x86 file with an unknown mask, an index that is not checked or another place to go to is refused" {
+    let rows: [(str, str); 9] = [
+        // mov ecx, [esp + 4]; cmp ecx, 9; ja default; mov edx, [esp + 8]; bt edx, ecx; jae default; mov eax, 10; ret; default: mov eax, -1; ret
+        ("8b4c2404 83f909 770f 8b542408 0fa3ca 7306 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x100d"),
+        // The same with mov edx, 0x20a; bt eax, ecx
+        ("8b4c2404 83f909 7710 ba0a020000 0fa3c8 7306 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x100e"),
+        // cmp ecx, 32, which bt takes as 0
+        ("8b4c2404 83f920 7710 ba0a020000 0fa3ca 7306 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x100e"),
+        // cmp [esp + 8], 0; je 0x1010; cmp ecx, 9; ja default; 0x1010: mov edx, 0x20a; bt edx, ecx, also with an index that nothing checked
+        ("8b4c2404 837c240800 7405 83f909 7710 ba0a020000 0fa3ca 7306 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x1015"),
+        // ja 0x101f, which returns 5, and jae 0x1019
+        ("8b4c2404 83f909 7716 ba0a020000 0fa3ca 7306 b80a000000 c3 b8ffffffff c3 b805000000 c3", "`bt` at rva 0x100e"),
+        // ja and jae into the middle of the last mov
+        ("8b4c2404 83f909 7711 ba0a020000 0fa3ca 7307 b80a000000 c3 b8ffffffff c3", "`bt` at rva 0x100e"),
+        // The case goes on: mov eax, 10; jmp 0x1020; default: mov eax, -1; ret; 0x1020: inc eax; ret
+        ("8b4c2404 83f909 7711 ba0a020000 0fa3ca 7307 b80a000000 eb06 b8ffffffff c3 40 c3", "`bt` at rva 0x100e"),
+        // The case writes: mov edx, [esp + 8]; mov dword ptr [edx], 1; mov eax, 10; ret
+        ("8b4c2404 83f909 771a ba0a020000 0fa3ca 7310 8b542408 c70201000000 b80a000000 c3 b8ffffffff c3", "a switch case that does not only return a value at rva 0x1013"),
+        // The case returns the mask register: mov eax, edx; ret
+        ("8b4c2404 83f909 770d ba0a020000 0fa3ca 7303 8bc2 c3 b8ffffffff c3", "a return of an unknown value at rva 0x1015"),
+    ]
+    for r in rows { assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported" }
+}
+
 test "cases of a switch in a 32-bit x86 file with assignments, pointer accesses and calls end with a break at its end" {
     // push esi; mov esi, [esp + 12]; mov eax, [esp + 8]; dec eax; cmp eax, 4; ja 0x104e; jmp [eax*4 + 0x10002380]; 0x1016: lea eax, [esi + esi*2]; jmp end;
     // 0x101b: mov ecx, [esp + 16]; mov dword ptr [ecx], 5; mov eax, [ecx + 4]; jmp end; 0x102a: push esi; call 0x1100; add esp, 4; jmp end;

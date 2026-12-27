@@ -209,18 +209,49 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
     }
     g.tables = move tables
     for (first, k) in checks { join_checks(mut g, block_of[first], block_of[k]) }
+    if is_x86(src.pe) {
+        for k in 0..insns.len() { if bit_test(insns, k) is .Some(bits) { switch_on_bits(mut g, insns, bits, block_of[bits.check], block_of[k]) } }
+    }
     g
+}
+
+/// Makes the block `jump`, which ends with the bit test `bits` of 32-bit x86 code, a switch whose cases are the bits that are set. `at` is the block with the first check of
+/// its index. Only when both ways do nothing but return in one block, and the index that has no bit set goes to the same place as one that the checks stop.
+priv fn switch_on_bits(mut g: Cfg, insns: [Insn], bits: BitTest, at: u64, jump: u64) {
+    if !(g.blocks[jump].end is .Branch) || g.succs[jump].len() != 2 || !checks_join(g, at, jump) { return }
+    let way: u64 = if bits.taken { 0 } else { 1 }
+    let case: u64 = g.succs[jump][way]
+    let other: u64 = g.succs[jump][1 - way]
+    if other != g.succs[at][0] || case == other { return }
+    for to in [case, other] {
+        let b = g.blocks[to]
+        if !(b.end is .Return) || b.tail != NONE || b.last <= b.first { return }
+        if !(insns[b.last - 1].flow is .Return) { return }
+    }
+    let t: Table = Table { to: [], map: [], at: NONE, map_at: NONE, index: NONE, other: NONE, low: bits.low, register: bits.index, load: bits.load }
+    for n in bits.low..bits.high + 1 { t.to.push(if ((bits.mask >> n.to_u64()) & 1) != 0 { case } else { other }) }
+    if !t.to.contains(case) { return }
+    g.succs[jump] = if t.to.contains(other) { [case, other] } else { [case] }
+    g.blocks[jump].end = .Switch
+    g.blocks[jump].table = g.tables.len()
+    g.tables.push(move t)
+    join_checks(mut g, at, jump)
+}
+
+/// Whether the blocks from `at` up to the one before `jump` only check the index of a 32-bit x86 switch, and no other code leads in between.
+priv fn checks_join(g: view Cfg, at: u64, jump: u64) -> bool {
+    if at >= jump { return false }
+    for b in at..jump { if !(g.blocks[b].end is .Branch) || g.succs[b][0] != g.succs[at][0] || g.succs[b][1] != b + 1 { return false } }
+    let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
+    for list in g.succs { for to in list { entries[to] += 1 } }
+    for b in at + 1..jump + 1 { if entries[b] != 1 { return false } }
+    true
 }
 
 /// Makes one check of those of a 32-bit x86 switch, from the block `at` up to the one with the jump `jump`: `at` has the first one, and `jump` the instructions
 /// after that one. When other code also leads in between, the jump can have any index, and it is no switch.
 priv fn join_checks(mut g: Cfg, at: u64, jump: u64) {
-    let fits: bool = at < jump
-    for b in at..jump { if !(g.blocks[b].end is .Branch) || g.succs[b][0] != g.succs[at][0] || g.succs[b][1] != b + 1 { fits = false } }
-    let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
-    for list in g.succs { for to in list { entries[to] += 1 } }
-    for b in at + 1..jump + 1 { if entries[b] != 1 { fits = false } }
-    if !fits {
+    if !checks_join(g, at, jump) {
         g.blocks[jump].end = .Return
         g.succs[jump] = []
         return
