@@ -4935,6 +4935,115 @@ test "a thiscall function in a 32-bit x86 file that stores vtables of two classe
     }
 }
 
+/// `pair_x86` with the class `game::Player`, whose vtable at 0x26A0 has the methods at 0x1040 and 0x1060, which is `hit`. No code calls them directly.
+priv fn virtual_x86(code: str, hit: str) -> Vec<u8> {
+    // xor eax, eax; ret
+    let image: Vec<u8> = pair_x86(code, "33c0 c3")
+    put(mut image, 0x1060, bytes_of(hit))
+    put_class_x86(mut image, 0x2600, 0, ".?AVPlayer@game@@")
+    put_words(mut image, 0x26A4, [0x1000_1060])
+    image
+}
+
+/// mov eax, [ecx + 4]; add eax, [esp + 4]; ret 4
+priv const HIT_X86: str = "8b4104 03442404 c20400"
+
+test "a virtual call in a 32-bit x86 file has a target when the function gave the object its vtable" {
+    // mov ecx, [esp + 4]; mov dword ptr [ecx], 0x100026a0; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; ret
+    let image = virtual_x86("8b4c2404 c701a0260010 8b01 ff742408 ff5004 c3", HIT_X86)
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of(exports(image, open_code(image)?), []) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let want: str = """
+        int Max(int* param_1, int param_2) {
+            *param_1 = 268445344;
+            int call_1 = /* game::Player::vftable[1] */ sub_1060((void*)param_1, param_2);
+            return call_1;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+    assert f.callees == [0x1060] && f.callee_names == ["sub_1060"]
+    assert f.calls == [Call { from_rva: 0x1010, to_rva: 0x1060, name: "sub_1060", is_import: false }]
+    // mov eax, [esp + 8]; mov dword ptr [eax], 5; and then the same, where the method takes that pointer as an integer
+    assert image_c_x86(virtual_x86("8b442408 c70005000000 8b4c2404 c701a0260010 8b01 ff742408 ff5004 c3", HIT_X86))?
+        == "int Max(int* param_1, int* param_2) {\n    *param_2 = 5;\n    *param_1 = 268445344;\n    int call_1 = /* game::Player::vftable[1] */ sub_1060((void*)param_1, (int)param_2);\n    return call_1;\n}\n"
+}
+
+test "a virtual call in a 32-bit x86 file of a method with a name has that name and its mixed arguments" {
+    // mov ecx, [esp + 4]; mov dword ptr [ecx], 0x100026a0; mov eax, [ecx]; mov edx, [eax + 4]; push [esp + 16], three times; call edx; ret
+    // Hit: mov eax, [ecx + 4]; add eax, [esp + 12]; fld qword ptr [esp + 4]; fstp qword ptr [ecx + 8]; ret 12
+    let image = virtual_x86("8b4c2404 c701a0260010 8b01 8b5004 ff742410 ff742410 ff742410 ffd2 c3", "8b4104 0344240c dd442404 dd5908 c20c00")
+    // It is exported too.
+    put_words(mut image, 0x2010, [1, 2, 2, 0x2040, 0x2050, 0x2060])
+    put_words(mut image, 0x2040, [0x1000, 0x1060])
+    put_words(mut image, 0x2050, [0x2078, 0x2070])
+    put_words(mut image, 0x2060, [1])
+    put(mut image, 0x2078, "Hit")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let want: str = """
+        int Max(int* param_1, double param_2, int param_3) {
+            *param_1 = 268445344;
+            int call_1 = /* game::Player::vftable[1] */ Hit((void*)param_1, param_2, param_3);
+            return call_1;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+    assert f.callees == [0x1060] && f.callee_names == ["Hit"]
+    assert analyze_x86(whole, 0x1060, 0)?.pseudo_c.contains("int __thiscall Hit(void* param_1, double param_2, int param_3) {")
+}
+
+test "a virtual call in a 32-bit x86 file has a target only when every path to it leaves the same vtable" {
+    // mov ecx, [esp + 4]; mov eax, [esp + 8]; mov dword ptr [ecx], 0x100026a0; test eax, eax; then `path`, which starts with a je over the rest of it
+    let start = "8b4c2404 8b442408 c701a0260010 85c0"
+    // mov ecx, [esp + 4]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; inc eax; ret
+    let end = "8b4c2404 8b01 ff742408 ff5004 40 c3"
+    let cases: [(str, bool); 5] = [
+        // mov [ecx + 4], eax, and the same vtable again
+        ("7403 894104", true), ("7406 c701a0260010", true),
+        // mov [ecx], eax
+        ("7402 8901", false),
+        // The vtable of another class.
+        ("7406 c701a0270010", false),
+        // call 0x1080, which can change it
+        ("7405 e869000000", false),
+    ]
+    for (path, known) in cases {
+        let image = virtual_x86("$start $path $end", HIT_X86)
+        put(mut image, 0x1080, bytes_of("33c0 c3"))
+        put_class_x86(mut image, 0x2700, 0, ".?AVEnemy@game@@")
+        put_words(mut image, 0x27A4, [0x1000_1060])
+        let c: str = image_c_x86(image)?
+        assert c.contains("/* game::Player::vftable[1] */ sub_1060(") == known
+        assert c.contains("(__thiscall *)") != known
+        assert c.contains("sub_1060") == known
+    }
+    // Only one path stores it: mov ecx, [esp + 4]; mov eax, [esp + 8]; test eax, eax; je; mov dword ptr [ecx], 0x100026a0
+    let one: str = image_c_x86(virtual_x86("8b4c2404 8b442408 85c0 7406 c701a0260010 $end", HIT_X86))?
+    assert one.contains("(__thiscall *)") && !one.contains("sub_1060")
+    // The other pointer can be to the same object: mov ecx, [esp + 4]; mov eax, [esp + 8]; mov dword ptr [ecx], 0x100026a0; mov dword ptr [eax], 5;
+    // mov ecx, [esp + 4]; mov eax, [ecx]; push 1; call [eax + 4]; inc eax; ret
+    let other: str = image_c_x86(virtual_x86("8b4c2404 8b442408 c701a0260010 c70005000000 8b4c2404 8b01 6a01 ff5004 40 c3", HIT_X86))?
+    assert other.contains("(__thiscall *)") && !other.contains("sub_1060")
+}
+
+test "a virtual call in a 32-bit x86 file has no target when its vtable or entry is not certain" {
+    // mov ecx, [esp + 4]; mov dword ptr [ecx], 0x100026a0; mov ecx, [esp + 4]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; inc eax; ret
+    let code = "8b4c2404 c701a0260010 8b4c2404 8b01 ff742408 ff5004 40 c3"
+    assert image_c_x86(virtual_x86(code, HIT_X86))?.contains("/* game::Player::vftable[1] */ sub_1060(")
+    let broken: [(u64, u32); 4] = [
+        // The locator starts with another number.
+        (0x2600, 1),
+        // The first method is data, or the one that is called is, or it is in the middle of a function.
+        (0x26A0, 0x1000_2600), (0x26A4, 0x1000_2600), (0x26A4, 0x1000_1063),
+    ]
+    for (at, word) in broken {
+        let image = virtual_x86(code, HIT_X86)
+        put_words(mut image, at, [word])
+        let c: str = image_c_x86(image)?
+        assert c.contains("(__thiscall *)") && !c.contains("sub_") && !c.contains("vftable")
+    }
+}
 /// `Max`, which calls a function at 0x1040 that stores two vtables of `game::Player` in an object, and their RTTI.
 priv fn with_player_x86() -> Vec<u8> {
     // call 0x1040; ret
