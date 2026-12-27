@@ -4935,6 +4935,58 @@ test "a thiscall function in a 32-bit x86 file that stores vtables of two classe
     }
 }
 
+/// `Max`, which calls a function at 0x1040 that stores two vtables of `game::Player` in an object, and their RTTI.
+priv fn with_player_x86() -> Vec<u8> {
+    // call 0x1040; ret
+    // 0x1040: mov dword ptr [ecx], 0x100026a0; mov dword ptr [ecx + 8], 0x100027a4; ret
+    let image: Vec<u8> = pair_x86("e83b000000 c3", "c701a0260010 c74108a4270010 c3")
+    put_class_x86(mut image, 0x2600, 0, ".?AVPlayer@game@@")
+    // The pointers before the two vtables are at both kinds of multiples of 4.
+    put_class_x86(mut image, 0x2704, 8, ".?AVPlayer@game@@")
+    image
+}
+
+test "RTTI names the vtables of a class in a search of a 32-bit x86 file, with the code that refers to them" {
+    let image = with_player_x86()
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+    let first = Match { kind: "vtable", rva: 0x26A0, text: "game::Player::vftable" }
+    let second = Match { kind: "vtable", rva: 0x27A4, text: "game::Player::vftable_8" }
+    assert matches(whole, [], [], "PLAYER::", 10) == [first.clone(), second]
+    assert matches(whole, [], [], "PLAYER::", 1) == [first]
+    assert matches(whole, [], [], "Enemy::", 10).len() == 0
+    assert refs_to(image, 0x26A0)? == "1040 address sub_1040\n"
+    assert refs_to(image, 0x27A4)? == "1046 address sub_1040\n"
+    let found: str = ran(image, ["find", "player::"])
+    assert found.contains("\"from_rva\":4160,\"to_rva\":9888,\"kind\":\"address\"")
+    assert found.contains("\"from_rva\":4166,\"to_rva\":10148,\"kind\":\"address\"")
+    assert ran(image, ["locate", "0x26a0"]).contains("\"vtable\":\"game::Player::vftable\"")
+}
+
+test "a search of a 32-bit x86 file leaves out vtables whose RTTI is damaged or names two classes" {
+    let broken: [(u64, u32); 7] = [
+        // The list of base classes starts with another class.
+        (0x2674, 0x1000_2744),
+        // The locator, or the class hierarchy, starts with another number.
+        (0x2600, 1), (0x2660, 1),
+        // There are no base classes.
+        (0x2668, 0),
+        // The type descriptor is outside of the file, or has no name.
+        (0x260C, 0x1FFF_0000), (0x2648, 0),
+        // The first method is data.
+        (0x26A0, 0x1000_2600),
+    ]
+    for (at, word) in broken {
+        let image = with_player_x86()
+        put(mut image, 0x274C, ".?AVEnemy1@game@@")
+        put_words(mut image, at, [word])
+        let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+        // The other vtable has another class now, and is still found.
+        assert matches(whole, [], [], "game::", 10) == [Match { kind: "vtable", rva: 0x27A4, text: "game::Enemy1::vftable_8" }]
+        assert ran(image, ["find", "player::"]).starts_with("{\"matches\":[],\"refs\":[]")
+        assert ran(image, ["locate", "0x26a0"]).contains("\"vtable\":null")
+    }
+}
+
 test "a direct thiscall call in a 32-bit x86 file of a function without a result is a statement" {
     // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret
     // 0x1040: mov edx, [esp + 4]; mov [ecx], edx; ret 4

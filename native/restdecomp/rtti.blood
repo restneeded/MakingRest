@@ -2,7 +2,7 @@
 /// leads to its complete object locator, which leads to the class's type descriptor. An x64 locator
 /// also holds its own RVA, so other data is not mistaken for one. A 32-bit x86 one has addresses
 /// instead of RVAs and not its own, so there the list of the base classes has to start with the class
-/// itself. Checking one address needs no scan; only a search by name, for x64 only, reads all data.
+/// itself. Checking one address needs no scan; only a search by name reads all data.
 namespace restdecomp
 
 /// `COL_SIG_REV1`, which every x64 locator starts with.
@@ -90,13 +90,15 @@ pub fn vtables(bytes: [u8], pe: view binfmt.PeFile, query: str, limit: u64) -> V
     let want: str = std.text.ascii_lower_str(query)
     let base: u64 = pe.header.image_base
     let end: u64 = base + pe.header.size_of_image.to_u64()
+    let x86: bool = is_x86(pe)
+    let size: u64 = if x86 { 4 } else { 8 }
     for s in pe.sections {
         if s.executable() { continue }
         let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
-        for k in 0..data.len() / 8 {
-            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+        for k in 0..data.len() / size {
+            let value: u64 = if x86 { (binfmt.u32_le(data, k * 4) ?? break).to_u64() } else { binfmt.u64_le(data, k * 8) ?? break }
             if value <= base || value >= end { continue }
-            let rva: u64 = s.virtual_address.to_u64() + k * 8 + 8
+            let rva: u64 = s.virtual_address.to_u64() + (k + 1) * size
             let .Some(name) = vtable_name(bytes, pe, rva) else { continue }
             if !std.text.ascii_lower_str(name).contains(want) { continue }
             if out.len() >= limit { return out }

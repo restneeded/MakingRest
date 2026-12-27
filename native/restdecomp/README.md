@@ -192,7 +192,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   calls: none through a register, a vtable or an import's slot, and no tail calls. Functions there start at exports and at the
   targets of direct calls. One that is only reached through a pointer or a jump is not known, and
   `xrefs` and `locate` give no function for an address in it. If the function before it jumps
-  past it, it can count as part of that one. `find` gives no vtables there. An
+  past it, it can count as part of that one. An
   x87 or MMX instruction without a name that uses an address has the kind `address`. In a file without a relocation
   table, a number equal to an address counts as a reference to it.
 - `function` reads a 32-bit x86 function only when it is code on 32-bit numbers in registers and

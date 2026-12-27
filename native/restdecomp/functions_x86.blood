@@ -326,7 +326,8 @@ pub fn locate_x86(image: view Image, starts: [FunctionStart], rva: u64) -> Place
         out.function_end_rva = .Some(span.end)
         out.bounds = .Some("scan")
     } else {
-        out.text = string_at(image.bytes, image.pe, rva)
+        out.vtable = vtable_name(image.bytes, image.pe, rva)
+        if out.vtable is .None { out.text = string_at(image.bytes, image.pe, rva) }
     }
     out
 }
