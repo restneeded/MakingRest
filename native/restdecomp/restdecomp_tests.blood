@@ -2894,8 +2894,8 @@ test "an indirect call in a 32-bit x86 file of a pointer to a void function with
         == "int Max(void (*param_1)(int), int param_2) {\n    if (param_1 != 0) {\n        param_1(param_2);\n    }\n    return 7;\n}\n"
 }
 
-test "an indirect call in a 32-bit x86 file of a parameter with a wrong cleanup or another argument than one integer is refused" {
-    let refused: [(str, str); 8] = [
+test "an indirect call in a 32-bit x86 file of a parameter with a wrong cleanup or another argument than an integer is refused" {
+    let refused: [(str, str); 7] = [
         // push 1; call [esp + 8]; add esp, 8; inc eax; ret
         ("6a01 ff542408 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1002"),
         // push 1; call [esp + 8]; inc eax; ret, where the function removes its argument
@@ -2904,17 +2904,56 @@ test "an indirect call in a 32-bit x86 file of a parameter with a wrong cleanup 
         ("6a01 6a02 ff54240c 83c404 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1004"),
         // push ebp; mov ebp, esp; push 1; push 2; call [ebp + 8]; add esp, 4; inc eax; leave; ret, where leave hides that
         ("55 8bec 6a01 6a02 ff5508 83c404 40 c9 c3", "an indirect call of a parameter that can have arguments at rva 0x1007"),
-        // push 1; push 2; call [esp + 12]; add esp, 8; inc eax; ret
-        ("6a01 6a02 ff54240c 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1004"),
         // fld dword ptr [esp + 8]; push ecx; fstp dword ptr [esp]; call [esp + 8]; add esp, 4; inc eax; ret
         ("d9442408 51 d91c24 ff542408 83c404 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1008"),
         // call [esp + 4]; push 1; call [esp + 8]; add esp, 4; inc eax; ret
-        ("ff542404 6a01 ff542408 83c404 40 c3", "a parameter that is called both with and without an argument at rva 0x1006"),
+        ("ff542404 6a01 ff542408 83c404 40 c3", "a parameter that is called with different numbers of arguments at rva 0x1006"),
         // push [esp + 4]; call [esp + 8]; add esp, 4; inc eax; ret, where the argument is the pointer itself
         ("ff742404 ff542408 83c404 40 c3", "a parameter that is called and also something else at rva 0x1004"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with three integers that the caller removes has them in the order of the source" {
+    // push ebp; mov ebp, esp; push 7; mov eax, [ebp + 12]; add eax, 3; push eax; push [ebp + 16]; call [ebp + 8]; add esp, 12;
+    // add eax, [ebp + 12]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 6a07 8b450c 83c003 50 ff7510 ff5508 83c40c 03450c 5d c3"))?
+        == "int Max(int (*param_1)(int, int, int), int param_2, int param_3) {\n    int call_1 = param_1(param_3, param_2 + 3, 7);\n    return call_1 + param_2;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to a void function with two integers that a test for 0 skips is in an if" {
+    // mov eax, [esp + 4]; test eax, eax; je 0x1015; push [esp + 12]; push [esp + 12]; call eax; add esp, 8; 0x1015: mov eax, 7; ret
+    assert image_c_x86(coded_x86("8b442404 85c0 740d ff74240c ff74240c ffd0 83c408 b807000000 c3"))?
+        == "int Max(void (*param_1)(int, int), int param_2, int param_3) {\n    if (param_1 != 0) {\n        param_1(param_2, param_3);\n    }\n    return 7;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with several integers and a wrong cleanup or order is refused" {
+    let refused: [(str, str); 10] = [
+        // push 1; push 2; push 3; call [esp + 16]; add esp, 8; inc eax; ret, which removes too little
+        ("6a01 6a02 6a03 ff542410 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1006"),
+        // The same with add esp, 16, which removes too much, and add esp, 10, which is no number of arguments
+        ("6a01 6a02 6a03 ff542410 83c410 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1006"),
+        ("6a01 6a02 6a03 ff542410 83c40a 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1006"),
+        // push 1; push 2; call [esp + 12]; inc eax; ret, where the function removes its arguments
+        ("6a01 6a02 ff54240c 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1004"),
+        // push 1; push 2; call [esp + 12]; inc eax; add esp, 8; ret, where the cleanup is not right after the call
+        ("6a01 6a02 ff54240c 40 83c408 c3", "an indirect call of a parameter that can have arguments at rva 0x1004"),
+        // push 1; push 2; mov [esp + 4], 3; call [esp + 12]; add esp, 8; inc eax; ret, where the 3 can be a variable
+        ("6a01 6a02 c744240403000000 ff54240c 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x100c"),
+        // push 1; call 0x1040; push 2; call [esp + 12]; add esp, 8; inc eax; ret, which also removes the argument of the first call
+        ("6a01 e839000000 6a02 ff54240c 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x1009"),
+        // fld dword ptr [esp + 8]; push 1; push ecx; fstp dword ptr [esp]; call [esp + 12]; add esp, 8; inc eax; ret
+        ("d9442408 6a01 51 d91c24 ff54240c 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x100a"),
+        // mov eax, [esp + 8]; imul dword ptr [esp + 8]; push edx; push eax; call [esp + 12]; add esp, 8; inc eax; ret, with a `long long`
+        ("8b442408 f76c2408 52 50 ff54240c 83c408 40 c3", "an indirect call of a parameter that can have arguments at rva 0x100a"),
+        // push 1; call [esp + 8]; add esp, 4; push 1; push 2; call [esp + 12]; add esp, 8; inc eax; ret
+        ("6a01 ff542408 83c404 6a01 6a02 ff54240c 83c408 40 c3", "a parameter that is called with different numbers of arguments at rva 0x100d"),
+    ]
+    for r in refused {
+        // 0x1040: mov eax, [esp + 4]; ret
+        assert ran(indirect_x86(r.0, "8b442404 c3", "c3"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
 }
 
