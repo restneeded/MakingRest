@@ -2953,6 +2953,91 @@ test "an indirect call in a 32-bit x86 file of a parameter with a pointer that i
         == "int Max(int (*param_1)(int*, int), int* param_2, int param_3) {\n    int var_1;\n\n    int call_1 = param_1(param_2, param_3);\n    var_1 = *param_2;\n    return call_1 + var_1;\n}\n"
 }
 
+test "an indirect call in a 32-bit x86 file of a parameter with a pointer and an offset that is read later has the type of what is there" {
+    // mov ecx, [ebp + 12]; movsx ecx, word ptr [ecx + 4]; add eax, ecx; pop ebp; ret
+    let later = "8b4d0c 0fbf4904 03c1 5d c3"
+    let rest = "    var_1 = *(short*)((char*)param_2 + 4);\n    return call_1 + var_1;\n}\n"
+    let calls: [(str, str, str); 4] = [
+        // push ebp; mov ebp, esp; push [ebp + 16]; mov eax, [ebp + 12]; add eax, 4; push eax; call [ebp + 8]; add esp, 8, and the same without that
+        ("55 8bec ff7510 8b450c 83c004 50 ff5508 83c408", "", "short*, int"),
+        ("55 8bec ff7510 8b450c 83c004 50 ff5508", "__stdcall ", "short*, int"),
+        // push ebp; mov ebp, esp; push [ebp + 16]; mov eax, [ebp + 12]; lea ecx, [eax + 4]; call [ebp + 8]
+        ("55 8bec ff7510 8b450c 8d4804 ff5508", "__thiscall ", "short*, int"),
+        // push ebp; mov ebp, esp; mov eax, [ebp + 12]; lea ecx, [eax + 4]; mov edx, [ebp + 16]; call [ebp + 8]
+        ("55 8bec 8b450c 8d4804 8b5510 ff5508", "__fastcall ", "short*, int"),
+    ]
+    for (code, way, takes) in calls {
+        assert image_c_x86(coded_x86("$code $later"))?
+            == "int Max(int (${way}*param_1)($takes), void* param_2, int param_3) {\n    int var_1;\n\n    int call_1 = param_1((short*)((char*)param_2 + 4), param_3);\n$rest"
+    }
+    // push ebp; mov ebp, esp; mov eax, [ebp + 12]; add eax, [ebp + 16]; push eax; call [ebp + 8]; add esp, 4; mov ecx, [ebp + 12]; add eax, [ecx]; pop ebp; ret,
+    // where nothing tells what is that many bytes after the pointer
+    assert image_c_x86(coded_x86("55 8bec 8b450c 034510 50 ff5508 83c404 8b4d0c 0301 5d c3"))?
+        == "int Max(int (*param_1)(void*), int* param_2, int param_3) {\n    int var_1;\n\n    int call_1 = param_1((void*)((char*)param_2 + param_3));\n    var_1 = *param_2;\n    return call_1 + var_1;\n}\n"
+    // The same with mov edx, [ebp + 16]; add eax, [ecx + edx*4], which makes it an array
+    assert image_c_x86(coded_x86("55 8bec 8b450c 034510 50 ff5508 83c404 8b4d0c 8b5510 030491 5d c3"))?
+        == "int Max(int (*param_1)(int*), int* param_2, int param_3) {\n    int var_1;\n\n    int call_1 = param_1((int*)((char*)param_2 + param_3));\n    var_1 = param_2[param_3];\n    return call_1 + var_1;\n}\n"
+    // mov eax, [esp + 8]; add eax, 4; push eax; call [esp + 8]; add esp, 4; mov ecx, [esp + 8]; mov eax, [ecx]; ret, where only what is before that is known
+    assert image_c_x86(coded_x86("8b442408 83c004 50 ff542408 83c404 8b4c2408 8b01 c3"))?
+        == "int Max(void (*param_1)(void*), int* param_2) {\n    int var_1;\n\n    param_1((void*)((char*)param_2 + 4));\n    var_1 = *param_2;\n    return var_1;\n}\n"
+    // push ebp; mov ebp, esp; cmp dword ptr [ebp + 8], 0; je 0x1016; mov eax, [ebp + 12]; add eax, 4; push eax; call [ebp + 8]; add esp, 4;
+    // 0x1016: mov eax, [ebp + 12]; mov eax, [eax + 4]; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 837d0800 740d 8b450c 83c004 50 ff5508 83c404 8b450c 8b4004 5d c3"))?
+        == "int Max(void (*param_1)(int*), void* param_2) {\n    int var_1;\n\n    if (param_1 != 0) {\n        param_1((int*)((char*)param_2 + 4));\n    }\n    var_1 = *(int*)((char*)param_2 + 4);\n    return var_1;\n}\n"
+    // push ebp; mov ebp, esp; push esi; mov esi, [ebp + 16]; 0x1007: mov eax, [ebp + 12]; add eax, 4; push eax; call [ebp + 8]; add esp, 4; dec esi; jne 0x1007;
+    // mov eax, [ebp + 12]; mov eax, [eax + 4]; pop esi; pop ebp; ret
+    assert image_c_x86(coded_x86("55 8bec 56 8b7510 8b450c 83c004 50 ff5508 83c404 4e 75f0 8b450c 8b4004 5e 5d c3"))?
+        == "int Max(void (*param_1)(int*), void* param_2, int param_3) {\n    int var_1;\n    int var_2;\n\n    var_1 = param_3;\n    do {\n        param_1((int*)((char*)param_2 + 4));\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    var_2 = *(int*)((char*)param_2 + 4);\n    return var_2;\n}\n"
+    // push ebp; mov ebp, esp; mov eax, [ebp + 12]; add eax, 4; push eax; call [ebp + 8]; add esp, 4; inc eax; pop ebp; ret, which is a number
+    assert image_c_x86(coded_x86("55 8bec 8b450c 83c004 50 ff5508 83c404 40 5d c3"))?
+        == "int Max(int (*param_1)(int), int param_2) {\n    int call_1 = param_1(param_2 + 4);\n    return call_1 + 1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with a pointer that a direct call returned and other arguments has their types" {
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    let callee = "8b442404 8b4c2408 8908 c3"
+    // push ebp; mov ebp, esp; push [ebp + 16]; push [ebp + 12]; call 0x1040; add esp, 8
+    let call = "55 8bec ff7510 ff750c e832000000 83c408"
+    let given = "    int* call_1 = sub_1040((int*)param_2, param_3);\n"
+    // push [ebp + 16]; sub esp, 8; fld qword ptr [ebp + 20]; fstp qword ptr [esp]; push eax; call [ebp + 8]; add esp, 16; inc eax; pop ebp; ret
+    assert image_c_x86(pair_x86("$call ff7510 83ec08 dd4514 dd1c24 50 ff5508 83c410 40 5d c3", callee))?
+        == "int Max(int (*param_1)(int*, double, int), int param_2, int param_3, double param_4) {\n$given    int call_2 = param_1(call_1, param_4, param_3);\n    return call_2 + 1;\n}\n"
+    // push [ebp + 16]; mov ecx, eax; call [ebp + 8]; inc eax; pop ebp; ret
+    assert image_c_x86(pair_x86("$call ff7510 8bc8 ff5508 40 5d c3", callee))?
+        == "int Max(int (__thiscall *param_1)(int*, int), int param_2, int param_3) {\n$given    int call_2 = param_1(call_1, param_3);\n    return call_2 + 1;\n}\n"
+    // push esi; mov esi, eax; add eax, 4; push eax; call [ebp + 8]; add esp, 4; movsx ecx, word ptr [esi + 4]; add eax, ecx; pop esi; pop ebp; ret
+    assert image_c_x86(pair_x86("$call 56 8bf0 83c004 50 ff5508 83c404 0fbf4e04 03c1 5e 5d c3", callee))?
+        == "int Max(int (*param_1)(short*), int param_2, int param_3) {\n    int var_1;\n\n$given    int call_2 = param_1((short*)((char*)call_1 + 4));\n    var_1 = *(short*)((char*)call_1 + 4);\n    return call_2 + var_1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file with pointers of different types, into a number or that a loop changes is refused" {
+    let types = "a parameter that is called with different types of arguments"
+    let middle = "an indirect call of a parameter with a pointer into the middle of a number as its argument"
+    // push ebp; mov ebp, esp; mov eax, [ebp + 12]; add eax, 4; push eax; call [ebp + 8]; add esp, 4
+    let one = "55 8bec 8b450c 83c004 50 ff5508 83c404"
+    // push [ebp + 16]; call [ebp + 8]; add esp, 4; mov ecx, [ebp + 12]
+    let next = "ff7510 ff5508 83c404 8b4d0c"
+    let refused: [(str, str); 4] = [
+        // The two calls; mov edx, [ecx + 4]; mov ecx, [ebp + 16]; movsx ecx, word ptr [ecx]; add eax, edx; add eax, ecx; pop ebp; ret, with an `int*` and a `short*`
+        ("$one $next 8b5104 8b4d10 0fbf09 03c2 03c1 5d c3", "$types at rva 0x1013"),
+        // The two calls; add eax, [ecx + 4]; pop ebp; ret, with an `int*` and an `int`
+        ("$one $next 034104 5d c3", "$types at rva 0x1013"),
+        // The first call; mov ecx, [ebp + 12]; add eax, [ecx + 2]; pop ebp; ret
+        ("$one 8b4d0c 034102 5d c3", "$middle at rva 0x100a"),
+        // push ebp; mov ebp, esp; push esi; push edi; mov esi, [ebp + 12]; mov edi, [ebp + 16]; 0x100b: mov dword ptr [esi], 0; push esi; call [ebp + 8]; add esp, 4;
+        // add esi, 4; dec edi; jne 0x100b; pop edi; pop esi; pop ebp; ret
+        ("55 8bec 56 57 8b750c 8b7d10 c70600000000 56 ff5508 83c404 83c604 4f 75ed 5f 5e 5d c3", "an indirect call of a parameter with a pointer as its argument at rva 0x1012"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+    // push ebp; mov ebp, esp; push [ebp + 16]; push 0; call 0x1040; add esp, 8; push eax; call [ebp + 8]; add esp, 4;
+    // push [ebp + 12]; call [ebp + 8]; add esp, 4; mov ecx, [ebp + 12]; movsx ecx, word ptr [ecx]; add eax, ecx; pop ebp; ret, with an `int*` and a `short*`
+    // 0x1040: mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax], ecx; ret
+    let image = pair_x86("55 8bec ff7510 6a00 e833000000 83c408 50 ff5508 83c404 ff750c ff5508 83c404 8b4d0c 0fbf09 03c1 5d c3", "8b442404 8b4c2408 8908 c3")
+    assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: $types at rva 0x101a is not supported"
+}
+
 test "an indirect call in a 32-bit x86 file of a pointer to a void function with an integer and a pointer that a test for 0 skips is in an if" {
     // mov eax, [esp + 4]; test eax, eax; je 0x1015; push [esp + 12]; push [esp + 12]; call eax; add esp, 8;
     // 0x1015: mov eax, [esp + 12]; movsx eax, word ptr [eax]; ret
@@ -3213,7 +3298,7 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
 }
 
 test "an indirect call in a 32-bit x86 file of a parameter with pointers whose types do not agree is refused" {
-    let refused: [(str, str); 4] = [
+    let refused: [(str, str); 3] = [
         // push [esp + 8]; call [esp + 8]; add esp, 4; push [esp + 12]; call [esp + 8]; add esp, 4; mov ecx, [esp + 8]; mov eax, [ecx];
         // mov ecx, [esp + 12]; movsx ecx, word ptr [ecx]; add eax, ecx; ret, with an `int*` and a `short*`
         ("ff742408 ff542408 83c404 ff74240c ff542408 83c404 8b4c2408 8b01 8b4c240c 0fbf09 03c1 c3", "a parameter that is called with different types of arguments at rva 0x100f"),
@@ -3221,8 +3306,6 @@ test "an indirect call in a 32-bit x86 file of a parameter with pointers whose t
         ("ff742408 ff542408 83c404 6a05 ff542408 83c404 8b4c2408 8b01 c3", "a parameter that is called with different types of arguments at rva 0x100d"),
         // push [esp + 8]; call [esp + 8]; add esp, 4; mov ecx, [esp + 8]; mov eax, [ecx]; movsx ecx, word ptr [ecx]; add eax, ecx; ret
         ("ff742408 ff542408 83c404 8b4c2408 8b01 0fbf09 03c1 c3", "a pointer to two types at rva 0x1011"),
-        // mov eax, [esp + 8]; add eax, 4; push eax; call [esp + 8]; add esp, 4; mov ecx, [esp + 8]; mov eax, [ecx]; ret
-        ("8b442408 83c004 50 ff542408 83c404 8b4c2408 8b01 c3", "a parameter that is a pointer and also a number at rva 0x1013"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
