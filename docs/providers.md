@@ -97,6 +97,7 @@ Sources: [OpenRouter](https://openrouter.ai/api/v1/models), [OrcaRouter](https:/
 | Silk Compute | `SILK_API_KEY` | `silkcompute:glm-5.4-uncensored` |
 | Venice | `VENICE_API_KEY` | `venice:qwen-4-max` |
 | UncensuredAI | `UNCENSURED_API_KEY` | `uncensuredai:glm-5.3-flash-abliterated` |
+| Refuseless | `REFUSELESS_API_KEY` | `refuseless:glm-5.3-flash-abliterated` |
 | Azure OpenAI | `AZURE_OPENAI_API_KEY` | `azure:<deployment name>` |
 | xAI | `XAI_API_KEY` | `xai:grok-4.7` |
 | Groq | `GROQ_API_KEY` | `groq:openai/gpt-oss-120b` |

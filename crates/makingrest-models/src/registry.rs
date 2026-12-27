@@ -144,6 +144,14 @@ pub const PRESETS: &[Preset] = &[
         "UncensuredAI",
     ),
     preset(
+        "refuseless",
+        OpenAiCompat,
+        Some("https://api.refuseless.com/v1"),
+        Some("REFUSELESS_API_KEY"),
+        true,
+        "Refuseless",
+    ),
+    preset(
         "azure",
         AzureOpenai,
         None,
@@ -657,6 +665,23 @@ mod tests {
         assert_eq!(r.settings.base_url, "https://uncensuredai.com/v1");
         assert_eq!(r.model, "glm-5.3-flash-abliterated");
         assert!(resolve_with("uncensuredai:glm-5.3-flash-abliterated", "", &[]).is_err());
+    }
+
+    #[test]
+    fn refuseless_is_openai_compatible_and_needs_its_key() {
+        let r = resolve_with(
+            "refuseless:glm-5.3-flash-abliterated",
+            "",
+            &[("REFUSELESS_API_KEY", "r-test")],
+        )
+        .unwrap();
+        assert_eq!(r.settings.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(r.settings.base_url, "https://api.refuseless.com/v1");
+        assert_eq!(r.model, "glm-5.3-flash-abliterated");
+        let missing = resolve_with("refuseless:glm-5.3-flash-abliterated", "", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("REFUSELESS_API_KEY"), "{missing}");
     }
 
     #[test]

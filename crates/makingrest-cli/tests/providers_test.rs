@@ -16,6 +16,7 @@ const KEY_VARS: &[&str] = &[
     "SILK_API_KEY",
     "VENICE_API_KEY",
     "UNCENSURED_API_KEY",
+    "REFUSELESS_API_KEY",
     "AZURE_OPENAI_API_KEY",
     "XAI_API_KEY",
     "GROQ_API_KEY",
