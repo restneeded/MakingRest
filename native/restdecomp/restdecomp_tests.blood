@@ -4826,8 +4826,8 @@ test "a direct thiscall call in a 32-bit x86 file with another convention or a w
         "$sum c3", "$sum c20800",
         // mov eax, [ecx]; cmp eax, [esp + 4]; ja to ret 8; ret 4
         "8b01 3b442404 7703 c20400 c20800",
-        // mov eax, [ecx]; ret 4, which does not read its argument, or ret, which has none on the stack
-        "8b01 c20400", "8b01 c3",
+        // mov eax, [ecx]; ret 4, which does not read its argument
+        "8b01 c20400",
         // mov eax, [ecx]; add eax, edx; add eax, [esp + 4]; ret 4, which is fastcall
         "8b01 03c2 03442404 c20400",
         // fld dword ptr [esp + 4]; fstp dword ptr [ecx]; ret 4, or the same with qword and ret 8
@@ -4839,6 +4839,8 @@ test "a direct thiscall call in a 32-bit x86 file with another convention or a w
     ] { refused.push((code.clone(), callee.clone(), unknown.clone())) }
     // The caller removes the argument again: add esp, 4
     refused.push(("8b4c2404 ff742408 e833000000 83c404 c3", "$sum c20400", "a return with an unbalanced stack at rva 0x1010"))
+    // mov eax, [ecx]; ret, which takes nothing on the stack
+    refused.push((code.clone(), "8b01 c3", "a return with an unbalanced stack at rva 0x100d"))
     // It pushes nothing
     refused.push(("8b4c2404 e837000000 c3", "$sum c20400", "a call without all its arguments at rva 0x1004"))
     // push [esp + 8]; call 0x1040; ret, which sets no ecx
@@ -4846,6 +4848,55 @@ test "a direct thiscall call in a 32-bit x86 file with another convention or a w
     for r in refused {
         assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
     }
+}
+
+test "a direct thiscall call in a 32-bit x86 file of a getter with only a pointer in ecx has its type" {
+    // mov ecx, [esp + 4]; call 0x1040; ret
+    // 0x1040: mov eax, [ecx]; ret
+    let image = pair_x86("8b4c2404 e837000000 c3", "8b01 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let caller = "int Max(int param_1) {\n    int call_1 = sub_1040((int*)param_1);\n    return call_1;\n}\n"
+    assert f.pseudo_c == caller
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "int __thiscall sub_1040(int* param_1) {\n    int var_1;\n\n    var_1 = *param_1;\n    return var_1;\n}\n"
+    // mov ecx, [esp + 4]; mov eax, 0x10001040; call eax; ret, which is the only call
+    assert image_c_x86(pair_x86("8b4c2404 b840100010 ffd0 c3", "8b01 c3"))? == caller
+}
+
+test "a direct thiscall call in a 32-bit x86 file of a setter with only a pointer in ecx is a statement" {
+    // mov ecx, [esp + 4]; call 0x1040; ret
+    // 0x1040: mov dword ptr [ecx], 5; ret
+    let image = pair_x86("8b4c2404 e837000000 c3", "c70105000000 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == "void Max(int param_1) {\n    sub_1040((int*)param_1);\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "void __thiscall sub_1040(int* param_1) {\n    *param_1 = 5;\n}\n"
+}
+
+test "a function in a 32-bit x86 file with only an argument in ecx is refused when its calls do not agree on that" {
+    let unknown = "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva"
+    let refused: [(str, str); 5] = [
+        // call 0x1040; ret, which sets no ecx
+        ("e83b000000 c3", "0x1000"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret, which can be fastcall
+        ("8b4c2404 8b542408 e833000000 c3", "0x1008"),
+        // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; add esp, 4; ret, which is cdecl
+        ("8b4c2404 ff742408 e833000000 83c404 c3", "0x1008"),
+        // cmp dword ptr [esp + 4], 0; je to the call; mov ecx, [esp + 4]; call 0x1040; ret, which sets ecx on one path
+        ("837c240400 7404 8b4c2404 e830000000 c3", "0x100b"),
+        // mov eax, 0x10001040; call eax; ret, which sets no ecx
+        ("b840100010 ffd0 c3", "0x1005"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, "8b01 c3"), ["function", "Max"]) == "$unknown ${r.1} is not supported"
+    }
+    // mov ecx, [esp + 4]; call 0x1040; ret, and at 0x1180 another call of it that sets no ecx: call 0x1040; ret
+    let image = pair_x86("8b4c2404 e837000000 c3", "8b01 c3")
+    put(mut image, 0x1180, bytes_of("e8bbfeffff c3"))
+    assert ran(image, ["function", "Max"]) == "$unknown 0x1004 is not supported"
+    assert ran(image, ["function", "0x1040"]).starts_with("no pseudocode for this 32-bit x86 function: ")
 }
 
 test "a direct cdecl call in a 32-bit x86 file of a function with a 64-bit result returns both halves with its sign" {

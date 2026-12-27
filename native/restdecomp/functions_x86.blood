@@ -11,6 +11,12 @@ pub struct FunctionStart {
     pub source: str
 }
 
+/// How many instructions before a call are looked at for what sets it up.
+priv const LONGEST_RUN: u64 = 256
+
+/// No instruction of a run.
+priv const NO_SITE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
 /// A section's code, with one bit for each byte where the pass over it had an instruction start.
 priv struct Swept {
     base: u64
@@ -128,6 +134,86 @@ priv fn enters_x86(image: view Image, starts: [FunctionStart], rva: u64) -> bool
         }
     }
     found
+}
+
+/// Whether the visible calls of the function at `rva` show that all it takes is in `ecx`: direct ones, and ones through a register that
+/// got its address as a constant in the same block. There has to be one, and each has to set `ecx` for the call, on every path to it, and
+/// not `edx`, which can be for a fastcall function. One that pushes something which the caller removes right after it is a cdecl call.
+priv fn calls_with_ecx(image: view Image, rva: u64) -> bool {
+    let address: u64 = truncated((image.pe.header.image_base + rva).to_i64(), 4)
+    // From what sets a call up to the call itself.
+    let sites: Vec<Span> = []
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let base: u64 = s.virtual_address.to_u64()
+        // The instructions since the last jump or return.
+        let run: Vec<Insn> = []
+        let at: u64 = 0
+        while at < code.len() {
+            let i = decode_x86(code, at, base + at)
+            at += i.len
+            // Only filler and data are this long.
+            if run.len() >= LONGEST_RUN { run = [] }
+            let k: u64 = run.len()
+            let first: u64 = NO_SITE
+            if i.flow is .Call { target } { if target == rva { first = k } }
+            if i.flow is .CallIndirect { if i.a is .Reg { num, size: 4, .. } { first = loads_address(run, num, address) } }
+            if first != NO_SITE {
+                if !sets_for_call(run, 0, k, 1, NO_REG) || sets_for_call(run, 0, k, 2, NO_REG) { return false }
+                let set: u64 = k - 1
+                while !sets_for_call(run, set, k, 1, NO_REG) { set -= 1 }
+                if at < code.len() {
+                    let after = decode_x86(code, at, base + at)
+                    if removed_arguments(after) is .Some(_) {
+                        let n: u64 = k
+                        while n > 0 {
+                            n -= 1
+                            if run[n].flow is .Call { .. } | .CallIndirect { break }
+                            if run[n].name == "push" { return false }
+                        }
+                    }
+                }
+                sites.push(Span { start: run[std.num.min(first, set)].rva, end: i.rva })
+            }
+            if i.flow is .Next | .Call { .. } | .CallIndirect { run.push(i) } else { run = [] }
+        }
+    }
+    if sites.len() == 0 { return false }
+    // A jump in between comes without what was set before.
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let base: u64 = s.virtual_address.to_u64()
+        let at: u64 = 0
+        while at < code.len() {
+            let i = decode_x86(code, at, base + at)
+            at += i.len
+            match i.flow {
+                .Jump { target } | .Branch { target } => { for site in sites { if target > site.start && target <= site.end { return false } } },
+                _ => {},
+            }
+        }
+    }
+    true
+}
+
+/// Which of the instructions in `run` loads `address` into register `r`, when it still has that after them, or `NO_SITE`.
+priv fn loads_address(run: [Insn], r: u8, address: u64) -> u64 {
+    let k: u64 = run.len()
+    while k > 0 {
+        k -= 1
+        let i: view Insn = run[k]
+        // A call loses `eax`, `ecx` and `edx`.
+        if !i.known || (r < 3 && !(i.flow is .Next)) { return NO_SITE }
+        if i.a is .Reg { num, size: 4, .. } {
+            if num == r && !(i.name is "push" | "cmp" | "test" | "call") {
+                if i.name == "mov" { if i.b is .Imm { value, .. } { if truncated(value, 4) == address { return k } } }
+                return NO_SITE
+            }
+        }
+    }
+    NO_SITE
 }
 
 /// `starts` with a function at `rva`, which it lacks.

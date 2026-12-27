@@ -3420,14 +3420,14 @@ priv fn Machine.is_stdcall(m: Machine) -> bool {
     true
 }
 
-/// Whether the function, read with its first parameter in `ecx`, is a thiscall one that is read here: it uses that, reads one or more others of up to 4 bytes on the
+/// Whether the function, read with its first parameter in `ecx`, is a thiscall one that is read here: it uses that, reads any others of up to 4 bytes on the
 /// stack, without one between them that it does not, removes exactly these, and returns nothing or an integer of 4 bytes. `number` is whether the first
 /// is in the C as a number. A call of a parameter or a loaded pointer in one is not read, since what is still in `ecx` can be an argument of that.
+/// Without any on the stack, its return is as that of a cdecl function, and `calls_with_ecx` has to tell.
 priv fn Machine.is_thiscall(m: Machine, number: bool) -> bool {
     if !(number || m.pointees[0].parts.len() != 0 || m.pointees[0].stride != 0) || m.has_tword || m.callees.len() != 0 { return false }
     if !((m.returns.clone() ?? "") is "" | "int" | "unsigned int") { return false }
-    // Without any on the stack, nothing tells it from a function of another convention.
-    if m.removed() == 0 || m.removed() != (m.params.len().to_i64() - 1) * 4 { return false }
+    if m.removed() != (m.params.len().to_i64() - 1) * 4 { return false }
     for n in 1..m.params.len() + 1 {
         if m.params[n - 1] == "" || m.functions.contains(n) || m.floats.contains(n) || m.doubles.contains(n) || m.longs.contains(n) || m.twords.contains(n) { return false }
     }
@@ -5761,11 +5761,9 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let reason: str = ""
     let plain: bool = false
     let apart: bool = false
-    // A function that cannot be read otherwise and removes parameters can be a thiscall one. If it is not, the first reason stays.
+    // A function that cannot be read otherwise can be a thiscall one. If it is not, the first reason stays.
     let in_ecx: bool = false
     let before: str = ""
-    let removes: bool = false
-    for i in insns { if i.known && i.flow is .Return { if i.a is .Imm { value, .. } { if value > 0 { removes = true } } } }
     while true {
         let m: Machine = machine_at(span.start, depth)
         if in_ecx {
@@ -5791,7 +5789,6 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
                 if !paired {
                     if in_ecx { fail BadImage { reason: before } }
                     before = if reason == "" { why } else { reason }
-                    if !removes { fail BadImage { reason: before } }
                     in_ecx = true
                     skip = []
                     reason = ""
@@ -5809,6 +5806,8 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
                 continue
             },
         }
+        // Only its callers tell a thiscall function without parameters on the stack from one that just uses `ecx`.
+        if in_ecx && m.removed() == 0 { if !calls_with_ecx(image, span.start) { fail BadImage { reason: before } } }
         // Those of a parameter have no known target.
         let calls: Vec<Call> = []
         for c in m.calls { if c.to_rva != NONE { calls.push(c.clone()) } }
