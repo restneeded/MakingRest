@@ -19,7 +19,8 @@
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. The index can be one that
 /// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted, or one that is
-/// loaded through a pointer parameter, at an offset or an index, or through one more pointer that was loaded so, but not through a third. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// loaded through a pointer parameter, at an offset or an index, or through one more pointer that was loaded so, but not through a third. What is at the address in such a loaded pointer, or at a fixed
+/// positive offset from it, is read and written with a cast to its type. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -374,8 +375,6 @@ priv struct Machine {
     places: Vec<str>
     /// Those that are read.
     loaded: Vec<Loaded>
-    /// The variables that `load_deeper` made and where, until an element is read or written from them.
-    deeper: Vec<(u64, u64)>
     /// Whether an `adc` or `sbb` can use the carry flag of the instruction being read.
     carries: bool
     /// The instruction being read.
@@ -803,11 +802,8 @@ priv fn Machine.loaded_element(mut m: Machine, at: Mem, size: u8, kind: str) -> 
         index = base
         base = m.regs[at.index.to_u64()]
     }
-    let .Some((pointer, text)) = from else { return .None }
+    let .Some((_, text)) = from else { return .None }
     if !m.is_index(index) { return .None }
-    let deeper: Vec<(u64, u64)> = []
-    for d in m.deeper { if m.exprs[pointer].text != "var_${d.0}" { deeper.push(d) } }
-    m.deeper = move deeper
     let element: str = type_of_part(size, kind)
     let offset: i64 = fit(at.disp, 4)
     if offset % size.to_i64() != 0 {
@@ -871,11 +867,35 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
     .Some((n, "param_$n[${m.c(sum, BITS)?}]"))
 }
 
-/// What `element` names now, in a variable, as its index in `exprs`.
+/// The C of the number that a memory operand names at the address in a pointer that the code loaded through a pointer parameter, or through one more that
+/// was loaded so, or at a fixed positive offset from it, of the C type `kind` if that is known, and that pointer, as its index in `exprs`. As for `pointer`,
+/// only an offset in the operand itself counts. It has a cast, since the pointer is an `int` in the C.
+priv fn Machine.loaded_place(mut m: Machine, at: Mem, kind: str) -> Option<(u64, str)> fails { BadImage } {
+    if at.size != 1 && at.size != 2 && at.size != 4 && at.size != 8 { return .None }
+    let .Value(whole) = m.address(at)? else { return .None }
+    let k: u64 = whole
+    let offset: i64 = 0
+    if at.index == NO_REG && at.base != NO_REG && fit(at.disp, 4) > 0 {
+        if m.regs[at.base.to_u64()] is .Value(base) { k = base; offset = fit(at.disp, 4) }
+    }
+    if m.exprs[k].loaded == 0 { return .None }
+    let to: str = type_of_part(at.size, kind)
+    let from: str = m.exprs[k].text.clone()
+    .Some((k, if offset == 0 { "*($to*)$from" } else { "*($to*)((char*)$from + $offset)" }))
+}
+
+/// What `element` or `loaded_place` names now, in a variable, as its index in `exprs`.
 priv fn Machine.load_element(mut m: Machine, at: Mem, kind: str) -> Option<u64> fails { BadImage } {
-    let .Some((n, text)) = m.element(at, at.size, kind)? else { return .None }
+    let n: u64 = NONE
+    let text: str = ""
     let loaded: u8 = 0
-    if at.size == 4 && kind == "int" {
+    if m.element(at, at.size, kind)? is .Some((from, found)) { n = from; text = found }
+    else {
+        let .Some((from, found)) = m.loaded_place(at, kind)? else { return .None }
+        text = found
+        if at.size == 4 && kind == "int" && m.exprs[from].loaded == 1 { loaded = 2 }
+    }
+    if at.index != NO_REG && at.base != NO_REG && at.size == 4 && kind == "int" {
         if n != NONE { loaded = 1 }
         // One of 4 bytes has a scale, so its pointer is in the base.
         else if m.loaded_base(m.regs[at.base.to_u64()])? is .Some((from, _)) { if m.exprs[from].loaded == 1 { loaded = 2 } }
@@ -886,9 +906,16 @@ priv fn Machine.load_element(mut m: Machine, at: Mem, kind: str) -> Option<u64> 
     .Some(m.exprs.len() - 1)
 }
 
-/// Writes the number with the index `value` in `exprs`, which has the C type `kind`, to what `element` names, if it names one.
+/// What `element` or `loaded_place` names, and the parameter that is the pointer, or `NONE` when that was loaded.
+priv fn Machine.place_at(mut m: Machine, at: Mem, kind: str) -> Option<(u64, str)> fails { BadImage } {
+    if m.element(at, at.size, kind)? is .Some(found) { return .Some(found) }
+    let .Some((_, text)) = m.loaded_place(at, kind)? else { return .None }
+    .Some((NONE, text))
+}
+
+/// Writes the number with the index `value` in `exprs`, which has the C type `kind`, to what `place_at` names, if it names one.
 priv fn Machine.store_element(mut m: Machine, at: Mem, kind: str, value: u64) -> bool fails { BadImage } {
-    let .Some((n, place)) = m.element(at, at.size, kind)? else { return false }
+    let .Some((n, place)) = m.place_at(at, kind)? else { return false }
     m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset: 0, size: at.size, held: .Lost }) })
     true
 }
@@ -927,7 +954,7 @@ priv fn Machine.still_loaded(m: Machine, place: u64, offset: i64) -> u64 {
     NONE
 }
 
-/// The integer of 4 or fewer bytes, of the C type `kind`, that `element` names now, or half of one of 8 bytes. All of that is loaded into one variable,
+/// The integer of 4 or fewer bytes, of the C type `kind`, that `load_element` reads, or half of one of 8 bytes. All of that is loaded into one variable,
 /// and `result` refuses it when the code does not load the other half too, or uses one without the other.
 priv fn Machine.load_integer(mut m: Machine, at: Mem, kind: str) -> Option<Held> fails { BadImage } {
     let .Some((n, place, high)) = m.half_element(at, "long long")? else {
@@ -952,7 +979,7 @@ priv fn Machine.load_integer(mut m: Machine, at: Mem, kind: str) -> Option<Held>
     .None
 }
 
-/// Writes `held` to the integer of 4 or fewer bytes that `element` names, or to half of one of 8 bytes, if it names one. `join_stores` makes one
+/// Writes `held` to the integer of 4 or fewer bytes that `place_at` names, or to half of one of 8 bytes, if it names one. `join_stores` makes one
 /// statement of both halves.
 priv fn Machine.store_integer(mut m: Machine, at: Mem, held: Held) -> bool fails { BadImage } {
     if m.half_element(at, "")? is .Some((n, place, high)) {
@@ -963,7 +990,7 @@ priv fn Machine.store_integer(mut m: Machine, at: Mem, held: Held) -> bool fails
     }
     let cut: Option<str> = if at.size == 4 { m.cut_unsigned(held)? } else { .None }
     let kind: str = if at.size != 4 { "" } else if cut is .Some(_) { "unsigned int" } else { "int" }
-    let .Some((n, place)) = m.element(at, at.size, kind)? else { return false }
+    let .Some((n, place)) = m.place_at(at, kind)? else { return false }
     let text: str = ""
     if cut is .Some(whole) { text = whole }
     // C keeps the low bytes of a value here, as the processor does.
@@ -991,25 +1018,6 @@ priv fn Machine.load(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -
     m.say(Said { text, set, at: .Some(Access { n, offset, size, held: .Lost }) })
     m.exprs.push(Expr { text: "var_$set", level: ATOM, loaded: if size == 4 && kind == "int" { 1 } else { 0 } })
     .Value(m.exprs.len() - 1)
-}
-
-/// The 4 bytes that `at` names at the address in a pointer that the code loaded through a pointer parameter, or at a fixed positive offset from it, in a
-/// variable. It is only known to be one more pointer once there is an element from it, so `result` refuses it without one.
-priv fn Machine.load_deeper(mut m: Machine, at: Mem) -> Option<Held> fails { BadImage } {
-    let .Value(whole) = m.address(at)? else { return .None }
-    let k: u64 = whole
-    let offset: i64 = 0
-    if at.index == NO_REG && at.base != NO_REG && fit(at.disp, 4) > 0 {
-        if m.regs[at.base.to_u64()] is .Value(base) { k = base; offset = fit(at.disp, 4) }
-    }
-    if m.exprs[k].loaded != 1 { return .None }
-    let from: str = m.exprs[k].text.clone()
-    let text: str = if offset == 0 { "*(int*)$from" } else { "*(int*)((char*)$from + $offset)" }
-    let set: u64 = m.variable("int")
-    m.say(Said { text, set, at: .Some(Access { n: NONE, offset, size: 4, held: .Lost }) })
-    m.deeper.push((set, m.rva))
-    m.exprs.push(Expr { text: "var_$set", level: ATOM, loaded: 2 })
-    .Some(.Value(m.exprs.len() - 1))
 }
 
 /// A number, or all of a register of which a write only takes the low bytes.
@@ -1084,7 +1092,6 @@ priv fn Machine.read(mut m: Machine, o: Operand) -> Held fails { BadImage } {
                 if at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
                 return m.load(n, offset, 4, "int")?
             }
-            if at.size == 4 { if m.load_deeper(at)? is .Some(held) { return held } }
             let slot: i64 = m.slot(at)?
             if slot >= 4 {
                 if at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
@@ -2254,9 +2261,6 @@ priv fn Machine.forget(mut m: Machine, count: u64) {
     let loaded: Vec<Loaded> = []
     for l in m.loaded { if l.set <= count { loaded.push(l) } }
     m.loaded = move loaded
-    let deeper: Vec<(u64, u64)> = []
-    for d in m.deeper { if d.0 <= count { deeper.push(d) } }
-    m.deeper = move deeper
     let lent: Vec<(u64, u64, u64)> = []
     for l in m.lent { if l.0 <= count { lent.push(l) } }
     m.lent = move lent
@@ -4202,10 +4206,6 @@ priv fn Machine.join_stores(mut m: Machine) fails { BadImage } {
 
 /// The C of the function, once every path returned.
 priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
-    for d in m.deeper {
-        m.rva = d.1
-        fail m.refuse("a value used as a pointer")
-    }
     let before: str = ""
     for line in m.declared { before.push("$line\n") }
     if before.len() > 0 { before.push("\n") }
@@ -4283,7 +4283,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], deeper: [], carries: false, rva
+        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m

@@ -6543,12 +6543,59 @@ test "a loop in a 32-bit x86 file reads and writes a float or double at its inde
     }
 }
 
+test "a number at a fixed offset from a pointer that 32-bit x86 code loads through one or two others is read and written there" {
+    // mov ecx, [esp + 4]; mov ecx, [ecx], and also mov ecx, [ecx + 8]
+    for (load, vars, set, from, to) in [
+        ("8b4c2404 8b09", "    int var_1;\n", "    var_1 = *param_1;\n", "1", "2"),
+        ("8b4c2404 8b09 8b4908", "    int var_1;\n    int var_2;\n", "    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n", "2", "3"),
+    ] {
+        let start = "int Max(int* param_1) {\n$vars"
+        // mov eax, [ecx + 4], and nothing else; ret
+        assert c_x86("$load 8b4104 c3")? == "$start    int var_$to;\n\n$set    var_$to = *(int*)((char*)var_$from + 4);\n    return var_$to;\n}\n"
+        // movsx, movzx or mov eax, of what is at 0; mov of al, ax or eax to 8; ret. Then the same from 8 to 0.
+        for (kind, stored, first, second) in [
+            ("signed char", "signed char", "0fbe01 884108", "0fbe4108 8801"), ("unsigned char", "signed char", "0fb601 884108", "0fb64108 8801"),
+            ("short", "short", "0fbf01 66894108", "0fbf4108 668901"), ("unsigned short", "short", "0fb701 66894108", "0fb74108 668901"),
+            ("int", "int", "8b01 894108", "8b4108 8901"),
+        ] {
+            assert c_x86("$load $first c3")?
+                == "$start    int var_$to;\n\n$set    var_$to = *($kind*)var_$from;\n    *($stored*)((char*)var_$from + 8) = var_$to;\n    return var_$to;\n}\n"
+            assert c_x86("$load $second c3")?
+                == "$start    int var_$to;\n\n$set    var_$to = *($kind*)((char*)var_$from + 8);\n    *($stored*)var_$from = var_$to;\n    return var_$to;\n}\n"
+        }
+        // fld; fchs; fstp, or movss or movsd to and from xmm1, from 0 to 8 and from 8 to 0; xor eax, eax; ret
+        for (kind, sign, first, second) in [
+            ("float", "-", "d901 d9e0 d95908", "d94108 d9e0 d919"), ("double", "-", "dd01 d9e0 dd5908", "dd4108 d9e0 dd19"),
+            ("float", "", "f30f1009 f30f114908", "f30f104908 f30f1109"), ("double", "", "f20f1009 f20f114908", "f20f104908 f20f1109"),
+        ] {
+            assert c_x86("$load $first 33c0 c3")?
+                == "$start    $kind var_$to;\n\n$set    var_$to = *($kind*)var_$from;\n    *($kind*)((char*)var_$from + 8) = ${sign}var_$to;\n    return 0;\n}\n"
+            assert c_x86("$load $second 33c0 c3")?
+                == "$start    $kind var_$to;\n\n$set    var_$to = *($kind*)((char*)var_$from + 8);\n    *($kind*)var_$from = ${sign}var_$to;\n    return 0;\n}\n"
+        }
+    }
+}
+
+test "a number at a fixed offset from a pointer that 32-bit x86 code loads through three others is refused" {
+    // mov ecx, [esp + 4]; mov ecx, [ecx]; mov ecx, [ecx + 4]; mov ecx, [ecx]; xor eax, eax; fldz; xorps xmm1, xmm1
+    let start = "8b4c2404 8b09 8b4904 8b09 33c0 d9ee 0f57c9"
+    for access in [
+        // mov eax, [ecx] and [ecx + 4]; movsx eax, byte ptr [ecx]; movzx eax, word ptr [ecx + 4]; mov [ecx], eax; mov [ecx + 4], al
+        "8b01", "8b4104", "0fbe01", "0fb74104", "8901", "884104",
+        // fld and fstp dword ptr [ecx] and qword ptr [ecx + 4]; movss and movsd of xmm1 from and to these
+        "d901", "dd4104", "d919", "dd5904", "f30f1009", "f20f104904", "f30f1109", "f20f114904",
+    ] {
+        assert ran(coded_x86("$start $access c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1012 is not supported"
+    }
+}
+
 test "an element from a pointer that 32-bit x86 code loads through three others, or computes from two loaded numbers, is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]
     let start = "8b4c2404 8b542408 8b09"
     for (code, at) in [
         // Two more of mov ecx, [ecx], mov ecx, [ecx + 4] and mov ecx, [ecx + edx*4], the last one also with add ecx, 4
-        ("8b09 8b09", "0c"), ("8b4904 8b4904", "0d"), ("8b0c91 8b09", "0d"), ("8b09 8b0c91", "0f"), ("8b0c91 8b0c91", "10"), ("8b0c91 8b0c91 83c104", "13"),
+        ("8b09 8b09", "0e"), ("8b4904 8b4904", "10"), ("8b0c91 8b09", "0f"), ("8b09 8b0c91", "0f"), ("8b0c91 8b0c91", "10"), ("8b0c91 8b0c91 83c104", "13"),
         // mov eax, [esp + 4]; add ecx, [eax], also after mov ecx, [ecx + edx*4]; mov eax, [ecx]; add eax, [ecx + 4]; mov ecx, eax
         ("8b442404 0308", "10"), ("8b0c91 8b442404 0308", "13"), ("8b01 034104 8bc8", "11"),
         // imul ecx, [esp + 12]; not ecx
@@ -7195,8 +7242,8 @@ test "a 32-bit x86 function that is not simple is refused with the reason" {
         ("e83b000000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1000"),
         // xor eax, eax; je 0x1005; inc eax; ret
         ("33c0 7401 40 c3", "a branch that is not on a `cmp` or `test` of numbers at rva 0x1002"),
-        // mov eax, [esp + 4]; mov eax, [eax]; mov eax, [eax]; ret
-        ("8b442404 8b00 8b00 c3", "a value used as a pointer at rva 0x1006"),
+        // mov eax, [esp + 4]; mov eax, [eax], four times; ret
+        ("8b442404 8b00 8b00 8b00 8b00 c3", "a value used as a pointer at rva 0x100a"),
         // mov eax, [0x10002100]; ret
         ("a100210010 c3", "memory outside the stack at rva 0x1000"),
         // mov eax, ecx; ret
