@@ -38,8 +38,12 @@ pwsh scripts/build-restdecomp.ps1 -Test
 ```
 
 It downloads the pinned Blood, uses the LLVM of an installed or staged MakingRest, and writes
-`target\restdecomp\restdecomp.exe`. `build-payload.ps1` calls the same script. To have a
-development build of MakingRest use the result, set `MAKINGREST_RESTDECOMP` to its path.
+`target\restdecomp\restdecomp.exe`. The installers do not include it, and
+`scripts/test-packaging.ps1` fails if they do. To have MakingRest use the result, set
+`MAKINGREST_RESTDECOMP` to its path.
+
+The program contains parts of Blood's standard library. Their licenses are in
+[licenses](licenses), and have to go with any copy that is given out.
 
 The Blood tests use an image they build themselves. These compare it with Capstone and the Rust PE
 parser on a real binary, and run the `re_*` engine on it without Ghidra:

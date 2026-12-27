@@ -35,7 +35,8 @@ $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
 if (-not $SkipDownloads -and (Test-Path $Stage)) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage, $Cache | Out-Null
 foreach ($stale in 'tools\rea', 'tools\node', 'lib\lief', 'lib\capstone', 'tools\x64dbg',
-    'data\engine-signatures.toml', 'ghidra_scripts\makingrest\ExportSignatures.java') {
+    'data\engine-signatures.toml', 'ghidra_scripts\makingrest\ExportSignatures.java',
+    'bin\restdecomp.exe', 'licenses\upstream\restdecomp-blood-*') {
     Remove-Item -Recurse -Force (Join-Path $Stage $stale) -ErrorAction SilentlyContinue
 }
 
@@ -285,10 +286,6 @@ foreach ($rel in 'docs', 'server', 'Ghidra\Debug', 'Ghidra\Features\Base\data\ty
     if (Test-Path $unused) { Remove-Item -Recurse -Force $unused }
 }
 Get-ChildItem (Join-Path $ghidra 'Extensions\Ghidra') -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
-
-# RestDecomp is compiled with the LLVM staged above. It is tested on every build.
-Step 'Building RestDecomp'
-& (Join-Path $PSScriptRoot 'build-restdecomp.ps1') -Root $Root -Out (Join-Path $Stage 'bin\restdecomp.exe') -Cache $Cache -Llvm (Join-Path $Stage $pins.entries.llvm.path) -Test
 
 # Ghidra's function ID databases name the Visual C++ runtime inside a program. They end with
 # 2019, so one for the Visual Studio of the sysroot is made of its static libraries. There is

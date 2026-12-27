@@ -138,18 +138,6 @@ jobs:
             }
             if ($overlay.ExitCode -ne 0) { throw "the generated $name overlay exited $($overlay.ExitCode)" }
           }
-      # Against Capstone and the Rust PE parser, and through the re_* engine without Ghidra.
-      - name: Test live RestDecomp from the staged payload
-        shell: pwsh
-        run: |
-          $env:MAKINGREST_RESTDECOMP = (Resolve-Path target/installer-stage/payload/bin/restdecomp.exe).Path
-          foreach ($name in 'ntdll.dll', 'ucrtbase.dll', 'shell32.dll') {
-            $env:MAKINGREST_RESTDECOMP_BINARY = Join-Path $env:SystemRoot "System32\$name"
-            cargo test -p makingrest-static --locked --test live_restdecomp -- --ignored --nocapture
-            if ($LASTEXITCODE -ne 0) { throw "RestDecomp disagrees on $name" }
-          }
-          cargo test -p makingrest-re --locked --test live_restdecomp -- --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { throw "live RestDecomp tests failed with $LASTEXITCODE" }
       - name: Test live Ghidra and dnSpy from the staged payload
         shell: pwsh
         run: |
@@ -170,3 +158,17 @@ jobs:
           path: target/installer-output/*-setup.exe
           if-no-files-found: error
           retention-days: 14
+      # RestDecomp does not ship, so it is built only after the installers are uploaded. This tests
+      # it against Capstone and the Rust PE parser, and through the re_* engine without Ghidra.
+      - name: Build and test RestDecomp apart from the installers
+        shell: pwsh
+        run: |
+          ./scripts/build-restdecomp.ps1 -Test
+          $env:MAKINGREST_RESTDECOMP = (Resolve-Path target/restdecomp/restdecomp.exe).Path
+          foreach ($name in 'ntdll.dll', 'ucrtbase.dll', 'shell32.dll') {
+            $env:MAKINGREST_RESTDECOMP_BINARY = Join-Path $env:SystemRoot "System32\$name"
+            cargo test -p makingrest-static --locked --test live_restdecomp -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "RestDecomp disagrees on $name" }
+          }
+          cargo test -p makingrest-re --locked --test live_restdecomp -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "live RestDecomp tests failed with $LASTEXITCODE" }

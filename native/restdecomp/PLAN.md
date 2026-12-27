@@ -1,7 +1,8 @@
 # Replacing Ghidra
 
 The goal is to take Ghidra, its JDK and the Java scripts out of the payload. RestDecomp must never
-need them, and no new feature may depend on them.
+need them, and no new feature may depend on them. Until it is complete, RestDecomp stays out of the
+installers.
 
 ## What it saves
 
@@ -15,8 +16,8 @@ archive with a 64 MB dictionary, close to what the installer does:
 | Without `tools\ghidra`, `tools\jdk` and `ghidra_scripts` | 806.2 MB | 192.0 MB |
 
 The first step is done and saves 82.3 MB of download. The rest saves another 217.1 MB. The 2.0.2
-installer is 503 MB, so expect about 420 MB now and 200 to 250 MB at the end. RestDecomp adds
-2.3 MB, half of it prototypes.
+installer is 503 MB, so expect about 420 MB now and 200 to 250 MB at the end. RestDecomp will
+add 2.3 MB, half of it prototypes.
 
 | Part | On disk | Can go when |
 |---|---|---|

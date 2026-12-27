@@ -92,6 +92,9 @@ try {
     Copy-Item -Force $installer.FullName $installerOut
     Copy-Item -Force $agent $agentOut
 
+    Step 'Checking what the installers hold'
+    & (Join-Path $root 'scripts\test-packaging.ps1') -Stage $stage -Installer $installerOut -Agent $agentOut
+
     $installerHash = (Get-FileHash $installerOut -Algorithm SHA256).Hash.ToLower()
     $agentHash = (Get-FileHash $agentOut -Algorithm SHA256).Hash.ToLower()
     Step 'Done'
