@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
-/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`, and those of the file also on `long double`. The result of an import can have 1 or 2 bytes, and is such a number
+/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`, and those of the file also on `long double`. One of the file that uses `ecx` as a parameter, and removes one or more others of up to 4 bytes from the stack, is a thiscall one when it returns nothing or an integer of 4 bytes. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder, and `idiv` of one that `cdq` extended signed ones. Either also divides a number of 8 bytes in `edx` and `eax` by one of 4. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
@@ -439,6 +439,8 @@ priv struct Machine {
     returns: Option<str>
     /// How many bytes of parameters every return so far removes, as stdcall ones do, and the last of these returns.
     removes: Option<(i64, u64)>
+    /// Whether `ecx` has the first parameter, as in thiscall functions. The one at the return address plus 4 is then the second.
+    in_ecx: bool
     /// The prototypes of the imports that are called.
     declared: Vec<str>
     /// The block whose `Pair` turned out not to compare the halves of two integers, or `NONE`.
@@ -758,7 +760,7 @@ priv fn Machine.slot(mut m: Machine, at: Mem) -> i64 fails { BadImage } {
 
 /// The parameter at `slot`, read as the C type `kind`.
 priv fn Machine.parameter(mut m: Machine, slot: i64, kind: str) -> Held fails { BadImage } {
-    let n: u64 = (slot / 4).to_u64()
+    let n: u64 = (slot / 4).to_u64() + (if m.in_ecx { 1 } else { 0 })
     while m.params.len() < n { m.params.push(""); m.pointees.push(Pointee {}) }
     if m.params[n - 1] != "" && m.params[n - 1] != kind { fail m.refuse("a parameter read as two types") }
     m.params[n - 1] = kind.clone()
@@ -3395,7 +3397,7 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
         if m.twords.contains(k) || (k > 0 && m.twords.contains(k - 1)) { continue }
         casts.push(if m.twords.contains(k + 1) { "long double" } else if m.doubles.contains(k + 1) { "double" } else if m.longs.contains(k + 1) { wide_type(true) } else if m.floats.contains(k + 1) { "float" } else { "" })
     }
-    .Some(Callee { casts, returns: kind != "", pointer: false, signed: kind == wide_type(true), wide, real: kind == "double", single: kind == "float", tword: kind == "long double", points: m.gives_to.clone(), cleans: m.removed() != 0, declared: "" })
+    .Some(Callee { casts, returns: kind != "", pointer: false, signed: kind == wide_type(true), wide, real: kind == "double", single: kind == "float", tword: kind == "long double", points: m.gives_to.clone(), cleans: m.removed() != 0, in_registers: if m.in_ecx { 1 } else { 0 }, declared: "" })
 }
 
 /// How many bytes of parameters the function removes when it returns.
@@ -3415,6 +3417,20 @@ priv fn Machine.is_stdcall(m: Machine) -> bool {
     if !(is_long(kind) || kind is "" | "int" | "unsigned int" | "double" | "float" | "long double") || m.removed() != m.params.len().to_i64() * 4 { return false }
     // Both halves of a `double` have a type here, and so have all three parts of a `long double`.
     for kind in m.params { if kind == "" { return false } }
+    true
+}
+
+/// Whether the function, read with its first parameter in `ecx`, is a thiscall one that is read here: it uses that, reads one or more others of up to 4 bytes on the
+/// stack, without one between them that it does not, removes exactly these, and returns nothing or an integer of 4 bytes. `number` is whether the first
+/// is in the C as a number. A call of a parameter or a loaded pointer in one is not read, since what is still in `ecx` can be an argument of that.
+priv fn Machine.is_thiscall(m: Machine, number: bool) -> bool {
+    if !(number || m.pointees[0].parts.len() != 0 || m.pointees[0].stride != 0) || m.has_tword || m.callees.len() != 0 { return false }
+    if !((m.returns.clone() ?? "") is "" | "int" | "unsigned int") { return false }
+    // Without any on the stack, nothing tells it from a function of another convention.
+    if m.removed() == 0 || m.removed() != (m.params.len().to_i64() - 1) * 4 { return false }
+    for n in 1..m.params.len() + 1 {
+        if m.params[n - 1] == "" || m.functions.contains(n) || m.floats.contains(n) || m.doubles.contains(n) || m.longs.contains(n) || m.twords.contains(n) { return false }
+    }
     true
 }
 
@@ -4214,6 +4230,7 @@ priv fn Machine.apply(mut m: Machine, made: Call, found: Option<Callee>) fails {
         if k < callee.in_registers {
             // `ecx` is 1 and `edx` is 2.
             held = m.regs[k + 1]
+            if held is .Entry(_) | .Lost | .Nothing | .Mixed | .Stack(_) { fail m.refuse("an argument that is not a known number") }
         } else {
             held = m.argument(at)?
             at += 4
@@ -5695,7 +5712,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
         }
     }
     if m.removes is .Some((size, rva)) {
-        if size != 0 && !m.is_stdcall() {
+        if if m.in_ecx { !m.is_thiscall(numbers[1]) } else { size != 0 && !m.is_stdcall() } {
             m.rva = rva
             fail m.refuse("a return that removes parameters")
         }
@@ -5705,7 +5722,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     for k in 0..m.callees.len() {
         if m.functions.get_cloned(CALLED + k) is .Some((_, gives, takes, way)) { typed = std.text.replace(typed, "(@f$k)", "(${function_type(gives, takes, way, "")})") }
     }
-    let convention: str = if m.removed() != 0 { "__stdcall " } else { "" }
+    let convention: str = if m.in_ecx { "__thiscall " } else if m.removed() != 0 { "__stdcall " } else { "" }
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    ${if m.vars[k - 1] == "*" { pointer_type(m.aims[k - 1]) } else { m.vars[k - 1].clone() }} var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
@@ -5722,7 +5739,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
-        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
+        returns: .None, removes: .None, in_ecx: false, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
@@ -5744,8 +5761,19 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     let reason: str = ""
     let plain: bool = false
     let apart: bool = false
+    // A function that cannot be read otherwise and removes parameters can be a thiscall one. If it is not, the first reason stays.
+    let in_ecx: bool = false
+    let before: str = ""
+    let removes: bool = false
+    for i in insns { if i.known && i.flow is .Return { if i.a is .Imm { value, .. } { if value > 0 { removes = true } } } }
     while true {
         let m: Machine = machine_at(span.start, depth)
+        if in_ecx {
+            m.in_ecx = true
+            m.params.push("int")
+            m.pointees.push(Pointee {})
+            m.regs[1] = m.value("param_1", ATOM)?
+        }
         m.plain = plain
         m.apart = apart
         let g = graph_x86(image.bytes, image.pe, image.names, insns, span)
@@ -5760,7 +5788,16 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
                 if m.stored { apart = true; continue }
                 apart = false
                 if m.guessed && m.odd == NONE { plain = true; continue }
-                if !paired { fail BadImage { reason: if reason == "" { why } else { reason } } }
+                if !paired {
+                    if in_ecx { fail BadImage { reason: before } }
+                    before = if reason == "" { why } else { reason }
+                    if !removes { fail BadImage { reason: before } }
+                    in_ecx = true
+                    skip = []
+                    reason = ""
+                    plain = false
+                    continue
+                }
                 if m.odd != NONE {
                     // Only a comparison of 8 bytes has the branches of `<` and the like.
                     if ordered[m.odd] && reason == "" { reason = why }
