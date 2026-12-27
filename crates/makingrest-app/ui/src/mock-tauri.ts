@@ -79,7 +79,7 @@ const spentDetail = {
 
 // An update that downloads a quarter each time it is asked about. The preview cannot install it.
 const update: UpdateStatus = {
-  supported: true, phase: "idle", current: "2.0.4", latest: null, received: 0, size: 444_994_876, error: null, last: null,
+  supported: true, phase: "idle", current: "2.0.5", latest: null, received: 0, size: 444_994_876, error: null, last: null,
 };
 function updateStep(): UpdateStatus {
   if (update.phase === "downloading") {
@@ -108,7 +108,7 @@ Object.assign(window, {
       if (command.startsWith("plugin:event|")) return 1;
       if (menus[command]) return menus[command](args);
       switch (command) {
-        case "overview": return { version: "2.0.4", state_dir: "C:\\MakingRest", cli: "makingrest.exe", desktop_dir: "Desktop", platform: "windows" };
+        case "overview": return { version: "2.0.5", state_dir: "C:\\MakingRest", cli: "makingrest.exe", desktop_dir: "Desktop", platform: "windows" };
         case "list_runs": return [runSummary, spentSummary];
         case "active_runs": return [];
         case "run_detail": return args?.id === spentSummary.id ? spentDetail : runDetail;

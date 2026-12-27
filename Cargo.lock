@@ -2198,7 +2198,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "makingrest-access"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-wbcore",
  "serde",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-app"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "base64 0.22.1",
  "makingrest-bindb",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-bindb"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-wbcore",
  "rusqlite",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-cli"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-control"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-perception",
  "serde",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-core"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-dma"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-access",
  "makingrest-control",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-dump"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-bindb",
  "makingrest-static",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-goal"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-tools",
  "rusqlite",
@@ -2342,14 +2342,14 @@ dependencies = [
 
 [[package]]
 name = "makingrest-helper"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "makingrest-memory"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-bindb",
  "makingrest-wbcore",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-models"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "keyring",
  "serde",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-payload"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-perception"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "image",
  "png",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-re"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-dump",
  "makingrest-memory",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-remote"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-static"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "capstone",
  "makingrest-access",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-target"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-access",
  "makingrest-control",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-tools"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "makingrest-models",
  "makingrest-payload",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-wbcore"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "makingrest-workbench"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "clap",
  "makingrest-access",
