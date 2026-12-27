@@ -279,7 +279,7 @@ priv struct Passed {
     whole: u64
     /// Its type when it is no pointer.
     kind: str
-    /// What can be a pointer with bytes added or subtracted, or one that a call gave, or `Lost` for anything else.
+    /// What can be a pointer with bytes added or subtracted, or one that a loop changes or a call gave, or `Lost` for anything else.
     held: Held = .Lost
 }
 
@@ -3873,16 +3873,16 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, re
             continue
         }
         let text: str = m.c(held, BITS)?
-        // One that a loop changes, or a pointer that a call gave anywhere but at the start of a sum of bytes, is not followed.
-        let shown: str = if m.moved_pointer(held)? is .Some((_, moved, _)) { moved } else { text.clone() }
+        // A pointer that a loop changes or a call gave is only followed when it is what the bytes in a sum are added to or subtracted from.
+        let shown: str = if m.moved_pointer(held, true)? is .Some((_, moved, _)) { moved } else { text.clone() }
         let lost: bool = false
-        for k in 0..m.vars.len() { if m.vars[k] == "*" && reads(text, "(int)var_", k + 1) { lost = true } }
+        for k in 0..m.vars.len() { if m.vars[k] == "*" && reads(shown, "(int)var_", k + 1) { lost = true } }
         for k in 1..m.calls.len() + 1 { if m.given.contains(k) && reads(shown, "(int)call_", k) { lost = true } }
         if lost { fail m.refuse("an indirect call of $what with a pointer as its argument") }
         // What is read or written through a parameter can still follow, so only the end tells whether it is a pointer.
         let whole: u64 = m.whole_parameter(held)
         let moves: bool = false
-        if held is .Value(k) { moves = m.exprs[k].sum is .Some(_) || m.exprs[k].given != NONE }
+        if held is .Value(k) { moves = m.exprs[k].sum is .Some(_) || m.exprs[k].given != NONE || m.uncast(text) != text }
         casts.push(if whole != NONE { "@" } else if moves { "@<" } else { "" })
         takes.push("int")
         from.push(Passed { whole, kind: "int", held: if moves { held } else { .Lost } })
@@ -3905,18 +3905,33 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, re
     m.made.insert(m.calls.len(), m.said.len() - 1)
 }
 
-/// The type and the C of `held`, an argument that is a typed pointer with bytes added or subtracted, or one that a call gave. None when it is a number, also when it is
+/// What is `far` bytes after a pointer to which each round of a loop adds the same number of bytes, so that what is there repeats. None when it is in the middle of
+/// a number of any round.
+priv fn repeated_to(to: Pointee, far: Option<i64>) -> Option<Pointee> {
+    if to.stride != 0 || to.step == 0 { return moved_to(to, far) }
+    let .Some(by) = far else { return .Some(Pointee {}) }
+    let step: i64 = if to.step < 0 { -to.step } else { to.step }
+    let parts: Vec<Part> = []
+    for part in to.parts {
+        let offset: i64 = ((part.offset - by) % step + step) % step
+        if offset + part.size.to_i64() > step { return .None }
+        parts.push(Part { offset, size: part.size, kind: part.kind.clone() })
+    }
+    .Some(Pointee { parts })
+}
+
+/// The type and the C of `held`, an argument that is a typed pointer with bytes added or subtracted, or one that a loop changes or a call gave. None when it is a number, also when it is
 /// computed from a loaded pointer, which is an `int` in the C. What is there gives the type, so that is only known at the end.
 priv fn Machine.pointer_argument(m: Machine, held: Held, what: str) -> Option<(str, str)> fails { BadImage } {
     let .Value(k) = held else { return .None }
-    let .Some((one, moved, far)) = m.moved_pointer(held)? else { return .None }
+    let .Some((one, moved, far)) = m.moved_pointer(held, true)? else { return .None }
     if one.kind == "int" { return .None }
+    let .Some(to) = repeated_to(one.to, far) else { fail m.refuse("an indirect call of $what with a pointer into the middle of a number as its argument") }
+    let kind: str = pointer_type(to)
     if m.exprs[k].sum is .None {
-        let (kind, text): (str, str) = (pointer_type(one.to), m.uncast(m.exprs[k].text))
+        let text: str = m.uncast(m.exprs[k].text)
         return .Some((kind.clone(), if one.kind == kind { text } else { "($kind)$text" }))
     }
-    let .Some(to) = moved_to(one.to, far) else { fail m.refuse("an indirect call of $what with a pointer into the middle of a number as its argument") }
-    let kind: str = pointer_type(to)
     .Some((kind.clone(), "($kind)($moved)"))
 }
 
@@ -4836,19 +4851,19 @@ priv fn Machine.typed_pointer(m: Machine, text: str) -> Option<Given> {
 
 /// What `held` is a pointer to when it is a pointer parameter, one that was loaded outside a loop, or one that a call gave, with bytes added or subtracted: that pointer, the C of
 /// `held` as a `char*`, and how many bytes, or none when that is not a constant. The other side of a sum has to be one that `is_offset` allows, and only a
-/// constant is subtracted, since the difference with anything else can be one of two pointers.
-priv fn Machine.moved_pointer(m: Machine, held: Held) -> Option<(Given, str, Option<i64>)> fails { BadImage } {
+/// constant is subtracted, since the difference with anything else can be one of two pointers. With `loops`, it can also be one that a loop changes.
+priv fn Machine.moved_pointer(m: Machine, held: Held, loops: bool) -> Option<(Given, str, Option<i64>)> fails { BadImage } {
     let .Value(k) = held else { return .None }
     let .Some((x, y, minus)) = m.exprs[k].sum else {
         let text: str = m.exprs[k].text.clone()
         // One that a loop changes has a cast too.
-        if text.starts_with("(") && m.exprs[k].given == NONE { return .None }
+        if !loops && text.starts_with("(") && m.exprs[k].given == NONE { return .None }
         let .Some(one) = m.typed_pointer(text) else { return .None }
         return .Some((one, "(char*)${m.uncast(text)}", .Some(0)))
     }
     if minus || !m.is_index(held) { return .None }
     if m.is_offset(y) {
-        if m.moved_pointer(x)? is .Some((one, text, far)) {
+        if m.moved_pointer(x, loops)? is .Some((one, text, far)) {
             let .Number(b) = y else { return .Some((one, "$text + ${m.c(y, PRODUCT)?}", .None)) }
             let v: i64 = fit(b.to_i64(), 4)
             let now: Option<i64> = if far is .Some(before) { .Some(before + v) } else { .None }
@@ -4857,7 +4872,7 @@ priv fn Machine.moved_pointer(m: Machine, held: Held) -> Option<(Given, str, Opt
         }
     }
     if !m.is_offset(x) { return .None }
-    let .Some((one, text, _)) = m.moved_pointer(y)? else { return .None }
+    let .Some((one, text, _)) = m.moved_pointer(y, loops)? else { return .None }
     .Some((one, "$text + ${m.c(x, PRODUCT)?}", .None))
 }
 
@@ -4883,7 +4898,7 @@ priv fn moved_to(to: Pointee, far: Option<i64>) -> Option<Pointee> {
 priv fn Machine.returned_pointer(m: Machine, k: u64, text: str) -> Option<(Given, str)> fails { BadImage } {
     if m.typed_pointer(text) is .Some(one) { return .Some((one, m.uncast(text))) }
     let .Some(sum) = m.sums.get_cloned(k) else { return .None }
-    let .Some((one, moved, far)) = m.moved_pointer(.Value(sum))? else { return .None }
+    let .Some((one, moved, far)) = m.moved_pointer(.Value(sum), false)? else { return .None }
     let .Some(to) = moved_to(one.to, far) else { return .None }
     .Some((Given { kind: "", to }, "($moved)"))
 }
