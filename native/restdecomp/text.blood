@@ -35,6 +35,18 @@ pub struct Field {
     pub signed: bool
     /// Whether all uses of these bytes agree on where the value is and what it is.
     pub clear: bool
+    /// Whether this function reads it.
+    pub read: bool = false
+    /// Whether a use shows that it has a sign, and whether one shows that it has none.
+    pub minus: bool = false
+    pub plus: bool = false
+}
+
+/// What a method has for those that override it. A type is empty where the function does not tell it.
+pub struct Inherited {
+    pub kinds: Vec<str>
+    pub result: str
+    pub fields: Vec<Field>
 }
 
 pub struct Speech {
@@ -55,6 +67,10 @@ pub struct Speech {
     /// By variable: whether that pointer is one to a class.
     priv objects: Vec<bool>
     priv fields: Vec<Field>
+    /// The types of the parameters of the method that this one overrides, for those that it does not read.
+    priv given: Vec<str>
+    /// The type of the result of that method, if the result here only fits it.
+    priv gives: str
 }
 
 priv const UNARY: u8 = 14
@@ -649,7 +665,7 @@ priv fn Speech.find_locals(mut w: Speech) {
 
 pub fn speech_of(move p: Placed) -> Speech {
     let n: u64 = p.l.ir.vals.len()
-    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0, pointers: Vec.filled(n, ""), objects: Vec.filled(n, false), fields: [] }
+    let w: Speech = Speech { p, names: Vec.filled(n, ""), votes: [], locals: [], declared: [], moved: [], temps: [], inputs: 0, pointers: Vec.filled(n, ""), objects: Vec.filled(n, false), fields: [], given: [], gives: "" }
     w.vote()
     w.find_locals()
     for id in 0..n {
@@ -747,6 +763,8 @@ priv fn Speech.find_fields(mut w: Speech) {
         let value = w.p.l.ir.vals[of]
         let signed: bool = w.is_signed(of)
         let clear: bool = at >= 8 && value.size > 0 && value.size <= 8
+        let read: bool = v.op is .Load
+        let votes: i64 = if value.op is .Const { 0 } else { w.votes[if w.p.how[of] is .Var { w.p.var_of(of) } else { of }] }
         let known: bool = false
         for n in 0..w.fields.len() {
             if w.fields[n].class != class { continue }
@@ -755,12 +773,15 @@ priv fn Speech.find_fields(mut w: Speech) {
                 known = true
                 // A constant does not show a sign.
                 if !(value.op is .Const) { w.fields[n].signed = signed }
+                if read { w.fields[n].read = true }
+                if votes > 0 { w.fields[n].minus = true }
+                if votes < 0 { w.fields[n].plus = true }
             } else if start < at + value.size.to_i64() && at < start + w.fields[n].size.to_i64() {
                 w.fields[n].clear = false
                 clear = false
             }
         }
-        if !known { w.fields.push(Field { class, at, size: value.size, float: value.float, signed, clear }) }
+        if !known { w.fields.push(Field { class, at, size: value.size, float: value.float, signed, clear, read, minus: votes > 0, plus: votes < 0 }) }
     }
 }
 
@@ -837,8 +858,8 @@ pub fn Speech.prototypes(w: Speech) -> str {
     all
 }
 
-/// The return type, name and parameters.
-pub fn Speech.header(w: Speech, name: str) -> str {
+/// The types of the parameters, and nothing for one that the function does not read.
+priv fn Speech.kinds(w: Speech) -> Vec<str> {
     let kinds: Vec<str> = []
     for id in 0..w.p.l.ir.vals.len() {
         let v = w.p.l.ir.vals[id]
@@ -856,16 +877,157 @@ pub fn Speech.header(w: Speech, name: str) -> str {
             if kinds[k - 1].len() == 0 && l.size != 0 && l.at % 8 == 0 { kinds[k - 1] = type_name(l.size, l.float, l.signed) }
         }
     }
-    let result: str = "void"
+    kinds
+}
+
+/// `kinds`, with the types of the method that this one overrides for the others.
+priv fn Speech.all_kinds(w: Speech) -> Vec<str> {
+    let kinds: Vec<str> = w.kinds()
+    for k in 0..w.given.len() {
+        if kinds.len() <= k { kinds.push("") }
+        if kinds[k].len() == 0 { kinds[k] = w.given[k].clone() }
+    }
+    kinds
+}
+
+/// The values that the function returns.
+priv fn Speech.results(w: Speech) -> Vec<u64> {
+    let out: Vec<u64> = []
     for b in w.p.l.list {
         let end = w.p.l.g.blocks[b]
-        if end.end is .Return && end.value != NONE {
-            let id: u64 = w.p.l.ir.find(end.value)
+        if end.end is .Return && end.value != NONE { out.push(w.p.l.ir.find(end.value)) }
+    }
+    out
+}
+
+/// The type of the result.
+priv fn Speech.result(w: Speech) -> str {
+    if w.gives != "" { return w.gives.clone() }
+    let result: str = "void"
+    for id in w.results() {
+        let v = w.p.l.ir.vals[id]
+        if result == "void" || !(v.op is .Const | .Undef) { result = w.type_of(id) }
+    }
+    result
+}
+
+/// The value `id` as the result.
+pub fn Speech.result_text(mut w: Speech, id: u64) -> str {
+    if w.gives == "f32" { return "0.0f" }
+    if w.gives == "f64" { return "0.0" }
+    w.piece(id, true).text
+}
+
+/// The variable of the object that a method gets, or `NONE` if the function does not use it as one.
+priv fn Speech.object(w: Speech) -> u64 {
+    for id in 0..w.p.l.ir.vals.len() {
+        let v = w.p.l.ir.vals[id]
+        if v.op is .Entry && v.imm == 1 && w.is_pointer(id) { return w.p.var_of(id) }
+    }
+    NONE
+}
+
+/// Whether the function can be a method: it stores no vtable in its object, as constructors and destructors do, and each of its
+/// parameters is only in one of the two registers that can have it.
+priv fn Speech.is_plain_method(w: Speech) -> bool {
+    let own: u64 = w.object()
+    let sides: [u8; 4] = [0, 0, 0, 0]
+    for id in 0..w.p.l.ir.vals.len() {
+        if w.p.how[id] is .Gone { continue }
+        let v = w.p.l.ir.vals[id]
+        if v.op is .Store && own != NONE && w.steps_from(w.p.l.ir.find(v.a), own) {
+            let stored = w.p.l.ir.at(v.b)
+            if stored.op is .Address && (vtable_name(w.p.l.src.bytes, w.p.l.src.pe, stored.imm.to_u64()) is .Some(_)) { return false }
+        }
+        if !(v.op is .Entry) || !(w.p.how[id] is .Var) || v.imm >= FIRST_SLOT.to_i64() { continue }
+        let .Some(k) = w.parameter(v.imm.to_u64()) else { continue }
+        let side: u8 = if v.imm >= 16 { 2 } else { 1 }
+        if sides[k - 1] != 0 && sides[k - 1] != side { return false }
+        sides[k - 1] = side
+    }
+    sides[0] != 2
+}
+
+/// Makes the object that a method gets one of `class`, if the function reads or writes through it and does not move it.
+priv fn Speech.take_class(mut w: Speech, class: str) {
+    let own: u64 = w.object()
+    if own == NONE { return }
+    for id in 0..w.p.l.ir.vals.len() {
+        let v = w.p.l.ir.vals[id]
+        if !(w.p.how[id] is .Gone) && !(v.op is .Entry) && w.p.var_of(id) == own { return }
+    }
+    w.pointers[own] = "$class*"
+    w.objects[own] = true
+    w.fields = []
+    w.find_fields()
+}
+
+/// What this method, which gets an object of `class`, has for those that override it.
+pub fn Speech.shared(mut w: Speech, class: str) -> Option<Inherited> {
+    if !w.is_plain_method() { return .None }
+    w.take_class(class)
+    let result: str = w.result()
+    if w.gives == "" {
+        // A pointer that comes back is a number in the C. All returns but those of 0 have to give the same type.
+        let kind: str = ""
+        let same: bool = true
+        for id in w.results() {
             let v = w.p.l.ir.vals[id]
-            if result == "void" || !(v.op is .Const | .Undef) { result = w.type_of(id) }
+            if v.op is .Const && !v.float && v.imm == 0 { continue }
+            let one: str = if w.is_pointer(id) { w.kind_of(id) } else { "" }
+            if one == "" || (kind != "" && kind != one) { same = false }
+            kind = one
+        }
+        if same && kind != "" { result = kind }
+    }
+    let object: str = "$class*"
+    let fields: Vec<Field> = []
+    for f in w.fields { if f.clear && f.class == object { fields.push(f.clone()) } }
+    .Some(Inherited { kinds: w.all_kinds(), result, fields })
+}
+
+/// Whether a value of the type `kind` is passed in a vector register.
+priv fn is_vector(kind: str) -> bool { !kind.ends_with("*") && (kind.starts_with("f") || kind.starts_with("v")) }
+
+/// Gives this method of `class` the types of the one that it overrides, where its own code tells none. Callers remove the arguments in x64
+/// code, so nothing shows how many there are. If both read a parameter, but not in the same kind of register or not as the same floating
+/// type, one of them was not understood, and nothing is taken.
+pub fn Speech.inherit(mut w: Speech, class: str, from: Inherited) {
+    if !w.is_plain_method() { return }
+    let own: Vec<str> = w.kinds()
+    for k in 1..std.num.min(own.len(), from.kinds.len()) {
+        if own[k] == "" || from.kinds[k] == "" { continue }
+        if (is_vector(own[k]) || is_vector(from.kinds[k])) && own[k] != from.kinds[k] { return }
+    }
+    w.given = from.kinds.clone()
+    if w.given.len() == 0 { w.given.push("") }
+    w.given[0] = "$class*"
+    w.take_class(class)
+    let object: str = "$class*"
+    for n in 0..w.fields.len() {
+        let f: Field = w.fields[n].clone()
+        if f.class != object || f.read || f.minus || f.plus { continue }
+        for one in from.fields {
+            if one.at == f.at && one.size == f.size && one.float == f.float && one.minus != one.plus { w.fields[n].signed = one.minus }
         }
     }
-    let out: str = "$result ${c_name(name)}("
+    // A cleared register is a null pointer or a floating 0 of any size.
+    let (null, zero): (bool, bool) = (true, true)
+    let ends: Vec<u64> = w.results()
+    for id in ends {
+        let v = w.p.l.ir.vals[id]
+        if !(v.op is .Const) || v.imm != 0 { null = false; zero = false }
+        if v.float || v.size > 8 { null = false }
+        if v.size != 16 { zero = false }
+    }
+    if ends.len() == 0 { return }
+    if (null && from.result.ends_with("*")) || (zero && from.result is "f32" | "f64") { w.gives = from.result.clone() }
+}
+
+/// The return type, name and parameters.
+pub fn Speech.header(w: Speech, name: str) -> str {
+    let kinds: Vec<str> = w.all_kinds()
+    let out: str = "${w.result()} ${c_name(name)}("
     for k in 0..kinds.len() {
         if k > 0 { out.push(", ") }
         let kind: str = if kinds[k].len() == 0 { "u64" } else { kinds[k].clone() }

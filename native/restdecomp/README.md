@@ -152,6 +152,11 @@ an object of its own class even when it does not use that. A result of only 0.0 
 bytes and 16-bit fields that are only written have its sign. What the code of the method itself tells stays as it is. This needs classes with at most one base
 each, both methods in one entry of one vtable only, and the same number of bytes of parameters. Methods of classes with several bases take nothing from another.
 
+An x64 method that overrides one of a base class does the same, under the same conditions, and also has the class of its object if the other one gives types:
+`f64 sub_1200(N::C* param_1, f64 param_2, i32* param_3)`. A result that is only a cleared `xmm0` is an `f32` or `f64` if that one gives one, and one that is always 0
+can be its pointer. Nothing shows how many bytes of parameters x64 code has, so instead both must agree on the floating parameters that both read. An import,
+and a method that stores a vtable in its object, as constructors and destructors do, take and give nothing.
+
 Only parameters have pointer types. Only those to a class have fields, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and

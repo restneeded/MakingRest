@@ -60,8 +60,8 @@ names, types and calls must be found, so they become the parity suite.
    In 32-bit x86 code this works for the `ecx` of `thiscall` functions, and `find` and `locate` know the vtables there too.
    A virtual call there has its target in the same way, when the object is a pointer parameter. It also has one when the
    object is that of a method of one class, or a parameter or loaded field that such a method got.
-   A method there that overrides one of a single base class has its types where its own code tells none.
-   To do: typed `this` elsewhere, other virtual calls, and prototypes shared by overrides in x64 code and with several base classes. Replaces `CppClasses`, `CppObjects`, `CppPrototypes` and `NameFunctions`
+   A method in x86 and x64 code that overrides one of a single base class has its types where its own code tells none.
+   To do: typed `this` elsewhere, other virtual calls, and prototypes shared by overrides with several base classes. Replaces `CppClasses`, `CppObjects`, `CppPrototypes` and `NameFunctions`
    (4,662 lines of Java). This needs one pass over the file, so its result is a small file in the
    cache, made on the first request that needs names. Queries that do not need it stay direct.
    It also gives the virtual calls that `xrefs` cannot see.

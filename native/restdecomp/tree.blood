@@ -625,8 +625,7 @@ priv fn Tree.say(mut t: Tree, list: [u64], depth: u64) {
                 let value: u64 = t.w.p.l.g.blocks[at].value
                 if value == NONE { t.line(depth, "return;"); continue }
                 let id: u64 = t.w.p.l.ir.find(value)
-                let p = t.w.piece(id, true)
-                let text: str = "return ${p.text};"
+                let text: str = "return ${t.w.result_text(id)};"
                 t.line(depth, text)
             },
             .Stop => t.line(depth, "// does not return"),
@@ -634,15 +633,33 @@ priv fn Tree.say(mut t: Tree, list: [u64], depth: u64) {
     }
 }
 
-/// The function as C.
-pub fn pseudocode(src: view Source, insns: [Insn], span: Span, name: str) -> str {
-    if insns.len() == 0 { return "" }
+/// How many methods that override each other are read for the types of one.
+priv const OVERRIDE_CAP: u64 = 8
+
+/// The values of a function with their types. A method has those of the one that it overrides too, which is read for that.
+priv fn spoken(src: view Source, insns: [Insn], span: Span, depth: u64) -> Speech {
     let l = lift(src, insns, span)
     shape(mut l)
     let o = tidy(mut l)
     let p = place(move l, move o)
-    let n: u64 = p.l.g.blocks.len()
     let w = speech_of(move p)
+    if depth >= OVERRIDE_CAP { return w }
+    let .Some((class, target)) = overridden(src.bytes, src.pe, span.start) else { return w }
+    if import_behind(src.bytes, src.pe, src.names, target) is .Some(_) { return w }
+    let .Some((from, _)) = function_holding(src.bytes, src.pe, src.names, target) else { return w }
+    if from.start != target { return w }
+    let .Some(body) = read_body(src.bytes, src.pe, from) else { return w }
+    if body.insns.len() == 0 { return w }
+    let other: Speech = spoken(src, body.insns, from, depth + 1)
+    if other.shared(class) is .Some(types) { w.inherit(class, types) }
+    w
+}
+
+/// The function as C.
+pub fn pseudocode(src: view Source, insns: [Insn], span: Span, name: str) -> str {
+    if insns.len() == 0 { return "" }
+    let w = spoken(src, insns, span, 0)
+    let n: u64 = w.p.l.g.blocks.len()
     let t: Tree = Tree {
         w, insns, nodes: [], merge: Vec.filled(n, false), after: Vec.filled(n, NONE), exits: Vec.filled(n, []), kids: Vec.filled(n, []),
         around: [], done: Vec.filled(n, false), late: [], wanted: Vec.filled(n, false), depth: 0, out: "",

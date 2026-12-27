@@ -3920,7 +3920,7 @@ priv fn Machine.inherit(mut m: Machine, image: view Image, starts: [FunctionStar
         // A search of the data for each function takes long, and what has parameters that it does not remove is no method.
         if m.stays || (m.removed() == 0 && (m.params.len() != 0 || m.calls.len() != 0)) { return }
     } else if !m.inherent && (m.class != "" || m.pointees[0].parts.len() != 0) { return }
-    let .Some((class, target)) = overridden_x86(image.bytes, image.pe, rva) else { return }
+    let .Some((class, target)) = overridden(image.bytes, image.pe, rva) else { return }
     if import_behind_x86(image, target) is .Some(_) { return }
     let .Some(callee) = method_callee(image, starts, target, mut seen, depth) else { return }
     let .Some(from) = callee.shares.clone() else { return }

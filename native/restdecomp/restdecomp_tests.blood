@@ -12855,6 +12855,102 @@ test "bytes used as two values, and an indexed address, are no fields" {
     assert f.pseudo_c.contains("*(i32*)((u64)param_1 + 8) = 9;") && f.pseudo_c.contains("+ 9) = 1;")
 }
 
+/// The method `own` of `game::Player` at 0x1200, which overrides `base`, the one of its base class `game::Actor` at 0x1160. The vtables are at 0x27B8 and 0x26B8.
+priv fn with_override(base: str, own: str) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    put(mut image, 0x1160, bytes_of(base))
+    put(mut image, 0x1200, bytes_of(own))
+    // For each class: the locator, the type descriptor, the class hierarchy, the class as a base, the list of bases and the vtable.
+    put_words(mut image, 0x2600, [1, 0, 0, 0x2620, 0x2660, 0x2600])
+    put(mut image, 0x2630, ".?AVActor@game@@")
+    put_words(mut image, 0x2660, [0, 0, 1, 0x26A0, 0x2620, 0, 0, 0xFFFF_FFFF, 0, 0x40, 0x2660])
+    put_words(mut image, 0x26A0, [0x2670])
+    put_words(mut image, 0x26B0, [0x8000_2600, 1, 0x8000_1160, 1])
+    put_words(mut image, 0x2700, [1, 0, 0, 0x2720, 0x2760, 0x2700])
+    put(mut image, 0x2730, ".?AVPlayer@game@@")
+    put_words(mut image, 0x2760, [0, 0, 2, 0x27A0, 0x2720, 1, 0, 0xFFFF_FFFF, 0, 0x40, 0x2760])
+    put_words(mut image, 0x27A0, [0x2770, 0x2670])
+    put_words(mut image, 0x27B0, [0x8000_2700, 1, 0x8000_1200, 1])
+    image
+}
+
+/// movsd [rcx + 8], xmm1; movss [rcx + 0x10], xmm3; mov eax, [rcx + 0x18]; mov [r8], eax; ret
+priv const MIXED: str = "f20f114908 f30f115910 8b4118 418900 c3"
+
+test "a method has the types of the one that it overrides for parameters it does not read" {
+    // mov eax, [rcx + 0x18]; ret
+    let want: str = """
+        // i32 game::Player::field_18;
+        i32 sub_1200(game::Player* param_1, f64 param_2, i32* param_3, f32 param_4) {
+            return param_1->field_18;
+        }
+        """
+    assert analyzed(with_override(MIXED, "8b4118 c3"), 0x1200)?.pseudo_c.trim() == want.trim()
+    // It does not use its object either: ret
+    let unused: str = analyzed(with_override(MIXED, "c3"), 0x1200)?.pseudo_c.clone()
+    assert unused.contains(" sub_1200(game::Player* param_1, f64 param_2, i32* param_3, f32 param_4) {")
+    // A field that it only writes has the sign that the other one reads. movsx eax, byte ptr [rcx + 0x18]; ret
+    // mov byte ptr [rcx + 0x18], 5; ret
+    let field: str = analyzed(with_override("0fbe4118 c3", "c6411805 c3"), 0x1200)?.pseudo_c.clone()
+    assert field.contains("// i8 game::Player::field_18;")
+    // `game::Boss` overrides the method of `game::Player`, which takes the same types from `game::Actor`. mov eax, [rcx + 0x18]; ret
+    let image = with_override(MIXED, "8b4118 c3")
+    put(mut image, 0x1300, [0x8B, 0x41, 0x18, 0xC3])
+    put_words(mut image, 0x2000, [1, 0, 0, 0x2020, 0x2060, 0x2000])
+    put(mut image, 0x2030, ".?AVBoss@game@@")
+    put_words(mut image, 0x2060, [0, 0, 3, 0x20A0, 0x2020, 2, 0, 0xFFFF_FFFF, 0, 0x40, 0x2060])
+    put_words(mut image, 0x20A0, [0x2070, 0x2770, 0x2670])
+    put_words(mut image, 0x20B0, [0x8000_2000, 1, 0x8000_1300, 1])
+    assert analyzed(image, 0x1300)?.pseudo_c.contains("i32 sub_1300(game::Boss* param_1, f64 param_2, i32* param_3, f32 param_4) {")
+}
+
+/// movss [rcx + 8], xmm1; movss xmm0, [rcx + 0x18]; ret
+priv const REAL: str = "f30f114908 f30f104118 c3"
+
+test "a method has the floating or pointer result of the one that it overrides" {
+    // xorps xmm0, xmm0; ret, which can be a float or a double
+    assert analyzed(with_override(REAL, "0f57c0 c3"), 0x1200)?.pseudo_c.trim() == "f32 sub_1200(game::Player* param_1, f32 param_2) {\n    return 0.0f;\n}"
+    // The other one gives a double: movss [rcx + 8], xmm1; movsd xmm0, [rcx + 0x10]; ret
+    let double: str = analyzed(with_override("f30f114908 f20f104110 c3", "0f57c0 c3"), 0x1200)?.pseudo_c.clone()
+    assert double.trim() == "f64 sub_1200(game::Player* param_1, f32 param_2) {\n    return 0.0;\n}"
+    // The other one gives the pointer that it gets, and this one always 0. mov eax, [rcx + 0x18]; mov [rdx], eax; mov rax, rdx; ret
+    // xor eax, eax; ret
+    let null: str = analyzed(with_override("8b4118 8902 488bc2 c3", "33c0 c3"), 0x1200)?.pseudo_c.clone()
+    assert null.trim() == "i32* sub_1200(game::Player* param_1, i32* param_2) {\n    return 0;\n}"
+}
+
+test "a method keeps the types that its own code has when the one that it overrides has others" {
+    // movsd xmm0, [rcx + 8]; ret, whose result is no float
+    assert analyzed(with_override(REAL, "f20f104108 c3"), 0x1200)?.pseudo_c.contains("f64 sub_1200(game::Player* param_1, f32 param_2) {")
+    // mov eax, 1; ret, which is no pointer
+    let one: str = analyzed(with_override("8b4118 8902 488bc2 c3", "b801000000 c3"), 0x1200)?.pseudo_c.clone()
+    assert one.contains("32 sub_1200(game::Player* param_1, i32* param_2) {") && one.contains("return 1;")
+    // mov eax, [rcx + 0x18]; add eax, edx; ret, which has an integer where the other one has a double, so nothing is taken
+    let other: str = analyzed(with_override(MIXED, "8b4118 03c2 c3"), 0x1200)?.pseudo_c.clone()
+    assert !other.contains("Player") && !other.contains("f64") && !other.contains("param_3")
+}
+
+test "a method takes no types from another when a method is shared or the base class is not certain" {
+    // mov eax, [rcx + 0x18]; ret
+    let own = "8b4118 c3"
+    assert analyzed(with_override(MIXED, own.clone()), 0x1200)?.pseudo_c.contains("f64 param_2")
+    let cases: [(u64, [u32]); 10] = [
+        // The method, or the one that it overrides, is in two entries of its vtable, in another vtable, or somewhere without a name.
+        (0x27C0, [0x8000_1200, 1]), (0x26C0, [0x8000_1160, 1]), (0x27F0, [0x8000_1200, 1]), (0x27F0, [0x8000_1160, 1]),
+        (0x22F0, [0x8000_1200, 1]), (0x22F0, [0x8000_1160, 1]),
+        // The base class is at an offset in the object, or a virtual one, or there are two next to each other, or none.
+        (0x2678, [8]), (0x267C, [0]), (0x2774, [0]), (0x2768, [1]),
+    ]
+    for (at, words) in cases {
+        let image = with_override(MIXED, own.clone())
+        // Another vtable of `game::Player`, for a base at 8.
+        put_words(mut image, 0x27D0, [1, 8, 0, 0x2720, 0x2760, 0x27D0, 0x8000_27D0, 1, 0x8000_1000, 1])
+        put_words(mut image, at, words)
+        let c: str = analyzed(image, 0x1200)?.pseudo_c.clone()
+        assert !c.contains("Player") && !c.contains("param_2")
+    }
+}
+
 test "RTTI names the vtables of templates and of classes in unnamed namespaces" {
     let image = sample()
     put_words(mut image, 0x2600, [1, 0, 0, 0x2640, 0, 0x2600])
