@@ -17,7 +17,7 @@
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
-/// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. The index can be one that
+/// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Without an index, two loads of 4 bytes next to each other through one pointer are one of 8 where both are used as one number, or returned with nothing else that reads the high one, and two `int` otherwise. The index can be one that
 /// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted, or one that is
 /// loaded through a pointer parameter, at an offset or an index, or through any number of other pointers that were loaded so. What is at the address in such a loaded pointer, or at a fixed
 /// positive offset from it, is read and written with a cast to its type. A loop can load the next pointer through the one before, as one that follows a linked list does, or add or subtract a number of bytes, a constant or one made from parameters, as one that goes through an array or the rows of one does: the
@@ -249,6 +249,27 @@ priv struct Loaded {
     has_high: bool
 }
 
+/// The two loads, as their instructions, of the low and the high half of an integer of 8 bytes at a fixed offset from a pointer.
+priv struct Halves {
+    low: u64
+    high: u64
+    /// The parameter that is the pointer, or `NONE`, and the offset of the low half from it.
+    n: u64
+    offset: i64
+}
+
+/// A load of 4 bytes at a fixed offset from a pointer.
+priv struct Four {
+    /// Its index in `exprs`, and its variable.
+    value: u64
+    set: u64
+    /// The C of the pointer, and the parameter that this is, or `NONE`.
+    from: str
+    n: u64
+    offset: i64
+    rva: u64
+}
+
 /// What a parameter points to.
 priv struct Pointee {
     /// What is read or written there, or nothing when the parameter is no pointer.
@@ -463,6 +484,17 @@ priv struct Machine {
     places: Vec<str>
     /// Those that are read.
     loaded: Vec<Loaded>
+    /// The loads of 4 bytes at a fixed offset from a pointer.
+    fours: Vec<Four>
+    /// Two of these that something uses as one number of 8 bytes. The function is then read again with them in `halves`.
+    found: Vec<Halves>
+    /// Those that a return leaves in `eax` and `edx`, with the variable of the high half. They only are one number when nothing else reads that.
+    left: Vec<(Halves, u64)>
+    halves: Vec<Halves>
+    /// Whether that is not done, because the rest of the function did not agree with it.
+    split_loads: bool
+    /// The C of the pointer, and the offset, of each integer of 8 bytes that `halves` says is there.
+    whole_at: Vec<(str, i64)>
     /// Whether an `adc` or `sbb` can use the carry flag of the instruction being read.
     carries: bool
     /// The instruction being read.
@@ -829,9 +861,11 @@ priv fn noted(mut to: Pointee, offset: i64, size: u8, kind: str) -> bool {
         let old: u8 = to.parts[k].size
         if offset >= from + old.to_i64() || from >= offset + size.to_i64() { continue }
         if from != offset || old != size { return false }
+        found = true
+        // As in `agree`.
+        if to.parts[k].kind != kind && is_long(to.parts[k].kind) && is_long(kind) { to.parts[k].kind = "long long"; continue }
         let .Some(both) = agreed(to.parts[k].kind, kind) else { return false }
         to.parts[k].kind = both
-        found = true
     }
     if !found { to.parts.push(Part { offset, size, kind: kind.clone() }) }
     true
@@ -1267,10 +1301,74 @@ priv fn Machine.store_element(mut m: Machine, at: Mem, kind: str, value: u64) ->
     true
 }
 
+/// The C of the pointer that a memory operand of 4 bytes without an index names a number at a fixed offset from, the parameter that it is, or `NONE`, and that offset.
+/// It is a parameter, or one that the code loaded, a loop changes or a call gave. As for `pointer`, only an offset in the operand itself counts.
+priv fn Machine.fixed_base(m: Machine, at: Mem) -> Option<(str, u64, i64)> {
+    if at.size != 4 || at.base_size != 4 || at.segment != 0 || at.index != NO_REG || at.base == NO_REG { return .None }
+    let offset: i64 = fit(at.disp, 4)
+    if offset < 0 { return .None }
+    let .Value(k) = m.regs[at.base.to_u64()] else { return .None }
+    let n: u64 = m.whole_parameter(.Value(k))
+    if n != NONE { return .Some(("param_$n", n, offset)) }
+    if !m.exprs[k].loaded && m.exprs[k].walks == NONE && m.exprs[k].given == NONE { return .None }
+    .Some((m.pointer_text(k), NONE, offset))
+}
+
+/// Notes in `out` the loads that gave `low` and `high`, when these are of 4 bytes next to each other, or those in the same bitwise operations that did. It also has the
+/// variable of the high half.
+priv fn Machine.adjacent(m: Machine, low: Held, high: Held, depth: u64, mut out: Vec<(Halves, u64)>) {
+    let .Value(a) = low else { return }
+    let .Value(b) = high else { return }
+    for x in m.fours {
+        if x.value != a { continue }
+        for y in m.fours {
+            if y.value != b || y.from != x.from || y.offset != x.offset + 4 { continue }
+            out.push((Halves { low: x.rva, high: y.rva, n: x.n, offset: x.offset }, y.set))
+            return
+        }
+    }
+    if depth == 0 { return }
+    let .Some((sign, x, y)) = m.exprs[a].bits.clone() else { return }
+    let .Some((other, v, w)) = m.exprs[b].bits.clone() else { return }
+    if sign != other { return }
+    m.adjacent(x, v, depth - 1, mut out)
+    m.adjacent(y, w, depth - 1, mut out)
+    m.adjacent(x, w, depth - 1, mut out)
+    m.adjacent(y, v, depth - 1, mut out)
+}
+
+/// `half_element` for an integer of 8 bytes at a fixed offset from a pointer, where the offset does not tell the halves. Only the loads that were
+/// used as one number do, and then every other read or write there has to be of a half too.
+priv fn Machine.half_fixed(mut m: Machine, at: Mem) -> Option<(u64, u64, bool)> fails { BadImage } {
+    if m.halves.len() == 0 { return .None }
+    let .Some((from, n, offset)) = m.fixed_base(at) else { return .None }
+    for h in m.halves {
+        let first: i64 = if h.low == m.rva { offset } else if h.high == m.rva { offset - 4 } else { continue }
+        if first >= 0 { m.whole_at.push((from.clone(), first)) }
+    }
+    let start: i64 = -1
+    for (other, first) in m.whole_at { if other == from && (first == offset || first + 4 == offset) { start = first; break } }
+    if start < 0 { return .None }
+    let text: str = ""
+    if n != NONE { text = m.points(n, start, 8, "long long")? }
+    else {
+        let whole: Mem = at
+        whole.size = 8
+        whole.disp = start
+        let .Some((_, found)) = m.loaded_place(whole, "long long")? else { return .None }
+        text = found
+    }
+    let high: bool = start != offset
+    for k in 0..m.places.len() { if m.places[k] == text { return .Some((n, k, high)) } }
+    m.places.push(text)
+    .Some((n, m.places.len() - 1, high))
+}
+
 /// The integer of 8 bytes at an index that a memory operand of 4 bytes names half of: the parameter, its index in `places`, and whether that is the
-/// high half. The offset tells, since the elements of such an array start at a multiple of 8.
+/// high half. The offset tells, since the elements of such an array start at a multiple of 8. Without an index it is what `half_fixed` gives.
 priv fn Machine.half_element(mut m: Machine, at: Mem, kind: str) -> Option<(u64, u64, bool)> fails { BadImage } {
-    if at.index == NO_REG || at.scale != 8 || at.size != 4 { return .None }
+    if at.index == NO_REG { return m.half_fixed(at)? }
+    if at.scale != 8 || at.size != 4 { return .None }
     let offset: i64 = fit(at.disp, 4)
     if offset % 4 != 0 { return .None }
     let high: bool = offset % 8 != 0
@@ -1426,7 +1524,19 @@ priv fn Machine.extended(mut m: Machine, o: Operand, signed: bool) -> Held fails
     m.parameter(slot, kind)?
 }
 
+/// The number that `o` has. A load of 4 bytes at a fixed offset from a pointer is also noted in `fours`.
 priv fn Machine.read(mut m: Machine, o: Operand) -> Held fails { BadImage } {
+    let held: Held = m.read_plain(o)?
+    let .Mem(at) = o else { return held }
+    let .Value(k) = held else { return held }
+    if !m.exprs[k].loaded { return held }
+    let .Some((from, n, offset)) = m.fixed_base(at) else { return held }
+    // It is the last variable.
+    if m.exprs[k].text == "var_${m.vars.len()}" { m.fours.push(Four { value: k, set: m.vars.len(), from, n, offset, rva: m.rva }) }
+    held
+}
+
+priv fn Machine.read_plain(mut m: Machine, o: Operand) -> Held fails { BadImage } {
     match o {
         .Reg { num, size, .. } => {
             if size != 4 { fail m.refuse("a register that is not 32 bits") }
@@ -2741,9 +2851,14 @@ priv fn Machine.fresh_wide(mut m: Machine, signed: bool, guess: bool) -> (u64, H
     (set, low, high)
 }
 
-/// Notes that an instruction uses `low` and `high` as one number, which only works on 8 bytes.
+/// Notes that an instruction uses `low` and `high` as one number, which only works on 8 bytes. That also tells which two loads of 4 bytes are one.
 priv fn Machine.prove(mut m: Machine, low: Held, high: Held) {
-    let .Some(half) = m.both(low, high) else { return }
+    let .Some(half) = m.both(low, high) else {
+        let near: Vec<(Halves, u64)> = []
+        m.adjacent(low, high, 3, mut near)
+        for (one, _) in near { m.found.push(Halves { low: one.low, high: one.high, n: one.n, offset: one.offset }) }
+        return
+    }
     let kept: Vec<u64> = []
     for set in m.unproven { if m.exprs[half.all].text != "var_$set" { kept.push(set) } }
     m.unproven = move kept
@@ -2759,6 +2874,14 @@ priv fn Machine.forget(mut m: Machine, count: u64) {
     let loaded: Vec<Loaded> = []
     for l in m.loaded { if l.set <= count { loaded.push(l) } }
     m.loaded = move loaded
+    // The numbers of these variables are used again.
+    let fours: Vec<Four> = []
+    for f in m.fours { if f.set <= count { fours.push(Four { value: f.value, set: f.set, from: f.from.clone(), n: f.n, offset: f.offset, rva: f.rva }) } }
+    m.fours = move fours
+    let whole_at: Vec<(str, i64)> = []
+    for (from, offset) in m.whole_at { if (std.text.find(from, "var_") ?? NONE) != 0 { whole_at.push((from.clone(), offset)) } }
+    for (from, offset) in m.whole_at { for k in 1..count + 1 { if from == "var_$k" { whole_at.push((from.clone(), offset)) } } }
+    m.whole_at = move whole_at
     let lent: Vec<(u64, u64, u64)> = []
     for l in m.lent { if l.0 <= count { lent.push(l) } }
     m.lent = move lent
@@ -4824,6 +4947,9 @@ priv fn Machine.leave(mut m: Machine, last: Insn) fails { BadImage } {
         }
     }
     m.meet(m.regs[EAX], m.regs[EDX])?
+    let near: Vec<(Halves, u64)> = []
+    m.adjacent(m.regs[EAX], m.regs[EDX], 3, mut near)
+    for (one, set) in near { m.left.push((Halves { low: one.low, high: one.high, n: one.n, offset: one.offset }, set)) }
     let kind: str = "int"
     let text: str = match m.regs[EAX] {
         .Number(n) => "return ${fit(n.to_i64(), 4)};",
@@ -5575,16 +5701,16 @@ priv fn Machine.join_stores(mut m: Machine) fails { BadImage } {
         if one.array != NONE {
             let .Some((text, _, signed)) = m.joined(one.held, two.held)? else { fail m.refuse("a part of a 64-bit number") }
             // One from a loaded pointer has a cast to its type instead.
-            if one.n != NONE { m.agree(one.n, 8, wide_type(signed))? }
+            if one.n != NONE { if m.pointees[one.n - 1].stride != 0 { m.agree(one.n, 8, wide_type(signed))? } }
             m.said[low].text = "${m.places[one.array]} = $text;"
             continue
         }
         // Integers of 4 bytes stay that when others there are read or written at an index.
         if m.apart || m.pointees[one.n - 1].stride != 0 { continue }
         let alone: bool = true
-        for other in others { if other.n == one.n && other.offset < one.offset + 8 && one.offset < other.offset + other.size.to_i64() { alone = false } }
+        for other in others { if other.array == NONE && other.n == one.n && other.offset < one.offset + 8 && one.offset < other.offset + other.size.to_i64() { alone = false } }
         for (k, _) in pairs {
-            if m.said[k].at is .Some(other) { if other.n == one.n && other.offset != one.offset && other.offset < one.offset + 8 && one.offset < other.offset + 8 { alone = false } }
+            if m.said[k].at is .Some(other) { if other.array == NONE && other.n == one.n && other.offset != one.offset && other.offset < one.offset + 8 && one.offset < other.offset + 8 { alone = false } }
         }
         if !alone { continue }
         m.stored = true
@@ -5619,6 +5745,11 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     m.type_arguments()?
     let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
     let body: str = m.call_results(m.without_dropped(m.text(m.list, 1, mut used)))?
+    // A load that nothing reads is there for the high half of what the function returns.
+    if !m.split_loads {
+        for (one, set) in m.left { if !used[set] { m.found.push(Halves { low: one.low, high: one.high, n: one.n, offset: one.offset }) } }
+        if m.found.len() != 0 { fail m.refuse("a part of a 64-bit number") }
+    }
     // What is not in the C, such as a variable that nothing reads, does not make a parameter one.
     for n in m.supposed { if !reads(body, "#param_", n) { m.longs.remove(n) } }
     for (set, n, rva) in m.lent { if used[set] && !m.longs.contains(n) { m.longs.insert(n, rva) } }
@@ -5743,7 +5874,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
-        returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
+        returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
@@ -5768,9 +5899,19 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
     // A function that cannot be read otherwise can be a thiscall one, or else a fastcall one. If it is neither, the first reason stays.
     let in_registers: u64 = 0
     let before: str = ""
+    // Only a use of two loads of 4 bytes as one number tells that they are one of 8, so it starts again with those. If that does not work, they stay two.
+    let halves: Vec<Halves> = []
+    let split_loads: bool = false
+    let whole_reason: str = ""
     while true {
         let m: Machine = machine_at(span.start, depth)
         m.in_registers = in_registers
+        m.split_loads = split_loads
+        for h in halves {
+            m.halves.push(Halves { low: h.low, high: h.high, n: h.n, offset: h.offset })
+            // A write can be before the loads.
+            if h.n != NONE { m.whole_at.push(("param_${h.n}", h.offset)) }
+        }
         // `ecx` is 1 and `edx` is 2.
         for n in 1..in_registers + 1 {
             m.params.push("int")
@@ -5788,13 +5929,34 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
         let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, mut seen, depth) catch {
             BadImage { reason: why } => {
+                if !split_loads {
+                    let more: bool = false
+                    for h in m.found {
+                        let known: bool = false
+                        for old in halves { if old.low == h.low && old.high == h.high { known = true } }
+                        if known { continue }
+                        halves.push(Halves { low: h.low, high: h.high, n: h.n, offset: h.offset })
+                        more = true
+                    }
+                    if more { continue }
+                }
                 if m.stored { apart = true; continue }
                 apart = false
                 if m.guessed && m.odd == NONE { plain = true; continue }
                 if !paired {
+                    if halves.len() != 0 {
+                        whole_reason = if reason == "" { why } else { reason }
+                        halves = []
+                        split_loads = true
+                        skip = []
+                        reason = ""
+                        plain = false
+                        continue
+                    }
                     if in_registers == 2 { fail BadImage { reason: before } }
-                    if in_registers == 0 { before = if reason == "" { why } else { reason } }
+                    if in_registers == 0 { before = if whole_reason != "" { whole_reason.clone() } else if reason == "" { why } else { reason } }
                     in_registers += 1
+                    split_loads = false
                     skip = []
                     reason = ""
                     plain = false

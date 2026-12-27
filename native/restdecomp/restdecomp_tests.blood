@@ -5692,6 +5692,149 @@ test "a 64-bit store of a product in a 32-bit x86 file can be at a fixed offset 
         == "int Max(int param_1, int param_2, long long* param_3) {\n    int var_1;\n\n    *param_3 = $signed;\n    *(unsigned long long*)((char*)param_3 + 8) = $unsigned;\n    var_1 = *(int*)((char*)param_3 + 16);\n    return var_1;\n}\n"
 }
 
+test "a signed 64-bit integer that a 32-bit x86 file loads by its halves through a pointer is one variable in arithmetic" {
+    let c: str = """
+        long long Max(long long* param_1, long long param_2) {
+            long long var_1;
+
+            var_1 = *param_1;
+            return var_1 # param_2;
+        }
+        """
+    for (code, sign) in [
+        // mov ecx, [esp + 4]; mov eax, [ecx]; mov edx, [ecx + 4]; add eax, [esp + 8]; adc edx, [esp + 12]; ret
+        ("8b4c2404 8b01 8b5104 03442408 1354240c c3", "+"),
+        // mov eax, [esp + 4]; mov edx, [eax + 4]; mov eax, [eax]; sub eax, [esp + 8]; sbb edx, [esp + 12]; ret, with the high half first
+        ("8b442404 8b5004 8b00 2b442408 1b54240c c3", "-"),
+        // The first with and, and
+        ("8b4c2404 8b01 8b5104 23442408 2354240c c3", "&"),
+    ] { assert image_c_x86(constant_x86(code))?.trim() == std.text.replace(c, "#", sign).trim() }
+    // mov ecx, [esp + 4]; mov eax, [ecx]; mov edx, [ecx + 4]; ret
+    assert c_x86("8b4c2404 8b01 8b5104 c3")? == "long long Max(long long* param_1) {\n    long long var_1;\n\n    var_1 = *param_1;\n    return var_1;\n}\n"
+    // Through a loaded pointer: mov ecx, [esp + 4]; mov ecx, [ecx + 4]; mov eax, [ecx + 8]; mov edx, [ecx + 12]; add eax, [esp + 8]; adc edx, [esp + 12];
+    // mov [ecx + 8], eax; mov [ecx + 12], edx; ret
+    let loaded: str = """
+        long long Max(void* param_1, long long param_2) {
+            int var_1;
+            long long var_2;
+
+            var_1 = *(int*)((char*)param_1 + 4);
+            var_2 = *(long long*)((char*)var_1 + 8);
+            *(long long*)((char*)var_1 + 8) = var_2 + param_2;
+            return var_2 + param_2;
+        }
+        """
+    assert c_x86("8b4c2404 8b4904 8b4108 8b510c 03442408 1354240c 894108 89510c c3")?.trim() == loaded.trim()
+    // Through one that a call gives: push [esp + 4]; call 0x1040; add esp, 4; mov ecx, [eax + 8]; mov edx, [eax + 12]; add ecx, [esp + 8]; adc edx, [esp + 12]; mov eax, ecx; ret
+    // 0x1040: mov eax, [esp + 4]; mov dword ptr [eax + 16], 1; ret
+    let given: str = """
+        long long Max(int param_1, long long param_2) {
+            long long var_1;
+
+            void* call_1 = sub_1040((void*)param_1);
+            var_1 = *(long long*)((char*)call_1 + 8);
+            return var_1 + param_2;
+        }
+        """
+    assert image_c_x86(pair_x86("ff742404 e837000000 83c404 8b4808 8b500c 034c2408 1354240c 8bc1 c3", "8b442404 c7401001000000 c3"))?.trim() == given.trim()
+    // Through one that a loop moves: push esi; mov ecx, [esp + 8]; mov esi, [esp + 12]; xor eax, eax; xor edx, edx; 0x100d: add eax, [ecx]; adc edx, [ecx + 4]; add ecx, 8;
+    // dec esi; jne 0x100d; pop esi; ret
+    let looped: str = """
+        long long Max(int param_1, int param_2) {
+            long long* var_1;
+            int var_2;
+            long long var_3;
+            long long var_4;
+
+            var_1 = (long long*)param_1;
+            var_2 = param_2;
+            var_3 = 0;
+            do {
+                var_4 = *var_1;
+                var_3 = var_3 + var_4;
+                var_1 = (long long*)((char*)var_1 + 8);
+                var_2 = var_2 - 1;
+            } while (var_2 != 0);
+            return var_3;
+        }
+        """
+    assert c_x86("56 8b4c2408 8b74240c 33c0 33d2 0301 135104 83c108 4e 75f5 5e c3")?.trim() == looped.trim()
+}
+
+test "a 64-bit integer that a 32-bit x86 file loads at a fixed offset from a pointer, shifts or compares without a sign and stores has the casts for that" {
+    // mov ecx, [esp + 4]; mov eax, [ecx + 8]; mov edx, [ecx + 12]; shrd eax, edx, 5; shr edx, 5
+    let start = "8b4c2404 8b4108 8b510c 0facd005 c1ea05"
+    for (store, place) in [
+        // mov [ecx + 16], eax; mov [ecx + 20], edx
+        ("894110 895114", "*(unsigned long long*)((char*)param_1 + 16)"),
+        // mov [ecx + 8], eax; mov [ecx + 12], edx, where it was loaded, which has one type
+        ("894108 89510c", "*(long long*)((char*)param_1 + 8)"),
+    ] {
+        // xor eax, eax; ret
+        assert image_c_x86(constant_x86("$start $store 33c0 c3"))?
+            == "int Max(void* param_1) {\n    long long var_1;\n\n    var_1 = *(long long*)((char*)param_1 + 8);\n    $place = (unsigned long long)var_1 >> 5;\n    return 0;\n}\n"
+    }
+    // ret
+    assert c_x86("$start c3")?
+        == "unsigned long long Max(void* param_1) {\n    long long var_1;\n\n    var_1 = *(long long*)((char*)param_1 + 8);\n    return (unsigned long long)var_1 >> 5;\n}\n"
+    // mov ecx, [esp + 4]; mov eax, [ecx]; mov edx, [ecx + 4]; cmp edx, [esp + 12]; ja or jg else; jb or jl then; cmp eax, [esp + 8]; jae else; then: mov eax, 1; ret; else: mov eax, 2; ret
+    for (more, less, check) in [("77", "72", "(unsigned long long)var_1 < (unsigned long long)param_2"), ("7f", "7c", "var_1 < param_2")] {
+        assert c_x86("8b4c2404 8b01 8b5104 3b54240c ${more}0e ${less}06 3b442408 7306 b801000000 c3 b802000000 c3")?
+            == "int Max(long long* param_1, long long param_2) {\n    long long var_1;\n\n    var_1 = *param_1;\n    if ($check) {\n        return 1;\n    }\n    return 2;\n}\n"
+    }
+}
+
+test "two loads of 4 bytes next to each other in a 32-bit x86 file that nothing uses as one number stay two" {
+    let loads = "    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)param_1 + 4);\n"
+    // mov ecx, [esp + 4]; mov eax, [ecx]; add eax, [ecx + 4]; ret
+    assert c_x86("8b4c2404 8b01 034104 c3")? == "int Max(int* param_1) {\n$loads    return var_1 + var_2;\n}\n"
+    // mov ecx, [esp + 4]; mov eax, [ecx]; mov edx, [ecx + 4]; mov [ecx + 8], edx; ret
+    assert c_x86("8b4c2404 8b01 8b5104 895108 c3")? == "int Max(int* param_1) {\n$loads    *(int*)((char*)param_1 + 8) = var_2;\n    return var_1;\n}\n"
+}
+
+test "a part of a 64-bit integer that a 32-bit x86 file loads through a pointer, or another type there, is refused" {
+    // mov ecx, [esp + 4]
+    let start = "8b4c2404"
+    // add eax, [esp + 8]; adc edx, [esp + 12]
+    let sum = "03442408 1354240c"
+    let other = "`adc` of something else than the high half of a 64-bit number"
+    let refused: [(str, str); 12] = [
+        // mov eax, [ecx]; add eax, [esp + 8]; adc edx, 0; ret, with only the low half
+        ("$start 8b01 03442408 83d200 c3", "$other at rva 0x100a"),
+        // mov eax, [ecx]; mov edx, [ecx + 8], with a gap, and the sum
+        ("$start 8b01 8b5108 $sum c3", "$other at rva 0x100d"),
+        // mov eax, [ecx + 4]; mov edx, [ecx], the other way around
+        ("$start 8b4104 8b11 $sum c3", "$other at rva 0x100d"),
+        // mov eax, [ecx]; mov ecx, [esp + 16]; mov edx, [ecx + 4], through two pointers
+        ("$start 8b01 8b4c2410 8b5104 $sum c3", "$other at rva 0x1011"),
+        // mov ecx, [ecx + 4]; mov eax, [ecx]; mov edx, [ecx + 8], through a loaded pointer
+        ("$start 8b4904 8b01 8b5108 $sum c3", "$other at rva 0x1010"),
+        // mov eax, [ecx]; mov edx, [ecx + 4]; the sum; mov [ecx], eax; ret, which stores the low half
+        ("$start 8b01 8b5104 $sum 8901 c3", "a part of a 64-bit number at rva 0x1013"),
+        // The same with mov dword ptr [ecx + 4], 0
+        ("$start 8b01 8b5104 $sum c7410400000000 c3", "a part of a 64-bit number at rva 0x1018"),
+        // The same with mov ecx, [ecx + 4] first, and the store of the low half
+        ("$start 8b4904 8b01 8b5104 $sum 8901 c3", "a part of a 64-bit number at rva 0x1016"),
+        // mov eax, [ecx]; mov edx, [ecx + 4]; the sum; movsx ecx, word ptr [ecx + 4]; add eax, ecx; ret
+        ("$start 8b01 8b5104 $sum 0fbf4904 03c1 c3", "a pointer to two types at rva 0x1011"),
+        // push esi; mov ecx, [esp + 8]; mov esi, [ecx + 2]; mov eax, [ecx]; mov edx, [ecx + 4]; add eax, [esp + 12]; adc edx, [esp + 16]; mov ecx, [esp + 20]; mov [ecx], esi; pop esi; ret
+        ("56 8b4c2408 8b7102 8b01 8b5104 0344240c 13542410 8b4c2414 8931 5e c3", "a pointer to two types at rva 0x1008"),
+        // fld qword ptr [ecx]; mov eax, [ecx]; mov edx, [ecx + 4]; the sum; fstp st(0); ret
+        ("$start dd01 8b01 8b5104 $sum ddd8 c3", "a pointer to two types at rva 0x1006"),
+        // push esi; mov ecx, [esp + 8]; mov esi, [esp + 12]; xor eax, eax; xor edx, edx; 0x100d: add eax, [ecx]; adc edx, [ecx + 4]; add ecx, 4; dec esi; jne 0x100d; pop esi; ret,
+        // where the next round starts at the high half
+        ("56 8b4c2408 8b74240c 33c0 33d2 0301 135104 83c104 4e 75f5 5e c3", "a pointer to two types at rva 0x100d"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+    // push [esp + 4]; call 0x1040; add esp, 4; mov ecx, [eax + 8]; mov edx, [eax + 12]; add ecx, [esp + 8]; adc edx, [esp + 12]; mov eax, ecx; ret
+    // 0x1040: mov eax, [esp + 4]; mov word ptr [eax + 12], 1, or mov dword ptr [eax + 8], 1; ret
+    for (callee, at) in [("66c7400c0100", "0f"), ("c7400801000000", "0c")] {
+        assert ran(pair_x86("ff742404 e837000000 83c404 8b4808 8b500c 034c2408 1354240c 8bc1 c3", "8b442404 $callee c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x10$at is not supported"
+    }
+}
 test "other 64-bit numbers whose halves a 32-bit x86 file stores in a row through a pointer are one store" {
     let product = "(long long)param_1 * param_2"
     // mov eax, [esp + 4]; imul dword ptr [esp + 8]; mov ecx, [esp + 12]
