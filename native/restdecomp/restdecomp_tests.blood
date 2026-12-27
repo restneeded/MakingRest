@@ -6695,7 +6695,7 @@ test "a loop in a 32-bit x86 file that adds up a field of a linked list has a ty
     // The same from a pointer that is loaded before the loop, where nothing is read right at the address:
     // mov eax, [esp + 4]; mov eax, [eax]; 0x1006: mov eax, [eax + 4]; test eax, eax; jne 0x1006; ret
     let last: str = """
-        int Max(int* param_1) {
+        void* Max(int* param_1) {
             int var_1;
             void* var_2;
             int var_3;
@@ -6706,7 +6706,7 @@ test "a loop in a 32-bit x86 file that adds up a field of a linked list has a ty
                 var_3 = *(int*)((char*)var_2 + 4);
                 var_2 = (void*)var_3;
             } while (var_2 != 0);
-            return (int)var_2;
+            return var_2;
         }
         """
     assert c_x86("8b442404 8b00 8b4004 85c0 75f9 c3")?.trim() == last.trim()
@@ -6736,6 +6736,97 @@ test "a loop in a 32-bit x86 file that loads the next pointer at an index from t
         }
         """
     assert c_x86("8b4c2404 8b542408 8b09 33c0 03449104 8b0c91 85c9 75f5 c3")?.trim() == c.trim()
+}
+
+/// A function that gives the node after the first one whose number is its second parameter, or 0 when it is given no node:
+/// mov eax, [esp + 4]; test eax, eax; jne over the next two; xor eax, eax; ret; mov ecx, [esp + 8]; mov edx, [eax]; mov eax, [eax + 4]; cmp edx, ecx;
+/// jne to the mov to edx; and then its ret
+priv const FIND_X86: str = "8b442404 85c0 7503 33c0 c3 8b4c2408 8b10 8b4004 3bd1 75f7"
+
+test "a field through the typed pointer that a function of a 32-bit x86 file returns is read and written" {
+    // push [esp + 8], twice; call 0x1040
+    let call = "ff742408 ff742408 e833000000"
+    // mov ecx, [eax + 8]; mov [eax + 12], ecx; mov eax, [eax]; ret, after add esp, 8 for cdecl. For stdcall both returns of the other are a ret 8.
+    for (convention, find_it, clean) in [("", "$FIND_X86 c3", "83c408"), ("__stdcall ", "${std.text.replace(FIND_X86, "7503 33c0 c3", "7505 33c0 c20800")} c20800", "")] {
+        let image = pair_x86("$call $clean 8b4808 89480c 8b00 c3", find_it)
+        let c: str = """
+            int Max(int param_1, int param_2) {
+                int var_1;
+                int var_2;
+
+                int* call_1 = sub_1040(param_1, param_2);
+                var_1 = *(int*)((char*)call_1 + 8);
+                *(int*)((char*)call_1 + 12) = var_1;
+                var_2 = *call_1;
+                return var_2;
+            }
+            """
+        assert image_c_x86(image)?.trim() == c.trim()
+        let pe = open_code(image)?
+        let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+        let find: str = """
+            int* ${convention}sub_1040(int param_1, int param_2) {
+                int* var_1;
+                int var_2;
+                int var_3;
+
+                if (param_1 == 0) {
+                    return 0;
+                }
+                var_1 = (int*)param_1;
+                do {
+                    var_2 = *var_1;
+                    var_3 = *(int*)((char*)var_1 + 4);
+                    var_1 = (int*)var_3;
+                } while (var_2 != param_2);
+                return var_1;
+            }
+            """
+        assert analyze_x86(whole, 0x1040, 0)?.pseudo_c.trim() == find.trim()
+        // A function that only returns that has its type too.
+        assert image_c_x86(pair_x86("$call $clean c3", find_it))?
+            == "int* Max(int param_1, int param_2) {\n    int* call_1 = sub_1040(param_1, param_2);\n    return call_1;\n}\n"
+    }
+}
+
+test "an element of the array that a function of a 32-bit x86 file returns a typed pointer to is read and written" {
+    // push [esp + 8], twice; call 0x1040; add esp, 8; mov ecx, [esp + 12]; mov edx, [eax + ecx*4 + 4]; mov [eax + ecx*4], edx; mov eax, edx; ret
+    let c: str = """
+        int Max(int param_1, int param_2, int param_3) {
+            int var_1;
+
+            int* call_1 = sub_1040(param_1, param_2);
+            var_1 = call_1[param_3 + 1];
+            call_1[param_3] = var_1;
+            return var_1;
+        }
+        """
+    assert image_c_x86(pair_x86("ff742408 ff742408 e833000000 83c408 8b4c240c 8b548804 891488 8bc2 c3", "$FIND_X86 c3"))?.trim() == c.trim()
+}
+
+test "a pointer that a function of a 32-bit x86 file returns with two types, or with a number, is not used as one" {
+    // push [esp + 4]; call 0x1040; add esp, 4
+    let call = "ff742404 e837000000 83c404"
+    // mov eax, [esp + 4]; test eax, eax; jne over what is until the first ret; then a loop of mov edx, [eax]; mov eax, [eax + 4]; test edx, edx; jne
+    for callee in [
+        // mov eax, 5; ret
+        "8b442404 85c0 7506 b805000000 c3 8b10 8b4004 85d2 75f7 c3",
+        // The same loop with movsx edx, byte ptr [eax]
+        "8b442404 85c0 750b 0fbe10 8b4004 85d2 75f6 c3 8b10 8b4004 85d2 75f7 c3",
+    ] {
+        // It still returns a number.
+        assert image_c_x86(pair_x86("$call c3", callee))? == "int Max(int param_1) {\n    int call_1 = sub_1040(param_1);\n    return call_1;\n}\n"
+        // mov eax, [eax + 8]; mov eax, [eax + eax*4]; ret
+        for access in ["8b4008", "8b0480"] {
+            assert ran(pair_x86("$call $access c3", callee), ["function", "Max"])
+                == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100c is not supported"
+        }
+    }
+    // movsx eax, byte ptr [eax]; movss xmm1, [eax + 4]; movsx eax, word ptr [eax + ecx*2] after mov ecx, [esp + 12]; ret
+    for (access, at) in [("0fbe00", "10"), ("f30f104804", "10"), ("8b4c240c 0fbf0448", "14")] {
+        assert ran(pair_x86("ff742408 ff742408 e833000000 83c408 $access c3", "$FIND_X86 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x10$at is not supported"
+    }
 }
 
 test "a pointer that a loop in a 32-bit x86 file changes and that points to two types is refused" {
