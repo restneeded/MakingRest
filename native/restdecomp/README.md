@@ -317,8 +317,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   A read or write at a fixed positive offset is `*(int*)((char*)param_1 + 4)`, or `*(double*)((char*)param_1 + 8)` or the same with `float*` for `fld`, `fstp` and the scalar SSE instructions, or with `long long*` for two stores that are one of 8 bytes, and a pointer that is only used
   with offsets is a `void*`. Accesses that overlap with another size or sign are refused. A `float` at an index times 4 from such a pointer, or a `double` at one times 8, that `fld`, `fstp`, x87 arithmetic, `fcom`, `fcomp` or a scalar SSE instruction reads or writes
   is an element, as in `param_1[param_2 + 1]`, or `((double*)((char*)param_1 + 4))[param_2]` where the constant offset is not a multiple of the size. The index is a constant, a parameter, a variable or a result of a call. One that the code computes from these,
-  another scale, any other instruction at an index, also one that reads an integer there, and a pointer that is also used for another type are refused. Any other negative offset, an
-  array of integers or any other index, a pointer read through a pointer, an
+  another scale, any other instruction at an index, and a pointer that is also used for another type are refused. An integer of 1, 2, 4 or 8 bytes at an index times its size is
+  such an element too, and `movsx` or `movzx` tells whether one of 1 or 2 bytes has a sign. One of 8 bytes is read or written by both of its halves, or by x87, and is refused when only one half is used.
+  Any other negative offset, any other index, a pointer read through a pointer, an
   indirect call other than one right through an import's slot, a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.

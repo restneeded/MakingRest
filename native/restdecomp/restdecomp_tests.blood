@@ -6199,6 +6199,90 @@ test "a float or double at an index from a pointer parameter in a 32-bit x86 fil
     }
 }
 
+test "integers of 1, 2, 4 and 8 bytes at an index and an offset from a pointer parameter in a 32-bit x86 file are elements of an array" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    // movsx, movzx or mov eax, of the next element; mov of al, ax or eax to the one before; ret
+    let rows: [(str, str); 5] = [
+        ("signed char", "0fbe441101 884411ff"), ("unsigned char", "0fb6441101 884411ff"),
+        ("short", "0fbf445102 66894451fe"), ("unsigned short", "0fb7445102 66894451fe"), ("int", "8b449104 894491fc"),
+    ]
+    for r in rows {
+        assert c_x86("$start ${r.1} c3")?
+            == "int Max(${r.0}* param_1, int param_2) {\n    int var_1;\n\n    var_1 = param_1[param_2 + 1];\n    param_1[param_2 - 1] = var_1;\n    return var_1;\n}\n"
+    }
+    // movsx eax, word ptr [ecx + edx*2 + 1] or mov eax, [ecx + edx*4 + 2], which are between two elements; ret
+    for (kind, load, offset) in [("short", "0fbf445101", "1"), ("int", "8b449102", "2")] {
+        assert c_x86("$start $load c3")?
+            == "int Max($kind* param_1, int param_2) {\n    int var_1;\n\n    var_1 = (($kind*)((char*)param_1 + $offset))[param_2];\n    return var_1;\n}\n"
+    }
+    // mov byte ptr [ecx + edx], 255; ret
+    assert c_x86("$start c60411ff c3")? == "void Max(signed char* param_1, int param_2) {\n    param_1[param_2] = -1;\n}\n"
+    // mov eax, [esp + 8]; xor edx, edx; div dword ptr [esp + 12]; mov ecx, [esp + 4]; mov edx, [esp + 16]; mov [ecx + edx*4 + 4], eax; xor eax, eax; ret
+    assert c_x86("8b442408 33d2 f774240c 8b4c2404 8b542410 89449104 33c0 c3")?
+        == "int Max(unsigned int* param_1, int param_2, int param_3, int param_4) {\n    param_1[param_4 + 1] = (unsigned int)param_2 / (unsigned int)param_3;\n    return 0;\n}\n"
+    // mov eax, [ecx + edx*8 + 8]; mov edx, [ecx + edx*8 + 12]; ret
+    assert c_x86("$start 8b44d108 8b54d10c c3")?
+        == "long long Max(long long* param_1, int param_2) {\n    long long var_1;\n\n    var_1 = param_1[param_2 + 1];\n    return var_1;\n}\n"
+    // mov eax, [esp + 12]; add [ecx + edx*8], eax; mov eax, [esp + 16]; adc [ecx + edx*8 + 4], eax; xor eax, eax; ret
+    assert c_x86("$start 8b44240c 0104d1 8b442410 1144d104 33c0 c3")?
+        == "int Max(long long* param_1, int param_2, long long param_3) {\n    long long var_1;\n\n    var_1 = param_1[param_2];\n    param_1[param_2] = var_1 + param_3;\n    return 0;\n}\n"
+    // mov eax, [esp + 12]; mov [ecx + edx*8 - 8], eax; mov dword ptr [ecx + edx*8 - 4], 0; xor eax, eax; ret
+    assert c_x86("$start 8b44240c 8944d1f8 c744d1fc00000000 33c0 c3")?
+        == "int Max(unsigned long long* param_1, int param_2, int param_3) {\n    param_1[param_2 - 1] = (unsigned long long)(unsigned int)param_3;\n    return 0;\n}\n"
+    // fild qword ptr [ecx + edx*8 + 4], which is between two elements; fisttp qword ptr [ecx + edx*8]; ret
+    assert c_x86("$start df6cd104 dd0cd1 c3")?
+        == "void Max(long long* param_1, int param_2) {\n    long long var_1;\n\n    var_1 = ((long long*)((char*)param_1 + 4))[param_2];\n    param_1[param_2] = (long long)var_1;\n}\n"
+}
+
+test "a loop in a 32-bit x86 file reads and writes integers at its index from a pointer parameter" {
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; 0x1008: add eax, [ecx + edx*4]; mov [ecx + edx*4], eax; inc edx; cmp edx, [esp + 8]; jl 0x1008; ret
+    let c: str = """
+        int Max(int* param_1, int param_2) {
+            int var_1;
+            int var_2;
+            int var_3;
+
+            var_1 = 0;
+            var_2 = 0;
+            do {
+                var_3 = param_1[var_2];
+                param_1[var_2] = var_1 + var_3;
+                var_1 = var_1 + var_3;
+                var_2 = var_2 + 1;
+            } while (var_2 < param_2);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 33d2 030491 890491 42 3b542408 7cf3 c3")?.trim() == c.trim()
+}
+
+test "an integer at an index from a pointer parameter in a 32-bit x86 file with another scale, a computed index, another type there or only half of it is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    let refused: Vec<(str, str)> = []
+    // movsx eax, byte ptr [ecx + edx*2]; movsx eax, word ptr [ecx + edx] and [ecx + edx*4]; mov eax, [ecx + edx] and [ecx + edx*2]; fild qword ptr [ecx + edx*4];
+    // mov byte ptr [ecx + edx*2], 1; mov word ptr [ecx + edx*4], 1; mov dword ptr [ecx + edx], 1 and [ecx + edx*2], 1
+    for access in ["0fbe0451", "0fbf0411", "0fbf0491", "8b0411", "8b0451", "df2c91", "c6045101", "66c704910100", "c7041101000000", "c7045101000000"] {
+        refused.push(("$start $access c3", "a value used as a pointer at rva 0x1008"))
+    }
+    // add edx, [esp + 12]; mov eax, [ecx + edx*4]; ret
+    refused.push(("$start 0354240c 8b0491 c3", "a value used as a pointer at rva 0x100c"))
+    // movsx eax, byte ptr [ecx + edx]; movzx eax, byte ptr [ecx + edx]; ret
+    refused.push(("$start 0fbe0411 0fb60411 c3", "a pointer to two types at rva 0x100c"))
+    // mov eax, [ecx + edx*4]; movsx eax, word ptr [ecx + edx*2], or movss xmm1, [ecx + edx*4]; ret
+    refused.push(("$start 8b0491 0fbf0451 c3", "a pointer to two types at rva 0x100b"))
+    refused.push(("$start 8b0491 f30f100c91 c3", "a pointer to two types at rva 0x100b"))
+    // mov eax, [ecx + edx*8], or mov dword ptr [ecx + edx*8 + 4], 1, without the other half; ret
+    refused.push(("$start 8b04d1 c3", "a return of half of a 64-bit result with something else in edx at rva 0x100b"))
+    // mov eax, [ecx + edx*8]; mov ecx, [esp + 12]; mov [ecx], eax; xor eax, eax; ret
+    refused.push(("$start 8b04d1 8b4c240c 8901 33c0 c3", "a part of a 64-bit number at rva 0x1013"))
+    refused.push(("$start c744d10401000000 c3", "a part of a 64-bit number at rva 0x1010"))
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "nested scalar SSE arithmetic in a 32-bit x86 file reads float and double operands through pointer parameters" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]; movss xmm1, [ecx]; addss xmm1, [ecx + 4]; sqrtss xmm2, [ecx + 8]; mulss xmm1, xmm2;
     // minss xmm1, [ecx + 12]; movss [ecx], xmm1; movsd xmm1, [edx]; subsd xmm1, [edx + 8]; divsd xmm1, [edx + 16];
@@ -6384,7 +6468,7 @@ test "x87 and scalar SSE comparisons and conversions in a 32-bit x86 file read f
     }
 }
 
-test "x87 and scalar SSE arithmetic, comparisons and conversions in a 32-bit x86 file at an index with another scale, or of an integer, are refused" {
+test "x87 and scalar SSE arithmetic, comparisons and conversions in a 32-bit x86 file at an index with another scale, also of an integer, are refused" {
     // addss, subss, mulss, divss, minss, maxss, sqrtss, ucomiss, comiss and cvtss2sd with xmm1, and cvttss2si and cvtss2si with ecx
     let floats: Vec<str> = ["f30f58", "f30f5c", "f30f59", "f30f5e", "f30f5d", "f30f5f", "f30f51", "0f2e", "0f2f", "f30f5a", "f30f2c", "f30f2d"]
     // The same of a double
@@ -6400,8 +6484,8 @@ test "x87 and scalar SSE arithmetic, comparisons and conversions in a 32-bit x86
             refused.push("90 d9e8 dc$operation${double}08")
         }
     }
-    // cvtsi2ss and cvtsi2sd xmm1, and fiadd and ficom, with dword ptr [eax + ecx*4 + 8]
-    for operation in ["0f57c9 f30f2a4c8808", "0f57c9 f20f2a4c8808", "90 d9e8 da448808", "90 d9e8 da548808"] { refused.push(operation.clone()) }
+    // cvtsi2ss and cvtsi2sd xmm1, and fiadd and ficom, with dword ptr [eax + ecx*2 + 8]
+    for operation in ["0f57c9 f30f2a4c4808", "0f57c9 f20f2a4c4808", "90 d9e8 da444808", "90 d9e8 da544808"] { refused.push(operation.clone()) }
     for code in refused {
         // mov eax, [esp + 4]; mov ecx, [esp + 8]; xorps xmm1, xmm1 or nop; fld1; the operation; ret
         assert ran(coded_x86("8b442404 8b4c2408 $code c3"), ["function", "Max"])
@@ -6805,8 +6889,8 @@ test "reads and writes at fixed offsets from a pointer parameter in a 32-bit x86
 
 test "an index from a pointer parameter in a 32-bit x86 file, or its use as a number, is refused" {
     let refused: [(str, str); 4] = [
-        // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov eax, [ecx + edx*4 + 4]; ret
-        ("8b4c2404 8b542408 8b449104 c3", "a value used as a pointer at rva 0x1008"),
+        // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov eax, [ecx + edx*2 + 4]; ret
+        ("8b4c2404 8b542408 8b445104 c3", "a value used as a pointer at rva 0x1008"),
         // mov ecx, [esp + 4]; mov eax, [ecx - 4]; ret
         ("8b4c2404 8b41fc c3", "a value used as a pointer at rva 0x1004"),
         // mov ecx, [esp + 4]; mov eax, [ecx + 4]; movsx edx, word ptr [ecx + 6]; ret, which overlap

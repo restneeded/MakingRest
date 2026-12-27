@@ -16,8 +16,9 @@
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
-/// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array. Anything
-/// else, such as an array of integers, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
+/// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Anything
+/// else, such as an index that the code computes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -193,13 +194,29 @@ priv struct Access {
     size: u8
     /// The number of 4 bytes that is written, or `Lost` for anything else.
     held: Held
+    /// The integer of 8 bytes at an index that this is or has half of, as its index in `places`, or `NONE`. `offset` is then from that.
+    array: u64 = NONE
+}
+
+/// An integer of 8 bytes at an index from a pointer, whose halves are loaded one by one.
+@derive(Copy, Eq)
+priv struct Loaded {
+    /// The variable that has all of it.
+    set: u64
+    low: Held
+    high: Held
+    /// Whether the code loads each of them. If not, this is not known to have 8 bytes.
+    has_low: bool
+    has_high: bool
 }
 
 /// What a parameter points to.
 priv struct Pointee {
     /// What is read or written there, or nothing when the parameter is no pointer.
     parts: Vec<Part> = []
-    /// `float` or `double` when it is an array of these that is read or written at an index. Nothing else is there then.
+    /// How many bytes each element has when it is an array that is read or written at an index, or 0. Nothing else is there then.
+    stride: u8 = 0
+    /// The C type of these, or nothing when they are integers that are only written, which does not tell their sign.
     element: str = ""
     /// The first instruction that uses it.
     rva: u64 = 0
@@ -345,6 +362,10 @@ priv struct Machine {
     lent: Vec<(u64, u64, u64)>
     /// The parameters in `longs` that only a bitwise operation says are the first of two in a row, when nothing but parameters says that this has 8 bytes.
     supposed: Vec<u64>
+    /// The C of each integer of 8 bytes at an index whose halves are read or written.
+    places: Vec<str>
+    /// Those that are read.
+    loaded: Vec<Loaded>
     /// Whether an `adc` or `sbb` can use the carry flag of the instruction being read.
     carries: bool
     /// The instruction being read.
@@ -616,7 +637,7 @@ priv fn Machine.pointer(mut m: Machine, at: Mem) -> (u64, i64) fails { BadImage 
 
 /// The C type of an integer in memory. As for numbers, nothing tells `unsigned` apart when it is only written.
 priv fn type_of_part(size: u8, kind: str) -> str {
-    if kind != "" { kind.clone() } else if size == 1 { "signed char" } else if size == 2 { "short" } else { "int" }
+    if kind != "" { kind.clone() } else if size == 1 { "signed char" } else if size == 2 { "short" } else if size == 8 { "long long" } else { "int" }
 }
 
 /// The C type of a place or result that has both of these types, where nothing is one that is not known. Only `int` and
@@ -627,12 +648,25 @@ priv fn agreed(a: str, b: str) -> Option<str> {
     if a is "int" | "unsigned int" && b is "int" | "unsigned int" { .Some("int") } else { .None }
 }
 
+/// Notes that the array that parameter `n` points to has an element of `size` bytes, of the C type `kind` if that is known. Integers of 8 bytes
+/// with and without a sign go together as a `long long`.
+priv fn Machine.agree(mut m: Machine, n: u64, size: u8, kind: str) fails { BadImage } {
+    if m.pointees[n - 1].stride != size { fail m.refuse("a pointer to two types") }
+    let was: str = m.pointees[n - 1].element.clone()
+    if was != kind && was is "long long" | "unsigned long long" && kind is "long long" | "unsigned long long" {
+        m.pointees[n - 1].element = "long long"
+        return
+    }
+    let .Some(both) = agreed(was, kind) else { fail m.refuse("a pointer to two types") }
+    m.pointees[n - 1].element = both
+}
+
 /// Notes that parameter `n` points to `size` bytes at `offset`, of the C type `kind` if that is known, and
 /// gives the C of them.
 priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -> str fails { BadImage } {
-    if size != 1 && size != 2 && size != 4 && !(kind is "double" | "long long") { fail m.refuse("a memory access of this size") }
+    if size != 1 && size != 2 && size != 4 && !(kind is "double" | "long long") && !(kind == "" && m.pointees[n - 1].stride == 8) { fail m.refuse("a memory access of this size") }
     // An index can lead to any offset.
-    if m.pointees[n - 1].element != "" && m.pointees[n - 1].element != kind { fail m.refuse("a pointer to two types") }
+    if m.pointees[n - 1].stride != 0 { m.agree(n, size, kind)? }
     let found: bool = false
     for k in 0..m.pointees[n - 1].parts.len() {
         let from: i64 = m.pointees[n - 1].parts[k].offset
@@ -654,29 +688,36 @@ priv fn place_c(n: u64, offset: i64, kind: str) -> str {
     if offset == 0 { "*param_$n" } else { "*($kind*)((char*)param_$n + $offset)" }
 }
 
-/// The C of the `float` or `double`, as `kind` says, that a memory operand names at an index from a pointer parameter, and that
+/// The C of the number of `size` bytes, of the C type `kind` if that is known, that a memory operand names at an index from a pointer parameter, and that
 /// parameter. The index is a number the code did not compute here, times the size of one, and the operand can add a constant to it.
-priv fn Machine.element(mut m: Machine, at: Mem, kind: str) -> Option<(u64, str)> fails { BadImage } {
-    let size: u8 = if kind == "float" { 4 } else { 8 }
+priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<(u64, str)> fails { BadImage } {
     if at.index == NO_REG || at.base == NO_REG || at.segment != 0 || at.base_size == 2 || at.scale != size { return .None }
-    let .Value(base) = m.regs[at.base.to_u64()] else { return .None }
     let index: Held = m.regs[at.index.to_u64()]
+    let n: u64 = m.whole_parameter(m.regs[at.base.to_u64()])
+    if size == 1 {
+        // Without a scale either register can have the pointer. When both can be one, the base is, unless only the other already was.
+        let other: u64 = m.whole_parameter(index)
+        if other != NONE && (n == NONE || (m.pointees[n - 1].parts.len() == 0 && m.pointees[other - 1].parts.len() != 0)) {
+            index = m.regs[at.base.to_u64()]
+            n = other
+        }
+    }
+    if n == NONE { return .None }
     match index {
         .Number(_) => {},
         .Value(k) => if m.exprs[k].level != ATOM { return .None },
         _ => return .None,
     }
-    let n: u64 = NONE
-    for k in 1..m.params.len() + 1 { if m.exprs[base].text == "param_$k" && m.params[k - 1] == "int" { n = k } }
-    if n == NONE { return .None }
-    for part in m.pointees[n - 1].parts { if part.kind != kind { fail m.refuse("a pointer to two types") } }
+    if m.pointees[n - 1].stride == 0 {
+        m.pointees[n - 1].stride = size
+        for k in 0..m.pointees[n - 1].parts.len() { m.agree(n, m.pointees[n - 1].parts[k].size, m.pointees[n - 1].parts[k].kind.clone())? }
+    }
     // The type of the first element is that of all.
     let _ = m.points(n, 0, size, kind)?
-    m.pointees[n - 1].element = kind.clone()
     let offset: i64 = fit(at.disp, 4)
     if offset % size.to_i64() != 0 {
         let moved: str = if offset < 0 { "- ${-offset}" } else { "+ $offset" }
-        return .Some((n, "(($kind*)((char*)param_$n $moved))[${m.c(index, BITS)?}]"))
+        return .Some((n, "((${type_of_part(size, kind)}*)((char*)param_$n $moved))[${m.c(index, BITS)?}]"))
     }
     let sum: Held = m.add(index, .Number(truncated(offset / size.to_i64(), 4)))?
     .Some((n, "param_$n[${m.c(sum, BITS)?}]"))
@@ -684,18 +725,103 @@ priv fn Machine.element(mut m: Machine, at: Mem, kind: str) -> Option<(u64, str)
 
 /// What `element` names now, in a variable, as its index in `exprs`.
 priv fn Machine.load_element(mut m: Machine, at: Mem, kind: str) -> Option<u64> fails { BadImage } {
-    let .Some((n, text)) = m.element(at, kind)? else { return .None }
-    let set: u64 = m.variable(kind)
+    let .Some((n, text)) = m.element(at, at.size, kind)? else { return .None }
+    let set: u64 = m.variable(if kind is "double" | "float" | "long long" { kind } else { "int" })
     m.say(Said { text, set, at: .Some(Access { n, offset: 0, size: at.size, held: .Lost }) })
     m.exprs.push(Expr { text: "var_$set", level: ATOM, single: kind == "float" })
     .Some(m.exprs.len() - 1)
 }
 
-/// Writes the `float` or `double` with the index `value` in `exprs` to what `element` names, if it names one.
+/// Writes the number with the index `value` in `exprs`, which has the C type `kind`, to what `element` names, if it names one.
 priv fn Machine.store_element(mut m: Machine, at: Mem, kind: str, value: u64) -> bool fails { BadImage } {
-    let .Some((n, place)) = m.element(at, kind)? else { return false }
+    let .Some((n, place)) = m.element(at, at.size, kind)? else { return false }
     m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset: 0, size: at.size, held: .Lost }) })
     true
+}
+
+/// The integer of 8 bytes at an index that a memory operand of 4 bytes names half of: the parameter, its index in `places`, and whether that is the
+/// high half. The offset tells, since the elements of such an array start at a multiple of 8.
+priv fn Machine.half_element(mut m: Machine, at: Mem, kind: str) -> Option<(u64, u64, bool)> fails { BadImage } {
+    if at.index == NO_REG || at.scale != 8 || at.size != 4 { return .None }
+    let offset: i64 = fit(at.disp, 4)
+    if offset % 4 != 0 { return .None }
+    let high: bool = offset % 8 != 0
+    let whole: Mem = at
+    if high { whole.disp = offset - 4 }
+    let .Some((n, text)) = m.element(whole, 8, kind)? else { return .None }
+    for k in 0..m.places.len() { if m.places[k] == text { return .Some((n, k, high)) } }
+    m.places.push(text)
+    .Some((n, m.places.len() - 1, high))
+}
+
+/// The variable that has all of the integer at `place` since one of its halves was loaded, when nothing since then can have changed the half
+/// at `offset`, or `NONE`.
+priv fn Machine.still_loaded(m: Machine, place: u64, offset: i64) -> u64 {
+    let k: u64 = m.list.len()
+    while k > 0 {
+        k -= 1
+        let s: view Said = m.said[m.list[k]]
+        if s.not != "" || s.loops != "" { return NONE }
+        let .Some(one) = s.at else { return NONE }
+        if s.set != NONE {
+            if one.array == place { return s.set }
+            continue
+        }
+        // Only a store to the other half, as `add` and `adc` to memory have, keeps this one.
+        if one.array != place || one.offset == offset { return NONE }
+    }
+    NONE
+}
+
+/// The integer of 4 or fewer bytes, of the C type `kind`, that `element` names now, or half of one of 8 bytes. All of that is loaded into one variable,
+/// and `result` refuses it when the code does not load the other half too, or uses one without the other.
+priv fn Machine.load_integer(mut m: Machine, at: Mem, kind: str) -> Option<Held> fails { BadImage } {
+    let .Some((n, place, high)) = m.half_element(at, "long long")? else {
+        let .Some(value) = m.load_element(at, kind)? else { return .None }
+        return .Some(.Value(value))
+    }
+    let set: u64 = m.still_loaded(place, if high { 4 } else { 0 })
+    if set == NONE {
+        set = m.variable("long long")
+        m.unproven.push(set)
+        m.say(Said { text: m.places[place].clone(), set, at: .Some(Access { n, offset: 0, size: 8, held: .Lost, array: place }) })
+        m.exprs.push(Expr { text: "var_$set", level: ATOM })
+        let (first, second): (Held, Held) = m.split(m.exprs.len() - 1, NONE, true)?
+        m.loaded.push(Loaded { set, low: first, high: second, has_low: false, has_high: false })
+    }
+    for k in 0..m.loaded.len() {
+        if m.loaded[k].set != set { continue }
+        if high { m.loaded[k].has_high = true; return .Some(m.loaded[k].high) }
+        m.loaded[k].has_low = true
+        return .Some(m.loaded[k].low)
+    }
+    .None
+}
+
+/// Writes `held` to the integer of 4 or fewer bytes that `element` names, or to half of one of 8 bytes, if it names one. `join_stores` makes one
+/// statement of both halves.
+priv fn Machine.store_integer(mut m: Machine, at: Mem, held: Held) -> bool fails { BadImage } {
+    if m.half_element(at, "")? is .Some((n, place, high)) {
+        // Anything else than a number is refused here.
+        let _ = m.c(held, BITS)?
+        m.say(Said { text: "", at: .Some(Access { n, offset: if high { 4 } else { 0 }, size: 4, held, array: place }) })
+        return true
+    }
+    let cut: Option<str> = if at.size == 4 { m.cut_unsigned(held)? } else { .None }
+    let kind: str = if at.size != 4 { "" } else if cut is .Some(_) { "unsigned int" } else { "int" }
+    let .Some((n, place)) = m.element(at, at.size, kind)? else { return false }
+    let text: str = ""
+    if cut is .Some(whole) { text = whole }
+    // C keeps the low bytes of a value here, as the processor does.
+    else if held is .Number(v) { text = if at.size == 4 { m.c(held, BITS)? } else { "${fit(v.to_i64(), at.size)}" } }
+    else { text = m.c(held, BITS)? }
+    m.say(Said { text: "$place = $text;", at: .Some(Access { n, offset: 0, size: at.size, held: .Lost }) })
+    true
+}
+
+/// Refuses `at` when it is no address on the stack, before what is there is read or written as two halves or as a `float`.
+priv fn Machine.on_stack(mut m: Machine, at: Mem) fails { BadImage } {
+    if m.address(at)? is .Value(_) { fail m.refuse("a value used as a pointer") }
 }
 
 /// The number of a new variable of the C type `kind`.
@@ -750,6 +876,7 @@ priv fn Machine.extended(mut m: Machine, o: Operand, signed: bool) -> Held fails
         }
     }
     let .Mem(at) = o else { fail m.refuse("a register that is not 32 bits") }
+    if at.size == 1 || at.size == 2 { if m.load_integer(at, narrow_type(at.size, signed))? is .Some(held) { return held } }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n == NONE && at.size == 2 {
         if m.address(at)? is .Stack(place) {
@@ -777,6 +904,7 @@ priv fn Machine.read(mut m: Machine, o: Operand) -> Held fails { BadImage } {
         },
         .Imm { value, .. } => .Number(truncated(value, 4)),
         .Mem(at) => {
+            if at.size == 4 { if m.load_integer(at, "int")? is .Some(held) { return held } }
             let (n, offset): (u64, i64) = m.pointer(at)?
             if n != NONE {
                 if at.size != 4 { fail m.refuse("a memory access that is not 4 bytes") }
@@ -802,6 +930,7 @@ priv fn Machine.write(mut m: Machine, o: Operand, held: Held) fails { BadImage }
             m.unclear(num.to_i64())
         },
         .Mem(at) => {
+            if m.store_integer(at, held)? { return }
             let (n, offset): (u64, i64) = m.pointer(at)?
             if n != NONE {
                 let into: Option<Access> = .Some(Access { n, offset, size: at.size, held: if at.size == 4 { held } else { .Lost } })
@@ -926,6 +1055,7 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `double` read through a pointer") }
     if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva, 8)? }
+    m.on_stack(at)?
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
@@ -1471,6 +1601,7 @@ priv fn Machine.pop_real(mut m: Machine, at: Mem) fails { BadImage } {
         let place: str = m.points(n, offset, 8, "double")?
         return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: 8, held: .Lost }) })
     }
+    m.on_stack(at)?
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
@@ -1484,6 +1615,7 @@ priv fn Machine.single_at(mut m: Machine, image: view Image, at: Mem) -> u64 fai
     let (n, _): (u64, i64) = m.pointer(at)?
     if n != NONE { fail m.refuse("a `float` read through a pointer") }
     if slot_x86(image, at) is .Some(rva) { return m.constant(image, rva, 4)? }
+    m.on_stack(at)?
     let held: Held = m.read(.Mem(at))?
     m.single(held, "a load of a `float` that was not stored as one")?
 }
@@ -1511,14 +1643,17 @@ priv fn Machine.pop_single(mut m: Machine, at: Mem) fails { BadImage } {
         let place: str = m.points(n, offset, 4, "float")?
         return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: 4, held: .Lost }) })
     }
+    m.on_stack(at)?
     m.write(.Mem(at), .Single(value))?
 }
 
 /// The signed integer of 8 bytes at `at`: what a parameter points to, or two stack slots, as for an argument of a call. With 0 in
 /// the high one it is an `unsigned int`.
 priv fn Machine.long_at(mut m: Machine, at: Mem) -> Held fails { BadImage } {
+    if m.load_element(at, "long long")? is .Some(value) { return .Value(value) }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE { return m.load(n, offset, 8, "long long")? }
+    m.on_stack(at)?
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
@@ -1578,11 +1713,13 @@ priv fn Machine.pop_whole(mut m: Machine, name: str, at: Mem) fails { BadImage }
     let held: Held = m.value(text, PRODUCT)?
     if at.size == 4 { return m.write(.Mem(at), held)? }
     let .Value(all) = held else { return }
+    if m.store_element(at, kind, all)? { return }
     let (n, offset): (u64, i64) = m.pointer(at)?
     if n != NONE {
         let place: str = m.points(n, offset, at.size, kind)?
         return m.say(Said { text: "$place = ${m.exprs[all].text};", at: .Some(Access { n, offset, size: at.size, held: .Lost }) })
     }
+    m.on_stack(at)?
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
     second.size = 4
@@ -1697,6 +1834,7 @@ priv fn Machine.scalar_step(mut m: Machine, image: view Image, i: Insn) fails { 
         let place: str = m.points(n, offset, if single { 4 } else { 8 }, if single { "float" } else { "double" })?
         return m.say(Said { text: "$place = ${m.exprs[value].text};", at: .Some(Access { n, offset, size: if single { 4 } else { 8 }, held: .Lost }) })
     }
+    m.on_stack(at)?
     if single { return m.write(i.a, .Single(value))? }
     let (first, second): (Mem, Mem) = (at, at)
     first.size = 4
@@ -1938,6 +2076,9 @@ priv fn Machine.forget(mut m: Machine, count: u64) {
     let kept: Vec<u64> = []
     for set in m.unproven { if set <= count { kept.push(set) } }
     m.unproven = move kept
+    let loaded: Vec<Loaded> = []
+    for l in m.loaded { if l.set <= count { loaded.push(l) } }
+    m.loaded = move loaded
     let lent: Vec<(u64, u64, u64)> = []
     for l in m.lent { if l.0 <= count { lent.push(l) } }
     m.lent = move lent
@@ -2072,7 +2213,7 @@ priv fn Machine.replace(mut m: Machine, old: u64, now: Held) fails { BadImage } 
     }
     // A store before the `adc` or `sbb` has it too.
     for k in 0..m.said.len() {
-        if m.said[k].at is .Some(into) { if into.held == .Value(old) { m.said[k].at = .Some(Access { n: into.n, offset: into.offset, size: into.size, held: now }) } }
+        if m.said[k].at is .Some(into) { if into.held == .Value(old) { m.said[k].at = .Some(Access { n: into.n, offset: into.offset, size: into.size, held: now, array: into.array }) } }
     }
 }
 
@@ -2837,6 +2978,7 @@ priv fn is_word(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'A'
 priv fn Machine.pointer_type(m: Machine, k: u64) -> str {
     let to: view Pointee = m.pointees[k]
     // What is right at the address gives the type. Offsets alone do not tell what it points to.
+    if to.stride != 0 { return "${type_of_part(to.stride, to.element)}*" }
     let kind: str = "void"
     for j in 0..to.parts.len() { if to.parts[j].offset == 0 { kind = type_of_part(to.parts[j].size, to.parts[j].kind) } }
     "$kind*"
@@ -3803,6 +3945,9 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
 /// Whether `first` and `second` store the low and the high half of one number of 8 bytes, in this order, in 8 bytes in a row. Two
 /// constants or parameters can also be two numbers, so something else has to say that these are one.
 priv fn Machine.stores_whole(m: Machine, first: Access, second: Access) -> bool {
+    if first.array != second.array { return false }
+    // The size of the elements says it there.
+    if first.array != NONE { return first.size == 4 && second.size == 4 && first.offset == 0 && second.offset == 4 }
     first.n == second.n && first.size == 4 && second.size == 4 && first.offset + 4 == second.offset && m.known_whole(first.held, second.held) && !m.is_unproven(first.held, second.held)
 }
 
@@ -3832,16 +3977,25 @@ priv fn Machine.find_stores(m: Machine, list: [u64], mut pairs: Vec<(u64, u64)>,
 }
 
 /// Makes one store of each two that `find_stores` finds, where nothing else in the function reads or writes only a part of these 8 bytes.
-/// Where numbers with and without a sign go to the same place, it is a `long long`.
+/// Where numbers with and without a sign go to the same place, it is a `long long`. The halves of an element of an array have to be such stores.
 priv fn Machine.join_stores(mut m: Machine) fails { BadImage } {
     let pairs: Vec<(u64, u64)> = []
     let others: Vec<Access> = []
     m.find_stores(m.list, mut pairs, mut others)
     // The statements, the pointer, the offset, and the C of the number and whether it has a sign.
     let stores: Vec<(u64, u64, u64, i64, str, bool)> = []
+    for other in others { if other.array != NONE && other.size == 4 { fail m.refuse("a part of a 64-bit number") } }
     for (low, high) in pairs {
         let .Some(one) = m.said[low].at else { continue }
         let .Some(two) = m.said[high].at else { continue }
+        if one.array != NONE {
+            let .Some((text, _, signed)) = m.joined(one.held, two.held)? else { fail m.refuse("a part of a 64-bit number") }
+            m.agree(one.n, 8, wide_type(signed))?
+            m.said[low].text = "${m.places[one.array]} = $text;"
+            continue
+        }
+        // Integers of 4 bytes stay that when others there are read or written at an index.
+        if m.apart || m.pointees[one.n - 1].stride != 0 { continue }
         let alone: bool = true
         for other in others { if other.n == one.n && other.offset < one.offset + 8 && one.offset < other.offset + other.size.to_i64() { alone = false } }
         for (k, _) in pairs {
@@ -3875,12 +4029,13 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let kind: str = m.returns.clone() ?? ""
     // A `return` without a value says nothing at the end.
     if kind == "" { let _ = m.list.try_pop() }
-    if !m.apart { m.join_stores()? }
+    m.join_stores()?
     let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
     let body: str = m.without_dropped(m.text(m.list, 1, mut used))
     // What is not in the C, such as a variable that nothing reads, does not make a parameter one.
     for n in m.supposed { if !reads(body, "#param_", n) { m.longs.remove(n) } }
     for (set, n, rva) in m.lent { if used[set] && !m.longs.contains(n) { m.longs.insert(n, rva) } }
+    for l in m.loaded { if used[l.set] && !(l.has_low && l.has_high) { fail m.refuse("a part of a 64-bit number") } }
     for set in m.unproven {
         if !used[set] { continue }
         for half in ["(int)var_", "(int)(var_", "(unsigned int)var_"] { if reads(body, half, set) { fail m.refuse("a part of a 64-bit number") } }
@@ -3888,7 +4043,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     // A pointer is only read and written through here, so it is nowhere in the C without its `*`, cast or `[`.
     let numbers: Vec<bool> = Vec.filled(m.params.len() + 1, false)
     let plain: str = body.clone()
-    for n in 1..m.params.len() + 1 { if m.pointees[n - 1].element != "" { plain = std.text.replace(plain, "param_$n[", "[") } }
+    for n in 1..m.params.len() + 1 { if m.pointees[n - 1].stride != 0 { plain = std.text.replace(plain, "param_$n[", "[") } }
     mark(std.text.replace(std.text.replace(std.text.replace(plain, "(char*)param_", ""), "*param_", ""), "#param_", ""), "param_", mut numbers)
     // The second half of a `double` is nowhere in the C, so that is also not the first of another one.
     for n in 1..m.params.len() {
@@ -3945,7 +4100,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], carries: false, rva
+        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
