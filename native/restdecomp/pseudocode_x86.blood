@@ -14,7 +14,7 @@
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
-/// One comparison that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that.
+/// One comparison that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that. A side can be one call whose result it is.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
@@ -6208,8 +6208,47 @@ priv fn is_settled(text: str, kind: str) -> bool {
     !std.text.contains(rest, " ") && !std.text.contains(rest, "(")
 }
 
+/// The call in `line`, after the spaces `pad`, whose result `text` is, as one side of a `? :` of the C type `kind`, or nothing. The variable of the result converts it, so that
+/// has to make no difference: a floating result has the type `kind`, and one of 8 bytes only goes to a variable of 8 bytes or has a cast to 4.
+priv fn Machine.call_side(m: Machine, line: str, pad: str, text: str, kind: str) -> Option<str> {
+    if !line.starts_with(pad) || !line.ends_with(";") { return .None }
+    let at: u64 = std.text.find(line, " = ") ?? return .None
+    if at < pad.len() { return .None }
+    let start: str = line[pad.len()..at].clone()
+    let made: str = line[at + 3..line.len() - 1].clone()
+    for n in 1..m.calls.len() + 1 {
+        let name: str = "call_$n"
+        if !start.ends_with(" $name") { continue }
+        let gives: str = start[..start.len() - name.len() - 1].clone()
+        let real: bool = gives is "float" | "double" | "long double"
+        if text == name {
+            let small: bool = gives is "int" | "unsigned int" | "short" | "unsigned short" | "char" | "signed char" | "unsigned char"
+            let same: bool = gives == kind || (is_long(gives) && is_long(kind)) || (small && kind is "int" | "unsigned int")
+            return if same { .Some(made) } else { .None }
+        }
+        if real || is_long(kind) { return .None }
+        for cast in ["int", "unsigned int", kind.clone()] {
+            if text == "($cast)$name" && (cast != kind || kind is "int" | "unsigned int" || kind.ends_with("*")) { return .Some("($cast)$made") }
+        }
+        return .None
+    }
+    .None
+}
+
+/// The side of an `if` that starts at `lines[k]`, after the spaces `pad`: the variable that it sets, or `NONE`, to what, and the line after it. One call before that is in it when
+/// its result is all that the variable is set to, so it is still made once and only on this side.
+priv fn Machine.side_at(m: Machine, lines: [str], k: u64, pad: str) -> (u64, str, u64) {
+    if k >= lines.len() { return (NONE, "", k) }
+    let (set, text): (u64, str) = set_by(lines[k], pad)
+    if set != NONE || k + 1 >= lines.len() { return (set, text, k + 1) }
+    let (after, result): (u64, str) = set_by(lines[k + 1], pad)
+    if after == NONE { return (NONE, "", k) }
+    let .Some(made) = m.call_side(lines[k], pad, result, m.type_of(after)) else { return (NONE, "", k) }
+    (after, made, k + 2)
+}
+
 /// `body` where an `if` on one comparison whose two sides only set the same variable is a `? :`. Both sides have the type of that, or are integers that C converts to it in either
-/// form. When that is only returned right after it, in a function that returns the type `shown`, the `return` has it and the variable is no longer `used`, unless the variable rounds it. A side with another statement, such as a call, stays in an `if`, and so does one with a `? :`.
+/// form. When that is only returned right after it, in a function that returns the type `shown`, the `return` has it and the variable is no longer `used`, unless the variable rounds it. A side can make one call when it only sets the variable to the result. One with any other statement stays in an `if`, and so does one with a `? :`.
 priv fn Machine.with_choices(m: Machine, body: str, shown: str, mut used: Vec<bool>) -> str {
     let lines: Vec<str> = []
     for line in body.split("\n") { lines.push(line.clone()) }
@@ -6219,23 +6258,28 @@ priv fn Machine.with_choices(m: Machine, body: str, shown: str, mut used: Vec<bo
         let line: str = lines[k].clone()
         k += 1
         let at: u64 = std.text.find(line, "if (") ?? NONE
-        if at == NONE || k + 3 >= lines.len() || !line.ends_with(") {") { out.push(line); continue }
+        if at == NONE || !line.ends_with(") {") { out.push(line); continue }
         let pad: str = line[..at].clone()
-        if std.text.replace(pad, " ", "") != "" || lines[k + 1] != "$pad} else {" || lines[k + 3] != "$pad}" { out.push(line); continue }
+        if std.text.replace(pad, " ", "") != "" { out.push(line); continue }
         let condition: str = line[at + 4..line.len() - 3].clone()
-        let (set, first): (u64, str) = set_by(lines[k], "$pad    ")
-        let (same, second): (u64, str) = set_by(lines[k + 2], "$pad    ")
-        let simple: bool = set != NONE && set == same
+        let (set, first, middle): (u64, str, u64) = m.side_at(lines, k, "$pad    ")
+        if set == NONE || middle >= lines.len() { out.push(line); continue }
+        if lines[middle] != "$pad} else {" { out.push(line); continue }
+        let (same, second, end): (u64, str, u64) = m.side_at(lines, middle + 1, "$pad    ")
+        if same == NONE || end >= lines.len() { out.push(line); continue }
+        if lines[end] != "$pad}" { out.push(line); continue }
+        let simple: bool = set == same
         for text in [condition.clone(), first.clone(), second.clone()] { for sign in [" && ", " || ", " ? "] { if std.text.contains(text, sign) { simple = false } } }
         if simple { simple = m.vars[set - 1] is "int" | "unsigned int" | "*" | "float" | "double" | "long double" || is_long(m.vars[set - 1]) }
         if !simple { out.push(line); continue }
         let kind: str = m.type_of(set)
         let choice: str = "$condition ? ${m.side(first, kind)} : ${m.side(second, kind)}"
-        k += 4
+        let start: u64 = k - 1
+        k = end + 1
         let only: bool = kind == shown && k < lines.len() && is_settled(first, kind) && is_settled(second, kind)
         if only { only = lines[k] == "${pad}return var_$set;" }
         if only {
-            for j in 0..lines.len() { if (j < k - 5 || j > k) && reads(lines[j], "var_", set) { only = false } }
+            for j in 0..lines.len() { if (j < start || j > k) && reads(lines[j], "var_", set) { only = false } }
         }
         if only {
             out.push("${pad}return $choice;")

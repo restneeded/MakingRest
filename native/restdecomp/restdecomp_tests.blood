@@ -6664,7 +6664,7 @@ test "64-bit results of calls that two paths of a 32-bit x86 file leave differen
     let add = "8b442404 8b542408 83c001 83d200 c3"
     // cmp [esp + 4], 0; je else; push [esp + 12]; push [esp + 12]; call 0x1040; add esp, 8; jmp end; else: push [esp + 20]; push [esp + 20]; call 0x1040; add esp, 8; end: ret
     assert image_c_x86(pair_x86("837c240400 7412 ff74240c ff74240c e82c000000 83c408 eb10 ff742414 ff742414 e81a000000 83c408 c3", add))?
-        == "long long Max(int param_1, long long param_2, long long param_3) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        long long call_1 = sub_1040(param_2);\n        var_1 = call_1;\n    } else {\n        long long call_2 = sub_1040(param_3);\n        var_1 = call_2;\n    }\n    return var_1;\n}\n"
+        == "long long Max(int param_1, long long param_2, long long param_3) {\n    return param_1 != 0 ? sub_1040(param_2) : sub_1040(param_3);\n}\n"
     // push [esp + 12]; push [esp + 12]; call 0x1040; add esp, 8; cmp [esp + 4], 0; je end; add eax, [esp + 16]; adc edx, [esp + 20]; end: ret, without an else
     assert image_c_x86(pair_x86("ff74240c ff74240c e833000000 83c408 837c240400 7408 03442410 13542414 c3", add))?
         == "long long Max(int param_1, long long param_2, long long param_3) {\n    long long call_1 = sub_1040(param_2);\n    return param_1 != 0 ? call_1 + param_3 : call_1;\n}\n"
@@ -6672,16 +6672,16 @@ test "64-bit results of calls that two paths of a 32-bit x86 file leave differen
     let mixed: Vec<u8> = import_x86("837c240400 7412 ff74240c ff74240c e82c000000 83c408 eb06 ff1510220010 c3", "KERNEL32.dll", "GetTickCount64")
     put(mut mixed, 0x1040, bytes_of(add))
     assert image_c_x86(mixed)?
-        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1, long long param_2) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        long long call_1 = sub_1040(param_2);\n        var_1 = call_1;\n    } else {\n        unsigned long long call_2 = GetTickCount64();\n        var_1 = call_2;\n    }\n    return var_1;\n}\n"
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1, long long param_2) {\n    return param_1 != 0 ? sub_1040(param_2) : GetTickCount64();\n}\n"
     // cmp [esp + 4], 0; je else; call [0x10002210]; jmp end; else: mov eax, [esp + 8]; mov edx, [esp + 12]; end: ret
     assert import_c_x86("837c240400 7408 ff1510220010 eb08 8b442408 8b54240c c3", "KERNEL32.dll", "GetTickCount64")?
-        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1, long long param_2) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1;\n}\n"
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1, long long param_2) {\n    return param_1 != 0 ? GetTickCount64() : param_2;\n}\n"
     // sub esp, 8; cmp [esp + 12], 0; je else; call [0x10002210]; jmp end; else: call [0x10002210]; add eax, 5; adc edx, 0; end: mov [esp], eax; mov [esp + 4], edx; call [0x10002210]; sub eax, [esp]; sbb edx, [esp + 4]; add esp, 8; ret
     assert import_c_x86("83ec08 837c240c00 7408 ff1510220010 eb0c ff1510220010 83c005 83d200 890424 89542404 ff1510220010 2b0424 1b542404 83c408 c3", "KERNEL32.dll", "GetTickCount64")?
         == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        unsigned long long call_2 = GetTickCount64();\n        var_1 = call_2 + 5;\n    }\n    unsigned long long call_3 = GetTickCount64();\n    return call_3 - var_1;\n}\n"
     // cmp [esp + 4], 0; je else; call [0x10002210]; jmp end; else: call [0x10002210]; end: add eax, [esp + 8]; ret, which only uses the low half
     assert import_c_x86("837c240400 7408 ff1510220010 eb06 ff1510220010 03442408 c3", "KERNEL32.dll", "GetTickCount64")?
-        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        unsigned long long call_2 = GetTickCount64();\n        var_1 = call_2;\n    }\n    return (int)var_1 + param_2;\n}\n"
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2) {\n    unsigned long long var_1;\n\n    var_1 = param_1 != 0 ? GetTickCount64() : GetTickCount64();\n    return (int)var_1 + param_2;\n}\n"
 }
 
 test "a 64-bit result of a call in a loop of a 32-bit x86 file changes one variable" {
@@ -6710,10 +6710,10 @@ test "results of calls with other widths, types or halves on two paths or in a l
     let narrow: Vec<u8> = import_x86("$start eb0c ff742408 e828000000 83c404 c3", "KERNEL32.dll", "GetTickCount64")
     put(mut narrow, 0x1040, bytes_of(square))
     assert image_c_x86(narrow)?
-        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2) {\n    int var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = (int)call_1;\n    } else {\n        int call_2 = sub_1040(param_2);\n        var_1 = call_2;\n    }\n    return var_1;\n}\n"
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2) {\n    return param_1 != 0 ? (int)GetTickCount64() : sub_1040(param_2);\n}\n"
     // else: mov eax, [esp + 8]; mov edx, [esp + 12]; end: imul eax, [esp + 12]; mov edx, eax; ret, which uses a half of the parameters as a number
     assert import_c_x86("837c240400 7408 ff1510220010 eb08 8b442408 8b54240c 0faf44240c 89c2 c3", "KERNEL32.dll", "GetTickCount64")?
-        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = (int)call_1;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1 * param_3;\n}\n"
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    var_1 = param_1 != 0 ? (int)GetTickCount64() : param_2;\n    return var_1 * param_3;\n}\n"
     // push ebx; push esi; push edi; mov ebx, [esp + 16]; xor esi, esi; xor edi, edi; again: call [0x10002210]; add esi, eax; dec ebx; jne again; mov eax, esi; mov edx, edi; pop edi; pop esi; pop ebx; ret, which adds the low half alone
     assert import_c_x86("53 56 57 8b5c2410 31f6 31ff ff1510220010 01c6 4b 75f5 89f0 89fa 5f 5e 5b c3", "KERNEL32.dll", "GetTickCount64")?
         == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1) {\n    int var_1;\n    int var_2;\n\n    var_1 = param_1;\n    var_2 = 0;\n    do {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = var_1 - 1;\n        var_2 = var_2 + (int)call_1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
@@ -7008,7 +7008,7 @@ test "code in a 32-bit x86 file that uses one half of a 64-bit result has that h
     }
     // cmp [esp + 4], 0; je 0x100f; call [0x10002210]; jmp 0x1013; xor eax, eax; xor edx, edx; ret, where the other path also has 8 bytes
     assert import_c_x86("837c240400 7408 ff1510220010 eb04 33c0 33d2 c3", "KERNEL32.dll", "GetTickCount64")?
-        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        var_1 = 0;\n    }\n    return var_1;\n}\n"
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    return param_1 != 0 ? GetTickCount64() : 0;\n}\n"
 }
 
 test "an import in a 32-bit x86 file with 8 bytes in the table that are no 64-bit integer is refused" {
@@ -11703,5 +11703,54 @@ test "an if in a 32-bit x86 file that leaves one of two types or a number that i
             NoFunction { .. } => "",
         }
         assert std.text.contains(refused, r.1)
+    }
+}
+
+test "an if in a 32-bit x86 file that picks the result of an internal call or another integer is a ? : with one call" {
+    // The function at 0x1040: mov eax, [esp + 4]; imul eax, [esp + 4]; ret
+    let square = "8b442404 0faf442404 c3"
+    // cmp [esp + 4], 0; je else; push [esp + 8]; call 0x1040; add esp, 4; jmp end; else: mov eax, [esp + 12]; end:
+    let pick = "837c240400 740e ff742408 e830000000 83c404 eb04 8b44240c"
+    // ret
+    let image = pair_x86("$pick c3", square)
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    assert f.pseudo_c == "int Max(int param_1, int param_2, int param_3) {\n    return param_1 != 0 ? sub_1040(param_2) : param_3;\n}\n"
+    assert f.callees == [0x1040] && f.calls.len() == 1
+    // imul eax, [esp + 4]; ret
+    assert image_c_x86(pair_x86("$pick 0faf442404 c3", square))?
+        == "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    var_1 = param_1 != 0 ? sub_1040(param_2) : param_3;\n    return var_1 * param_1;\n}\n"
+}
+
+test "an if in a 32-bit x86 file that picks the floating result of a callback or another number is a ? : in the variable that rounds it" {
+    // sub esp, 4; cmp [esp + 20], 0; je else; push ecx; fld dword ptr [esp + 16]; fstp dword ptr [esp]; call [esp + 12]; add esp, 4; fstp dword ptr [esp]; jmp end;
+    // else: fld dword ptr [esp + 16]; fstp dword ptr [esp]; end: fld dword ptr [esp]; add esp, 4; ret
+    assert c_x86("83ec04 837c241400 7414 51 d9442410 d91c24 ff54240c 83c404 d91c24 eb07 d9442410 d91c24 d90424 83c404 c3")?
+        == "float Max(float (*param_1)(float), float param_2, float param_3, int param_4) {\n    float var_1;\n\n    var_1 = param_4 != 0 ? param_1(param_2) : param_3;\n    return var_1;\n}\n"
+}
+
+test "an if in a 32-bit x86 file with a call on one side that leaves another stack or type is refused" {
+    let square = "8b442404 0faf442404 c3"
+    // fld dword ptr [esp + 4]; ret
+    let single = "d9442404 c3"
+    // cmp [esp + 4], 0; je else; push [esp + 8]; call 0x1040
+    let call = "837c240400 740e ff742408 e830000000"
+    let rows: [(str, str, str); 4] = [
+        // add esp, 8, or three nop; jmp end; else: mov eax, [esp + 12]; end: ret
+        ("$call 83c408 eb04 8b44240c c3", square.clone(), "a branch that changes the stack pointer"),
+        ("$call 909090 eb04 8b44240c c3", square.clone(), "a branch that changes the stack pointer"),
+        // add esp, 4; jmp end; else: mov eax, [esp + 12]; end: ret, where the call leaves a float
+        ("$call 83c404 eb04 8b44240c c3", single.clone(), "a branch that changes the x87 stack"),
+        // The same with else: fld qword ptr [esp + 12]
+        ("$call 83c404 eb04 dd44240c c3", single.clone(), "a branch that leaves one of two types on the x87 stack"),
+    ]
+    for r in rows {
+        let refused: str = ""
+        let _ = image_c_x86(pair_x86(r.0, r.1)) catch {
+            BadImage { reason } => { refused = reason; "" },
+            NoFunction { .. } => "",
+        }
+        assert std.text.contains(refused, r.2)
     }
 }

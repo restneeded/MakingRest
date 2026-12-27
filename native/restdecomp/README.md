@@ -322,8 +322,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `return param_1 > 5 ? param_2 : param_3` or `var_1 = param_1 > 5 ? param_2 : param_3`. So is one that picks one of
   two pointer parameters that were both read or written through before and have the same type. A `float` or `double` that a
   side computes stays in a variable, which rounds it. Two sides that leave different types in `ST(0)`, or a number there that
-  x87 did not round yet, are refused. It stays an `if`
-  when a side does anything else, such as a call or a store, when a side has a `? :` itself, or when the condition
+  x87 did not round yet, are refused. A side can also be one call whose result is all that it picks, as in
+  `return param_1 != 0 ? sub_1040(param_2) : param_3`. It stays an `if`
+  when a side does anything else, such as a store, a second call or a sum with the result, when a side has a `? :` itself, or when the condition
   has `&&` or `||`. A loop is a `while` or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
   only way out and one place goes back. One with any other `break`, a `continue` or a `return` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
