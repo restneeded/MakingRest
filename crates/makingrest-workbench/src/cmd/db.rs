@@ -5,7 +5,8 @@ use clap::Subcommand;
 use makingrest_bindb::carry_from_signatures;
 use makingrest_static::PeFile;
 use makingrest_wbcore::TypedFailure;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -26,6 +27,13 @@ pub enum DbCmd {
         kind: Option<String>,
         #[arg(long, default_value = "")]
         query: String,
+        /// Several searches at once, answered in order: a JSON array such as
+        /// `[{"kind": "field", "query": "health"}, {"query": "ammo"}]`.
+        #[arg(long, value_name = "JSON", conflicts_with_all = ["kind", "query"])]
+        batch: Option<String>,
+        /// The same array read from a file, for shells that change quotes in arguments.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["kind", "query", "batch"])]
+        batch_file: Option<PathBuf>,
     },
     /// Show every revision and source of a fact.
     Explain { fact_id: i64 },
@@ -61,6 +69,55 @@ pub enum DbCmd {
     },
 }
 
+/// One search of a `db find` batch. A field left out means what it does for a single find.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindQuery {
+    kind: Option<String>,
+    #[serde(default)]
+    query: String,
+}
+
+fn parse_batch(text: &str) -> Result<Vec<FindQuery>, TypedFailure> {
+    let invalid = |message: String| {
+        TypedFailure::invalid_argument(
+            message,
+            "pass a JSON array like [{\"kind\": \"field\", \"query\": \"health\"}]; use --batch-file if the shell changes the quotes",
+        )
+    };
+    // Windows PowerShell starts its UTF-8 files with a byte order mark.
+    let text = text.trim_start_matches('\u{feff}');
+    // Objects first: serde would also take an array for a struct.
+    let entries: Vec<Map<String, Value>> = serde_json::from_str(text)
+        .map_err(|e| invalid(format!("the batch is not a JSON array of objects: {e}")))?;
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(at, entry)| {
+            serde_json::from_value(Value::Object(entry))
+                .map_err(|e| invalid(format!("batch entry {at} is not a search: {e}")))
+        })
+        .collect()
+}
+
+/// Checks the whole batch before opening the DB, and prints nothing unless every search ran.
+fn find_batch(text: &str) -> Result<ExitCode, TypedFailure> {
+    let queries = parse_batch(text)?;
+    let db = common::open_db()?;
+    let mut results = Vec::with_capacity(queries.len());
+    for FindQuery { kind, query } in queries {
+        let facts = db.find(kind.as_deref(), &query)?;
+        results.push(json!({
+            "kind": kind,
+            "query": query,
+            "count": facts.len(),
+            "facts": facts,
+        }));
+    }
+    common::print_json(&json!({"ok": true, "results": results}))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
     match cmd {
         DbCmd::Brief {
@@ -81,7 +138,25 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
             print!("{text}");
             Ok(ExitCode::SUCCESS)
         }
-        DbCmd::Find { kind, query } => {
+        DbCmd::Find {
+            kind,
+            query,
+            batch,
+            batch_file,
+        } => {
+            let batch = match batch_file {
+                Some(file) => Some(std::fs::read_to_string(&file).map_err(|e| {
+                    TypedFailure::new(
+                        "FileReadFailed",
+                        format!("could not read {}: {e}", file.display()),
+                        "pass a UTF-8 file with a JSON array of searches",
+                    )
+                })?),
+                None => batch,
+            };
+            if let Some(text) = batch {
+                return find_batch(&text);
+            }
             let db = common::open_db()?;
             let facts = db.find(kind.as_deref(), &query)?;
             common::print_json(&json!({"ok": true, "count": facts.len(), "facts": facts}))?;

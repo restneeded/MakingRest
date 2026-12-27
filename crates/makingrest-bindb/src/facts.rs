@@ -3,7 +3,7 @@
 use crate::schema;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Source, TypedFailure};
-use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
+use rusqlite::{Connection, Row, ToSql, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -226,6 +226,34 @@ pub fn upsert_binary(conn: &Connection, row: &BinaryRow) -> Result<(), TypedFail
 /// Records a fact: creates a new revision and source; never overwrites or deletes old
 /// revisions. Two tools writing the same fact produce two revisions and two sources.
 pub fn record_fact(conn: &mut Connection, write: &FactWrite) -> Result<FactRecord, TypedFailure> {
+    require_source(write)?;
+    let tx = conn.transaction().map_err(db_err("begin"))?;
+    let fact_id = insert_fact(&tx, write)?;
+    tx.commit().map_err(db_err("commit"))?;
+    written_fact(conn, fact_id)
+}
+
+/// Records every fact in one transaction, or none of them when any write fails. Each one is
+/// stored, and returned, as `record_fact` would have done in the same order.
+pub fn record_facts(
+    conn: &mut Connection,
+    writes: &[FactWrite],
+) -> Result<Vec<FactRecord>, TypedFailure> {
+    for write in writes {
+        require_source(write)?;
+    }
+    // Dropping the transaction before the commit rolls it back.
+    let tx = conn.transaction().map_err(db_err("begin"))?;
+    let mut facts = Vec::with_capacity(writes.len());
+    for write in writes {
+        let fact_id = insert_fact(&tx, write)?;
+        facts.push(written_fact(&tx, fact_id)?);
+    }
+    tx.commit().map_err(db_err("commit"))?;
+    Ok(facts)
+}
+
+fn require_source(write: &FactWrite) -> Result<(), TypedFailure> {
     if write.source.tool.trim().is_empty() {
         return Err(TypedFailure::new(
             "FactSourceRequired",
@@ -233,10 +261,16 @@ pub fn record_fact(conn: &mut Connection, write: &FactWrite) -> Result<FactRecor
             "pass a source with the writing tool's name and version",
         ));
     }
+    Ok(())
+}
+
+/// Adds the revision and source of one fact and returns the fact's id. The caller holds the
+/// transaction. The first statement is a write, so that the transaction waits for the lock:
+/// SQLite does not wait when one that has already read starts to write.
+fn insert_fact(tx: &Transaction<'_>, write: &FactWrite) -> Result<i64, TypedFailure> {
     let now = makingrest_wbcore::error::now_ms();
-    let tx = conn.transaction().map_err(db_err("begin"))?;
     upsert_binary(
-        &tx,
+        tx,
         &BinaryRow {
             binary_id: write.binary_id.clone(),
             path: String::new(),
@@ -324,7 +358,10 @@ pub fn record_fact(conn: &mut Connection, write: &FactWrite) -> Result<FactRecor
         params![now as i64, fact_id],
     )
     .map_err(db_err("touch fact"))?;
-    tx.commit().map_err(db_err("commit"))?;
+    Ok(fact_id)
+}
+
+fn written_fact(conn: &Connection, fact_id: i64) -> Result<FactRecord, TypedFailure> {
     fact_by_id(conn, fact_id)?.ok_or_else(|| {
         TypedFailure::new(
             "DbError",

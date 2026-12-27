@@ -626,6 +626,127 @@ fn session_memory_commands_work_against_the_fixture_target() {
 
 #[test]
 #[cfg(windows)]
+fn one_batch_read_reports_each_entry_like_a_single_read() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let health_rva = fixture.rva("HEALTH_RVA");
+    let speed_address = format!(
+        "0x{:x}",
+        fixture.values["BASE"] + fixture.values["SPEED_RVA"]
+    );
+    let session = env.ok_json(&["session", "init", "--pid", &pid]);
+
+    let health = format!("u32:{module}+{health_rva}");
+    let speed = format!("f32:{speed_address}");
+    let bytes = format!("bytes:{module}+{health_rva}:2");
+    let batch = [
+        "mem",
+        "read",
+        "--session",
+        "--entry",
+        &health,
+        "--entry",
+        "nope:0x10",
+        "--entry",
+        &speed,
+        "--entry",
+        "u32:no-such.dll+0x0",
+        "--entry",
+        "u32:0x10",
+        "--entry",
+        &bytes,
+    ];
+    let report = env.ok_json(&batch);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["pid"], fixture.pid());
+    assert_eq!(report["count"], 6);
+    assert_eq!(report["read"], 3);
+    assert_eq!(report["failed"], 3);
+    let entries = report["entries"].as_array().unwrap();
+    let codes: Vec<_> = entries.iter().map(|e| e["code"].as_str()).collect();
+    assert_eq!(
+        codes,
+        [
+            None,
+            Some("InvalidArgument"),
+            None,
+            Some("ModuleNotFound"),
+            Some("ReadFailed"),
+            None
+        ]
+    );
+    assert_eq!(entries[2]["value"], 12.5);
+    assert_eq!(entries[5]["raw_hex"], "6400");
+
+    // The same fields a single read has, apart from those the batch has once.
+    let single = env.ok_json(&[
+        "mem",
+        "read",
+        "--session",
+        "--module",
+        module,
+        "--rva",
+        &health_rva,
+    ]);
+    let keys: Vec<&str> = single
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "address",
+            "address_ref",
+            "binary_sha256",
+            "bytes",
+            "display",
+            "fact_id",
+            "module",
+            "ok",
+            "pid",
+            "raw_hex",
+            "region",
+            "root",
+            "source",
+            "type",
+            "value"
+        ]
+    );
+    for key in keys {
+        match key {
+            "pid" | "root" => assert_eq!(report[key], single[key], "{key}"),
+            "source" => assert_eq!(report[key]["tool"], single[key]["tool"]),
+            "fact_id" => assert!(entries[0][key].is_i64() && single[key].is_i64()),
+            _ => assert_eq!(entries[0][key], single[key], "{key}"),
+        }
+    }
+    assert_eq!(single["value"], 100);
+    assert_eq!(single["binary_sha256"], session["binary"]["sha256"]);
+
+    // An updated module stops the reads relative to it, as it does for a single read.
+    let path = env.workbench.join("session.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stored["binary"]["sha256"] = "00".repeat(32).into();
+    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let report = env.ok_json(&batch);
+    assert_eq!(report["entries"][0]["code"], "BinaryChanged");
+    assert_eq!(report["entries"][5]["code"], "BinaryChanged");
+    assert_eq!(report["entries"][2]["value"], 12.5);
+
+    // Nothing could be read.
+    let (exit, stdout, _) = env.run(&["mem", "read", "--pid", &pid, "--entry", "u32:0x10"]);
+    assert_eq!(exit, 1, "{stdout}");
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["code"], "BatchReadFailed");
+    assert_eq!(failure["entries"][0]["code"], "ReadFailed");
+}
+
+#[test]
+#[cfg(windows)]
 fn snapshot_comparisons_say_whether_they_are_of_one_launch() {
     let env = Env::new();
     let fixture = Fixture::start();
@@ -1445,6 +1566,153 @@ fn an_unreal_struct_is_read_with_its_bases_enums_arrays_and_members() {
     assert_eq!(shown["enums"].as_array().unwrap().len(), 3);
 }
 
+fn record_find_facts(env: &Env) {
+    let mut db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
+    let id = "1".repeat(64);
+    db.upsert_binary(&makingrest_bindb::BinaryRow {
+        binary_id: id.clone(),
+        path: String::new(),
+        size: 0,
+        arch: None,
+        image_base: None,
+        pe_timestamp: None,
+        engine: None,
+        anti_cheat: None,
+        first_seen: 0,
+        updated_at: 0,
+    })
+    .unwrap();
+    for (kind, key) in [
+        ("field", "Player::health"),
+        ("field", "Player::max_health"),
+        ("field", "Weapon::ammo"),
+        ("address", "health"),
+    ] {
+        db.record_fact(&makingrest_bindb::FactWrite {
+            binary_id: id.clone(),
+            kind: kind.into(),
+            key: key.into(),
+            value: serde_json::json!({"offset": 16}),
+            status: makingrest_wbcore::FactStatus::Observed,
+            confidence: makingrest_wbcore::Confidence::High,
+            source: makingrest_wbcore::Source::helper(None),
+            evidence: None,
+            carried_from: None,
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn db_find_batch_answers_each_query_in_order_like_a_single_find() {
+    let env = Env::new();
+    record_find_facts(&env);
+    // Different kinds, a repeated entry, no match, an empty query, and no fields at all.
+    let batch = r#"[
+        {"kind": "field", "query": "HEALTH"},
+        {"kind": "address", "query": "health"},
+        {"query": "no-such-fact"},
+        {"kind": "field", "query": "HEALTH"},
+        {"kind": "field", "query": ""},
+        {"kind": null, "query": "ammo"},
+        {}
+    ]"#;
+    let singles: [(&[&str], Option<&str>, &str, usize); 7] = [
+        (
+            &["--kind", "field", "--query", "HEALTH"],
+            Some("field"),
+            "HEALTH",
+            2,
+        ),
+        (
+            &["--kind", "address", "--query", "health"],
+            Some("address"),
+            "health",
+            1,
+        ),
+        (&["--query", "no-such-fact"], None, "no-such-fact", 0),
+        (
+            &["--kind", "field", "--query", "HEALTH"],
+            Some("field"),
+            "HEALTH",
+            2,
+        ),
+        (&["--kind", "field"], Some("field"), "", 3),
+        (&["--query", "ammo"], None, "ammo", 1),
+        (&[], None, "", 4),
+    ];
+    let found = env.ok_json(&["db", "find", "--batch", batch]);
+    assert_eq!(found["ok"], true);
+    let results = found["results"].as_array().unwrap();
+    assert_eq!(results.len(), singles.len());
+    for (result, (args, kind, query, count)) in results.iter().zip(singles) {
+        let single = env.ok_json(&[&["db", "find"], args].concat());
+        assert_eq!(result["kind"], serde_json::json!(kind));
+        assert_eq!(result["query"], query);
+        assert_eq!(result["count"], count, "{args:?}");
+        assert_eq!(result["count"], single["count"], "{args:?}");
+        assert_eq!(result["facts"], single["facts"], "{args:?}");
+    }
+
+    // The same batch from a file, with the mark Windows PowerShell puts before UTF-8.
+    let file = env.dir.path().join("batch.json");
+    std::fs::write(&file, format!("\u{feff}{batch}")).unwrap();
+    let from_file = env.ok_json(&["db", "find", "--batch-file", file.to_str().unwrap()]);
+    assert_eq!(from_file, found);
+
+    let none = env.ok_json(&["db", "find", "--batch", "[]"]);
+    assert_eq!(none["results"], serde_json::json!([]));
+}
+
+#[test]
+fn a_malformed_db_find_batch_fails_whole_without_opening_the_db() {
+    let env = Env::new();
+    let fails = |args: &[&str], exit: i32, code: &str| {
+        let (got, stdout, _) = env.run(&[&["db", "find"], args].concat());
+        assert_eq!(got, exit, "{args:?}: {stdout}");
+        let failure: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(failure["code"], code, "{args:?}: {stdout}");
+        assert!(failure.get("results").is_none(), "{args:?}: {stdout}");
+        // Opening the DB creates its file.
+        assert!(!env.db.exists(), "{args:?} opened the DB");
+        failure["message"].as_str().unwrap().to_string()
+    };
+    for batch in [
+        "",
+        "[",
+        "null",
+        r#"{"query": "health"}"#,
+        r#"["health"]"#,
+        r#"[["field", "health"]]"#,
+        r#"[{"query": "health"}] x"#,
+    ] {
+        fails(&["--batch", batch], 1, "InvalidArgument");
+    }
+    // A valid entry before the bad one does not run either.
+    for bad in [
+        r#"{"query": 1}"#,
+        r#"{"query": null}"#,
+        r#"{"kind": ["field"]}"#,
+        r#"{"querry": "health"}"#,
+    ] {
+        let batch = format!(r#"[{{"query": "health"}}, {bad}]"#);
+        let message = fails(&["--batch", &batch], 1, "InvalidArgument");
+        assert!(message.contains("batch entry 1"), "{message}");
+    }
+
+    let gone = env.dir.path().join("gone.json");
+    let gone = gone.to_str().unwrap();
+    fails(&["--batch-file", gone], 1, "FileReadFailed");
+    for mixed in [
+        &["--batch", "[]", "--kind", "field"][..],
+        &["--batch", "[]", "--query", ""],
+        &["--batch-file", gone, "--query", "x"],
+        &["--batch-file", gone, "--batch", "[]"],
+    ] {
+        fails(mixed, 2, "InvalidArgument");
+    }
+}
+
 /// A 64-bit image whose only section is executable and holds `code` at RVA 0x1000.
 fn image_with_code(code: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0u8; 0x400];
@@ -1512,6 +1780,262 @@ fn init_binary(env: &Env, path: &str) -> String {
 fn signature_of(env: &Env, id: &str, name: &str) -> Option<makingrest_bindb::FactRecord> {
     let db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
     db.find_fact(id, "signature", name).unwrap()
+}
+
+#[test]
+fn sig_make_batch_stores_every_entry_like_a_single_make() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    std::fs::write(&game, image_with_pattern(&SIGNED_CODE, &[0x20, 0x80])).unwrap();
+    let game = game.to_str().unwrap();
+    let make =
+        |args: &[&str]| env.ok_json(&[&["static", "sig", "make", "--binary", game], args].concat());
+    // A hex RVA, a number, and no name.
+    let batch = r#"[
+        {"at": "0x1020", "len": 8, "name": "first"},
+        {"at": 4224, "len": 7, "name": "second"},
+        {"at": "0x1024", "len": 4}
+    ]"#;
+    let made = make(&["--batch", batch]);
+    assert_eq!(made["count"], 3);
+    let id = made["binary_id"].as_str().unwrap();
+    let results = made["results"].as_array().unwrap();
+    let singles: [(&str, &[&str]); 3] = [
+        (
+            "first",
+            &["--at", "0x1020", "--len", "8", "--name", "first"],
+        ),
+        (
+            "second",
+            &["--at", "0x1080", "--len", "7", "--name", "second"],
+        ),
+        ("game.exe@0x1024", &["--at", "0x1024", "--len", "4"]),
+    ];
+    assert_eq!(results.len(), singles.len());
+    for (result, (name, args)) in results.iter().zip(singles) {
+        assert_eq!(result["name"], name);
+        let stored = signature_of(&env, id, name).unwrap();
+        assert_eq!(stored.revision, 1);
+        let single = make(args);
+        for (key, value) in result.as_object().unwrap() {
+            assert_eq!(value, &single[key], "{name}: {key}");
+        }
+        assert_eq!(single["binary_id"], id);
+        assert_eq!(single["module_hint"], made["module_hint"]);
+        let again = signature_of(&env, id, name).unwrap();
+        assert_eq!(again.revision, 2);
+        assert_eq!(again.value, stored.value);
+    }
+
+    // The same batch from a file, with the mark Windows PowerShell puts before UTF-8.
+    let file = env.dir.path().join("batch.json");
+    std::fs::write(&file, format!("\u{feff}{batch}")).unwrap();
+    let from_file = make(&["--no-wildcard", "--batch-file", file.to_str().unwrap()]);
+    assert_eq!(from_file["results"][0]["mask"], "ff".repeat(8));
+    assert_eq!(signature_of(&env, id, "first").unwrap().revision, 3);
+}
+
+#[test]
+fn an_invalid_sig_make_batch_stores_nothing() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    std::fs::write(&game, image_with_pattern(&SIGNED_CODE, &[0x20])).unwrap();
+    let game = game.to_str().unwrap();
+    let fails = |args: &[&str], exit: i32, code: &str| {
+        let (got, stdout, _) =
+            env.run(&[&["static", "sig", "make", "--binary", game], args].concat());
+        assert_eq!(got, exit, "{args:?}: {stdout}");
+        let failure: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(failure["code"], code, "{args:?}: {stdout}");
+        // Opening the DB creates its file.
+        assert!(!env.db.exists(), "{args:?} opened the DB");
+        failure["message"].as_str().unwrap().to_string()
+    };
+
+    // A valid entry on either side of the bad ranges, which are all named.
+    let message = fails(
+        &[
+            "--batch",
+            r#"[
+                {"at": "0x1020", "len": 8, "name": "good"},
+                {"at": "0x9000", "len": 8, "name": "far"},
+                {"at": "0x11fc", "len": 8, "name": "long"},
+                {"at": "0x1028", "len": 8, "name": "also_good"}
+            ]"#,
+        ],
+        1,
+        "RvaNotInFile",
+    );
+    assert!(message.contains("entry 1 (`far`)"), "{message}");
+    assert!(message.contains("entry 2 (`long`)"), "{message}");
+    assert!(!message.contains("good"), "{message}");
+
+    // The second is a duplicate of the first entry's default name.
+    for (bad, name) in [
+        (r#"{"at": "0x1028", "len": 8, "name": "a"}"#, "a"),
+        (r#"{"at": "0x1020", "len": 4}"#, "game.exe@0x1020"),
+    ] {
+        let batch = format!(r#"[{{"at": "0x1020", "len": 8, "name": "{name}"}}, {bad}]"#);
+        let message = fails(&["--batch", &batch], 1, "InvalidArgument");
+        assert!(message.contains("batch entry 1"), "{message}");
+        assert!(
+            message.contains(&format!("`{name}` is already")),
+            "{message}"
+        );
+    }
+    for bad in [
+        r#"{"at": "0x1028", "len": 0, "name": "b"}"#,
+        r#"{"at": "0x1028", "len": -1, "name": "b"}"#,
+        r#"{"at": "xyz", "len": 8, "name": "b"}"#,
+        r#"{"at": -1, "len": 8, "name": "b"}"#,
+        r#"{"at": "0x1028", "len": 8, "name": " "}"#,
+        r#"{"at": "0x1028", "name": "b"}"#,
+        r#"{"at": "0x1028", "len": 8, "nmae": "b"}"#,
+    ] {
+        let batch = format!(r#"[{{"at": "0x1020", "len": 8, "name": "a"}}, {bad}]"#);
+        let message = fails(&["--batch", &batch], 1, "InvalidArgument");
+        assert!(message.contains("batch entry 1"), "{message}");
+    }
+    for batch in ["", "[]", "{}", r#"[["0x1020", 8, "a"]]"#] {
+        fails(&["--batch", batch], 1, "InvalidArgument");
+    }
+    let gone = env.dir.path().join("gone.json");
+    fails(
+        &["--batch-file", gone.to_str().unwrap()],
+        1,
+        "FileReadFailed",
+    );
+    for usage in [
+        &["--batch", "[]", "--at", "0x1020"][..],
+        &["--batch", "[]", "--len", "8"],
+        &["--batch", "[]", "--name", "a"],
+        &["--batch", "[]", "--batch-file", "x"],
+        &["--at", "0x1020"],
+        &["--len", "8"],
+    ] {
+        fails(usage, 2, "InvalidArgument");
+    }
+}
+
+/// Stores a signature without a file to make it from.
+fn store_signature(env: &Env, id: &str, name: &str, bytes: &str, module: &str) {
+    let mut db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
+    db.record_fact(&makingrest_bindb::FactWrite {
+        binary_id: id.into(),
+        kind: "signature".into(),
+        key: name.into(),
+        value: serde_json::json!({
+            "bytes": bytes,
+            "mask": "ff".repeat(bytes.len() / 2),
+            "module_hint": module,
+        }),
+        status: makingrest_wbcore::FactStatus::Observed,
+        confidence: makingrest_wbcore::Confidence::High,
+        source: makingrest_wbcore::Source::helper(None),
+        evidence: None,
+        carried_from: None,
+    })
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn sig_find_batch_reports_found_and_missing_names_of_a_live_module() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let exe = fixture.path.to_str().unwrap();
+    let pid = fixture.pid().to_string();
+    let batch = serde_json::json!([
+        {"at": fixture.rva("DATA_RVA"), "len": 12, "name": "data"},
+        {"at": fixture.rva("WRITER_RVA"), "len": 32, "name": "writer"},
+    ])
+    .to_string();
+    let made = env.ok_json(&["static", "sig", "make", "--binary", exe, "--batch", &batch]);
+    let id = made["binary_id"].as_str().unwrap();
+    let module = made["module_hint"].as_str().unwrap();
+    let absent = "9d3c71e25ab8460ff1e87b0592c4d63a";
+    store_signature(&env, id, "absent", absent, module);
+
+    let find = ["static", "sig", "find", "--pid", &pid, "--binary", id];
+    let names = r#"["writer", "absent", "never_stored", "data"]"#;
+    let found = env.ok_json(&[&find[..], &["--batch", names]].concat());
+    assert_eq!(found["ok"], true);
+    assert_eq!(found["count"], 4);
+    assert_eq!(found["found"], 2);
+    assert_eq!(found["failed"], 2);
+    let results = found["results"].as_array().unwrap();
+    for (result, name) in results
+        .iter()
+        .zip(["writer", "absent", "never_stored", "data"])
+    {
+        assert_eq!(result["name"], name);
+        // Each says what a single find of the name says.
+        let (code, stdout, _) = env.run(&[&find[..], &["--name", name]].concat());
+        let single: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(result["ok"], code == 0, "{name}: {stdout}");
+        for (key, value) in result.as_object().unwrap() {
+            if code == 0 || !["name", "pattern"].contains(&key.as_str()) {
+                assert_eq!(value, &single[key], "{name}: {key}");
+            }
+        }
+        if code == 0 {
+            assert_eq!(found["module"], single["module"]);
+        }
+    }
+    assert_eq!(results[0]["rva"], fixture.rva("WRITER_RVA"));
+    assert_eq!(results[3]["rva"], fixture.rva("DATA_RVA"));
+    assert_eq!(results[1]["code"], "SignatureNotFound");
+    assert_eq!(results[2]["code"], "SignatureNotFound");
+
+    let (code, stdout, _) = env.run(&[&find[..], &["--batch", r#"["absent"]"#]].concat());
+    assert_eq!(code, 1, "{stdout}");
+    let none: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(none["code"], "BatchFindFailed");
+    assert_eq!(none["results"][0]["code"], "SignatureNotFound");
+}
+
+#[test]
+fn a_sig_find_batch_that_cannot_run_never_opens_the_target() {
+    let env = Env::new();
+    let id = "1".repeat(64);
+    store_signature(&env, &id, "a", "0102", "game.exe");
+    store_signature(&env, &id, "b", "0304", "engine.dll");
+    // No pid is given, so opening the target would fail for that instead.
+    let fails = |args: &[&str], exit: i32, code: &str| {
+        let (got, stdout, _) = env.run(&[&["static", "sig", "find"], args].concat());
+        assert_eq!(got, exit, "{args:?}: {stdout}");
+        let failure: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(failure["code"], code, "{args:?}: {stdout}");
+        failure
+    };
+    let mixed = fails(
+        &["--binary", &id, "--batch", r#"["a", "b"]"#],
+        1,
+        "InvalidArgument",
+    );
+    let message = mixed["message"].as_str().unwrap();
+    assert!(message.contains("game.exe, engine.dll"), "{message}");
+
+    let unstored = fails(
+        &["--binary", &id, "--batch", r#"["x", "y"]"#],
+        1,
+        "BatchFindFailed",
+    );
+    assert_eq!(unstored["failed"], 2);
+    assert_eq!(unstored["results"][1]["name"], "y");
+    assert_eq!(unstored["results"][1]["code"], "SignatureNotFound");
+
+    fails(&["--batch", r#"["a"]"#], 1, "SessionMissing");
+    for batch in ["", "[]", r#"[1]"#, r#""a""#] {
+        fails(&["--binary", &id, "--batch", batch], 1, "InvalidArgument");
+    }
+    for usage in [["--name", "a"], ["--pattern", "01"], ["--batch-file", "x"]] {
+        fails(
+            &[&["--batch", r#"["a"]"#], &usage[..]].concat(),
+            2,
+            "InvalidArgument",
+        );
+    }
 }
 
 #[test]

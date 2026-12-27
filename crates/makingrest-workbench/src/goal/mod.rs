@@ -1,5 +1,6 @@
 //! Goal-to-field: rank candidate fields from the binary DB and bind a field + address.
 
+pub mod bind;
 pub mod diff;
 pub mod plan;
 pub mod rank;
@@ -7,10 +8,8 @@ pub mod rank;
 use crate::common;
 use clap::{Args, Subcommand};
 use makingrest_access::{DiffFilter, Snapshot};
-use makingrest_bindb::FactWrite;
 use makingrest_wbcore::address::AddressRef;
-use makingrest_wbcore::source::Provenance;
-use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure};
+use makingrest_wbcore::{FactStatus, TypedFailure};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
@@ -42,20 +41,7 @@ pub enum GoalCmd {
         module: Option<String>,
     },
     /// Bind a class/field to an address with snapshot/read evidence.
-    Bind {
-        #[arg(long = "struct")]
-        struct_name: String,
-        #[arg(long)]
-        field: String,
-        #[arg(long)]
-        address: String,
-        #[arg(long)]
-        evidence: String,
-        #[arg(long)]
-        binary: Option<String>,
-        #[arg(long)]
-        confirm: bool,
-    },
+    Bind(bind::BindArgs),
 }
 
 pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
@@ -158,85 +144,6 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
             }))?;
             Ok(ExitCode::SUCCESS)
         }
-        GoalCmd::Bind {
-            struct_name,
-            field,
-            address,
-            evidence,
-            binary,
-            confirm,
-        } => {
-            let binary_id =
-                common::binary_arg(binary.as_deref(), session.as_ref())?.ok_or_else(|| {
-                    TypedFailure::new(
-                        "SessionMissing",
-                        "no target binary is selected for the binding",
-                        "pass --binary <hash|path> or run `session init` first",
-                    )
-                })?;
-            let address_ref = AddressRef::parse_loose(&address, None).map_err(|e| {
-                TypedFailure::invalid_argument(e, "write the address as module+0xRVA or 0xADDRESS")
-            })?;
-            let evidence_items: Vec<String> = evidence
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if evidence_items.is_empty() {
-                return Err(TypedFailure::invalid_argument(
-                    "evidence is empty",
-                    "pass --evidence before,after (snapshot tags or read ids)",
-                ));
-            }
-            let db = common::open_db()?;
-            let key = format!("{struct_name}::{field}");
-            let field_fact = db.find_fact(&binary_id, "field", &key)?;
-            let offset = field_fact
-                .as_ref()
-                .and_then(|f| f.value.get("offset").cloned());
-            let ty = field_fact.as_ref().and_then(|f| f.value.get("ty").cloned());
-            let confirmed = confirm || evidence_items.len() >= 2;
-            let status = if confirmed {
-                FactStatus::Confirmed
-            } else {
-                FactStatus::Observed
-            };
-            let confidence = if confirmed {
-                Confidence::High
-            } else {
-                Confidence::Medium
-            };
-            let value = json!({
-                "struct": struct_name,
-                "field": field,
-                "address": address_ref,
-                "offset": offset,
-                "ty": ty,
-                "evidence": evidence_items,
-            });
-            let mut db = db;
-            let fact = db.record_fact(&FactWrite {
-                binary_id: binary_id.clone(),
-                kind: "binding".into(),
-                key,
-                value,
-                status,
-                confidence,
-                source: Source::new(
-                    "goal-snapshot-diff + runtime-read",
-                    common::workbench_version(),
-                    Provenance::Derived,
-                )
-                .with_command(common::command_line()),
-                evidence: Some(evidence_items.join(", ")),
-                carried_from: None,
-            })?;
-            common::print_json(&json!({
-                "ok": true,
-                "binary_id": binary_id,
-                "fact": fact,
-            }))?;
-            Ok(ExitCode::SUCCESS)
-        }
+        GoalCmd::Bind(args) => bind::run(args, session.as_ref()),
     }
 }

@@ -482,3 +482,128 @@ fn a_fact_without_a_source_is_rejected() {
     let err = db.record_fact(&w).unwrap_err();
     assert_eq!(err.code, "FactSourceRequired");
 }
+
+/// Writes that add facts, add revisions to one fact, and fill every optional column.
+fn mixed_writes() -> Vec<FactWrite> {
+    let (one, two) = ("a".repeat(64), "b".repeat(64));
+    let mut confirmed = write(&one, "binding", "Player::health", json!({"rva": 16}));
+    confirmed.status = FactStatus::Confirmed;
+    confirmed.confidence = Confidence::High;
+    confirmed.evidence = Some("before, after".into());
+    confirmed.carried_from = Some(two.clone());
+    confirmed.source = Source::new("ghidra", "11", Provenance::Derived)
+        .with_command("goal bind")
+        .with_run("run-1")
+        .with_session("session-1");
+    vec![
+        write(&one, "field", "Player::health", json!({"offset": 16})),
+        confirmed,
+        // A weaker later write: the confirmed revision stays the current one.
+        write(&one, "binding", "Player::health", json!({"rva": 32})),
+        write(&two, "binding", "Player::health", json!({"rva": 48})),
+        write(&one, "field", "Player::health", json!({"offset": 24})),
+    ]
+}
+
+/// `value` with every time in it set to 0. The times are when the test ran.
+fn without_times(mut value: serde_json::Value) -> serde_json::Value {
+    fn clear(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    if ["at", "created_at", "updated_at"].contains(&key.as_str()) {
+                        assert!(value.as_u64().is_some_and(|at| at > 0), "{key}: {value}");
+                        *value = json!(0);
+                    } else {
+                        clear(value);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(clear),
+            _ => {}
+        }
+    }
+    clear(&mut value);
+    value
+}
+
+/// Every fact with all its revisions and sources.
+fn history(db: &BinaryDb) -> Vec<serde_json::Value> {
+    db.export_jsonl()
+        .unwrap()
+        .lines()
+        .map(|line| without_times(serde_json::from_str(line).unwrap()))
+        .collect()
+}
+
+#[test]
+fn recording_facts_together_stores_what_recording_them_in_turn_stores() {
+    let mut in_turn = BinaryDb::open_in_memory().unwrap();
+    let mut together = BinaryDb::open_in_memory().unwrap();
+    let earlier = write(&"a".repeat(64), "field", "Player::health", json!({}));
+    for db in [&mut in_turn, &mut together] {
+        db.record_fact(&earlier).unwrap();
+    }
+    let writes = mixed_writes();
+    let expected: Vec<_> = writes
+        .iter()
+        .map(|write| in_turn.record_fact(write).unwrap())
+        .collect();
+    let got = together.record_facts(&writes).unwrap();
+    assert_eq!(without_times(json!(got)), without_times(json!(expected)));
+    assert_eq!(history(&together), history(&in_turn));
+
+    let revisions = |id| together.explain(id).unwrap().revisions.len();
+    assert_eq!((revisions(got[0].id), revisions(got[1].id)), (3, 2));
+    assert_eq!(got[2].value, json!({"rva": 16}));
+    assert_eq!(together.binaries().unwrap().len(), 2);
+}
+
+#[test]
+fn facts_recorded_together_are_stored_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary.db");
+    let mut db = BinaryDb::open(&path).unwrap();
+    db.record_fact(&write(
+        &"a".repeat(64),
+        "field",
+        "Player::health",
+        json!({"offset": 8}),
+    ))
+    .unwrap();
+    let before = db.export_jsonl().unwrap();
+    let binaries = db.binaries().unwrap();
+    let unchanged = |db: &BinaryDb| {
+        for db in [db, &BinaryDb::open(&path).unwrap()] {
+            assert_eq!(db.export_jsonl().unwrap(), before);
+            assert_eq!(db.binaries().unwrap(), binaries);
+        }
+    };
+
+    // Refused before anything is written.
+    let mut writes = mixed_writes();
+    writes.last_mut().unwrap().source.tool = " ".into();
+    let failure = db.record_facts(&writes).unwrap_err();
+    assert_eq!(failure.code, "FactSourceRequired");
+    unchanged(&db);
+
+    // Refused by SQLite at the last row of the last fact, after the others were written.
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER refuse_last BEFORE INSERT ON fact_sources WHEN NEW.tool = 'refused'
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+    writes.last_mut().unwrap().source.tool = "refused".into();
+    let failure = db.record_facts(&writes).unwrap_err();
+    assert_eq!(failure.code, "DbError");
+    assert!(
+        failure.message.contains("refused by the test"),
+        "{failure:?}"
+    );
+    unchanged(&db);
+
+    // The connection is not left inside the failed transaction.
+    assert_eq!(db.record_facts(&mixed_writes()).unwrap().len(), 5);
+    assert_eq!(db.record_facts(&[]).unwrap(), []);
+}

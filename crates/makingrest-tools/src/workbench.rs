@@ -186,9 +186,12 @@ fn take_cap(tokens: &mut Vec<String>) -> Result<usize, ToolFailure> {
     Ok(cap)
 }
 
-/// Options that name a file the helper only reads.
+/// Options that name what the helper only reads: a file, or for `--entry` a value in memory,
+/// whose module may be given by its path.
 pub(crate) const INPUTS: &[&str] = &[
     "--file",
+    "--batch-file",
+    "--entry",
     "--binary",
     "--manifest",
     "--old-dump",

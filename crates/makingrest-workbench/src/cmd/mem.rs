@@ -4,7 +4,7 @@ use crate::cmd::layout::Layouts;
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::{Args, Subcommand};
-use makingrest_access::roots::{MemoryAccess, module_at};
+use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_static::signature::find_all;
 use makingrest_target::PinnedProcess;
@@ -12,6 +12,8 @@ use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -76,6 +78,15 @@ pub struct MemReadArgs {
     pub ty: String,
     #[arg(long, default_value_t = 256)]
     pub len: usize,
+    /// Read several values at once: `TYPE:module+0xRVA[:LEN]` or `TYPE:0xADDRESS[:LEN]`,
+    /// e.g. `--entry u32:game.exe+0x10 --entry cstr:0x7ff612340000:64`. Repeat it for each
+    /// value. Results keep this order, and an entry that fails does not stop the others.
+    #[arg(
+        long = "entry",
+        value_name = "ENTRY",
+        conflicts_with_all = ["module", "rva", "addr", "ty", "len"]
+    )]
+    pub entries: Vec<String>,
 }
 
 #[derive(Args)]
@@ -264,22 +275,18 @@ fn root_and_binary(
     (module, binary_id)
 }
 
-fn read(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
-    let (_pid, root) = args.target.open()?;
-    let ty = parse_type(&args.ty)?;
-    let (va, reference) = resolve_from_args(
-        root.as_ref(),
-        args.module.as_deref(),
-        args.rva.as_deref(),
-        args.addr.as_deref(),
-    )?;
-    let session = common::load_session().ok().flatten();
-    let (decoded, raw, region, module) =
-        makingrest_access::read_value_at(root.as_ref(), va, ty, args.len)?;
-    let binary_id = module
-        .as_ref()
-        .and_then(|m| common::module_binary_id(&m.path))
-        .or_else(|| session.and_then(|s| s.binary.map(|b| b.sha256)));
+/// Reads one value, records it as a finding, and reports it. `binary_id` picks the binary
+/// the finding belongs to from the module that holds the address.
+fn read_typed(
+    root: &dyn MemoryAccess,
+    va: u64,
+    reference: &AddressRef,
+    ty: ValueType,
+    len: usize,
+    binary_id: impl FnOnce(Option<&ModuleInfo>) -> Option<String>,
+) -> WbResult<Value> {
+    let (decoded, raw, region, module) = makingrest_access::read_value_at(root, va, ty, len)?;
+    let binary_id = binary_id(module.as_ref());
     let finding = common::record_discovery(
         binary_id.as_deref(),
         "finding",
@@ -292,10 +299,8 @@ fn read(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
         }),
         Some(format!("mem read of {decoded:?}")),
     )?;
-    common::print_json(&json!({
+    Ok(json!({
         "ok": true,
-        "pid": root.info().pid,
-        "root": root.info(),
         "address": format!("0x{va:x}"),
         "address_ref": reference,
         "type": ty.to_string(),
@@ -307,8 +312,240 @@ fn read(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
         "module": module.map(|m| json!({"name": m.name, "base": format!("0x{:x}", m.base), "rva": format!("0x{:x}", va.saturating_sub(m.base)), "path": m.path})),
         "binary_sha256": binary_id,
         "fact_id": finding,
+    }))
+}
+
+/// The most one `--entry` can ask for. The buffer is allocated before the read, so without
+/// a limit one absurd length would end the whole batch.
+const MAX_ENTRY_LEN: u64 = 16 * 1024 * 1024;
+
+/// One value of a batch read.
+struct BatchEntry {
+    ty: ValueType,
+    address: AddressRef,
+    len: usize,
+}
+
+/// Parses `TYPE:module+0xRVA[:LEN]` or `TYPE:0xADDRESS[:LEN]`.
+fn parse_entry(text: &str) -> WbResult<BatchEntry> {
+    let invalid = |message: String| {
+        TypedFailure::invalid_argument(
+            message,
+            "write each --entry as TYPE:module+0xRVA[:LEN] or TYPE:0xADDRESS[:LEN]",
+        )
+    };
+    let (ty, rest) = text
+        .split_once(':')
+        .ok_or_else(|| invalid(format!("entry `{text}` has no : after its type")))?;
+    let ty = parse_type(ty)?;
+    // A module can be given by its path, so a colon before the `+` is a drive letter's.
+    let (location, len) = match rest.rsplit_once(':') {
+        Some((location, len)) if !len.contains('+') => (
+            location,
+            parse_u64_any(len).map_err(|e| invalid(format!("entry `{text}`: length {e}")))?,
+        ),
+        _ => (rest, 256),
+    };
+    if !(1..=MAX_ENTRY_LEN).contains(&len) {
+        return Err(invalid(format!(
+            "entry `{text}`: length {len} is not between 1 and {MAX_ENTRY_LEN}"
+        )));
+    }
+    let address = AddressRef::parse_loose(location, None)
+        .map_err(|e| invalid(format!("entry `{text}`: {e}")))?;
+    Ok(BatchEntry {
+        ty,
+        address,
+        len: len as usize,
+    })
+}
+
+/// A read-only root that lists the modules and regions once, however many values are read.
+struct ListedOnce {
+    root: Box<dyn MemoryAccess>,
+    modules: OnceCell<WbResult<Vec<ModuleInfo>>>,
+    regions: OnceCell<WbResult<Vec<Region>>>,
+}
+
+impl ListedOnce {
+    fn new(root: Box<dyn MemoryAccess>) -> Self {
+        Self {
+            root,
+            modules: OnceCell::new(),
+            regions: OnceCell::new(),
+        }
+    }
+}
+
+impl MemoryAccess for ListedOnce {
+    fn info(&self) -> RootInfo {
+        self.root.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.regions.get_or_init(|| self.root.regions()).clone()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.modules.get_or_init(|| self.root.modules()).clone()
+    }
+
+    fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+        self.root.read(addr, len)
+    }
+
+    fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
+        Err(TypedFailure::unsupported(
+            "a batch read does not write memory",
+            "use `makingrest-wb mem write`",
+        ))
+    }
+}
+
+/// Resolves every entry, then reads those that resolved. The results are in entry order.
+fn read_entries(
+    root: &ListedOnce,
+    entries: &[(String, WbResult<BatchEntry>)],
+    session_binary: Option<&str>,
+) -> Vec<Value> {
+    // Checking a module against the session hashes its file, so each is checked once.
+    let mut checked: HashMap<&str, WbResult<()>> = HashMap::new();
+    let resolved: Vec<WbResult<(u64, &BatchEntry)>> = entries
+        .iter()
+        .map(|(_, entry)| {
+            let entry = entry.as_ref().map_err(Clone::clone)?;
+            if let Some(module) = entry.address.module() {
+                checked
+                    .entry(module)
+                    .or_insert_with(|| {
+                        common::resolve_address(root, Some(module), Some(0), None).map(drop)
+                    })
+                    .clone()?;
+            }
+            let va = makingrest_access::roots::resolve_address(root, &entry.address)?;
+            Ok((va, entry))
+        })
+        .collect();
+
+    let mut binary_ids: HashMap<String, Option<String>> = HashMap::new();
+    entries
+        .iter()
+        .zip(resolved)
+        .enumerate()
+        .map(|(index, ((text, parsed), resolved))| {
+            let read = resolved.and_then(|(va, entry)| {
+                read_typed(root, va, &entry.address, entry.ty, entry.len, |module| {
+                    module
+                        .and_then(|m| {
+                            binary_ids
+                                .entry(m.path.clone())
+                                .or_insert_with(|| common::module_binary_id(&m.path))
+                                .clone()
+                        })
+                        .or_else(|| session_binary.map(str::to_string))
+                })
+            });
+            let mut result = read.unwrap_or_else(|e| {
+                let about = match parsed {
+                    Ok(entry) => json!({
+                        "type": entry.ty.to_string(),
+                        "address_ref": entry.address,
+                    }),
+                    Err(_) => json!({}),
+                };
+                ErrorEnvelope::from(e).with_result(about)
+            });
+            result["index"] = index.into();
+            result["entry"] = text.as_str().into();
+            result
+        })
+        .collect()
+}
+
+fn read_batch(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
+    let entries: Vec<(String, WbResult<BatchEntry>)> = args
+        .entries
+        .into_iter()
+        .map(|text| {
+            let entry = parse_entry(&text);
+            (text, entry)
+        })
+        .collect();
+    if entries.iter().all(|(_, entry)| entry.is_err()) {
+        // Nothing to read, so the target is not opened.
+        let results: Vec<Value> = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (text, entry))| {
+                let failure = ErrorEnvelope::from(entry.err()?);
+                Some(failure.with_result(json!({"index": index, "entry": text})))
+            })
+            .collect();
+        let failure = TypedFailure::invalid_argument(
+            "no --entry is valid",
+            "correct the entries; `entries` says what is wrong with each",
+        );
+        common::print_json(&ErrorEnvelope::from(failure).with_result(json!({
+            "count": results.len(),
+            "read": 0,
+            "failed": results.len(),
+            "entries": results,
+        })))?;
+        return Ok(ExitCode::from(1));
+    }
+    let (_pid, root) = args.target.open()?;
+    let root = ListedOnce::new(root);
+    let session_binary = common::load_session()
+        .ok()
+        .flatten()
+        .and_then(|s| s.binary.map(|b| b.sha256));
+    let results = read_entries(&root, &entries, session_binary.as_deref());
+    let read = results.iter().filter(|r| r["ok"] == true).count();
+    let report = json!({
+        "ok": true,
+        "pid": root.info().pid,
+        "root": root.info(),
+        "count": results.len(),
+        "read": read,
+        "failed": results.len() - read,
+        "entries": results,
         "source": common::source(&common::command_line()),
-    }))?;
+    });
+    if read == 0 {
+        let failure = TypedFailure::new(
+            "BatchReadFailed",
+            "no --entry could be read",
+            "see `entries` for what is wrong with each",
+        );
+        common::print_json(&ErrorEnvelope::from(failure).with_result(report))?;
+        return Ok(ExitCode::from(1));
+    }
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
+    if !args.entries.is_empty() {
+        return read_batch(args);
+    }
+    let (_pid, root) = args.target.open()?;
+    let ty = parse_type(&args.ty)?;
+    let (va, reference) = resolve_from_args(
+        root.as_ref(),
+        args.module.as_deref(),
+        args.rva.as_deref(),
+        args.addr.as_deref(),
+    )?;
+    let session = common::load_session().ok().flatten();
+    let mut report = read_typed(root.as_ref(), va, &reference, ty, args.len, |module| {
+        module
+            .and_then(|m| common::module_binary_id(&m.path))
+            .or_else(|| session.and_then(|s| s.binary.map(|b| b.sha256)))
+    })?;
+    report["pid"] = json!(root.info().pid);
+    report["root"] = json!(root.info());
+    report["source"] = json!(common::source(&common::command_line()));
+    common::print_json(&report)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1050,4 +1287,152 @@ fn trace_writer(args: MemTraceArgs) -> Result<ExitCode, TypedFailure> {
         "traced_at": now_ms(),
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope_check::assert_failed_result;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Calls {
+        modules: AtomicUsize,
+        regions: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    /// A 16-byte module at 0x1000 that holds 0, 1, 2, and so on.
+    struct FakeRoot(Arc<Calls>);
+
+    impl MemoryAccess for FakeRoot {
+        fn info(&self) -> RootInfo {
+            RootInfo {
+                kind: "process".into(),
+                pid: Some(1),
+                writable: false,
+                detail: None,
+            }
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            self.0.regions.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![Region {
+                base: 0x1000,
+                size: 16,
+                protection: "r".into(),
+                state: "commit".into(),
+                kind: "image".into(),
+            }])
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            self.0.modules.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![ModuleInfo {
+                name: "fake.dll".into(),
+                base: 0x1000,
+                size: 16,
+                path: "no-such-folder/fake.dll".into(),
+            }])
+        }
+
+        fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+            self.0.reads.fetch_add(1, Ordering::Relaxed);
+            if !(0x1000..0x1010).contains(&addr) {
+                return Err(TypedFailure::read_failed(addr, len, "unmapped"));
+            }
+            Ok((addr - 0x1000..16).take(len).map(|b| b as u8).collect())
+        }
+
+        fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
+            panic!("a read wrote memory");
+        }
+    }
+
+    fn parsed(entries: &[&str]) -> Vec<(String, WbResult<BatchEntry>)> {
+        entries
+            .iter()
+            .map(|text| (text.to_string(), parse_entry(text)))
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_lists_modules_and_regions_once_and_keeps_the_entry_order() {
+        let calls = Arc::new(Calls::default());
+        let root = ListedOnce::new(Box::new(FakeRoot(calls.clone())));
+        let entries = parsed(&[
+            "u8:fake.dll+0x3",
+            "nope:fake.dll+0x0",
+            "u16:0x1004",
+            "u32:missing.dll+0x0",
+            "bytes:fake+0x8:2",
+            "u8:0x9000",
+            "u8:fake.dll+0xffffffffffffffff",
+        ]);
+        let results = read_entries(&root, &entries, None);
+
+        assert_eq!(calls.modules.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.regions.load(Ordering::Relaxed), 1);
+        // Only the entries that resolved are read.
+        assert_eq!(calls.reads.load(Ordering::Relaxed), 4);
+        for (index, (result, (text, _))) in results.iter().zip(&entries).enumerate() {
+            assert_eq!(result["index"], index);
+            assert_eq!(result["entry"], text.as_str());
+        }
+        assert_eq!(results[0]["value"], 3);
+        assert_eq!(results[0]["module"]["rva"], "0x3");
+        assert_eq!(results[2]["value"], 0x0504);
+        assert_eq!(results[2]["raw_hex"], "0405");
+        assert_eq!(results[4]["value"], "0809");
+        for (index, code) in [
+            (1, "InvalidArgument"),
+            (3, "ModuleNotFound"),
+            (5, "ReadFailed"),
+            (6, "InvalidArgument"),
+        ] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], code, "{}", results[index]);
+        }
+        assert_eq!(results[3]["address_ref"]["module"], "missing.dll");
+    }
+
+    #[test]
+    fn entries_take_a_type_a_location_and_an_optional_length() {
+        let ok = |text: &str| {
+            let entry = parse_entry(text).unwrap_or_else(|e| panic!("{text}: {}", e.message));
+            (entry.ty, entry.address, entry.len)
+        };
+        assert_eq!(
+            ok("u32:my game.exe+0x10"),
+            (
+                ValueType::U32,
+                AddressRef::module_rva("my game.exe", 0x10),
+                256
+            )
+        );
+        assert_eq!(
+            ok("cstr:0x1000:0x40"),
+            (ValueType::CStr, AddressRef::absolute(0x1000), 64)
+        );
+        let by_path = AddressRef::module_rva("C:\\g\\game.exe", 0x10);
+        assert_eq!(ok("u8:C:\\g\\game.exe+0x10").1, by_path);
+        assert_eq!(ok("u8:C:\\g\\game.exe+0x10:8").1, by_path);
+        for text in [
+            "",
+            "u32",
+            "u32:",
+            "nope:0x10",
+            "u32:+0x10",
+            "u32:game.exe",
+            "u32:game.exe+zz",
+            "bytes:0x10:",
+            "bytes:0x10:zz",
+            "bytes:0x10:0",
+            "bytes:0x10:0xffffffffffff",
+        ] {
+            let failure = parse_entry(text).err().unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(failure.code, "InvalidArgument", "{text}");
+        }
+    }
 }

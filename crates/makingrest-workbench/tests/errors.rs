@@ -467,6 +467,40 @@ fn verify_all_reports_each_failed_entry_and_the_whole_in_the_envelope() {
     assert_eq!(all["entries"]["bad"]["code"], "PayloadHashMismatch");
 }
 
+#[test]
+fn a_batch_read_with_no_valid_entry_fails_before_the_target_is_opened() {
+    let env = Env::new();
+    // No target is given, which would be the failure if one was looked for.
+    let (exit, value) = env.json(&["mem", "read", "--entry", "nope:0x10", "--entry", "u32"]);
+    assert_eq!(exit, 1, "{value}");
+    assert_failed_result(&value);
+    assert_eq!(value["code"], "InvalidArgument");
+    assert_eq!(value["message"], "no --entry is valid");
+    assert_eq!(value["failed"], 2);
+    for (index, entry) in ["nope:0x10", "u32"].iter().enumerate() {
+        assert_failed_result(&value["entries"][index]);
+        assert_eq!(value["entries"][index]["entry"], *entry);
+    }
+
+    // One valid entry is enough to look for the target.
+    let args = ["mem", "read", "--entry", "nope:0x10", "--entry", "u32:0x10"];
+    let value = env.fails(&args, 1, "InvalidArgument");
+    assert!(value["message"].as_str().unwrap().contains("pid"));
+
+    // The two forms do not mix.
+    for single in [
+        ["--addr", "0x10"],
+        ["--rva", "0x10"],
+        ["--module", "a.dll"],
+        ["--type", "u8"],
+        ["--len", "4"],
+    ] {
+        let mut args = vec!["mem", "read", "--pid", "1", "--entry", "u32:0x10"];
+        args.extend(single);
+        env.fails(&args, 2, "InvalidArgument");
+    }
+}
+
 /// Reads this test's own process, so no target has to be started.
 #[test]
 #[cfg(windows)]

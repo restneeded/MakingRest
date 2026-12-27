@@ -695,6 +695,93 @@ fn the_workbench_reads_and_launches_from_the_folder() {
     assert_eq!(place.files(), before);
 }
 
+/// Every helper command that takes `--batch-file`, up to that option.
+const BATCHES: &[&str] = &[
+    "dump import",
+    "goal bind",
+    "db find",
+    "static sig make --binary build/a.dll",
+    "static sig find --module game.exe",
+];
+
+#[test]
+fn batch_files_are_read_from_any_folder_as_other_input_files_are() {
+    let place = Place::new();
+    let ctx = place.ctx();
+    let before = place.files();
+    link_folder(&place.work.join("link"), &place.game);
+    let game = place.game.display().to_string();
+    let outside = place.outer.join("elsewhere").display().to_string();
+    let state = place.outer.join("state").display().to_string();
+    for dir in [
+        ".",
+        "build",
+        place.work.to_str().unwrap(),
+        &game,
+        "../My Game",
+        "link",
+        &outside,
+        "../elsewhere",
+        &state,
+    ] {
+        place.wb_yes(&ctx, &format!("dump import --file '{dir}/a.json'"));
+        for command in BATCHES {
+            place.wb_yes(&ctx, &format!("{command} --batch-file '{dir}/a.json'"));
+            place.wb_yes(&ctx, &format!("{command} '--batch-file={dir}/a.json'"));
+        }
+    }
+
+    // Reading a batch is no leave to write, wherever the batch is.
+    for batch in [&game, "build", &outside] {
+        for command in BATCHES {
+            let command = format!("{command} --batch-file '{batch}/a.json'");
+            for out in [&game, "../My Game", "link"] {
+                place.wb_no(&ctx, &format!("{command} --out '{out}/facts'"));
+                place.wb_no(&ctx, &format!("{command} '--save={out}/facts'"));
+            }
+            let out = place.workbench(&ctx, &format!("{command} --out '{state}/goals.db'"));
+            check::error(&out, "StateProtected", false);
+        }
+    }
+
+    // The helper run from the shell is held to the same.
+    for option in ["--file", "--batch-file"] {
+        let command = format!("& $env:MAKINGREST_WB dump import {option}");
+        yes(&ctx, &format!("{command} '{game}/a.json'"));
+        yes(&ctx, &format!("{command} '{outside}/a.json'"));
+        no(
+            &ctx,
+            &format!("{command} '{game}/a.json' --out '{game}/facts'"),
+        );
+    }
+    assert_eq!(place.files(), before);
+}
+
+#[test]
+fn entries_of_a_memory_read_may_name_a_module_by_its_path() {
+    let place = Place::new();
+    let ctx = place.ctx();
+    let game = place.game.display().to_string();
+    let state = place.outer.join("state").display().to_string();
+    for dir in [&game, "../My Game", "x/../../My Game", &state] {
+        place.wb_yes(
+            &ctx,
+            &format!(
+                "mem read --entry u32:game.exe+0x10 --entry 'cstr:{dir}/game.exe+0x20:64' '--entry=u64:{dir}/a.dll+0x8'"
+            ),
+        );
+    }
+    place.wb_no(
+        &ctx,
+        &format!("mem read --entry 'u32:{game}/game.exe+0x10' --entry u8:0x10 --out '{game}/a'"),
+    );
+    let out = place.workbench(
+        &ctx,
+        &format!("mem read --entry u32:game.exe+0x10 --out '{state}/goals.db'"),
+    );
+    check::error(&out, "StateProtected", false);
+}
+
 #[test]
 fn workbench_output_through_links_is_refused() {
     let place = Place::new();

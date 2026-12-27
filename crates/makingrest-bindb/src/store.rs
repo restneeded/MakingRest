@@ -55,6 +55,14 @@ impl BinaryDb {
         facts::record_fact(&mut self.conn, write)
     }
 
+    /// Records every fact in one transaction, or none of them when any write fails.
+    pub fn record_facts(
+        &mut self,
+        writes: &[facts::FactWrite],
+    ) -> Result<Vec<facts::FactRecord>, TypedFailure> {
+        facts::record_facts(&mut self.conn, writes)
+    }
+
     pub fn facts(&self, binary_id: &str) -> Result<Vec<facts::FactRecord>, TypedFailure> {
         facts::facts_for(&self.conn, binary_id)
     }
