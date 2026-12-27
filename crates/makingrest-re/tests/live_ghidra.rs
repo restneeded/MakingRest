@@ -807,11 +807,68 @@ fn source_engine_members_and_interfaces_get_their_names() {
         }
 
         let engine = code("AskEngine");
-        shows(&engine, &["g_VEngineClient015", "g_EngineTraceClient003"]);
-        assert!(!engine.contains("DAT_"), "{engine}");
-        // One of these can hold something else, and nobody knows what the other was given.
+        // The arguments of the trace are plain globals, which nothing in the program names.
+        shows(
+            &engine,
+            &[
+                "g_VEngineClient015->vftable->GetScreenSize",
+                "g_VEngineClient015->vftable->Con_IsVisible",
+                "g_VEngineClient015->vftable->ClientCmd",
+                "g_EngineTraceClient003->vftable->GetPointContents",
+                "g_VEngineClient015->vftable->GetPlayerForUserID",
+            ],
+        );
+        assert!(!engine.contains("code *"), "{engine}");
+        // The second table of the object is that of another base.
+        let second = if build.file == "msvc32.dll" {
+            "g_VFileSystem022->vftable_0x4->"
+        } else {
+            "g_VFileSystem022->vftable_0x8->"
+        };
+        shows(
+            &code("AskFiles"),
+            &[
+                "g_VFileSystem022->vftable->Connect",
+                &format!("{second}Open"),
+                &format!("{second}Size"),
+            ],
+        );
+        // Two globals hold this one. Branches of the engine disagree on its later methods.
+        let input = code("AskInput");
+        shows(&input, &["->vftable->vfunc_10", "->vftable->vfunc_16"]);
+        assert_eq!(input.matches("g_InputSystemVersion001_").count(), 2);
+        shows(
+            &code("AskSurface"),
+            &[
+                "g_VGUI_Surface030->vftable->Init",
+                "g_VGUI_Surface030->vftable->vfunc_150",
+            ],
+        );
+        // One of these can hold something else, and nobody knows what the next was given. The
+        // last only has a name.
         let others = code("AskOthers");
-        assert!(!others.contains("g_V"), "{others}");
+        for wrong in ["g_VModelInfoClient006", "g_VDebugOverlay003", "vftable"] {
+            assert!(!others.contains(wrong), "{others}");
+        }
+        shows(&others, &["g_VMadeUpByThisMod003"]);
+
+        // Console variables and commands have the name they are registered with.
+        shows(
+            &code("ReadVariables"),
+            &[
+                "cl_drawhud.m_pParent->m_nValue",
+                "cl_scale.m_pParent->m_fValue",
+            ],
+        );
+        let twins = code("ReadTwins");
+        assert_eq!(twins.matches("sv_twin_").count(), 2, "{twins}");
+        shows(
+            &code("ReadCommands"),
+            &["plus_attack_command.m_bRegistered", "reload_command."],
+        );
+        // What this one is called depends on what runs.
+        let either = code("ReadEither");
+        assert!(!either.contains("cl_"), "{either}");
     }
 }
 
