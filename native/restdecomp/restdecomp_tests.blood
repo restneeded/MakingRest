@@ -3479,8 +3479,8 @@ test "an indirect call in a 32-bit x86 file of a pointer that is loaded through 
     let refused: [(str, str); 9] = [
         // push 1; mov ecx, [esp + 8]; mov eax, [ecx + 8]; call eax; add esp, 4; inc eax; ret, where the caller removes the 1
         ("6a01 8b4c2408 8b4108 ffd0 83c404 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1009"),
-        // mov ecx, [esp + 4]; mov eax, [ecx + 8]; call eax; inc eax; ret, with nothing on the stack
-        ("8b4c2404 8b4108 ffd0 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1007"),
+        // mov edx, 2; mov ecx, [esp + 4]; call [ecx + 8]; inc eax; ret, which can be fastcall with nothing on the stack
+        ("ba02000000 8b4c2404 ff5108 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1009"),
         // mov ecx, [esp + 4]; push 1; push ecx; call [ecx + 8]; inc eax; ret, which can be stdcall
         ("8b4c2404 6a01 51 ff5108 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1007"),
         // push [esp + 4]; mov ecx, [esp + 8]; call [ecx + 8]; inc eax; ret, which can be stdcall
@@ -3519,7 +3519,7 @@ test "an indirect call in a 32-bit x86 file through a table that is loaded throu
 }
 
 test "an indirect call in a 32-bit x86 file through a table that is loaded through ecx is refused when ecx is lost or the convention is unclear" {
-    let refused: [(str, str); 8] = [
+    let refused: [(str, str); 6] = [
         // mov ecx, [esp + 4]; mov eax, [ecx]; cmp dword ptr [esp + 8], 0; je 0x1014; push 1; call [eax + 8]; inc eax; ret; 0x1014: mov eax, 7; ret, where ecx is from an earlier block
         ("8b4c2404 8b01 837c240800 7407 6a01 ff5008 40 c3 b807000000 c3", "0x100f"),
         // push 1; mov ecx, [esp + 8]; mov eax, [ecx]; not ecx; call [eax + 8]; inc eax; ret
@@ -3532,10 +3532,43 @@ test "an indirect call in a 32-bit x86 file through a table that is loaded throu
         ("6a01 ba02000000 8b4c2408 8b01 ff5008 40 c3", "0x100d"),
         // push [esp + 4]; mov ecx, [esp + 8]; mov eax, [ecx]; call [eax + 8]; inc eax; ret, which can be stdcall
         ("ff742404 8b4c2408 8b01 ff5008 40 c3", "0x100a"),
-        // mov ecx, [esp + 4]; mov eax, [ecx]; call [eax + 8]; inc eax; ret, with nothing on the stack
-        ("8b4c2404 8b01 ff5008 40 c3", "0x1006"),
-        // The same with mov edx, [ecx]; call [edx + 8]
-        ("8b4c2404 8b11 ff5208 40 c3", "0x1006"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: an indirect call of a loaded pointer that can have arguments at rva ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file through ecx with nothing on the stack has that ecx as its only argument" {
+    let c: str = "int Max(int* param_1) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    int call_1 = (*(int (__thiscall *)(int*))var_2)(param_1);\n    return call_1 + 1;\n}\n"
+    // mov ecx, [esp + 4]; mov eax, [ecx]; call [eax + 8]; inc eax; ret
+    assert image_c_x86(coded_x86("8b4c2404 8b01 ff5008 40 c3"))? == c
+    // The same with mov edx, [ecx]; call [edx + 8]
+    assert image_c_x86(coded_x86("8b4c2404 8b11 ff5208 40 c3"))? == c
+    // mov ecx, [esp + 4]; call [ecx + 8]; inc eax; ret
+    assert image_c_x86(coded_x86("8b4c2404 ff5108 40 c3"))?
+        == "int Max(void* param_1) {\n    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 8);\n    int call_1 = (*(int (__thiscall *)(void*))var_1)(param_1);\n    return call_1 + 1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file through a table that is loaded through ecx with nothing on the stack and a double result has its type" {
+    // mov ecx, [esp + 4]; mov eax, [ecx]; call [eax + 4]; fadd qword ptr [esp + 8]; ret
+    assert image_c_x86(coded_x86("8b4c2404 8b01 ff5004 dc442408 c3"))?
+        == "double Max(int* param_1, double param_2) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 4);\n    double call_1 = (*(double (__thiscall *)(int*))var_2)(param_1);\n    return call_1 + param_2;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file through ecx with nothing on the stack is refused when ecx is lost or the convention is unclear" {
+    let refused: [(str, str); 6] = [
+        // mov ecx, [esp + 4]; mov eax, [ecx]; not ecx; call [eax + 8]; inc eax; ret
+        ("8b4c2404 8b01 f7d1 ff5008 40 c3", "0x1008"),
+        // mov ecx, [esp + 4]; mov eax, [ecx]; cmp dword ptr [esp + 8], 0; je 0x1012; call [eax + 8]; inc eax; ret; 0x1012: mov eax, 7; ret, where ecx is from an earlier block
+        ("8b4c2404 8b01 837c240800 7405 ff5008 40 c3 b807000000 c3", "0x100d"),
+        // mov ecx, [esp + 4]; cmp dword ptr [esp + 8], 0; je 0x1010; call [ecx + 8]; inc eax; ret; 0x1010: mov eax, 7; ret, where it is so too
+        ("8b4c2404 837c240800 7405 ff5108 40 c3 b807000000 c3", "0x100b"),
+        // mov eax, [esp + 4]; mov ecx, [eax]; call [ecx + 8]; inc eax; ret, where ecx is only the table
+        ("8b442404 8b08 ff5108 40 c3", "0x1006"),
+        // mov ecx, [esp + 4]; mov eax, [ecx + 4]; call [eax + 8]; inc eax; ret, where the table is not at the start
+        ("8b4c2404 8b4104 ff5008 40 c3", "0x1007"),
+        // mov edx, 2; mov ecx, [esp + 4]; mov eax, [ecx]; call [eax + 8]; inc eax; ret, which can be fastcall
+        ("ba02000000 8b4c2404 8b01 ff5008 40 c3", "0x100b"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: an indirect call of a loaded pointer that can have arguments at rva ${r.1} is not supported"
@@ -3543,7 +3576,7 @@ test "an indirect call in a 32-bit x86 file through a table that is loaded throu
 }
 
 test "indirect calls in a 32-bit x86 file of a loaded pointer that do not agree, or of one that is anything else, are refused" {
-    let refused: [(str, str); 9] = [
+    let refused: [(str, str); 8] = [
         // push esi; mov esi, [esp + 8]; call [esi + 4]; push 1; call [esi + 4]; add esp, 4; pop esi; mov eax, 7; ret
         ("56 8b742408 ff5604 6a01 ff5604 83c404 5e b807000000 c3", "a loaded pointer that is called with different numbers of arguments at rva 0x100a"),
         // push esi; mov esi, [esp + 8]; mov eax, [esi]; call [eax + 4]; push 1; mov eax, [esi]; call [eax + 4]; add esp, 4; pop esi; mov eax, 7; ret
@@ -3555,8 +3588,6 @@ test "indirect calls in a 32-bit x86 file of a loaded pointer that do not agree,
         // push esi; mov esi, [esp + 8]; push [esp + 12]; call [esi + 4]; add esp, 4; fld dword ptr [esp + 12]; push ecx; fstp dword ptr [esp];
         // call [esi + 4]; add esp, 4; inc eax; pop esi; ret
         ("56 8b742408 ff74240c ff5604 83c404 d944240c 51 d91c24 ff5604 83c404 40 5e c3", "a loaded pointer that is called with different types of arguments at rva 0x1017"),
-        // mov ecx, [esp + 4]; call [ecx + 8]; inc eax; ret, where the `ecx` can be an argument
-        ("8b4c2404 ff5108 40 c3", "an indirect call of a loaded pointer that can have arguments at rva 0x1004"),
         // push esi; mov eax, [esp + 8]; mov esi, [eax + 4]; call esi; add eax, [esi]; pop esi; ret
         ("56 8b442408 8b7004 ffd6 0306 5e c3", "a loaded pointer that is called and also read or written through at rva 0x1008"),
         // mov eax, [esp + 4]; mov ecx, [esp + 8]; call [eax + ecx*4]; inc eax; ret
