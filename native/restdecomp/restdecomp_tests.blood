@@ -12580,3 +12580,89 @@ test "a ? : in a ? : in a 32-bit x86 file that is computed stays in the variable
         assert std.text.contains(refused, r.1)
     }
 }
+
+test "a jump through a table in a 32-bit x86 file whose cases only return is a switch" {
+    // mov eax, [esp + 4]; dec eax; cmp eax, 3; ja 0x1028; jmp [eax*4 + table]; 0x1011: mov eax, 10; ret; 0x1017: mov eax, 20; ret;
+    // 0x101d: mov eax, 30; ret; 0x1023: mov eax, [esp + 8]; ret; 0x1028: mov eax, -1; ret
+    let c: str = """
+        int Max(int param_1, int param_2) {
+            switch (param_1) {
+            case 1:
+                return 10;
+            case 2:
+                return 20;
+            case 3:
+                return 30;
+            case 4:
+                return param_2;
+            default:
+                return -1;
+            }
+        }
+        """
+    let cases = "b80a000000 c3 b814000000 c3 b81e000000 c3 8b442408 c3 b8ffffffff c3"
+    let entries: [u32; 4] = [0x1000_1011, 0x1000_1017, 0x1000_101D, 0x1000_1023]
+    let apart = coded_x86("8b442404 48 83f803 771e ff248580230010 $cases")
+    put_words(mut apart, 0x2380, entries)
+    assert image_c_x86(apart)?.trim() == c.trim()
+    // The table after the code, as Visual C++ has it
+    let after = coded_x86("8b442404 48 83f803 771e ff248540100010 $cases")
+    put_words(mut after, 0x1040, entries)
+    assert image_c_x86(after)?.trim() == c.trim()
+}
+
+test "cases of a switch in a 32-bit x86 file that share their code are together, and those of the default are left out" {
+    // mov ecx, [esp + 4]; add ecx, 2; cmp ecx, 5; ja 0x1013; jmp [ecx*4 + 0x10002380]; 0x1013: mov eax, -1; ret; 0x1019: mov eax, 7; ret;
+    // 0x101f: mov eax, ecx; ret
+    let image = coded_x86("8b4c2404 83c102 83f905 7707 ff248d80230010 b8ffffffff c3 b807000000 c3 8bc1 c3")
+    put_words(mut image, 0x2380, [0x1000_1019, 0x1000_1013, 0x1000_1019, 0x1000_101F, 0x1000_1013, 0x1000_101F])
+    let shared: str = """
+        int Max(int param_1) {
+            switch (param_1) {
+            case -2:
+            case 0:
+                return 7;
+            case 1:
+            case 3:
+                return param_1 + 2;
+            default:
+                return -1;
+            }
+        }
+        """
+    assert image_c_x86(image)?.trim() == shared.trim()
+    // Every entry leads to the default.
+    put_words(mut image, 0x2380, [0x1000_1013, 0x1000_1013, 0x1000_1013, 0x1000_1013, 0x1000_1013, 0x1000_1013])
+    assert image_c_x86(image)? == "int Max(int param_1) {\n    switch (param_1) {\n    default:\n        return -1;\n    }\n}\n"
+}
+
+test "a jump in a 32-bit x86 file through a table that is not known or leads out of the function is refused" {
+    // After mov eax, [esp + 4]; dec eax
+    let cases = "b80a000000 c3 b814000000 c3 b81e000000 c3 8b442408 c3 b8ffffffff c3"
+    let entries: [u32; 4] = [0x1000_1011, 0x1000_1017, 0x1000_101D, 0x1000_1023]
+    let rows: [(str, [u32; 4]); 7] = [
+        // cmp eax, 4, one more than the table has
+        ("83f804 771e ff248580230010", entries),
+        // A last entry outside of the code, one in the middle of an instruction, and one that is no address in the file
+        ("83f803 771e ff248580230010", [0x1000_1011, 0x1000_1017, 0x1000_101D, 0x1000_2300]),
+        ("83f803 771e ff248580230010", [0x1000_1011, 0x1000_1017, 0x1000_101D, 0x1000_1012]),
+        ("83f803 771e ff248580230010", [0x1000_1011, 0x1000_1017, 0x1000_101D, 0x23]),
+        // A table behind the file
+        ("83f803 771e ff248500900010", entries),
+        // jg, which lets a negative index through
+        ("83f803 7f1e ff248580230010", entries),
+        // jmp [ecx*4 + table], whose index is not what cmp has
+        ("83f803 771e ff248d80230010", entries),
+    ]
+    for r in rows {
+        let image = coded_x86("8b442404 48 ${r.0} $cases")
+        put_words(mut image, 0x2380, r.1)
+        assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: a jump at rva 0x100a is not supported"
+    }
+    // The case at 0x1011 is mov ecx, [esp + 8]; mov dword ptr [ecx], 1; ret, and then jmp 0x1023
+    for first in ["8b4c2408 c70101000000 c3 90", "eb10 cccccccccccccccccccc"] {
+        let image = coded_x86("8b442404 48 83f803 771e ff248580230010 $first b81e000000 c3 b8ffffffff c3")
+        put_words(mut image, 0x2380, [0x1000_1011, 0x1000_101D, 0x1000_101D, 0x1000_101D])
+        assert std.text.contains(ran(image, ["function", "Max"]), "a switch case that does not only return a value at rva 0x1011 is not supported")
+    }
+}

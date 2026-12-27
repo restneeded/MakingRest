@@ -126,6 +126,18 @@ pub fn graph_of(src: view Source, insns: [Insn], span: Span) -> Cfg {
                     }
                     if t.to.len() > 0 { jumps.insert(k, tables.len()); tables.push(move t) }
                 }
+            } else if is_x86(src.pe) {
+                if dense_table(src.bytes, src.pe, insns, k) is .Some(dense) {
+                    let t: Table = Table { to: [], map: [], at: dense.at, map_at: NONE, index: NONE, other: NONE }
+                    // Every entry has to lead to an instruction of the function, and the table is none of these.
+                    let fits: bool = dense.at >= span.end || dense.at + dense.to.len() * 4 <= span.start
+                    for to in dense.to { if at_rva.get_cloned(to) is .Some(insn) { t.to.push(insn) } else { fits = false } }
+                    if fits {
+                        for insn in t.to { starts[insn] = true; if insn == 0 { again = true } }
+                        jumps.insert(k, tables.len())
+                        tables.push(move t)
+                    }
+                }
             },
             _ => {},
         }

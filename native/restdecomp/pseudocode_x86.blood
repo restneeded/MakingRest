@@ -16,7 +16,7 @@
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
 /// One comparison, or any number that `&&` and `||` join, that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that. A side can be one call whose result it is, or another `? :` in parentheses.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
-/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A parameter whose address, or a fixed offset after it, is read or written is a
+/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A `jmp` through a table of addresses, right after `cmp` of its index with a constant and `ja`, is a `switch` when every case and the default are a block that only returns a value. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Without an index, two loads of 4 bytes next to each other through one pointer are one of 8 where both are used as one number, or returned with nothing else that reads the high one, and two `int` otherwise. The index can be one that
@@ -327,8 +327,10 @@ priv struct Said {
     other: Vec<u64> = []
     /// The number of the variable that is set to `text`, or `NONE`.
     set: u64 = NONE
-    /// `while` or `do` for a loop of `body` as long as `text` holds.
+    /// `while` or `do` for a loop of `body` as long as `text` holds, or `switch` for one on `text`, whose cases each have one statement of `body`.
     loops: str = ""
+    /// Each `case` and the `default` of a `switch`, and the index in `body` of its statement.
+    labels: Vec<(str, u64)> = []
     /// What it reads or writes through a pointer.
     at: Option<Access> = .None
 }
@@ -6084,6 +6086,76 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
     returned
 }
 
+/// The block with the jump through a table that only the block `at` leads to, by the check of its index right before it, or `NONE`.
+priv fn Paths.switch_after(p: Paths, at: u64) -> u64 {
+    let b = p.g.blocks[at]
+    if !(b.end is .Branch) || p.g.succs[at].len() != 2 || b.last < b.first + 2 || p.o.inner[at] != NONE { return NONE }
+    if p.pairs[at] is .Some(_) || p.shorts[at] is .Some(_) { return NONE }
+    let to: u64 = p.g.succs[at][1]
+    if !(p.g.blocks[to].end is .Switch) || p.g.blocks[to].first != b.last || p.g.blocks[to].last != b.last + 1 || p.o.preds[to].len() != 1 { return NONE }
+    to
+}
+
+/// Reads the `switch` whose index the block `at` checks, and whose jump is the block `jump`. Each of its cases has to be a block that does nothing but
+/// return a value. Several of them, and code outside of it, can share one, which each then has a copy of.
+priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+    let k: u64 = p.g.blocks[jump].first
+    m.rva = p.insns[k].rva
+    let .Mem(from) = p.insns[k].a else { fail m.refuse("a jump") }
+    // The index is what the source has with a constant added, which also wraps around at 32 bits.
+    let value: Held = m.regs[from.index.to_u64()]
+    let added: u64 = 0
+    while value is .Value(v) {
+        let .Some((x, y, minus)) = m.exprs[v].sum else { break }
+        let .Number(n) = y else { break }
+        if minus { break }
+        value = x
+        added = (added + n) & LOW_32
+    }
+    let text: str = m.c(value, BITS)?
+    let other: u64 = p.g.succs[at][0]
+    let goals: Vec<u64> = []
+    let labels: Vec<(str, u64)> = []
+    let table: u64 = p.g.blocks[jump].table
+    for n in 0..p.g.tables[table].to.len() {
+        let to: u64 = p.g.tables[table].to[n]
+        // A gap in the cases leads there too.
+        if to == other { continue }
+        let place: u64 = goals.len()
+        for j in 0..goals.len() { if goals[j] == to { place = j } }
+        if place == goals.len() { goals.push(to) }
+        labels.push(("case ${m.c(.Number(n.wrapping_sub(added) & LOW_32), BITS)?}", place))
+    }
+    labels.push(("default", goals.len()))
+    goals.push(other)
+    let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: .Other, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
+    let above: Vec<u64> = std.mem.take(mut m.list)
+    let body: Vec<u64> = []
+    m.nest += 1
+    for to in goals {
+        let b = p.g.blocks[to]
+        if b.first < p.insns.len() { m.rva = p.insns[b.first].rva }
+        let start: u64 = m.rva
+        if !(b.end is .Return) || b.tail != NONE { fail m.refuse("a switch case that does not only return a value") }
+        m.regs = before.regs.clone()
+        m.slots = before.slots.clone()
+        m.flags = before.flags
+        m.top = before.top
+        m.xmm = before.xmm.clone()
+        m.cleared = before.cleared.clone()
+        let returned: bool = m.walk(image, starts, p, to, NONE, false, mut seen, depth)?
+        let list: Vec<u64> = std.mem.take(mut m.list)
+        if !returned || list.len() != 1 || !m.ends.contains(list[0]) || m.said[list[0]].text == "return;" {
+            m.rva = start
+            fail m.refuse("a switch case that does not only return a value")
+        }
+        body.push(list[0])
+    }
+    m.nest -= 1
+    m.list = move above
+    m.say(Said { text, loops: "switch", labels, body })
+}
+
 /// Reads the block `start` and what follows, up to the block `follow`. Says whether every path returned
 /// before that. `inside` is for the first block of a loop that is already being read.
 priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, inside: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> bool fails { BadImage } {
@@ -6104,6 +6176,11 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
             continue
         }
         if !(b.end is .Branch) { fail m.refuse("code that does not return") }
+        let jumps: u64 = p.switch_after(at)
+        if jumps != NONE {
+            m.switch_on(image, starts, p, at, jumps, mut seen, depth)?
+            return true
+        }
         if p.broken[at] != NONE {
             let leaves: bool = p.g.succs[at][0] == p.exit[p.broken[at]]
             let text: str = m.condition(p.jump(at), !leaves)?
@@ -6282,6 +6359,16 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
     for k in 0..list.len() {
         let s: view Said = m.said[list[list.len() - 1 - k]]
         if s.text == "" { continue }
+        if s.loops == "switch" {
+            let body: str = ""
+            for n in 0..s.body.len() {
+                for (label, place) in s.labels { if place == n { body.push("$pad$label:\n") } }
+                body.push(m.text([s.body[n]], depth + 1, mut used))
+            }
+            mark(s.text, "var_", mut used)
+            parts.push("${pad}switch (${s.text}) {\n$body$pad}\n")
+            continue
+        }
         if s.loops != "" {
             mark(s.text, "var_", mut used)
             // What a round reads can be set at the end of the one before it.

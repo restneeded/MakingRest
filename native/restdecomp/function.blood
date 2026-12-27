@@ -106,6 +106,38 @@ pub fn scan_bounds(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span
     scan_to(bytes, pe, rva, next_function(bytes, pe, rva))
 }
 
+/// The table behind a `jmp` of 32-bit x86 code.
+priv struct Dense {
+    /// Where it is.
+    at: u64
+    /// Where each entry leads, by index.
+    to: Vec<u64>
+}
+
+/// The largest index that a 32-bit x86 table is read for.
+priv const LAST_CASE: i64 = 1023
+
+/// The table of the instruction `k` when that is `jmp dword ptr [reg*4 + table]`, right after `cmp reg, last` and `ja`. It has an address in the
+/// file for each index up to `last`, or it is none.
+priv fn dense_table(bytes: [u8], pe: view binfmt.PeFile, insns: [Insn], k: u64) -> Option<Dense> {
+    if k < 2 || !(insns[k].flow is .JumpIndirect) || insns[k - 1].name != "ja" || insns[k - 2].name != "cmp" { return .None }
+    let .Reg { num, size: 4, .. } = insns[k - 2].a else { return .None }
+    let .Imm { value: last, .. } = insns[k - 2].b else { return .None }
+    let .Mem(m) = insns[k].a else { return .None }
+    if last < 0 || last > LAST_CASE || m.base != NO_REG || m.index != num || m.scale != 4 || m.size != 4 || m.segment != 0 { return .None }
+    let base: u64 = pe.header.image_base
+    let address: u64 = truncated(m.disp, 4)
+    if address < base { return .None }
+    let at: u64 = address - base
+    let to: Vec<u64> = []
+    for n in 0..last.to_u64() + 1 {
+        let entry: u64 = u32_at(bytes, pe, at + n * 4)?
+        if entry < base { return .None }
+        to.push(entry - base)
+    }
+    .Some(Dense { at, to })
+}
+
 /// The same for x64 or 32-bit x86 code, where the next function that is known starts at `next`.
 priv fn scan_to(bytes: [u8], pe: view binfmt.PeFile, rva: u64, next: Option<u64>) -> Option<Span> {
     let code = code_at(bytes, pe, rva, FUNCTION_CAP)?
@@ -114,9 +146,22 @@ priv fn scan_to(bytes: [u8], pe: view binfmt.PeFile, rva: u64, next: Option<u64>
     if next is .Some(start) { limit = std.num.min(limit, start) }
     let at: u64 = rva
     let furthest: u64 = rva
+    // Where the two instructions before this one start.
+    let (one, two): (u64, u64) = (rva, rva)
     while at < limit {
         let from: u64 = code.start + (at - rva)
         let i = if x86 { decode_x86(bytes[..code.end], from, at) } else { decode(bytes[..code.end], from, at) }
+        if x86 && i.flow is .JumpIndirect && one < two {
+            let last: Vec<Insn> = []
+            for before in [one, two, at] { last.push(decode_x86(bytes[..code.end], code.start + (before - rva), before)) }
+            if dense_table(bytes, pe, last, 2) is .Some(dense) {
+                let inside: bool = true
+                for to in dense.to { if to < rva || to >= limit { inside = false } }
+                if inside { for to in dense.to { furthest = std.num.max(furthest, to) } }
+            }
+        }
+        one = two
+        two = at
         at = i.next()
         let ends: bool = match i.flow {
             .Branch { target } => { if target < limit { furthest = std.num.max(furthest, target) }; false },

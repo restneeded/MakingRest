@@ -335,7 +335,10 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   gets to can also go on with the next round, which is an `if` with a `continue` that first sets the variables too, as in `if (var_2 + 1 == param_2) { var_2 = var_2 + 1; continue; }`. It goes to the
   test of a `while`, or to that of a `do` that has a `break` after it, by the branch itself or by a `jmp` of its own that the branch skips. In a `do` without one after it, the rest of the body is in an `if` or a `? :` instead. A loop can have any number
   of both, in any order, and every round that none of those before it ended gets to each of them. A `continue`
-  right after a call, one that goes on with the loop around its own or one that skips the test of a `do` is refused. In nested loops each `break` and `continue` is one of the innermost loop around it. A parameter
+  right after a call, one that goes on with the loop around its own or one that skips the test of a `do` is refused. In nested loops each `break` and `continue` is one of the innermost loop around it. A `jmp` through a table of
+  addresses, right after `cmp` of the index with its last value and `ja`, is a `switch`, as in `switch (param_1) { case 1: case 3: return 10; default: return -1; }`. A constant
+  that the code adds to the index or subtracts from it is in the cases instead, and an index that leads to the default has no case. Every case, and the default, has to
+  only return a value, and every entry has to lead into the function. Any other switch is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number or
   passed on is refused, and so is a call of a function that does this. One that is returned as it is, also when it is just left in `eax`, gives the function its type.
