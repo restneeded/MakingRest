@@ -11044,6 +11044,71 @@ test "a do with a continue in a 32-bit x86 file keeps its break and goes to its 
     assert c_x86("8b4c2404 33c0 33d2 42 3b542408 7402 03c2 3bd1 7cf3 c3")?.trim() == plain.trim()
 }
 
+test "a continue that is a jmp of its own in a 32-bit x86 file reads as one that is the branch itself" {
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; 0x1008: cmp edx, ecx; jge 0x1019; inc edx; cmp edx, [esp + 8]; jne 0x1015; jmp 0x1008;
+    // 0x1015: add eax, edx; jmp 0x1008; 0x1019: ret
+    let c: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+            int var_2;
+
+            var_1 = 0;
+            var_2 = 0;
+            while (var_2 < param_1) {
+                if (var_2 + 1 == param_2) {
+                    var_2 = var_2 + 1;
+                    continue;
+                }
+                var_1 = var_1 + (var_2 + 1);
+                var_2 = var_2 + 1;
+            }
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 33d2 3bd1 7d0d 42 3b542408 7502 ebf3 03c2 ebef c3")?.trim() == c.trim()
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; 0x1008: inc edx; cmp edx, [esp + 8]; jne 0x1011; jmp 0x1018;
+    // 0x1011: add eax, edx; cmp eax, 100; jg 0x101c; 0x1018: cmp edx, ecx; jl 0x1008; 0x101c: ret
+    let last: str = """
+        int Max(int param_1, int param_2) {
+            int var_1;
+            int var_2;
+
+            var_1 = 0;
+            var_2 = 0;
+            do {
+                if (var_2 + 1 == param_2) {
+                    var_2 = var_2 + 1;
+                    continue;
+                }
+                if (var_1 + (var_2 + 1) > 100) {
+                    var_1 = var_1 + (var_2 + 1);
+                    var_2 = var_2 + 1;
+                    break;
+                }
+                var_1 = var_1 + (var_2 + 1);
+                var_2 = var_2 + 1;
+            } while (var_2 < param_1);
+            return var_1;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 33d2 42 3b542408 7502 eb07 03c2 83f864 7f04 3bd1 7cec c3")?.trim() == last.trim()
+}
+
+test "a continue that is a jmp of its own past the test of a do or in nested loops in a 32-bit x86 file is refused" {
+    let refused: [(str, str); 2] = [
+        // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; 0x1008: inc edx; cmp edx, [esp + 8]; jne 0x1011; jmp 0x1008;
+        // 0x1011: add eax, edx; cmp edx, ecx; jl 0x1008; ret
+        ("8b4c2404 33c0 33d2 42 3b542408 7502 ebf7 03c2 3bd1 7cf1 c3", "0x100f"),
+        // mov ecx, [esp + 4]; xor eax, eax; 0x1006: xor edx, edx; 0x1008: cmp edx, ecx; jge 0x1017; inc edx; cmp edx, 5; jne 0x1014; jmp 0x1008;
+        // 0x1014: inc eax; jmp 0x1008; 0x1017: cmp eax, 50; jl 0x1006; ret
+        ("8b4c2404 33c0 33d2 3bd1 7d0b 42 83fa05 7502 ebf4 40 ebf1 83f832 7cea c3", "0x1012"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a loop that goes back from two places at rva ${r.1} is not supported"
+    }
+}
+
 test "a continue in nested loops, with a call in its condition or past the test of a do in a 32-bit x86 file is refused" {
     let refused: [(str, str); 3] = [
         // mov ecx, [esp + 4]; xor eax, eax; 0x1006: xor edx, edx; 0x1008: cmp edx, ecx; jge 0x1015; inc edx; cmp edx, 5; je 0x1008; inc eax; jmp 0x1008;

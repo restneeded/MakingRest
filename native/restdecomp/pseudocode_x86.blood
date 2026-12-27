@@ -6621,6 +6621,26 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
     graph_of(src, insns, span)
 }
 
+/// Makes a branch over a lone `jmp` to the test of its loop one that goes to that test itself. The test is the first block of the loop, or the
+/// one that goes back to it. Only when the branch, its other side and the test are in no loop inside that one.
+priv fn direct_continues(insns: [Insn], mut g: Cfg) {
+    let o = order_of(g.succs)
+    for k in o.list {
+        let b = g.blocks[k]
+        if !(b.end is .Goto) || b.tail != NONE || b.last != b.first + 1 || o.preds[k].len() != 1 { continue }
+        if !(insns[b.first].flow is .Jump { .. }) { continue }
+        let (from, goal, head): (u64, u64, u64) = (o.preds[k][0], g.succs[k][0], o.inner[k])
+        if head == NONE || o.inner[from] != head || o.inner[goal] != head { continue }
+        if !(g.blocks[from].end is .Branch) || g.succs[from].len() != 2 { continue }
+        if goal != head && !(g.blocks[goal].end is .Branch && g.succs[goal].contains(head)) { continue }
+        let side: u64 = if g.succs[from][0] == k { 0 } else { 1 }
+        let other: u64 = g.succs[from][1 - side]
+        if other == k || other == goal || o.inner[other] != head { continue }
+        g.succs[from][side] = goal
+        g.succs[k] = []
+    }
+}
+
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
@@ -6702,6 +6722,7 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
         let all: bool = skip.len() >= LARGEST_SKIP
         let pairs: Vec<Option<Pair>> = if all { Vec.filled(g.blocks.len(), .None) } else { pair_blocks(insns, mut g, skip) }
         let shorts: Vec<Option<Short>> = if chains { chain_blocks(insns, mut g, pairs, separate) } else if joins { short_blocks(insns, mut g, pairs, separate) } else { Vec.filled(g.blocks.len(), .None) }
+        if breaks { direct_continues(insns, mut g) }
         let paired: bool = false
         for k in 0..pairs.len() { if pairs[k] is .Some(_) { paired = true } }
         let ordered: Vec<bool> = []

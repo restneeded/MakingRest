@@ -331,7 +331,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `if (var_1 + var_2 > 100) { var_1 = var_1 + var_2; break; }`, which first sets the variables that the round changed before it. One with a
   second `break`, one in an `if`, one right after a call or one in nested loops, or a `return`, is refused. One branch that every round
   gets to can go on with the next round, which is an `if` with a `continue` that first sets the variables too, as in `if (var_2 + 1 == param_2) { var_2 = var_2 + 1; continue; }`. It goes to the
-  test of a `while`, or to that of a `do` that has a `break` after it. In a `do` without one, the rest of the body is in an `if` or a `? :` instead. A second `continue`, one
+  test of a `while`, or to that of a `do` that has a `break` after it, by the branch itself or by a `jmp` of its own that the branch skips. In a `do` without one, the rest of the body is in an `if` or a `? :` instead. A second `continue`, one
   right after a call, one in nested loops or one that skips the test of a `do` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number or
