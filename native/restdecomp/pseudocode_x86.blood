@@ -10,7 +10,7 @@
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
-/// while the control word that the function set makes that truncate. `fld` and `fstp` of 10 bytes copy a `long double`, which is a parameter of three slots, on the stack, or what a pointer parameter points to at its address or a fixed offset, and can be returned. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and another one, a `double` or a `float`, which has a cast to `long double`, also of each operand when it was computed on the x87 stack and not stored. So has an integer of `fild`, `fiadd` and so on, with or without a sign, and a constant that x87 made is one with all its bits. `fstp` of one as a `double` or `float` is a cast of all of it, and so is `fisttp`, or `fistp` that truncates, to an integer. The comparisons below take one too, except `fxam`, and cast the other side to it. The math instructions below are the `long double` functions of `<math.h>` for one, such as `sqrtl`, also when only one of two operands is one. Any other use of one is refused, also arithmetic with one and a `double` or `float` result of a call that was not stored. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float` or `double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. When nothing removes its arguments and the stack is right without that, it is a pointer to a stdcall function, with the same arguments and results. When the block also sets `ecx` before the call and nothing reads that, it is a pointer to a thiscall function, with that, an integer of 4 bytes or a pointer parameter, as its first argument, and with the same others and results. When it sets `edx` so too, it is a pointer to a fastcall function, with these two, each an integer of 4 bytes or a pointer parameter, as its first arguments, and with the same others and results. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. One through a pointer that the code loads at a fixed offset from a pointer parameter, or from one that was loaded so, has the same arguments, results and conventions, with a cast of that to its type. When it is loaded through a pointer parameter in `ecx`, without arguments on the stack or with ones that nothing removes, that is also the first argument of a thiscall function. So it is when that is a table of them, which a register was loaded with right at the address in `ecx`, and the call goes through that register. A branch on a
+/// while the control word that the function set makes that truncate. `fld` and `fstp` of 10 bytes copy a `long double`, which is a parameter of three slots, on the stack, or what a pointer parameter points to at its address or a fixed offset, and can be returned. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and another one, a `double` or a `float`, which has a cast to `long double`, also of each operand when it was computed on the x87 stack and not stored. So has an integer of `fild`, `fiadd` and so on, with or without a sign, and a constant that x87 made is one with all its bits. `fstp` of one as a `double` or `float` is a cast of all of it, and so is `fisttp`, or `fistp` that truncates, to an integer. The comparisons below take one too, except `fxam`, and cast the other side to it. The math instructions below are the `long double` functions of `<math.h>` for one, such as `sqrtl`, also when only one of two operands is one. Any other use of one is refused, also arithmetic with one and a `double` or `float` result of a call that was not stored. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float`, `double` or `long double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, a `long double` when it stores all 10 bytes of that or uses it with another one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. When nothing removes its arguments and the stack is right without that, it is a pointer to a stdcall function, with the same arguments and results but a `long double`. When the block also sets `ecx` before the call and nothing reads that, it is a pointer to a thiscall function, with that, an integer of 4 bytes or a pointer parameter, as its first argument, and with the same others and results. When it sets `edx` so too, it is a pointer to a fastcall function, with these two, each an integer of 4 bytes or a pointer parameter, as its first arguments, and with the same others and results. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. One through a pointer that the code loads at a fixed offset from a pointer parameter, or from one that was loaded so, has the same arguments, results and conventions but a `long double`, with a cast of that to its type. When it is loaded through a pointer parameter in `ecx`, without arguments on the stack or with ones that nothing removes, that is also the first argument of a thiscall function. So it is when that is a table of them, which a register was loaded with right at the address in `ecx`, and the call goes through that register. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -341,7 +341,7 @@ priv struct Machine {
     regs: Vec<Held>
     /// By distance from the return address, always a multiple of 4.
     slots: Map<i64, Held>
-    /// By distance from the return address, the `push` of this block that last wrote there, or the store of a `float` or `double` through `esp`. Any other write there loses it, and so does a load of a `float` or `double` from there.
+    /// By distance from the return address, the `push` of this block that last wrote there, or the store of a `float`, `double` or `long double` through `esp`. Any other write there loses it, and so does a load of one of these from there.
     pushed: Map<i64, u64>
     /// The registers, by number, and stack slots of the function itself, by distance, that have the 0 of an `xor` of a register with itself.
     cleared: Vec<i64>
@@ -358,8 +358,8 @@ priv struct Machine {
     floats: Map<u64, u64>
     /// By the first of its three parameters, the x87 instruction that last loaded a `long double`.
     twords: Map<u64, u64>
-    /// Whether the function loads, stores or passes on a `long double`, also through a pointer, or calls one that returns it. No call of it is read then
-    /// when it also calls one of its parameters, and it is not read as a stdcall one when it calls any pointer.
+    /// Whether the function loads, stores or passes on a `long double`, also through a pointer, or calls one that returns it. It is not read as a stdcall
+    /// one then when it calls any pointer.
     has_tword: bool
     /// By parameter that is called, that call, the type of its result, which is empty for none, `DROPPED`, one of 8 bytes, or an `int` that is only known at the end, the type of each argument, which is `int` until then, and its convention. A loaded function pointer has a number from `CALLED` on.
     functions: Map<u64, (u64, str, Vec<str>, Convention)>
@@ -1561,18 +1561,20 @@ priv fn Machine.real_at(mut m: Machine, image: view Image, at: Mem) -> u64 fails
     m.real(low, high, "a load of a `double` that was not stored as one")?
 }
 
-/// Notes that a `float` or `double` was stored at `at` on the stack. Through `esp` that is how one is pushed, after a `sub` or a `push` that makes room.
+/// Notes that a `float`, `double` or `long double` was stored at `at` on the stack. Through `esp` that is how one is pushed, after a `sub` or a `push` that makes room.
 priv fn Machine.push_stored(mut m: Machine, at: Mem) fails { BadImage } {
     if at.base != 4 || at.index != NO_REG { return }
     let .Stack(slot) = m.address(at)? else { return }
     m.pushed.insert(slot, m.rva)
-    if at.size == 8 { m.pushed.insert(slot + 4, m.rva) }
+    if at.size >= 8 { m.pushed.insert(slot + 4, m.rva) }
+    if at.size == 10 { m.pushed.insert(slot + 8, m.rva) }
 }
 
-/// Notes that the `float` or `double` at `at` on the stack was loaded, so it can be a variable of the function and not an argument.
+/// Notes that the `float`, `double` or `long double` at `at` on the stack was loaded, so it can be a variable of the function and not an argument.
 priv fn Machine.unpush(mut m: Machine, at: Mem) fails { BadImage } {
     let .Stack(slot) = m.address(at)? else { return }
-    if at.size == 8 { let _ = m.pushed.remove(slot + 4) }
+    if at.size >= 8 { let _ = m.pushed.remove(slot + 4) }
+    if at.size == 10 { let _ = m.pushed.remove(slot + 8) }
     let _ = m.pushed.remove(slot)
 }
 
@@ -2256,6 +2258,7 @@ priv fn Machine.push_tword(mut m: Machine, at: Mem) fails { BadImage } {
     let low: Held = m.read(.Mem(places[0]))?
     let middle: Held = m.read(.Mem(places[1]))?
     let high: Held = m.read(.Mem(places[2]))?
+    m.unpush(at)?
     let value: u64 = m.tword(low, middle, high, "a load of a `long double` that was not stored as one")?
     m.push_top(value)?
 }
@@ -2275,6 +2278,7 @@ priv fn Machine.pop_tword(mut m: Machine, at: Mem) fails { BadImage } {
     m.on_stack(at)?
     let places: [Mem; 3] = tword_slots(at)
     for k in 0..3u64 { m.write(.Mem(places[k]), .Tword { value, part: k.to_u8() })? }
+    m.push_stored(at)?
 }
 
 /// The signed integer of 8 bytes at `at`: what a parameter points to, or two stack slots, as for an argument of a call. With 0 in
@@ -3336,7 +3340,7 @@ priv fn import_callee(full: str) -> Option<Callee> {
 
 /// How the function that was read into `m` is called: with integers, pointers, `double` and `float`, as far as it reads its
 /// parameters, for nothing, an `int` or a `long long`, also an unsigned one, a `double`, a `float`, a `long double` or a typed pointer. It can take a `long double`
-/// too, unless it also calls one of its parameters. Any other signature is none.
+/// and pointers to functions too. Any other signature is none.
 priv fn Machine.signature(m: Machine) -> Option<Callee> {
     let kind: str = m.returns.clone() ?? ""
     let wide: bool = is_long(kind)
@@ -3348,7 +3352,6 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
             continue
         }
         if m.functions.get_cloned(k + 1) is .Some((_, gives, takes, way)) {
-            if m.has_tword { return .None }
             casts.push(function_type(gives, takes, way, ""))
             continue
         }
@@ -3503,7 +3506,7 @@ priv fn resets_stack(insns: [Insn]) -> bool {
 }
 
 /// What a call of a parameter leaves in `ST(0)`, as the instructions from `from` to `end` in its block use it: a `float` when they only store it as
-/// one, `DROPPED` when they only drop it, and otherwise a `double`, which also has every `float` as it is. Empty when they do not use it, as for an
+/// one, `DROPPED` when they only drop it, a `long double` when `long_result` finds that, and otherwise a `double`, which also has every `float` as it is. Empty when they do not use it, as for an
 /// integer or nothing. The x87 stack is empty at a call, so what is there after it and was not pushed since is its result.
 priv fn top_result(insns: [Insn], from: u64, end: u64) -> str {
     // How many values are above it.
@@ -3519,15 +3522,59 @@ priv fn top_result(insns: [Insn], from: u64, end: u64) -> str {
             if i.a is .Mem(at) { if i.name == "fstp" && at.size == 4 { return "float" } }
         }
         if i.name is "fincstp" | "fdecstp" | "ffree" | "ffreep" { return "" }
-        if far != NONE && far >= over { return if far == over { "double" } else { "" } }
+        if far != NONE && far >= over { return if far == over { real_result(insns, from, end) } else { "" } }
         if i.name is "fld" | "fild" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" { over += 1; continue }
         // All others use `ST(0)`, and these also `ST(1)`.
-        if over == 0 || (over == 1 && i.name is "fcompp" | "fucompp" | "fpatan" | "fyl2x" | "fyl2xp1" | "fscale" | "fprem" | "fprem1") { return "double" }
+        if over == 0 || (over == 1 && i.name is "fcompp" | "fucompp" | "fpatan" | "fyl2x" | "fyl2xp1" | "fscale" | "fprem" | "fprem1") { return real_result(insns, from, end) }
         if i.name is "fsincos" | "fptan" | "fxtract" { over += 1 }
         else if i.name is "fcompp" | "fucompp" { over -= 2 }
         else if i.name is "fstp" | "fistp" | "fisttp" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubrp" | "fdivrp" | "fcomp" | "fucomp" | "ficomp" | "fcompi" | "fucompi" | "fpatan" | "fyl2x" | "fyl2xp1" { over -= 1 }
     }
     ""
+}
+
+/// The type of a result in `ST(0)` that `top_result` finds the code to compute with or to store as more than a `float`.
+priv fn real_result(insns: [Insn], from: u64, end: u64) -> str { if long_result(insns, from, end) { "long double" } else { "double" } }
+
+/// Whether the instructions from `from` to `end` use what a call left in `ST(0)`, or what they computed with it on the x87 stack, as a `long double`: they store all 10
+/// bytes of it, or compute or compare it with a `long double` that they loaded. x87 does not show which type the function returned, and a `long double` has all that can be there.
+priv fn long_result(insns: [Insn], from: u64, end: u64) -> bool {
+    // For each x87 register, with `ST(0)` last, whether it has the result or something made with it, and whether it has a `long double` or something made with one.
+    let held: Vec<(bool, bool)> = [(true, false)]
+    for k in from..end {
+        let i: view Insn = insns[k]
+        if !i.known || !(i.flow is .Next) || i.name is "fincstp" | "fdecstp" | "ffree" | "ffreep" { return false }
+        if !i.name.starts_with("f") || i.name is "fnop" | "fnstsw" | "fnstcw" | "fldcw" { continue }
+        if i.name is "fild" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2" { held.push((false, false)); continue }
+        let far: u64 = NONE
+        if i.a is .Reg { num, .. } { far = num.to_u64() }
+        let size: u8 = 0
+        if i.a is .Mem(at) { size = at.size }
+        if i.name == "fld" && far == NONE { held.push((false, size == 10)); continue }
+        // These have `ST(1)` as their other operand.
+        if i.name is "fcompp" | "fucompp" | "fpatan" | "fyl2x" | "fyl2xp1" | "fscale" | "fprem" | "fprem1" { far = 1 }
+        if held.len() == 0 || (far != NONE && far >= held.len()) { return false }
+        let top: u64 = held.len() - 1
+        let at: u64 = if far == NONE { top } else { top - far }
+        let (first, second): ((bool, bool), (bool, bool)) = (held[top], held[at])
+        if i.name == "fld" { held.push(second); continue }
+        if i.name == "fxch" { held[top] = second; held[at] = first; continue }
+        if i.name is "fsincos" | "fptan" | "fxtract" { held.push(first); continue }
+        if i.name is "fst" | "fstp" {
+            if size == 10 && first.0 { return true }
+            if far != NONE { held[at] = first }
+        } else {
+            let both: (bool, bool) = (first.0 || second.0, first.1 || second.1)
+            if both.0 && both.1 { return true }
+            // Without a second operand, and for `fscale`, `fprem` and `fprem1`, only `ST(0)` changes.
+            if !i.name.starts_with("fcom") && !i.name.starts_with("fucom") {
+                if i.name is "fscale" | "fprem" | "fprem1" || (i.b is .None && !(i.name is "fpatan" | "fyl2x" | "fyl2xp1") && !i.name.ends_with("p")) { held[top] = both } else { held[at] = both }
+            }
+        }
+        if i.name is "fcompp" | "fucompp" { let _ = held.try_pop() }
+        if i.name is "fcompp" | "fucompp" | "fstp" | "fistp" | "fisttp" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubrp" | "fdivrp" | "fcomp" | "fucomp" | "ficomp" | "fcompi" | "fucompi" | "fpatan" | "fyl2x" | "fyl2xp1" { let _ = held.try_pop() }
+    }
+    false
 }
 
 /// What a call of a parameter leaves in `edx` and `eax`, as the instructions from `from` to `end` in its block use it, where `jump` is the branch at the
@@ -3602,8 +3649,8 @@ priv fn Machine.can_be_argument(m: Machine, at: i64) -> bool {
     !(held == .Entry(3) || held == .Entry(5) || held == .Entry(6) || held == .Entry(7))
 }
 
-/// The arguments from `top` on, when they have exactly the `removed` times 4 bytes that the caller removes: integers of 4 bytes, and each `float` or
-/// `double` that was stored there, which is given as its low half. More than one integer, and any `float` or `double`, must be pushed in this block,
+/// The arguments from `top` on, when they have exactly the `removed` times 4 bytes that the caller removes: integers of 4 bytes, and each `float`,
+/// `double` or `long double` that was stored there, which is given as its first 4 bytes. More than one integer, and any of these, must be pushed in this block,
 /// since the caller can also remove a variable of its own along with them. None for anything else.
 priv fn Machine.pushed_arguments(m: Machine, top: i64, removed: u64) -> Option<Vec<Held>> {
     let given: Vec<Held> = []
@@ -3622,6 +3669,15 @@ priv fn Machine.pushed_arguments(m: Machine, top: i64, removed: u64) -> Option<V
             if !m.pushed.contains(at) || !m.pushed.contains(at + 4) || m.slots.get_cloned(at + 4)? != (.Real { value, high: true }) { return .None }
             given.push(held)
             at += 8
+            continue
+        }
+        if held is .Tword { value, part: 0 } {
+            for part in 0..3u64 {
+                let next: i64 = at + part.to_i64() * 4
+                if !m.pushed.contains(next) || m.slots.get_cloned(next)? != (.Tword { value, part: part.to_u8() }) { return .None }
+            }
+            given.push(held)
+            at += 12
             continue
         }
         if !(held is .Number(_) | .Value(_)) { return .None }
@@ -3682,13 +3738,14 @@ priv fn Machine.receives(m: Machine, n: u64, table: bool) -> bool {
     place.starts_with(start) && !std.text.contains(place[start.len()..], "+")
 }
 
-/// A call through `o` of parameter `n`, or of the loaded function pointer with this number in `functions`, whose C is `name`, without arguments, or with integers of 4 bytes, pointer parameters and stored `float` and `double` numbers when the caller removes just those right
+/// A call through `o` of parameter `n`, or of the loaded function pointer with this number in `functions`, whose C is `name`, without arguments, or with integers of 4 bytes, pointer parameters and stored `float`, `double` and `long double` numbers when the caller removes just those right
 /// after it, as `removed` counts them. Nothing else tells how many a pointer takes, so it is refused when something more that can be one
 /// is on top of the stack or in a register that other conventions use for that. `gives` is its result in `ST(0)`, as `top_result` finds it,
 /// or the one of 8 bytes that `wide_result` finds. Without `removed`, one with arguments is stdcall, unless the function `resets` the stack pointer.
 /// It is thiscall when `sets_for_call` finds that `ecx` was set for it, as `in_ecx` says, and fastcall when `edx` was too, as `in_edx` says.
 /// `loads` says that the pointer, or the table that `o` loads it from, was also loaded through that `ecx`. Then it is only thiscall when `receives` finds that, the caller does not remove
 /// what is on the stack, if anything is, and neither that nor `edx` can have the same or another first argument.
+/// A `long double` is only an argument or result of a parameter that is cdecl.
 priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, removed: Option<u64>, gives: str, resets: bool, in_ecx: bool, in_edx: bool, loads: bool) fails { BadImage } {
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     let clear: bool = true
@@ -3765,12 +3822,15 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, re
     }
     let what: str = called_kind(n)
     if !clear { fail m.refuse("an indirect call of $what that can have arguments") }
+    let long: bool = gives == "long double"
+    for held in given { if held is .Tword { .. } { long = true } }
+    if long && (way != .Cdecl || n >= CALLED) { fail m.refuse("an indirect call of $what with a `long double`${if way != .Cdecl { " that is not cdecl" } else { "" }}") }
     let casts: Vec<str> = []
     let takes: Vec<str> = []
     let from: Vec<(u64, str)> = []
     for held in given {
-        if held is .Single(_) | .Real { .. } {
-            let kind: str = if held is .Single(_) { "float" } else { "double" }
+        if held is .Single(_) | .Real { .. } | .Tword { .. } {
+            let kind: str = if held is .Single(_) { "float" } else if held is .Real { .. } { "double" } else { "long double" }
             casts.push(kind.clone())
             takes.push(kind.clone())
             from.push((NONE, kind))
@@ -3789,15 +3849,15 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, name: str, o: Operand, re
         if before.len() != given.len() { fail m.refuse("$what that is called with different numbers of arguments") }
         if used != way { fail m.refuse("$what that is called with different calling conventions") }
         // One that is only dropped has the type that another call shows.
-        if result == DROPPED && known is "float" | "double" { result = known.clone() }
+        if result == DROPPED && known is "float" | "double" | "long double" { result = known.clone() }
         // So has one of 8 bytes that nothing here tells the sign of.
         if result == EITHER_SIGN && is_long(known) { result = known.clone() }
-        if known != result && !(known == DROPPED && result is "float" | "double") { fail m.refuse("$what that is called with different types of results") }
+        if known != result && !(known == DROPPED && result is "float" | "double" | "long double") { fail m.refuse("$what that is called with different types of results") }
     }
     if result == EITHER_SIGN { result = wide_type(true) }
     m.functions.insert(n, (m.rva, result.clone(), takes, way))
     // It has no address here, so it is not one of the calls that `read_x86` gives.
-    m.apply(Call { from_rva: m.rva, to_rva: NONE, name: name.clone(), is_import: false }, .Some(Callee { casts, returns: true, pointer: false, signed: result == wide_type(true), wide: is_long(result), real: result == "double" || result == DROPPED, single: result == "float", cleans, in_registers, declared: "" }))?
+    m.apply(Call { from_rva: m.rva, to_rva: NONE, name: name.clone(), is_import: false }, .Some(Callee { casts, returns: true, pointer: false, signed: result == wide_type(true), wide: is_long(result), real: result == "double" || result == DROPPED, single: result == "float", tword: result == "long double", cleans, in_registers, declared: "" }))?
     m.passed.insert(m.calls.len(), (n, from))
 }
 

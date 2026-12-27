@@ -3274,6 +3274,120 @@ test "an indirect call in a 32-bit x86 file of a parameter whose double result i
     assert image_c_x86(coded_x86("55 8bec ff7514 83ec08 dd450c dd1c24 ff5508 83c40c dd450c dec1 5d c3"))? == c
 }
 
+test "an indirect call in a 32-bit x86 file of a parameter whose long double result is computed with is one of a pointer to a long double function" {
+    // push ebp; mov ebp, esp; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp]; call [ebp + 8]; add esp, 12
+    let call = "55 8bec 83ec0c db6d0c db3c24 ff5508 83c40c"
+    let made = "long double call_1 = param_1(param_2);"
+    let pointer = "long double (*param_1)(long double), long double param_2"
+    let cases: [(str, str); 7] = [
+        // fld tbyte ptr [ebp + 12]; fmulp; pop ebp; ret
+        ("$call db6d0c dec9 5d c3", "long double Max($pointer) {\n    $made\n    return call_1 * param_2;\n}\n"),
+        // mov ecx, [ebp + 24]; fstp tbyte ptr [ecx]; xor eax, eax; pop ebp; ret
+        ("$call 8b4d18 db39 33c0 5d c3", "int Max($pointer, long double* param_3) {\n    $made\n    *param_3 = call_1;\n    return 0;\n}\n"),
+        // fsqrt; fmul qword ptr [ebp + 24]; fld tbyte ptr [ebp + 12]; fxch; fsubp; pop ebp; ret, which first meets a `double`
+        ("$call d9fa dc4d18 db6d0c d9c9 dee9 5d c3", "long double Max($pointer, double param_3) {\n    $made\n    return param_2 - sqrtl(call_1) * ((long double)param_3);\n}\n"),
+        // fld tbyte ptr [ebp + 12]; fcompp; fnstsw ax; sahf; jbe 0x1024; mov eax, 1; pop ebp; ret; 0x1024: xor eax, eax; pop ebp; ret
+        ("$call db6d0c ded9 dfe0 9e 7607 b801000000 5d c3 33c0 5d c3", "int Max($pointer) {\n    $made\n    if (param_2 > call_1) {\n        return 1;\n    }\n    return 0;\n}\n"),
+        // fadd qword ptr [ebp + 24]; pop ebp; ret, where nothing shows a `long double` result
+        ("$call dc4518 5d c3", "double Max(double (*param_1)(long double), long double param_2, double param_3) {\n    double call_1 = param_1(param_2);\n    return call_1 + param_3;\n}\n"),
+        // sub esp, 12; fstp tbyte ptr [esp]; call [ebp + 8]; add esp, 12; fstp st(0); mov eax, 7; pop ebp; ret
+        ("$call 83ec0c db3c24 ff5508 83c40c ddd8 b807000000 5d c3", "int Max($pointer) {\n    $made\n    param_1(call_1);\n    return 7;\n}\n"),
+        // call [esp + 4]; fstp st(0); call [esp + 4]; fld tbyte ptr [esp + 8]; faddp; ret
+        ("ff542404 ddd8 ff542404 db6c2408 dec1 c3",
+            "long double Max(long double (*param_1)(void), long double param_2) {\n    param_1();\n    long double call_2 = param_1();\n    return call_2 + param_2;\n}\n"),
+    ]
+    for c in cases { assert image_c_x86(coded_x86(c.0))? == c.1 }
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with an int, a long double, a double, a float and a pointer has their types" {
+    // push ebp; mov ebp, esp; push [ebp + 40]; sub esp, 24; fld dword ptr [ebp + 36]; fstp dword ptr [esp + 20]; fld qword ptr [ebp + 28];
+    // fstp qword ptr [esp + 12]; fld tbyte ptr [ebp + 16]; fstp tbyte ptr [esp]; push [ebp + 12]; call [ebp + 8]; add esp, 32
+    let call = "55 8bec ff7528 83ec18 d94524 d95c2414 dd451c dd5c240c db6d10 db3c24 ff750c ff5508 83c420"
+    let types = "int, long double, double, float, long double*"
+    let others = "int param_2, long double param_3, double param_4, float param_5, long double* param_6"
+    let given = "param_1(param_2, param_3, param_4, param_5, param_6);"
+    // mov ecx, [ebp + 40]; fstp tbyte ptr [ecx]; mov eax, [ebp + 12]; pop ebp; ret
+    assert image_c_x86(coded_x86("$call 8b4d28 db39 8b450c 5d c3"))?
+        == "int Max(long double (*param_1)($types), $others) {\n    long double call_1 = $given\n    *param_6 = call_1;\n    return param_2;\n}\n"
+    // add eax, [ebp + 12]; mov ecx, [ebp + 40]; fld tbyte ptr [ecx]; fstp tbyte ptr [ecx + 12]; pop ebp; ret
+    assert image_c_x86(coded_x86("$call 03450c 8b4d28 db29 db790c 5d c3"))?
+        == "int Max(int (*param_1)($types), $others) {\n    long double var_1;\n\n    int call_1 = $given\n    var_1 = *param_6;\n    *(long double*)((char*)param_6 + 12) = var_1;\n    return call_1 + param_2;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to a function with a long double that a test for 0 skips is in an if or after a return" {
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call eax; add esp, 12
+    let call = "83ec0c db6c2414 db3c24 ffd0 83c40c"
+    // mov eax, [esp + 4]; test eax, eax; je 0x1019; the call; fstp st(0); 0x1019: mov eax, 7; ret, which drops the result
+    assert image_c_x86(coded_x86("8b442404 85c0 7411 $call ddd8 b807000000 c3"))?
+        == "int Max(double (*param_1)(long double), long double param_2) {\n    if (param_1 != 0) {\n        param_1(param_2);\n    }\n    return 7;\n}\n"
+    // The same without the fstp, for a function that returns nothing
+    assert image_c_x86(coded_x86("8b442404 85c0 740f $call b807000000 c3"))?
+        == "int Max(void (*param_1)(long double), long double param_2) {\n    if (param_1 != 0) {\n        param_1(param_2);\n    }\n    return 7;\n}\n"
+    // cmp dword ptr [esp + 4], 0; jne 0x100c; fld tbyte ptr [esp + 8]; ret; 0x100c: the call as call [esp + 16]; fld tbyte ptr [esp + 8]; faddp; ret
+    assert image_c_x86(coded_x86("837c240400 7505 db6c2408 c3 83ec0c db6c2414 db3c24 ff542410 83c40c db6c2408 dec1 c3"))?
+        == "long double Max(long double (*param_1)(long double), long double param_2) {\n    if (param_1 == 0) {\n        return param_2;\n    }\n    long double call_1 = param_1(param_2);\n    return call_1 + param_2;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with a long double and a wrong cleanup or another convention is refused" {
+    let unclear = "an indirect call of a parameter that can have arguments"
+    let refused: Vec<(str, str)> = []
+    // push ebp; mov ebp, esp; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp]; call [ebp + 8]; add esp, 4, 8, 16 or 24; inc eax; leave; ret.
+    // The second is right for one of 8 bytes, and the third for one of 16.
+    let one = "55 8bec 83ec0c db6d0c db3c24 ff5508"
+    for size in ["04", "08", "10", "18"] { refused.push(("$one 83c4$size 40 c9 c3", "$unclear at rva 0x100c")) }
+    // The same without an add, where `leave` hides who removed them
+    refused.push(("$one 40 c9 c3", "$unclear at rva 0x100c"))
+    // push ebp; mov ebp, esp; push [ebp + 24]; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp]; call [ebp + 8]; add esp, 4, 8, 12 or 20; inc eax; leave; ret
+    for size in ["04", "08", "0c", "14"] { refused.push(("55 8bec ff7518 83ec0c db6d0c db3c24 ff5508 83c4$size 40 c9 c3", "$unclear at rva 0x100f")) }
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; fld tbyte ptr [esp]; fstp st(0); call [esp + 16]; add esp, 12; inc eax; ret,
+    // where it can be a variable
+    refused.push(("83ec0c db6c2414 db3c24 db2c24 ddd8 ff542410 83c40c 40 c3", "$unclear at rva 0x100f"))
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; inc eax; ret, which is stdcall
+    refused.push(("83ec0c db6c2414 db3c24 ff542410 40 c3", "an indirect call of a parameter with a `long double` that is not cdecl at rva 0x100a"))
+    // The same with mov ecx, 5 before the call, which is thiscall, and with mov edx, 6 too, which is fastcall
+    refused.push(("83ec0c db6c2414 db3c24 b905000000 ff542410 40 c3", "an indirect call of a parameter with a `long double` that is not cdecl at rva 0x100f"))
+    refused.push(("83ec0c db6c2414 db3c24 b905000000 ba06000000 ff542410 40 c3", "an indirect call of a parameter with a `long double` that is not cdecl at rva 0x1014"))
+    // push 5; call [esp + 8]; fld tbyte ptr [esp + 8]; faddp; ret, which is stdcall with a `long double` result
+    refused.push(("6a05 ff542408 db6c2408 dec1 c3", "an indirect call of a parameter with a `long double` that is not cdecl at rva 0x1002"))
+    // mov ecx, 5; call [esp + 4]; fld tbyte ptr [esp + 8]; faddp; ret, which is thiscall with one
+    refused.push(("b905000000 ff542404 db6c2408 dec1 c3", "an indirect call of a parameter with a `long double` that is not cdecl at rva 0x1005"))
+    // mov eax, [esp + 4]; call [eax]; fld tbyte ptr [esp + 8]; faddp; ret, which is no parameter
+    refused.push(("8b442404 ff10 db6c2408 dec1 c3", "an indirect call of a loaded pointer with a `long double` at rva 0x1004"))
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter with a long double in one call and another type in the next is refused" {
+    let arguments = "a parameter that is called with different types of arguments"
+    let results = "a parameter that is called with different types of results"
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; add esp, 12
+    let one = "83ec0c db6c2414 db3c24 ff542410 83c40c"
+    // call [esp + 4]; mov eax, [esp + 8]; fstp tbyte ptr [eax]
+    let made = "ff542404 8b442408 db38"
+    let refused: [(str, str); 8] = [
+        // sub esp, 8; fld qword ptr [esp + 28]; fstp qword ptr [esp]; call [esp + 12]; add esp, 8; inc eax; ret, with a `double`
+        ("$one 83ec08 dd44241c dd1c24 ff54240c 83c408 40 c3", "$arguments at rva 0x101b"),
+        // push 5; call [esp + 8]; add esp, 4; inc eax; ret, with an `int`
+        ("$one 6a05 ff542408 83c404 40 c3", "$arguments at rva 0x1013"),
+        // push 3; push 2; push 1; call [esp + 16]; add esp, 12; inc eax; ret, with three of them, which have as many bytes
+        ("$one 6a03 6a02 6a01 ff542410 83c40c 40 c3", "a parameter that is called with different numbers of arguments at rva 0x1017"),
+        // call [esp + 4]; mov ecx, [esp + 12]; fstp qword ptr [ecx]; xor eax, eax; ret, with a `double` result
+        ("$made ff542404 8b4c240c dd19 33c0 c3", "$results at rva 0x100a"),
+        // The same with fstp dword ptr [ecx], for a `float`
+        ("$made ff542404 8b4c240c d919 33c0 c3", "$results at rva 0x100a"),
+        // call [esp + 4]; inc eax; ret, for an `int`
+        ("$made ff542404 40 c3", "$results at rva 0x100a"),
+        // push [esp + 16], three times; call [esp + 16]; add esp, 12; fld tbyte ptr [esp + 8]; faddp; ret, whose parts go as three integers
+        ("ff742410 ff742410 ff742410 ff542410 83c40c db6c2408 dec1 c3", "a parameter that is a `long double` and also something else at rva 0x1013"),
+        // call [esp + 4]; fld tbyte ptr [esp + 4]; faddp; ret, whose first part is the pointer
+        ("ff542404 db6c2404 dec1 c3", "a parameter that is a `long double` and also something else at rva 0x1004"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a parameter whose float result is stored and returned is one of a pointer to a float function" {
     // push ebp; mov ebp, esp; push [ebp + 16]; push ecx; fld dword ptr [ebp + 12]; fstp dword ptr [esp]; call [ebp + 8]; add esp, 8;
     // mov eax, [ebp + 16]; fstp dword ptr [eax]; fld dword ptr [eax]; pop ebp; ret
@@ -3761,7 +3875,18 @@ test "a direct call in a 32-bit x86 file of a function with a long double and a 
     }
 }
 
-test "a direct call in a 32-bit x86 file with an argument that is no whole long double, or of a function with one that calls a parameter, is refused" {
+test "a direct cdecl call in a 32-bit x86 file of a function with a long double that calls a parameter has a pointer to a function" {
+    // push [esp + 16], four times; call 0x1040; add esp, 16; ret
+    let call = "ff742410 ff742410 ff742410 ff742410 e82b000000 83c410 c3"
+    // 0x1040: sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; call [esp + 28]; add esp, 12; fld tbyte ptr [esp + 4]; faddp; ret
+    assert image_c_x86(pair_x86(call.clone(), "83ec0c db6c2410 db3c24 ff54241c 83c40c db6c2404 dec1 c3"))?
+        == "long double Max(long double param_1, int param_2) {\n    long double call_1 = sub_1040(param_1, (long double (*)(long double))param_2);\n    return call_1;\n}\n"
+    // 0x1040: call [esp + 16]; fld tbyte ptr [esp + 4]; faddp; ret
+    assert image_c_x86(pair_x86(call, "ff542410 db6c2404 dec1 c3"))?
+        == "long double Max(long double param_1, int param_2) {\n    long double call_1 = sub_1040(param_1, (long double (*)(void))param_2);\n    return call_1;\n}\n"
+}
+
+test "a direct call in a 32-bit x86 file with an argument that is no whole long double, or of a function that returns one with another result in eax, is refused" {
     // fld tbyte ptr [esp + 4]; ret
     let one = "db6c2404 c3"
     let unknown = "a call of a function without a known cdecl integer prototype"
@@ -3776,7 +3901,7 @@ test "a direct call in a 32-bit x86 file with an argument that is no whole long 
         // 0x1040: fld qword ptr [esp + 4]; ret, which takes a `double`
         ("83ec0c db6c2410 db3c24 e831000000 83c40c c3", "dd442404 c3", "a `double` argument that is not a parameter at rva 0x100a"),
         // push [esp + 16], four times; call 0x1040; add esp, 16; ret
-        // 0x1040: call [esp + 16]; fld tbyte ptr [esp + 4]; ret
+        // 0x1040: call [esp + 16]; fld tbyte ptr [esp + 4]; ret, which leaves the result of that call in `eax` too
         ("ff742410 ff742410 ff742410 ff742410 e82b000000 83c410 c3", "ff542410 db6c2404 c3", "$unknown at rva 0x1010"),
     ]
     for r in refused {
@@ -6732,8 +6857,8 @@ test "fistp of a long double in a 32-bit x86 file that is not known to truncate,
     refused.push(("8b4c2404 db29 ddd8 0fbf410a c3", "a pointer to two types at rva 0x1008"))
     // fld tbyte ptr [esp + 4]; ret 8, which leaves a part of it
     refused.push(("$start c20800", "a return that removes parameters at rva 0x1004"))
-    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; add esp, 12; ret
-    refused.push(("83ec0c db6c2414 db3c24 ff542410 83c40c c3", "an indirect call of a parameter that can have arguments at rva 0x100a"))
+    // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [esp + 16]; add esp, 12; ret, which can return what is in `eax`
+    refused.push(("83ec0c db6c2414 db3c24 ff542410 83c40c c3", "an indirect call with a result of unknown type at rva 0x100a"))
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
