@@ -2896,6 +2896,40 @@ test "an indirect call in a 32-bit x86 file of a pointer to an int function that
         == "int Max(int (*param_1)(void), int param_2) {\n    if (param_1 != 0) {\n        int call_1 = param_1();\n        return call_1 + param_2;\n    }\n    return 0;\n}\n"
 }
 
+test "an indirect call in a 32-bit x86 file of a pointer to a void function comes after a return when it is 0" {
+    // mov eax, [esp + 4]; test eax, eax; jne 0x100e; mov eax, 7; ret; 0x100e: call eax; mov eax, 8; ret
+    assert image_c_x86(coded_x86("8b442404 85c0 7506 b807000000 c3 ffd0 b808000000 c3"))?
+        == "int Max(void (*param_1)(void)) {\n    if (param_1 == 0) {\n        return 7;\n    }\n    param_1();\n    return 8;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a pointer to an int function comes after a return when it is 0" {
+    // cmp dword ptr [esp + 4], 0; jne 0x100a; xor eax, eax; ret; 0x100a: call [esp + 4]; add eax, [esp + 8]; ret
+    assert image_c_x86(coded_x86("837c240400 7503 33c0 c3 ff542404 03442408 c3"))?
+        == "int Max(int (*param_1)(void), int param_2) {\n    if (param_1 == 0) {\n        return 0;\n    }\n    int call_1 = param_1();\n    return call_1 + param_2;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of a parameter after a return that does not agree or does not skip it is refused" {
+    let refused: [(str, str); 7] = [
+        // cmp dword ptr [esp + 4], 0; jne 0x1008; ret; 0x1008: call [esp + 4]; mov eax, 7; ret, where only one return has a value
+        ("837c240400 7501 c3 ff542404 b807000000 c3", "a return of an unknown value at rva 0x1011"),
+        // The same with fld1 before the first ret, where one is a `double` and one an `int`
+        ("837c240400 7503 d9e8 c3 ff542404 b807000000 c3", "a return of an unknown value at rva 0x1013"),
+        // cmp dword ptr [esp + 4], 0; jne 0x100d; mov eax, 7; ret; 0x100d: call [esp + 4]; ret, where the call can give nothing
+        ("837c240400 7506 b807000000 c3 ff542404 c3", "an indirect call with a result of unknown type at rva 0x100d"),
+        // mov eax, [esp + 4]; test eax, eax; jne 0x1009; ret; 0x1009: call eax; mov eax, 7; ret, where the first one leaves the pointer in eax
+        ("8b442404 85c0 7501 c3 ffd0 b807000000 c3", "a parameter that is called and also something else at rva 0x1009"),
+        // mov eax, [esp + 4]; test eax, eax; je 0x100e; mov eax, 7; ret; 0x100e: call eax; mov eax, 8; ret, which calls it when it is 0
+        ("8b442404 85c0 7406 b807000000 c3 ffd0 b808000000 c3", "a parameter that is called and also something else at rva 0x100e"),
+        // mov eax, [esp + 4]; test eax, eax; jne 0x1010; call eax; mov eax, 7; ret; 0x1010: call eax; mov eax, 8; ret, which always calls it
+        ("8b442404 85c0 7508 ffd0 b807000000 c3 ffd0 b808000000 c3", "a parameter that is called and also something else at rva 0x1010"),
+        // call [esp + 4]; cmp dword ptr [esp + 4], 0; jne 0x1011; mov eax, 7; ret; 0x1011: mov eax, 8; ret, where the call is before the test
+        ("ff542404 837c240400 7506 b807000000 c3 b808000000 c3", "a parameter that is called and also something else at rva 0x1000"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "an indirect call in a 32-bit x86 file of a parameter under any other condition on it is refused" {
     let refused: [(str, str); 7] = [
         // mov eax, [esp + 4]; cmp eax, 1; je over the call; call eax; mov eax, 7; ret
