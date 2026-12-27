@@ -3342,8 +3342,75 @@ test "an indirect call in a 32-bit x86 file of a parameter with a long double an
     // sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; fld tbyte ptr [esp]; fstp st(0); call [esp + 16]; add esp, 12; inc eax; ret,
     // where it can be a variable
     refused.push(("83ec0c db6c2414 db3c24 db2c24 ddd8 ff542410 83c40c 40 c3", "$unclear at rva 0x100f"))
-    // mov eax, [esp + 4]; call [eax]; fld tbyte ptr [esp + 8]; faddp; ret, which is no parameter
-    refused.push(("8b442404 ff10 db6c2408 dec1 c3", "an indirect call of a loaded pointer with a `long double` at rva 0x1004"))
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "an indirect call in a 32-bit x86 file of a loaded pointer to a cdecl function with a long double argument and result has a cast to its type" {
+    let load = "    int var_1;\n\n    var_1 = *(int*)((char*)param_1 + 8);\n"
+    let cases: [(str, str); 4] = [
+        // push ebp; mov ebp, esp; mov eax, [ebp + 8]; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp]; call [eax + 8]; add esp, 12;
+        // fld tbyte ptr [ebp + 12]; faddp; pop ebp; ret
+        ("55 8bec 8b4508 83ec0c db6d0c db3c24 ff5008 83c40c db6d0c dec1 5d c3",
+            "long double Max(void* param_1, long double param_2) {\n$load    long double call_1 = (*(long double (*)(long double))var_1)(param_2);\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; mov eax, [eax + 8]; test eax, eax; je 0x101c; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call eax;
+        // add esp, 12; fstp st(0); 0x101c: mov eax, 7; ret, which drops the result
+        ("8b442404 8b4008 85c0 7411 83ec0c db6c2414 db3c24 ffd0 83c40c ddd8 b807000000 c3",
+            "int Max(void* param_1, long double param_2) {\n$load    if (var_1 != 0) {\n        (*(double (*)(long double))var_1)(param_2);\n    }\n    return 7;\n}\n"),
+        // mov eax, [esp + 4]; mov edx, [eax]; sub esp, 12; fld tbyte ptr [esp + 20]; fstp tbyte ptr [esp]; call [edx + 8]; add esp, 12;
+        // fld tbyte ptr [esp + 8]; faddp; ret, as for a virtual method
+        ("8b442404 8b10 83ec0c db6c2414 db3c24 ff5208 83c40c db6c2408 dec1 c3",
+            "long double Max(int* param_1, long double param_2) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = *(int*)((char*)var_1 + 8);\n    long double call_1 = (*(long double (*)(long double))var_2)(param_2);\n    return call_1 + param_2;\n}\n"),
+        // mov eax, [esp + 4]; call [eax]; fld tbyte ptr [esp + 8]; faddp; ret
+        ("8b442404 ff10 db6c2408 dec1 c3",
+            "long double Max(int* param_1, long double param_2) {\n    int var_1;\n\n    var_1 = *param_1;\n    long double call_1 = (*(long double (*)(void))var_1)();\n    return call_1 + param_2;\n}\n"),
+    ]
+    for c in cases { assert image_c_x86(coded_x86(c.0))? == c.1 }
+}
+
+test "an indirect call in a 32-bit x86 file of a cdecl function from a table at a constant address with an int, a long double, a double, a float and a pointer has their types" {
+    // push ebp; mov ebp, esp; mov eax, [ebp + 8]; push [ebp + 40]; sub esp, 24; fld dword ptr [ebp + 36]; fstp dword ptr [esp + 20];
+    // fld qword ptr [ebp + 28]; fstp qword ptr [esp + 12]; fld tbyte ptr [ebp + 16]; fstp tbyte ptr [esp]; push [ebp + 12]; call [eax*4 + 0x10002380];
+    // add esp, 32; mov ecx, [ebp + 40]; fstp tbyte ptr [ecx]; mov eax, [ebp + 12]; pop ebp; ret
+    let c: str = """
+        int Max(int param_1, int param_2, long double param_3, double param_4, float param_5, long double* param_6) {
+            int var_1;
+
+            var_1 = ((int*)0x10002380)[param_1];
+            long double call_1 = (*(long double (*)(int, long double, double, float, long double*))var_1)(param_2, param_3, param_4, param_5, param_6);
+            *param_6 = call_1;
+            return param_2;
+        }
+        """
+    let image = coded_x86("55 8bec 8b4508 ff7528 83ec18 d94524 d95c2414 dd451c dd5c240c db6d10 db3c24 ff750c ff148580230010 83c420 8b4d28 db39 8b450c 5d c3")
+    put_words(mut image, 0x2380, [0x1000_1080, 0x1000_1090])
+    assert image_c_x86(image)?.trim() == c.trim()
+}
+
+test "an indirect call in a 32-bit x86 file of a loaded pointer to a cdecl function with a long double and a wrong cleanup or another type is refused" {
+    let unclear = "an indirect call of a loaded pointer that can have arguments"
+    let results = "a loaded pointer that is called with different types of results"
+    let arguments = "a loaded pointer that is called with different types of arguments"
+    // mov eax, [ebp + 8]; sub esp, 12; fld tbyte ptr [ebp + 12]; fstp tbyte ptr [esp], and then call [eax + 8] or call [eax*4 + 0x10002380]
+    let set = "8b4508 83ec0c db6d0c db3c24"
+    let field = "$set ff5008"
+    let entry = "$set ff148580230010"
+    let refused: Vec<(str, str)> = []
+    // push ebp; mov ebp, esp; the call; add esp, 4, 8, 16 or 24; inc eax; leave; ret
+    for size in ["04", "08", "10", "18"] {
+        refused.push(("55 8bec $field 83c4$size 40 c9 c3", "$unclear at rva 0x100f"))
+        refused.push(("55 8bec $entry 83c4$size 40 c9 c3", "$unclear at rva 0x100f"))
+    }
+    // push ebp; mov ebp, esp; the call; add esp, 12; mov eax, [ebp + 24]; fstp tbyte ptr [eax]; the call; add esp, 12; mov eax, [ebp + 24];
+    // fstp qword ptr [eax]; xor eax, eax; pop ebp; ret, with a `double` as the second result
+    refused.push(("55 8bec $field 83c40c 8b4518 db38 $field 83c40c 8b4518 dd18 33c0 5d c3", "$results at rva 0x1026"))
+    refused.push(("55 8bec $entry 83c40c 8b4518 db38 $entry 83c40c 8b4518 dd18 33c0 5d c3", "$results at rva 0x102a"))
+    // push ebp; mov ebp, esp; the call; add esp, 12; mov eax, [ebp + 8]; push 5; the call; add esp, 4; inc eax; pop ebp; ret, with an `int` as the argument
+    refused.push(("55 8bec $field 83c40c 8b4508 6a05 ff5008 83c404 40 5d c3", "$arguments at rva 0x101a"))
+    refused.push(("55 8bec $entry 83c40c 8b4508 6a05 ff148580230010 83c404 40 5d c3", "$arguments at rva 0x101e"))
+    // push ebp; mov ebp, esp; the call of an entry; add esp, 12; the same without an add; inc eax; pop ebp; ret, which is stdcall
+    refused.push(("55 8bec $entry 83c40c $entry 40 5d c3", "a loaded pointer that is called with different calling conventions at rva 0x1025"))
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
@@ -3399,7 +3466,7 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
     let conventions = "a parameter that is called with different calling conventions"
     let results = "a parameter that is called with different types of results"
     let loaded = "an indirect call of a loaded pointer with a `long double`"
-    let refused: [(str, str); 9] = [
+    let refused: [(str, str); 8] = [
         // The call; inc eax; add esp, 12; ret, where the caller removes it later
         ("$call 40 83c40c c3", "a return with an unbalanced stack at rva 0x1012"),
         // The call; add esp, 12; the call; inc eax; ret, with cdecl first, and the same with stdcall first
@@ -3415,8 +3482,6 @@ test "an indirect call in a 32-bit x86 file of a pointer to a stdcall function w
         ("$call db6c2408 dec1 c21000", "a return that removes parameters at rva 0x1014"),
         // mov eax, [esp + 4]; the call as call [eax]; inc eax; ret, which is neither a parameter nor in a table
         ("8b442404 83ec0c db6c2414 db3c24 ff10 40 c3", "$loaded at rva 0x100e"),
-        // mov eax, [esp + 4]; the call as call [eax*4 + 0x10002380]; add esp, 12; inc eax; ret, which is a cdecl one in a table
-        ("8b442404 83ec0c db6c2414 db3c24 ff148580230010 83c40c 40 c3", "$loaded at rva 0x100e"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
