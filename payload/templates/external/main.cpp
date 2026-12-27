@@ -16,7 +16,8 @@ static void on_frame(makingrest_overlay::State& state) {
     (void)state;
     if (!g_process) return;
     // Read the bound field here, for example through the address saved with
-    // `makingrest-wb goal bind`, and draw with ImGui::GetBackgroundDrawList().
+    // `makingrest-wb goal bind`. Draw projected figures, links, and off-screen indicators with
+    // figure.hpp, and pick visible/occluded callback colors with mesh_color.hpp.
 }
 #endif
 

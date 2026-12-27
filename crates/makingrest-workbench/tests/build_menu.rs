@@ -867,6 +867,51 @@ mod live {
         );
     }
 
+    /// Compiles projection_probe.cpp against this checkout's overlay helpers, with the
+    /// recording ImGui stub in place of ImGui, and runs it. The probe prints one line per
+    /// check and opens no window.
+    #[test]
+    #[ignore = "needs the staged clang and sysroot"]
+    fn projection_figure_and_mesh_color_helpers_work_when_compiled() {
+        let env = Env::new();
+        let staged = staged_payload();
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        let sysroot = staged.join("sysroot/win-x64");
+        let exe = env.dir.path().join("projection_probe.exe");
+        let compiled = Command::new(staged.join("toolchains/llvm/bin/clang++.exe"))
+            .arg("--target=x86_64-pc-windows-msvc")
+            .arg("-std=c++17")
+            .arg("-O2")
+            .arg("-fuse-ld=lld")
+            .arg("-isystem")
+            .arg(sysroot.join("include"))
+            .arg("-L")
+            .arg(sysroot.join("lib"))
+            .arg("-I")
+            .arg(repo().join("payload/templates/overlay-d3d11"))
+            .arg("-I")
+            .arg(support.join("imgui_stub"))
+            .arg(support.join("projection_probe.cpp"))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&compiled.stdout),
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = Command::new(&exe).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}\n{}{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     #[ignore = "needs the staged clang, sysroot, and ImGui"]
     fn overlay_renders_a_menu_without_obsolete_imgui() {

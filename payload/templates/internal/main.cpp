@@ -7,7 +7,8 @@
 // Runs once per frame after the generated menu is drawn. `state` holds its widget values.
 static void on_frame(makingrest_overlay::State& state) {
     (void)state;
-    // Read the bound field here and draw with ImGui::GetBackgroundDrawList().
+    // Read the bound field here. Draw projected figures, links, and off-screen indicators with
+    // figure.hpp, and pick visible/occluded callback colors with mesh_color.hpp.
 }
 #endif
 

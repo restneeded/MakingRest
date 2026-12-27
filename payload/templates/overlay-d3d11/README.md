@@ -73,3 +73,47 @@ and `State` is the template's widget values. Without a menu, `State` is empty an
 
 Set `Options::max_frames`, or `MAKINGREST_OVERLAY_MAX_FRAMES` in the environment, to stop after
 a number of frames. A smoke test can use that to run a cheat without a game.
+
+## Drawing helpers
+
+`overlay.hpp` includes three header-only helpers from this folder:
+
+- `projection.hpp` (`makingrest_projection`)
+  - `project_point(world, row_major_matrix, width, height, out)` projects a world position to
+    pixels, with the origin at the top left and y pointing down.
+  - `indicator_direction(world, row_major_matrix, width, height, out)` gives the unit direction
+    from the display's center towards a point that is off screen.
+- `figure.hpp` (`makingrest_figure`) draws on ImGui's background draw list, so call it from
+  `on_frame`:
+  - `draw_figure(figure, style)` draws a box around and/or a line between two world points. It
+    can add meters and a label or scalar text.
+  - `draw_links(points, point_count, links, link_count, matrix, width, height, style)` draws a
+    line for each `PointLink` whose two points are both on screen.
+  - `draw_indicator(direction, width, height, style)` draws an arrow near the display's edge,
+    pointing along a direction from `indicator_direction`.
+  - `make_style(role, outline)` and `apply_style(base, role)` give a `FigureStyle` with a role's
+    color: `Neutral` yellow, `Friendly` green, `Visible` cyan, or `Active` red.
+- `mesh_color.hpp` (`makingrest_mesh_color`)
+  - `appearance_for(appearance, is_visible, opacity)` picks a `MeshAppearance`'s visible or
+    occluded color and scales its alpha by `opacity`.
+  - `apply_appearance(context, set_color, appearance, is_visible, opacity)` passes that color to
+    your callback.
+
+Matrices are 16 floats stored row by row, multiplying a column vector:
+`clip = M * (x, y, z, 1)`. Translation is in elements 3, 7, and 11. A matrix stored for row
+vectors (`v * M`) must be transposed first.
+
+Every input is checked first, and a failed check leaves no partial output:
+
+- `project_point` and `indicator_direction` return false and leave `out` untouched when given
+  null or non-finite input, an empty display, or a point at or behind the camera. Each also
+  fails for its own case: an off-screen point for `project_point`, an on-screen point for
+  `indicator_direction`.
+- The figure functions don't call ImGui at all when the style or the geometry is invalid.
+  `draw_links` skips only the links it can't draw. An invalid meter, label, or scalar text is
+  skipped on its own.
+- `apply_appearance` returns false without calling the callback when the callback is null or
+  either color or the opacity is non-finite.
+
+`mesh_color.hpp` doesn't use ImGui or `overlay.hpp`, so a cheat can include it alone, for
+example to color meshes from a hook in the game's own renderer.

@@ -11,6 +11,10 @@
 // open menu, so MakingRest's guard treats it as non-stealing.
 #include <windows.h>
 
+#include "projection.hpp"
+#include "figure.hpp"
+#include "mesh_color.hpp"
+
 namespace makingrest_overlay {
 
 // GetAsyncKeyState for game hotkeys, on the frame loop's thread: 0 while an unrelated program
