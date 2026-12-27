@@ -6466,11 +6466,63 @@ test "a loop in a 32-bit x86 file reads and writes a float or double at its inde
     }
 }
 
-test "an element from a pointer that 32-bit x86 code loads through another one, also with bytes added or subtracted, is refused" {
+test "an integer at an index from a pointer that 32-bit x86 code loads through another one is an element of that" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]
+    let start = "8b4c2404 8b542408"
+    // mov ecx, [ecx]; mov ecx, [ecx + 8]; mov eax, [esp + 12]; mov ecx, [ecx + eax*4 + 4]
+    for (load, to, from) in [("8b09", "int", "*param_1"), ("8b4908", "void", "*(int*)((char*)param_1 + 8)"), ("8b44240c 8b4c8104", "int", "param_1[param_3 + 1]")] {
+        // Nothing; add ecx, 4; sub ecx, 4; add ecx, [esp + 12]; sub ecx, [esp + 12]; mov eax, [esp + 12]; add eax, ecx; mov ecx, eax, which is the sum the other way around
+        for (code, base) in [
+            ("", "var_1"), ("83c104", "((char*)var_1 + 4)"), ("83e904", "((char*)var_1 - 4)"), ("034c240c", "((char*)var_1 + param_3)"), ("2b4c240c", "((char*)var_1 - param_3)"),
+            ("8b44240c 03c1 8bc8", "((char*)var_1 + param_3)"),
+        ] {
+            let last: str = if reads(from, "param_", 3) || reads(base, "param_", 3) { ", int param_3" } else { "" }
+            // movsx, movzx or mov eax, of the next element; mov of al, ax or eax to the one before; ret
+            for (kind, stored, access) in [
+                ("signed char", "signed char", "0fbe441101 884411ff"), ("unsigned char", "signed char", "0fb6441101 884411ff"), ("short", "short", "0fbf445102 66894451fe"),
+                ("unsigned short", "short", "0fb7445102 66894451fe"), ("int", "int", "8b449104 894491fc"),
+            ] {
+                assert c_x86("$start $load $code $access c3")?
+                    == "int Max($to* param_1, int param_2$last) {\n    int var_1;\n    int var_2;\n\n    var_1 = $from;\n    var_2 = (($kind*)$base)[param_2 + 1];\n    (($stored*)$base)[param_2 - 1] = var_2;\n    return var_2;\n}\n"
+            }
+            // mov eax, [ecx + edx*8]; mov edx, [ecx + edx*8 + 4]; ret
+            assert c_x86("$start $load $code 8b04d1 8b54d104 c3")?
+                == "long long Max($to* param_1, int param_2$last) {\n    int var_1;\n    long long var_2;\n\n    var_1 = $from;\n    var_2 = ((long long*)$base)[param_2];\n    return var_2;\n}\n"
+        }
+    }
+    // mov ecx, [ecx]; mov eax, [ecx + edx*4 + 2], which is between two elements; ret
+    assert c_x86("$start 8b09 8b449102 c3")?
+        == "int Max(int* param_1, int param_2) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = ((int*)((char*)var_1 + 2))[param_2];\n    return var_2;\n}\n"
+    // mov ecx, [ecx]; add edx, [esp + 12]; movsx eax, byte ptr [edx + ecx], where the pointer is in the index; ret
+    assert c_x86("$start 8b09 0354240c 0fbe040a c3")?
+        == "int Max(int* param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n\n    var_1 = *param_1;\n    var_2 = ((signed char*)var_1)[param_2 + param_3];\n    return var_2;\n}\n"
+    // mov ecx, [ecx]; mov eax, [esp + 12]; mov [ecx + edx*8], eax; mov dword ptr [ecx + edx*8 + 4], 0; xor eax, eax; ret
+    assert c_x86("$start 8b09 8b44240c 8904d1 c744d10400000000 33c0 c3")?
+        == "int Max(int* param_1, int param_2, int param_3) {\n    int var_1;\n\n    var_1 = *param_1;\n    ((long long*)var_1)[param_2] = (unsigned long long)(unsigned int)param_3;\n    return 0;\n}\n"
+}
+
+test "a loop in a 32-bit x86 file reads and writes a float or double at its index from a pointer that it loads through another one" {
+    // mov ecx, [esp + 4]; mov ecx, [ecx + 4]; add ecx, [esp + 12]; xor edx, edx; 0x100d: fld dword ptr [ecx + edx*4] or qword ptr [ecx + edx*8]; fchs;
+    // fstp of the one before, or movss or movsd of xmm1 without the fchs; inc edx; cmp edx, [esp + 8]; jl 0x100d; xor eax, eax; ret
+    for (kind, access, sign, back) in [
+        ("float", "d90491 d9e0 d95c91fc", "-", "f0"), ("double", "dd04d1 d9e0 dd5cd1f8", "-", "f0"),
+        ("float", "f30f100c91 f30f114c91fc", "", "ee"), ("double", "f20f100cd1 f20f114cd1f8", "", "ee"),
+    ] {
+        assert c_x86("8b4c2404 8b4904 034c240c 33d2 $access 42 3b542408 7c$back 33c0 c3")?
+            == "int Max(void* param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n    $kind var_3;\n\n    var_1 = *(int*)((char*)param_1 + 4);\n    var_2 = 0;\n    do {\n        var_3 = (($kind*)((char*)var_1 + param_3))[var_2];\n        (($kind*)((char*)var_1 + param_3))[var_2 - 1] = ${sign}var_3;\n        var_2 = var_2 + 1;\n    } while (var_2 < param_2);\n    return 0;\n}\n"
+    }
+}
+
+test "an element from a pointer that 32-bit x86 code loads through another loaded one, or computes from two loaded numbers, is refused" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]
     let start = "8b4c2404 8b542408 8b09"
-    // Nothing; add ecx, 4; add ecx, [esp + 12]; sub ecx, [esp + 12]; mov eax, [esp + 12]; add eax, ecx; mov ecx, eax, which is the sum the other way around
-    for (code, at) in [("", "0a"), ("83c104", "0d"), ("034c240c", "0e"), ("2b4c240c", "0e"), ("8b44240c 03c1 8bc8", "12")] {
+    // mov ecx, [ecx], or mov ecx, [ecx + 4], which are no elements
+    for load in ["8b09", "8b4904"] {
+        assert ran(coded_x86("$start $load 8b0491 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x100a is not supported"
+    }
+    // mov ecx, [ecx + edx*4], also with add ecx, 4 or add ecx, [esp + 12]; mov eax, [esp + 4]; add ecx, [eax]; imul ecx, [esp + 12]; not ecx
+    for (code, at) in [("8b0c91", "0d"), ("8b0c91 83c104", "10"), ("8b0c91 034c240c", "11"), ("8b442404 0308", "10"), ("0faf4c240c", "0f"), ("f7d1", "0c")] {
         // mov eax, [ecx + edx*4]; fld dword ptr [ecx + edx*4]; movsd xmm1, [ecx + edx*8]; ret
         for access in ["8b0491", "d90491", "f20f100cd1"] {
             assert ran(coded_x86("$start $code $access c3"), ["function", "Max"])
@@ -6478,7 +6530,6 @@ test "an element from a pointer that 32-bit x86 code loads through another one, 
         }
     }
 }
-
 test "nested scalar SSE arithmetic in a 32-bit x86 file reads float and double operands through pointer parameters" {
     // mov ecx, [esp + 4]; mov edx, [esp + 8]; movss xmm1, [ecx]; addss xmm1, [ecx + 4]; sqrtss xmm2, [ecx + 8]; mulss xmm1, xmm2;
     // minss xmm1, [ecx + 12]; movss [ecx], xmm1; movsd xmm1, [edx]; subsd xmm1, [edx + 8]; divsd xmm1, [edx + 16];

@@ -18,7 +18,8 @@
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. The index can be one that
-/// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted, or one that is
+/// loaded through a pointer parameter, at an offset or an index, but not one that is loaded through that again. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -120,6 +121,8 @@ priv struct Expr {
     index: bool = false
     /// The two numbers that this one is the sum of, or the difference when the last is `true`.
     sum: Option<(Held, Held, bool)> = .None
+    /// It is the variable with 4 bytes that the code loaded through a pointer parameter, so it can be a pointer too.
+    loaded: bool = false
 }
 
 /// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
@@ -192,7 +195,7 @@ priv struct Part {
 /// A read or write through a pointer.
 @derive(Copy, Eq)
 priv struct Access {
-    /// The parameter that is the pointer.
+    /// The parameter that is the pointer, or `NONE` when that was loaded through one.
     n: u64
     offset: i64
     size: u8
@@ -764,8 +767,55 @@ priv fn Machine.moved_base(m: Machine, held: Held) -> Option<(u64, str)> fails {
     .Some((n, "$text ${if minus { "-" } else { "+" }} ${m.c(y, PRODUCT)?}"))
 }
 
+/// The C, as a `char*`, of the pointer that the code loaded through a pointer parameter and that `held` is, or is computed from by adding and subtracting
+/// bytes. The other side of a sum has to be one that `is_offset` allows, since it could be the pointer otherwise. What is loaded through such a pointer is none.
+priv fn Machine.loaded_base(m: Machine, held: Held) -> Option<str> fails { BadImage } {
+    let .Value(k) = held else { return .None }
+    if m.exprs[k].loaded { return .Some("(char*)${m.exprs[k].text}") }
+    if !m.is_index(held) { return .None }
+    let .Some((x, y, minus)) = m.exprs[k].sum else { return .None }
+    if m.is_offset(y) {
+        let .Some(text) = m.loaded_base(x)? else { return .None }
+        if y is .Number(b) {
+            let v: i64 = fit(b.to_i64(), 4)
+            if v < 0 && v != -0x8000_0000 { return .Some("$text - ${-v}") }
+        }
+        return .Some("$text ${if minus { "-" } else { "+" }} ${m.c(y, PRODUCT)?}")
+    }
+    if minus || !m.is_offset(x) { return .None }
+    let .Some(text) = m.loaded_base(y)? else { return .None }
+    .Some("$text + ${m.c(x, PRODUCT)?}")
+}
+
+/// The same as `element` for an index from what `loaded_base` allows. Each of these has a cast, since the pointer is an `int` in the C. When it can be in
+/// either register, which only one without a scale can, it is the base.
+priv fn Machine.loaded_element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<(u64, str)> fails { BadImage } {
+    let base: Held = m.regs[at.base.to_u64()]
+    let index: Held = m.regs[at.index.to_u64()]
+    let from: Option<str> = m.loaded_base(base)?
+    if from is .None {
+        if size != 1 || !m.is_offset(base) { return .None }
+        from = m.loaded_base(index)?
+        index = base
+        base = m.regs[at.index.to_u64()]
+    }
+    let .Some(text) = from else { return .None }
+    if !m.is_index(index) { return .None }
+    let element: str = type_of_part(size, kind)
+    let offset: i64 = fit(at.disp, 4)
+    if offset % size.to_i64() != 0 {
+        let moved: str = if offset < 0 { "- ${-offset}" } else { "+ $offset" }
+        return .Some((NONE, "(($element*)($text $moved))[${m.c(index, BITS)?}]"))
+    }
+    let sum: Held = m.add(index, .Number(truncated(offset / size.to_i64(), 4)))?
+    let whole: str = "($text)"
+    if base is .Value(k) { if m.exprs[k].loaded { whole = m.exprs[k].text.clone() } }
+    .Some((NONE, "(($element*)$whole)[${m.c(sum, BITS)?}]"))
+}
+
 /// The C of the number of `size` bytes, of the C type `kind` if that is known, that a memory operand names at an index from a pointer parameter, or from
-/// what `moved_base` allows, and that parameter. The index is one that `is_index` allows, times the size of one, and the operand can add a constant to it.
+/// what `moved_base` allows, and that parameter, or `NONE` when the pointer is one that `loaded_base` allows. The index is one that `is_index` allows,
+/// times the size of one, and the operand can add a constant to it.
 priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<(u64, str)> fails { BadImage } {
     if at.index == NO_REG || at.base == NO_REG || at.segment != 0 || at.base_size == 2 || at.scale != size { return .None }
     let index: Held = m.regs[at.index.to_u64()]
@@ -777,7 +827,7 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
         if other != NONE && (n == NONE || (m.pointees[n - 1].parts.len() == 0 && m.pointees[other - 1].parts.len() != 0)) {
             // A computed number in the base can also have the pointer in it, so only a parameter that already was one is one here.
             let plain: bool = true
-            if m.regs[at.base.to_u64()] is .Value(k) { plain = m.exprs[k].level == ATOM }
+            if m.regs[at.base.to_u64()] is .Value(k) { plain = m.exprs[k].level == ATOM && !m.exprs[k].loaded }
             if plain || m.pointees[other - 1].parts.len() != 0 {
                 index = m.regs[at.base.to_u64()]
                 n = other
@@ -788,14 +838,15 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
         if m.moved_base(m.regs[at.base.to_u64()])? is .Some((from, text)) { n = from; base = text }
         if size == 1 && (n == NONE || m.pointees[n - 1].parts.len() == 0) {
             // Here too, only one that already was a pointer is known to be it.
-            let .Some((from, text)) = m.moved_base(index)? else { return .None }
-            if m.pointees[from - 1].parts.len() == 0 { return .None }
+            let .Some((from, text)) = m.moved_base(index)? else { return m.loaded_element(at, size, kind)? }
+            if m.pointees[from - 1].parts.len() == 0 { return m.loaded_element(at, size, kind)? }
             index = m.regs[at.base.to_u64()]
             n = from
             base = text
         }
     }
-    if n == NONE || !m.is_index(index) { return .None }
+    if n == NONE { return m.loaded_element(at, size, kind)? }
+    if !m.is_index(index) { return .None }
     if m.pointees[n - 1].stride == 0 {
         m.pointees[n - 1].stride = size
         for k in 0..m.pointees[n - 1].parts.len() { m.agree(n, m.pointees[n - 1].parts[k].size, m.pointees[n - 1].parts[k].kind.clone())? }
@@ -818,7 +869,7 @@ priv fn Machine.load_element(mut m: Machine, at: Mem, kind: str) -> Option<u64> 
     let .Some((n, text)) = m.element(at, at.size, kind)? else { return .None }
     let set: u64 = m.variable(if kind is "double" | "float" | "long long" { kind } else { "int" })
     m.say(Said { text, set, at: .Some(Access { n, offset: 0, size: at.size, held: .Lost }) })
-    m.exprs.push(Expr { text: "var_$set", level: ATOM, single: kind == "float" })
+    m.exprs.push(Expr { text: "var_$set", level: ATOM, single: kind == "float", loaded: n != NONE && at.size == 4 && kind == "int" })
     .Some(m.exprs.len() - 1)
 }
 
@@ -925,7 +976,8 @@ priv fn Machine.load(mut m: Machine, n: u64, offset: i64, size: u8, kind: str) -
     let text: str = m.points(n, offset, size, kind)?
     let set: u64 = m.variable(if kind is "double" | "float" | "long long" { kind } else { "int" })
     m.say(Said { text, set, at: .Some(Access { n, offset, size, held: .Lost }) })
-    m.value("var_$set", ATOM)?
+    m.exprs.push(Expr { text: "var_$set", level: ATOM, loaded: size == 4 && kind == "int" })
+    .Value(m.exprs.len() - 1)
 }
 
 /// A number, or all of a register of which a write only takes the low bytes.
@@ -4080,7 +4132,8 @@ priv fn Machine.join_stores(mut m: Machine) fails { BadImage } {
         let .Some(two) = m.said[high].at else { continue }
         if one.array != NONE {
             let .Some((text, _, signed)) = m.joined(one.held, two.held)? else { fail m.refuse("a part of a 64-bit number") }
-            m.agree(one.n, 8, wide_type(signed))?
+            // One from a loaded pointer has a cast to its type instead.
+            if one.n != NONE { m.agree(one.n, 8, wide_type(signed))? }
             m.said[low].text = "${m.places[one.array]} = $text;"
             continue
         }
