@@ -218,6 +218,9 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `shld` and then `shl` of the low half, or `shrd` and then `shr` or `sar` of the high one, are one shift of such an integer, as in `param_1 << 5`. `shr` makes it one of an `unsigned long long`, as in
   `(unsigned long long)param_1 >> 5`, and `sar` one of a `long long`. A shift by `cl` is by `param_2 & 31` or the like, since only 5 bits of it count. Any other two halves are refused, and so are a `shld` or `shrd`
   without the other half shifted by the same count before the next branch, call or return.
+  `mul` of two numbers of 32 bits is one unsigned product of 64, as in `(unsigned long long)(unsigned int)param_1 * (unsigned int)param_2`, whose halves are in `edx` and `eax` as those of a result are. So a function that ends
+  with both still there returns an `unsigned long long`, also when its source only returned the low half as an `int`. Halves that go through a pointer are two stores of 4 bytes. `mul` of 8 or 16 bits, and `imul` with one operand, which is
+  the signed product, are refused, and so is a branch on the carry or overflow flag after `mul`.
   `and`, `or` or `xor` of the low halves and the same one of the high halves of two such integers are one operation, as in `(call_1 & param_1) | (param_2 ^ call_1)`, in either order, with any other code between them, and also
   with a constant, whose halves can differ. Nothing but their use links the two, so they are only one where both results are used as one integer of 8 bytes: in another such operation, sum, shift, comparison or argument, or when a function
   returns with them in `edx` and `eax`. When only two parameters in a row say so, and the function also uses one of the halves as a number, they stay operations on an `int`. So do any other two halves of parameters, and a return with
