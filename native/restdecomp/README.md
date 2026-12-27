@@ -228,7 +228,8 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   When two paths leave integers of 8 bytes with other halves in the same two places, or a loop changes one, that is one variable, as in `long long var_1`, in registers or the function's own stack slots. It is made from
   parameters, results of calls and constants, and is an `unsigned long long` when one of those that it is set to is. One of them has to be known as one number. When both only are two parameters in a row, bitwise operations on
   such, or a masked low half under a cleared high one, they are taken for one too, so a function that returns an `int`, and has such halves of two others in `edx`, also gets that type. They stay two `int` when the function
-  uses one of the halves alone, or another return does not agree. So do two parameters in a row on one path and constants on the other. A path that has only 4 bytes, the halves the other way around or those of two numbers
+  uses one of the halves alone, or another return does not agree. The same goes for two parameters in a row as they are on one path and constants for both halves on the other, as in `var_1 = param_2;` and `var_1 = 0;`. So a function that
+  returns an `int`, and leaves the parameter after it and a constant in `edx`, also gets that type. Bitwise operations on parameters on one path and constants on the other stay `int`. A path that has only 4 bytes, the halves the other way around or those of two numbers
   makes no such variable, and neither does a result of 4 bytes with 0 as its high half, or a masked low half of one of 8.
   Branches on `cmp` or `test` of the high halves and then of the low ones are one comparison of two such integers in an `if` or loop, as in `param_1 < param_2`, or
   `(unsigned long long)param_1 < (unsigned long long)param_2` for `ja` and `jb` on the high halves. The branches have to go the right way for every order of both halves, and the low ones are always

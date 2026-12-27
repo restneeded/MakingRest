@@ -3460,7 +3460,7 @@ test "a 64-bit number that a loop of a 32-bit x86 file changes is one variable" 
 }
 
 test "halves of other widths, orders or numbers on two paths or in a loop of a 32-bit x86 file are no 64-bit variable" {
-    let plain: [(str, str); 9] = [
+    let plain: [(str, str); 8] = [
         // cmp [esp + 4], 0; je else; mov eax, [esp + 8]; mov edx, [esp + 12]; jmp end; else: mov eax, [esp + 16]; end: ret, which has 4 bytes on one path
         ("837c240400 740a 8b442408 8b54240c eb04 8b442410 c3", "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = param_4;\n    }\n    return var_1;\n}\n"),
         // The same with mov eax, [esp + 20]; mov edx, [esp + 16], which are the other way around
@@ -3471,8 +3471,6 @@ test "halves of other widths, orders or numbers on two paths or in a loop of a 3
         ("837c240400 740a 8b442408 8b54240c eb08 8b442410 8b542414 29d0 c3", "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n    int var_1;\n    int var_2;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n        var_2 = param_3;\n    } else {\n        var_1 = param_4;\n        var_2 = param_5;\n    }\n    return var_1 - var_2;\n}\n"),
         // mov eax, [esp + 8]; mov edx, [esp + 12]; cmp [esp + 4], 0; je end; mov edx, [esp + 16]; end: ret, where only the high half differs
         ("8b442408 8b54240c 837c240400 7404 8b542410 c3", "int Max(int param_1, int param_2, int param_3, int param_4) {\n    return param_2;\n}\n"),
-        // xor eax, eax; xor edx, edx; cmp [esp + 4], 0; je end; mov eax, [esp + 8]; mov edx, [esp + 12]; end: ret, where one path has only constants
-        ("31c0 31d2 837c240400 7408 8b442408 8b54240c c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 0;\n    }\n    return var_1;\n}\n"),
         // mov ecx, [esp + 4]; mov eax, [esp + 8]; mov edx, [esp + 12]; again: add eax, [esp + 16]; dec ecx; jne again; ret, which changes the low half alone
         ("8b4c2404 8b442408 8b54240c 03442410 49 75f9 c3", "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n    int var_2;\n\n    var_1 = param_2;\n    var_2 = param_1;\n    do {\n        var_1 = var_1 + param_4;\n        var_2 = var_2 - 1;\n    } while (var_2 != 0);\n    return var_1;\n}\n"),
         // The same with add eax, 1; adc edx, 0 before the loop
@@ -3494,6 +3492,85 @@ test "halves of other widths, orders or numbers on two paths or in a loop of a 3
         ("837c240400 740c 8b442408 8b54240c 8b08 eb08 8b442410 8b542414 c3", "a parameter that is a pointer and also a number at rva 0x100f"),
         // mov ecx, [esp + 4]; mov eax, [esp + 8]; mov edx, [esp + 12]; again: add eax, [esp + 16]; adc edx, [esp + 16]; dec ecx; jne again; ret
         ("8b4c2404 8b442408 8b54240c 03442410 13542410 49 75f5 c3", "`adc` of something else than the high half of a 64-bit number at rva 0x1010"),
+    ]
+    for r in refused {
+        assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
+test "two parameters on one path of a 32-bit x86 file and a 64-bit constant on the other are one variable" {
+    // cmp [esp + 4], 0; je else; mov eax, [esp + 8]; mov edx, [esp + 12]; jmp end; else: mov eax, -5; mov edx, -1; end: ret
+    assert c_x86("837c240400 740a 8b442408 8b54240c eb0a b8fbffffff baffffffff c3")?
+        == "long long Max(int param_1, long long param_2) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = -5;\n    }\n    return var_1;\n}\n"
+    // The same with the constant on the first path, whose halves are 2 and 1
+    assert c_x86("837c240400 740c b802000000 ba01000000 eb08 8b442408 8b54240c c3")?
+        == "long long Max(int param_1, long long param_2) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        var_1 = 4294967298;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1;\n}\n"
+    // The first one with else: mov eax, 0x80000000; mov edx, 0, which has no sign in its low half
+    assert c_x86("837c240400 740a 8b442408 8b54240c eb0a b800000080 ba00000000 c3")?
+        == "long long Max(int param_1, long long param_2) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 2147483648;\n    }\n    return var_1;\n}\n"
+    // xor eax, eax; xor edx, edx; cmp [esp + 4], 0; je end; mov eax, [esp + 8]; mov edx, [esp + 12]; end: ret, without an else
+    assert c_x86("31c0 31d2 837c240400 7408 8b442408 8b54240c c3")?
+        == "long long Max(int param_1, long long param_2) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 0;\n    }\n    return var_1;\n}\n"
+    // sub esp, 8; cmp [esp + 12], 0; je else; the parameters go to [esp] and [esp + 4] through eax and ecx; jmp end; else: mov [esp], 9; mov [esp + 4], 1; end: mov eax, [esp]; mov edx, [esp + 4]; add esp, 8; ret
+    assert c_x86("83ec08 837c240c00 7411 8b442410 8b4c2414 890424 894c2404 eb0f c7042409000000 c744240401000000 8b0424 8b542404 83c408 c3")?
+        == "long long Max(int param_1, long long param_2) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 4294967305;\n    }\n    return var_1;\n}\n"
+    // The first one with 1 and 2 on the second path; then cmp [esp + 16], 0; je end; mov eax, 3; mov edx, 4; end: add eax, [esp + 20]; adc edx, [esp + 24]; ret, whose first variable is on one path of the second
+    assert c_x86("837c240400 740a 8b442408 8b54240c eb0a b801000000 ba02000000 837c241000 740a b803000000 ba04000000 03442414 13542418 c3")?
+        == "long long Max(int param_1, long long param_2, int param_3, long long param_4) {\n    long long var_1;\n    long long var_2;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 8589934593;\n    }\n    if (param_3 != 0) {\n        var_2 = 17179869187;\n    } else {\n        var_2 = var_1;\n    }\n    return var_2 + param_4;\n}\n"
+}
+
+test "a loop of a 32-bit x86 file that sets a 64-bit constant to two parameters, or these to one, changes one variable" {
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; test: test ecx, ecx; je end; mov eax, [esp + 8]; mov edx, [esp + 12]; dec ecx; jmp test; end: ret
+    assert c_x86("8b4c2404 31c0 31d2 85c9 740b 8b442408 8b54240c 49 ebf1 c3")?
+        == "long long Max(int param_1, long long param_2) {\n    int var_1;\n    long long var_2;\n\n    var_1 = param_1;\n    var_2 = 0;\n    while (var_1 != 0) {\n        var_2 = param_2;\n        var_1 = var_1 - 1;\n    }\n    return var_2;\n}\n"
+    // mov ecx, [esp + 4]; mov eax, [esp + 8]; mov edx, [esp + 12]; again: mov eax, -2; mov edx, -1; dec ecx; jne again; ret
+    assert c_x86("8b4c2404 8b442408 8b54240c b8feffffff baffffffff 49 75f3 c3")?
+        == "long long Max(int param_1, long long param_2) {\n    int var_1;\n    long long var_2;\n\n    var_1 = param_1;\n    var_2 = param_2;\n    do {\n        var_2 = -2;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+    // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; again: test ecx, 1; je else; mov eax, [esp + 8]; mov edx, [esp + 12]; jmp next; else: mov eax, -5; mov edx, -1; next: dec ecx; jne again; ret
+    assert c_x86("8b4c2404 31c0 31d2 f7c101000000 740a 8b442408 8b54240c eb0a b8fbffffff baffffffff 49 75e1 c3")?
+        == "long long Max(int param_1, long long param_2) {\n    int var_1;\n    long long var_2;\n    long long var_3;\n\n    var_1 = param_1;\n    var_2 = 0;\n    do {\n        if ((var_1 & 1) != 0) {\n            var_3 = param_2;\n        } else {\n            var_3 = -5;\n        }\n        var_2 = var_3;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+    // The same without the else, and next: add eax, 1; adc edx, 0; dec ecx; jne again; ret
+    assert c_x86("8b4c2404 31c0 31d2 f7c101000000 7408 8b442408 8b54240c 83c001 83d200 49 75e7 c3")?
+        == "long long Max(int param_1, long long param_2) {\n    int var_1;\n    long long var_2;\n    long long var_3;\n\n    var_1 = param_1;\n    var_2 = 0;\n    do {\n        if ((var_1 & 1) != 0) {\n            var_3 = param_2;\n        } else {\n            var_3 = var_2;\n        }\n        var_2 = var_3 + 1;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+}
+
+test "constants and parameters of other widths, orders or halves on two paths or in a loop of a 32-bit x86 file are no 64-bit variable" {
+    let plain: [(str, str); 14] = [
+        // cmp [esp + 4], 0; je else; mov eax, [esp + 8]; mov edx, [esp + 12]; jmp end; else: mov eax, 5; end: ret, which has 4 bytes on one path
+        ("837c240400 740a 8b442408 8b54240c eb05 b805000000 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 5;\n    }\n    return var_1;\n}\n"),
+        // The same with mov eax, [esp + 12]; mov edx, [esp + 8], which are the other way around, and else: mov eax, 5; mov edx, 1
+        ("837c240400 740a 8b44240c 8b542408 eb0a b805000000 ba01000000 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_3;\n    } else {\n        var_1 = 5;\n    }\n    return var_1;\n}\n"),
+        // The same with mov eax, [esp + 8]; mov edx, [esp + 16], which are not in a row
+        ("837c240400 740a 8b442408 8b542410 eb0a b805000000 ba01000000 c3", "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 5;\n    }\n    return var_1;\n}\n"),
+        // The same with mov eax, [esp + 8]; mov edx, 2 and else: mov eax, 1; mov edx, [esp + 12], where each path has one constant
+        ("837c240400 740b 8b442408 ba02000000 eb09 b801000000 8b54240c c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 1;\n    }\n    return var_1;\n}\n"),
+        // The first one with and eax, [esp + 16]; and edx, [esp + 20] on its first path, and else: mov eax, 5; mov edx, 1, which are not parameters as they are
+        ("837c240400 7412 8b442408 8b54240c 23442410 23542414 eb0a b805000000 ba01000000 c3", "int Max(int param_1, int param_2, int param_3, int param_4, int param_5) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = param_2 & param_4;\n    } else {\n        var_1 = 5;\n    }\n    return var_1;\n}\n"),
+        // mov eax, [esp + 8]; mov edx, [esp + 12]; cmp [esp + 4], 0; je end; mov eax, 5; end: ret, where only the low half differs
+        ("8b442408 8b54240c 837c240400 7405 b805000000 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        var_1 = 5;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1;\n}\n"),
+        // The same with mov edx, 5, where only the high half differs
+        ("8b442408 8b54240c 837c240400 7405 ba05000000 c3", "int Max(int param_1, int param_2, int param_3) {\n    return param_2;\n}\n"),
+        // The first one with else: mov eax, 5; mov edx, 1, and end: sub eax, edx; ret, which uses each half as a number
+        ("837c240400 740a 8b442408 8b54240c eb0a b805000000 ba01000000 29d0 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n        var_2 = param_3;\n    } else {\n        var_1 = 5;\n        var_2 = 1;\n    }\n    return var_1 - var_2;\n}\n"),
+        // The same with else: mov eax, 1; mov edx, 2; end: cmp [esp + 16], 0; je last; mov eax, 3; mov edx, 4; last: sub eax, edx; ret, where that is after another branch
+        ("837c240400 740a 8b442408 8b54240c eb0a b801000000 ba02000000 837c241000 740a b803000000 ba04000000 29d0 c3", "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n    int var_2;\n    int var_3;\n    int var_4;\n\n    if (param_1 != 0) {\n        var_1 = param_2;\n        var_2 = param_3;\n    } else {\n        var_1 = 1;\n        var_2 = 2;\n    }\n    if (param_4 != 0) {\n        var_3 = 3;\n        var_4 = 4;\n    } else {\n        var_3 = var_1;\n        var_4 = var_2;\n    }\n    return var_3 - var_4;\n}\n"),
+        // cmp [esp + 16], 0; jne next; mov eax, 1; ret; next: the first one with else: mov eax, 5; mov edx, 1, where another return has 4 bytes
+        ("837c241000 7506 b801000000 c3 837c240400 740a 8b442408 8b54240c eb0a b805000000 ba01000000 c3", "int Max(int param_1, int param_2, int param_3, int param_4) {\n    int var_1;\n\n    if (param_4 == 0) {\n        return 1;\n    }\n    if (param_1 != 0) {\n        var_1 = param_2;\n    } else {\n        var_1 = 5;\n    }\n    return var_1;\n}\n"),
+        // mov ecx, [esp + 4]; xor eax, eax; xor edx, edx; again: mov eax, [esp + 8]; inc edx; dec ecx; jne again; ret, where edx counts
+        ("8b4c2404 31c0 31d2 8b442408 42 49 75f8 c3", "int Max(int param_1, int param_2) {\n    int var_1;\n    int var_2;\n\n    var_1 = 0;\n    var_2 = param_1;\n    do {\n        var_1 = param_2;\n        var_2 = var_2 - 1;\n    } while (var_2 != 0);\n    return var_1;\n}\n"),
+        // The same with again: mov eax, [esp + 12]; mov edx, [esp + 8]; dec ecx; jne again; ret, which are the other way around
+        ("8b4c2404 31c0 31d2 8b44240c 8b542408 49 75f5 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n\n    var_1 = 0;\n    var_2 = param_1;\n    do {\n        var_1 = param_3;\n        var_2 = var_2 - 1;\n    } while (var_2 != 0);\n    return var_1;\n}\n"),
+        // The same with again: mov eax, [esp + 8]; mov edx, [esp + 12]; dec ecx; jne again; sub eax, edx; ret, which uses each half as a number
+        ("8b4c2404 31c0 31d2 8b442408 8b54240c 49 75f5 29d0 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n    int var_3;\n\n    var_1 = 0;\n    var_2 = param_1;\n    var_3 = 0;\n    do {\n        var_1 = param_2;\n        var_2 = var_2 - 1;\n        var_3 = param_3;\n    } while (var_2 != 0);\n    return var_1 - var_3;\n}\n"),
+        // The same with again: test ecx, 1; je next; mov eax, [esp + 8]; mov edx, [esp + 12]; next: dec ecx; jne again; sub eax, edx; ret
+        ("8b4c2404 31c0 31d2 f7c101000000 7408 8b442408 8b54240c 49 75ed 29d0 c3", "int Max(int param_1, int param_2, int param_3) {\n    int var_1;\n    int var_2;\n    int var_3;\n    int var_4;\n    int var_5;\n\n    var_1 = 0;\n    var_2 = param_1;\n    var_3 = 0;\n    do {\n        if ((var_2 & 1) != 0) {\n            var_4 = param_2;\n            var_5 = param_3;\n        } else {\n            var_4 = var_1;\n            var_5 = var_3;\n        }\n        var_1 = var_4;\n        var_2 = var_2 - 1;\n        var_3 = var_5;\n    } while (var_2 != 0);\n    return var_1 - var_3;\n}\n"),
+    ]
+    for p in plain { assert c_x86(p.0)? == p.1 }
+    let refused: [(str, str); 2] = [
+        // cmp [esp + 4], 0; je else; a double from fld and fstp in eax and edx; jmp end; else: mov eax, 5; mov edx, 1; end: ret
+        ("837c240400 7416 83ec08 dd442410 dd1c24 8b0424 8b542404 83c408 eb0a b805000000 ba01000000 c3", "a return of an unknown value at rva 0x1027"),
+        // cmp [esp + 4], 0; je else; mov eax, [esp + 8]; mov edx, [esp + 12]; mov ecx, [eax]; jmp end; and the same else, where the low half is a pointer
+        ("837c240400 740c 8b442408 8b54240c 8b08 eb0a b805000000 ba01000000 c3", "a parameter that is a pointer and also a number at rva 0x100f"),
     ]
     for r in refused {
         assert ran(coded_x86(r.0), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"

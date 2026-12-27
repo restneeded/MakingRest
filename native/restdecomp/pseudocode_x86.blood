@@ -1622,6 +1622,9 @@ priv fn Machine.joins(m: Machine, low: Held, high: Held) -> bool {
     m.both(low, high) is .Some(_) || m.is_row(low, high) || m.operands(low, high) is .Some(_)
 }
 
+/// Whether both of `halves` are constants.
+priv fn are_numbers(halves: (Held, Held)) -> bool { halves.0 is .Number(_) && halves.1 is .Number(_) }
+
 /// Whether `low` and `high` are two parameters in a row as they are.
 priv fn Machine.is_row(m: Machine, low: Held, high: Held) -> bool {
     let n: u64 = m.whole_parameter(low)
@@ -1671,16 +1674,27 @@ priv fn Machine.sure(m: Machine, low: Held, high: Held, zero: bool) -> u64 {
     if zero && !m.plain && high == .Number(0) && m.is_masked(low) { GUESS } else { CAN_BE }
 }
 
+/// Whether `low` and `high` are the halves of a variable of 8 bytes that only parameters or cleared registers say so of.
+priv fn Machine.is_unproven(m: Machine, low: Held, high: Held) -> bool {
+    let .Some(half) = m.both(low, high) else { return false }
+    for set in m.unproven { if m.exprs[half.all].text == "var_$set" { return true } }
+    false
+}
+
 /// Whether two paths, or a loop before and after a round, leave the halves of two different integers of 8 bytes in the same two places, `x` and `y`.
-/// Both halves have to differ, or a place that never changes could go with any other one. The answer is `true` for a guess, when nothing but parameters and cleared registers says so.
+/// Both halves have to differ, or a place that never changes could go with any other one. Constants on one side only go with a known number, or with two parameters in a row as they are.
+/// The answer is `true` for a guess, when nothing but parameters and cleared registers says so.
 priv fn Machine.differ(m: Machine, x: (Held, Held), x_zero: bool, y: (Held, Held), y_zero: bool) -> Option<bool> {
     if m.same(x.0, y.0) || m.same(x.1, y.1) { return .None }
     let first: u64 = m.sure(x.0, x.1, x_zero)
     if first == 0 { return .None }
     let second: u64 = m.sure(y.0, y.1, y_zero)
     if second == 0 { return .None }
-    if first == KNOWN || second == KNOWN { return .Some(false) }
-    if first == GUESS && second == GUESS { .Some(true) } else { .None }
+    // A variable that is a guess itself says no more about another one.
+    if first == KNOWN || second == KNOWN { return .Some((first != KNOWN || m.is_unproven(x.0, x.1)) && (second != KNOWN || m.is_unproven(y.0, y.1))) }
+    if first == GUESS && second == GUESS { return .Some(true) }
+    let fixed: bool = (first == GUESS && m.is_row(x.0, x.1) && are_numbers(y)) || (second == GUESS && m.is_row(y.0, y.1) && are_numbers(x))
+    if fixed { .Some(true) } else { .None }
 }
 
 /// The C of the integer of 8 bytes whose halves are `low` and `high`, which `sure` or `differ` found, for a variable, and whether it has a sign. When they
