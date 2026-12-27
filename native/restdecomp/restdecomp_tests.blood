@@ -4864,6 +4864,77 @@ test "a direct thiscall call in a 32-bit x86 file of a function with a pointer i
     assert image_c_x86(indirect_x86("8b4c2404 ff742408 b840100010 ffd0 c3", callee, "33c0 c3"))? == caller
 }
 
+/// Puts the RTTI and a vtable of one method of the class `name` at `at`, for a base at `offset` in the object. The vtable is at `at + 0xA0`.
+priv fn put_class_x86(mut image: Vec<u8>, at: u32, offset: u32, name: str) {
+    let here: u32 = 0x1000_0000 + at
+    let rva: u64 = at.to_u64()
+    // `sample_x86` has no room for it.
+    while image.len() < 0x1400 { image.push(0u8) }
+    section(mut image, 1, ".rdata", 0x2000, 0x800, 0xC00, 0x4000_0040)
+    // The locator, the type descriptor, the class hierarchy, its list of one base class, and that, which is the class itself.
+    put_words(mut image, rva, [0, offset, 0, here + 0x40, here + 0x60])
+    put(mut image, rva + 0x48, std.bytes.of_str(name))
+    put_words(mut image, rva + 0x60, [0, 0, 1, here + 0x70])
+    put_words(mut image, rva + 0x70, [here + 0x74, here + 0x40, 0, 0, 0xFFFF_FFFF, 0, 0x40, here + 0x60])
+    put_words(mut image, rva + 0x9C, [here, 0x1000_1040])
+}
+
+test "a thiscall function in a 32-bit x86 file that stores the vtable of a class gets a pointer to that class" {
+    // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret
+    // 0x1040: mov dword ptr [ecx], 0x100026a0; mov eax, [esp + 4]; mov [ecx + 8], eax; mov eax, [ecx + 4]; ret 4
+    let code = "8b4c2404 ff742408 e833000000 c3"
+    let image = pair_x86(code, "c701a0260010 8b442404 894108 8b4104 c20400")
+    put_class_x86(mut image, 0x2600, 0, ".?AVPlayer@game@@")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let want: str = """
+        // int game::Player::field_4;
+        // int game::Player::field_8;
+        int __thiscall sub_1040(game::Player* param_1, int param_2) {
+            int var_1;
+
+            *(int*)param_1 = &game::Player::vftable;
+            param_1->field_8 = param_2;
+            var_1 = param_1->field_4;
+            return var_1;
+        }
+        """
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c.trim() == want.trim()
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c.contains("sub_1040((game::Player*)param_1, param_2)")
+    // A constructor: mov dword ptr [ecx], 0x100026a0; mov eax, [esp + 4]; mov [ecx + 4], eax; mov eax, ecx; ret 4
+    let made = pair_x86(code, "c701a0260010 8b442404 894104 8bc1 c20400")
+    put_class_x86(mut made, 0x2600, 0, ".?AVPlayer@game@@")
+    let other = Image { bytes: made.view_of(), pe: open_code(made)?, names: names_of([], []) }
+    let c: str = """
+        // int game::Player::field_4;
+        int* __thiscall sub_1040(game::Player* param_1, int param_2) {
+            *(int*)param_1 = &game::Player::vftable;
+            param_1->field_4 = param_2;
+            return (int*)param_1;
+        }
+        """
+    assert analyze_x86(other, 0x1040, 0)?.pseudo_c.trim() == c.trim()
+}
+
+test "a thiscall function in a 32-bit x86 file that stores vtables of two classes gets a pointer without a class" {
+    // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret
+    // 0x1040: mov dword ptr [ecx], 0x100026a0; mov eax, [esp + 4]; mov [ecx + 4], eax; mov dword ptr [ecx], 0x100027a0; ret 4
+    let image = pair_x86("8b4c2404 ff742408 e833000000 c3", "c701a0260010 8b442404 894104 c701a0270010 c20400")
+    put_class_x86(mut image, 0x2600, 0, ".?AVPlayer@game@@")
+    // The second is one of another class, one of the same class for a base at an offset, which says nothing, and one whose list of base classes starts with another class.
+    for (offset, name, broken, known) in [(0u32, ".?AVEnemy@game@@", false, false), (8u32, ".?AVPlayer@game@@", false, true), (0u32, ".?AVEnemy@game@@", true, true)] {
+        put_class_x86(mut image, 0x2700, offset, name)
+        if broken { put_words(mut image, 0x2774, [0x1000_2640]) }
+        let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of([], []) }
+        let c: str = analyze_x86(whole, 0x1040, 0)?.pseudo_c.clone()
+        assert c.contains("game::Player* param_1") == known
+        if !known {
+            assert c.contains("(int* param_1, int param_2)") && c.contains("    *param_1 = 268445344;\n    *(int*)((char*)param_1 + 4) = param_2;\n    *param_1 = 268445600;\n")
+            assert !c.contains("vftable") && !c.contains("field_") && !c.contains("game::")
+        }
+    }
+}
+
 test "a direct thiscall call in a 32-bit x86 file of a function without a result is a statement" {
     // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret
     // 0x1040: mov edx, [esp + 4]; mov [ecx], edx; ret 4

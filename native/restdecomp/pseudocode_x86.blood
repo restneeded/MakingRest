@@ -298,6 +298,8 @@ priv struct Pointee {
     varies: bool = false
     /// The first instruction that uses it.
     rva: u64 = 0
+    /// The class of the object there, or nothing when that is not known. It is only set once all of the function was read.
+    class: str = ""
 }
 
 /// The typed pointer that a call gave, or that a function can return.
@@ -547,6 +549,8 @@ priv struct Machine {
     sums: Map<u64, u64>
     /// What the function returns a pointer to, once all of it was read.
     gives_to: Option<Pointee>
+    /// The one class whose vtable a thiscall function stores right where `ecx` points, or nothing.
+    class: str = ""
     /// How many branches and calls this is in.
     nest: u64
     /// How many loops this is in.
@@ -4659,6 +4663,7 @@ priv fn is_word(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'A'
 
 /// The C type of a pointer to `to`.
 priv fn pointer_type(to: view Pointee) -> str {
+    if to.class != "" { return "${to.class}*" }
     // What is right at the address gives the type. Offsets alone do not tell what it points to.
     if to.stride != 0 { return "${type_of_part(to.stride, to.element)}*" }
     let kind: str = "void"
@@ -7302,6 +7307,83 @@ priv fn declares_result(line: str) -> bool {
     k < at && line[..k].ends_with(" call_")
 }
 
+/// Finds the class of the object that a thiscall function gets in `ecx`: the one whose vtable, and that of no other class, it stores right there.
+/// The stores of its vtables, also of those for a base at an offset, then have their names.
+priv fn Machine.find_class(mut m: Machine, image: view Image) {
+    if m.in_registers != 1 { return }
+    let base: u64 = image.pe.header.image_base
+    let class: str = ""
+    let stores: Vec<(u64, str, str)> = []
+    for k in 0..m.said.len() {
+        let .Some(into) = m.said[k].at else { continue }
+        let .Number(v) = into.held else { continue }
+        if into.n != 1 || into.size != 4 || into.array != NONE || v <= base { continue }
+        let .Some(name) = vtable_name(image.bytes, image.pe, v - base) else { continue }
+        if into.offset == 0 {
+            if vtable_class(image.bytes, image.pe, v - base) is .Some(one) {
+                if class != "" && class != one { return }
+                class = one
+            }
+        }
+        // As `c` writes it.
+        stores.push((k, " = ${fit(v.to_i64(), 4)};", name))
+    }
+    if class == "" { return }
+    for (k, end, name) in stores {
+        let text: str = m.said[k].text.clone()
+        if text.ends_with(end) { m.said[k].text = "${text[..text.len() - end.len()]} = &$name;" }
+    }
+    m.class = class
+}
+
+/// `body` with the object in `ecx` as one of the class that `find_class` found, and a line with the type of each of its fields. As for x64 code, one that a
+/// loop moves has no class, and neither do elements at an index. A field is a number of up to 8 bytes after the vtable. `points` refused any that overlap.
+priv fn Machine.with_class(mut m: Machine, body: str) -> (str, str) {
+    if m.class == "" || m.pointees[0].stride != 0 || !std.text.contains(body, " = &${m.class}::vftable;") { return (body.clone(), "") }
+    for k in 1..m.vars.len() + 1 {
+        if m.vars[k - 1] == "*" && std.text.contains(body, "var_$k = (${m.type_of(k)})param_1;") { return (body.clone(), "") }
+    }
+    let start: str = ""
+    let order: Vec<(i64, u64)> = []
+    for k in 0..m.pointees[0].parts.len() {
+        let part: view Part = m.pointees[0].parts[k]
+        if part.offset == 0 && part.size == 4 { start = type_of_part(part.size, part.kind) }
+        if part.offset >= 4 && part.size <= 8 { order.push((part.offset, k)) }
+    }
+    if start == "" { return (body.clone(), "") }
+    order.sort()
+    let out: str = body.clone()
+    let fields: str = ""
+    for (offset, k) in order {
+        let kind: str = type_of_part(m.pointees[0].parts[k].size, m.pointees[0].parts[k].kind)
+        let name: str = "field_${std.text.fmt_hex_u64(offset.to_u64(), 1)}"
+        let now: str = std.text.replace(out, place_c(1, offset, kind), "param_1->$name")
+        // A write does not tell the sign, so it can have another type than the reads.
+        let clear: bool = true
+        for other in ["int", "unsigned int", "signed char", "short", "long long", "unsigned long long"] {
+            now = std.text.replace(now, "${place_c(1, offset, other)} = ", "param_1->$name = ")
+            if std.text.contains(now, place_c(1, offset, other)) { clear = false }
+        }
+        if !clear || now == out { continue }
+        out = now
+        fields.push("// $kind ${m.class}::$name;\n")
+    }
+    // What is right at the address needs a cast now, and so does the address where the function returns it.
+    if m.gives_to.clone() is .Some(to) { out = std.text.replace(out, "return param_1;", "return (${pointer_type(to)})param_1;") }
+    let whole: str = ""
+    while out.len() > 0 {
+        let at: u64 = std.text.find(out, "*param_1") ?? break
+        let end: u64 = at + 8
+        let longer: bool = false
+        if end < out.len() { longer = is_word(std.bytes.of_str(out)[end]) }
+        whole.push(if longer { out[..end].clone() } else { "${out[..at]}*($start*)param_1" })
+        out = out[end..].clone()
+    }
+    whole.push(out)
+    m.pointees[0].class = m.class.clone()
+    (whole, fields)
+}
+
 /// The C of the function, once every path returned.
 priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let before: str = ""
@@ -7433,7 +7515,8 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    ${m.type_of(k)} var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
-    "$before$shown $convention$name(${m.parameters()}) {\n$names${m.placed(std.text.replace(std.text.replace(typed, "#param_", "param_"), "@param_", "param_"))}}\n"
+    let (shown_body, fields): (str, str) = m.with_class(std.text.replace(std.text.replace(typed, "#param_", "param_"), "@param_", "param_"))
+    "$before$fields$shown $convention$name(${m.parameters()}) {\n$names${m.placed(shown_body)}}\n"
 }
 
 priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns: [Insn], span: Span) -> Cfg {
@@ -8026,6 +8109,7 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
     }
     let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, ended, turns, after: rounds.after, goes: rounds.goes, pairs, shorts }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
+    m.find_class(image)
     m.result(name)?
 }
 

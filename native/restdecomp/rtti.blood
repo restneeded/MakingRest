@@ -1,7 +1,8 @@
 /// Class names of vtables, from the RTTI Visual C++ and clang write. The pointer before a vtable
 /// leads to its complete object locator, which leads to the class's type descriptor. An x64 locator
-/// also holds its own RVA, so other data is not mistaken for one. Checking one address needs no
-/// scan; only a search by name reads all data.
+/// also holds its own RVA, so other data is not mistaken for one. A 32-bit x86 one has addresses
+/// instead of RVAs and not its own, so there the list of the base classes has to start with the class
+/// itself. Checking one address needs no scan; only a search by name, for x64 only, reads all data.
 namespace restdecomp
 
 /// `COL_SIG_REV1`, which every x64 locator starts with.
@@ -12,6 +13,7 @@ priv const METHOD_CAP: u64 = 4096
 /// `N::C::vftable` if a vtable of the class `N::C` starts at `rva`. A table for a base at an offset
 /// in the object has that offset after it, in hexadecimal: `N::C::vftable_18`.
 pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    if is_x86(pe) { return vtable_name_x86(bytes, pe, rva) }
     if rva < 8 || rva % 8 != 0 { return .None }
     let base: u64 = pe.header.image_base
     let locator: u64 = u64_at(bytes, pe, rva - 8)?
@@ -22,8 +24,33 @@ pub fn vtable_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str>
     if first <= base || !is_code(pe, first - base) { return .None }
     let offset: u64 = u32_at(bytes, pe, locator + 4)?
     let class: str = class_name(name_at(bytes, pe, u32_at(bytes, pe, locator + 12)? + 16)?)?
-    if offset == 0 { return .Some("$class::vftable") }
-    .Some("$class::vftable_${std.text.fmt_hex_u64(offset, 1)}")
+    .Some(table_name(class, offset))
+}
+
+/// The name of the vtable of `class` for a base at `offset`.
+priv fn table_name(class: str, offset: u64) -> str {
+    if offset == 0 { "$class::vftable" } else { "$class::vftable_${std.text.fmt_hex_u64(offset, 1)}" }
+}
+
+/// The RVA that the 4-byte address at `rva` leads to.
+priv fn followed(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<u64> {
+    let to: u64 = u32_at(bytes, pe, rva)?
+    if to <= pe.header.image_base { return .None }
+    .Some(to - pe.header.image_base)
+}
+
+/// `vtable_name` for 32-bit x86, whose locators start with 0.
+priv fn vtable_name_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    if rva < 4 || rva % 4 != 0 { return .None }
+    let locator: u64 = followed(bytes, pe, rva - 4)?
+    if u32_at(bytes, pe, locator)? != 0 || !is_code(pe, followed(bytes, pe, rva)?) { return .None }
+    let described: u64 = followed(bytes, pe, locator + 12)?
+    let hierarchy: u64 = followed(bytes, pe, locator + 16)?
+    if u32_at(bytes, pe, hierarchy)? != 0 || u32_at(bytes, pe, hierarchy + 8)? == 0 { return .None }
+    let first: u64 = followed(bytes, pe, followed(bytes, pe, hierarchy + 12)?)?
+    if followed(bytes, pe, first)? != described { return .None }
+    let class: str = class_name(name_at(bytes, pe, described + 8)?)?
+    .Some(table_name(class, u32_at(bytes, pe, locator + 4)?))
 }
 
 /// The class `N::C` whose objects have the vtable at `rva` at their start.

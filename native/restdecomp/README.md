@@ -136,6 +136,9 @@ A number that the function reads or writes at a fixed offset from such a pointer
 `param_1->field_8`. A line before the function has its type: `// i32 N::C::field_8;`. The vtable, vectors, and bytes
 that are used as two different values are no fields. Offsets of those are in bytes, as in `(u64)param_1 + 8`.
 
+In 32-bit x86 code this is only so for what a `thiscall` function gets in `ecx`, as in `int __thiscall sub_1040(N::C* param_1, int param_2)`.
+Fields have C types there: `// int N::C::field_8;`. Other parameters have no class there, and virtual calls no target.
+
 Only parameters have pointer types. Only those to a class have fields, and variables do not get the types of prototypes. The
 arguments of other calls come from what the callee reads; for unknown imports and calls through a
 pointer they are the argument registers set since the last call, which can be too many. Names of C++ functions lose their parameter types, and
