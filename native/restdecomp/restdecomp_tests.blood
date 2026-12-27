@@ -6665,10 +6665,96 @@ test "a number at a fixed offset or an index from a pointer that 32-bit x86 code
     }
 }
 
-test "a loop in a 32-bit x86 file that loads each pointer through the one before, as in a list that can be a cycle, is refused" {
+test "a loop in a 32-bit x86 file that adds up a field of a linked list has a typed pointer for the node" {
+    // mov ecx, [esp + 4]; xor eax, eax; test ecx, ecx; je to the ret; 0x100a: add eax, [ecx]; mov ecx, [ecx + 4]; test ecx, ecx; jne 0x100a; ret
+    let c: str = """
+        int Max(int param_1) {
+            int var_1;
+            int* var_2;
+            int var_3;
+            int var_4;
+            int var_5;
+
+            if (param_1 != 0) {
+                var_1 = 0;
+                var_2 = (int*)param_1;
+                do {
+                    var_3 = *var_2;
+                    var_4 = *(int*)((char*)var_2 + 4);
+                    var_1 = var_1 + var_3;
+                    var_2 = (int*)var_4;
+                } while (var_2 != 0);
+                var_5 = var_1;
+            } else {
+                var_5 = 0;
+            }
+            return var_5;
+        }
+        """
+    assert c_x86("8b4c2404 33c0 85c9 7409 0301 8b4904 85c9 75f7 c3")?.trim() == c.trim()
+    // The same from a pointer that is loaded before the loop, where nothing is read right at the address:
     // mov eax, [esp + 4]; mov eax, [eax]; 0x1006: mov eax, [eax + 4]; test eax, eax; jne 0x1006; ret
-    assert ran(coded_x86("8b442404 8b00 8b4004 85c0 75f9 c3"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a value used as a pointer at rva 0x1006 is not supported"
+    let last: str = """
+        int Max(int* param_1) {
+            int var_1;
+            void* var_2;
+            int var_3;
+
+            var_1 = *param_1;
+            var_2 = (void*)var_1;
+            do {
+                var_3 = *(int*)((char*)var_2 + 4);
+                var_2 = (void*)var_3;
+            } while (var_2 != 0);
+            return (int)var_2;
+        }
+        """
+    assert c_x86("8b442404 8b00 8b4004 85c0 75f9 c3")?.trim() == last.trim()
+}
+
+test "a loop in a 32-bit x86 file that loads the next pointer at an index from the one before has a typed pointer for it" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]; xor eax, eax; 0x100c: add eax, [ecx + edx*4 + 4]; mov ecx, [ecx + edx*4]; test ecx, ecx;
+    // jne 0x100c; ret
+    let c: str = """
+        int Max(int* param_1, int param_2) {
+            int var_1;
+            int var_2;
+            int* var_3;
+            int var_4;
+            int var_5;
+
+            var_1 = *param_1;
+            var_2 = 0;
+            var_3 = (int*)var_1;
+            do {
+                var_4 = var_3[param_2 + 1];
+                var_5 = var_3[param_2];
+                var_2 = var_2 + var_4;
+                var_3 = (int*)var_5;
+            } while (var_3 != 0);
+            return var_2;
+        }
+        """
+    assert c_x86("8b4c2404 8b542408 8b09 33c0 03449104 8b0c91 85c9 75f5 c3")?.trim() == c.trim()
+}
+
+test "a pointer that a loop in a 32-bit x86 file changes and that points to two types is refused" {
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; mov ecx, [ecx]; 0x100a: the reads; test ecx, ecx; jne 0x100a; xor eax, eax; ret
+    for (reads_it, at, back) in [
+        // movsx eax, byte ptr [ecx + 4]; mov ecx, [ecx + 4]
+        ("0fbe4104 8b4904", "0e", "f5"),
+        // movzx eax, word ptr [ecx + 6]; mov ecx, [ecx + 4]
+        ("0fb74106 8b4904", "0e", "f5"),
+        // movss xmm1, [ecx + 4]; mov ecx, [ecx + 4]
+        ("f30f104904 8b4904", "0f", "f4"),
+        // movsx eax, word ptr [ecx + edx*2]; mov ecx, [ecx + 4]
+        ("0fbf0451 8b4904", "0e", "f5"),
+        // mov ecx, [ecx + edx*4], after movsx eax, byte ptr [ecx + 8]
+        ("0fbe4108 8b0c91", "0e", "f5"),
+    ] {
+        assert ran(coded_x86("8b4c2404 8b542408 8b09 $reads_it 85c9 75$back 33c0 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a pointer to two types at rva 0x10$at is not supported"
+    }
 }
 
 test "an element from a pointer that 32-bit x86 code computes from two loaded numbers, or with a product or `not`, is refused" {

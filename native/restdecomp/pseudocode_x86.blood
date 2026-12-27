@@ -20,7 +20,8 @@
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. The index can be one that
 /// the code computes with sums, differences, products and quotients of 4 bytes, remainders, shifts, `and`, `or`, `xor` and `not`. The base can be such a pointer with a number of bytes added or subtracted, or one that is
 /// loaded through a pointer parameter, at an offset or an index, or through any number of other pointers that were loaded so. What is at the address in such a loaded pointer, or at a fixed
-/// positive offset from it, is read and written with a cast to its type. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
+/// positive offset from it, is read and written with a cast to its type. A loop can load the next pointer through the one before, as one that follows a linked list does: the
+/// variable for it is a pointer, whose type what is read and written through it gives, as for a parameter. Anything else, such as an index with a quotient of 8 bytes, any other indirect call or a loop with a break, is refused by name and never guessed.
 namespace restdecomp
 
 priv const LOW_32: u64 = 0xFFFF_FFFF
@@ -123,8 +124,10 @@ priv struct Expr {
     /// The two numbers that this one is the sum of, or the difference when the last is `true`.
     sum: Option<(Held, Held, bool)> = .None
     /// It is a variable with 4 bytes that the code loaded through a pointer parameter, or through another one of these, so it can be a pointer too.
-    /// A variable that a loop or two paths change is none, so a loop that follows a list is refused.
+    /// A variable that two paths change is none. For one that a loop changes, `walks` says it.
     loaded: bool = false
+    /// The variable that this is, when a loop starts with a pointer parameter or loaded pointer there and each round leaves another one, or `NONE`.
+    walks: u64 = NONE
 }
 
 /// Says that a number is half of a 64-bit one: the result of a call, as the call left it in `eax` or `edx`, or what `fistp` stored.
@@ -343,8 +346,10 @@ priv struct Machine {
     /// All statements, and as indexes in it those of the path being read.
     said: Vec<Said>
     list: Vec<u64>
-    /// The C type of each variable, whose numbers start at 1.
+    /// The C type of each variable, whose numbers start at 1. It is `*` for a pointer that a loop changes, whose type `aims` gives.
     vars: Vec<str>
+    /// What each of them points to, if it is or can be such a pointer.
+    aims: Vec<Pointee>
     /// How many branches and calls this is in.
     nest: u64
     /// How many loops this is in.
@@ -705,20 +710,55 @@ priv fn Machine.points(mut m: Machine, n: u64, offset: i64, size: u8, kind: str)
     if size != 1 && size != 2 && size != 4 && !(kind is "double" | "long long") && !(kind == "" && m.pointees[n - 1].stride == 8) { fail m.refuse("a memory access of this size") }
     // An index can lead to any offset.
     if m.pointees[n - 1].stride != 0 { m.agree(n, size, kind)? }
+    if m.pointees[n - 1].parts.len() == 0 { m.pointees[n - 1].rva = m.rva }
+    let to: Pointee = m.pointees[n - 1].clone()
+    if !noted(mut to, offset, size, kind) { fail m.refuse("a pointer to two types") }
+    m.pointees[n - 1] = move to
+    place_c(n, offset, type_of_part(size, kind))
+}
+
+/// Adds `size` bytes at `offset`, of the C type `kind` if that is known, to what a pointer points to. Says whether that agrees with the rest.
+priv fn noted(mut to: Pointee, offset: i64, size: u8, kind: str) -> bool {
     let found: bool = false
-    for k in 0..m.pointees[n - 1].parts.len() {
-        let from: i64 = m.pointees[n - 1].parts[k].offset
-        let old: u8 = m.pointees[n - 1].parts[k].size
+    for k in 0..to.parts.len() {
+        let from: i64 = to.parts[k].offset
+        let old: u8 = to.parts[k].size
         if offset >= from + old.to_i64() || from >= offset + size.to_i64() { continue }
-        let known: str = m.pointees[n - 1].parts[k].kind.clone()
-        if from != offset || old != size { fail m.refuse("a pointer to two types") }
-        let .Some(both) = agreed(known, kind) else { fail m.refuse("a pointer to two types") }
-        m.pointees[n - 1].parts[k].kind = both
+        if from != offset || old != size { return false }
+        let .Some(both) = agreed(to.parts[k].kind, kind) else { return false }
+        to.parts[k].kind = both
         found = true
     }
-    if m.pointees[n - 1].parts.len() == 0 { m.pointees[n - 1].rva = m.rva }
-    if !found { m.pointees[n - 1].parts.push(Part { offset, size, kind: kind.clone() }) }
-    place_c(n, offset, type_of_part(size, kind))
+    if !found { to.parts.push(Part { offset, size, kind: kind.clone() }) }
+    true
+}
+
+/// Notes that the variable `set`, a pointer that a loop changes, points to `size` bytes at `offset`, or at an index when `indexed`, of the C type
+/// `kind` if that is known. As for a parameter, everything there has one type once there is an index.
+priv fn Machine.aim(mut m: Machine, set: u64, offset: i64, size: u8, kind: str, indexed: bool) fails { BadImage } {
+    let to: Pointee = m.aims[set - 1].clone()
+    if indexed && to.stride == 0 { to.stride = size }
+    if !noted(mut to, offset, size, kind) { fail m.refuse("a pointer to two types") }
+    if to.stride != 0 {
+        for k in 0..to.parts.len() {
+            if to.parts[k].size != to.stride { fail m.refuse("a pointer to two types") }
+            let .Some(both) = agreed(to.element, to.parts[k].kind) else { fail m.refuse("a pointer to two types") }
+            to.element = both
+        }
+    }
+    m.aims[set - 1] = move to
+}
+
+/// The C of the loaded pointer with the index `k` in `exprs`, where it is cast to a pointer or used as one.
+priv fn Machine.pointer_text(m: Machine, k: u64) -> str {
+    if m.exprs[k].walks != NONE { "var_${m.exprs[k].walks}" } else { m.exprs[k].text.clone() }
+}
+
+/// Whether `held` can be a pointer that a loop starts with or that a round leaves: an `int` parameter, or one that the code loaded.
+priv fn Machine.can_walk(m: Machine, held: Held) -> bool {
+    if m.whole_parameter(held) != NONE { return true }
+    if held is .Value(k) { return m.exprs[k].loaded || m.exprs[k].walks != NONE }
+    false
 }
 
 /// The C of what parameter `n` points to at `offset`, of the C type `kind`.
@@ -774,7 +814,7 @@ priv fn Machine.moved_base(m: Machine, held: Held) -> Option<(u64, str)> fails {
 /// could be the pointer otherwise.
 priv fn Machine.loaded_base(m: Machine, held: Held) -> Option<(u64, str)> fails { BadImage } {
     let .Value(k) = held else { return .None }
-    if m.exprs[k].loaded { return .Some((k, "(char*)${m.exprs[k].text}")) }
+    if m.exprs[k].loaded || m.exprs[k].walks != NONE { return .Some((k, "(char*)${m.pointer_text(k)}")) }
     if !m.is_index(held) { return .None }
     let .Some((x, y, minus)) = m.exprs[k].sum else { return .None }
     if m.is_offset(y) {
@@ -802,8 +842,10 @@ priv fn Machine.loaded_element(mut m: Machine, at: Mem, size: u8, kind: str) -> 
         index = base
         base = m.regs[at.index.to_u64()]
     }
-    let .Some((_, text)) = from else { return .None }
+    let .Some((pointer, text)) = from else { return .None }
     if !m.is_index(index) { return .None }
+    let walks: u64 = m.exprs[pointer].walks
+    if walks != NONE { m.aim(walks, 0, size, kind, true)? }
     let element: str = type_of_part(size, kind)
     let offset: i64 = fit(at.disp, 4)
     if offset % size.to_i64() != 0 {
@@ -812,7 +854,11 @@ priv fn Machine.loaded_element(mut m: Machine, at: Mem, size: u8, kind: str) -> 
     }
     let sum: Held = m.add(index, .Number(truncated(offset / size.to_i64(), 4)))?
     let whole: str = "($text)"
-    if base is .Value(k) { if m.exprs[k].loaded { whole = m.exprs[k].text.clone() } }
+    if base is .Value(k) {
+        // Its own type is that of the element.
+        if m.exprs[k].walks != NONE { return .Some((NONE, "${m.pointer_text(k)}[${m.c(sum, BITS)?}]")) }
+        if m.exprs[k].loaded { whole = m.exprs[k].text.clone() }
+    }
     .Some((NONE, "(($element*)$whole)[${m.c(sum, BITS)?}]"))
 }
 
@@ -830,7 +876,7 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
         if other != NONE && (n == NONE || (m.pointees[n - 1].parts.len() == 0 && m.pointees[other - 1].parts.len() != 0)) {
             // A computed number in the base can also have the pointer in it, so only a parameter that already was one is one here.
             let plain: bool = true
-            if m.regs[at.base.to_u64()] is .Value(k) { plain = m.exprs[k].level == ATOM && !m.exprs[k].loaded }
+            if m.regs[at.base.to_u64()] is .Value(k) { plain = m.exprs[k].level == ATOM && !m.exprs[k].loaded && m.exprs[k].walks == NONE }
             if plain || m.pointees[other - 1].parts.len() != 0 {
                 index = m.regs[at.base.to_u64()]
                 n = other
@@ -869,7 +915,7 @@ priv fn Machine.element(mut m: Machine, at: Mem, size: u8, kind: str) -> Option<
 
 /// The C of the number that a memory operand names at the address in a pointer that the code loaded through a pointer parameter, or through others that
 /// were loaded so, or at a fixed positive offset from it, of the C type `kind` if that is known, and that pointer, as its index in `exprs`. As for `pointer`,
-/// only an offset in the operand itself counts. It has a cast, since the pointer is an `int` in the C.
+/// only an offset in the operand itself counts. It has a cast, since the pointer is an `int` in the C, unless a loop changes it.
 priv fn Machine.loaded_place(mut m: Machine, at: Mem, kind: str) -> Option<(u64, str)> fails { BadImage } {
     if at.size != 1 && at.size != 2 && at.size != 4 && at.size != 8 { return .None }
     let .Value(whole) = m.address(at)? else { return .None }
@@ -878,9 +924,14 @@ priv fn Machine.loaded_place(mut m: Machine, at: Mem, kind: str) -> Option<(u64,
     if at.index == NO_REG && at.base != NO_REG && fit(at.disp, 4) > 0 {
         if m.regs[at.base.to_u64()] is .Value(base) { k = base; offset = fit(at.disp, 4) }
     }
-    if !m.exprs[k].loaded { return .None }
+    let walks: u64 = m.exprs[k].walks
+    if !m.exprs[k].loaded && walks == NONE { return .None }
     let to: str = type_of_part(at.size, kind)
-    let from: str = m.exprs[k].text.clone()
+    let from: str = m.pointer_text(k)
+    if walks != NONE {
+        m.aim(walks, offset, at.size, kind, false)?
+        if offset == 0 { return .Some((k, "*$from")) }
+    }
     .Some((k, if offset == 0 { "*($to*)$from" } else { "*($to*)((char*)$from + $offset)" }))
 }
 
@@ -1001,6 +1052,7 @@ priv fn Machine.on_stack(mut m: Machine, at: Mem) fails { BadImage } {
 /// The number of a new variable of the C type `kind`.
 priv fn Machine.variable(mut m: Machine, kind: str) -> u64 {
     m.vars.push(kind.clone())
+    m.aims.push(Pointee {})
     m.vars.len()
 }
 
@@ -2248,6 +2300,7 @@ priv fn Machine.prove(mut m: Machine, low: Held, high: Held) {
 /// Forgets the variables after the first `count`, before a loop is read again.
 priv fn Machine.forget(mut m: Machine, count: u64) {
     m.vars.truncate(count)
+    m.aims.truncate(count)
     let kept: Vec<u64> = []
     for set in m.unproven { if set <= count { kept.push(set) } }
     m.unproven = move kept
@@ -2876,7 +2929,7 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
     let casts: Vec<str> = []
     for k in 0..m.params.len() {
         if m.pointees[k].parts.len() != 0 {
-            casts.push(m.pointer_type(k))
+            casts.push(pointer_type(m.pointees[k]))
             continue
         }
         // The second half of a `double` or `long long`.
@@ -3149,9 +3202,8 @@ priv fn Machine.placed(m: Machine, text: str) -> str {
 /// Whether `c` can be in a name in C.
 priv fn is_word(c: u8) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
 
-/// The C type of the parameter with the index `k`, which is a pointer.
-priv fn Machine.pointer_type(m: Machine, k: u64) -> str {
-    let to: view Pointee = m.pointees[k]
+/// The C type of a pointer to `to`.
+priv fn pointer_type(to: view Pointee) -> str {
     // What is right at the address gives the type. Offsets alone do not tell what it points to.
     if to.stride != 0 { return "${type_of_part(to.stride, to.element)}*" }
     let kind: str = "void"
@@ -3171,7 +3223,7 @@ priv fn Machine.parameters(m: Machine) -> str {
         if m.longs.contains(k + 1) { out.push("${wide_type(true)} param_${m.place(k + 1)}"); continue }
         if m.floats.contains(k + 1) { out.push("float param_${m.place(k + 1)}"); continue }
         if m.pointees[k].parts.len() != 0 {
-            out.push(m.pointer_type(k))
+            out.push(pointer_type(m.pointees[k]))
         } else {
             out.push(if m.params[k] == "" { "int" } else { m.params[k].clone() })
         }
@@ -3665,7 +3717,8 @@ priv fn Machine.update(mut m: Machine, mut todo: Vec<(u64, str)>) {
         }
         if pick == NONE {
             // They read each other, so the first new number waits in a variable of its own.
-            let set: u64 = m.variable(m.vars[todo[0].0 - 1].clone())
+            let kind: str = m.vars[todo[0].0 - 1].clone()
+            let set: u64 = m.variable(if kind == "*" { "int" } else { kind })
             m.say(Said { text: todo[0].1.clone(), set })
             todo[0] = (todo[0].0, "var_$set")
             continue
@@ -3690,7 +3743,7 @@ priv fn Machine.settled(mut m: Machine, held: Held, todo: Vec<(u64, str)>, calls
     let text: str = m.c(held, BITS)?
     let stale: bool = false
     for t in todo {
-        if t.1 == text && !kind.ends_with("long long") { return m.value("var_${t.0}", ATOM)? }
+        if t.1 == text && !kind.ends_with("long long") { return m.value(if m.vars[t.0 - 1] == "*" { "(int)var_${t.0}" } else { "var_${t.0}" }, ATOM)? }
         if reads(text, "var_", t.0) { stale = true }
     }
     for k in calls..m.calls.len() { if reads(text, "call_", k + 1) { stale = true } }
@@ -3741,6 +3794,10 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
     // Two places that turned out not to be one.
     let apart: Vec<(u64, u64)> = []
     let zeros: Vec<bool> = []
+    // Which of them can be a pointer that each round loads through the one before, and which the code reads or writes through.
+    let can: Vec<bool> = Vec.filled(before.len(), false)
+    let walks: Vec<bool> = Vec.filled(before.len(), false)
+    let pointees: Vec<Pointee> = m.pointees.clone()
     for k in 0..before.len() { zeros.push(cleared.contains(if k < 8 { k.to_i64() } else { places[k - 8] })) }
     for _ in 0..PASSES {
         m.forget(vars)
@@ -3754,12 +3811,19 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
         for k in 0..before.len() {
             let held: Held = before[k]
             let name: u64 = NONE
+            // The first time the code read through the parameter itself, which is only where the variable starts.
+            let start: u64 = if walks[k] { m.whole_parameter(held) } else { NONE }
+            if start != NONE { m.pointees[start - 1] = pointees[start - 1].clone() }
             if changes[k] == .Unknown { held = .Lost }
             if changes[k] == .Mixed { held = .Mixed }
             if changes[k] == .Varies {
                 let (set, now): (u64, Held) = m.fresh(held)?
                 name = set
                 held = now
+                if can[k] {
+                    if walks[k] { m.vars[set - 1] = "*"; held = m.value("(int)var_$set", ATOM)? }
+                    if held is .Value(value) { m.exprs[value].walks = set }
+                }
             }
             round.push(held)
             names.push(name)
@@ -3856,9 +3920,14 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             let held: Held = ends[k]
             if changes[k] is .Kept | .Varies && !m.same(round[k], held) {
                 let next: Change = match m.apart(before[k], held) { .None => .Varies, .Some(.Mixed) => .Mixed, .Some(_) => .Unknown }
-                if next != changes[k] { changes[k] = next; again = true }
-                else { todo.push((names[k], m.whole_text(held)?)) }
+                let pointer: bool = next == .Varies && m.can_walk(before[k]) && m.can_walk(held)
+                if next != changes[k] { changes[k] = next; can[k] = pointer; again = true }
+                else {
+                    if can[k] && !pointer { can[k] = false; walks[k] = false; again = true }
+                    todo.push((names[k], m.whole_text(held)?))
+                }
             }
+            if can[k] && !walks[k] && names[k] != NONE { if m.aims[names[k] - 1].parts.len() != 0 { walks[k] = true; again = true } }
         }
         for r in 0..8u64 {
             if moves[r] == .Unknown { continue }
@@ -3872,6 +3941,8 @@ priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart
             else { todo.push((sets[r], m.exprs[now].text.clone())) }
         }
         if again { continue }
+        // Nothing in the loop says that these are pointers.
+        for k in 0..before.len() { if can[k] && !walks[k] { if round[k] is .Value(value) { m.exprs[value].walks = NONE } } }
 
         if !first_test {
             // The comparison was before the variables are set, and C has it after that.
@@ -4074,6 +4145,18 @@ priv fn mark(text: str, prefix: str, mut used: Vec<bool>) {
     }
 }
 
+/// `text` without the cast to `int` of a pointer that a loop changes, when it is nothing but that.
+priv fn Machine.uncast(m: Machine, text: str) -> str {
+    for k in 0..m.vars.len() { if m.vars[k] == "*" && text == "(int)var_${k + 1}" { return "var_${k + 1}" } }
+    text.clone()
+}
+
+/// The condition `text`, where such a pointer is compared with 0 as it is.
+priv fn Machine.tested(m: Machine, text: str) -> str {
+    for end in [" != 0", " == 0"] { if text.ends_with(end) { return "${m.uncast(text[..text.len() - end.len()].clone())}$end" } }
+    text.clone()
+}
+
 /// The statements in C. They are read from the last to the first, so that the variables nothing reads
 /// later are known, and left out with every `if` that only sets those.
 priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -> str {
@@ -4095,22 +4178,24 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
                 known = count
                 body = m.text(s.body, depth + 1, mut used)
             }
-            parts.push(if s.loops == "do" { "${pad}do {\n$body$pad} while (${s.text});\n" } else { "${pad}while (${s.text}) {\n$body$pad}\n" })
+            parts.push(if s.loops == "do" { "${pad}do {\n$body$pad} while (${m.tested(s.text)});\n" } else { "${pad}while (${m.tested(s.text)}) {\n$body$pad}\n" })
             continue
         }
         if s.not == "" {
             if s.set != NONE && !used[s.set] { continue }
             mark(s.text, "var_", mut used)
-            parts.push(if s.set == NONE { "$pad${s.text}\n" } else { "${pad}var_${s.set} = ${s.text};\n" })
+            let cast: bool = if s.set == NONE { false } else { m.vars[s.set - 1] == "*" }
+            let value: str = if cast { "(${pointer_type(m.aims[s.set - 1])})${m.uncast(s.text)}" } else { s.text.clone() }
+            parts.push(if s.set == NONE { "$pad$value\n" } else { "${pad}var_${s.set} = $value;\n" })
             continue
         }
         let other: str = m.text(s.other, depth + 1, mut used)
         let body: str = m.text(s.body, depth + 1, mut used)
         if body == "" && other == "" { continue }
         mark(s.text, "var_", mut used)
-        if body == "" { parts.push("${pad}if (${s.not}) {\n$other$pad}\n") }
-        else if other == "" { parts.push("${pad}if (${s.text}) {\n$body$pad}\n") }
-        else { parts.push("${pad}if (${s.text}) {\n$body$pad} else {\n$other$pad}\n") }
+        if body == "" { parts.push("${pad}if (${m.tested(s.not)}) {\n$other$pad}\n") }
+        else if other == "" { parts.push("${pad}if (${m.tested(s.text)}) {\n$body$pad}\n") }
+        else { parts.push("${pad}if (${m.tested(s.text)}) {\n$body$pad} else {\n$other$pad}\n") }
     }
     let out: str = ""
     for k in 0..parts.len() { out.push(parts[parts.len() - 1 - k]) }
@@ -4220,6 +4305,8 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let numbers: Vec<bool> = Vec.filled(m.params.len() + 1, false)
     let plain: str = body.clone()
     for n in 1..m.params.len() + 1 { if m.pointees[n - 1].stride != 0 { plain = std.text.replace(plain, "param_$n[", "[") } }
+    // A pointer that a loop changes can also start with it.
+    for n in 1..m.params.len() + 1 { if m.pointees[n - 1].parts.len() != 0 { plain = std.text.replace(plain, "*)param_$n;", ";") } }
     mark(std.text.replace(std.text.replace(std.text.replace(plain, "(char*)param_", ""), "*param_", ""), "#param_", ""), "param_", mut numbers)
     // The second half of a `double` is nowhere in the C, so that is also not the first of another one.
     for n in 1..m.params.len() {
@@ -4262,7 +4349,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     }
     let convention: str = if m.removed() != 0 { "__stdcall " } else { "" }
     let names: str = ""
-    for k in 1..used.len() { if used[k] { names.push("    ${m.vars[k - 1]} var_$k;\n") } }
+    for k in 1..used.len() { if used[k] { names.push("    ${if m.vars[k - 1] == "*" { pointer_type(m.aims[k - 1]) } else { m.vars[k - 1].clone() }} var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
     "$before${if kind == "" { "void" } else { kind }} $convention$name(${m.parameters()}) {\n$names${m.placed(std.text.replace(body, "#param_", "param_"))}}\n"
 }
@@ -4275,7 +4362,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
+        regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], nest: depth, loops: 0
         returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
