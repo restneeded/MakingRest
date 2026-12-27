@@ -337,8 +337,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   of both, in any order, and every round that none of those before it ended gets to each of them. A `continue`
   right after a call, one that goes on with the loop around its own or one that skips the test of a `do` is refused. In nested loops each `break` and `continue` is one of the innermost loop around it. A `jmp` through a table of
   addresses, right after `cmp` of the index with its last value and `ja`, is a `switch`, as in `switch (param_1) { case 1: case 3: return 10; default: return -1; }`. A constant
-  that the code adds to the index or subtracts from it is in the cases instead, and an index that leads to the default has no case. Every case, and the default, has to
-  only return a value, and every entry has to lead into the function. Any other switch is refused. A parameter
+  that the code adds to the index or subtracts from it is in the cases instead, and an index that leads to the default has no case. A case, and the default, either
+  only returns a value or is code without a branch that goes on after the `switch`: assignments, reads and writes through pointers, and direct, import and callback calls, and then `break`, as in
+  `case 1: *param_2 = 5; var_1 = 10; break;`. What the cases leave different, also when the default does nothing else, is a variable that each of them sets, with the types that an `if` allows. A case that declares the result of a call has braces around it.
+  All cases that go on have to do so at the same place, with the same stack pointer and x87 stack, and every entry has to lead into the function. A case that
+  falls through into the next one, has a branch or a loop in it, shares only its end with another, or writes or calls something before it returns is refused, and so is a `switch` in a loop, one with a second table for its cases and any other. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number or
   passed on is refused, and so is a call of a function that does this. One that is returned as it is, also when it is just left in `eax`, gives the function its type.

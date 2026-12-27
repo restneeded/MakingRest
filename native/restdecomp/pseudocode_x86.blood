@@ -16,7 +16,7 @@
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
 /// One comparison, or any number that `&&` and `||` join, that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that. A side can be one call whose result it is, or another `? :` in parentheses.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
-/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A `jmp` through a table of addresses, right after `cmp` of its index with a constant and `ja`, is a `switch` when every case and the default are a block that only returns a value. A parameter whose address, or a fixed offset after it, is read or written is a
+/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A `jmp` through a table of addresses, right after `cmp` of its index with a constant and `ja`, is a `switch` when every case and the default are a block that only returns a value, or one without a branch that then goes on after the `switch`, as each other one does that does not return, which has a `break`. What these leave different is a variable that each of them sets. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Without an index, two loads of 4 bytes next to each other through one pointer are one of 8 where both are used as one number, or returned with nothing else that reads the high one, and two `int` otherwise. The index can be one that
@@ -327,7 +327,8 @@ priv struct Said {
     other: Vec<u64> = []
     /// The number of the variable that is set to `text`, or `NONE`.
     set: u64 = NONE
-    /// `while` or `do` for a loop of `body` as long as `text` holds, or `switch` for one on `text`, whose cases each have one statement of `body`.
+    /// `while` or `do` for a loop of `body` as long as `text` holds, or `switch` for one on `text`, whose cases each have one
+    /// statement of `body`, which is a `case` with the statements of that in its own `body`.
     loops: str = ""
     /// Each `case` and the `default` of a `switch`, and the index in `body` of its statement.
     labels: Vec<(str, u64)> = []
@@ -452,6 +453,8 @@ priv struct Machine {
     /// The number of each `if` in `said` that has a `continue` of the loop that is being read, and whether that is its `other` side. The last one in the
     /// loop is first, since the others have it in them.
     turns: Vec<(u64, bool)>
+    /// The variables for what the cases of the `switch` that is being read, and were read so far, leave different.
+    picked: Vec<u64>
     /// By register number.
     regs: Vec<Held>
     /// By distance from the return address, always a multiple of 4.
@@ -5260,11 +5263,14 @@ priv fn Machine.join(mut m: Machine, x: Held, y: Held, mut joined: Vec<(Held, He
     held
 }
 
-/// What `x` and `y` both point to when they are two pointer parameters as they are, whose types in C are the same and that agree on what is there.
+/// What `x` and `y` both point to when they are two pointer parameters as they are, whose types in C are the same and that agree on what is there. `x` can also be
+/// what earlier cases of the same `switch` picked of such parameters.
 priv fn Machine.common_pointee(m: Machine, x: Held, y: Held) -> Option<Pointee> {
     let (a, b): (u64, u64) = (m.whole_parameter(x), m.whole_parameter(y))
-    if a == NONE || b == NONE { return .None }
-    let to: Pointee = m.pointees[a - 1].clone()
+    let picked: u64 = NONE
+    if x is .Value(k) { if m.picked.contains(m.exprs[k].walks) { picked = m.exprs[k].walks } }
+    if (a == NONE && picked == NONE) || b == NONE { return .None }
+    let to: Pointee = if picked != NONE { m.aims[picked - 1].clone() } else { m.pointees[a - 1].clone() }
     let other: Pointee = m.pointees[b - 1].clone()
     if to.parts.len() == 0 || other.parts.len() == 0 || to.stride != other.stride || pointer_type(to) != pointer_type(other) { return .None }
     for part in other.parts { if !noted(mut to, part.offset, part.size, part.kind) { return .None } }
@@ -6096,9 +6102,64 @@ priv fn Paths.switch_after(p: Paths, at: u64) -> u64 {
     to
 }
 
-/// Reads the `switch` whose index the block `at` checks, and whose jump is the block `jump`. Each of its cases has to be a block that does nothing but
-/// return a value. Several of them, and code outside of it, can share one, which each then has a copy of.
-priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+/// The registers, the stack and so on as they are now.
+priv fn Machine.state(m: Machine) -> PathState {
+    PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: m.flags, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
+}
+
+/// Goes back to where `state` was.
+priv fn Machine.back_to(mut m: Machine, state: view PathState) {
+    m.regs = state.regs.clone()
+    m.slots = state.slots.clone()
+    m.flags = state.flags
+    m.top = state.top
+    m.xmm = state.xmm.clone()
+    m.cleared = state.cleared.clone()
+}
+
+/// Where the cases that start with the blocks `goals` go on after their `switch`, or `NONE` when each of them returns. The last one is the default. Each has to
+/// return, to be that place itself, or to be a block that goes there and that only the `switch`, by its check `at` or its jump `jump`, leads to.
+priv fn Machine.switch_exit(mut m: Machine, p: view Paths, at: u64, jump: u64, goals: Vec<u64>) -> u64 fails { BadImage } {
+    let exit: u64 = NONE
+    let goes: bool = false
+    for from in goals {
+        if !(p.g.blocks[from].end is .Goto) { continue }
+        goes = true
+        let to: u64 = p.g.succs[from][0]
+        let fits: bool = true
+        for goal in goals {
+            let b = p.g.blocks[goal]
+            if goal != to && !(b.end is .Return) && !(b.end is .Goto && p.g.succs[goal][0] == to) { fits = false }
+        }
+        if fits { exit = to }
+    }
+    for from in goals {
+        if from == exit { continue }
+        let b = p.g.blocks[from]
+        if b.last > b.first { m.rva = p.insns[b.last - 1].rva }
+        if b.end is .Return { continue }
+        if !(b.end is .Goto) { fail m.refuse("a switch case with a branch") }
+        let to: u64 = p.g.succs[from][0]
+        if to != exit {
+            if goals.contains(to) { fail m.refuse("a switch case that goes on with the next one") }
+            continue
+        }
+        if to != goals[goals.len() - 1] && goals.contains(to) && !(p.insns[b.last - 1].flow is .Jump { .. }) {
+            // The code of the next case right after it, which nothing else goes on with.
+            let more: bool = false
+            for goal in goals { if goal != from && goal != to && p.g.blocks[goal].end is .Goto { more = true } }
+            if !more { fail m.refuse("a switch case that goes on with the next one") }
+        }
+        for before in p.o.preds[from] { if before != at && before != jump { fail m.refuse("a switch case that other code leads to") } }
+    }
+    if goes && exit == NONE { fail m.refuse("switch cases that do not go on at one place") }
+    exit
+}
+
+/// Reads the `switch` whose index the block `at` checks, and whose jump is the block `jump`, in code that goes on with the block `follow`. Each of its cases has to be
+/// one block, which does nothing but return a value, or goes on after the `switch` with a `break`. Gives the block after it, or `NONE` when every case returns.
+/// Several cases, and code outside of it, can share a block that returns, which each then has a copy of.
+priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
     let k: u64 = p.g.blocks[jump].first
     m.rva = p.insns[k].rva
     let .Mem(from) = p.insns[k].a else { fail m.refuse("a jump") }
@@ -6128,32 +6189,153 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     }
     labels.push(("default", goals.len()))
     goals.push(other)
-    let before: PathState = PathState { regs: m.regs.clone(), slots: m.slots.clone(), flags: .Other, top: m.top, xmm: m.xmm.clone(), cleared: m.cleared.clone() }
+    let exit: u64 = m.switch_exit(p, at, jump, goals)?
+    if exit != NONE && exit != follow {
+        // C has no statement for other code that goes there too, but one that goes back to a loop which starts there.
+        for from in p.o.preds[exit] {
+            if from != at && from != jump && !goals.contains(from) && p.o.rank[from] < p.o.rank[exit] { fail m.refuse("branches that are not nested") }
+        }
+    }
+    m.flags = .Other
+    let before: PathState = m.state()
     let above: Vec<u64> = std.mem.take(mut m.list)
-    let body: Vec<u64> = []
+    // By case, its statements, and those that go on after the `switch` with what they leave.
+    let lists: Vec<Vec<u64>> = []
+    let going: Vec<u64> = []
+    let states: Vec<PathState> = []
+    let calls: u64 = m.calls.len()
     m.nest += 1
     for to in goals {
-        let b = p.g.blocks[to]
-        if b.first < p.insns.len() { m.rva = p.insns[b.first].rva }
-        let start: u64 = m.rva
-        if !(b.end is .Return) || b.tail != NONE { fail m.refuse("a switch case that does not only return a value") }
-        m.regs = before.regs.clone()
-        m.slots = before.slots.clone()
-        m.flags = before.flags
-        m.top = before.top
-        m.xmm = before.xmm.clone()
-        m.cleared = before.cleared.clone()
-        let returned: bool = m.walk(image, starts, p, to, NONE, false, mut seen, depth)?
-        let list: Vec<u64> = std.mem.take(mut m.list)
-        if !returned || list.len() != 1 || !m.ends.contains(list[0]) || m.said[list[0]].text == "return;" {
-            m.rva = start
-            fail m.refuse("a switch case that does not only return a value")
-        }
-        body.push(list[0])
+        m.back_to(before)
+        if to != exit {
+            let b = p.g.blocks[to]
+            if b.first < p.insns.len() { m.rva = p.insns[b.first].rva }
+            let start: u64 = m.rva
+            if b.end is .Return {
+                if b.tail != NONE { fail m.refuse("a switch case that does not only return a value") }
+                let returned: bool = m.walk(image, starts, p, to, NONE, false, mut seen, depth)?
+                let list: Vec<u64> = std.mem.take(mut m.list)
+                if !returned || list.len() != 1 || !m.ends.contains(list[0]) || m.said[list[0]].text == "return;" {
+                    m.rva = start
+                    fail m.refuse("a switch case that does not only return a value")
+                }
+                lists.push(list)
+                continue
+            }
+            let _ = m.block(image, starts, p, to, mut seen, depth)?
+            if states.len() != 0 { if states[0].regs[ESP] != m.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") } }
+        } else if states.len() != 0 { if states[0].regs[ESP] != m.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") } }
+        going.push(lists.len())
+        lists.push(std.mem.take(mut m.list))
+        m.flags = .Other
+        states.push(m.state())
     }
     m.nest -= 1
+    if states.len() != 0 { m.meet_cases(states, going, mut lists, calls)? }
+    let body: Vec<u64> = []
+    for n in 0..lists.len() {
+        let list: Vec<u64> = lists[n].clone()
+        if going.contains(n) { m.said.push(Said { text: "break;" }); list.push(m.said.len() - 1) }
+        m.said.push(Said { text: "case", loops: "case", body: list })
+        body.push(m.said.len() - 1)
+    }
     m.list = move above
     m.say(Said { text, loops: "switch", labels, body })
+    exit
+}
+
+/// Goes on after a `switch` whose cases `going` leave `states`, and which made the calls after `calls`. As with an `if` in the `else` of another one, two are
+/// joined at a time, but each case then sets the last variable for a place itself, and nothing reads those before it. The statements for that go to the end of `lists`.
+priv fn Machine.meet_cases(mut m: Machine, states: view Vec<PathState>, going: Vec<u64>, mut lists: Vec<Vec<u64>>, calls: u64) fails { BadImage } {
+    m.back_to(states[0])
+    if states.len() == 1 { m.outlive(calls, mut lists[going[0]])? }
+    m.picked = []
+    for c in 1..states.len() {
+        let before: PathState = m.state()
+        m.back_to(states[c])
+        let vars: u64 = m.vars.len()
+        let one: Vec<u64> = []
+        let two: Vec<u64> = lists[going[c]].clone()
+        m.merge(before, mut one, mut two)?
+        lists[going[c]] = move two
+        for j in 0..c {
+            let list: Vec<u64> = lists[going[j]].clone()
+            for s in one {
+                let set: u64 = m.said[s].set
+                let text: str = m.said[s].text.clone()
+                for k in lists[going[j]] {
+                    let from: u64 = m.said[k].set
+                    if !m.picked.contains(from) || m.vars[from - 1] != m.vars[set - 1] { continue }
+                    if text != "var_$from" && text != "(int)var_$from" { continue }
+                    text = m.said[k].text.clone()
+                    // What is known of the parameters in it, or not, stays with it.
+                    let lent: Vec<(u64, u64, u64)> = []
+                    for l in m.lent { if l.0 == from { lent.push((set, l.1, l.2)) } }
+                    for l in lent { m.lent.push(l) }
+                    if m.unproven.contains(from) && !m.unproven.contains(set) { m.unproven.push(set) }
+                    break
+                }
+                m.said.push(Said { text, set })
+                list.push(m.said.len() - 1)
+            }
+            lists[going[j]] = move list
+        }
+        for n in vars + 1..m.vars.len() + 1 { m.picked.push(n) }
+    }
+    m.picked = []
+}
+
+/// Puts what still reads the result of a call after `calls` in a variable, which `list`, the statements of the only case that goes on after its `switch`, sets at
+/// its end. The result itself is only known in that case.
+priv fn Machine.outlive(mut m: Machine, calls: u64, mut list: Vec<u64>) fails { BadImage } {
+    let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
+    let places: Vec<i64> = [0, 1, 2, 3, 5, 6, 7]
+    let at: i64 = top
+    while at < 0 {
+        if m.slots.contains(at) { places.push(at) }
+        at += 4
+    }
+    let known: Vec<(Held, Held)> = []
+    for place in places {
+        let held: Held = if place < 0 { m.slots.get_cloned(place) ?? .Lost } else { m.regs[place.to_u64()] }
+        let inside: bool = match held {
+            .Value(k) | .Single(k) => m.reads_calls(k, calls),
+            .Narrow { value, .. } | .Real { value, .. } | .Tword { value, .. } => m.reads_calls(value, calls),
+            .Sign { of } => m.reads_calls(of, calls),
+            .Status { .. } => true,
+            _ => false,
+        }
+        if !inside { continue }
+        let now: Held = .Lost
+        let found: bool = false
+        for (a, b) in known { if a == held { now = b; found = true } }
+        if !found {
+            if m.apart(held, held) is .Some(left) { now = left } else {
+                let (set, fresh): (u64, Held) = m.fresh(held)?
+                m.said.push(Said { text: m.whole_text(held)?, set })
+                list.push(m.said.len() - 1)
+                now = fresh
+            }
+            known.push((held, now))
+        }
+        if place < 0 { m.slots.insert(place, now) } else { m.regs[place.to_u64()] = now }
+    }
+    for r in 0..8u64 {
+        let value: u64 = m.xmm[r]
+        if value == NONE { continue }
+        if !m.reads_calls(value, calls) { continue }
+        let (set, now): (u64, u64) = m.fresh_scalar(value)
+        m.said.push(Said { text: m.exprs[value].text.clone(), set })
+        list.push(m.said.len() - 1)
+        m.xmm[r] = now
+    }
+    if m.top != NONE { if m.reads_calls(m.top, calls) { fail m.refuse("a switch case that leaves the result of a call on the x87 stack") } }
+}
+
+/// Whether the C of `value` reads the result of a call after `calls`.
+priv fn Machine.reads_calls(m: Machine, value: u64, calls: u64) -> bool {
+    for n in calls + 1..m.calls.len() + 1 { if reads(m.exprs[value].text, "call_", n) { return true } }
+    false
 }
 
 /// Reads the block `start` and what follows, up to the block `follow`. Says whether every path returned
@@ -6178,8 +6360,9 @@ priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart],
         if !(b.end is .Branch) { fail m.refuse("code that does not return") }
         let jumps: u64 = p.switch_after(at)
         if jumps != NONE {
-            m.switch_on(image, starts, p, at, jumps, mut seen, depth)?
-            return true
+            at = m.switch_on(image, starts, p, at, jumps, follow, mut seen, depth)?
+            if at == NONE { return true }
+            continue
         }
         if p.broken[at] != NONE {
             let leaves: bool = p.g.succs[at][0] == p.exit[p.broken[at]]
@@ -6361,10 +6544,14 @@ priv fn Machine.text(m: Machine, list: [u64], depth: u64, mut used: Vec<bool>) -
         if s.text == "" { continue }
         if s.loops == "switch" {
             let body: str = ""
+            let empty: bool = true
             for n in 0..s.body.len() {
+                let list: str = m.text(m.said[s.body[n]].body, depth + 1, mut used)
+                if list != "$pad    break;\n" { empty = false } else if n + 1 == s.body.len() { continue }
                 for (label, place) in s.labels { if place == n { body.push("$pad$label:\n") } }
-                body.push(m.text([s.body[n]], depth + 1, mut used))
+                body.push(list)
             }
+            if empty { continue }
             mark(s.text, "var_", mut used)
             parts.push("${pad}switch (${s.text}) {\n$body$pad}\n")
             continue
@@ -6632,6 +6819,45 @@ priv fn Machine.with_choices(m: Machine, body: str, shown: str, mut used: Vec<bo
     for j in 0..out.len() { text.push(if j == 0 { out[j].clone() } else { "\n${out[j]}" }) }
     text
 }
+
+/// `body` where each case of a `switch` that declares the result of a call is a block, since C has no declaration right after a label, and since other cases
+/// would jump over it.
+priv fn with_case_blocks(body: str) -> str {
+    let lines: Vec<str> = []
+    for line in body.split("\n") { lines.push(line.clone()) }
+    let text: str = ""
+    // The spaces before the label of the block that is open.
+    let open: str = ""
+    let inside: bool = false
+    for k in 0..lines.len() {
+        let line: str = lines[k].clone()
+        if k != 0 { text.push("\n") }
+        text.push(line)
+        if inside {
+            if line == "$open    break;" || line.starts_with("$open    return") { text.push("\n$open}"); inside = false }
+            continue
+        }
+        if !line.ends_with(":") { continue }
+        let at: u64 = std.text.find(line, if line.ends_with("default:") { "default:" } else { "case " }) ?? continue
+        open = line[..at].clone()
+        for j in k + 1..lines.len() {
+            if declares_result(lines[j]) { inside = true; break }
+            if lines[j].ends_with(":") || lines[j] == "$open    break;" || lines[j].starts_with("$open    return") { break }
+        }
+        if inside { text.push(" {") }
+    }
+    text
+}
+
+/// Whether the C statement `line` declares the result of a call, as `int call_1 = f();` does.
+priv fn declares_result(line: str) -> bool {
+    let at: u64 = std.text.find(line, " = ") ?? return false
+    let k: u64 = at
+    let bytes: [u8] = std.bytes.of_str(line)
+    while k > 0 && bytes[k - 1] >= 0x30 && bytes[k - 1] <= 0x39 { k -= 1 }
+    k < at && line[..k].ends_with(" call_")
+}
+
 /// The C of the function, once every path returned.
 priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let before: str = ""
@@ -6759,7 +6985,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     }
     let convention: str = if m.in_registers == 2 { "__fastcall " } else if m.in_registers == 1 { "__thiscall " } else if m.removed() != 0 { "__stdcall " } else { "" }
     let shown: str = if m.gives_to.clone() is .Some(to) { pointer_type(to) } else if kind == "" { "void" } else { kind }
-    typed = m.with_choices(typed, shown, mut used)
+    typed = with_case_blocks(m.with_choices(typed, shown, mut used))
     let names: str = ""
     for k in 1..used.len() { if used[k] { names.push("    ${m.type_of(k)} var_$k;\n") } }
     if names.len() > 0 { names.push("\n") }
@@ -6794,7 +7020,7 @@ priv fn direct_continues(insns: [Insn], mut g: Cfg) {
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        breaks: [], turns: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
+        breaks: [], turns: [], picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
         returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, joint: .None, split: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], indexed: [], shifted: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
