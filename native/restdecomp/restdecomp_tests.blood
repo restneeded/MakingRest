@@ -3176,8 +3176,8 @@ test "a branch on both halves of a 64-bit bitwise result in a 32-bit x86 file is
     assert c_x86("8b442404 2344240c 8b542408 23542410 3b442414 750c 3b542418 7506 b801000000 c3 b802000000 c3")?
         == "int Max(long long param_1, long long param_2, long long param_3) {\n    if ((param_1 & param_2) == param_3) {\n        return 1;\n    }\n    return 2;\n}\n"
     // call [0x10002210]; and eax, [esp + 4]; and edx, [esp + 8]; cmp [esp + 12], 0; je end; or eax, 1; or edx, 2; end: ret, whose paths leave other halves
-    assert ran(import_x86("ff1510220010 23442404 23542408 837c240c00 7406 83c801 83ca02 c3", "KERNEL32.dll", "GetTickCount64"), ["function", "Max"])
-        == "no pseudocode for this 32-bit x86 function: a return with a part of a 64-bit result in edx at rva 0x101b is not supported"
+    assert import_c_x86("ff1510220010 23442404 23542408 837c240c00 7406 83c801 83ca02 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(long long param_1, int param_2) {\n    unsigned long long var_1;\n\n    unsigned long long call_1 = GetTickCount64();\n    if (param_2 != 0) {\n        var_1 = (call_1 & param_1) | 8589934593;\n    } else {\n        var_1 = call_1 & param_1;\n    }\n    return var_1;\n}\n"
 }
 
 test "bitwise operations on mismatched halves in a 32-bit x86 file are no 64-bit one" {
@@ -3500,6 +3500,93 @@ test "halves of other widths, orders or numbers on two paths or in a loop of a 3
     }
 }
 
+test "64-bit results of calls that two paths of a 32-bit x86 file leave different are one variable" {
+    // The function at 0x1040: mov eax, [esp + 4]; mov edx, [esp + 8]; add eax, 1; adc edx, 0; ret
+    let add = "8b442404 8b542408 83c001 83d200 c3"
+    // cmp [esp + 4], 0; je else; push [esp + 12]; push [esp + 12]; call 0x1040; add esp, 8; jmp end; else: push [esp + 20]; push [esp + 20]; call 0x1040; add esp, 8; end: ret
+    assert image_c_x86(pair_x86("837c240400 7412 ff74240c ff74240c e82c000000 83c408 eb10 ff742414 ff742414 e81a000000 83c408 c3", add))?
+        == "long long Max(int param_1, long long param_2, long long param_3) {\n    long long var_1;\n\n    if (param_1 != 0) {\n        long long call_1 = sub_1040(param_2);\n        var_1 = call_1;\n    } else {\n        long long call_2 = sub_1040(param_3);\n        var_1 = call_2;\n    }\n    return var_1;\n}\n"
+    // push [esp + 12]; push [esp + 12]; call 0x1040; add esp, 8; cmp [esp + 4], 0; je end; add eax, [esp + 16]; adc edx, [esp + 20]; end: ret, without an else
+    assert image_c_x86(pair_x86("ff74240c ff74240c e833000000 83c408 837c240400 7408 03442410 13542414 c3", add))?
+        == "long long Max(int param_1, long long param_2, long long param_3) {\n    long long var_1;\n\n    long long call_1 = sub_1040(param_2);\n    if (param_1 != 0) {\n        var_1 = call_1 + param_3;\n    } else {\n        var_1 = call_1;\n    }\n    return var_1;\n}\n"
+    // The first path of the first one, and else: call [0x10002210]; end: ret, whose results have other signs
+    let mixed: Vec<u8> = import_x86("837c240400 7412 ff74240c ff74240c e82c000000 83c408 eb06 ff1510220010 c3", "KERNEL32.dll", "GetTickCount64")
+    put(mut mixed, 0x1040, bytes_of(add))
+    assert image_c_x86(mixed)?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1, long long param_2) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        long long call_1 = sub_1040(param_2);\n        var_1 = call_1;\n    } else {\n        unsigned long long call_2 = GetTickCount64();\n        var_1 = call_2;\n    }\n    return var_1;\n}\n"
+    // cmp [esp + 4], 0; je else; call [0x10002210]; jmp end; else: mov eax, [esp + 8]; mov edx, [esp + 12]; end: ret
+    assert import_c_x86("837c240400 7408 ff1510220010 eb08 8b442408 8b54240c c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1, long long param_2) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1;\n}\n"
+    // sub esp, 8; cmp [esp + 12], 0; je else; call [0x10002210]; jmp end; else: call [0x10002210]; add eax, 5; adc edx, 0; end: mov [esp], eax; mov [esp + 4], edx; call [0x10002210]; sub eax, [esp]; sbb edx, [esp + 4]; add esp, 8; ret
+    assert import_c_x86("83ec08 837c240c00 7408 ff1510220010 eb0c ff1510220010 83c005 83d200 890424 89542404 ff1510220010 2b0424 1b542404 83c408 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        unsigned long long call_2 = GetTickCount64();\n        var_1 = call_2 + 5;\n    }\n    unsigned long long call_3 = GetTickCount64();\n    return call_3 - var_1;\n}\n"
+    // cmp [esp + 4], 0; je else; call [0x10002210]; jmp end; else: call [0x10002210]; end: add eax, [esp + 8]; ret, which only uses the low half
+    assert import_c_x86("837c240400 7408 ff1510220010 eb06 ff1510220010 03442408 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        unsigned long long call_2 = GetTickCount64();\n        var_1 = call_2;\n    }\n    return (int)var_1 + param_2;\n}\n"
+}
+
+test "a 64-bit result of a call in a loop of a 32-bit x86 file changes one variable" {
+    // The function at 0x1040: mov eax, [esp + 4]; mov edx, [esp + 8]; add eax, 1; adc edx, 0; ret
+    let add = "8b442404 8b542408 83c001 83d200 c3"
+    // push ebx; push esi; push edi; mov ebx, [esp + 16]; xor esi, esi; xor edi, edi; again: push [esp + 24]; push [esp + 24]; call 0x1040; add esp, 8; add esi, eax; adc edi, edx; dec ebx; jne again; mov eax, esi; mov edx, edi; pop edi; pop esi; pop ebx; ret
+    assert image_c_x86(pair_x86("53 56 57 8b5c2410 31f6 31ff ff742418 ff742418 e828000000 83c408 01c6 11d7 4b 75e9 89f0 89fa 5f 5e 5b c3", add))?
+        == "long long Max(int param_1, long long param_2) {\n    int var_1;\n    long long var_2;\n\n    var_1 = param_1;\n    var_2 = 0;\n    do {\n        long long call_1 = sub_1040(param_2);\n        var_2 = var_2 + call_1;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+    // push ebx; mov ebx, [esp + 8]; mov eax, [esp + 12]; mov edx, [esp + 16]; again: push edx; push eax; call 0x1040; add esp, 8; dec ebx; jne again; pop ebx; ret
+    assert image_c_x86(pair_x86("53 8b5c2408 8b44240c 8b542410 52 50 e82c000000 83c408 4b 75f3 5b c3", add))?
+        == "long long Max(int param_1, long long param_2) {\n    int var_1;\n    long long var_2;\n\n    var_1 = param_1;\n    var_2 = param_2;\n    do {\n        long long call_1 = sub_1040(var_2);\n        var_2 = call_1;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+    // push ebx; push esi; push edi; mov ebx, [esp + 16]; call [0x10002210]; mov esi, eax; mov edi, edx; test: test ebx, ebx; je end; call [0x10002210]; add esi, eax; adc edi, edx; dec ebx; jmp test; end: mov eax, esi; mov edx, edi; pop edi; pop esi; pop ebx; ret
+    assert import_c_x86("53 56 57 8b5c2410 ff1510220010 89c6 89d7 85db 740d ff1510220010 01c6 11d7 4b ebef 89f0 89fa 5f 5e 5b c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    int var_1;\n    unsigned long long var_3;\n\n    unsigned long long call_1 = GetTickCount64();\n    var_1 = param_1;\n    var_3 = call_1;\n    while (var_1 != 0) {\n        unsigned long long call_2 = GetTickCount64();\n        var_3 = var_3 + call_2;\n        var_1 = var_1 - 1;\n    }\n    return var_3;\n}\n"
+    // The same with esi and edi cleared, and again: call [0x10002210]; test ebx, 1; je next; add esi, eax; adc edi, edx; next: dec ebx; jne again
+    assert import_c_x86("53 56 57 8b5c2410 31f6 31ff ff1510220010 f7c301000000 7404 01c6 11d7 4b 75eb 89f0 89fa 5f 5e 5b c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    int var_1;\n    unsigned long long var_2;\n    unsigned long long var_3;\n\n    var_1 = param_1;\n    var_2 = 0;\n    do {\n        unsigned long long call_1 = GetTickCount64();\n        if ((var_1 & 1) != 0) {\n            var_3 = var_2 + call_1;\n        } else {\n            var_3 = var_2;\n        }\n        var_2 = var_3;\n        var_1 = var_1 - 1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+}
+
+test "results of calls with other widths, types or halves on two paths or in a loop of a 32-bit x86 file are no 64-bit variable" {
+    // cmp [esp + 4], 0; je else; call [0x10002210]; jmp end
+    let start = "837c240400 7408 ff1510220010"
+    // The function at 0x1040: mov eax, [esp + 4]; imul eax, [esp + 4]; ret
+    let square = "8b442404 0faf442404 c3"
+    // else: push [esp + 8]; call 0x1040; add esp, 4; end: ret, which has 4 bytes on one path
+    let narrow: Vec<u8> = import_x86("$start eb0c ff742408 e828000000 83c404 c3", "KERNEL32.dll", "GetTickCount64")
+    put(mut narrow, 0x1040, bytes_of(square))
+    assert image_c_x86(narrow)?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2) {\n    int var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = (int)call_1;\n    } else {\n        int call_2 = sub_1040(param_2);\n        var_1 = call_2;\n    }\n    return var_1;\n}\n"
+    // else: mov eax, [esp + 8]; mov edx, [esp + 12]; end: imul eax, [esp + 12]; mov edx, eax; ret, which uses a half of the parameters as a number
+    assert import_c_x86("837c240400 7408 ff1510220010 eb08 8b442408 8b54240c 0faf44240c 89c2 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1, int param_2, int param_3) {\n    int var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = (int)call_1;\n    } else {\n        var_1 = param_2;\n    }\n    return var_1 * param_3;\n}\n"
+    // push ebx; push esi; push edi; mov ebx, [esp + 16]; xor esi, esi; xor edi, edi; again: call [0x10002210]; add esi, eax; dec ebx; jne again; mov eax, esi; mov edx, edi; pop edi; pop esi; pop ebx; ret, which adds the low half alone
+    assert import_c_x86("53 56 57 8b5c2410 31f6 31ff ff1510220010 01c6 4b 75f5 89f0 89fa 5f 5e 5b c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(int param_1) {\n    int var_1;\n    int var_2;\n\n    var_1 = param_1;\n    var_2 = 0;\n    do {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = var_1 - 1;\n        var_2 = var_2 + (int)call_1;\n    } while (var_1 != 0);\n    return var_2;\n}\n"
+    let refused: [(str, str, str); 10] = [
+        // else: push [esp + 8]; call 0x1040; add esp, 4; xor edx, edx; end: ret, with 4 bytes under a 0
+        ("$start eb0e ff742408 e828000000 83c404 31d2 c3", square.clone(), "a return with a part of a 64-bit result in edx at rva 0x101d"),
+        // The same with mov edx, [esp + 8] in place of xor edx, edx
+        ("$start eb10 ff742408 e828000000 83c404 8b542408 c3", square.clone(), "a return with a part of a 64-bit result in edx at rva 0x101f"),
+        // else: call [0x10002210]; and eax, 255; xor edx, edx; end: ret
+        ("$start eb0d ff1510220010 25ff000000 31d2 c3", square.clone(), "a return with a part of a 64-bit result in edx at rva 0x101c"),
+        // else: push [esp + 12]; push [esp + 12]; call 0x1040; add esp, 8; end: ret, where 0x1040 is fld qword ptr [esp + 4]; ret
+        ("$start eb10 ff74240c ff74240c e824000000 83c408 c3", "dd442404 c3", "a branch that changes the x87 stack at rva 0x101c"),
+        // else: push [esp + 8]; call 0x1040; add esp, 4; end: ret, where 0x1040 is mov ecx, [esp + 4]; mov [ecx], 1; ret
+        ("$start eb0c ff742408 e828000000 83c404 c3", "8b4c2404 c70101000000 c3", "a return of an unknown value at rva 0x101b"),
+        // else: call [0x10002210]; mov ecx, eax; mov eax, edx; mov edx, ecx; end: ret
+        ("$start eb0c ff1510220010 89c1 89d0 89ca c3", square.clone(), "a return of an unknown value at rva 0x101b"),
+        // push esi; the same start; else: call [0x10002210]; mov esi, edx; call [0x10002210]; mov edx, esi; end: pop esi; ret, with halves of two results
+        ("56 837c240800 7408 ff1510220010 eb10 ff1510220010 89d6 ff1510220010 89f2 5e c3", square.clone(), "a return with a part of a 64-bit result in edx at rva 0x1021"),
+        // push ebx; push esi; push edi; mov ebx, [esp + 16]; xor esi, esi; xor edi, edi; again: call [0x10002210]; add esi, edx; adc edi, eax; dec ebx; jne again; and the same end as above
+        ("53 56 57 8b5c2410 31f6 31ff ff1510220010 01d6 11c7 4b 75f3 89f0 89fa 5f 5e 5b c3", square.clone(), "`adc` of something else than the high half of a 64-bit number at rva 0x1013"),
+        // The same with call [0x10002210]; mov esi, eax; mov edi, edx; again: call [0x10002210]; mov esi, edx; mov edi, eax
+        ("53 56 57 8b5c2410 ff1510220010 89c6 89d7 ff1510220010 89d6 89c7 4b 75f3 89f0 89fa 5f 5e 5b c3", square.clone(), "a return of an unknown value at rva 0x1025"),
+        // The same start; again: push ebx; call 0x1040; add esp, 4; mov esi, eax; xor edi, edi, with 4 bytes under a 0
+        ("53 56 57 8b5c2410 ff1510220010 89c6 89d7 53 e829000000 83c404 89c6 31ff 4b 75f0 89f0 89fa 5f 5e 5b c3", square.clone(), "a return with a part of a 64-bit result in edx at rva 0x1028"),
+    ]
+    for r in refused {
+        let image: Vec<u8> = import_x86(r.0, "KERNEL32.dll", "GetTickCount64")
+        put(mut image, 0x1040, bytes_of(r.1))
+        assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
 test "branches on mismatched halves in a 32-bit x86 file are no 64-bit comparison" {
     let end = "b801000000 c3 b802000000 c3"
     let halves = "a comparison of something else than both halves of two 64-bit numbers at rva 0x1014"
@@ -3751,17 +3838,18 @@ test "code in a 32-bit x86 file that uses one half of a 64-bit result has that h
         assert import_c_x86("ff1510220010 ${u.0} c3", "KERNEL32.dll", "GetTickCount64")?
             == "ULONGLONG __stdcall GetTickCount64(void);\n\nint Max(${u.1}) {\n    unsigned long long call_1 = GetTickCount64();\n    return ${u.2};\n}\n"
     }
-    let refused: [(str, str); 3] = [
+    let refused: [(str, str); 2] = [
         // call [0x10002210]; xor edx, edx; ret
         ("ff1510220010 33d2 c3", "a return of half of a 64-bit result with something else in edx at rva 0x1008"),
         // call [0x10002210]; or eax, 1; ret
         ("ff1510220010 83c801 c3", "a return with a part of a 64-bit result in edx at rva 0x1009"),
-        // cmp [esp + 4], 0; je 0x100f; call [0x10002210]; jmp 0x1013; xor eax, eax; xor edx, edx; ret
-        ("837c240400 7408 ff1510220010 eb04 33c0 33d2 c3", "a return with a part of a 64-bit result in edx at rva 0x1013"),
     ]
     for r in refused {
         assert ran(import_x86(r.0, "KERNEL32.dll", "GetTickCount64"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
     }
+    // cmp [esp + 4], 0; je 0x100f; call [0x10002210]; jmp 0x1013; xor eax, eax; xor edx, edx; ret, where the other path also has 8 bytes
+    assert import_c_x86("837c240400 7408 ff1510220010 eb04 33c0 33d2 c3", "KERNEL32.dll", "GetTickCount64")?
+        == "ULONGLONG __stdcall GetTickCount64(void);\n\nunsigned long long Max(int param_1) {\n    unsigned long long var_1;\n\n    if (param_1 != 0) {\n        unsigned long long call_1 = GetTickCount64();\n        var_1 = call_1;\n    } else {\n        var_1 = 0;\n    }\n    return var_1;\n}\n"
 }
 
 test "an import in a 32-bit x86 file with 8 bytes in the table that are no 64-bit integer is refused" {

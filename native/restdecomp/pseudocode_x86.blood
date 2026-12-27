@@ -3,7 +3,7 @@
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
 /// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
-/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters in the same places give them one variable of 8 bytes. A `double` of an import
+/// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
 /// pointer, also after `fld` and `fstp` moved it between `ST(0)` and the stack. `fadd`, `fsub`, `fsubr`, `fmul`, `fdiv` and `fdivr` compute with it and
 /// another one in memory, or in another x87 register that `fld` loaded before in the same block, and `fiadd` and so on with a signed integer of 2 or 4 bytes in memory. One that is read from read-only data is a literal. A `float` of such an import is a parameter of one
@@ -1660,12 +1660,13 @@ priv fn Machine.meet(mut m: Machine, low: Held, high: Held) fails { BadImage } {
     m.fuse(low, high)?
 }
 
-/// How sure it is that `low` and `high` are the halves of one integer of 8 bytes that is made from parameters and constants, or 0 when they
+/// How sure it is that `low` and `high` are the halves of one integer of 8 bytes that is made from parameters, results of calls and constants, or 0 when they
 /// are not. `zero` says that the high one is the 0 of a register that `xor` cleared.
 priv fn Machine.sure(m: Machine, low: Held, high: Held, zero: bool) -> u64 {
     if !m.joins(low, high) { return 0 }
-    for held in [low, high] { if held is .Value(k) { if std.text.contains(m.exprs[k].text, "call_") { return 0 } } }
     if m.known_whole(low, high) { return KNOWN }
+    // A result of 4 bytes, or one that was cut to fewer, is not one of 8 just because the other half is 0.
+    for held in [low, high] { if held is .Value(k) { if std.text.contains(m.exprs[k].text, "call_") { return 0 } } }
     if m.is_row(low, high) || m.operands(low, high) is .Some(_) { return if m.plain { 0 } else { GUESS } }
     if zero && !m.plain && high == .Number(0) && m.is_masked(low) { GUESS } else { CAN_BE }
 }
