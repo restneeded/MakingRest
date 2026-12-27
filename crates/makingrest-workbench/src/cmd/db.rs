@@ -4,9 +4,7 @@ use crate::common;
 use clap::Subcommand;
 use makingrest_bindb::carry_from_signatures;
 use makingrest_static::PeFile;
-use makingrest_static::signature::find_all;
-use makingrest_wbcore::source::Provenance;
-use makingrest_wbcore::{Source, TypedFailure};
+use makingrest_wbcore::TypedFailure;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -235,32 +233,9 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
                 .0;
             let new_len = new_bytes.len() as u64;
             let pe = PeFile::parse(new_bytes)?;
-            let scan = move |bytes: &[u8], mask: &[u8]| -> Vec<u64> {
-                let sig = makingrest_static::Signature {
-                    bytes: bytes.to_vec(),
-                    mask: mask.to_vec(),
-                };
-                let mut matches = Vec::new();
-                for section in pe.sections.iter().filter(|s| s.executable) {
-                    if let Some(raw) = pe.bytes_at_rva(section.rva, section.raw_size as usize) {
-                        for pos in find_all(raw, &sig) {
-                            let rva = section.rva + pos as u64;
-                            if !matches.contains(&rva) {
-                                matches.push(rva);
-                            }
-                        }
-                    }
-                }
-                matches.sort_unstable();
-                matches
-            };
+            let scan = common::signature_scan(pe);
             let mut db = common::open_db()?;
-            let source = Source::new(
-                "makingrest-wb",
-                common::workbench_version(),
-                Provenance::Derived,
-            )
-            .with_command(common::command_line());
+            let source = common::carry_source();
             let mut report =
                 match carry_from_signatures(db.conn_mut(), &from_id, &to_id, scan, &source) {
                     Ok(report) => report,

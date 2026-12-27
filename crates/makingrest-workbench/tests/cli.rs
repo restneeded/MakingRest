@@ -1444,3 +1444,277 @@ fn an_unreal_struct_is_read_with_its_bases_enums_arrays_and_members() {
     );
     assert_eq!(shown["enums"].as_array().unwrap().len(), 3);
 }
+
+/// A 64-bit image whose only section is executable and holds `code` at RVA 0x1000.
+fn image_with_code(code: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x400];
+    let mut put = |at: usize, data: &[u8]| bytes[at..at + data.len()].copy_from_slice(data);
+    put(0, b"MZ");
+    put(0x3c, &0x80u32.to_le_bytes());
+    put(0x80, b"PE\0\0");
+    put(0x84, &0x8664u16.to_le_bytes());
+    put(0x86, &1u16.to_le_bytes());
+    put(0x94, &0xF0u16.to_le_bytes());
+    put(0x98, &0x20bu16.to_le_bytes());
+    put(0x98 + 56, &0x2000u32.to_le_bytes());
+    put(0x98 + 108, &16u32.to_le_bytes());
+    let section = 0x98 + 0xF0;
+    put(section, b".text");
+    put(section + 8, &0x200u32.to_le_bytes());
+    put(section + 12, &0x1000u32.to_le_bytes());
+    put(section + 16, &0x200u32.to_le_bytes());
+    put(section + 20, &0x200u32.to_le_bytes());
+    put(section + 36, &0x6000_0020u32.to_le_bytes());
+    put(0x200, code);
+    bytes
+}
+
+/// `pattern` at each of `offsets` in otherwise empty code.
+fn image_with_pattern(pattern: &[u8], offsets: &[usize]) -> Vec<u8> {
+    let mut code = vec![0u8; 0x200];
+    for at in offsets {
+        code[*at..*at + pattern.len()].copy_from_slice(pattern);
+    }
+    image_with_code(&code)
+}
+
+const SIGNED_CODE: [u8; 8] = [0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44, 0xC3];
+
+/// Writes the first version of a game, starts a session on it and signs its code at `0x1020`.
+/// Returns the binary ID.
+fn sign_first_version(env: &Env, game: &std::path::Path) -> String {
+    std::fs::write(game, image_with_pattern(&SIGNED_CODE, &[0x20])).unwrap();
+    let game = game.to_str().unwrap();
+    let id = init_binary(env, game);
+    let made = env.ok_json(&[
+        "static",
+        "sig",
+        "make",
+        "--binary",
+        game,
+        "--at",
+        "0x1020",
+        "--len",
+        "8",
+        "--no-wildcard",
+        "--name",
+        "health_writer",
+    ]);
+    assert_eq!(made["binary_id"], id.as_str());
+    id
+}
+
+fn init_binary(env: &Env, path: &str) -> String {
+    let session = env.ok_json(&["session", "init", "--binary", path]);
+    session["binary"]["sha256"].as_str().unwrap().to_string()
+}
+
+fn signature_of(env: &Env, id: &str, name: &str) -> Option<makingrest_bindb::FactRecord> {
+    let db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
+    db.find_fact(id, "signature", name).unwrap()
+}
+
+#[test]
+fn session_init_relocates_a_unique_signature_to_the_updated_binary_once() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    let old = sign_first_version(&env, &game);
+
+    std::fs::write(&game, image_with_pattern(&SIGNED_CODE, &[0x80])).unwrap();
+    let new = init_binary(&env, game.to_str().unwrap());
+    assert_ne!(new, old);
+    let carried = signature_of(&env, &new, "health_writer").unwrap();
+    assert_eq!(carried.value["anchor_rva"], 0x1080);
+    assert_eq!(carried.value["carried_old_rva"], 0x1020);
+    assert_eq!(carried.carried_from.as_deref(), Some(old.as_str()));
+
+    // Looking at the same file again adds no revision.
+    init_binary(&env, game.to_str().unwrap());
+    let again = signature_of(&env, &new, "health_writer").unwrap();
+    assert_eq!(again.revision, 1);
+}
+
+#[test]
+fn session_init_keeps_a_signature_already_made_on_the_updated_binary() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    sign_first_version(&env, &game);
+
+    std::fs::write(&game, image_with_pattern(&SIGNED_CODE, &[0x80])).unwrap();
+    env.ok_json(&[
+        "static",
+        "sig",
+        "make",
+        "--binary",
+        game.to_str().unwrap(),
+        "--at",
+        "0x1040",
+        "--len",
+        "8",
+        "--no-wildcard",
+        "--name",
+        "health_writer",
+    ]);
+    let new = init_binary(&env, game.to_str().unwrap());
+    let kept = signature_of(&env, &new, "health_writer").unwrap();
+    assert_eq!(kept.value["anchor_rva"], 0x1040);
+    assert_eq!(kept.revision, 1);
+}
+
+#[test]
+fn session_init_never_relocates_an_ambiguous_or_missing_signature() {
+    for offsets in [&[0x40, 0x80][..], &[]] {
+        let env = Env::new();
+        let game = env.dir.path().join("game.exe");
+        let old = sign_first_version(&env, &game);
+
+        std::fs::write(&game, image_with_pattern(&SIGNED_CODE, offsets)).unwrap();
+        let new = init_binary(&env, game.to_str().unwrap());
+        assert_ne!(new, old);
+        let db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
+        assert!(db.facts(&new).unwrap().is_empty(), "{offsets:?}");
+        let kept = signature_of(&env, &old, "health_writer").unwrap();
+        assert_eq!(kept.stale, offsets.is_empty(), "{offsets:?}");
+    }
+}
+
+#[test]
+fn session_init_never_relocates_signatures_from_an_unrelated_path() {
+    let env = Env::new();
+    let old = sign_first_version(&env, &env.dir.path().join("game.exe"));
+
+    // The same file name in another folder, with code the signature matches once.
+    let folder = env.dir.path().join("other");
+    std::fs::create_dir_all(&folder).unwrap();
+    let other = folder.join("game.exe");
+    std::fs::write(&other, image_with_pattern(&SIGNED_CODE, &[0x80])).unwrap();
+
+    // A relative path is stored whole, so it is not taken for the same name elsewhere.
+    for dir in [env.dir.path(), folder.as_path()] {
+        let out = env
+            .command(&["session", "init", "--binary", "game.exe"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let new = init_binary(&env, other.to_str().unwrap());
+    assert_ne!(new, old);
+    let db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
+    assert!(db.facts(&new).unwrap().is_empty());
+    assert!(!signature_of(&env, &old, "health_writer").unwrap().stale);
+}
+
+#[test]
+fn a_binary_path_argument_relocates_signatures_before_facts_are_read() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    let old = sign_first_version(&env, &game);
+    let brief = |path: &std::path::Path| {
+        let out = env
+            .command(&["db", "brief", "--binary", path.to_str().unwrap()])
+            .current_dir(env.dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let id_of = |path: &std::path::Path| makingrest_wbcore::BinaryId::of_file(path).unwrap().0;
+
+    // The same code at another path is another program.
+    let other = env.dir.path().join("other.exe");
+    std::fs::write(&other, image_with_pattern(&SIGNED_CODE, &[0x60])).unwrap();
+    assert!(!brief(&other).contains("health_writer"));
+    assert!(signature_of(&env, &id_of(&other), "health_writer").is_none());
+
+    // Two matches: nothing is carried.
+    std::fs::write(&game, image_with_pattern(&SIGNED_CODE, &[0x40, 0x80])).unwrap();
+    assert!(!brief(&game).contains("health_writer"));
+    assert!(signature_of(&env, &id_of(&game), "health_writer").is_none());
+
+    // One match: the first read already has it, also through a relative path, and the
+    // second adds no revision.
+    std::fs::write(&game, image_with_pattern(&SIGNED_CODE, &[0x80])).unwrap();
+    for _ in 0..2 {
+        let text = brief(std::path::Path::new("game.exe"));
+        assert!(text.contains("health_writer"), "{text}");
+    }
+    let carried = signature_of(&env, &id_of(&game), "health_writer").unwrap();
+    assert_eq!(carried.value["anchor_rva"], 0x1080);
+    assert_eq!(carried.carried_from.as_deref(), Some(old.as_str()));
+    assert_eq!(carried.revision, 1);
+}
+
+#[test]
+#[cfg(windows)]
+fn a_module_lookup_relocates_signatures_of_the_file_before_the_update() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let entry = makingrest_static::PeFile::open(&fixture.path)
+        .unwrap()
+        .entry_rva as u64;
+    let sig =
+        makingrest_static::signature::make_signature_from_file(&fixture.path, entry, 128, false)
+            .unwrap();
+    let (bytes, mask) = makingrest_static::signature::signature_to_hex(&sig);
+
+    // An older version of the fixture at the same path, and another program elsewhere.
+    let old = "1".repeat(64);
+    let unrelated = "2".repeat(64);
+    let mut db = makingrest_bindb::BinaryDb::open(&env.db).unwrap();
+    for (id, path, name) in [
+        (&old, fixture.path.clone(), "entry"),
+        (&unrelated, env.dir.path().join("other.exe"), "elsewhere"),
+    ] {
+        db.upsert_binary(&makingrest_bindb::BinaryRow {
+            binary_id: id.clone(),
+            path: path.to_string_lossy().into_owned(),
+            size: 0,
+            arch: None,
+            image_base: None,
+            pe_timestamp: None,
+            engine: None,
+            anti_cheat: None,
+            first_seen: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+        db.record_fact(&makingrest_bindb::FactWrite {
+            binary_id: id.clone(),
+            kind: "signature".into(),
+            key: name.into(),
+            value: serde_json::json!({"bytes": bytes, "mask": mask, "anchor_rva": 1}),
+            status: makingrest_wbcore::FactStatus::Observed,
+            confidence: makingrest_wbcore::Confidence::High,
+            source: makingrest_wbcore::Source::helper(None),
+            evidence: None,
+            carried_from: None,
+        })
+        .unwrap();
+    }
+    drop(db);
+
+    let pid = fixture.pid().to_string();
+    let rva = fixture.rva("HEALTH_RVA");
+    let read = || {
+        env.ok_json(&[
+            "mem",
+            "read",
+            "--pid",
+            &pid,
+            "--module",
+            "makingrest-target-fixture.exe",
+            "--rva",
+            &rva,
+            "--type",
+            "u32",
+        ])
+    };
+    let new = read()["binary_sha256"].as_str().unwrap().to_string();
+    read();
+    let carried = signature_of(&env, &new, "entry").unwrap();
+    assert_eq!(carried.value["anchor_rva"], entry);
+    assert_eq!(carried.carried_from.as_deref(), Some(old.as_str()));
+    assert_eq!(carried.revision, 1);
+    assert!(signature_of(&env, &new, "elsewhere").is_none());
+}

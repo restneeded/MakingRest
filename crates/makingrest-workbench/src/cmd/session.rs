@@ -128,6 +128,9 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
 
             if let Some(sha) = binary_id.clone() {
                 let parsed_arch = arch.clone();
+                let row_path = common::stored_path(image_path.as_deref().unwrap_or_default());
+                // Before the rows below register this binary at the path of the older one.
+                common::relocate_signatures(std::path::Path::new(&row_path), &sha);
                 if session.binary.as_ref().is_some_and(|b| b.sha256 != sha) {
                     // What was learned about the previous binary says nothing about this one.
                     session.engine = Fact::inferred(EngineFamily::Unknown);
@@ -162,7 +165,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                             let mut db = common::open_db()?;
                             db.upsert_binary(&BinaryRow {
                                 binary_id: sha.clone(),
-                                path: image_path.clone().unwrap_or_default(),
+                                path: row_path.clone(),
                                 size,
                                 arch: parsed_arch.clone(),
                                 image_base,
@@ -241,7 +244,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                 };
                 db.upsert_binary(&BinaryRow {
                     binary_id: sha,
-                    path: image_path.unwrap_or_default(),
+                    path: row_path,
                     size,
                     arch,
                     image_base,

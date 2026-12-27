@@ -41,6 +41,35 @@ pub fn carry_from_signatures<F>(
 where
     F: Fn(&[u8], &[u8]) -> Vec<u64>,
 {
+    carry(conn, from_binary, to_binary, scan, source, false)
+}
+
+/// Like [`carry_from_signatures`], but leaves alone every signature `to_binary` already
+/// has, so a carry nobody asked for never supersedes one made on the new binary itself.
+pub fn carry_missing_signatures<F>(
+    conn: &mut Connection,
+    from_binary: &str,
+    to_binary: &str,
+    scan: F,
+    source: &Source,
+) -> Result<CarryReport, TypedFailure>
+where
+    F: Fn(&[u8], &[u8]) -> Vec<u64>,
+{
+    carry(conn, from_binary, to_binary, scan, source, true)
+}
+
+fn carry<F>(
+    conn: &mut Connection,
+    from_binary: &str,
+    to_binary: &str,
+    scan: F,
+    source: &Source,
+    keep_existing: bool,
+) -> Result<CarryReport, TypedFailure>
+where
+    F: Fn(&[u8], &[u8]) -> Vec<u64>,
+{
     if from_binary == to_binary {
         return Err(TypedFailure::new(
             "TargetHashSame",
@@ -78,6 +107,9 @@ where
         ..CarryReport::default()
     };
     for fact in &facts {
+        if keep_existing && find_fact(conn, to_binary, "signature", &fact.key)?.is_some() {
+            continue;
+        }
         let bytes = decode_hex(
             fact.value
                 .get("bytes")

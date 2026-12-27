@@ -20,4 +20,4 @@ pub use facts::{
     BinaryRow, Explain, FactRecord, FactRevision, FactWrite, SourceRecord, mark_stale,
 };
 pub use store::BinaryDb;
-pub use survival::{CarryReport, carry_from_signatures};
+pub use survival::{CarryReport, carry_from_signatures, carry_missing_signatures};
