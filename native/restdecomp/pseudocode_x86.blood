@@ -10,7 +10,7 @@
 /// slot, or a result in `ST(0)`. It is passed on, returned, moved by `fld` and `fstp`, also through a pointer, or computed with as a `double` is, with
 /// another one that is a parameter, on the stack or in read-only data. Where the code stores or computes with a `float` as a `double`,
 /// or stores a `double` as a `float`, the C has a cast. So it has for `fild` of a signed integer of 2, 4 or 8 bytes, or an unsigned one of 4 or 8, and for `fisttp` to one, or `fistp`
-/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float` or `double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. A branch on a
+/// while the control word that the function set makes that truncate. A call through the slot of such an import counts as direct, and so does one through a register or stack slot that holds the constant address of a known function of the file, or of one that only such pointers reach. One through a parameter, without arguments or with integers of 4 bytes, pointer parameters, and each `float` or `double` that the code stored for it, that the next instruction removes with an `add` to `esp`, makes that a pointer to a function that returns an `int` when the code computes with the result, and nothing when it drops it. It returns a `float` when the code after the call only stores `ST(0)` as one, and a `double` when it uses or drops that in any other way. It returns a `long long` when that code uses `edx` too, and both halves as one number, or an `unsigned long long` when a shift, comparison or division there has no sign. When nothing removes its arguments and the stack is right without that, it is a pointer to a stdcall function, only with integers of 4 bytes and pointer parameters, and with an `int` or nothing as its result. That can be in an `if` on the parameter not being 0, or after one on it being 0 that returns. A branch on a
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
@@ -338,8 +338,8 @@ priv struct Machine {
     longs: Map<u64, u64>
     /// By parameter, the call or x87 instruction that last used it as a `float`.
     floats: Map<u64, u64>
-    /// By parameter that is called, that call, the type of its result, which is empty for none, `DROPPED`, one of 8 bytes, or an `int` that is only known at the end, and the type of each argument, which is `int` until then.
-    functions: Map<u64, (u64, str, Vec<str>)>
+    /// By parameter that is called, that call, the type of its result, which is empty for none, `DROPPED`, one of 8 bytes, or an `int` that is only known at the end, the type of each argument, which is `int` until then, and whether it is stdcall.
+    functions: Map<u64, (u64, str, Vec<str>, bool)>
     /// By number of the call of a parameter, that parameter, and for each argument the parameter that it is as it is, or `NONE`, and its type when that is no pointer.
     passed: Map<u64, (u64, Vec<(u64, str)>)>
     /// The `double` or `float` in `ST(0)`, as its index in `exprs`, or `NONE` when it is empty. `ffree` can empty it above others.
@@ -3179,7 +3179,7 @@ priv fn Machine.signature(m: Machine) -> Option<Callee> {
             casts.push(pointer_type(m.pointees[k]))
             continue
         }
-        if m.functions.get_cloned(k + 1) is .Some((_, gives, takes)) { casts.push(function_type(gives, takes, "")); continue }
+        if m.functions.get_cloned(k + 1) is .Some((_, gives, takes, cleans)) { casts.push(function_type(gives, takes, cleans, "")); continue }
         // The second half of a `double` or `long long`.
         if m.doubles.contains(k) || m.longs.contains(k) { continue }
         casts.push(if m.doubles.contains(k + 1) { "double" } else if m.longs.contains(k + 1) { wide_type(true) } else if m.floats.contains(k + 1) { "float" } else { "" })
@@ -3275,12 +3275,21 @@ priv fn Machine.called_parameter(mut m: Machine, o: Operand) -> u64 fails { BadI
     m.whole_parameter(held)
 }
 
-/// How many arguments of 4 bytes the caller removes with `i`, an `add` of a constant to `esp`. 0 when it is anything else.
-priv fn removed_arguments(i: view Insn) -> u64 {
-    if i.name != "add" { return 0 }
-    let .Reg { num: 4, size: 4, .. } = i.a else { return 0 }
-    let .Imm { value, .. } = i.b else { return 0 }
-    if value < 0 || value > LARGEST_FRAME || value % 4 != 0 { 0 } else { (value / 4).to_u64() }
+/// How many arguments of 4 bytes the caller removes with `i`, an `add` to `esp`. 0 when that is no number of arguments, and none when it is anything else.
+priv fn removed_arguments(i: view Insn) -> Option<u64> {
+    if i.name != "add" { return .None }
+    let .Reg { num: 4, size: 4, .. } = i.a else { return .None }
+    let .Imm { value, .. } = i.b else { return .Some(0) }
+    .Some(if value < 0 || value > LARGEST_FRAME || value % 4 != 0 { 0 } else { (value / 4).to_u64() })
+}
+
+/// Whether any of `insns` sets `esp` without regard to what it was, as `leave` does. Then a return says nothing about who removed the arguments of a call.
+priv fn resets_stack(insns: [Insn]) -> bool {
+    for i in insns {
+        if i.name == "leave" { return true }
+        if i.a is .Reg { num: 4, size: 4, .. } { if !(i.name is "add" | "sub" | "cmp" | "test" | "push") { return true } }
+    }
+    false
 }
 
 /// What a call of a parameter leaves in `ST(0)`, as the instructions from `from` to `end` in its block use it: a `float` when they only store it as
@@ -3363,16 +3372,16 @@ priv fn wide_result(insns: [Insn], from: u64, end: u64, jump: str) -> str {
     EITHER_SIGN
 }
 
-/// The C type of a pointer to a function with arguments of the types in `takes`, which returns what it `gives`, or nothing when that is empty, with `name` in it.
+/// The C type of a pointer to a function with arguments of the types in `takes`, which returns what it `gives`, or nothing when that is empty, and is stdcall when it `cleans`, with `name` in it.
 /// A result that every call drops from `ST(0)` can be a `float` too, but is a `double` here.
-priv fn function_type(gives: str, takes: [str], name: str) -> str {
+priv fn function_type(gives: str, takes: [str], cleans: bool, name: str) -> str {
     let list: str = if takes.len() == 0 { "void" } else { "" }
     for k in 0..takes.len() {
         if k > 0 { list.push(", ") }
         list.push(takes[k])
     }
     let result: str = if gives == "" { "void" } else if gives == DROPPED { "double" } else { gives.clone() }
-    "$result (*$name)($list)"
+    "$result (${if cleans { "__stdcall " } else { "" }}*$name)($list)"
 }
 
 /// Whether the 4 bytes at `at` can be an argument. What the function saved for its caller is none.
@@ -3413,16 +3422,34 @@ priv fn Machine.pushed_arguments(m: Machine, top: i64, removed: u64) -> Option<V
     if at == end { .Some(given) } else { .None }
 }
 
+/// The integers of 4 bytes and pointers from `top` on, all of them pushed in this block, for a call after which nothing removes them. The return has
+/// to find the stack as it was, which shows that the function removed exactly these. None for anything else.
+priv fn Machine.left_arguments(m: Machine, top: i64) -> Option<Vec<Held>> {
+    let count: u64 = 0
+    let at: i64 = top
+    while m.can_be_argument(at) {
+        if !m.pushed.contains(at) { return .None }
+        count += 1
+        at += 4
+    }
+    let given: Vec<Held> = m.pushed_arguments(top, count)?
+    for held in given { if held is .Single(_) | .Real { .. } { return .None } }
+    .Some(given)
+}
+
 /// A call of parameter `n` through `o`, without arguments, or with integers of 4 bytes, pointer parameters and stored `float` and `double` numbers when the caller removes just those right
 /// after it, as `removed` counts them. Nothing else tells how many a pointer takes, so it is refused when something more that can be one
 /// is on top of the stack or in a register that other conventions use for that. `gives` is its result in `ST(0)`, as `top_result` finds it,
-/// or the one of 8 bytes that `wide_result` finds.
-priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64, gives: str) fails { BadImage } {
+/// or the one of 8 bytes that `wide_result` finds. Without `removed`, one with arguments is stdcall, unless the function `resets` the stack pointer.
+priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: Option<u64>, gives: str, resets: bool) fails { BadImage } {
     let .Stack(top) = m.regs[ESP] else { fail m.refuse("an unknown stack pointer") }
     let clear: bool = true
     let given: Vec<Held> = []
+    let cleans: bool = false
     if m.can_be_argument(top) {
-        if m.pushed_arguments(top, removed) is .Some(all) { given = all.clone() } else { clear = false }
+        cleans = removed is .None
+        let found: Option<Vec<Held>> = if removed is .Some(count) { m.pushed_arguments(top, count) } else if resets || gives != "" { .None } else { m.left_arguments(top) }
+        if found is .Some(all) { given = all.clone() } else { clear = false }
     }
     for r in [1u64, EDX] {
         if m.regs[r] == .Lost || m.regs[r] == .Entry(r) { continue }
@@ -3441,6 +3468,13 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64,
         let passed: bool = false
         for held in given { if held == .Single(value) || held == (.Real { value, high: false }) { passed = true } }
         if !passed { clear = false }
+    }
+    // What was pushed for an earlier stdcall one can also be for this one, as in `param_2(param_1(), 1)`. Two calls of the same one take as much each.
+    if cleans || given.len() == 0 {
+        for other in 1..m.params.len() + 1 {
+            if other == n { continue }
+            if m.functions.get_cloned(other) is .Some((_, _, _, true)) { clear = false }
+        }
     }
     if !clear { fail m.refuse("an indirect call of a parameter that can have arguments") }
     let casts: Vec<str> = []
@@ -3463,8 +3497,9 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64,
         from.push((whole, "int"))
     }
     let result: str = gives.clone()
-    if m.functions.get_cloned(n) is .Some((_, known, before)) {
+    if m.functions.get_cloned(n) is .Some((_, known, before, cleaned)) {
         if before.len() != given.len() { fail m.refuse("a parameter that is called with different numbers of arguments") }
+        if cleaned != cleans { fail m.refuse("a parameter that is called with different calling conventions") }
         // One that is only dropped has the type that another call shows.
         if result == DROPPED && known is "float" | "double" { result = known.clone() }
         // So has one of 8 bytes that nothing here tells the sign of.
@@ -3472,9 +3507,9 @@ priv fn Machine.call_parameter(mut m: Machine, n: u64, o: Operand, removed: u64,
         if known != result && !(known == DROPPED && result is "float" | "double") { fail m.refuse("a parameter that is called with different types of results") }
     }
     if result == EITHER_SIGN { result = wide_type(true) }
-    m.functions.insert(n, (m.rva, result.clone(), takes))
+    m.functions.insert(n, (m.rva, result.clone(), takes, cleans))
     // It has no address here, so it is not one of the calls that `read_x86` gives.
-    m.apply(Call { from_rva: m.rva, to_rva: NONE, name: "param_$n", is_import: false }, .Some(Callee { casts, returns: true, pointer: false, signed: result == wide_type(true), wide: is_long(result), real: result == "double" || result == DROPPED, single: result == "float", cleans: false, declared: "" }))?
+    m.apply(Call { from_rva: m.rva, to_rva: NONE, name: "param_$n", is_import: false }, .Some(Callee { casts, returns: true, pointer: false, signed: result == wide_type(true), wide: is_long(result), real: result == "double" || result == DROPPED, single: result == "float", cleans, declared: "" }))?
     m.passed.insert(m.calls.len(), (n, from))
 }
 
@@ -3485,7 +3520,7 @@ priv fn Machine.type_arguments(mut m: Machine) fails { BadImage } {
         // A loop that is read again can have another call with this number.
         if m.calls[k - 1].to_rva != NONE { continue }
         let .Some((n, from)) = m.passed.get_cloned(k) else { continue }
-        let .Some((rva, gives, before)) = m.functions.get_cloned(n) else { continue }
+        let .Some((rva, gives, before, cleans)) = m.functions.get_cloned(n) else { continue }
         let takes: Vec<str> = []
         for (whole, kind) in from {
             let pointer: bool = whole != NONE && m.pointees[whole - 1].parts.len() != 0
@@ -3496,7 +3531,7 @@ priv fn Machine.type_arguments(mut m: Machine) fails { BadImage } {
             fail m.refuse("a parameter that is called with different types of arguments")
         }
         known.push(n)
-        m.functions.insert(n, (rva, gives, takes))
+        m.functions.insert(n, (rva, gives, takes, cleans))
     }
 }
 
@@ -3506,7 +3541,7 @@ priv fn Machine.type_arguments(mut m: Machine) fails { BadImage } {
 priv fn Machine.call_results(mut m: Machine, body: str) -> str fails { BadImage } {
     let out: str = body.clone()
     for n in 1..m.params.len() + 1 {
-        let .Some((rva, _, takes)) = m.functions.get_cloned(n) else { continue }
+        let .Some((rva, _, takes, cleans)) = m.functions.get_cloned(n) else { continue }
         for k in 1..m.calls.len() + 1 {
             let whole: str = "long long call_$k = param_$n("
             if std.text.contains(out, whole) {
@@ -3533,7 +3568,7 @@ priv fn Machine.call_results(mut m: Machine, body: str) -> str fails { BadImage 
                 m.rva = m.calls[k - 1].from_rva
                 fail m.refuse("an indirect call with a result of unknown type")
             }
-            m.functions.insert(n, (rva, "int", takes.clone()))
+            m.functions.insert(n, (rva, "int", takes.clone(), cleans))
         }
     }
     out
@@ -3847,7 +3882,7 @@ priv fn Machine.parameters(m: Machine) -> str {
         if m.doubles.contains(k + 1) { out.push("double param_${m.place(k + 1)}"); continue }
         if m.longs.contains(k + 1) { out.push("${wide_type(true)} param_${m.place(k + 1)}"); continue }
         if m.floats.contains(k + 1) { out.push("float param_${m.place(k + 1)}"); continue }
-        if m.functions.get_cloned(k + 1) is .Some((_, gives, takes)) { out.push(function_type(gives, takes, "param_${m.place(k + 1)}")); continue }
+        if m.functions.get_cloned(k + 1) is .Some((_, gives, takes, cleans)) { out.push(function_type(gives, takes, cleans, "param_${m.place(k + 1)}")); continue }
         if m.pointees[k].parts.len() != 0 {
             out.push(pointer_type(m.pointees[k]))
         } else {
@@ -4780,7 +4815,7 @@ priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart]
                     if n != NONE {
                         let gives: str = top_result(p.insns, k + 1, b.last)
                         if gives == "" { gives = wide_result(p.insns, k + 1, b.last, p.jump(at)) }
-                        m.call_parameter(n, i.a, if k + 1 < b.last { removed_arguments(p.insns[k + 1]) } else { 0 }, gives)?
+                        m.call_parameter(n, i.a, if k + 1 < b.last { removed_arguments(p.insns[k + 1]) } else { .None }, gives, resets_stack(p.insns))?
                     } else { m.call_slot(image, i.a)? }
                 },
             },
@@ -5122,7 +5157,7 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
         }
     }
     for n in 1..m.params.len() + 1 {
-        let .Some((rva, _, _)) = m.functions.get_cloned(n) else { continue }
+        let .Some((rva, _, _, _)) = m.functions.get_cloned(n) else { continue }
         // Also when it is the second half of a `double` or `long long`.
         if numbers[n] || m.pointees[n - 1].parts.len() != 0 || m.floats.contains(n) || m.doubles.contains(n) || m.longs.contains(n) || m.doubles.contains(n - 1) || m.longs.contains(n - 1) {
             m.rva = rva
