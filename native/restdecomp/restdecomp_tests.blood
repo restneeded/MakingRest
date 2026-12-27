@@ -3667,16 +3667,122 @@ test "a direct cdecl call in a 32-bit x86 file of a function with a float parame
 test "a direct call in a 32-bit x86 file of a function with another floating signature or a wrong use of it is refused" {
     // push [esp + 8]; push [esp + 8]; call 0x1040; add esp, 8; ret
     let code = "ff742408 ff742408 e833000000 83c408 c3"
-    let unknown = "a call of a function without a known cdecl integer prototype at rva 0x1008"
     let refused: [(str, str, str); 4] = [
         // fld qword ptr [esp + 4]; ret 8, which is stdcall, so the caller removes its arguments again
         (code.clone(), "dd442404 c20800", "a return with an unbalanced stack at rva 0x1010"),
-        // fld tbyte ptr [esp + 4]; ret, which takes a `long double`
-        (code, "db6c2404 c3", unknown),
+        // fld tbyte ptr [esp + 4]; ret, which takes a `long double` of 12 bytes
+        (code, "db6c2404 c3", "a call without all its arguments at rva 0x1008"),
         // fld qword ptr [esp + 4]; ret, with add esp, 4 after the call
         ("ff742408 ff742408 e833000000 83c404 c3", "dd442404 c3", "a return with an unbalanced stack at rva 0x1010"),
         // The same function after push 1; push 1
         ("6a01 6a01 e837000000 83c408 c3", "dd442404 c3", "a `double` argument that is not a parameter at rva 0x1004"),
+    ]
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function with two long double parameters and a long double result has their types" {
+    // sub esp, 24; fld tbyte ptr [esp + 28]; fld tbyte ptr [esp + 40]; fstp tbyte ptr [esp + 12]; fstp tbyte ptr [esp];
+    // call 0x1040; add esp, 24; fld tbyte ptr [esp + 4]; fmulp; ret
+    // 0x1040: fld tbyte ptr [esp + 4]; fld tbyte ptr [esp + 16]; faddp; ret
+    let callee = "db6c2404 db6c2410 dec1 c3"
+    let image = pair_x86("83ec18 db6c241c db6c2428 db7c240c db3c24 e829000000 83c418 db6c2404 dec9 c3", callee.clone())
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let head = "long double Max(long double param_1, long double param_2) {\n    long double call_1 = sub_1040(param_1, param_2);\n"
+    assert f.pseudo_c == "$head    return call_1 * param_1;\n}\n"
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long double sub_1040(long double param_1, long double param_2) {\n    return param_1 + param_2;\n}\n"
+    // push [esp + 24], six times; call 0x1040; add esp, 24; ret
+    assert image_c_x86(pair_x86("ff742418 ff742418 ff742418 ff742418 ff742418 ff742418 e823000000 83c418 c3", callee))? == "$head    return call_1;\n}\n"
+}
+
+test "a direct cdecl call in a 32-bit x86 file of a function with an int, a long double, a double, a float and a pointer has their types" {
+    // push [esp + 32], twice; sub esp, 20; fld qword ptr [esp + 48]; fstp qword ptr [esp + 12]; fld tbyte ptr [esp + 36];
+    // fstp tbyte ptr [esp]; push [esp + 32]; call 0x1040; add esp, 32; ret
+    // 0x1040: fild dword ptr [esp + 4]; fld tbyte ptr [esp + 8]; faddp; fmul qword ptr [esp + 20]; fadd dword ptr [esp + 28];
+    // mov ecx, [esp + 32]; mov edx, [esp + 4]; mov [ecx], edx; ret
+    let image = pair_x86("ff742420 ff742420 83ec14 dd442430 dd5c240c db6c2424 db3c24 ff742420 e81d000000 83c420 c3",
+        "db442404 db6c2408 dec1 dc4c2414 d844241c 8b4c2420 8b542404 8911 c3")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c
+        == "long double Max(int param_1, long double param_2, double param_3, float param_4, int param_5) {\n    long double call_1 = sub_1040(param_1, param_2, param_3, param_4, (int*)param_5);\n    return call_1;\n}\n"
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c
+        == "long double sub_1040(int param_1, long double param_2, double param_3, float param_4, int* param_5) {\n    *param_5 = param_1;\n    return ((long double)param_1 + param_2) * ((long double)param_3) + (long double)param_4;\n}\n"
+}
+
+test "a long double result of a direct call in a 32-bit x86 file keeps all its bits in arithmetic, casts, comparisons, stores and the next call, or is dropped" {
+    // fld tbyte ptr [esp + 4]; fsqrt; ret
+    let root = "db6c2404 d9fa c3"
+    // sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; call 0x1040
+    let call = "83ec0c db6c2410 db3c24 e831000000"
+    let made = "long double call_1 = sub_1040(param_1);"
+    let cases: [(str, str, str); 7] = [
+        // fstp tbyte ptr [esp]; call 0x1040; add esp, 12; ret
+        ("$call db3c24 e829000000 83c40c c3", root.clone(), "long double Max(long double param_1) {\n    $made\n    long double call_2 = sub_1040(call_1);\n    return call_2;\n}\n"),
+        // add esp, 12; mov ecx, [esp + 16]; fstp qword ptr [ecx]; xor eax, eax; ret, or the same with fstp tbyte ptr [ecx]
+        ("$call 83c40c 8b4c2410 dd19 33c0 c3", root.clone(), "int Max(long double param_1, double* param_2) {\n    $made\n    *param_2 = (double)call_1;\n    return 0;\n}\n"),
+        ("$call 83c40c 8b4c2410 db39 33c0 c3", root.clone(), "int Max(long double param_1, long double* param_2) {\n    $made\n    *param_2 = call_1;\n    return 0;\n}\n"),
+        // add esp, 12; fadd qword ptr [esp + 16]; ret
+        ("$call 83c40c dc442410 c3", root.clone(), "long double Max(long double param_1, double param_2) {\n    $made\n    return call_1 + (long double)param_2;\n}\n"),
+        // add esp, 12; fstp st(0); mov eax, 7; ret
+        ("$call 83c40c ddd8 b807000000 c3", root.clone(), "int Max(long double param_1) {\n    sub_1040(param_1);\n    return 7;\n}\n"),
+        // add esp, 12; fcomp qword ptr [esp + 16]; fnstsw ax; sahf; jbe 0x1022; mov eax, 1; ret; 0x1022: xor eax, eax; ret
+        ("$call 83c40c dc5c2410 dfe0 9e 7606 b801000000 c3 33c0 c3", root,
+            "int Max(long double param_1, double param_2) {\n    $made\n    if (call_1 > (long double)param_2) {\n        return 1;\n    }\n    return 0;\n}\n"),
+        // sub esp, 12; fild dword ptr [esp + 16]; fstp tbyte ptr [esp]; call 0x1040; add esp, 12; ret
+        // 0x1040: fld tbyte ptr [esp + 4]; sub esp, 8; fstp qword ptr [esp]; fld qword ptr [esp]; add esp, 8; ret
+        ("83ec0c db442410 db3c24 e831000000 83c40c c3", "db6c2404 83ec08 dd1c24 dd0424 83c408 c3",
+            "double Max(int param_1) {\n    double call_1 = sub_1040((long double)param_1);\n    return call_1;\n}\n"),
+    ]
+    for c in cases { assert image_c_x86(pair_x86(c.0, c.1))? == c.2 }
+}
+
+test "a direct call in a 32-bit x86 file of a function with a long double and a wrong cleanup is refused" {
+    let unbalanced = "a return with an unbalanced stack"
+    // push [esp + 24], six times; call 0x1040, which is fld tbyte ptr [esp + 4]; fld tbyte ptr [esp + 16]; faddp; ret
+    let two = "ff742418 ff742418 ff742418 ff742418 ff742418 ff742418 e823000000"
+    assert ran(pair_x86("$two c3", "db6c2404 db6c2410 dec1 c3"), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: $unbalanced at rva 0x101d is not supported"
+    // add esp, 12, 16, 20 or 28; ret. These are right for one of them, for two of 8 or 10 bytes, and for another argument.
+    for size in ["0c", "10", "14", "1c"] {
+        assert ran(pair_x86("$two 83c4$size c3", "db6c2404 db6c2410 dec1 c3"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: $unbalanced at rva 0x1020 is not supported"
+    }
+    // push [esp + 24], six times; call 0x1040, which is fild dword ptr [esp + 4]; fld tbyte ptr [esp + 8]; faddp; fmul qword ptr [esp + 20]; ret
+    let mixed = "db442404 db6c2408 dec1 dc4c2414 c3"
+    assert ran(pair_x86("$two c3", mixed.clone()), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: $unbalanced at rva 0x101d is not supported"
+    // add esp, 12, 20 or 28; ret. The second is right when the `long double` has 8 bytes.
+    for size in ["0c", "14", "1c"] {
+        assert ran(pair_x86("$two 83c4$size c3", mixed.clone()), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: $unbalanced at rva 0x1020 is not supported"
+    }
+}
+
+test "a direct call in a 32-bit x86 file with an argument that is no whole long double, or of a function with one that is stdcall or calls a parameter, is refused" {
+    // fld tbyte ptr [esp + 4]; ret
+    let one = "db6c2404 c3"
+    let unknown = "a call of a function without a known cdecl integer prototype"
+    let refused: [(str, str, str); 7] = [
+        // push [esp + 8]; push [esp + 8]; push [esp + 16]; call 0x1040; add esp, 12; ret, whose parts are in another order
+        ("ff742408 ff742408 ff742410 e82f000000 83c40c c3", one.clone(), "a `long double` argument that is not a parameter at rva 0x100c"),
+        // push 0x3fff; push 0x80000000; push 0; call 0x1040; add esp, 12; ret
+        ("68ff3f0000 6800000080 6a00 e82f000000 83c40c c3", one.clone(), "a `long double` argument that is not a parameter at rva 0x100c"),
+        // sub esp, 12; fld qword ptr [esp + 16]; fstp qword ptr [esp]; call 0x1040; add esp, 12; ret
+        ("83ec0c dd442410 dd1c24 e831000000 83c40c c3", one.clone(), "a call without all its arguments at rva 0x100a"),
+        // sub esp, 12; fld tbyte ptr [esp + 16]; fstp tbyte ptr [esp]; call 0x1040; add esp, 12; ret
+        // 0x1040: fld qword ptr [esp + 4]; ret, which takes a `double`
+        ("83ec0c db6c2410 db3c24 e831000000 83c40c c3", "dd442404 c3", "a `double` argument that is not a parameter at rva 0x100a"),
+        // push [esp + 12], three times; call 0x1040; ret
+        // 0x1040: fld tbyte ptr [esp + 4]; ret 12, which is stdcall
+        ("ff74240c ff74240c ff74240c e82f000000 c3", "db6c2404 c20c00", "$unknown at rva 0x100c"),
+        // The same with add esp, 12; ret 12, and with a function that is cdecl
+        ("ff74240c ff74240c ff74240c e82f000000 83c40c c20c00", one, "a return that removes parameters at rva 0x1014"),
+        // push [esp + 16], four times; call 0x1040; add esp, 16; ret
+        // 0x1040: call [esp + 16]; fld tbyte ptr [esp + 4]; ret
+        ("ff742410 ff742410 ff742410 ff742410 e82b000000 83c410 c3", "ff542410 db6c2404 c3", "$unknown at rva 0x1010"),
     ]
     for r in refused {
         assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
