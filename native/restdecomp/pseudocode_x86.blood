@@ -16,7 +16,7 @@
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
 /// One comparison, or any number that `&&` and `||` join, that only picks one of two integers of 4 or 8 bytes, of two `float`, `double` or `long double`, or of two pointer parameters of one type, is a `? :` in an assignment or a return. What its two sides leave in `ST(0)` is a variable then, when both have the same type and x87 has no more bits of one than that. A side can be one call whose result it is, or another `? :` in parentheses.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
-/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, when no call is before it and that block is not the one after a loop around it. A parameter whose address, or a fixed offset after it, is read or written is a
+/// for each number it changes. More branches can leave a loop that has and is in no other one, to the same place and without a call before them, each of which is an `if` with a `break`. Others can go on with the next round in a `while`, or in a `do` with such a `break` after them, each of which is an `if` with a `continue`. Every round that none of those before it ended gets to each of them. A branch in a loop, also in an `if` or in nested loops, to a block that only returns is an `if` with a `return`, also right after a call, when that block is not the one after a loop around it. Paths outside the loop can lead to the same block, and each `return` in a loop then has a copy of it. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
 /// `double` at an index from one, times its size, that x87 or scalar SSE reads or writes is an element of an array, and so is an
 /// integer of 1, 2, 4 or 8 bytes. One of 8 is read or written by its halves, at 0 and 4 from it, or by x87. Without an index, two loads of 4 bytes next to each other through one pointer are one of 8 where both are used as one number, or returned with nothing else that reads the high one, and two `int` otherwise. The index can be one that
@@ -6724,7 +6724,13 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
                 BadImage { .. } => {
                     if !std.text.contains(why, "a loop that is left from two places") && !std.text.contains(why, "a loop that goes back from two places") { fail BadImage { reason: why } }
                     read_joined(image, starts, index, span, true, true, mut seen, depth) catch {
-                        BadImage { .. } => fail BadImage { reason: why },
+                        BadImage { .. } => {
+                            // A register that is loaded between two joined comparisons is only known after them when they are not joined.
+                            read_joined(image, starts, index, span, false, true, mut seen, depth) catch {
+                                BadImage { .. } => fail BadImage { reason: why },
+                                NoFunction { rva } => fail NoFunction { rva },
+                            }
+                        },
                         NoFunction { rva } => fail NoFunction { rva },
                     }
                 },
@@ -6942,10 +6948,6 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             if to == exit[head] { early.push(b); continue }
             // One in a loop inside this one is a `return` of that.
             if o.inner[b] != head { continue }
-            m.rva = insns[g.blocks[b].last - 1].rva
-            for k in g.blocks[b].first..g.blocks[b].last {
-                if insns[k].flow is .Call { .. } | .CallIndirect { fail m.refuse("a `return` in a loop with a call before its comparison") }
-            }
             ended[b] = to
             // Each of them has the code there to itself.
             skip_entry(o, mut entries, mut kids, to)
@@ -7004,10 +7006,24 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             skip_entry(o, mut entries, mut kids, to)
         }
     }
-    for b in o.list {
-        if ended[b] == NONE { continue }
-        m.rva = insns[g.blocks[b].last - 1].rva
-        if entries[ended[b]] > 1 { fail m.refuse("a `return` in a loop that other paths share") }
+    // Paths outside a loop can share the code of a `return` in it. An `if` that ends there is then only one of the paths that are left, so it is the last
+    // block that all of these go through. No other block changes its place, since nothing comes after a `return`.
+    for to in o.list {
+        if entries[to] < 2 { continue }
+        let shared: bool = false
+        let at: u64 = NONE
+        for from in o.preds[to] {
+            if ended[from] == to { shared = true; continue }
+            if broken[from] != NONE { if exit[broken[from]] == to { continue } }
+            if at == NONE { at = from; continue }
+            let other: u64 = from
+            while at != other { if o.rank[at] > o.rank[other] { at = o.idom[at] } else { other = o.idom[other] } }
+        }
+        if !shared || at == NONE || at == o.idom[to] { continue }
+        let kept: Vec<u64> = []
+        for k in kids[o.idom[to]] { if k != to { kept.push(k) } }
+        kids[o.idom[to]] = move kept
+        kids[at].push(to)
     }
     let p: Paths = Paths { insns, g, o, kids, entries, latch, left, exit, broken, ended, turns, pairs, shorts }
     let _ = m.walk(image, starts, p, 0, NONE, false, mut seen, depth)?
