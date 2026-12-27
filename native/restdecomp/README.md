@@ -320,7 +320,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   another scale, any other instruction at an index, and a pointer that is also used for another type are refused. An integer of 1, 2, 4 or 8 bytes at an index times its size is
   such an element too, and `movsx` or `movzx` tells whether one of 1 or 2 bytes has a sign. One of 8 bytes is read or written by both of its halves, or by x87, and is refused when only one half is used.
   Any other negative offset, any other index, any other use of a pointer read through a pointer, such as one that the paths of an `if` leave different, an
-  indirect call other than one right through an import's slot, a switch, other memory or any other instruction makes it
+  indirect call other than one right through an import's slot or one through a register or a stack slot of the function itself that holds the constant address of a known function of the file, which is as a direct call of that, a switch, other memory or any other instruction makes it
   fail with the reason and the address. `re_decompile` does not use
   it yet, and leaves pseudocode of 32-bit code to Ghidra.
 - Encrypted code, such as a Steam-wrapped `.text` section, decodes as nonsense without a warning.

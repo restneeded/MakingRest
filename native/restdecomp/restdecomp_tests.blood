@@ -2762,6 +2762,90 @@ test "a direct cdecl call in a 32-bit x86 file of a function with a double param
     assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "double sub_1040(int param_1, double param_2) {\n    return param_2 + (double)param_1;\n}\n"
 }
 
+/// `pair_x86` with `second` as the function at 0x1060. Direct calls at 0x1180 make both known, and also a jump to an import at 0x1090.
+/// Nothing calls the function at 0x1080.
+priv fn indirect_x86(code: str, first: str, second: str) -> Vec<u8> {
+    let image: Vec<u8> = pair_x86(code, first)
+    put(mut image, 0x1060, bytes_of(second))
+    // jmp [0x10002210]
+    put(mut image, 0x1090, bytes_of("ff2510220010"))
+    // xor eax, eax; ret
+    put(mut image, 0x1080, bytes_of("33c0 c3"))
+    // call 0x1040; call 0x1060; call 0x1090; ret
+    put(mut image, 0x1180, bytes_of("e8bbfeffff e8d6feffff e801ffffff c3"))
+    image
+}
+
+test "indirect calls in a 32-bit x86 file through a register and a stack slot with known functions of mixed signatures are direct calls" {
+    // push ebp; mov ebp, esp; sub esp, 4; push esi; mov esi, 0x10001040; mov [ebp - 4], 0x10001060;
+    // push [ebp + 12]; push [ebp + 8]; call esi; add esp, 8;
+    // push [ebp + 24]; push [ebp + 20]; push [ebp + 16]; push eax; call [ebp - 4];
+    // push 3; push [ebp + 8]; call esi; add esp, 8; pop esi; leave; ret
+    let code = "55 8bec 83ec04 56 be40100010 c745fc60100010 ff750c ff7508 ffd6 83c408 ff7518 ff7514 ff7510 50 ff55fc 6a03 ff7508 ffd6 83c408 5e c9 c3"
+    // 0x1040: mov eax, [esp + 4]; imul eax, [esp + 8]; ret
+    // 0x1060: fld qword ptr [esp + 8]; fiadd dword ptr [esp + 4]; mov ecx, [esp + 16]; fstp qword ptr [ecx]; ret 16
+    let image = indirect_x86(code, "8b442404 0faf442408 c3", "dd442408 da442404 8b4c2410 dd19 c21000")
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let c: str = """
+        int Max(int param_1, int param_2, double param_3, int param_4) {
+            int call_1 = sub_1040(param_1, param_2);
+            sub_1060(call_1, param_3, (double*)param_4);
+            int call_3 = sub_1040(param_1, 3);
+            return call_3;
+        }
+        """
+    assert f.pseudo_c.trim() == c.trim()
+    assert f.callees == [0x1040, 0x1060] && f.callee_names == ["sub_1040", "sub_1060"] && f.calls.len() == 3
+}
+
+test "indirect calls in a 32-bit x86 file of known functions with a double and a float result have their types" {
+    // push ebp; mov ebp, esp; sub esp, 12; mov [ebp - 4], 0x10001060; mov eax, 0x10001040;
+    // push [ebp + 12]; push [ebp + 8]; call eax; add esp, 8; fstp qword ptr [ebp - 12];
+    // push [ebp + 16]; call [ebp - 4]; fadd qword ptr [ebp - 12]; leave; ret
+    let code = "55 8bec 83ec0c c745fc60100010 b840100010 ff750c ff7508 ffd0 83c408 dd5df4 ff7510 ff55fc dc45f4 c9 c3"
+    // 0x1040: fld qword ptr [esp + 4]; fmul qword ptr [esp + 4]; ret
+    // 0x1060: fld dword ptr [esp + 4]; fmul dword ptr [esp + 4]; ret 4
+    assert image_c_x86(indirect_x86(code, "dd442404 dc4c2404 c3", "d9442404 d84c2404 c20400"))?
+        == "double Max(double param_1, float param_2) {\n    double call_1 = sub_1040(param_1);\n    float call_2 = sub_1060(param_2);\n    return (double)call_2 + call_1;\n}\n"
+}
+
+test "an indirect call in a 32-bit x86 file of an unknown target or with a wrong cleanup is refused" {
+    let refused: [(str, str); 13] = [
+        // mov eax, 0x10001080; call eax; ret, where nothing else calls that function
+        ("b880100010 ffd0 c3", "an indirect call at rva 0x1005"),
+        // The same with 0x10001042, in the middle of a function, 0x10002300, which is data, and 0x1040, which is no address in the image
+        ("b842100010 ffd0 c3", "an indirect call at rva 0x1005"),
+        ("b800230010 ffd0 c3", "an indirect call at rva 0x1005"),
+        ("b840100000 ffd0 c3", "an indirect call at rva 0x1005"),
+        // The same with 0x10001090, which jumps to an import
+        ("b890100010 ffd0 c3", "an indirect call at rva 0x1005"),
+        // push ecx; mov [esp], 0x10001080; call [esp]; pop ecx; ret
+        ("51 c7042480100010 ff1424 59 c3", "an indirect call at rva 0x1008"),
+        // call [esp + 4]; ret
+        ("ff542404 c3", "an indirect call at rva 0x1000"),
+        // mov eax, [esp + 4]; call eax; ret
+        ("8b442404 ffd0 c3", "an indirect call at rva 0x1004"),
+        // mov eax, [esp + 4]; mov eax, [eax]; call [eax]; ret
+        ("8b442404 8b00 ff10 c3", "an indirect call at rva 0x1006"),
+        // call eax; ret
+        ("ffd0 c3", "an indirect call at rva 0x1000"),
+        // cmp [esp + 4], 0; mov eax, 0x10001040; jne 0x1011; mov eax, 0x10001060; 0x1011: call eax; ret
+        ("837c240400 b840100010 7505 b860100010 ffd0 c3", "an indirect call at rva 0x1011"),
+        // mov eax, 0x10001040; call eax; call eax; ret, where the second one calls what the first one gave
+        ("b840100010 ffd0 ffd0 c3", "an indirect call at rva 0x1007"),
+        // mov eax, 0x10001060; push 1; call eax; add esp, 4; ret, where the function already removed it
+        ("b860100010 6a01 ffd0 83c404 c3", "a return with an unbalanced stack at rva 0x100c"),
+    ]
+    for r in refused {
+        // 0x1040: mov eax, 7; ret
+        // 0x1060: mov eax, [esp + 4]; ret 4
+        assert ran(indirect_x86(r.0, "b807000000 c3", "8b442404 c20400"), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: ${r.1} is not supported"
+    }
+}
+
 test "a direct cdecl call in a 32-bit x86 file of a function with a float parameter and result has their types" {
     // push [esp + 4]; call 0x1040; add esp, 4; ret
     // 0x1040: fld dword ptr [esp + 4]; fmul dword ptr [esp + 4]; ret
