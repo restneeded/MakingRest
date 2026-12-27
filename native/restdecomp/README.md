@@ -318,7 +318,11 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `if (!(param_1 >= param_2) && param_3 > param_4)`. Any number in a row of one kind are one condition too, in the grouping
   of the code, as in `if ((param_1 > 5 || param_2 < 3) && param_3 != 7)`. Such ones are refused when a later one
   reads through a pointer or does anything else than load registers and compare, and so are ones on
-  different ones of these three kinds. A loop is a `while` or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
+  different ones of these three kinds. When one comparison only picks an integer of 4 bytes, it is a `? :`, as in
+  `return param_1 > 5 ? param_2 : param_3` or `var_1 = param_1 > 5 ? param_2 : param_3`. So is one that picks one of
+  two pointer parameters that were both read or written through before and have the same type. It stays an `if`
+  when a side does anything else, such as a call or a store, when a side has a `? :` itself, or when the condition
+  has `&&` or `||`. A loop is a `while` or a `do`, with a variable for each number it changes, when such a branch at its start or its end is the
   only way out and one place goes back. One with any other `break`, a `continue` or a `return` is refused. A parameter
   that is read or written through, right at its address, is a pointer such as `int*` or `short*`, and each read
   is a `var_1`. A pointer that is only written has a signed type. One that is also used as a number or

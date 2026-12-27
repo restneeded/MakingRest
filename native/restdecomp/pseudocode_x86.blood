@@ -14,6 +14,7 @@
 /// comparison of such numbers, or on whether the result of a sum, difference, bitwise operation or shift is
 /// zero or negative, is an `if`. So is one after `fcom` or `fcomp`, `fnstsw ax` and `sahf` on the order of two `double` or `float`, also after `fcom`, `fcomp`, `fcompp`, `fucom`, `fucomp` or `fucompp` of two x87 registers, or after `ficom` or `ficomp` with a signed integer of 2 or 4 bytes. `fcomi`, `fcompi`, `fucomi` and `fucompi` of two x87 registers need no `fnstsw ax` and `sahf`. `jp` and `jnp` after any of these are `isunordered` and `!isunordered`. `ftst` is `fcom` with 0, and `je` and `jne` after `fxam` are `==` and `!=` with 0. `fxch` swaps two x87 registers, `fld` of one pushes a copy of it, `fst` and `fstp` to one overwrite it, and `fstp st(0)` drops the top one, all without any C. So do `fnop`, and `fincstp` and the `fdecstp` that takes it back, which only move what `ST(0)` is, and `ffree` and `ffreep`, which empty a register. `fabs`, `fchs` and `fsqrt` of `ST(0)` are `fabs`, `-` and `sqrt`, or `fabsf` and `sqrtf` of a `float`. So `fsin` and `fcos` are `sin` and `cos`, or `sinf` and `cosf`, and `fsincos` is both, with the cosine on top. `fptan` is `tan` or `tanf` with 1 on top, and `fpatan` is `atan2` or `atan2f` of `ST(1)` and `ST(0)`. `f2xm1` is `exp2` or `exp2f` less 1, and `fyl2x` and `fyl2xp1` are `ST(1)` times `log2` or `log2f` of `ST(0)`, or of it plus 1. `frndint` is `nearbyint` or `nearbyintf`, or `trunc` or `truncf` while x87 truncates, and `fscale` is `scalbn` or `scalbnf` of `ST(0)` and the truncated `ST(1)`, which stays. So it does for `fprem` and `fprem1`, which are `fmod` and `remainder`, or `fmodf` and `remainderf`, of `ST(0)` and `ST(1)`. `fxtract` is `logb` or `logbf`, with the mantissa on top, which is made with `scalbn` and `ilogb`, or `scalbnf` and `ilogbf`. `fld1`, `fldz`, `fldpi`, `fldl2e`, `fldl2t`, `fldlg2` and `fldln2` push a `double` constant, but the 1 and 0 are a `float` next to one. A call whose result is dropped like that is only a statement. `movss` and `movsd` move a `float` or `double` between the stack, read-only data, what a pointer parameter points to and the low part of an `xmm` register, and `addss`, `subss`, `mulss`, `divss` and their `sd` forms compute with one in that. A branch or loop keeps it, with a variable for one that its paths or rounds leave different, when all of them leave one of the same type. So do `sqrtss`, which is `sqrtf`, and `minss` and `maxss`, which are `x < y ? x : y` and `x > y ? x : y`, and their `sd` forms. `cvtsi2ss`, `cvtsi2sd`, `cvttss2si`, `cvttsd2si`, `cvtss2sd` and `cvtsd2ss` are casts between an `int` of 4 bytes, a `float` and a `double`, and `cvtss2si` and `cvtsd2si` are one to `int` of `nearbyintf` and `nearbyint`. `xorps`, `xorpd` and `pxor` of an `xmm` register with itself are 0. A branch after `ucomiss`, `comiss`, `ucomisd` or `comisd` is as one after `fcomi`. All of these also read a `float` or `double` that a pointer parameter points to. What its two sides leave different is a variable after it.
 /// Two such branches that share a target, both on integers of 4 bytes, both on ones of 8 bytes or both on floating numbers, where the second one only loads registers and compares, are one on `&&` or `||` where an `if` in another one is not enough. So are three, in any grouping, but not more.
+/// One comparison that only picks one of two integers of 4 bytes, or of two pointer parameters of one type, is a `? :` in an assignment or a return.
 /// A loop that is only left by its test, at its start or its end, is a `while` or a `do`, with a variable
 /// for each number it changes. A parameter whose address, or a fixed offset after it, is read or written is a
 /// pointer, and each such read is a variable, so that it stays before the writes and calls after it. A `float` or
@@ -5190,12 +5191,30 @@ priv fn Machine.join(mut m: Machine, x: Held, y: Held, mut joined: Vec<(Held, He
     if first == second { return x }
     for (a, b, held) in joined { if a == x && b == y { return held } }
     let (set, held): (u64, Held) = m.fresh(x)?
+    if m.common_pointee(x, y) is .Some(to) {
+        m.vars[set - 1] = "*"
+        m.aims[set - 1] = to
+        held = m.value("(int)var_$set", ATOM)?
+        if held is .Value(k) { m.exprs[k].walks = set }
+    }
     m.said.push(Said { text: first, set })
     one.push(m.said.len() - 1)
     m.said.push(Said { text: second, set })
     two.push(m.said.len() - 1)
     joined.push((x, y, held))
     held
+}
+
+/// What `x` and `y` both point to when they are two pointer parameters as they are, whose types in C are the same and that agree on what is there.
+priv fn Machine.common_pointee(m: Machine, x: Held, y: Held) -> Option<Pointee> {
+    let (a, b): (u64, u64) = (m.whole_parameter(x), m.whole_parameter(y))
+    if a == NONE || b == NONE { return .None }
+    let to: Pointee = m.pointees[a - 1].clone()
+    let other: Pointee = m.pointees[b - 1].clone()
+    if to.parts.len() == 0 || other.parts.len() == 0 || to.stride != other.stride || pointer_type(to) != pointer_type(other) { return .None }
+    for part in other.parts { if !noted(mut to, part.offset, part.size, part.kind) { return .None } }
+    if !is_even(mut to) { return .None }
+    .Some(to)
 }
 
 /// Finds the integers of 8 bytes that two paths leave different in two of the `places`, which hold `left` after each path, and gives those places the
@@ -6133,6 +6152,72 @@ priv fn Machine.join_stores(mut m: Machine) fails { BadImage } {
     }
 }
 
+/// The C type of the variable `set`.
+priv fn Machine.type_of(m: Machine, set: u64) -> str {
+    if m.vars[set - 1] == "*" { pointer_type(m.aims[set - 1]) } else { m.vars[set - 1].clone() }
+}
+
+/// The variable that the C statement `line` sets after the spaces `pad`, and to what, or `NONE`.
+priv fn set_by(line: str, pad: str) -> (u64, str) {
+    let start: str = "${pad}var_"
+    if !line.starts_with(start) || !line.ends_with(";") { return (NONE, "") }
+    let at: u64 = std.text.find(line, " = ") ?? return (NONE, "")
+    let set: u64 = 0
+    for c in std.bytes.of_str(line[start.len()..at]) {
+        if c < 0x30 || c > 0x39 { return (NONE, "") }
+        set = set * 10 + (c - 0x30).to_u64()
+    }
+    (set, line[at + 3..line.len() - 1].clone())
+}
+
+/// One side of a `? :` of the C type `kind`: `text` without the cast of a parameter that has this type already.
+priv fn Machine.side(m: Machine, text: str, kind: str) -> str {
+    for n in 1..m.params.len() + 1 {
+        if text == "($kind)param_$n" && m.pointees[n - 1].parts.len() != 0 && pointer_type(m.pointees[n - 1]) == kind { return "param_$n" }
+    }
+    text.clone()
+}
+
+/// `body` where an `if` on one comparison whose two sides only set the same integer of 4 bytes or pointer is a `? :`. When that is only returned right after it, in a function
+/// that returns the type `shown`, the `return` has it and the variable is no longer `used`. A side with another statement, such as a call, stays in an `if`, and so does one with a `? :`.
+priv fn Machine.with_choices(m: Machine, body: str, shown: str, mut used: Vec<bool>) -> str {
+    let lines: Vec<str> = []
+    for line in body.split("\n") { lines.push(line.clone()) }
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < lines.len() {
+        let line: str = lines[k].clone()
+        k += 1
+        let at: u64 = std.text.find(line, "if (") ?? NONE
+        if at == NONE || k + 3 >= lines.len() || !line.ends_with(") {") { out.push(line); continue }
+        let pad: str = line[..at].clone()
+        if std.text.replace(pad, " ", "") != "" || lines[k + 1] != "$pad} else {" || lines[k + 3] != "$pad}" { out.push(line); continue }
+        let condition: str = line[at + 4..line.len() - 3].clone()
+        let (set, first): (u64, str) = set_by(lines[k], "$pad    ")
+        let (same, second): (u64, str) = set_by(lines[k + 2], "$pad    ")
+        let simple: bool = set != NONE && set == same
+        for text in [condition.clone(), first.clone(), second.clone()] { for sign in [" && ", " || ", " ? "] { if std.text.contains(text, sign) { simple = false } } }
+        if simple { simple = m.vars[set - 1] is "int" | "unsigned int" | "*" }
+        if !simple { out.push(line); continue }
+        let kind: str = m.type_of(set)
+        let choice: str = "$condition ? ${m.side(first, kind)} : ${m.side(second, kind)}"
+        k += 4
+        let only: bool = kind == shown && k < lines.len()
+        if only { only = lines[k] == "${pad}return var_$set;" }
+        if only {
+            for j in 0..lines.len() { if (j < k - 5 || j > k) && reads(lines[j], "var_", set) { only = false } }
+        }
+        if only {
+            out.push("${pad}return $choice;")
+            used[set] = false
+            k += 1
+        } else { out.push("${pad}var_$set = $choice;") }
+    }
+    let text: str = ""
+    for j in 0..out.len() { text.push(if j == 0 { out[j].clone() } else { "\n${out[j]}" }) }
+    text
+}
+
 /// The C of the function, once every path returned.
 priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     let before: str = ""
@@ -6259,10 +6344,11 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
         if m.functions.get_cloned(CALLED + k) is .Some((_, gives, takes, way)) { typed = std.text.replace(typed, "(@f$k)", "(${function_type(gives, takes, way, "")})") }
     }
     let convention: str = if m.in_registers == 2 { "__fastcall " } else if m.in_registers == 1 { "__thiscall " } else if m.removed() != 0 { "__stdcall " } else { "" }
-    let names: str = ""
-    for k in 1..used.len() { if used[k] { names.push("    ${if m.vars[k - 1] == "*" { pointer_type(m.aims[k - 1]) } else { m.vars[k - 1].clone() }} var_$k;\n") } }
-    if names.len() > 0 { names.push("\n") }
     let shown: str = if m.gives_to.clone() is .Some(to) { pointer_type(to) } else if kind == "" { "void" } else { kind }
+    typed = m.with_choices(typed, shown, mut used)
+    let names: str = ""
+    for k in 1..used.len() { if used[k] { names.push("    ${m.type_of(k)} var_$k;\n") } }
+    if names.len() > 0 { names.push("\n") }
     "$before$shown $convention$name(${m.parameters()}) {\n$names${m.placed(std.text.replace(std.text.replace(typed, "#param_", "param_"), "@param_", "param_"))}}\n"
 }
 
