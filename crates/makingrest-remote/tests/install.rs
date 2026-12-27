@@ -160,7 +160,13 @@ fn the_installer_flow_pairs_over_loopback_and_starts_the_background_agent() {
     unsafe {
         std::env::set_var("MAKINGREST_HOME", &home);
     }
-    let opts = options(dir.path());
+    let mut opts = options(dir.path());
+    // Its own key: another test checks that the shared one is gone.
+    let key = format!(
+        r"Software\MakingRest\TestUninstall\{}-flow",
+        std::process::id()
+    );
+    opts.uninstall_key = Some(key.clone());
     let endpoint_file = dir.path().join("endpoint.txt");
     let flow = FlowOptions {
         bind: makingrest_remote::BindMode::Loopback,
@@ -188,13 +194,16 @@ fn the_installer_flow_pairs_over_loopback_and_starts_the_background_agent() {
         !endpoint.is_empty(),
         "installer did not publish its endpoint"
     );
-    let (pairing, code) = makingrest_remote::client::pair_now(&endpoint).unwrap();
-    assert_eq!(code.len(), 6);
-    assert!(pairing.device_id.len() >= 16);
-    let report = handle.join().unwrap().expect("installer flow failed");
-    if let Some(pid) = report.background_pid {
+    let paired = makingrest_remote::client::pair_now(&endpoint);
+    let report = handle.join().unwrap();
+    if let Some(pid) = report.as_ref().ok().and_then(|r| r.background_pid) {
         kill_pid(pid);
     }
+    install::delete_uninstall_registry(&key).unwrap();
+    let (pairing, code) = paired.unwrap();
+    assert_eq!(code.len(), 6);
+    assert!(pairing.device_id.len() >= 16);
+    let report = report.expect("installer flow failed");
     assert!(report.installer.firewall_offered);
     assert!(!report.firewall_rule);
     assert_eq!(report.device_id, pairing.device_id);
