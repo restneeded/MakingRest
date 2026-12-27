@@ -459,10 +459,12 @@ priv struct Machine {
     turns: Vec<(u64, bool)>
     /// Each `continue` of that loop in a `switch` case, by its own number in `said`.
     resumed: Vec<Cut>
-    /// Where the `switch` whose case is being read ends, or `NONE`, and each `break` in an `if` of that case.
+    /// Where the innermost `switch` whose case is being read ends, or `NONE`, and each `break` in an `if` of that case. Those of the `switch` around it wait until it was read.
     out: u64
     leaving: Vec<Cut>
-    /// Whether that `switch` ends somewhere, also while a loop in the case is read. A `break` there is one of the loop, so `out` is `NONE` then.
+    /// The first blocks of the cases of every `switch` whose case is being read, and where it ends.
+    around: Vec<u64>
+    /// Whether that `switch`, or one around it, ends somewhere, also while a loop in the case is read. A `break` there is one of the loop, so `out` is `NONE` then.
     cased: bool
     /// Whether a case can have such a `break`.
     early: bool
@@ -4983,6 +4985,9 @@ priv fn chained(short: Short, left: Option<Short>, right: Option<Short>, order: 
 /// Why a `switch` case is refused whose paths are not those of an `if`, unless it can have a `break` in one.
 priv const NOT_NESTED_IN_CASE: str = "branches that are not nested in a switch case"
 
+/// Why a way out of an inner `switch` that C has no statement for is refused.
+priv const LEAVES_INNER: str = "a case of an inner switch that goes to a case or the end of the switch around it"
+
 /// Whether the reason `why` is that the paths of the function are none of an `if` or a loop with one comparison.
 priv fn is_tangled(why: str) -> bool {
     for what in ["branches that are not nested", "a loop that goes back from two places", "a loop that is left from two places", "a loop that is left in its middle"] {
@@ -6258,8 +6263,8 @@ priv fn Machine.switch_cases(mut m: Machine, p: view Paths, at: u64, jump: u64, 
     let count: Vec<u64> = Vec.filled(p.g.blocks.len(), 0)
     let falls: Vec<bool> = Vec.filled(p.g.blocks.len(), false)
     for n in 0..goals.len() {
-        // Code that only one case goes on with can also be after the `switch`, but not a loop that is right there.
-        if p.g.blocks[goals[n]].end is .Goto && p.g.succs[goals[n]].len() == 1 { let to: u64 = p.g.succs[goals[n]][0]; if own[to] == n && to != goals[n] && !p.runs_into(goals[n], to) { outs[n].push(to) } }
+        // Code that only one case goes on with can also be after the `switch`, but not a loop that is right there or a `continue`.
+        if p.g.blocks[goals[n]].end is .Goto && p.g.succs[goals[n]].len() == 1 { let to: u64 = p.g.succs[goals[n]][0]; if own[to] == n && to != goals[n] && p.goes[to] == NONE && !p.runs_into(goals[n], to) { outs[n].push(to) } }
     }
     for b in p.o.list {
         let n: u64 = own[b]
@@ -6295,14 +6300,23 @@ priv fn Machine.switch_cases(mut m: Machine, p: view Paths, at: u64, jump: u64, 
     }
     let into: Vec<u64> = Vec.filled(goals.len(), NONE)
     let splits: Vec<bool> = Vec.filled(goals.len(), false)
+    // In C a case of an inner `switch` only gets out of the one around it when both end at the same place, or by a `return`.
+    for b in p.o.list {
+        if owner[b] == NONE || m.around.len() == 0 { continue }
+        for to in p.g.succs[b] {
+            if to == exit || own[to] == own[b] || p.ended[b] == to || !m.around.contains(to) { continue }
+            if goals.contains(to) && p.g.blocks[to].end is .Return { continue }
+            m.rva = p.insns[p.g.blocks[b].last - 1].rva
+            fail m.refuse(LEAVES_INNER)
+        }
+    }
     let strays: bool = false
     for n in 0..goals.len() {
         if goals[n] == exit { continue }
         for b in blocks[n] {
             let block = p.g.blocks[b]
             if block.last > block.first { m.rva = p.insns[block.last - 1].rva }
-            if block.end is .Switch { fail m.refuse("a switch case with another switch") }
-            if !(block.end is .Return | .Goto | .Branch) { fail m.refuse("a switch case that does not go on") }
+            if !(block.end is .Return | .Goto | .Branch | .Switch) { fail m.refuse("a switch case that does not go on") }
             if block.end is .Branch { splits[n] = true }
             for to in p.g.succs[b] {
                 if to == exit || own[to] == n || p.ended[b] == to { continue }
@@ -6314,6 +6328,8 @@ priv fn Machine.switch_cases(mut m: Machine, p: view Paths, at: u64, jump: u64, 
         let first = p.g.blocks[goals[n]]
         if first.last > first.first { m.rva = p.insns[first.last - 1].rva }
         let others: Vec<u64> = []
+        // The jump of a `switch` around this one can lead there too, but in C the case is only in one of them.
+        if m.around.contains(goals[n]) && !(first.end is .Return) { fail m.refuse(LEAVES_INNER) }
         for before in p.o.preds[goals[n]] {
             // It can also be the start of a loop.
             if before == at || before == jump || owner[before] == n || p.ended[before] == goals[n] { continue }
@@ -6389,8 +6405,9 @@ priv fn Machine.starts_as(m: Machine, held: Held, other: Held, first: [u64]) -> 
 }
 
 /// Reads the `switch` whose index the block `at` checks, and whose jump is the block `jump`, in code that goes on with the block `follow`. Each of its cases, whose
-/// blocks can have an `if` or a loop, does nothing but return a value, goes on after the `switch` with a `break`, or falls into one other case. That one, and one with an `if`, can also do more before it returns a value.
-/// Gives the block after it, or `NONE` when every case returns.
+/// blocks can have an `if`, a loop or another `switch`, does nothing but return a value, goes on after the `switch` with a `break`, or falls into one other case. That one, and one with an `if`, can also do more before it returns a value.
+/// Gives the block after it, or `NONE` when every case returns. A `break` in it is its own, also when a case of another `switch` has it. When both end at the same block, the
+/// code after the inner one is empty, and the case around it goes on from there.
 /// Several cases, and code outside of it, can share a block that returns, which each then has a copy of.
 priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
     let k: u64 = p.g.blocks[jump].first
@@ -6424,10 +6441,11 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     goals.push(other)
     let cases: Cases = m.switch_cases(p, at, jump, goals)?
     let exit: u64 = cases.exit
-    if exit != NONE && exit != follow {
+    // The end of the `switch` around it can also be there, and an `if` that has the inner one can then end with a `break`.
+    if exit != NONE && exit != follow && !m.can_break(exit) {
         // C has no statement for other code that goes there too, but one that goes back to a loop which starts there.
         for from in p.o.preds[exit] {
-            if from != at && from != jump && cases.owner[from] == NONE && p.o.rank[from] < p.o.rank[exit] { fail m.refuse("branches that are not nested") }
+            if from != at && from != jump && cases.owner[from] == NONE && p.o.rank[from] < p.o.rank[exit] { fail m.not_nested() }
         }
     }
     let order: Vec<(u64, bool)> = m.case_order(cases.into)?
@@ -6450,6 +6468,11 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
     // What sets the variables for the cases that another one falls into, before the `switch`.
     let first: Vec<u64> = []
     let entered: bool = false
+    // Those of the `switch` around this one.
+    let (out, cased, known): (u64, bool, u64) = (m.out, m.cased, m.around.len())
+    let waiting: Vec<Cut> = std.mem.take(mut m.leaving)
+    for goal in goals { m.around.push(goal) }
+    if exit != NONE { m.around.push(exit) }
     m.nest += 1
     for n in 0..order.len() {
         let (place, falls): (u64, bool) = order[n]
@@ -6467,12 +6490,12 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
             let start: u64 = m.rva
             if b.end is .Return && b.tail != NONE { fail m.refuse("a switch case that does not only return a value") }
             m.out = exit
-            m.cased = exit != NONE
+            m.cased = cased || exit != NONE
             let ends: bool = m.walk(image, starts, p, to, if falls { goals[order[n + 1].0] } else { exit }, false, mut seen, depth)?
-            m.out = NONE
-            m.cased = false
             while within.len() < m.leaving.len() { within.push(n) }
             if ends {
+                // Only a case of an inner `switch` got to the next one, which is a `return` that it has a copy of.
+                entered = false
                 let list: Vec<u64> = std.mem.take(mut m.list)
                 let last: u64 = if list.len() == 0 { NONE } else { list[list.len() - 1] }
                 let resumes: bool = false
@@ -6497,6 +6520,10 @@ priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionSt
         homes.push(n)
     }
     let cuts: Vec<Cut> = std.mem.take(mut m.leaving)
+    m.leaving = move waiting
+    m.around.truncate(known)
+    m.out = out
+    m.cased = cased
     for cut in cuts {
         if states.len() != 0 { if states[0].regs[ESP] != cut.state.regs[ESP] { fail m.refuse("a switch case that changes the stack pointer") } }
         going.push(lists.len())
@@ -7148,36 +7175,44 @@ priv fn Machine.with_choices(m: Machine, body: str, shown: str, mut used: Vec<bo
 }
 
 /// `body` where each case of a `switch` that declares the result of a call is a block, since C has no declaration right after a label, and since other cases
-/// would jump over it.
+/// would jump over it. A `switch` in a case has blocks of its own.
 priv fn with_case_blocks(body: str) -> str {
     let lines: Vec<str> = []
     for line in body.split("\n") { lines.push(line.clone()) }
     let text: str = ""
-    // The spaces before the label of the block that is open.
-    let open: str = ""
-    let inside: bool = false
+    // The spaces before the label of each block that is open, the innermost one last.
+    let open: Vec<str> = []
     for k in 0..lines.len() {
         let line: str = lines[k].clone()
         if k != 0 { text.push("\n") }
-        // One that falls into the next one ends at the label of that.
-        if inside && line.ends_with(":") && (line.starts_with("${open}case ") || line == "${open}default:") { text.push("$open}\n"); inside = false }
+        if open.len() != 0 {
+            let pad: str = open[open.len() - 1].clone()
+            // One that falls into the next one ends at the label of that, and one that ends with a `switch` whose cases all return can also end with its own `switch`.
+            if is_label(line, pad) || line == "$pad}" { text.push("$pad}\n"); let _ = open.try_pop() }
+        }
         text.push(line)
-        if inside {
-            if line == "$open    break;" || line == "$open    continue;" || line.starts_with("$open    return") { text.push("\n$open}"); inside = false }
-            continue
+        if open.len() != 0 {
+            let pad: str = open[open.len() - 1].clone()
+            if ends_case(line, pad) { text.push("\n$pad}"); let _ = open.try_pop(); continue }
         }
         if !line.ends_with(":") { continue }
         let at: u64 = std.text.find(line, if line.ends_with("default:") { "default:" } else { "case " }) ?? continue
-        open = line[..at].clone()
+        let pad: str = line[..at].clone()
         for j in k + 1..lines.len() {
-            // One in an `if` is in a block already.
-            if declares_result(lines[j]) && !lines[j].starts_with("$open     ") { inside = true; break }
-            if lines[j].ends_with(":") || lines[j] == "$open    break;" || lines[j] == "$open    continue;" || lines[j].starts_with("$open    return") { break }
+            // One in an `if`, a loop or a case of another `switch` is in a block already.
+            if lines[j].starts_with("$pad     ") { continue }
+            if declares_result(lines[j]) { open.push(pad.clone()); text.push(" {"); break }
+            if is_label(lines[j], pad) || lines[j] == "$pad}" || ends_case(lines[j], pad) { break }
         }
-        if inside { text.push(" {") }
     }
     text
 }
+
+/// Whether the line `line` is the label of a case after the spaces `pad`.
+priv fn is_label(line: str, pad: str) -> bool { line.ends_with(":") && (line.starts_with("${pad}case ") || line == "${pad}default:") }
+
+/// Whether nothing in the case whose label is after the spaces `pad` follows the line `line`.
+priv fn ends_case(line: str, pad: str) -> bool { line == "$pad    break;" || line == "$pad    continue;" || line.starts_with("$pad    return") }
 
 /// Whether the C statement `line` declares the result of a call, as `int call_1 = f();` does.
 priv fn declares_result(line: str) -> bool {
@@ -7352,7 +7387,8 @@ priv struct Rounds {
     /// `after` and `goes` of `Paths`.
     after: Vec<u64>
     goes: Vec<u64>
-    /// By block in a case of a `switch` in a loop, and by those of its check and its jump, the first block of that loop, or `NONE`.
+    /// By block in a case of a `switch` in a loop, and by those of its check and its jump, the first block of that loop, or `NONE`. In a `switch` in a case of another one it is the
+    /// loop of the inner one.
     homes: Vec<u64>
 }
 
@@ -7422,14 +7458,15 @@ priv fn redirect(mut g: Cfg, b: u64, to: u64, now: u64) {
 
 /// Finds where each `switch` that is right in a loop ends, and makes every other way from its cases to the test of the loop a block of its own for a `continue`. When nothing in the
 /// loop follows the `switch`, all ways to the next round get a common empty block, where it ends. A block that only returns, and that a case shares with
-/// something else, is copied, so that it is the `return` of that case. Then the loop has the same graph as one without a `switch`.
+/// something else, is copied, so that it is the `return` of that case. Then the loop has the same graph as one without a `switch`. One in a case of another comes after that one.
 priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Vec<Option<Short>>) -> Rounds {
     let out: Rounds = Rounds { after: Vec.filled(g.blocks.len(), NONE), goes: Vec.filled(g.blocks.len(), NONE), homes: Vec.filled(g.blocks.len(), NONE) }
+    // The common empty blocks.
+    let turns: Vec<u64> = []
     for at in order_of(g.succs).list {
         let o = order_of(g.succs)
         let count: u64 = g.blocks.len()
-        // One in a case of another is refused later.
-        if o.rank[at] == NONE || o.inner[at] == NONE || out.homes[at] != NONE { continue }
+        if o.rank[at] == NONE || o.inner[at] == NONE { continue }
         let jump: u64 = switch_from(g, o, pairs, shorts, at)
         if jump == NONE { continue }
         let head: u64 = o.inner[at]
@@ -7447,7 +7484,8 @@ priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Ve
         for b in o.preds[head] { if o.dominates(head, b) { backs += 1; tail = b } }
         let leaves: bool = false
         if backs == 1 && tail != at { for to in g.succs[tail] { if !o.in_loop(to, head) { leaves = true } } }
-        if !leaves { tail = NONE }
+        // The empty block at the end of the `switch` around this one is not the test, but a round also ends there.
+        if !leaves && !turns.contains(tail) { tail = NONE }
         // Where a round ends, or the loop.
         let stop: Vec<bool> = []
         for b in 0..count { stop.push(b == head || b == tail || o.rank[b] == NONE || !o.in_loop(b, head)) }
@@ -7493,6 +7531,7 @@ priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Ve
         if exit == NONE { for b in o.preds[head] { if o.dominates(head, b) && (b == at || b == jump || own[b] != NONE) { common = true } } }
         if common {
             exit = add_block(mut g, mut pairs, mut shorts, mut out, Block { first: g.blocks[at].last, last: g.blocks[at].last, end: .Goto }, [head], NONE)
+            turns.push(exit)
             for b in o.preds[head] { if o.dominates(head, b) { redirect(mut g, b, head, exit) } }
         }
         out.after[at] = exit
@@ -7508,7 +7547,7 @@ priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Ve
         let made: Vec<(u64, u64, u64)> = []
         for b in inside {
             let whole: bool = b == at || b == jump
-            let who: u64 = if whole { at } else if o.in_loop(b, head) && o.inner[b] != head { count + o.step_in(b, head) } else { b }
+            let who: u64 = if whole { at } else if o.in_loop(b, head) && o.inner[b] != head { count + o.step_in(b, head) } else if g.blocks[b].end is .Switch && o.preds[b].len() == 1 { o.preds[b][0] } else { b }
             for to in g.succs[b].clone() {
                 if to == exit || to >= count { continue }
                 let owner: u64 = who
@@ -7527,7 +7566,7 @@ priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Ve
                 for (a, c, block) in made { if a == owner && c == to { now = block } }
                 if now == NONE {
                     let block: Block = if round { Block { first: g.blocks[at].last, last: g.blocks[at].last, end: .Goto } } else { g.blocks[to] }
-                    now = add_block(mut g, mut pairs, mut shorts, mut out, block, [], if round { to } else { NONE })
+                    now = add_block(mut g, mut pairs, mut shorts, mut out, block, [], if !round { NONE } else if turns.contains(to) { head } else { to })
                     made.push((owner, to, now))
                 }
                 redirect(mut g, b, to, now)
@@ -7540,7 +7579,7 @@ priv fn settle_switches(mut g: Cfg, mut pairs: Vec<Option<Pair>>, mut shorts: Ve
 /// The state in which the function at `rva` starts.
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
-        breaks: [], turns: [], resumed: [], out: NONE, leaving: [], cased: false, early: false, picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
+        breaks: [], turns: [], resumed: [], out: NONE, leaving: [], around: [], cased: false, early: false, picked: [], regs: [], slots: Map.new(), pushed: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), twords: Map.new(), has_tword: false, functions: Map.new(), callees: [], tables: [], passed: Map.new(), made: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], aims: [], given: Map.new(), reached: Map.new(), ends: [], sums: Map.new(), gives_to: .None, nest: depth, loops: 0, probes: false, probed: false
         returns: .None, removes: .None, in_registers: 0, declared: [], odd: NONE, joint: .None, split: NONE, guessed: false, plain: false, stored: false, apart: false, unproven: [], lent: [], supposed: [], places: [], loaded: [], fours: [], found: [], left: [], halves: [], split_loads: false, whole_at: [], indexed: [], shifted: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
@@ -7754,7 +7793,7 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             for to in g.succs[b] {
                 if o.in_loop(to, head) { continue }
                 let home: u64 = rounds.homes[b]
-                if home != NONE { if o.in_loop(home, head) { if rounds.goes[to] == NONE { asides.push((b, to)) }; continue } }
+                if home != NONE { if o.in_loop(home, head) { if rounds.goes[to] == NONE || !o.in_loop(rounds.goes[to], head) { asides.push((b, to)) }; continue } }
                 m.rva = insns[g.blocks[b].last - 1].rva
                 if exits.len() != 0 && !breaks { fail m.refuse("a loop that is left from two places") }
                 exits.push((b, to))
@@ -7792,6 +7831,7 @@ priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart]
             for to in g.succs[b] {
                 if rounds.goes[to] == NONE || rounds.goes[to] == left[head] { continue }
                 m.rva = insns[g.blocks[b].last - 1].rva
+                if !o.in_loop(rounds.goes[to], head) { fail m.refuse("a `continue` of a loop around its own") }
                 fail m.refuse("a `continue` that skips the test")
             }
         }
