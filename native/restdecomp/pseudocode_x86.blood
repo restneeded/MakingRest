@@ -318,6 +318,8 @@ priv struct Machine {
     unproven: Vec<u64>
     /// A variable of 8 bytes, the first of two parameters in a row that it is set to, and where. They are one `long long` if the C has that variable.
     lent: Vec<(u64, u64, u64)>
+    /// The parameters in `longs` that only a bitwise operation says are the first of two in a row, when nothing but parameters says that this has 8 bytes.
+    supposed: Vec<u64>
     /// Whether an `adc` or `sbb` can use the carry flag of the instruction being read.
     carries: bool
     /// The instruction being read.
@@ -1639,8 +1641,13 @@ priv fn Machine.fuse(mut m: Machine, low: Held, high: Held) fails { BadImage } {
     let .Value(a) = low else { return }
     let .Value(b) = high else { return }
     let .Some((sign, _, _)) = m.exprs[a].bits.clone() else { return }
+    let supposed: Vec<u64> = []
+    if !m.plain && (!m.known_whole(low, high) || m.is_unproven(low, high)) {
+        for half in [first, second] { if m.is_row(half.0, half.1) && (!m.known_whole(half.0, half.1) || m.is_unproven(half.0, half.1)) { supposed.push(m.whole_parameter(half.0)) } }
+    }
     let .Some((x, x_level, x_signed)) = m.joined(first.0, first.1)? else { return }
     let .Some((y, y_level, y_signed)) = m.joined(second.0, second.1)? else { return }
+    for n in supposed { if !listed(m.supposed, n) { m.supposed.push(n) } }
     let left: str = if x_level < PRODUCT { "($x)" } else { x }
     let right: str = if y_level < PRODUCT { "($y)" } else { y }
     let .Value(all) = m.value("$left $sign $right", BITS)? else { return }
@@ -1663,6 +1670,14 @@ priv fn Machine.meet(mut m: Machine, low: Held, high: Held) fails { BadImage } {
     m.fuse(low, high)?
 }
 
+/// Whether `low` and `high` are two parameters in a row as they are, or the same bitwise operation on both halves of such ones, which can each time have two constants as its other operand.
+priv fn Machine.of_rows(m: Machine, low: Held, high: Held) -> bool {
+    if m.is_row(low, high) { return true }
+    let .Some((x, y)) = m.operands(low, high) else { return false }
+    if are_numbers(x) { return m.of_rows(y.0, y.1) }
+    m.of_rows(x.0, x.1) && (are_numbers(y) || m.of_rows(y.0, y.1))
+}
+
 /// How sure it is that `low` and `high` are the halves of one integer of 8 bytes that is made from parameters, results of calls and constants, or 0 when they
 /// are not. `zero` says that the high one is the 0 of a register that `xor` cleared.
 priv fn Machine.sure(m: Machine, low: Held, high: Held, zero: bool) -> u64 {
@@ -1674,15 +1689,20 @@ priv fn Machine.sure(m: Machine, low: Held, high: Held, zero: bool) -> u64 {
     if zero && !m.plain && high == .Number(0) && m.is_masked(low) { GUESS } else { CAN_BE }
 }
 
-/// Whether `low` and `high` are the halves of a variable of 8 bytes that only parameters or cleared registers say so of.
+/// Whether `low` and `high` are the halves of a variable of 8 bytes that only parameters or cleared registers say so of, two such parameters, or a bitwise operation that nothing but these says so of.
 priv fn Machine.is_unproven(m: Machine, low: Held, high: Held) -> bool {
-    let .Some(half) = m.both(low, high) else { return false }
-    for set in m.unproven { if m.exprs[half.all].text == "var_$set" { return true } }
-    false
+    if m.both(low, high) is .Some(half) {
+        for set in m.unproven { if m.exprs[half.all].text == "var_$set" { return true } }
+    }
+    if m.is_row(low, high) { return listed(m.supposed, m.whole_parameter(low)) }
+    let .Some((x, y)) = m.operands(low, high) else { return false }
+    let first: bool = m.is_unproven(x.0, x.1)
+    let second: bool = m.is_unproven(y.0, y.1)
+    (first || second) && (first || !m.known_whole(x.0, x.1)) && (second || !m.known_whole(y.0, y.1))
 }
 
 /// Whether two paths, or a loop before and after a round, leave the halves of two different integers of 8 bytes in the same two places, `x` and `y`.
-/// Both halves have to differ, or a place that never changes could go with any other one. Constants on one side only go with a known number, or with two parameters in a row as they are.
+/// Both halves have to differ, or a place that never changes could go with any other one. Constants on one side only go with a known number, or with two parameters in a row or bitwise operations on such.
 /// The answer is `true` for a guess, when nothing but parameters and cleared registers says so.
 priv fn Machine.differ(m: Machine, x: (Held, Held), x_zero: bool, y: (Held, Held), y_zero: bool) -> Option<bool> {
     if m.same(x.0, y.0) || m.same(x.1, y.1) { return .None }
@@ -1693,14 +1713,14 @@ priv fn Machine.differ(m: Machine, x: (Held, Held), x_zero: bool, y: (Held, Held
     // A variable that is a guess itself says no more about another one.
     if first == KNOWN || second == KNOWN { return .Some((first != KNOWN || m.is_unproven(x.0, x.1)) && (second != KNOWN || m.is_unproven(y.0, y.1))) }
     if first == GUESS && second == GUESS { return .Some(true) }
-    let fixed: bool = (first == GUESS && m.is_row(x.0, x.1) && are_numbers(y)) || (second == GUESS && m.is_row(y.0, y.1) && are_numbers(x))
+    let fixed: bool = (first == GUESS && m.of_rows(x.0, x.1) && are_numbers(y)) || (second == GUESS && m.of_rows(y.0, y.1) && are_numbers(x))
     if fixed { .Some(true) } else { .None }
 }
 
 /// The C of the integer of 8 bytes whose halves are `low` and `high`, which `sure` or `differ` found, for a variable, and whether it has a sign. When they
 /// are two parameters in a row, it also has the first of them, for `lent`, and `NONE` otherwise.
 priv fn Machine.source(mut m: Machine, low: Held, high: Held) -> (str, bool, u64) fails { BadImage } {
-    if !m.known_whole(low, high) {
+    if !m.known_whole(low, high) || m.is_unproven(low, high) {
         if m.is_row(low, high) {
             m.guessed = true
             let n: u64 = m.whole_parameter(low)
@@ -1777,6 +1797,9 @@ priv fn Machine.joined(mut m: Machine, low: Held, high: Held) -> Option<(str, u6
     let n: u64 = m.whole_parameter(low)
     if n != NONE && m.whole_parameter(high) == n + 1 {
         m.longs.insert(n, m.rva)
+        let kept: Vec<u64> = []
+        for k in m.supposed { if k != n { kept.push(k) } }
+        m.supposed = move kept
         return .Some(("#param_$n", ATOM, true))
     }
     if low is .Value(_) && high == .Number(0) {
@@ -3567,6 +3590,8 @@ priv fn Machine.result(mut m: Machine, name: str) -> str fails { BadImage } {
     if kind == "" { let _ = m.list.try_pop() }
     let used: Vec<bool> = Vec.filled(m.vars.len() + 1, false)
     let body: str = m.without_dropped(m.text(m.list, 1, mut used))
+    // What is not in the C, such as a variable that nothing reads, does not make a parameter one.
+    for n in m.supposed { if !reads(body, "#param_", n) { m.longs.remove(n) } }
     for (set, n, rva) in m.lent { if used[set] && !m.longs.contains(n) { m.longs.insert(n, rva) } }
     for set in m.unproven {
         if !used[set] { continue }
@@ -3630,7 +3655,7 @@ priv fn graph_x86(bytes: [u8], pe: view binfmt.PeFile, names: view Names, insns:
 priv fn machine_at(rva: u64, depth: u64) -> Machine {
     let m: Machine = Machine {
         regs: [], slots: Map.new(), cleared: [], exprs: [], params: [], pointees: [], doubles: Map.new(), longs: Map.new(), floats: Map.new(), top: NONE, below: [], freed: 0, above: [], status: .None, words: Map.new(), cuts: false, xmm: Vec.filled(8, NONE), carried: false, flags: .Other, carry: .None, moved: .None, calls: [], dropped: [], said: [], list: [], vars: [], nest: depth, loops: 0
-        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, unproven: [], lent: [], carries: false, rva
+        returns: .None, removes: .None, declared: [], odd: NONE, guessed: false, plain: false, unproven: [], lent: [], supposed: [], carries: false, rva
     }
     for r in 0..8u64 { m.regs.push(if r == ESP { .Stack(0) } else { .Entry(r) }) }
     m
