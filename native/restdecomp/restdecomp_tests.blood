@@ -4721,8 +4721,8 @@ test "a direct stdcall call in a 32-bit x86 file of a function with a long doubl
     refused.push((four.clone(), "db6c2404 c21000", "$unknown at rva 0x1010"))
     // 0x1040: fld tbyte ptr [esp + 4]; fldz; fcomip st(1); ja to ret 12; ret 16
     refused.push((four.clone(), "db6c2404 d9ee dff1 7703 c21000 c20c00", "$unknown at rva 0x1010"))
-    // 0x1040: mov [ecx], edx; fld tbyte ptr [esp + 4]; ret 12, which is fastcall
-    refused.push((one, "8911 db6c2404 c20c00", "$unknown at rva 0x100c"))
+    // 0x1040: mov [ecx], edx; fld tbyte ptr [esp + 4]; ret 16, which is fastcall and removes one argument more
+    refused.push((one, "8911 db6c2404 c21000", "$unknown at rva 0x100c"))
     // 0x1040: call [esp + 16]; fld tbyte ptr [esp + 4]; ret 16, or mov eax, [esp + 16]; call [eax]; fld tbyte ptr [esp + 4]; ret 16
     refused.push((four.clone(), "ff542410 db6c2404 c21000", "$unknown at rva 0x1010"))
     refused.push((four, "8b442410 ff10 db6c2404 c21000", "$unknown at rva 0x1010"))
@@ -4929,9 +4929,9 @@ test "a direct thiscall call in a 32-bit x86 file of a function with floating or
         // fld tbyte ptr [esp + 4]; fstp tbyte ptr [ecx], which reads 12 bytes
         if end != "c20c00" { refused.push(("$two c3", "db6c2404 db39 $end", "$unknown at rva 0x100c")) }
     }
-    // mov [ecx], edx; fld qword ptr [esp + 4]; ret 8, or the same with tbyte and ret 12, which is fastcall
-    refused.push(("$two c3", "8911 dd442404 c20800", "$unknown at rva 0x100c"))
-    refused.push(("$two c3", "8911 db6c2404 c20c00", "$unknown at rva 0x100c"))
+    // mov [ecx], edx; fld qword ptr [esp + 4]; ret 8, or the same with tbyte and ret 12, which is fastcall, and the caller sets no edx
+    refused.push(("$two c3", "8911 dd442404 c20800", "an argument that is not a known number at rva 0x100c"))
+    refused.push(("$two c3", "8911 db6c2404 c20c00", "an argument that is not a known number at rva 0x100c"))
     // cmp dword ptr [ecx], 0; je to xor eax, eax; ret 4; fld dword ptr [esp + 4]; ret 4, which has two results
     refused.push(("$one c3", "833900 7407 d9442404 c20400 33c0 c20400", "$unknown at rva 0x1008"))
     // The caller removes the arguments again: add esp, 4, or 8
@@ -5116,10 +5116,6 @@ test "a direct fastcall call in a 32-bit x86 file with another convention, type 
         "8b01 2bc2 c20400",
         // mov eax, edx; add eax, [esp + 4]; ret 4, which does not use ecx
         "8bc2 03442404 c20400",
-        // mov [ecx], edx; fld dword ptr [esp + 4]; ret 4, which has a `float`
-        "8911 d9442404 c20400",
-        // mov eax, edx; imul dword ptr [ecx]; add eax, [esp + 4]; adc edx, 0; ret 4, which has a result of 8 bytes
-        "8bc2 f729 03442404 83d200 c20400",
     ] { refused.push(("$code c3", callee.clone(), "$unknown at rva 0x100c")) }
     // The caller removes the argument again: add esp, 4
     refused.push(("$code 83c404 c3", "$sum c20400", "a return with an unbalanced stack at rva 0x1014"))
@@ -5143,6 +5139,117 @@ test "a direct fastcall call in a 32-bit x86 file with another convention, type 
     let image = pair_x86("8b4c2404 8b542408 e833000000 c3", "8911 c3")
     put(mut image, 0x1180, bytes_of("e8bbfeffff c3"))
     assert ran(image, ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: $unknown at rva 0x1008 is not supported"
+}
+
+test "a direct fastcall call in a 32-bit x86 file of a function with double and float arguments and results has their types" {
+    // push [esp + 20], three times; mov ecx, [esp + 16]; mov edx, [esp + 20]; call 0x1040; fadd qword ptr [esp + 12]; ret
+    // 0x1040: fld qword ptr [ecx]; push edx; fiadd dword ptr [esp]; pop edx; fadd qword ptr [esp + 4]; fmul dword ptr [esp + 12]; ret 12
+    let given = "ff742414 ff742414 ff742414 8b4c2410 8b542414"
+    let callee = "dd01 52 da0424 5a dc442404 d84c240c c20c00"
+    let image = pair_x86("$given e827000000 dc44240c c3", callee.clone())
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    let caller = "double Max(int param_1, int param_2, double param_3, float param_4) {\n    double call_1 = sub_1040((double*)param_1, param_2, param_3, param_4);\n    return call_1 + param_3;\n}\n"
+    assert f.pseudo_c == caller
+    assert f.callees == [0x1040] && f.callee_names == ["sub_1040"]
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "double __fastcall sub_1040(double* param_1, int param_2, double param_3, float param_4) {\n    double var_1;\n\n    var_1 = *param_1;\n    return (var_1 + (double)param_2 + param_3) * ((double)param_4);\n}\n"
+    // The same with mov eax, 0x10001040; call eax
+    assert image_c_x86(pair_x86("$given b840100010 ffd0 dc44240c c3", callee))? == caller
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; push [esp + 12]; call 0x1040; ret
+    let code = "8b4c2404 8b542408 ff74240c e82f000000 c3"
+    // 0x1040: mov [ecx], edx; fld dword ptr [esp + 4]; ret 4
+    assert image_c_x86(pair_x86(code.clone(), "8911 d9442404 c20400"))?
+        == "float Max(int param_1, int param_2, float param_3) {\n    float call_1 = sub_1040((int*)param_1, param_2, param_3);\n    return call_1;\n}\n"
+    // 0x1040: fld dword ptr [esp + 4]; fstp dword ptr [ecx + edx*4]; ret 4
+    assert image_c_x86(pair_x86(code, "d9442404 d91c91 c20400"))?
+        == "void Max(int param_1, int param_2, float param_3) {\n    sub_1040((float*)param_1, param_2, param_3);\n}\n"
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; call 0x1040; ret, with nothing on the stack
+    // 0x1040: fld qword ptr [ecx]; push edx; fiadd dword ptr [esp]; pop edx; ret
+    assert image_c_x86(pair_x86("8b4c2404 8b542408 e833000000 c3", "dd01 52 da0424 5a c3"))?
+        == "double Max(int param_1, int param_2) {\n    double call_1 = sub_1040((double*)param_1, param_2);\n    return call_1;\n}\n"
+}
+
+test "a direct fastcall call in a 32-bit x86 file of a function with a signed or unsigned 64-bit argument and result has their types" {
+    // push [esp + 20], three times; mov ecx, [esp + 16]; mov edx, [esp + 20]; call 0x1040; ret
+    // 0x1040: mov eax, [ecx]; add eax, [esp + 4]; imul edx; add eax, [esp + 8]; adc edx, [esp + 12]; ret 12
+    let given = "ff742414 ff742414 ff742414 8b4c2410 8b542414"
+    let callee = "8b01 03442404 f7ea 03442408 1354240c c20c00"
+    let image = pair_x86("$given e827000000 c3", callee.clone())
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let caller = "long long Max(int param_1, int param_2, int param_3, long long param_4) {\n    long long call_1 = sub_1040((int*)param_1, param_2, param_3, param_4);\n    return call_1;\n}\n"
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == caller
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long long __fastcall sub_1040(int* param_1, int param_2, int param_3, long long param_4) {\n    int var_1;\n\n    var_1 = *param_1;\n    return (long long)(var_1 + param_3) * param_2 + param_4;\n}\n"
+    // The same with mov eax, 0x10001040; call eax
+    assert image_c_x86(pair_x86("$given b840100010 ffd0 c3", callee))? == caller
+    // push [esp + 16], twice; mov ecx, [esp + 12]; mov edx, [esp + 16]; call 0x1040; ret
+    // 0x1040: mov eax, [ecx]; imul edx, or mul edx; add eax, [esp + 4]; adc edx, [esp + 8]; ret 8
+    for c in [("f7ea", "long long"), ("f7e2", "unsigned long long")] {
+        assert image_c_x86(pair_x86("ff742410 ff742410 8b4c240c 8b542410 e82b000000 c3", "8b01 ${c.0} 03442404 13542408 c20800"))?
+            == "${c.1} Max(int param_1, int param_2, long long param_3) {\n    ${c.1} call_1 = sub_1040((int*)param_1, param_2, param_3);\n    return call_1;\n}\n"
+    }
+}
+
+test "a direct fastcall call in a 32-bit x86 file of a function with a long double argument and result has their types" {
+    // push [esp + 24], four times; mov ecx, [esp + 20]; mov edx, [esp + 24]; call 0x1040; ret
+    // 0x1040: fld tbyte ptr [ecx]; push edx; fiadd dword ptr [esp]; pop edx; fld tbyte ptr [esp + 4]; faddp; fimul dword ptr [esp + 16]; ret 16
+    let given = "ff742418 ff742418 ff742418 ff742418 8b4c2414 8b542418"
+    let callee = "db29 52 da0424 5a db6c2404 dec1 da4c2410 c21000"
+    let image = pair_x86("$given e823000000 c3", callee.clone())
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let caller = "long double Max(int param_1, int param_2, long double param_3, int param_4) {\n    long double call_1 = sub_1040((long double*)param_1, param_2, param_3, param_4);\n    return call_1;\n}\n"
+    assert analyze_x86(whole, 0x1000, 0)?.pseudo_c == caller
+    assert analyze_x86(whole, 0x1040, 0)?.pseudo_c == "long double __fastcall sub_1040(long double* param_1, int param_2, long double param_3, int param_4) {\n    long double var_1;\n\n    var_1 = *param_1;\n    return (var_1 + (long double)param_2 + param_3) * ((long double)param_4);\n}\n"
+    // The same with mov eax, 0x10001040; call eax
+    assert image_c_x86(pair_x86("$given b840100010 ffd0 c3", callee))? == caller
+    // push [esp + 12], three times; call 0x1040; ret 12, which passes its own ecx and edx on
+    // 0x1040: mov [ecx], edx; fld tbyte ptr [esp + 4]; ret 12
+    assert image_c_x86(pair_x86("ff74240c ff74240c ff74240c e82f000000 c20c00", "8911 db6c2404 c20c00"))?
+        == "long double __fastcall Max(int param_1, int param_2, long double param_3) {\n    long double call_1 = sub_1040((int*)param_1, param_2, param_3);\n    return call_1;\n}\n"
+}
+
+test "a direct fastcall call in a 32-bit x86 file of a function with floating or 64-bit types and another convention or result is refused" {
+    let unknown = "a call of a function without a known cdecl integer prototype"
+    // mov ecx, [esp + 4]; mov edx, [esp + 8]; push [esp + 12]; call 0x1040
+    let one = "8b4c2404 8b542408 ff74240c e82f000000"
+    // push [esp + 16], twice; mov ecx, [esp + 12]; mov edx, [esp + 16]; call 0x1040
+    let two = "ff742410 ff742410 8b4c240c 8b542410 e82b000000"
+    // mov [ecx], edx; fld dword ptr [esp + 4], or the same with qword or tbyte
+    let float = "8911 d9442404"
+    let real = "8911 dd442404"
+    let extended = "8911 db6c2404"
+    // mov eax, [ecx]; imul edx; add eax, [esp + 4]; adc edx, [esp + 8]
+    let wide = "8b01 f7ea 03442404 13542408"
+    let refused: Vec<(str, str, str)> = []
+    // The function removes nothing, or not exactly what it reads
+    for end in ["c3", "c20800"] { refused.push(("$one c3", "$float $end", "$unknown at rva 0x100c")) }
+    for end in ["c3", "c20400", "c20c00"] {
+        refused.push(("$two c3", "$real $end", "$unknown at rva 0x1010"))
+        refused.push(("$two c3", "$wide $end", "$unknown at rva 0x1010"))
+    }
+    for end in ["c3", "c20400", "c20800"] { refused.push(("$two c3", "$extended $end", "$unknown at rva 0x1010")) }
+    // push edx; fild dword ptr [esp]; pop edx; fadd dword ptr [esp + 4]; ret 4, which does not use ecx
+    refused.push(("$one c3", "52 db0424 5a d8442404 c20400", "$unknown at rva 0x100c"))
+    // mov dword ptr [ecx], 5; mov eax, edx; mov edx, [esp + 4]; shrd eax, edx, 4; sar edx, 4; ret 4, whose edx is half of a number that goes on in the stack
+    refused.push(("$one c3", "c70105000000 8bc2 8b542404 0facd004 c1fa04 c20400", "$unknown at rva 0x100c"))
+    // cmp [ecx], edx; je to xor eax, eax; ret 4; fld dword ptr [esp + 4]; ret 4, which has two results
+    refused.push(("$one c3", "3911 7407 d9442404 c20400 33c0 c20400", "$unknown at rva 0x100c"))
+    // The caller removes the arguments again: add esp, 4, or 8
+    refused.push(("$one 83c404 c3", "$float c20400", "a return with an unbalanced stack at rva 0x1014"))
+    refused.push(("$two 83c408 c3", "$real c20800", "a return with an unbalanced stack at rva 0x1018"))
+    refused.push(("$two 83c408 c3", "$wide c20800", "a return with an unbalanced stack at rva 0x1018"))
+    // It pushes only a part of the argument
+    refused.push(("$one c3", "$real c20800", "a call without all its arguments at rva 0x100c"))
+    refused.push(("$two c3", "$extended c20c00", "a call without all its arguments at rva 0x1010"))
+    // mov ecx, [esp + 4]; push [esp + 8]; call 0x1040; ret, which sets no edx
+    refused.push(("8b4c2404 ff742408 e833000000 c3", "$float c20400", "an argument that is not a known number at rva 0x1008"))
+    // add eax, [esp + 4]; ret, after a result in ST(0)
+    refused.push(("$one 03442404 c3", "$float c20400", "arithmetic on an unknown value at rva 0x1011"))
+    for r in refused {
+        assert ran(pair_x86(r.0, r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
+    }
 }
 
 test "a direct cdecl call in a 32-bit x86 file of a function with a 64-bit result returns both halves with its sign" {
