@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
-/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`, and those of the file also on `long double`. One of the file that uses `ecx` as a parameter, and removes one or more others of up to 4 bytes from the stack, is a thiscall one when it returns nothing or an integer of 4 bytes. The result of an import can have 1 or 2 bytes, and is such a number
+/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`, and those of the file also on `long double`. One of the file that uses `ecx` as a parameter, and removes exactly the others that it reads from the stack, is a thiscall one, with the same types of these and of its result as a stdcall one. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder, and `idiv` of one that `cdq` extended signed ones. Either also divides a number of 8 bytes in `edx` and `eax` by one of 4. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
@@ -3420,17 +3420,18 @@ priv fn Machine.is_stdcall(m: Machine) -> bool {
     true
 }
 
-/// Whether the function, read with its first parameter in `ecx`, is a thiscall one that is read here: it uses that, reads any others of up to 4 bytes on the
-/// stack, without one between them that it does not, removes exactly these, and returns nothing or an integer of 4 bytes. `number` is whether the first
+/// Whether the function, read with its first parameter in `ecx`, is a thiscall one that is read here: it uses that as an integer of 4 bytes or a pointer, reads any others on the
+/// stack, without one between them that it does not, removes exactly these, and returns what a stdcall one can. `number` is whether the first
 /// is in the C as a number. A call of a parameter or a loaded pointer in one is not read, since what is still in `ecx` can be an argument of that.
 /// Without any on the stack, its return is as that of a cdecl function, and `calls_with_ecx` has to tell.
 priv fn Machine.is_thiscall(m: Machine, number: bool) -> bool {
-    if !(number || m.pointees[0].parts.len() != 0 || m.pointees[0].stride != 0) || m.has_tword || m.callees.len() != 0 { return false }
-    if !((m.returns.clone() ?? "") is "" | "int" | "unsigned int") { return false }
+    if !(number || m.pointees[0].parts.len() != 0 || m.pointees[0].stride != 0) || m.callees.len() != 0 { return false }
+    let kind: str = m.returns.clone() ?? ""
+    if !(is_long(kind) || kind is "" | "int" | "unsigned int" | "double" | "float" | "long double") { return false }
     if m.removed() != (m.params.len().to_i64() - 1) * 4 { return false }
-    for n in 1..m.params.len() + 1 {
-        if m.params[n - 1] == "" || m.functions.contains(n) || m.floats.contains(n) || m.doubles.contains(n) || m.longs.contains(n) || m.twords.contains(n) { return false }
-    }
+    // What is in `ecx` is no `float`, and not the first part of a number that goes on in the stack.
+    if m.floats.contains(1) || m.doubles.contains(1) || m.longs.contains(1) || m.twords.contains(1) { return false }
+    for n in 1..m.params.len() + 1 { if m.params[n - 1] == "" || m.functions.contains(n) { return false } }
     true
 }
 
