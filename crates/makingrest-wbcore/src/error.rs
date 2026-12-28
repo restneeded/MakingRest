@@ -1,5 +1,6 @@
 //! Typed failures. Every failure has a stable code, a message, and a concrete repair.
 
+use crate::provider::ProviderAttempt;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +19,10 @@ pub struct TypedFailure {
     pub code: String,
     pub message: String,
     pub fix: String,
+    /// The stages reached when a memory provider could not be opened. The last one failed
+    /// with this failure, so its own `error` is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<ProviderAttempt>,
 }
 
 impl TypedFailure {
@@ -30,7 +35,16 @@ impl TypedFailure {
             code: code.into(),
             message: message.into(),
             fix: fix.into(),
+            attempts: Vec::new(),
         }
+    }
+
+    pub fn with_attempts(mut self, mut attempts: Vec<ProviderAttempt>) -> Self {
+        for attempt in &mut attempts {
+            attempt.error = None;
+        }
+        self.attempts = attempts;
+        self
     }
 
     pub fn process_not_found(pid: u32) -> Self {

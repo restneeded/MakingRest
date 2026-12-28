@@ -1,6 +1,7 @@
 //! The one shape every workbench error is printed in: `{ok, code, message, fix, retryable}`.
 //!
-//! * A command that fails prints exactly these fields.
+//! * A command that fails prints exactly these fields. When a memory provider could not be
+//!   opened, `attempts` lists the stages it reached; the last one is the failure itself.
 //! * A check that ran and failed (`verify number`, `payload verify-all`, one field of
 //!   `mem struct`) keeps its own result fields beside them.
 //! * A probe that failed inside a successful report is a whole envelope under its own key,
@@ -10,7 +11,7 @@
 //! `empty: true`, has no `code`, and exits 0.
 
 use clap::error::ErrorKind;
-use makingrest_wbcore::TypedFailure;
+use makingrest_wbcore::{ProviderAttempt, TypedFailure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -27,6 +28,8 @@ pub struct ErrorEnvelope {
     pub fix: String,
     /// Whether running the same command again, unchanged, is safe and may work.
     pub retryable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<ProviderAttempt>,
 }
 
 impl ErrorEnvelope {
@@ -45,7 +48,12 @@ impl ErrorEnvelope {
 impl From<TypedFailure> for ErrorEnvelope {
     fn from(failure: TypedFailure) -> Self {
         let retryable = retryable(&failure);
-        let TypedFailure { code, message, fix } = failure;
+        let TypedFailure {
+            code,
+            message,
+            fix,
+            attempts,
+        } = failure;
         // The Cheat Engine bridge and the agent send their own codes, so those are checked.
         let (code, message) = if is_code(&code) {
             (code, message)
@@ -65,6 +73,7 @@ impl From<TypedFailure> for ErrorEnvelope {
             code,
             fix: or(fix, UNKNOWN_FIX),
             retryable,
+            attempts,
         }
     }
 }

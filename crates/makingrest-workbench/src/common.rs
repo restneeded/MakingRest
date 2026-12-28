@@ -1,7 +1,7 @@
 //! Shared helpers for the workbench CLI.
 
-use makingrest_access::roots::MemoryAccess;
-use makingrest_access::{CeClient, CeRoot, DriverConfig, DriverRoot, ProcessRoot};
+use makingrest_access::roots::{MemoryAccess, open_staged};
+use makingrest_access::{CeClient, CeRoot, DriverConfig, DriverRoot};
 use makingrest_bindb::{
     BinaryDb, BinaryRow, CarryReport, FactRecord, FactWrite, carry_missing_signatures,
 };
@@ -12,9 +12,11 @@ use makingrest_static::PeFile;
 use makingrest_static::signature::find_all;
 use makingrest_target::PinnedProcess;
 use makingrest_wbcore::address::AddressRef;
+use makingrest_wbcore::provider::{AttemptStage, BRIDGE_ENV};
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{
-    BinaryId, Confidence, FactStatus, ProcessInfo, Source, TypedFailure, WbResult, WorkbenchSession,
+    BinaryId, BridgeConfig, Confidence, FactStatus, ProcessInfo, ProviderAttempt, ProviderId,
+    Source, TypedFailure, WbResult, WorkbenchSession,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -94,11 +96,11 @@ pub fn root_kind(text: &str) -> WbResult<&'static str> {
     }
 }
 
-/// Opens a read root for `pid`.
+/// Opens a read root for `pid`: the named one for DMA, CE, or the driver, otherwise the local
+/// provider selected for the target. A provider that fails is never replaced by another one.
 pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<dyn MemoryAccess>> {
     let kind = root_kind(kind)?;
     match kind {
-        "process" => Ok(Box::new(ProcessRoot::open(pid)?)),
         "ce" => {
             let client = CeClient::from_env();
             Ok(Box::new(CeRoot::attach(pid, client)?))
@@ -124,8 +126,57 @@ pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<
             };
             Ok(Box::new(MemProcFsRoot::open(config)?))
         }
-        _ => makingrest_access::open_auto(pid),
+        _ => {
+            let provider = selected_provider(pid)?;
+            let bridge = match provider {
+                ProviderId::ConfiguredBridge => configured_bridge()?,
+                ProviderId::Process => None,
+            };
+            let (root, attempts) = open_staged(provider, pid, bridge.as_ref());
+            root.map_err(|e| e.with_attempts(attempts))
+        }
     }
+}
+
+/// The provider the session selected for `pid`, or process when it selected none.
+fn selected_provider(pid: u32) -> WbResult<ProviderId> {
+    let Some(session) = load_session()? else {
+        return Ok(ProviderId::default());
+    };
+    let (Some(saved), Some(selected)) = (&session.process, session.selected_provider()) else {
+        return Ok(ProviderId::default());
+    };
+    // A choice does not pass to another process that now has the same pid.
+    let reused = || {
+        let now = PinnedProcess::open(pid).ok().and_then(|p| p.start_time());
+        now.is_some() && saved.start_time.is_some() && now != saved.start_time
+    };
+    if saved.pid != pid || reused() {
+        return Ok(ProviderId::default());
+    }
+    Ok(selected)
+}
+
+/// The run's bridge settings, which the harness passes in the environment.
+fn configured_bridge() -> WbResult<Option<BridgeConfig>> {
+    let Some(text) = std::env::var_os(BRIDGE_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text.to_string_lossy())
+        .map(Some)
+        .map_err(|e| {
+            let error = TypedFailure::new(
+                "BridgeConfigInvalid",
+                format!("the bridge settings in {BRIDGE_ENV} are not valid: {e}"),
+                "correct [workbench.bridge] in the config and start the run again",
+            );
+            let attempt = ProviderAttempt::new(
+                ProviderId::ConfiguredBridge,
+                AttemptStage::Configure,
+                Some(error.clone()),
+            );
+            error.with_attempts(vec![attempt])
+        })
 }
 
 pub fn source(command: &str) -> Source {

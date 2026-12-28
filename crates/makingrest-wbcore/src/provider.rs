@@ -7,6 +7,9 @@ use std::path::PathBuf;
 /// The failure code when the bridge is asked for but none is set up.
 pub const BRIDGE_NOT_CONFIGURED: &str = "BridgeNotConfigured";
 
+/// The variable that carries the run's bridge settings, as JSON, to the workbench helper.
+pub const BRIDGE_ENV: &str = "MAKINGREST_BRIDGE";
+
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_MESSAGE_BYTES: usize = 16 * 1024 * 1024;

@@ -30,7 +30,7 @@ fn problem(value: &Value) -> Option<String> {
     None
 }
 
-/// An error on its own: the five fields and nothing else.
+/// An error on its own: the five fields, and `attempts` when a provider could not be opened.
 #[track_caller]
 pub fn assert_error(value: &Value) {
     assert_failed_result(value);
@@ -39,6 +39,7 @@ pub fn assert_error(value: &Value) {
         .unwrap()
         .keys()
         .map(String::as_str)
+        .filter(|key| *key != "attempts")
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, FIELDS, "{value}");

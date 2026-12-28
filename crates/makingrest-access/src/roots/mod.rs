@@ -283,7 +283,7 @@ pub fn probe_local(
 }
 
 /// Opens the target and returns an attempt for every stage reached. Only the last can fail.
-fn open_staged(
+pub fn open_staged(
     provider: ProviderId,
     pid: u32,
     bridge: Option<&BridgeConfig>,

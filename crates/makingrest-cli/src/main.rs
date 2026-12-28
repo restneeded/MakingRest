@@ -32,6 +32,7 @@ use makingrest_models::registry::{self, Overrides};
 use makingrest_models::{FakeModel, FakeStep, Message, ModelProvider};
 use makingrest_tools::research::Endpoints;
 use makingrest_tools::{Cancel, ResearchKeys, ToolContext, Toolbox};
+use makingrest_wbcore::provider::BRIDGE_ENV;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -1434,7 +1435,20 @@ fn prepare_workbench_env(
     let wb_dir = run_dir.join("workbench");
     fs::create_dir_all(&wb_dir)
         .map_err(|e| format!("could not create {}: {e}", wb_dir.display()))?;
+    let bridge = settings
+        .workbench
+        .as_ref()
+        .and_then(|wb| wb.bridge.as_ref());
+    let bridge = bridge
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("could not encode the bridge settings: {e}"))?;
     unsafe {
+        // An executor inherits its planner's environment, so an absent bridge is cleared.
+        match bridge {
+            Some(bridge) => std::env::set_var(BRIDGE_ENV, bridge),
+            None => std::env::remove_var(BRIDGE_ENV),
+        }
         std::env::set_var("MAKINGREST_HOME", state_dir);
         std::env::set_var("MAKINGREST_WORKBENCH_DIR", &wb_dir);
         std::env::set_var("MAKINGREST_WORKDIR", workdir);
