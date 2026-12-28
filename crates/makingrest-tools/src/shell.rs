@@ -763,6 +763,7 @@ impl Tool for ShellTool {
                     "command": { "type": "string", "description": "The command to run." },
                     "background": { "type": "boolean", "description": "It and what it started end with the run." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "description": "A shorter timeout." },
+                    "read_only": { "type": "boolean", "description": "Planner only: declares that the project program it runs only reads. Default false." },
                     "cap": { "type": "string", "description": "Most output kept per stream, in bytes or like `64K` or `1M`. Default `16K`." }
                 }),
                 &["command"],

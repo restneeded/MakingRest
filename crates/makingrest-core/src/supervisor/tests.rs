@@ -1413,6 +1413,193 @@ fn a_planner_reads_and_runs_read_only_commands_but_writing_commands_go_to_the_ex
     );
 }
 
+/// Where `declared_probe_logs_its_run` writes, in the folder it runs in.
+const PROBE_LOG: &str = "probe-runs.txt";
+
+/// Runs `declared_probe_logs_its_run` in a copy of this test program.
+const PROBE: &str =
+    "tools/matchscan.exe --exact supervisor::tests::declared_probe_logs_its_run --nocapture";
+
+/// Not a test of its own: a copy of this program running only this is the project's probe.
+/// It logs each run where the log exists already, and so does nothing in an ordinary run.
+#[test]
+fn declared_probe_logs_its_run() {
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(PROBE_LOG) {
+        writeln!(log, "ran").unwrap();
+        println!("probe found 3 matches");
+    }
+}
+
+fn add_probe(h: &Harness) {
+    std::fs::create_dir(h.path("tools")).unwrap();
+    std::fs::copy(
+        std::env::current_exe().unwrap(),
+        h.path("tools/matchscan.exe"),
+    )
+    .unwrap();
+    std::fs::write(h.path(PROBE_LOG), "").unwrap();
+}
+
+fn probe_runs(h: &Harness) -> usize {
+    std::fs::read_to_string(h.path(PROBE_LOG))
+        .unwrap()
+        .lines()
+        .count()
+}
+
+#[test]
+fn a_planner_runs_a_declared_read_only_project_program_once() {
+    let mut h = Harness::new();
+    add_probe(&h);
+    let mut planner = script(json!([
+        call("shell", json!({"command": PROBE, "read_only": true})),
+        // The flag takes nothing away from a command that is known to only read.
+        call("shell", json!({"command": "git status", "read_only": true})),
+        call(
+            "shell",
+            json!({"command": "git status", "read_only": false})
+        ),
+        call("finish", json!({"summary": "scanned"})),
+    ]));
+    let mut executor = script(json!([]));
+    h.start_planning(
+        &mut planner,
+        &mut executor,
+        GoalContract::new("look", 30, 600),
+    );
+    let results = h.events(EventKind::ToolResult);
+    assert_eq!(results[0]["ok"], true, "{:?}", results[0]);
+    let said = results[0]["content"].as_str().unwrap();
+    assert!(said.contains("probe found 3 matches"), "{said}");
+    assert_eq!(probe_runs(&h), 1);
+    for result in &results[..3] {
+        assert_eq!(result["name"], "shell");
+        assert!(result["refused"].is_null(), "{result:?}");
+    }
+    let shell = planner.requests()[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "shell")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        shell.parameters["properties"]["read_only"]["type"],
+        "boolean"
+    );
+    assert_eq!(shell.parameters["required"], json!(["command"]));
+    assert!(
+        shell.description.contains("`read_only`"),
+        "{}",
+        shell.description
+    );
+}
+
+#[test]
+fn a_planner_command_the_read_only_flag_does_not_cover_never_runs() {
+    let mut h = Harness::new();
+    add_probe(&h);
+    let generic = "that command changes things or runs the project";
+    let cases = [
+        (json!({"command": PROBE}), generic),
+        (json!({"command": PROBE, "read_only": false}), generic),
+        (json!({"command": PROBE, "read_only": "true"}), generic),
+        (
+            json!({"command": format!("{PROBE} | sort"), "read_only": true}),
+            "`read_only` does not cover that command: a pipeline is not one executable",
+        ),
+        (
+            json!({"command": format!("{PROBE} > made.txt"), "read_only": true}),
+            "redirection is not allowed",
+        ),
+        (
+            json!({"command": format!("{PROBE}; echo x"), "read_only": true}),
+            "chaining and background commands are not allowed",
+        ),
+        (
+            json!({"command": "cargo build", "read_only": true}),
+            "the program must be a path inside the project, not a bare name",
+        ),
+        (
+            json!({"command": "echo x > made.txt", "read_only": true, "background": true}),
+            "redirection is not allowed",
+        ),
+    ];
+    let mut steps: Vec<Value> = cases
+        .iter()
+        .map(|(args, _)| call("shell", args.clone()))
+        .collect();
+    steps.push(call("finish", json!({"summary": "refused"})));
+    let mut planner = script(json!(steps));
+    let mut executor = script(json!([]));
+    h.start_planning(
+        &mut planner,
+        &mut executor,
+        GoalContract::new("look", 30, 600),
+    );
+    let results = h.events(EventKind::ToolResult);
+    for (result, (args, why)) in results.iter().zip(&cases) {
+        assert_eq!(result["refused"], true, "{args}: {result:?}");
+        let said = result["content"].as_str().unwrap();
+        assert!(said.contains(why), "{args}: {said}");
+        assert!(said.contains("Hand it to an executor: delegate"), "{said}");
+    }
+    assert_eq!(probe_runs(&h), 0);
+    assert!(!h.path("made.txt").exists());
+}
+
+#[test]
+fn the_read_only_flag_changes_nothing_for_an_executor() {
+    let outcomes = [None, Some(false), Some(true)].map(|flag| {
+        let mut h = Harness::new();
+        std::fs::write(
+            h.path("helper.py"),
+            "import pyautogui\npyautogui.click(10, 10)\n",
+        )
+        .unwrap();
+        let shell = |command: &str| {
+            let mut args = json!({"command": command});
+            if let Some(flag) = flag {
+                args["read_only"] = json!(flag);
+            }
+            call("shell", args)
+        };
+        let mut planner = script(json!([
+            call(
+                "delegate",
+                json!({"task": "Create done.txt containing yes.", "checks": [file_exists_check()]}),
+            ),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let mut executor = script(json!([
+            shell("python helper.py"),
+            shell("echo yes > done.txt"),
+            call("finish", json!({"summary": "made it"})),
+        ]));
+        h.start_planning(
+            &mut planner,
+            &mut executor,
+            GoalContract::new("create done.txt", 30, 600),
+        );
+        assert!(h.path("done.txt").exists(), "{flag:?}");
+        // What the executor was told about its calls.
+        let told: Vec<String> = executor
+            .requests()
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.text())
+            .collect();
+        assert!(told[0].contains("never run"), "{flag:?}: {told:?}");
+        assert!(told[1].contains("exit code 0"), "{flag:?}: {told:?}");
+        told
+    });
+    assert_eq!(outcomes[0], outcomes[1]);
+    assert_eq!(outcomes[0], outcomes[2]);
+}
+
 #[test]
 fn a_planner_searches_lists_compares_and_manages_its_jobs() {
     let mut h = Harness::new();

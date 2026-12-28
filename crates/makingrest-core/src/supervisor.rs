@@ -138,6 +138,7 @@ use prompting::{
     profile_event, profile_key, reads_only, runtime_specs, stable_prompt, stages_section,
 };
 pub use prompting::{profile_inputs, supervised_system_prompt};
+use read_only::check_declared_read_only;
 pub(crate) use read_only::is_read_only_command;
 #[cfg(test)]
 use repeats::same_task;
@@ -527,7 +528,7 @@ const PERSON_STOPPED: &str = "\n\nThe person stopped this executor run while it 
 const REPORT_ONLY: &str = "This handoff only reports: find out what it asks and change no files, neither the project's nor a report file of your own. Reading, building, running, and testing to find it out are fine. Your summary when you call finish is the report: what you found with the evidence for it (file and line, command output, values), what you ruled out, and what is still open. If you see the fix, describe it and leave it to the planner.";
 
 /// The shell tool as the planner is offered it.
-const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: Get-Content, Select-String, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";
+const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: Get-Content, Select-String, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor. The one exception is a compiled program in the project that only reads, such as a scanner: set `read_only` to true and make the command just its path inside the project and literal arguments.";
 
 /// The workbench tool as the planner is offered it.
 const PLANNER_WORKBENCH: &str = "Read workbench targets, local binaries, memory, and saved knowledge without changing the target or the project. Read-only commands are target probe, session show, db brief/find/explain/stats/stale, static inspect/disasm/xrefs/decompile/sig find, dump show, mem read/regions/modules/ptr/struct/scan/diff, mode show, payload path/verify/verify-all/list/pins, and `goal visual-status --binary <id> --feature overlay|chams|aim`, which says whether the binary's visual recipe is READY or which roles are missing or invalid. `--root driver` is refused, since it starts the driver service. Delegate session init, signature creation, builds, launches, memory writes, and every other change to an executor.";

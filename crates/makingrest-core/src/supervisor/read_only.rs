@@ -559,10 +559,6 @@ const OUTPUT_WORDS: &[&str] = &[
 /// `read_only` is the caller's declaration of intent, not proof. Only the shape of the
 /// command is checked here. Nothing looks at what the executable does once it runs, so one
 /// that writes files or changes a process on its own still passes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the planner's shell does not offer the flag yet")
-)]
 pub(crate) fn check_declared_read_only(
     command: &str,
     workdir: &Path,

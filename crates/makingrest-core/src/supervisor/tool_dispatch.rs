@@ -11,15 +11,24 @@ impl<'a> Supervisor<'a> {
         let criterion = self.current_criterion()?;
 
         // The planner never does hands-on work: it may call only the tools it was offered,
-        // and the shell only for commands that only read. Everything else, including the
-        // file and desktop tools it was not given, is refused.
-        let writing_shell =
-            call.name == "shell" && !is_read_only_command(str_arg(&args, "command"));
+        // and the shell only for commands that only read, or for a project program it
+        // declares `read_only`. Everything else, including the file and desktop tools it
+        // was not given, is refused.
+        let planner = self.executor.is_some();
+        let command = str_arg(&args, "command");
+        let declared = args["read_only"].as_bool();
+        let shell_refusal = if planner && call.name == "shell" && !is_read_only_command(command) {
+            check_declared_read_only(command, &self.ctx.workdir, declared).err()
+        } else {
+            None
+        };
         let writing_workbench = call.name == "workbench" && !planner_workbench_read_only(&args);
         let offered = self.specs.iter().any(|s| s.name == call.name);
-        if self.executor.is_some() && (!offered || writing_shell || writing_workbench) {
+        if planner && (!offered || shell_refusal.is_some() || writing_workbench) {
             self.state.hands_on_refused += 1;
-            let what = if writing_shell || writing_workbench {
+            let what = if let (Some(why), Some(true)) = (shell_refusal, declared) {
+                format!("`read_only` does not cover that command: {why}")
+            } else if shell_refusal.is_some() || writing_workbench {
                 "that command changes things or runs the project".to_string()
             } else {
                 format!("`{}` is not one of your tools", call.name)
