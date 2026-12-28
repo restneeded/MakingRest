@@ -2,14 +2,12 @@
 
 use makingrest_access::roots::{MemoryAccess, open_staged};
 use makingrest_access::{CeClient, CeRoot, DriverConfig, DriverRoot};
-use makingrest_bindb::{
-    BinaryDb, BinaryRow, CarryReport, FactRecord, FactWrite, carry_missing_signatures,
-};
+use makingrest_bindb::{BinaryDb, FactRecord, FactWrite};
 use makingrest_dma::MemProcFsRoot;
 use makingrest_dma::memprocfs::MemProcFsConfig;
 use makingrest_payload::{Payload, PayloadError};
-use makingrest_static::PeFile;
-use makingrest_static::signature::find_all;
+use makingrest_static::same_file;
+pub use makingrest_static::{signature_scan, stored_path};
 use makingrest_target::PinnedProcess;
 use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::provider::{AttemptStage, BRIDGE_ENV};
@@ -393,18 +391,6 @@ pub fn resolve_address(
     }
 }
 
-fn same_file(a: &str, b: &str) -> bool {
-    let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    let a = canonical(a);
-    let b = canonical(b);
-    if cfg!(windows) {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    } else {
-        a == b
-    }
-}
-
 pub fn module_binary_id(module_path: &str) -> Option<String> {
     let path = Path::new(module_path);
     if path.is_file() {
@@ -416,108 +402,19 @@ pub fn module_binary_id(module_path: &str) -> Option<String> {
     }
 }
 
-/// The path to keep in a binary row, which must mean the same file from any folder.
-pub fn stored_path(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
-    }
-    std::path::absolute(path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_string())
-}
-
 /// Brings the signatures of the file that was at `path` before an update to `binary_id`, the
 /// file there now. Call it before reading facts of a binary ID computed from a file. A
 /// failure only leaves the signatures where they were, so it is a warning.
 pub fn relocate_signatures(path: &Path, binary_id: &str) {
-    let relocated = open_db().and_then(|mut db| relocate_signatures_in(&mut db, path, binary_id));
+    let relocated = open_db().and_then(|mut db| {
+        makingrest_static::relocate_signatures(&mut db, path, binary_id, &[], &carry_source())
+    });
     if let Err(e) = relocated {
         eprintln!(
             "warning: signatures were not relocated to {}: {}",
             path.display(),
             e.message
         );
-    }
-}
-
-/// Runs once for each new file at a path: the new binary's row then has the path. `None`
-/// when there was nothing to relocate.
-fn relocate_signatures_in(
-    db: &mut BinaryDb,
-    path: &Path,
-    binary_id: &str,
-) -> WbResult<Option<CarryReport>> {
-    let current = path.to_string_lossy();
-    let mut older = Vec::new();
-    // A relative path says nothing about which folder it was in.
-    for row in db.binaries()? {
-        if Path::new(&row.path).is_absolute() && same_file(&row.path, &current) {
-            if row.binary_id == binary_id {
-                return Ok(None);
-            }
-            older.push(row.binary_id);
-        }
-    }
-    // Newest first. It already has what could be carried from the ones before it.
-    let mut from = None;
-    for id in older {
-        if !db.facts_of_kind(&id, "signature")?.is_empty() {
-            from = Some(id);
-            break;
-        }
-    }
-    let Some(from) = from else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(path).map_err(|e| {
-        TypedFailure::new(
-            "FileReadFailed",
-            format!("could not read {}: {e}", path.display()),
-            "check file permissions",
-        )
-    })?;
-    if BinaryId::of_bytes(&bytes).0 != binary_id {
-        // Replaced again since it was hashed: these are not the bytes of `binary_id`.
-        return Ok(None);
-    }
-    let size = bytes.len() as u64;
-    let scan = signature_scan(PeFile::parse(bytes)?);
-    let report = carry_missing_signatures(db.conn_mut(), &from, binary_id, scan, &carry_source())?;
-    db.upsert_binary(&BinaryRow {
-        binary_id: binary_id.to_string(),
-        path: stored_path(&current),
-        size,
-        arch: None,
-        image_base: None,
-        pe_timestamp: None,
-        engine: None,
-        anti_cheat: None,
-        first_seen: 0,
-        updated_at: 0,
-    })?;
-    Ok(Some(report))
-}
-
-/// The scan a carry uses: the RVA of every match in the executable sections of `pe`.
-pub fn signature_scan(pe: PeFile) -> impl Fn(&[u8], &[u8]) -> Vec<u64> {
-    move |bytes, mask| {
-        let sig = makingrest_static::Signature {
-            bytes: bytes.to_vec(),
-            mask: mask.to_vec(),
-        };
-        let mut matches = Vec::new();
-        for section in pe.sections.iter().filter(|s| s.executable) {
-            if let Some(raw) = pe.bytes_at_rva(section.rva, section.raw_size as usize) {
-                for pos in find_all(raw, &sig) {
-                    let rva = section.rva + pos as u64;
-                    if !matches.contains(&rva) {
-                        matches.push(rva);
-                    }
-                }
-            }
-        }
-        matches.sort_unstable();
-        matches
     }
 }
 

@@ -270,6 +270,7 @@ impl<'a> Supervisor<'a> {
             session_start: Instant::now(),
             prior_elapsed: Duration::ZERO,
             pending_notes: Vec::new(),
+            carried_to: Default::default(),
             consult: None,
             reported_tokens: 0,
             reads: HashMap::new(),

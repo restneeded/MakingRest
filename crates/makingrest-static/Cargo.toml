@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+makingrest-bindb.workspace = true
 makingrest-wbcore.workspace = true
 makingrest-access.workspace = true
 serde.workspace = true

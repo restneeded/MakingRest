@@ -2064,6 +2064,39 @@ fn session_init_relocates_a_unique_signature_to_the_updated_binary_once() {
 }
 
 #[test]
+fn session_init_retries_a_relocation_that_did_not_finish() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    sign_first_version(&env, &game);
+
+    // What a failed relocation leaves: the new binary has the path, and no signatures.
+    let image = image_with_pattern(&SIGNED_CODE, &[0x80]);
+    std::fs::write(&game, &image).unwrap();
+    let new = makingrest_wbcore::BinaryId::of_bytes(&image).0;
+    makingrest_bindb::BinaryDb::open(&env.db)
+        .unwrap()
+        .upsert_binary(&makingrest_bindb::BinaryRow {
+            binary_id: new.clone(),
+            path: game.to_string_lossy().into_owned(),
+            size: image.len() as u64,
+            arch: None,
+            image_base: None,
+            pe_timestamp: None,
+            engine: None,
+            anti_cheat: None,
+            first_seen: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(init_binary(&env, game.to_str().unwrap()), new);
+        let carried = signature_of(&env, &new, "health_writer").unwrap();
+        assert_eq!(carried.value["anchor_rva"], 0x1080);
+        assert_eq!(carried.revision, 1);
+    }
+}
+
+#[test]
 fn session_init_keeps_a_signature_already_made_on_the_updated_binary() {
     let env = Env::new();
     let game = env.dir.path().join("game.exe");

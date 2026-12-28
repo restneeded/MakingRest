@@ -2296,6 +2296,7 @@ dependencies = [
  "makingrest-memory",
  "makingrest-models",
  "makingrest-perception",
+ "makingrest-static",
  "makingrest-tools",
  "makingrest-wbcore",
  "serde",
@@ -2445,6 +2446,7 @@ version = "2.0.7"
 dependencies = [
  "capstone",
  "makingrest-access",
+ "makingrest-bindb",
  "makingrest-wbcore",
  "serde",
  "serde_json",

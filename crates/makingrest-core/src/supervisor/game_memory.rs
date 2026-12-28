@@ -104,6 +104,7 @@ impl<'a> Supervisor<'a> {
                 .map(|g| g.name);
             tracked = game_id.is_some();
             if let Some(game_id) = game_id {
+                self.carry_signatures(&game_id, &target)?;
                 if self.state.game_id.as_deref() != Some(game_id.as_str())
                     || self.state.target_hash.as_deref() != Some(target.hash.as_str())
                 {
@@ -125,6 +126,67 @@ impl<'a> Supervisor<'a> {
                 && self.state.target_hash.is_some()
                 && self.state.target_hash != target);
         self.refresh_profile(!moved)
+    }
+
+    /// Brings the signatures of the version of a linked target before it, and the visual
+    /// roles they locate, to that target. Tried once a session, whoever linked it: the
+    /// router may have done so already. A failure is logged and the next session tries again.
+    fn carry_signatures(
+        &mut self,
+        game_id: &str,
+        target: &ReTarget,
+    ) -> Result<(), SupervisorError> {
+        if !self.carried_to.insert(target.hash.clone()) {
+            return Ok(());
+        }
+        // Without a store there is nothing to carry, and looking must not make one.
+        let Some(db) = self.binary_db_path().filter(|path| path.is_file()) else {
+            return Ok(());
+        };
+        let targets = self.memory.game_targets(game_id)?;
+        let Some(linked) = targets.iter().find(|t| t.target_hash == target.hash) else {
+            return Ok(());
+        };
+        let older: Vec<String> = targets
+            .iter()
+            .filter(|t| {
+                t.target_hash != linked.target_hash
+                    && t.module == linked.module
+                    && t.arch == linked.arch
+                    && t.first_seen <= linked.first_seen
+            })
+            .map(|t| t.target_hash.clone())
+            .collect();
+        let source = makingrest_wbcore::Source::new(
+            "makingrest",
+            env!("CARGO_PKG_VERSION"),
+            makingrest_wbcore::source::Provenance::Derived,
+        );
+        let path = self.ctx.workdir.join(&target.path);
+        let carried = makingrest_bindb::BinaryDb::open(&db).and_then(|mut db| {
+            makingrest_static::relocate_signatures(&mut db, &path, &target.hash, &older, &source)
+        });
+        let mut data = match carried {
+            Ok(None) => return Ok(()),
+            Ok(Some(report)) => json!({
+                "action": "signatures_carried",
+                "from": report.from,
+                "carried": report.carried.len(),
+                "visual_roles": report.visual_roles,
+                "ambiguous": report.ambiguous,
+                "missing": report.missing,
+            }),
+            Err(error) => json!({
+                "action": "signature_carry_failed",
+                "code": error.code,
+                "error": error.message,
+            }),
+        };
+        data["step"] = json!(self.steps);
+        data["game_id"] = json!(game_id);
+        data["target_hash"] = json!(target.hash);
+        self.event(EventKind::Memory, data)?;
+        Ok(())
     }
 
     /// Recomputes the tool profile from the game profile, workbench session, and probed

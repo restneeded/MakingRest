@@ -724,6 +724,8 @@ struct Supervisor<'a> {
     seen_actions: std::collections::HashSet<String>,
     /// This step took a successful action it had not taken before.
     step_learned: bool,
+    /// The targets this session has tried to carry signatures to.
+    carried_to: std::collections::HashSet<String>,
     /// What the model wrote along with the calls being handled.
     reply_text: String,
     /// Set when the last check verdict was reused instead of run. See checkmemo.

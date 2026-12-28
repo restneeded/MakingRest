@@ -3,12 +3,16 @@
 use crate::facts;
 use crate::schema;
 use makingrest_wbcore::TypedFailure;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// The binary DB. Cheap to open; migrations run on open.
 pub struct BinaryDb {
     conn: Connection,
+}
+
+fn carry_key(binary_id: &str) -> String {
+    format!("carried_to:{binary_id}")
 }
 
 impl BinaryDb {
@@ -172,6 +176,50 @@ impl BinaryDb {
                 params![binary_id],
             )
             .map_err(facts::db_err("delete binary"))?;
+        self.conn
+            .execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![carry_key(binary_id)],
+            )
+            .map_err(facts::db_err("delete carry mark"))?;
+        Ok(())
+    }
+
+    /// What a carry from `binary_id` would bring now. It is another one after any write to
+    /// that binary's facts.
+    pub fn carry_mark(&self, binary_id: &str) -> Result<String, TypedFailure> {
+        let revision: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(r.id), 0) FROM fact_revisions r
+                 JOIN facts f ON f.id = r.fact_id WHERE f.binary_id = ?1",
+                params![binary_id],
+                |r| r.get(0),
+            )
+            .map_err(facts::db_err("read carry mark"))?;
+        Ok(format!("{binary_id}:{revision}"))
+    }
+
+    /// The mark of the last carry to `binary_id` that ran to its end. A carry that failed
+    /// leaves none, so it runs again.
+    pub fn finished_carry(&self, binary_id: &str) -> Result<Option<String>, TypedFailure> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![carry_key(binary_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(facts::db_err("read finished carry"))
+    }
+
+    pub fn set_finished_carry(&self, binary_id: &str, mark: &str) -> Result<(), TypedFailure> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![carry_key(binary_id), mark],
+            )
+            .map_err(facts::db_err("write finished carry"))?;
         Ok(())
     }
 
