@@ -74,6 +74,9 @@ impl<'a> Supervisor<'a> {
             targets.push(target);
         }
         let game_disabled = self.settings.game_id.as_deref() == Some("none");
+        // Whether the active target belongs to the active game, which stays when a target
+        // of no game becomes active.
+        let mut tracked = false;
         for target in targets {
             let link = self
                 .memory
@@ -92,6 +95,7 @@ impl<'a> Supervisor<'a> {
                 .as_deref()
                 .and_then(|id| self.memory.game_profile(id).ok().flatten())
                 .map(|g| g.name);
+            tracked = game_id.is_some();
             if let Some(game_id) = game_id {
                 if self.state.game_id.as_deref() != Some(game_id.as_str())
                     || self.state.target_hash.as_deref() != Some(target.hash.as_str())
@@ -105,9 +109,12 @@ impl<'a> Supervisor<'a> {
             }
         }
         self.state.bind_visual_target();
-        // Finding the first game or target of a run is not a change of it.
+        // Finding the first game or target of a run is not a change of it, and neither is
+        // another file of the same game: the engine is the game's.
+        let same_game = tracked && game.is_some() && self.state.game_id == game;
         let moved = (game.is_some() && self.state.game_id != game)
-            || (target.is_some()
+            || (!same_game
+                && target.is_some()
                 && self.state.target_hash.is_some()
                 && self.state.target_hash != target);
         self.refresh_profile(!moved)

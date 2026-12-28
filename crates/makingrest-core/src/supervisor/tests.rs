@@ -925,17 +925,17 @@ fn discovered_evidence_replaces_a_declared_engine_once() {
 }
 
 #[test]
-fn a_declared_engine_is_not_carried_to_another_game_or_target() {
-    // Another game, and another build of the same one.
+fn a_declared_engine_is_not_carried_to_another_or_an_untracked_game() {
     let native = ReTarget {
         kind: "pe".into(),
-        ..plain_target("demo", "b2")
+        ..plain_target("other", "b2")
     };
-    for next in [
-        plain_target("other", "b2"),
-        plain_target("demo", "b2"),
-        native,
-    ] {
+    // A file of a kind that is never linked to a game.
+    let untracked = ReTarget {
+        kind: "binary".into(),
+        ..plain_target("loose", "b2")
+    };
+    for next in [plain_target("other", "b2"), native, untracked] {
         let mut h = Harness::new();
         hinted(&h, "engine: unreal").with(&mut h, |sup| {
             let first = plain_target("demo", "a1");
@@ -957,6 +957,109 @@ fn a_declared_engine_is_not_carried_to_another_game_or_target() {
             let notes = sup.pending_notes.join("\n");
             assert_eq!(notes.matches("Tool profile update").count(), 1, "{notes}");
         });
+    }
+}
+
+/// One native file of a game.
+fn game_file(game: &str, file: &str, byte: &str) -> ReTarget {
+    ReTarget {
+        path: format!("C:\\Games\\{game}\\{file}"),
+        kind: "pe".into(),
+        ..plain_target(game, byte)
+    }
+}
+
+#[test]
+fn a_declared_engine_stays_across_the_files_of_one_game() {
+    for engine in ["unity_il2cpp", "unreal"] {
+        let mut h = Harness::new();
+        hinted(&h, &format!("engine: {engine}")).with(&mut h, |sup| {
+            let start = sup.state.tool_profile.clone();
+            // Its program, its library, its program again, and a new build of that.
+            for next in [
+                game_file("demo", "demo.exe", "a1"),
+                game_file("demo", "GameAssembly.dll", "b2"),
+                game_file("demo", "demo.exe", "a1"),
+                game_file("demo", "demo.exe", "c3"),
+            ] {
+                std::thread::sleep(Duration::from_millis(5));
+                sup.memory
+                    .re_upsert_target_linked(&next, Some("run-1"))
+                    .unwrap();
+                for _ in 0..2 {
+                    sup.follow_target().unwrap();
+                    assert_eq!(sup.state.target_hash.as_ref(), Some(&next.hash));
+                    assert_eq!(engine_of(sup), engine, "{}", next.path);
+                    assert_eq!(sup.state.tool_profile, start);
+                }
+            }
+            let notes = sup.pending_notes.join("\n");
+            assert!(!notes.contains("Tool profile update"), "{notes}");
+            // A managed file of the same game does say something about the engine.
+            std::thread::sleep(Duration::from_millis(5));
+            let managed = ReTarget {
+                kind: "dotnet_assembly".into(),
+                ..game_file("demo", "Managed.dll", "d4")
+            };
+            sup.memory
+                .re_upsert_target_linked(&managed, Some("run-1"))
+                .unwrap();
+            sup.follow_target().unwrap();
+            assert_eq!(engine_of(sup), "unknown");
+        });
+    }
+}
+
+#[test]
+fn a_resume_on_another_file_keeps_the_engine_only_within_the_game() {
+    let library = game_file("demo", "GameAssembly.dll", "b2");
+    let other = game_file("other", "other.exe", "b2");
+    for (engine, recipe) in [
+        ("unity_il2cpp", "Unity IL2CPP target."),
+        ("unreal", "Unreal target."),
+    ] {
+        for (next, none, kept) in [
+            (&library, false, true),
+            (&other, false, false),
+            (&library, true, false),
+        ] {
+            for compact in [false, true] {
+                let mut h = Harness::new();
+                let mut s = in_run_dir(&h);
+                s.workbench = Some(session_workbench(&h));
+                h.memory
+                    .re_upsert_target_linked(&game_file("demo", "demo.exe", "a1"), Some("run-1"))
+                    .unwrap();
+                let goal = GoalContract::new(format!("engine: {engine}"), 1, 600);
+                h.start(&mut script(writes(1)), goal, s.clone());
+                let state = h.tasks.run("run-1").unwrap().unwrap().state;
+                assert_eq!(state["target_hash"], "a1".repeat(32));
+                assert_eq!(state["tool_profile"]["engine"], engine);
+                // The file looked at changes while the run is stopped.
+                std::thread::sleep(Duration::from_millis(5));
+                h.memory
+                    .re_upsert_target_linked(next, Some("run-1"))
+                    .unwrap();
+                if none {
+                    s.game_id = Some("none".into());
+                }
+                let mut replies = vec![write("b.txt"), write("c.txt")];
+                if compact {
+                    replies.push(call(
+                        "write_file",
+                        json!({"path": "rd/compact.request", "content": "1"}),
+                    ));
+                }
+                replies.push(write("d.txt"));
+                replies.push(call("finish", json!({"summary": "done"})));
+                let system = resumed_system(&mut h, s, json!(replies));
+                assert_eq!(h.events(EventKind::Compaction).len(), usize::from(compact));
+                assert_eq!(system.contains(recipe), kept, "{} {none}", next.path);
+                let state = h.tasks.run("run-1").unwrap().unwrap().state;
+                let left = if kept { engine } else { "unknown" };
+                assert_eq!(state["tool_profile"]["engine"], left, "{}", next.path);
+            }
+        }
     }
 }
 
