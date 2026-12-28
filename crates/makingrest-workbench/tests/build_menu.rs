@@ -1336,7 +1336,7 @@ mod live {
             .arg("-L")
             .arg(sysroot.join("lib"))
             .arg("-I")
-            .arg(repo().join("payload/templates/external"))
+            .arg(repo().join("payload/templates/overlay-d3d11"))
             .arg(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/support/scene_provider_probe.cpp"),

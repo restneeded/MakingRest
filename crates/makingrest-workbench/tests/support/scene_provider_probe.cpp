@@ -1,4 +1,4 @@
-// Checks scene_provider.hpp against fake NDJSON. Compile as C++17 with the external template on
+// Checks scene_provider.hpp against fake NDJSON. Compile as C++17 with overlay-d3d11 on
 // the include path. It opens no window and needs no game: with arguments, this program stands in
 // for makingrest-wb and prints the frames that PROBE_MODE asks for.
 #include "scene_provider.hpp"

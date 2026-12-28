@@ -3,14 +3,28 @@
 
 #ifdef MAKINGREST_OVERLAY
 #include "overlay.hpp"
+#include "scene_provider.hpp"
+
+static makingrest_scene::Provider g_scene;
 
 // Runs once per frame after the generated menu is drawn. `state` holds its widget values.
 static void on_frame(makingrest_overlay::State& state) {
     (void)state;
-    // Read the bound field here. Draw projected figures, links, and off-screen indicators with
-    // figure.hpp, and pick visible/occluded callback colors with mesh_color.hpp. Use
-    // visibility.hpp for explicit per-bone visibility, occlusion-first target selection,
-    // target release, and visible/occluded callbacks.
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const auto pixels = [](float size) { return size > 0.0f ? (unsigned)size : 0u; };
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    // A rectangle at each world position and a circle at each head position.
+    for (const auto& point : g_scene.update(pixels(display.x), pixels(display.y))) {
+        if (point.world) {
+            const auto [x, y] = *point.world;
+            draw->AddRect(ImVec2(x - 5.0f, y - 5.0f), ImVec2(x + 5.0f, y + 5.0f),
+                          IM_COL32(80, 220, 120, 255));
+        }
+        if (point.head) {
+            draw->AddCircle(ImVec2(point.head->x, point.head->y), 5.0f,
+                            IM_COL32(240, 200, 80, 255));
+        }
+    }
 }
 #endif
 
