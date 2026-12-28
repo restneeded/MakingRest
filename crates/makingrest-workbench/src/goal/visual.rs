@@ -258,11 +258,11 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         ));
     }
     crate::cmd::backend::require_ready()?;
-    let pid = common::resolve_pid(None, true)?;
-    let root_kind = if session.is_some_and(|session| session.mode == Mode::Dma) {
-        "dma"
-    } else {
-        "auto"
+    let (root_kind, pid) = match session {
+        Some(session) if session.mode == Mode::Dma => {
+            ("dma", crate::cmd::backend::dma_pid(session)?)
+        }
+        _ => ("auto", common::resolve_pid(None, true)?),
     };
     let root = common::open_root(root_kind, pid, None)?;
     // The system clock can be set back during the check, so it is read only once.

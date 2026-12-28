@@ -176,7 +176,7 @@ fn start() -> WbResult<ExitCode> {
 pub(crate) fn require_ready() -> WbResult<()> {
     let session = common::require_session()?;
     if session.mode == Mode::Dma {
-        let pid = common::resolve_pid(None, true)?;
+        let pid = dma_pid(&session)?;
         return check_dma(pid, session.binary.as_ref()).map_err(|e| {
             TypedFailure::new(
                 "ProviderUnvalidated",
@@ -199,6 +199,18 @@ pub(crate) fn require_ready() -> WbResult<()> {
         .with_attempts(checked.attempts));
     }
     Ok(())
+}
+
+/// The saved pid of a DMA session. It belongs to the DMA target, which can be another machine,
+/// so it is not looked up among the local processes.
+pub(crate) fn dma_pid(session: &WorkbenchSession) -> WbResult<u32> {
+    session.process.as_ref().map(|p| p.pid).ok_or_else(|| {
+        TypedFailure::new(
+            "SessionNoProcess",
+            "the session has no target process",
+            "pass --pid <pid> or run `makingrest-wb session attach --pid <pid>`",
+        )
+    })
 }
 
 /// Compares the known bytes with what the DMA root reads at their address.

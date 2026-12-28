@@ -1477,8 +1477,8 @@ impl Env {
     }
 
     /// Writes a stand-in for a MemProcFS mount with the memory of the fake bridge's `scene`
-    /// mode, and `stamp` in its PE header as in `use_image`.
-    fn dma_mount(&self, stamp: u8) -> PathBuf {
+    /// mode, and `stamp` in its PE header as in `use_image`. It has only the process `pid`.
+    fn dma_mount(&self, pid: &str, stamp: u8) -> PathBuf {
         const BASE: usize = 0x1000;
         let mut memory = vec![0; BASE + 0x200];
         let mut put = |at: usize, bytes: &[u8]| {
@@ -1498,7 +1498,7 @@ impl Env {
             put(0x140 + element * 4, &1f32.to_le_bytes());
         }
         let mount = self.dir.path().join("mount");
-        let process = mount.join("pid").join(pid());
+        let process = mount.join("pid").join(pid);
         std::fs::create_dir_all(&process).unwrap();
         std::fs::write(process.join("memory.pmem"), memory).unwrap();
         std::fs::write(process.join("maps.txt"), "0x1000 0x200 rw image\n").unwrap();
@@ -1553,7 +1553,7 @@ impl Env {
 #[test]
 fn a_scene_of_a_dma_session_is_read_through_dma() {
     let env = Env::with_dma_scene();
-    let mount = env.dma_mount(7);
+    let mount = env.dma_mount(&pid(), 7);
     let (exit, value) = env.check_dma_scene(Some(&mount));
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["camera"]["address"], 0x1140, "{value}");
@@ -1569,8 +1569,39 @@ fn a_scene_of_a_dma_session_is_read_through_dma() {
 fn a_scene_is_not_read_through_dma_when_the_known_bytes_differ() {
     let env = Env::with_dma_scene();
     // The rest of the scene is there, so only the check of the known bytes can stop it.
-    let mount = env.dma_mount(8);
+    let mount = env.dma_mount(&pid(), 8);
     env.dma_scene_fails(Some(&mount), "KnownBytesMismatch");
+}
+
+/// A pid of the DMA target that no local process has.
+const REMOTE_PID: u32 = 0xdead_beef;
+
+#[test]
+fn a_dma_scene_needs_no_local_process_with_the_saved_pid() {
+    let env = Env::with_dma_scene();
+    env.change_session(|s| s.process.as_mut().unwrap().pid = REMOTE_PID);
+    let mount = env.dma_mount(&REMOTE_PID.to_string(), 7);
+    let (exit, value) = env.check_dma_scene(Some(&mount));
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["camera"]["address"], 0x1140, "{value}");
+    assert_eq!(value["entities"][0]["entity"], 0x1100, "{value}");
+    env.no_local_provider_was_used();
+
+    // The known bytes are still checked.
+    let mount = env.dma_mount(&REMOTE_PID.to_string(), 8);
+    env.dma_scene_fails(Some(&mount), "KnownBytesMismatch");
+}
+
+#[test]
+fn a_dma_scene_without_a_session_process_is_refused() {
+    let env = Env::with_dma_scene();
+    env.change_session(|s| s.process = None);
+    let mount = env.dma_mount(&pid(), 7);
+    let (exit, value) = env.check_dma_scene(Some(&mount));
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "SessionNoProcess", "{value}");
+    assert_eq!(env.requests(), "");
 }
 
 #[test]
