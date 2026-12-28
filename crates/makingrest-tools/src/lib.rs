@@ -297,8 +297,19 @@ impl Toolbox {
 
     /// Adds `web_search` and `web_fetch`. Either key may be missing: search then falls
     /// back to DuckDuckGo, which needs none.
-    pub fn with_research(mut self, keys: ResearchKeys) -> Self {
-        self.tools.push(Box::new(WebSearch::new(keys)));
+    pub fn with_research(self, keys: ResearchKeys) -> Self {
+        self.with_research_from(move || keys.clone(), research::Endpoints::default())
+    }
+
+    /// Like `with_research`, but asks `keys` for the current keys at the start of every
+    /// search, so a key saved while the run works is used from the next search on.
+    pub fn with_research_from(
+        mut self,
+        keys: impl Fn() -> ResearchKeys + Send + Sync + 'static,
+        endpoints: research::Endpoints,
+    ) -> Self {
+        self.tools
+            .push(Box::new(WebSearch::with_resolver(keys, endpoints)));
         self.tools.push(Box::new(WebFetch));
         self
     }

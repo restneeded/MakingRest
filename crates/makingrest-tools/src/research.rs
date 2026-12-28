@@ -99,6 +99,12 @@ fn describe(error: ureq::Error) -> ToolFailure {
             format!("the service answered {code}"),
             "check the address, or use another source",
         ),
+        // ureq quotes the whole header here, and the header may hold a key.
+        ureq::Error::Transport(t) if t.kind() == ureq::ErrorKind::BadHeader => ToolFailure::new(
+            "RequestRejected",
+            "the key has a character that cannot be sent",
+            "ask the person to save the key again in Settings, Keys",
+        ),
         ureq::Error::Transport(t) => {
             let message = format!("the request failed: {t}");
             match t.kind() {
@@ -895,6 +901,21 @@ mod tests {
                 None => assert!(request.starts_with("post /html/"), "{request}"),
             }
         }
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_sent_is_not_quoted() {
+        let server = serve(vec![("/html/", 200, "text/html", DDG_PAGE.into())]);
+        let keys = ResearchKeys {
+            brave: Some("brave-secret\u{200b}".into()),
+            tavily: Some("tavily-secret\u{200b}".into()),
+        };
+        let search = WebSearch::with_endpoints(keys, local(&server));
+        let result = search.call(&ctx(), &json!({"query": "q"}));
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("Tavily failed"));
+        assert!(result.content.contains("Brave Search failed"));
+        assert!(!result.content.contains("secret"), "{}", result.content);
     }
 
     #[test]

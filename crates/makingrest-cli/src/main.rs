@@ -30,6 +30,7 @@ use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, Config, MemorySect
 use makingrest_models::keys::{self, KeySource};
 use makingrest_models::registry::{self, Overrides};
 use makingrest_models::{FakeModel, FakeStep, Message, ModelProvider};
+use makingrest_tools::research::Endpoints;
 use makingrest_tools::{Cancel, ResearchKeys, ToolContext, Toolbox};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -723,7 +724,7 @@ fn cli_main() -> ExitCode {
         } => cmd_audit(&run, json, state_dir),
         Command::Runs { state_dir } => cmd_runs(state_dir),
         Command::Providers { state_dir, config } => cmd_providers(state_dir, config),
-        Command::Keys { action } => cmd_keys(action),
+        Command::Keys { action } => cmd_keys(action, read_key),
         Command::Windows { json, at } => desktop_cmd::cmd_windows(json, at.as_deref()),
         Command::Monitors { json, identify } => desktop_cmd::cmd_monitors(json, identify),
         Command::Capture(args) => desktop_cmd::cmd_capture(args),
@@ -1987,6 +1988,24 @@ fn known_window(window: u32) -> Option<usize> {
     (window > 0).then_some(window as usize)
 }
 
+/// Looks up the search keys each time it is called: the environment first, then `store`.
+/// The app or `makingrest keys` may save one from another process while a run works, so
+/// the store is read again every time.
+fn research_keys(
+    config: &Config,
+    store: Box<dyn keys::KeyStore>,
+    env: fn(&str) -> Option<String>,
+) -> impl Fn() -> ResearchKeys + Send + Sync + use<> {
+    let config = config.clone();
+    move || {
+        let lookup = keys::lookup(&config, store.as_ref(), &env);
+        ResearchKeys {
+            brave: lookup("BRAVE_API_KEY"),
+            tavily: lookup("TAVILY_API_KEY"),
+        }
+    }
+}
+
 /// The tools for a run: the standard set, plus research and git when they are on. Keys
 /// come from the environment or the saved keys, and any may be missing. Git is only
 /// offered where it can work (`in_git`): a folder in a git repository, or one that git
@@ -1998,10 +2017,10 @@ fn toolbox(config: &Config, research: bool, in_git: bool, side_by_side: bool) ->
     let store = keys::system_store();
     let lookup = keys::lookup(config, store.as_ref(), &env_var);
     if research {
-        toolbox = toolbox.with_research(ResearchKeys {
-            brave: lookup("BRAVE_API_KEY"),
-            tavily: lookup("TAVILY_API_KEY"),
-        });
+        toolbox = toolbox.with_research_from(
+            research_keys(config, keys::system_store(), env_var),
+            Endpoints::default(),
+        );
     }
     if in_git && config.run.git != Some(false) {
         // An executor working side by side does one piece of the work in its own copy; its
@@ -3452,7 +3471,10 @@ fn cmd_providers(state_dir: Option<PathBuf>, config: Option<PathBuf>) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_keys(action: KeysAction) -> Result<ExitCode, String> {
+fn cmd_keys(
+    action: KeysAction,
+    read_key: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<ExitCode, String> {
     let store = keys::system_store();
     let known = |state_dir: Option<PathBuf>, config: Option<PathBuf>| -> Result<_, String> {
         let state_dir = state_dir_or_default(state_dir)?;
@@ -3827,6 +3849,135 @@ mod tests {
         let with = toolbox(&config, true, false, false);
         assert!(with.names().contains(&"web_search"));
         assert!(with.names().contains(&"web_fetch"));
+    }
+
+    #[test]
+    fn a_search_key_in_the_environment_wins_over_the_saved_one() {
+        use keys::KeyStore;
+        let store = keys::MemoryKeyStore::default();
+        store.set("brave", "saved-brave").unwrap();
+        store.set("tavily", "saved-tavily").unwrap();
+        let env = |name: &str| (name == "BRAVE_API_KEY").then(|| "env-brave".to_string());
+        let found = research_keys(&Config::default(), Box::new(store), env)();
+        assert_eq!(found.brave.as_deref(), Some("env-brave"));
+        assert_eq!(found.tavily.as_deref(), Some("saved-tavily"));
+    }
+
+    /// Answers DuckDuckGo with one result and Tavily with one result, or with 401 when the
+    /// key has `bad` in it. Returns the address and the requests seen.
+    #[cfg(windows)]
+    fn search_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let (status, body) = if !head.starts_with("POST /tavily") {
+                    (
+                        200,
+                        r#"<a class="result__a" href="https://d.example/">D</a><div class="result__snippet">d</div>"#,
+                    )
+                } else if head.contains("bad") {
+                    (401, "{}")
+                } else {
+                    (
+                        200,
+                        r#"{"results":[{"title":"T","url":"https://t.example/","content":"t"}]}"#,
+                    )
+                };
+                log.lock().unwrap().push(head);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    /// Saves with `makingrest keys set`, in the real key store. The config points the
+    /// Tavily variable at a name only this test uses, so a person's own keys are neither
+    /// read nor changed.
+    #[cfg(windows)]
+    #[test]
+    fn a_search_key_saved_after_the_toolbox_was_made_is_used() {
+        if !keys::system_store().can_save() {
+            return;
+        }
+        struct Saved(String);
+        impl Drop for Saved {
+            fn drop(&mut self) {
+                let _ = keys::system_store().remove(&self.0);
+            }
+        }
+        let name = Saved(format!("search-key-test-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(
+            &file,
+            format!(
+                "[providers.tavily]\napi_key_env = \"UNUSED_TAVILY\"\n[providers.brave]\napi_key_env = \"UNUSED_BRAVE\"\n[providers.{}]\napi_key_env = \"TAVILY_API_KEY\"\n",
+                name.0
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&file, true).unwrap();
+        let (base, seen) = search_server();
+        let tools = Toolbox::standard().with_research_from(
+            research_keys(&config, keys::system_store(), |_| None),
+            Endpoints {
+                duckduckgo_html: format!("{base}/html/"),
+                duckduckgo_lite: format!("{base}/lite/"),
+                brave: format!("{base}/brave"),
+                tavily: format!("{base}/tavily"),
+            },
+        );
+        let search = || {
+            seen.lock().unwrap().clear();
+            let result = tools.call(&ToolContext::new("."), "web_search", r#"{"query":"q"}"#);
+            assert!(result.ok, "{}", result.content);
+            assert!(!result.content.contains("secret"), "{}", result.content);
+            result.content
+        };
+        let save = |key: &str| {
+            let action = KeysAction::Set {
+                provider: name.0.clone(),
+                state_dir: Some(dir.path().to_path_buf()),
+                config: Some(file.clone()),
+            };
+            let _ = cmd_keys(action, |_| Ok(key.to_string())).unwrap();
+        };
+
+        assert!(search().contains("from DuckDuckGo:"));
+
+        save("secret-one");
+        assert!(search().contains("from Tavily:"));
+        assert!(seen.lock().unwrap()[0].contains("Bearer secret-one\r\n"));
+
+        // A key the service refuses is not quoted, and the search goes on without it.
+        save("secret-bad");
+        let content = search();
+        assert!(content.contains("Tavily failed") && content.contains("from DuckDuckGo"));
+
+        let provider = name.0.clone();
+        let _ = cmd_keys(KeysAction::Remove { provider }, read_key).unwrap();
+        assert!(search().contains("from DuckDuckGo:"));
     }
 
     #[test]
