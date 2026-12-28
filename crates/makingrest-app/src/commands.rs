@@ -1496,7 +1496,7 @@ mod tests {
     fn a_waiting_dma_helper_is_reported_with_the_code_already_started() {
         let agent = UnpairedAgent {
             endpoint: "192.168.1.20:43655".into(),
-            agent_version: "2.0.5".into(),
+            agent_version: "2.0.6".into(),
             server_fingerprint: "ab".into(),
             identity_changed: false,
         };
