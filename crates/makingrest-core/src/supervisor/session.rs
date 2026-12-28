@@ -193,6 +193,29 @@ impl<'a> Supervisor<'a> {
         ));
     }
 
+    /// Makes the system prompt of a resumed run name the engine its profile has. The prompt
+    /// was built from the settings, which do not hold an engine the run was told or found.
+    /// Called before the first request, once the profile fits the game and target.
+    pub(super) fn prompt_for_kept_engine(&mut self) {
+        let (Some(wb), Some(profile)) = (&self.settings.workbench, &self.state.tool_profile) else {
+            return;
+        };
+        if !wb.enabled
+            || prompting::initial_profile(Some(wb), false)
+                .is_some_and(|p| p.engine == profile.engine)
+        {
+            return;
+        }
+        let mut kept = wb.clone();
+        kept.profile = Some(profile.clone());
+        self.base_prompt = self.base_prompt.replacen(
+            &makingrest_wbcore::prompt(wb),
+            &makingrest_wbcore::prompt(&kept),
+            1,
+        );
+        self.system = Message::system(self.prompt_with_card(&self.card));
+    }
+
     /// The system prompt with `card` after it.
     pub(super) fn prompt_with_card(&self, card: &Card) -> String {
         let mut prompt = self.base_prompt.clone();

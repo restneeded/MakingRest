@@ -114,8 +114,9 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Recomputes the tool profile from the game profile, workbench session, and probed
-    /// target. When none of them knows the engine or target and `keep_engine` is set, the
-    /// engine the profile already has stays, such as one the goal declared. When the
+    /// target. When none of them knows the engine and `keep_engine` is set, the engine the
+    /// profile already has stays, such as one the goal declared. A native PE target does not
+    /// tell: Unity and Unreal games ship as plain native files too. When the
     /// profile changes, injects a short deterministic note and logs a profile event; the
     /// system message is not rewritten, keeping the prompt cache stable.
     fn refresh_profile(&mut self, keep_engine: bool) -> Result<(), SupervisorError> {
@@ -162,7 +163,10 @@ impl<'a> Supervisor<'a> {
         }
         if keep_engine
             && inputs.engine.is_none()
-            && inputs.target_kind.unwrap_or_default() == TargetKindHint::Unknown
+            && matches!(
+                inputs.target_kind.unwrap_or_default(),
+                TargetKindHint::Unknown | TargetKindHint::NativePe
+            )
         {
             inputs.engine = self.state.tool_profile.as_ref().map(|p| p.engine.clone());
         }

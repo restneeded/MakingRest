@@ -628,7 +628,7 @@ fn resuming_a_run_does_not_read_its_goal_for_an_engine() {
     let mut model = script(writes(1));
     h.start(
         &mut model,
-        GoalContract::new("Update this Unreal Engine game.", 1, 60),
+        GoalContract::new("Update this Unreal Engine game.", 1, 600),
         s.clone(),
     );
     assert!(
@@ -636,8 +636,26 @@ fn resuming_a_run_does_not_read_its_goal_for_an_engine() {
             .text()
             .contains("Unreal target.")
     );
+    // A run from before profiles has only its goal to go by.
+    let mut state = h.tasks.run("run-1").unwrap().unwrap().state;
+    let fields = state.as_object_mut().unwrap();
+    fields.remove("tool_profile").unwrap();
+    fields.remove("tool_profile_key").unwrap();
+    h.tasks.save_state("run-1", &state).unwrap();
+    let system = resumed_system(&mut h, s, writes(1));
+    assert!(
+        system.contains("Target engine is not known yet"),
+        "{system}"
+    );
+    assert!(!system.contains("Unreal target."), "{system}");
+}
+
+/// Resumes the run for the steps in `replies` and returns its system prompt, which has to
+/// be the same on every request.
+fn resumed_system(h: &mut Harness, settings: SupervisorSettings, replies: Value) -> String {
+    let steps = replies.as_array().unwrap().len();
     let events = h.log.events().to_vec();
-    let mut model = script(writes(2));
+    let mut model = script(replies);
     let services = Services {
         model: &mut model,
         tools: &h.tools,
@@ -653,13 +671,112 @@ fn resuming_a_run_does_not_read_its_goal_for_an_engine() {
         planner: None,
         launcher: None,
     };
-    resume_run(services, "run-1", &events, s, Some(2), None).unwrap();
-    let system = model.requests()[0].messages[0].text();
+    resume_run(services, "run-1", &events, settings, Some(10), None).unwrap();
+    let requests = model.requests();
+    assert!(requests.len() >= steps, "{} requests", requests.len());
+    for request in requests {
+        assert_eq!(request.messages[0], requests[0].messages[0]);
+    }
+    requests[0].messages[0].text()
+}
+
+#[test]
+fn a_resumed_prompt_names_the_engine_its_profile_kept() {
+    for (goal, engine, recipe) in [
+        (
+            "Update this Unity IL2CPP game.",
+            "unity_il2cpp",
+            "Unity IL2CPP target.",
+        ),
+        (
+            "Update this Unreal Engine game.",
+            "unreal",
+            "Unreal target.",
+        ),
+    ] {
+        for compact in [false, true] {
+            let mut h = Harness::new();
+            let mut s = in_run_dir(&h);
+            s.workbench = Some(session_workbench(&h));
+            let mut model = script(writes(1));
+            h.start(&mut model, GoalContract::new(goal, 1, 600), s.clone());
+            let started = model.requests()[0].messages[0].text();
+            assert!(started.contains(recipe), "{started}");
+            let mut replies = vec![write("b.txt"), write("c.txt")];
+            if compact {
+                replies.push(call(
+                    "write_file",
+                    json!({"path": "rd/compact.request", "content": "1"}),
+                ));
+            }
+            replies.push(write("d.txt"));
+            replies.push(call("finish", json!({"summary": "done"})));
+            let system = resumed_system(&mut h, s, json!(replies));
+            assert_eq!(h.events(EventKind::Compaction).len(), usize::from(compact));
+            assert_eq!(system, started);
+            let state = h.tasks.run("run-1").unwrap().unwrap().state;
+            assert_eq!(state["tool_profile"]["engine"], engine);
+        }
+    }
+}
+
+#[test]
+fn a_resumed_prompt_drops_the_engine_of_another_game() {
+    let mut h = Harness::new();
+    let game = |name: &str, byte: &str| {
+        let target = plain_target(name, byte);
+        let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+        link.game_id
+    };
+    let (demo, other) = (game("demo", "a1"), game("other", "b2"));
+    let mut s = settings();
+    s.workbench = Some(session_workbench(&h));
+    s.game_id = demo;
+    let goal = GoalContract::new("engine: unreal", 1, 600);
+    h.start(&mut script(writes(1)), goal, s.clone());
+    s.game_id = other;
+    let system = resumed_system(&mut h, s, writes(1));
     assert!(
         system.contains("Target engine is not known yet"),
         "{system}"
     );
     assert!(!system.contains("Unreal target."), "{system}");
+}
+
+#[test]
+fn a_native_container_does_not_replace_a_declared_engine() {
+    for (goal, engine) in [
+        ("engine: unity_il2cpp", "unity_il2cpp"),
+        ("engine: unity_mono", "unity_mono"),
+        ("engine: unreal", "unreal"),
+    ] {
+        let mut h = Harness::new();
+        hinted(&h, goal).with(&mut h, |sup| {
+            let start = sup.state.tool_profile.clone();
+            let mut target = ReTarget {
+                path: "C:\\Games\\demo\\GameAssembly.dll".into(),
+                kind: "pe".into(),
+                ..plain_target("demo", "a1")
+            };
+            sup.memory
+                .re_upsert_target_linked(&target, Some("run-1"))
+                .unwrap();
+            for _ in 0..3 {
+                sup.follow_target().unwrap();
+                assert_eq!(engine_of(sup), engine);
+                assert_eq!(sup.state.tool_profile, start);
+            }
+            let notes = sup.pending_notes.join("\n");
+            assert!(!notes.contains("Tool profile update"), "{notes}");
+            // The same file found to be managed does say something about the engine.
+            target.kind = "dotnet_assembly".into();
+            sup.memory
+                .re_upsert_target_linked(&target, Some("run-1"))
+                .unwrap();
+            sup.follow_target().unwrap();
+            assert_eq!(engine_of(sup), "unknown");
+        });
+    }
 }
 
 /// A run whose goal may declare an engine, on a workbench that keeps its session in `wb`.
@@ -782,12 +899,6 @@ fn discovered_evidence_replaces_a_declared_engine_once() {
             "unknown",
             "dotnet",
         ),
-        (
-            "a native target",
-            Box::new(|s| target_kind(s, "pe")),
-            "unknown",
-            "native_pe",
-        ),
     ];
     for goal in ["engine: unity_il2cpp", "engine: unreal"] {
         for (name, find, engine, kind) in &found {
@@ -816,7 +927,15 @@ fn discovered_evidence_replaces_a_declared_engine_once() {
 #[test]
 fn a_declared_engine_is_not_carried_to_another_game_or_target() {
     // Another game, and another build of the same one.
-    for next in [plain_target("other", "b2"), plain_target("demo", "b2")] {
+    let native = ReTarget {
+        kind: "pe".into(),
+        ..plain_target("demo", "b2")
+    };
+    for next in [
+        plain_target("other", "b2"),
+        plain_target("demo", "b2"),
+        native,
+    ] {
         let mut h = Harness::new();
         hinted(&h, "engine: unreal").with(&mut h, |sup| {
             let first = plain_target("demo", "a1");

@@ -310,6 +310,7 @@ pub fn resume_run(
     }
     let mut sup = Supervisor::new(services, run_id, contract, settings, state, true);
     sup.update_active_target_since(game, target)?;
+    sup.prompt_for_kept_engine();
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
     sup.runtime_messages = replayed.runtime;
