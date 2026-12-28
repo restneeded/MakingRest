@@ -3,7 +3,7 @@
 use crate::model::{Class, EngineModel, EnumDef, Field, Method};
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Parses canonical `{ "engine", "classes": [...] }` JSON and the common alternate key
 /// spellings dumpers use (`Name`, `Offset`, `Type`, `Structs`, ...).
@@ -37,20 +37,16 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
         .or_else(|| value.get("Structs"));
     if let Some(Value::Array(items)) = list {
         for item in items {
-            if let Some(class) = class_from_value(item, None) {
-                model.classes.push(class);
+            match class_from_value(item, None, &mut model) {
+                Some(class) => model.classes.push(class),
+                None => model.discard("classes_without_name"),
             }
         }
     } else if let Some(Value::Object(map)) = list {
         for (name, item) in map {
-            let class = class_from_value(item, Some(name.as_str())).unwrap_or_else(|| Class {
-                name: name.clone(),
-                parent: None,
-                size: None,
-                fields: Vec::new(),
-                methods: Vec::new(),
-            });
-            model.classes.push(class);
+            // The name in the map is enough, so this is never none.
+            let class = class_from_value(item, Some(name), &mut model);
+            model.classes.extend(class);
         }
     }
     let enums = value
@@ -67,6 +63,7 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
             .unwrap_or("")
             .to_string();
         if name.is_empty() {
+            model.discard("enums_without_name");
             continue;
         }
         let mut values = Vec::new();
@@ -98,7 +95,10 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
         model.enums.push(EnumDef { name, values });
     }
     if let Some(interfaces) = value.get("interfaces") {
-        model.interfaces = serde_json::from_value(interfaces.clone()).unwrap_or_default();
+        match serde_json::from_value(interfaces.clone()) {
+            Ok(interfaces) => model.interfaces = interfaces,
+            Err(_) => model.discard("unreadable_interfaces"),
+        }
     }
     if model.classes.is_empty() && model.enums.is_empty() {
         return Err(TypedFailure::new(
@@ -110,7 +110,12 @@ pub fn parse_json(text: &str) -> WbResult<EngineModel> {
     Ok(model)
 }
 
-fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
+/// Counts in `model` what it leaves out of the class.
+fn class_from_value(
+    value: &Value,
+    map_name: Option<&str>,
+    model: &mut EngineModel,
+) -> Option<Class> {
     let name = value
         .get("name")
         .or_else(|| value.get("Name"))
@@ -136,14 +141,29 @@ fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
                 .or_else(|| f.get("Name"))
                 .and_then(Value::as_str)
             else {
+                model.discard("fields_without_name");
                 continue;
             };
             let offset = f
                 .get("offset")
                 .or_else(|| f.get("Offset"))
                 .or_else(|| f.get("offset_hex"))
-                .and_then(as_u64)
-                .unwrap_or(0);
+                .and_then(as_u64);
+            let static_address = present(f, "static_address").and_then(|address| {
+                let read = address_text(address);
+                if read.is_none() {
+                    model.discard("unreadable_static_addresses");
+                }
+                read
+            });
+            let static_path = present(f, "static_path").and_then(|path| {
+                let read = static_path(path);
+                if read.is_none() {
+                    model.discard("unreadable_static_paths");
+                }
+                read
+            });
+            let is_placed = offset.is_some() || static_address.is_some() || static_path.is_some();
             let ty = f
                 .get("ty")
                 .or_else(|| f.get("type"))
@@ -158,7 +178,7 @@ fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
                 .unwrap_or_else(|| type_size(&ty));
             fields.push(Field {
                 name: fname.to_string(),
-                offset,
+                offset: offset.unwrap_or(0),
                 ty,
                 size,
                 access: f
@@ -166,10 +186,8 @@ fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
                     .or_else(|| f.get("Access"))
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                static_address: f
-                    .get("static_address")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                static_address,
+                static_path,
                 is_static: ["static", "is_static", "IsStatic"]
                     .iter()
                     .find_map(|key| f.get(*key)?.as_bool())
@@ -185,6 +203,8 @@ fn class_from_value(value: &Value, map_name: Option<&str>) -> Option<Class> {
                     .to_ascii_lowercase()
                     .as_str()
                 {
+                    // Then 0 only stands for an offset that the dump does not have.
+                    _ if !is_placed => Confidence::Low,
                     "high" => Confidence::High,
                     "low" => Confidence::Low,
                     _ => Confidence::Medium,
@@ -218,6 +238,27 @@ fn method_from_value(value: &Value) -> Option<Method> {
             .and_then(as_u64),
         signature: text(["signature", "Signature"]).map(str::to_string),
     })
+}
+
+fn present<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|value| !value.is_null())
+}
+
+/// An address as text. A dump can also have it as a number.
+fn address_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        _ => value.as_u64().map(|address| format!("0x{address:x}")),
+    }
+}
+
+/// `{"base_rva": "0x5000", "offsets": ["0xb8", "0x8"]}`, with the numbers written like that.
+fn static_path(value: &Value) -> Option<Value> {
+    let hex = |value: &Value| as_u64(value).map(|number| format!("0x{number:x}"));
+    let base = hex(value.get("base_rva")?)?;
+    let offsets = value.get("offsets")?.as_array()?;
+    let offsets = offsets.iter().map(hex).collect::<Option<Vec<_>>>()?;
+    Some(json!({ "base_rva": base, "offsets": offsets }))
 }
 
 fn as_u64(v: &Value) -> Option<u64> {
@@ -342,8 +383,7 @@ pub fn parse_text(text: &str) -> WbResult<EngineModel> {
             let mut parts = rhs.split_whitespace();
             let offset = parts
                 .next()
-                .and_then(|o| as_u64(&Value::String(o.to_string())))
-                .unwrap_or(0);
+                .and_then(|o| as_u64(&Value::String(o.to_string())));
             let ty = parts.next().unwrap_or("bytes").to_string();
             let size = type_size(&ty);
             let entry = model.classes.iter_mut().find(|c| c.name == class).or({
@@ -365,15 +405,21 @@ pub fn parse_text(text: &str) -> WbResult<EngineModel> {
             };
             target.fields.push(Field {
                 name: field.trim().to_string(),
-                offset,
+                offset: offset.unwrap_or(0),
                 ty,
                 size,
                 access: None,
                 static_address: None,
+                static_path: None,
                 is_static: false,
                 bit: None,
-                confidence: Confidence::Medium,
+                confidence: match offset {
+                    Some(_) => Confidence::Medium,
+                    None => Confidence::Low,
+                },
             });
+        } else {
+            model.discard("unreadable_lines");
         }
     }
     if let Some(class) = current.take() {

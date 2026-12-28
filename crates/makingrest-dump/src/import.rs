@@ -8,7 +8,9 @@ use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Confidence, EngineFamily, FactStatus, Source, TypedFailure, WbResult};
+use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// Imports a dump file, choosing an adapter from the name and content. A managed assembly
@@ -39,7 +41,28 @@ pub fn import_text(text: &str) -> WbResult<EngineModel> {
     adapters::generic::parse_text(text)
 }
 
-/// Writes every class/field as a `field` fact with `Source::StaticTool` provenance.
+/// What `apply_to_db` did with a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Applied {
+    /// How many facts of each kind were written.
+    pub fields: usize,
+    pub classes: usize,
+    pub enums: usize,
+    /// How many things the dump has that no current fact says, by what they are.
+    pub discarded: BTreeMap<String, usize>,
+    /// Fields stored as inferred, since the dump does not settle their offset.
+    pub inferred_offsets: usize,
+    /// Static fields stored without an address or a path to them.
+    pub unlocated_statics: usize,
+}
+
+impl Applied {
+    pub fn total(&self) -> usize {
+        self.fields + self.classes + self.enums
+    }
+}
+
+/// Writes each field, and what is known about classes and enums, as facts of the dump.
 /// A conflicting inferred layout does not replace a confirmed layout in the current view;
 /// both revisions remain visible through `explain`.
 pub fn apply_to_db(
@@ -47,7 +70,11 @@ pub fn apply_to_db(
     binary_id: &str,
     model: &EngineModel,
     run_id: Option<&str>,
-) -> WbResult<usize> {
+) -> WbResult<Applied> {
+    let mut applied = Applied {
+        discarded: model.discarded.clone(),
+        ..Applied::default()
+    };
     let (tool, version) = split_source(&model.source);
     let source = || {
         let source = Source::new(tool.clone(), version.clone(), Provenance::Reflection);
@@ -78,9 +105,11 @@ pub fn apply_to_db(
             evidence: Some(format!("dump:{}", model.engine.as_str())),
             carried_from: None,
         })?;
+        applied.classes += 1;
     }
     let mut notes = il2cpp::FieldNotes::new(model);
-    let mut count = 0usize;
+    let mut keys = HashSet::new();
+    let mut replaced = 0;
     for class in &model.classes {
         for (order, field) in class.fields.iter().enumerate() {
             let mut value = json!({
@@ -94,8 +123,20 @@ pub fn apply_to_db(
                 "class": class.name,
                 "field": field.name,
             });
+            if let Some(path) = &field.static_path {
+                value["static_path"] = path.clone();
+            }
             if let Some(notes) = &mut notes {
                 notes.add(&class.name, order, &mut value);
+            }
+            if field.is_static
+                && value["static_address"].is_null()
+                && value.get("static_path").is_none()
+            {
+                applied.unlocated_statics += 1;
+            }
+            if matches!(field.confidence, Confidence::Low) {
+                applied.inferred_offsets += 1;
             }
             let write = FactWrite {
                 binary_id: binary_id.to_string(),
@@ -117,15 +158,20 @@ pub fn apply_to_db(
                 carried_from: None,
             };
             db.record_fact(&write)?;
-            count += 1;
+            applied.fields += 1;
+            // Only the last of several fields with one name is current.
+            if !keys.insert((&class.name, &field.name)) {
+                replaced += 1;
+            }
         }
     }
-    if model.engine == EngineFamily::Unreal {
-        let mut source = Source::new(tool, version, Provenance::Reflection);
-        if let Some(run) = run_id {
-            source = source.with_run(run);
-        }
-        for (kind, key, value) in unreal_types(model) {
+    // The classes of an IL2CPP dump are stored above.
+    if model.il2cpp.is_none() {
+        for (kind, key, value) in types(model) {
+            match kind {
+                "class" => applied.classes += 1,
+                _ => applied.enums += 1,
+            }
             db.record_fact(&FactWrite {
                 binary_id: binary_id.to_string(),
                 kind: kind.into(),
@@ -133,21 +179,40 @@ pub fn apply_to_db(
                 value,
                 status: FactStatus::Observed,
                 confidence: Confidence::Medium,
-                source: source.clone(),
-                evidence: Some("dump:unreal".into()),
+                source: source(),
+                evidence: Some(format!("dump:{}", model.engine.as_str())),
                 carried_from: None,
             })?;
         }
     }
-    Ok(count)
+    let interfaces = model.interfaces.values().map(Vec::len).sum();
+    let enums = model.enums.len() - applied.enums;
+    for (what, count) in [
+        ("replaced_fields", replaced),
+        ("interfaces", interfaces),
+        ("enums", enums),
+    ] {
+        if count > 0 {
+            applied.discarded.insert(what.into(), count);
+        }
+    }
+    Ok(applied)
 }
 
 /// What to store about classes and enums besides fields: what a class derives from and can
 /// do, and the names of values.
-fn unreal_types(model: &EngineModel) -> Vec<(&'static str, String, Value)> {
+fn types(model: &EngineModel) -> Vec<(&'static str, String, Value)> {
     let parents = Parents::new(model);
     let mut out = Vec::new();
     for class in &model.classes {
+        // With nothing to say, it would only hide what another dump said.
+        if model.engine != EngineFamily::Unreal
+            && class.parent.is_none()
+            && class.size.is_none()
+            && class.methods.is_empty()
+        {
+            continue;
+        }
         // The name in the model, so that a reader finds the fields of that class.
         let parent = parents.parent(class).map(|parent| &parent.name);
         let value = json!({

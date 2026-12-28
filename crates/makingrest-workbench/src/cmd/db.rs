@@ -344,7 +344,8 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
                     }
                     dump_diff = Some(json!(diff));
                 }
-                dump_facts = makingrest_dump::apply_to_db(&mut db, &to_id, &new_model, None)?;
+                dump_facts =
+                    makingrest_dump::apply_to_db(&mut db, &to_id, &new_model, None)?.total();
                 let mut new_model = new_model;
                 new_model.binary_id = Some(to_id.clone());
                 db.upsert_binary(&makingrest_bindb::BinaryRow {

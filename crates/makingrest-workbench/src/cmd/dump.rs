@@ -3,7 +3,7 @@
 use crate::common;
 use clap::Subcommand;
 use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
-use makingrest_dump::EngineModel;
+use makingrest_dump::{Applied, EngineModel};
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
 use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
@@ -108,7 +108,8 @@ fn import(
         "class_count": model.class_count(),
         "field_count": model.field_count(),
         "enum_count": model.enums.len(),
-        "facts_written": facts,
+        "facts_written": facts.total(),
+        "import": facts,
     });
     if model.il2cpp.is_some() {
         let path = binary_path(binary, session.as_ref(), &binary_id);
@@ -169,7 +170,8 @@ fn import_batch(batch: &Path, binary: Option<&str>, engine: Option<&str>) -> WbR
             "class_count": model.class_count(),
             "field_count": model.field_count(),
             "enum_count": model.enums.len(),
-            "facts_written": count,
+            "facts_written": count.total(),
+            "import": count,
         });
         if model.il2cpp.is_some() {
             result["pseudocode_metadata"] = save_il2cpp_metadata(model, path.as_deref())?;
@@ -180,7 +182,7 @@ fn import_batch(batch: &Path, binary: Option<&str>, engine: Option<&str>) -> WbR
         "ok": true,
         "binary_id": binary_id,
         "count": results.len(),
-        "facts_written": counts.iter().sum::<usize>(),
+        "facts_written": counts.iter().map(Applied::total).sum::<usize>(),
         "results": results,
     }))?;
     Ok(ExitCode::SUCCESS)
@@ -263,9 +265,9 @@ fn engine_write(model: &EngineModel, binary_id: &str, file: &Path) -> Option<Fac
     })
 }
 
-/// What `apply_to_db` writes for a model, in its order, and the count it returns. It only
+/// What `apply_to_db` writes for a model, in its order, and what it returns. It only
 /// writes to a DB, one transaction for each fact, so it gets an empty one in memory.
-fn model_writes(model: &EngineModel, binary_id: &str) -> WbResult<(Vec<FactWrite>, usize)> {
+fn model_writes(model: &EngineModel, binary_id: &str) -> WbResult<(Vec<FactWrite>, Applied)> {
     fn failed(e: impl std::fmt::Display) -> TypedFailure {
         TypedFailure::new(
             "DbError",
@@ -594,7 +596,8 @@ fn run_target(
         "source": model.source,
         "output": out,
         "binary_id": binary_id,
-        "facts_written": facts,
+        "facts_written": facts.total(),
+        "import": facts,
         "zircon": zircon.path,
     }))?;
     Ok(ExitCode::SUCCESS)

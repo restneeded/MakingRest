@@ -900,7 +900,7 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
         .join("zircon-mini.json");
     let imported = env.ok_json(&["dump", "import", "--file", dump_file.to_str().unwrap()]);
     assert_eq!(imported["engine"], "unreal");
-    assert_eq!(imported["facts_written"], 8);
+    assert_eq!(imported["import"]["fields"], 8);
     let shown = env.ok_json(&["dump", "show"]);
     assert!(shown["count"].as_u64().unwrap() >= 8);
 

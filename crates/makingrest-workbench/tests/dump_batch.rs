@@ -226,6 +226,7 @@ fn a_batch_stores_what_the_same_single_imports_store() {
             "field_count",
             "enum_count",
             "facts_written",
+            "import",
         ] {
             assert_eq!(result[key], single[key], "{key} of {}", file.display());
         }
@@ -245,9 +246,14 @@ fn a_batch_reports_each_file_and_takes_a_byte_order_mark() {
     let (exit, value) = env.batch(&format!("\u{feff}{}", json!([one, two])));
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["count"], 2);
-    assert_eq!(value["facts_written"], 3);
-    assert_eq!(value["results"][0]["facts_written"], 2);
-    assert_eq!(value["results"][1]["facts_written"], 1);
+    assert_eq!(value["facts_written"], 5);
+    assert_eq!(value["results"][0]["facts_written"], 3);
+    assert_eq!(value["results"][1]["facts_written"], 2);
+    assert_eq!(
+        value["results"][1]["import"],
+        json!({"fields": 1, "classes": 1, "enums": 0, "discarded": {},
+               "inferred_offsets": 0, "unlocated_statics": 0})
+    );
     assert_eq!(value["results"][1]["engine"], "unknown");
 
     // An engine that is given is that of every dump.
@@ -337,6 +343,7 @@ fn a_single_import_keeps_its_output_and_the_forms_do_not_mix() {
             "enum_count",
             "facts_written",
             "field_count",
+            "import",
             "ok",
             "source",
         ]

@@ -95,7 +95,7 @@ fn dump_import_stores_fields_with_source_and_a_confirmed_layout_wins() {
     .unwrap();
     let model = import_json(&text).unwrap();
     let count = apply_to_db(&mut db, &binary, &model, Some("run-1")).unwrap();
-    assert_eq!(count, 8);
+    assert_eq!(count.fields, 8);
     let fact = db
         .find_fact(&binary, "field", "Player::health")
         .unwrap()
@@ -634,7 +634,7 @@ fn an_il2cpp_dump_keeps_structs_generics_and_nested_types() {
     let written = apply_to_db(&mut db, &binary, &model, None).unwrap();
     assert_eq!(
         db.facts_of_kind(&binary, "field").unwrap().len(),
-        written,
+        written.fields,
         "no two fields share a key"
     );
 }

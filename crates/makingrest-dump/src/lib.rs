@@ -8,6 +8,7 @@ pub mod model;
 pub mod unreal_metadata;
 
 pub use import::{
-    apply_to_db, import_file, import_json, import_text, number_type, split_type, value_type,
+    Applied, apply_to_db, import_file, import_json, import_text, number_type, split_type,
+    value_type,
 };
 pub use model::{Class, EngineModel, EnumDef, Field, Method, Parents, simple_name};

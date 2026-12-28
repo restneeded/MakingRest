@@ -239,7 +239,7 @@ fn stored_facts_keep_guesses_inferred_and_lay_out_the_same() {
     let binary = "a".repeat(64);
     let written = apply_to_db(&mut db, &binary, &model, None).unwrap();
     let fields = db.facts_of_kind(&binary, "field").unwrap();
-    assert_eq!(fields.len(), written, "no two fields share a key");
+    assert_eq!(fields.len(), written.fields, "no two fields share a key");
     let fact = |key: &str| fields.iter().find(|f| f.key == key).unwrap();
 
     let known = fact("Player::state");

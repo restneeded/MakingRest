@@ -72,6 +72,7 @@ struct Reader {
     /// The RVA written above the next method. The inner one is none for a method without
     /// code of its own.
     rva: Option<Option<u64>>,
+    thread_statics: usize,
 }
 
 pub fn parse_with(text: &str, header: Option<&str>, script: Option<&str>) -> WbResult<EngineModel> {
@@ -89,6 +90,10 @@ pub fn parse_with(text: &str, header: Option<&str>, script: Option<&str>) -> WbR
     }
     let header = header.map(read_header).unwrap_or_default();
     let mut model = EngineModel::new(EngineFamily::UnityIl2Cpp, "il2cppdumper@6.7.46");
+    if reader.thread_statics > 0 {
+        let discarded = &mut model.discarded;
+        discarded.insert("thread_static_fields".into(), reader.thread_statics);
+    }
     let mut bases = HashMap::new();
     build(&mut model, reader, &mut bases);
     mark_unknown(&mut model);
@@ -162,7 +167,11 @@ fn read(text: &str) -> Reader {
             {
                 ty.values.push(value);
             } else if let Some(field) = field_from_line(decl, comment) {
-                ty.fields.push(field);
+                if field.is_static && field.offset == THREAD_STATIC {
+                    out.thread_statics += 1;
+                } else {
+                    ty.fields.push(field);
+                }
             } else if let Some(method) = names::method(head.trim_end_matches(';')) {
                 let name = method.name.to_string();
                 ty.methods.push(Method {
@@ -254,9 +263,6 @@ fn field_from_line(code: &str, comment: &str) -> Option<Field> {
     let (modifiers, rest) = names::split_modifiers(decl);
     let (ty, name) = names::typed_name(rest).unwrap_or(("bytes", rest));
     let is_static = modifiers.contains(&"static");
-    if is_static && offset == THREAD_STATIC {
-        return None;
-    }
     let ty = ty.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(Field {
         name: name.trim_start_matches('*').to_string(),
@@ -268,6 +274,7 @@ fn field_from_line(code: &str, comment: &str) -> Option<Field> {
             .find(|p| matches!(**p, "public" | "private" | "protected" | "internal"))
             .map(|s| s.to_string()),
         static_address: None,
+        static_path: None,
         is_static,
         bit: None,
         confidence: Confidence::Medium,

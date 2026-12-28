@@ -22,6 +22,9 @@ pub struct EngineModel {
     /// What only an IL2CPP dump says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub il2cpp: Option<crate::il2cpp::Metadata>,
+    /// How many things the adapter found in the dump and could not keep, by what they are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub discarded: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,10 @@ pub struct Field {
     pub access: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_address: Option<String>,
+    /// The way to a static field: `base_rva` in the module, then the offset to add after each
+    /// pointer that is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_path: Option<Value>,
     /// The offset is into the class's static storage, not into an instance.
     #[serde(default, rename = "static", skip_serializing_if = "std::ops::Not::not")]
     pub is_static: bool,
@@ -85,7 +92,12 @@ impl EngineModel {
             enums: Vec::new(),
             interfaces: BTreeMap::new(),
             il2cpp: None,
+            discarded: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn discard(&mut self, what: &str) {
+        *self.discarded.entry(what.to_string()).or_default() += 1;
     }
 
     /// The class with this name. The last part of a nested or namespaced name also finds it

@@ -108,7 +108,7 @@ fn assembly_statics_constants_and_unknown_offsets_do_not_pass_for_instance_field
     let binary = "a".repeat(64);
     let written = apply_to_db(&mut db, &binary, &model, None).unwrap();
     let facts = db.facts_of_kind(&binary, "field").unwrap();
-    assert_eq!(facts.len(), written, "no two fields share a key");
+    assert_eq!(facts.len(), written.fields, "no two fields share a key");
     let fact = |key: &str| facts.iter().find(|f| f.key == key).unwrap();
     assert_eq!(fact("Player::alive").status, FactStatus::Observed);
     assert_eq!(fact("Entity::Alive").value["static"], true);

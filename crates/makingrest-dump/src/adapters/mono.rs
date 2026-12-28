@@ -85,6 +85,7 @@ pub fn parse_assembly(path: &Path) -> WbResult<EngineModel> {
                     size: field.size.unwrap_or(0).into(),
                     access: Some(field.access.to_string()),
                     static_address: None,
+                    static_path: None,
                     is_static: field.is_static,
                     bit: None,
                     // No offset can be known after a field of an open type parameter.
@@ -373,6 +374,7 @@ fn field_from_decl(decl: &str, previous: Option<&Field>) -> Option<Field> {
         size,
         access,
         static_address: None,
+        static_path: None,
         is_static,
         bit: None,
         confidence: Confidence::Low,

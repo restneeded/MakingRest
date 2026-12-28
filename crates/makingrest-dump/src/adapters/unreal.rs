@@ -379,6 +379,7 @@ fn field_from_line(code: &str, comment: &str) -> Option<Field> {
         size: size_comment(rest).unwrap_or(if array.is_empty() { element } else { 0 }),
         access: None,
         static_address: None,
+        static_path: None,
         is_static: false,
         bit,
         confidence: Confidence::Medium,
