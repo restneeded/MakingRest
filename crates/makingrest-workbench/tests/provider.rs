@@ -485,6 +485,139 @@ fn a_probe_needs_the_process_the_session_recorded() {
     assert_eq!(env.requests(), "");
 }
 
+impl Env {
+    #[track_caller]
+    fn select(&self, provider: &str) -> Value {
+        let (exit, value) = self.wb(&["backend", "select", provider]);
+        assert_eq!(exit, 0, "{value}");
+        assert_only_envelopes(&value);
+        value
+    }
+
+    #[track_caller]
+    fn start(&self) -> Value {
+        let (exit, value) = self.wb(&["backend", "start"]);
+        assert_eq!(exit, 0, "{value}");
+        assert_only_envelopes(&value);
+        value
+    }
+
+    #[track_caller]
+    fn start_fails(&self, code: &str) -> Value {
+        let (exit, value) = self.wb(&["backend", "start"]);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        value["attempts"].clone()
+    }
+}
+
+#[test]
+fn selecting_a_provider_starts_nothing_and_claims_nothing() {
+    let mut env = Env::with_bridge("image");
+    let (exit, value) = env.wb(&["backend", "select", BRIDGE]);
+    assert_eq!((exit, &value["code"]), (1, &json!("SessionMissing")));
+
+    env.init_session();
+    env.use_image(7);
+    let value = env.select("bridge");
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["status"], "unprobed");
+    assert_eq!(env.requests(), "");
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["last_attempt"], Value::Null);
+    assert_eq!(value["providers"][1]["status"], "unprobed");
+
+    // A choice is saved even when it cannot work yet.
+    env.select("process");
+    env.bridge = None;
+    assert_eq!(env.select(BRIDGE)["status"], "not_configured");
+    assert_eq!(env.status()["selected"], BRIDGE);
+
+    // DMA is a mode, so it cannot be chosen here.
+    let (exit, value) = env.wb(&["backend", "select", "dma"]);
+    assert_eq!(exit, 2, "{value}");
+    assert_error(&value);
+    assert_eq!(env.status()["selected"], BRIDGE);
+}
+
+#[test]
+fn starting_the_selected_bridge_makes_it_ready_once_known_bytes_match() {
+    let env = Env::with_bridge("image");
+    env.init_session();
+    env.use_image(7);
+    env.select(BRIDGE);
+    let value = env.start();
+    assert_eq!(value["provider"], BRIDGE);
+    assert_eq!(value["ready"], true);
+    assert_eq!(value["status"], "validated");
+    assert_eq!(value["known_bytes"]["address"], "0x1040");
+    assert!(!env.requests().contains("write"));
+
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["providers"][1]["status"], "validated");
+    assert_eq!(value["last_attempt"], attempt(BRIDGE, "read", "succeeded"));
+}
+
+#[test]
+fn starting_without_a_selection_uses_the_process_and_selects_nothing() {
+    let env = Env::with_bridge("image");
+    env.init_session();
+    let value = env.start();
+    assert_eq!(value["provider"], "process");
+    assert_eq!(value["ready"], true);
+    assert_eq!(value["selected"], Value::Null);
+    assert_eq!(env.status()["selected"], Value::Null);
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn a_failed_start_keeps_the_selection_and_the_failure_and_never_uses_the_process() {
+    for (mode, stamp, code, stage) in [
+        ("refuse", 7, "BridgeFailed", "handshake"),
+        ("service-only", 7, "ReadFailed", "read"),
+        ("image", 8, "KnownBytesMismatch", "read"),
+    ] {
+        let env = Env::with_bridge(mode);
+        env.init_session();
+        env.use_image(stamp);
+        env.select(BRIDGE);
+        let attempts = env.start_fails(code);
+        let attempts = attempts.as_array().unwrap();
+        assert!(attempts.iter().all(|a| a["provider"] == BRIDGE), "{mode}");
+        let last = attempts.last().unwrap();
+        assert_eq!(last, &attempt(BRIDGE, stage, "failed"), "{mode}");
+
+        let value = env.status();
+        assert_eq!(value["selected"], BRIDGE);
+        assert_eq!(&value["last_attempt"], last);
+        assert_eq!(value["providers"][0]["status"], "unprobed");
+        assert_eq!(value["providers"][1]["status"], "failed");
+        assert_eq!(value["providers"][1]["failure"]["code"], code);
+
+        // The marker is in this process, which a fallback could read.
+        let (exit, value) = env.read(&marker(), "auto");
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+    }
+}
+
+#[test]
+fn a_start_without_known_bytes_is_not_ready() {
+    let env = Env::with_bridge("no-lists");
+    env.init_session();
+    env.use_image(7);
+    env.select(BRIDGE);
+    let attempts = env.start_fails("Unsupported");
+    let last = attempts.as_array().unwrap().last().unwrap();
+    assert_eq!(last, &attempt(BRIDGE, "handshake", "succeeded"));
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["providers"][1]["status"], "unprobed");
+}
+
 #[test]
 fn dma_is_reported_apart_from_the_local_providers() {
     let env = Env::new();

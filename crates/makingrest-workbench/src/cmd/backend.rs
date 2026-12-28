@@ -1,4 +1,4 @@
-//! `makingrest-wb backend status|probe`
+//! `makingrest-wb backend status|probe|select|start`
 
 use crate::common;
 use crate::envelope::ErrorEnvelope;
@@ -33,6 +33,20 @@ pub enum BackendCmd {
         #[arg(long, value_enum)]
         provider: Option<ProviderArg>,
     },
+    /// Choose the local memory provider for the session's process.
+    ///
+    /// Only saves the choice: it opens nothing and does not check that the provider works.
+    /// Run `backend start` next.
+    Select {
+        #[arg(value_enum)]
+        provider: ProviderArg,
+    },
+    /// Open the selected provider, or process when none is, and check that it works.
+    ///
+    /// Makes the same check as `probe`, but fails unless the known bytes were read. A failure
+    /// is recorded and the selection stays. The bridge is started with the configured command
+    /// only and ends with this one; each later memory command starts it again.
+    Start,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -56,6 +70,8 @@ pub fn run(cmd: BackendCmd) -> WbResult<ExitCode> {
     match cmd {
         BackendCmd::Status => status(),
         BackendCmd::Probe { provider } => probe(provider.map(Into::into)),
+        BackendCmd::Select { provider } => select(provider.into()),
+        BackendCmd::Start => start(),
     }
 }
 
@@ -122,37 +138,74 @@ fn dma_report(session: &WorkbenchSession) -> Value {
 
 fn probe(provider: Option<ProviderId>) -> WbResult<ExitCode> {
     let session = common::require_session()?;
-    let pid = common::resolve_pid(None, true)?;
     let provider = provider.or(session.selected_provider()).unwrap_or_default();
+    let checked = check_and_record(&session, provider)?;
+    common::print_json(&checked_report(&session, provider, checked))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn select(provider: ProviderId) -> WbResult<ExitCode> {
+    let mut session = common::require_session()?;
+    session.select_provider(provider)?;
+    common::save_session(&mut session)?;
+    let mut report = provider_report(&session, provider);
+    report["ok"] = json!(true);
+    report["selected"] = json!(session.selected_provider());
+    report["next"] = json!("makingrest-wb backend start");
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn start() -> WbResult<ExitCode> {
+    let session = common::require_session()?;
+    let provider = session.selected_provider().unwrap_or_default();
+    let checked = check_and_record(&session, provider)?;
+    // Opening alone does not make a provider ready.
+    if let Err(e) = checked.known {
+        return Err(e.with_attempts(checked.attempts));
+    }
+    let ready = checked.status.is_available();
+    let mut report = checked_report(&session, provider, checked);
+    report["ready"] = json!(ready);
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Checks the provider against the session's process and saves the last attempt. Fails when
+/// the provider did; without known bytes the reason is in `known`.
+fn check_and_record(session: &WorkbenchSession, provider: ProviderId) -> WbResult<Checked> {
+    let pid = common::resolve_pid(None, true)?;
     let checked = check(provider, pid, session.binary.as_ref());
     let last = checked.attempts.last().cloned();
     if let Some(last) = &last {
-        record(&session, last.clone())?;
+        record(session, last.clone())?;
     }
-    if let Some(error) = last.and_then(|a| a.error) {
-        return Err(error.with_attempts(checked.attempts));
+    match last.and_then(|a| a.error) {
+        Some(error) => Err(error.with_attempts(checked.attempts)),
+        None => Ok(checked),
     }
+}
 
+fn checked_report(session: &WorkbenchSession, provider: ProviderId, checked: Checked) -> Value {
     let mut report = json!({
         "ok": true,
         "provider": provider,
         "status": checked.status,
         "selected": session.selected_provider(),
         "attempts": checked.attempts,
-        "dma": dma_report(&session),
+        "dma": dma_report(session),
     });
     match checked.known {
         Ok(known) => {
             report["known_bytes"] = json!({
                 "address": format!("0x{:x}", known.address),
                 "len": known.bytes.len(),
-                "source": session.binary.map(|b| b.path),
+                "source": session.binary.as_ref().map(|b| &b.path),
             });
         }
         Err(e) => report["failure"] = json!(ErrorEnvelope::from(e)),
     }
-    common::print_json(&report)?;
-    Ok(ExitCode::SUCCESS)
+    report
 }
 
 /// Saves the attempt unless the session moved to another target during the probe. Loads the
