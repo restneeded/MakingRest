@@ -3215,6 +3215,40 @@ fn a_planner_can_probe_the_workbench_but_delegates_changes() {
 }
 
 #[test]
+fn provider_guidance_matches_what_each_role_may_run() {
+    use makingrest_wbcore::{Mode, ProfileInputs, resolve};
+    let mut h = Harness::new();
+    let dir = h.dir.path().to_path_buf();
+    for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+        let profile = resolve(&ProfileInputs {
+            mode,
+            ..ProfileInputs::default()
+        });
+        for planner in [false, true] {
+            let mut setup = Setup::new(&dir);
+            setup.planner = planner;
+            setup.settings.workbench = Some(workbench_with(Some(profile.clone())));
+            let system = setup.with(&mut h, |sup| sup.system.text());
+            let guided = system.contains("a planner runs only these and delegates");
+            assert_eq!(guided, mode == Mode::External, "{mode}: {system}");
+            for (command, planner_runs) in [
+                ("backend status", true),
+                ("backend probe", true),
+                ("backend select", false),
+                ("backend start", false),
+            ] {
+                assert_eq!(system.contains(command), guided, "{mode}: {command}");
+                assert_eq!(
+                    planner_workbench_read_only(&json!({"command": command})),
+                    planner_runs,
+                    "{command}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn planners_and_executors_share_read_only_game_files() {
     let game = tempfile::tempdir().unwrap();
     let client = game.path().join("bin/client.dll");

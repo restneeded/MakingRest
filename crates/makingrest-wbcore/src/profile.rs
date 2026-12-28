@@ -711,6 +711,20 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
     }
 }
 
+/// How an external run finds and sets up its local memory provider. Planners and executors
+/// read the same text, so it says which commands are whose.
+const PROVIDER_WORKFLOW: &str = "- Memory providers: `backend status` shows saved state and `backend probe` tests a read; a planner runs only these and delegates `backend select` (saves a choice, proves nothing) and `backend start` (opens and tests it) to an executor. A failed provider is reported, never silently replaced. `configured_bridge` exists only if the user configured it; never assume a driver. Use a configured provider that works before suggesting DMA, whatever the anti-cheat. If none works, say so and continue static work.\n";
+
+/// The helper families to name in guidance. The workbench tool adds `backend` in external
+/// mode, also for profiles stored before it existed, so the guidance does too.
+fn offered_families(profile: &ToolProfile) -> Vec<&str> {
+    let mut families: Vec<&str> = profile.helper_commands.iter().map(String::as_str).collect();
+    if profile.mode == Mode::External && !families.contains(&"backend") {
+        families.push("backend");
+    }
+    families
+}
+
 /// A short deterministic note injected when auto-detection or a game profile changes the
 /// tool profile mid-run. Kept under 160 tokens so it fits the pending-note budget.
 pub fn update_note(profile: &ToolProfile) -> String {
@@ -749,7 +763,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
         profile.anti_cheat,
         profile.target_kind.as_str(),
         recipe,
-        profile.helper_commands.join(", "),
+        offered_families(profile).join(", "),
         extra
     );
     if note.len() > 620 {
@@ -769,10 +783,13 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never look for tools on PATH). Its commands are listed here and in its schema; no `makingrest-wb --help` detour is needed.\n");
     text.push_str("- Do not use web_search or web_fetch for MakingRest itself, its CLI, or current offsets. Use the local game binaries and saved knowledge first; external offset databases are only a fallback when local discovery fails.\n");
     text.push_str("- Helper commands for this profile: ");
-    text.push_str(&profile.helper_commands.join(", "));
+    text.push_str(&offered_families(profile).join(", "));
     text.push_str(".\n- ");
     text.push_str(profile.mode.guidance());
     text.push('\n');
+    if profile.mode == Mode::External {
+        text.push_str(PROVIDER_WORKFLOW);
+    }
     for note in &profile.notes {
         text.push_str("- ");
         text.push_str(note);
@@ -885,6 +902,48 @@ mod tests {
             assert!(dma.capabilities.contains(&capability), "{capability:?}");
         }
         assert!(!prompt_block(&dma).contains("local memory provider"));
+    }
+
+    #[test]
+    fn only_external_guidance_describes_the_provider_workflow() {
+        for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+            for engine in [None, Some(EngineFamily::UnityIl2Cpp)] {
+                let p = resolve(&inputs(mode, engine));
+                let (text, note) = (prompt_block(&p), update_note(&p));
+                let mut families = p.helper_commands.join(", ");
+                if mode == Mode::External {
+                    families.push_str(", backend");
+                    assert_eq!(text.matches(PROVIDER_WORKFLOW).count(), 1, "{text}");
+                } else {
+                    assert!(!text.contains("backend"), "{text}");
+                    assert!(!text.contains("configured_bridge"), "{text}");
+                    assert!(!note.contains("backend"), "{note}");
+                }
+                let listed = format!("Helper commands for this profile: {families}.\n");
+                assert!(text.contains(&listed), "{text}");
+                assert!(note.contains(&format!("Commands: {families}.")), "{note}");
+                // The rest of the guidance is still there.
+                assert!(text.contains(mode.guidance()), "{text}");
+                for kept in &p.notes {
+                    assert!(text.contains(kept), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_provider_workflow_promises_no_fallback_and_no_driver() {
+        for part in [
+            "a planner runs only these and delegates `backend select`",
+            "`backend start` (opens and tests it) to an executor",
+            "never silently replaced",
+            "`configured_bridge` exists only if the user configured it",
+            "never assume a driver",
+            "a configured provider that works before suggesting DMA",
+            "If none works, say so and continue static work",
+        ] {
+            assert!(PROVIDER_WORKFLOW.contains(part), "{part}");
+        }
     }
 
     #[test]
