@@ -107,6 +107,12 @@ impl<'a> Supervisor<'a> {
             let stages = delegate::visual_stages_of(&contract.goal).max(state.visual_follow_up);
             base_prompt.push_str(&stages_section(reader, stages));
         }
+        // An executor in a process of its own may have no planner to ask, so this goes by its
+        // mark, as its output limits do.
+        if settings.executor_of.is_some() {
+            base_prompt.push_str("\n\n");
+            base_prompt.push_str(delegate::EXECUTOR_CONCISE);
+        }
         // Last, so a change of executor during the run can add it or take it off again.
         if services
             .executor

@@ -6203,6 +6203,208 @@ fn as_executor() -> SupervisorSettings {
     s
 }
 
+/// A scripted model that takes automatic output limits, unless its config sets its own, and
+/// keeps the ones each request went out with.
+struct Limited {
+    inner: FakeModel,
+    configured: bool,
+    controls: AutomaticOutput,
+    sent: Vec<AutomaticOutput>,
+    raised: u32,
+    less: u32,
+}
+
+impl Limited {
+    fn new(steps: Value) -> Self {
+        Self {
+            inner: script(steps),
+            configured: false,
+            controls: AutomaticOutput::default(),
+            sent: vec![],
+            raised: 0,
+            less: 0,
+        }
+    }
+}
+
+impl ModelProvider for Limited {
+    fn name(&self) -> &str {
+        "limited:model"
+    }
+    fn complete(
+        &mut self,
+        request: &ModelRequest,
+    ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+        self.sent.push(if self.configured {
+            AutomaticOutput::default()
+        } else {
+            self.controls
+        });
+        self.inner.complete(request)
+    }
+    fn raise_output_limit(&mut self, _: &makingrest_models::ModelResponse) -> Option<u32> {
+        self.raised += 1;
+        None
+    }
+    fn think_less(&mut self, on: bool) -> bool {
+        self.less += u32::from(on);
+        false
+    }
+    fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+        self.controls = controls;
+        if self.configured {
+            AutomaticOutput::default()
+        } else {
+            controls
+        }
+    }
+}
+
+fn cut_off(text: &str) -> Value {
+    json!({"text": text, "finish_reason": "length"})
+}
+
+#[test]
+fn only_an_executors_requests_carry_the_output_profile() {
+    let profile = AutomaticOutput {
+        max_output_tokens: Some(16_000),
+        low_reasoning: true,
+    };
+    assert_eq!(EXECUTOR_OUTPUT, profile);
+    let mut h = Harness::new();
+    let mut planner = Limited::new(json!([
+        call(
+            "delegate",
+            json!({"task": "Create done.txt.", "checks": [file_exists_check()]})
+        ),
+        // The executor's question, asked in the middle of its run.
+        {"text": "Write yes."},
+        call("finish", json!({"summary": "done"})),
+        audit_passes(),
+    ]));
+    let mut executor = Limited::new(json!([
+        call("ask_planner", json!({"question": "What goes in done.txt?"})),
+        call("write_file", json!({"path": "done.txt", "content": "yes"})),
+        call("finish", json!({"summary": "wrote it"})),
+    ]));
+    let services = Services {
+        model: &mut planner,
+        tools: &h.tools,
+        ctx: &h.ctx,
+        log: &mut h.log,
+        tasks: &mut h.tasks,
+        memory: &mut h.memory,
+        desktop: None,
+        judge: None,
+        reflector: None,
+        stop: None,
+        executor: Some(&mut executor),
+        planner: None,
+        launcher: None,
+    };
+    let contract = GoalContract::new("create done.txt", 20, 600);
+    start_run(services, "run-1", contract, &[], settings()).unwrap();
+
+    assert_eq!(executor.sent, [EXECUTOR_OUTPUT; 3]);
+    assert!(planner.sent.len() >= 3, "{:?}", planner.sent);
+    assert!(
+        planner
+            .sent
+            .iter()
+            .all(|c| *c == AutomaticOutput::default())
+    );
+    assert_eq!(executor.controls, AutomaticOutput::default());
+    for request in executor.inner.requests() {
+        let system = request.messages[0].text();
+        assert_eq!(system.matches(delegate::EXECUTOR_CONCISE).count(), 1);
+    }
+    for request in planner.inner.requests() {
+        for message in &request.messages {
+            assert!(!message.text().contains(delegate::EXECUTOR_CONCISE));
+        }
+    }
+}
+
+#[test]
+fn a_run_that_works_alone_has_no_output_profile() {
+    let mut h = Harness::new();
+    let mut model = Limited::new(json!([call("finish", json!({"summary": "done"}))]));
+    h.start(&mut model, GoalContract::new("look", 5, 600), settings());
+    assert_eq!(model.sent, [AutomaticOutput::default()]);
+    assert!(!system_text(&model.inner, 0).contains(delegate::EXECUTOR_CONCISE));
+}
+
+#[test]
+fn an_executors_large_reply_is_completed_in_pieces_within_the_profile() {
+    let mut h = Harness::new();
+    let mut last = call("finish", json!({"summary": "wrote it"}));
+    last["text"] = json!(" the second part.");
+    let mut cut_write = call("write_file", json!({"path": "half.txt", "content": "cut"}));
+    cut_write["finish_reason"] = json!("length");
+    let mut model = Limited::new(json!([
+        // Cut off in a tool call, which is never run, then asked for in smaller pieces.
+        cut_write,
+        call("write_file", json!({"path": "part.txt", "content": "one"})),
+        cut_off("The first part,"),
+        last,
+    ]));
+    let report = h.start(
+        &mut model,
+        GoalContract::new("write", 10, 600),
+        as_executor(),
+    );
+    assert!(
+        matches!(report.outcome, Outcome::Finished { .. }),
+        "{report:?}"
+    );
+    assert!(!h.path("half.txt").exists());
+    assert!(h.path("part.txt").exists());
+    assert_eq!(report.steps, 2);
+    assert_eq!(
+        h.events(EventKind::ModelMessage)[1]["text"],
+        "The first part, the second part."
+    );
+    assert_eq!(model.sent, [EXECUTOR_OUTPUT; 4]);
+    assert_eq!((model.raised, model.less), (0, 0));
+}
+
+#[test]
+fn an_executor_that_keeps_being_cut_off_never_gets_more_room_or_thinking() {
+    let mut h = Harness::new();
+    let thinking = json!({"reasoning": "so first", "finish_reason": "length"});
+    let mut model = Limited::new(Value::Array(vec![thinking; 40]));
+    let report = h.start(
+        &mut model,
+        GoalContract::new("write", 10, 600),
+        as_executor(),
+    );
+    // It ends as a model that does nothing, not with an error about tokens.
+    assert!(
+        matches!(report.outcome, Outcome::ModelStopped { .. }),
+        "{report:?}"
+    );
+    assert!(model.sent.len() > 3, "{}", model.sent.len());
+    assert!(model.sent.iter().all(|c| *c == EXECUTOR_OUTPUT));
+    assert_eq!((model.raised, model.less), (0, 0));
+    assert_eq!(model.controls, AutomaticOutput::default());
+}
+
+#[test]
+fn an_executors_configured_limits_win_over_the_profile() {
+    let mut h = Harness::new();
+    let mut model = Limited::new(json!([
+        cut_off("Some text"),
+        call("finish", json!({"summary": "done"})),
+    ]));
+    model.configured = true;
+    h.start(&mut model, GoalContract::new("look", 5, 600), as_executor());
+    // The cut off reply is handled the way it is for any other run.
+    assert_eq!(model.sent, [AutomaticOutput::default(); 2]);
+    assert_eq!(model.raised, 1);
+    let errors = h.events(EventKind::ModelError);
+    assert_eq!(errors[0]["message"], "the reply hit the output token limit");
+}
+
 fn change_check(command: &str, reason: &str) -> Value {
     call(
         "update_check",

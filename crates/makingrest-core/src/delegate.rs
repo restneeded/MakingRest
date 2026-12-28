@@ -2049,6 +2049,10 @@ pub fn executor_prompt() -> String {
     )
 }
 
+/// What every executor is told about the length of its replies, whether or not it has a
+/// planner to ask.
+pub(crate) const EXECUTOR_CONCISE: &str = "## Keep replies short\nThink only as much as the next step needs, then make the call. Write at most a sentence or two beside your calls, and do not restate the task, the plan, or file contents you have read. Change files with small edits rather than whole rewrites, and write a large new file in several calls. Keep the evidence your report needs: short is about words, not about findings.";
+
 /// The tool an executor marks its own plan with.
 pub const MARK_TOOL: &str = "mark_step";
 

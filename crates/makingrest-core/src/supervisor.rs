@@ -56,7 +56,9 @@ mod types;
 mod unreported;
 mod verification;
 
-use crate::agent::{Budget, GoalImage, LENGTH_RECOVERY_EXHAUSTED, complete_with_retry};
+use crate::agent::{
+    Budget, GoalImage, LENGTH_RECOVERY_EXHAUSTED, complete_with_output, complete_with_retry,
+};
 use crate::delegate::{
     self, ASK_TOOL, DEFAULT_EXECUTOR_STEPS, DELEGATE_TOOL, Delegation, EXECUTOR_ONLY, ExecutorLog,
     PLAN_TOOL, PLANNER_QUESTIONS, PlanStep, Report, StepStatus,
@@ -106,7 +108,7 @@ use makingrest_memory::{
     Rendered, RunBudget, SqliteStore, run_cap, stance_for,
 };
 use makingrest_models::{
-    ContentPart, Message, ModelProvider, ModelRequest, Role, ToolCall, ToolSpec,
+    AutomaticOutput, ContentPart, Message, ModelProvider, ModelRequest, Role, ToolCall, ToolSpec,
 };
 use makingrest_perception::{DEFAULT_THRESHOLD, Frame, VisualCheck, VisualJudge, run_visual_check};
 use makingrest_tools::{ToolContext, Toolbox, resolve_in_workdir};
@@ -533,6 +535,14 @@ const PLANNER_SHELL: &str = "Run a command that only reads, to look at the proje
 /// The workbench tool as the planner is offered it.
 const PLANNER_WORKBENCH: &str = "Read workbench targets, local binaries, memory, and saved knowledge without changing the target or the project. Read-only commands are target probe, session show, db brief/find/explain/stats/stale, static inspect/disasm/xrefs/decompile/sig find, dump show, mem read/regions/modules/ptr/struct/scan/diff, mode show, payload path/verify/verify-all/list/pins, and `goal visual-status --binary <id> --feature overlay|chams|aim`, which says whether the binary's visual recipe is READY or which roles are missing or invalid. `--root driver` is refused, since it starts the driver service. Delegate session init, signature creation, builds, launches, memory writes, and every other change to an executor.";
 
+/// Limits on each reply of an executor working through its steps, where the config sets
+/// none: an ordinary step needs little thinking and far less room than this. A longer reply
+/// is continued in pieces, never with a larger limit.
+const EXECUTOR_OUTPUT: AutomaticOutput = AutomaticOutput {
+    max_output_tokens: Some(16_000),
+    low_reasoning: true,
+};
+
 /// Refused hands-on calls since the planner's last handoff before it is reminded, in
 /// full, of what it is for.
 const HANDS_ON_REMINDER: u32 = 2;
@@ -888,7 +898,14 @@ impl<'a> Supervisor<'a> {
             let mut draft = Draft::new(self.settings.run_dir.as_deref(), step)
                 .for_executor(self.settings.executor_of.as_ref().map(|e| e.number));
             let asked_at = self.log.len();
-            let response = complete_with_retry(
+            // Off again when the call returns, since an executor may share its provider with
+            // the planner it asks and with the audit of its work.
+            let output = if self.settings.executor_of.is_some() {
+                EXECUTOR_OUTPUT
+            } else {
+                AutomaticOutput::default()
+            };
+            let response = complete_with_output(
                 &mut *self.model,
                 &request,
                 &mut *self.log,
@@ -897,6 +914,7 @@ impl<'a> Supervisor<'a> {
                 budget,
                 &stop,
                 Some(&mut draft),
+                output,
             )?;
             drop(draft);
             let response = match response {
