@@ -6,6 +6,8 @@ use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::Serialize;
 
 const POINTER_SIZE: usize = 8;
+/// The most entries an entity list can be asked for.
+const MAX_ENTITIES: usize = 3000;
 
 /// The bytes a role had when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,11 +35,7 @@ pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<Eva
             ));
         }
     };
-    read_fixed(root, ready, hops, || match &ready.location {
-        Location::PointerPath { path } => resolve_pointer_path(root, path),
-        Location::Address { address } => resolve_address(root, address),
-        _ => unreachable!("other locations are refused above"),
-    })
+    read_fixed(root, ready, hops, || resolve_global(root, ready))
 }
 
 /// Reads exactly the bytes of a role that is at an offset in the entity at `entity_base`, or at
@@ -92,11 +90,129 @@ pub fn evaluate_entity_role(
     })
 }
 
-/// Reads the pointer to the next component. A null one stops the path.
-fn read_pointer(root: &dyn MemoryAccess, step: usize, address: u64) -> WbResult<u64> {
+/// Reads the distinct entity pointers of a null-terminated list, in order. The list is at the
+/// address in `entity_list_role` if its type is `ptr`, and at the role itself if it is `inline`.
+/// A list with more than `maximum` entries is an error, and is never cut short.
+pub fn evaluate_entity_list(
+    root: &dyn MemoryAccess,
+    entity_list_role: &ReadyRole,
+    stride_role: &ReadyRole,
+    maximum: usize,
+) -> WbResult<Vec<u64>> {
+    for (role, wanted) in [
+        (entity_list_role, "entity_list"),
+        (stride_role, "list_stride"),
+    ] {
+        if role.role != wanted {
+            return Err(TypedFailure::invalid_argument(
+                format!("role {} is not {wanted}", role.role),
+                "pass the entity_list role and then the list_stride role",
+            ));
+        }
+    }
+    if !(1..=MAX_ENTITIES).contains(&maximum) {
+        return Err(TypedFailure::invalid_argument(
+            format!("the maximum of {maximum} entities is not from 1 to {MAX_ENTITIES}"),
+            format!("pass a maximum from 1 to {MAX_ENTITIES}"),
+        ));
+    }
+    let stride = match &stride_role.location {
+        Location::Stride { stride: 0 } => {
+            return Err(TypedFailure::invalid_argument(
+                "the stride of the entity list is zero",
+                "give list_stride the distance between two entries",
+            ));
+        }
+        Location::Stride { stride } => *stride,
+        _ => {
+            return Err(unsupported_location(
+                stride_role,
+                "a stride",
+                "give list_stride the distance between two entries",
+            ));
+        }
+    };
+    let pointed = match entity_list_role.ty.as_deref() {
+        Some("ptr") => true,
+        Some("inline") => false,
+        ty => {
+            return Err(TypedFailure::unsupported(
+                format!("entity_list cannot have the type {}", ty.unwrap_or("none")),
+                "use ptr for a pointer to the list, or inline for the list itself",
+            ));
+        }
+    };
+    if !matches!(
+        entity_list_role.location,
+        Location::Address { .. } | Location::PointerPath { .. }
+    ) {
+        return Err(unsupported_location(
+            entity_list_role,
+            "at one address",
+            "evaluate only lists located by an address or a pointer path",
+        ));
+    }
+    check_limit(root, entity_list_role, POINTER_SIZE)?;
+    let address = resolve_global(root, entity_list_role)?;
+    let array_base = if pointed {
+        read_u64(root, address)?
+    } else {
+        address
+    };
+    let mut entities = Vec::new();
+    if array_base == 0 {
+        return Ok(entities);
+    }
+    // The entry after the last allowed one must be the null that ends the list.
+    for index in 0..=maximum {
+        let entry = (index as u64)
+            .checked_mul(stride)
+            .and_then(|offset| array_base.checked_add(offset))
+            .ok_or_else(|| {
+                TypedFailure::invalid_argument(
+                    format!(
+                        "entry {index} of the entity list is past the end of the address space: \
+                         0x{array_base:x} + {index} * 0x{stride:x}"
+                    ),
+                    "check the address of entity_list and the list_stride",
+                )
+            })?;
+        let entity = read_u64(root, entry)?;
+        if entity == 0 {
+            break;
+        }
+        if index == maximum {
+            return Err(TypedFailure::new(
+                "EntityListTooLong",
+                format!("the entity list at 0x{array_base:x} has more than {maximum} entries"),
+                "check entity_list and list_stride, or raise the maximum",
+            ));
+        }
+        if !entities.contains(&entity) {
+            entities.push(entity);
+        }
+    }
+    Ok(entities)
+}
+
+/// The address of a role that is an address or a pointer path.
+fn resolve_global(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<u64> {
+    match &ready.location {
+        Location::PointerPath { path } => resolve_pointer_path(root, path),
+        Location::Address { address } => resolve_address(root, address),
+        _ => unreachable!("other locations are refused by the callers"),
+    }
+}
+
+fn read_u64(root: &dyn MemoryAccess, address: u64) -> WbResult<u64> {
     let mut bytes = [0; POINTER_SIZE];
     bytes.copy_from_slice(&root.read_exact(address, POINTER_SIZE)?);
-    match u64::from_le_bytes(bytes) {
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Reads the pointer to the next component. A null one stops the path.
+fn read_pointer(root: &dyn MemoryAccess, step: usize, address: u64) -> WbResult<u64> {
+    match read_u64(root, address)? {
         0 => Err(TypedFailure::pointer_unreadable(
             step,
             address,
@@ -130,6 +246,18 @@ fn read_fixed(
     })?;
     // Following a path reads pointers, which can be larger than the value.
     let largest = if hops { len.max(POINTER_SIZE) } else { len };
+    check_limit(root, ready, largest)?;
+    let address = address()?;
+    Ok(EvaluatedRole {
+        role: ready.role,
+        address,
+        ty: ty.into(),
+        bytes: root.read_exact(address, len)?,
+    })
+}
+
+/// Refuses a role whose largest read is larger than the root allows.
+fn check_limit(root: &dyn MemoryAccess, ready: &ReadyRole, largest: usize) -> WbResult<()> {
     let limit = root.max_read();
     if largest > limit {
         return Err(TypedFailure::invalid_argument(
@@ -140,13 +268,7 @@ fn read_fixed(
             "use a root that allows larger reads",
         ));
     }
-    let address = address()?;
-    Ok(EvaluatedRole {
-        role: ready.role,
-        address,
-        ty: ty.into(),
-        bytes: root.read_exact(address, len)?,
-    })
+    Ok(())
 }
 
 /// The size of a type that always has the same one.

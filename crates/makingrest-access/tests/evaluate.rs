@@ -1,6 +1,6 @@
 //! Fixed-size visual roles read from made-up memory.
 
-use makingrest_access::evaluate::evaluate_entity_role;
+use makingrest_access::evaluate::{evaluate_entity_list, evaluate_entity_role};
 use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo, evaluate_role};
 use makingrest_bindb::visual::{Location, ReadyRole};
 use makingrest_wbcore::{AddressRef, FactStatus, PointerPath, TypedFailure, WbResult};
@@ -452,4 +452,197 @@ fn a_short_read_on_a_component_path_gives_no_bytes() {
     assert_eq!(err.code, "PartialRead");
     assert_eq!(err.message, "wanted 12 bytes at 0x10f8, got 8");
     assert_eq!(root.reads(), [(0x1018, 8), (0x10F8, 12)]);
+}
+
+/// The address of the list in `list_root`.
+const LIST: u64 = BASE + 0x100;
+
+/// Memory that ends with a list of `entries`, which the pointer at 0x8 points to.
+fn list_root(entries: &[u64], stride: usize) -> FakeRoot {
+    let mut root = FakeRoot::new(&[(0x8, LIST)]);
+    for entry in entries {
+        let start = root.data.len();
+        root.data.extend(entry.to_le_bytes());
+        // Anything read between two entries is not null.
+        root.data.resize(start + stride, 0xFF);
+    }
+    root
+}
+
+fn list(role: ReadyRole) -> ReadyRole {
+    ReadyRole {
+        role: "entity_list",
+        ..role
+    }
+}
+
+fn stride(stride: u64) -> ReadyRole {
+    ReadyRole {
+        role: "list_stride",
+        ..ready(Location::Stride { stride }, None)
+    }
+}
+
+#[test]
+fn an_entity_list_is_read_up_to_its_null() {
+    for step in [8, 24] {
+        // The entry after the null is not part of the list.
+        let entries = [0xA0, 0xB0, 0xC0, 0, 0xD0];
+        let at = |index: u64| (LIST + index * step, 8);
+        let items = [at(0), at(1), at(2), at(3)];
+        for (role, first) in [
+            (global(0x100, "inline"), None),
+            (global(0x8, "ptr"), Some((0x1008, 8))),
+            (path(0x8, &[0], "inline"), Some((0x1008, 8))),
+            (path(0x8, &[], "ptr"), Some((0x1008, 8))),
+        ] {
+            let root = list_root(&entries, step as usize);
+            let found = evaluate_entity_list(&root, &list(role), &stride(step), 10).unwrap();
+            assert_eq!(found, [0xA0, 0xB0, 0xC0]);
+            let reads: Vec<_> = first.into_iter().chain(items).collect();
+            assert_eq!(root.reads(), reads);
+        }
+    }
+}
+
+#[test]
+fn a_null_or_empty_entity_list_has_no_entities() {
+    let root = FakeRoot::new(&[(0x8, 0)]);
+    let found = evaluate_entity_list(&root, &list(global(0x8, "ptr")), &stride(8), 10).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    assert_eq!(root.reads(), [(0x1008, 8)]);
+
+    let address = AddressRef::absolute(0);
+    let null = list(ready(Location::Address { address }, Some("inline")));
+    let root = FakeRoot::new(&[]);
+    let found = evaluate_entity_list(&root, &null, &stride(8), 10).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    assert_eq!(root.reads(), []);
+
+    let root = list_root(&[0], 8);
+    let found = evaluate_entity_list(&root, &list(global(0x8, "ptr")), &stride(8), 10).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+}
+
+#[test]
+fn an_entity_is_listed_once_but_every_entry_counts() {
+    let root = list_root(&[0xB0, 0xA0, 0xB0, 0xC0, 0xA0, 0], 8);
+    let role = list(global(0x100, "inline"));
+    let found = evaluate_entity_list(&root, &role, &stride(8), 5).unwrap();
+    assert_eq!(found, [0xB0, 0xA0, 0xC0]);
+    let err = evaluate_entity_list(&root, &role, &stride(8), 4).unwrap_err();
+    assert_eq!(err.code, "EntityListTooLong");
+}
+
+#[test]
+fn an_entity_list_that_cannot_be_read_is_refused_before_a_read() {
+    let good = || list(global(0x8, "ptr"));
+    let mut untyped = good();
+    untyped.ty = None;
+    let mut cases = vec![
+        (global(0x8, "ptr"), stride(8), 10, "InvalidArgument"),
+        (stride(8), good(), 10, "InvalidArgument"),
+        (good(), good(), 10, "InvalidArgument"),
+        (
+            good(),
+            ready(Location::Stride { stride: 8 }, None),
+            10,
+            "InvalidArgument",
+        ),
+        (good(), stride(0), 10, "InvalidArgument"),
+        (good(), stride(8), 0, "InvalidArgument"),
+        (good(), stride(8), 3001, "InvalidArgument"),
+        (untyped, stride(8), 10, "Unsupported"),
+    ];
+    for ty in ["u64", "bytes", "ptr[2]", ""] {
+        cases.push((list(global(0x8, ty)), stride(8), 10, "Unsupported"));
+    }
+    for location in [
+        Location::Offset { offset: 8 },
+        Location::ComponentPath { offsets: vec![8] },
+        Location::Stride { stride: 8 },
+        Location::Bone { bone: 8 },
+        Location::Absent,
+    ] {
+        for ty in ["ptr", "inline"] {
+            let role = list(ready(location.clone(), Some(ty)));
+            cases.push((role, stride(8), 10, "Unsupported"));
+        }
+    }
+    for location in [Location::Offset { offset: 8 }, Location::Absent] {
+        let role = ReadyRole {
+            role: "list_stride",
+            ..ready(location, None)
+        };
+        cases.push((good(), role, 10, "Unsupported"));
+    }
+    let root = list_root(&[0xA0, 0], 8);
+    for (entities, stride, maximum, code) in cases {
+        let err = evaluate_entity_list(&root, &entities, &stride, maximum).unwrap_err();
+        assert_eq!(err.code, code, "{entities}, {stride}, {maximum}");
+    }
+
+    // An entry is larger than the root allows.
+    let root = root.limited(7);
+    for role in [good(), list(global(0x100, "inline"))] {
+        let err = evaluate_entity_list(&root, &role, &stride(8), 10).unwrap_err();
+        assert_eq!(err.code, "InvalidArgument");
+    }
+    assert_eq!(root.reads(), []);
+    let root = root.limited(8);
+    assert!(evaluate_entity_list(&root, &good(), &stride(8), 10).is_ok());
+}
+
+#[test]
+fn a_stride_that_overflows_stops_an_entity_list() {
+    let root = list_root(&[0xA0, 0xB0, 0xC0], 8);
+    let role = list(global(0x100, "inline"));
+    let err = evaluate_entity_list(&root, &role, &stride(u64::MAX), 10).unwrap_err();
+    assert_eq!(err.code, "InvalidArgument");
+    assert_eq!(root.reads(), [(LIST, 8)]);
+}
+
+#[test]
+fn a_short_or_failed_read_gives_no_entities() {
+    // The pointer to the list is cut off.
+    let root = FakeRoot::new(&[]);
+    let err = evaluate_entity_list(&root, &list(global(0xFC, "ptr")), &stride(8), 10).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+    assert_eq!(err.message, "wanted 8 bytes at 0x10fc, got 4");
+
+    // The second entry is.
+    let mut root = list_root(&[0xA0, 0xB0], 8);
+    root.data.truncate(0x10C);
+    let role = list(global(0x8, "ptr"));
+    let err = evaluate_entity_list(&root, &role, &stride(8), 10).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+    assert_eq!(err.message, "wanted 8 bytes at 0x1108, got 4");
+
+    // The entry that would end a full list is.
+    let err = evaluate_entity_list(&root, &role, &stride(8), 1).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+
+    // The list is not in memory.
+    let root = FakeRoot::new(&[(0x8, 0x9000)]);
+    let err = evaluate_entity_list(&root, &role, &stride(8), 10).unwrap_err();
+    assert_eq!(err.code, "ReadFailed");
+}
+
+#[test]
+fn an_entity_list_is_never_cut_short() {
+    let role = list(global(0x8, "ptr"));
+    let entities: Vec<u64> = (1..=3000).map(|entity| entity * 0x10).collect();
+    let mut entries = entities.clone();
+    entries.push(0);
+    let root = list_root(&entries, 8);
+    let found = evaluate_entity_list(&root, &role, &stride(8), 3000).unwrap();
+    assert_eq!(found, entities);
+    assert_eq!(root.reads().len(), 1 + 3001);
+
+    entries[3000] = 0xBBBB0;
+    entries.push(0);
+    let root = list_root(&entries, 8);
+    let err = evaluate_entity_list(&root, &role, &stride(8), 3000).unwrap_err();
+    assert_eq!(err.code, "EntityListTooLong");
+    assert_eq!(root.reads().len(), 1 + 3001);
 }
