@@ -171,6 +171,25 @@ fn start() -> WbResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Checks the session's provider as `backend start` does, and fails unless it is validated.
+pub(crate) fn require_ready() -> WbResult<()> {
+    let session = common::require_session()?;
+    let provider = session.selected_provider().unwrap_or_default();
+    let checked = check_and_record(&session, provider)?;
+    if let Err(e) = checked.known {
+        return Err(e.with_attempts(checked.attempts));
+    }
+    if !checked.status.is_available() {
+        return Err(TypedFailure::new(
+            "ProviderUnvalidated",
+            "no read of the target has validated the memory provider",
+            "run `makingrest-wb backend start` and fix what it reports",
+        )
+        .with_attempts(checked.attempts));
+    }
+    Ok(())
+}
+
 /// Checks the provider against the session's process and saves the last attempt. Fails when
 /// the provider did; without known bytes the reason is in `known`.
 fn check_and_record(session: &WorkbenchSession, provider: ProviderId) -> WbResult<Checked> {

@@ -67,15 +67,16 @@ fn image() -> Vec<u8> {
     image
 }
 
-/// A perspective camera at 0x140, a pointer at 0x40 to an entity list, and two entities. The first
-/// has its position at 0x30, and the second is not in memory.
+/// The image with a perspective camera at 0x140, a pointer at 0x60 to an entity list, and two
+/// entities. The first has its position at 0x30, and the second is not in memory.
 fn scene() -> Vec<u8> {
-    let mut memory = vec![0; 0x200];
+    let mut memory = image();
+    memory.resize(0x200, 0);
     let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
     for element in [0, 5, 10, 14] {
         put(0x140 + element * 4, &1f32.to_le_bytes());
     }
-    put(0x40, &(BASE + 0x80).to_le_bytes());
+    put(0x60, &(BASE + 0x80).to_le_bytes());
     put(0x80, &(BASE + 0x100).to_le_bytes());
     put(0x88, &0x9000u64.to_le_bytes());
     for (axis, value) in [1f32, 1.0, 2.0].into_iter().enumerate() {

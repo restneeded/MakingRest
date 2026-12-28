@@ -189,6 +189,7 @@ pub fn check_scene(
             "run `makingrest-wb goal visual-status` and bind the roles that are missing or invalid",
         ));
     }
+    crate::cmd::backend::require_ready()?;
     let pid = common::resolve_pid(None, true)?;
     let root = common::open_root("auto", pid, None)?;
     let frame = makingrest_access::evaluate_scene(root.as_ref(), &visual, width, height, maximum)?;

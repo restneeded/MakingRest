@@ -283,7 +283,7 @@ const BRIDGE: &str = "configured_bridge";
 
 impl Env {
     /// Makes the session's executable a file that the fake bridge lists as loaded at 0x1000.
-    /// With `stamp` 7 it is what the bridge's `image` mode has in memory.
+    /// With `stamp` 7 it is what the bridge's `image` and `scene` modes have in memory.
     fn use_image(&self, stamp: u8) -> PathBuf {
         let mut image = vec![0; 128];
         image[..2].copy_from_slice(b"MZ");
@@ -1030,8 +1030,8 @@ impl Env {
         drop(db);
         let places = json!([
             {"struct": "Camera", "field": "matrix", "address": "game.exe+0x140", "evidence": "a"},
-            {"struct": "World", "field": "entities", "address": "game.exe+0x40", "evidence": "a"},
-            {"struct": "World", "field": "local", "address": "game.exe+0x48", "evidence": "a"},
+            {"struct": "World", "field": "entities", "address": "game.exe+0x60", "evidence": "a"},
+            {"struct": "World", "field": "local", "address": "game.exe+0x68", "evidence": "a"},
         ]);
         let mut roles = vec![
             json!({"role": "view_matrix", "kind": "binding", "key": "Camera::matrix", "ty": "f32[16]", "evidence": "a"}),
@@ -1059,7 +1059,9 @@ impl Env {
 #[test]
 fn a_scene_is_read_through_the_selected_bridge() {
     let env = Env::with_bridge("scene");
-    env.select_bridge();
+    env.init_session();
+    env.use_image(7);
+    env.select(BRIDGE);
     env.bind_scene();
     let (exit, value) = env.check_scene();
     assert_eq!(exit, 0, "{value}");
@@ -1104,4 +1106,71 @@ fn a_scene_never_falls_back_from_a_failed_bridge_to_the_process() {
             attempt(BRIDGE, "handshake", "failed"),
         ])
     );
+}
+
+impl Env {
+    /// Checks the scene of a ready recipe, and expects the provider's own check to fail first.
+    #[track_caller]
+    fn scene_fails(&self, stamp: u8, code: &str) -> Value {
+        self.init_session();
+        self.use_image(stamp);
+        self.select(BRIDGE);
+        self.bind_scene();
+        let (exit, value) = self.check_scene();
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        assert!(value.get("camera").is_none(), "{value}");
+        value["attempts"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    }
+}
+
+#[test]
+fn a_scene_check_validates_and_records_the_provider() {
+    let env = Env::with_bridge("scene");
+    env.init_session();
+    env.use_image(7);
+    env.select(BRIDGE);
+    env.bind_scene();
+    assert_eq!(env.status()["providers"][1]["status"], "unprobed");
+    let (exit, value) = env.check_scene();
+    assert_eq!(exit, 0, "{value}");
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["providers"][1]["status"], "validated");
+    assert_eq!(value["last_attempt"], attempt(BRIDGE, "read", "succeeded"));
+}
+
+#[test]
+fn a_scene_is_not_read_when_the_known_bytes_differ() {
+    let env = Env::with_bridge("scene");
+    let last = env.scene_fails(8, "KnownBytesMismatch");
+    assert_eq!(last, attempt(BRIDGE, "read", "failed"));
+    // Only the known bytes were read.
+    assert_eq!(env.requests().matches("read").count(), 1);
+    assert_eq!(env.status()["providers"][1]["status"], "failed");
+}
+
+#[test]
+fn a_scene_is_not_read_without_known_bytes() {
+    let env = Env::with_bridge("no-lists");
+    let last = env.scene_fails(7, "Unsupported");
+    assert_eq!(last, attempt(BRIDGE, "handshake", "succeeded"));
+    assert!(!env.requests().contains("read"));
+    assert_eq!(env.status()["providers"][1]["status"], "unprobed");
+}
+
+#[test]
+fn a_scene_is_not_read_through_a_bridge_that_cannot_read() {
+    let env = Env::with_bridge("service-only");
+    let last = env.scene_fails(7, "ReadFailed");
+    assert_eq!(last, attempt(BRIDGE, "read", "failed"));
+    let value = env.status();
+    assert_eq!(value["providers"][0]["status"], "unprobed");
+    assert_eq!(value["providers"][1]["status"], "failed");
 }
