@@ -60,7 +60,8 @@ for %%A in (%*) do (
   set "prev=%%~A"
 )
 if "%out%"=="" exit /b 3
-copy /Y "%SystemRoot%\System32\where.exe" "%out%" >nul
+if not defined FAKE_CLANG_OUTPUT set "FAKE_CLANG_OUTPUT=%SystemRoot%\System32\where.exe"
+copy /Y "%FAKE_CLANG_OUTPUT%" "%out%" >nul
 exit /b 0
 "#;
             std::fs::write(&cmd, script).unwrap();
@@ -464,16 +465,22 @@ fn self_test_arguments_are_checked() {
 #[test]
 fn launch_self_test_starts_the_build_and_passes_its_arguments() {
     let env = Env::new();
-    json(&run_self_test_command(&env, &["build", "--self-test"]));
+    let built = json(&run_self_test_command(&env, &["build", "--self-test"]));
     let exe = env
         .workbench
         .join("overlay-self-test/overlay-self-test.exe");
+    assert_eq!(built["sha256"], file_sha256(&exe));
     let launched = |args: &[&str]| {
         let launched = json(&env.command(args).output().unwrap());
         assert_eq!(launched["ok"], true);
         assert_eq!(launched["remote"], false);
         assert!(launched["pid"].as_u64().unwrap() > 0);
         assert_eq!(PathBuf::from(launched["exe"].as_str().unwrap()), exe);
+        assert_eq!(launched["sha256"], built["sha256"]);
+        assert_eq!(launched["build_sha256"], built["sha256"]);
+        assert_eq!(launched["matches_build"], true);
+        assert_eq!(launched["relaunched"], serde_json::json!([]));
+        assert_eq!(launched["already_running"], serde_json::json!([]));
         launched["args"].clone()
     };
     assert_eq!(launched(&["launch", "--self-test"]), serde_json::json!([]));
@@ -504,6 +511,200 @@ fn launch_returns_while_the_program_is_still_running() {
         .unwrap();
     assert!(took < std::time::Duration::from_secs(15), "{took:?}");
     assert!(killed.status.success(), "ping had already ended");
+}
+
+fn file_sha256(path: &Path) -> String {
+    makingrest_wbcore::menu::sha256_hex(&std::fs::read(path).unwrap())
+}
+
+#[test]
+fn build_reports_and_records_the_hash_of_its_output() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, false);
+    let built = json(&env.build(&spec, &dir.join("build")));
+    let exe = PathBuf::from(built["exe"].as_str().unwrap());
+    assert_eq!(exe, dir.join("build").join("cheat.exe"));
+    assert_eq!(built["sha256"], file_sha256(&exe));
+    let manifest = std::fs::read_to_string(built["manifest"].as_str().unwrap()).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["artifacts"][0]["sha256"], built["sha256"]);
+}
+
+/// Launching for real, with copies of Windows' own console programs as the build output.
+#[cfg(windows)]
+mod provenance {
+    use super::*;
+    use serde_json::json as value;
+
+    /// Keeps `ping` running far longer than a test needs.
+    const STAY: [&str; 4] = ["--args", "-n", "60", "127.0.0.1"];
+
+    /// Ends a launched program and everything it started, also when the test fails.
+    struct Running(Value);
+
+    impl Running {
+        fn pid(&self) -> &Value {
+            &self.0["pid"]
+        }
+
+        fn is_alive(&self) -> bool {
+            let pid = self.pid().as_u64().unwrap() as u32;
+            makingrest_access::roots::process::is_alive(pid)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let pid = self.pid().to_string();
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid])
+                .output();
+        }
+    }
+
+    fn system(name: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join(name)
+    }
+
+    fn build_self_test(env: &Env, program: &str) -> Value {
+        let root = fake_overlay_payload(env);
+        std::fs::write(root.join("payload").join(SELF_TEST_SOURCE), b"").unwrap();
+        json(
+            &env.command(&["build", "--self-test"])
+                .env("MAKINGREST_ROOT", &root)
+                .env("FAKE_CLANG_OUTPUT", system(program))
+                .output()
+                .unwrap(),
+        )
+    }
+
+    fn launch(env: &Env, args: &[&str]) -> Running {
+        let args = [&["launch"], args].concat();
+        Running(json(&env.command(&args).output().unwrap()))
+    }
+
+    #[track_caller]
+    fn refused(env: &Env, args: &[&str]) -> Value {
+        let args = [&["launch"], args].concat();
+        let out = env.command(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        envelope_check::assert_failed_result(&report);
+        assert_eq!(report["code"], "AlreadyRunning", "{report}");
+        report
+    }
+
+    #[test]
+    fn a_running_self_test_is_reported_and_not_started_twice() {
+        let env = Env::new();
+        let built = build_self_test(&env, "ping.exe");
+        let exe = PathBuf::from(built["exe"].as_str().unwrap());
+        let first = launch(&env, &[&["--self-test"][..], &STAY].concat());
+        assert_eq!(first.0["sha256"], built["sha256"]);
+
+        // The same build named by its path is the same program.
+        for target in [&["--self-test"][..], &["--exe", exe.to_str().unwrap()]] {
+            let report = refused(&env, &[target, &STAY].concat());
+            assert_eq!(report["sha256"], built["sha256"]);
+            let found = report["already_running"].as_array().unwrap();
+            assert_eq!(found.len(), 1, "{report}");
+            assert_eq!(&found[0]["pid"], first.pid());
+            assert!(found[0]["parent_pid"].is_u64());
+            assert_eq!(found[0]["sha256"], built["sha256"]);
+            let message = report["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("pid {}", first.pid())),
+                "{message}"
+            );
+            assert!(
+                message.contains(built["sha256"].as_str().unwrap()),
+                "{message}"
+            );
+        }
+        assert!(first.is_alive(), "the running instance must be left alone");
+
+        // A rebuild that moved the running file aside: the old instance keeps its own hash.
+        std::fs::rename(&exe, exe.with_file_name("moved-aside.tmp")).unwrap();
+        let rebuilt = build_self_test(&env, "where.exe");
+        assert_ne!(rebuilt["sha256"], built["sha256"]);
+        let report = refused(&env, &["--self-test"]);
+        assert_eq!(report["sha256"], rebuilt["sha256"]);
+        assert_eq!(&report["already_running"][0]["pid"], first.pid());
+        assert_eq!(report["already_running"][0]["sha256"], built["sha256"]);
+
+        let pid = first.pid().as_u64().unwrap() as u32;
+        drop(first);
+        let started = std::time::Instant::now();
+        while makingrest_access::roots::process::is_alive(pid) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let next = launch(&env, &["--self-test"]);
+        assert_eq!(next.0["sha256"], rebuilt["sha256"]);
+    }
+
+    /// Only a build is refused: a shell or another tool may well run more than once.
+    #[test]
+    fn a_program_no_build_wrote_starts_again_and_lists_the_other_instance() {
+        let env = Env::new();
+        let exe = env.dir.path().join("tool.exe");
+        std::fs::copy(system("ping.exe"), &exe).unwrap();
+        let args = [&["--exe", exe.to_str().unwrap()][..], &STAY].concat();
+        let first = launch(&env, &args);
+        let second = launch(&env, &args);
+        assert_ne!(first.pid(), second.pid());
+        assert_eq!(first.0["already_running"], value!([]));
+        let found = &second.0["already_running"];
+        assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+        assert_eq!(&found[0]["pid"], first.pid());
+        assert_eq!(found[0]["sha256"], file_sha256(&exe));
+        assert_eq!(second.0["sha256"], file_sha256(&exe));
+        assert_eq!(second.0["matches_build"], Value::Null);
+    }
+
+    /// An overlay that starts itself again elevated has another pid than the one launched. This
+    /// does the same without elevation, which would ask the person.
+    #[test]
+    fn a_program_that_starts_itself_again_has_both_pids_reported() {
+        let env = Env::new();
+        let built = build_self_test(&env, "cmd.exe");
+        let exe = built["exe"].as_str().unwrap();
+        let again = ["--args", "/c", exe, "/c", "ping -n 60 127.0.0.1"];
+        let first = launch(&env, &[&["--self-test"][..], &again].concat());
+        let copies = first.0["relaunched"].as_array().unwrap();
+        assert_eq!(copies.len(), 1, "{}", first.0);
+        assert_ne!(&copies[0]["pid"], first.pid());
+        assert_eq!(&copies[0]["parent_pid"], first.pid());
+        assert_eq!(copies[0]["sha256"], built["sha256"]);
+
+        let report = refused(&env, &["--self-test"]);
+        let mut pids: Vec<&Value> = report["already_running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|found| &found["pid"])
+            .collect();
+        pids.sort_by_key(|pid| pid.as_u64());
+        let mut expected = vec![first.pid(), &copies[0]["pid"]];
+        expected.sort_by_key(|pid| pid.as_u64());
+        assert_eq!(pids, expected);
+    }
+
+    #[test]
+    fn a_binary_changed_after_its_build_is_reported() {
+        let env = Env::new();
+        let built = build_self_test(&env, "where.exe");
+        let exe = PathBuf::from(built["exe"].as_str().unwrap());
+        let mut bytes = std::fs::read(&exe).unwrap();
+        bytes.push(0);
+        std::fs::write(&exe, bytes).unwrap();
+        let launched = launch(&env, &["--self-test"]);
+        assert_eq!(launched.0["sha256"], file_sha256(&exe));
+        assert_eq!(launched.0["build_sha256"], built["sha256"]);
+        assert_eq!(launched.0["matches_build"], false);
+    }
 }
 
 /// Writes `template` to a file and returns its path.

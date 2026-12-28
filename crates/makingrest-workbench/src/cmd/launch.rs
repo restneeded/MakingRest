@@ -1,11 +1,21 @@
 //! `makingrest-wb launch`
+//!
+//! The output names the exact binary that was started: its path, SHA-256, and pid. A build that
+//! is already running is reported instead of started again, so a screenshot or a log can only
+//! belong to one instance.
 
-use crate::build::{self, manifest::BuildManifest};
+use super::instances::{self, Instance};
+use crate::build::{
+    self,
+    manifest::{Artifact, BuildManifest},
+};
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::Args;
 use makingrest_remote::RemoteDesktop;
-use makingrest_wbcore::TypedFailure;
+use makingrest_wbcore::{BinaryId, TypedFailure};
 use serde_json::json;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -45,7 +55,7 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
     if args.capture_card {
         return Err(makingrest_dma::launch_unsupported());
     }
-    let exe = resolve_exe(&args)?;
+    let (exe, built) = resolve_exe(&args)?;
     if !exe.is_file() {
         return Err(TypedFailure::new(
             "FileNotFound",
@@ -72,6 +82,7 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
                 "check the build output",
             )
         })?;
+        let sha256 = makingrest_wbcore::menu::sha256_hex(&exe_bytes);
         files.push((rel_exe.clone(), exe_bytes));
         if let Some(parent) = exe.parent()
             && let Ok(entries) = std::fs::read_dir(parent)
@@ -100,9 +111,23 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
             "endpoint": desktop.endpoint(),
             "staged": staged,
             "exe": rel_exe,
+            "sha256": sha256,
+            "build_sha256": built.as_ref().map(|artifact| &artifact.sha256),
+            "matches_build": matches_build(built.as_ref(), &sha256),
         }))?;
         return Ok(ExitCode::SUCCESS);
     }
+    // A bare name would be looked up on PATH, which could start another file than the one hashed.
+    let exe = std::path::absolute(&exe).unwrap_or(exe);
+    let already_running = instances::running(&exe)?;
+    // Only a build is refused. Any other program, such as a shell, may well run more than once.
+    if built.is_some() && already_running.iter().any(|found| found.exe.is_some()) {
+        return report_already_running(&exe, &already_running);
+    }
+    let unchanged = hold_unchanged(&exe).map_err(|e| hash_failed(&exe, &e))?;
+    let sha256 = BinaryId::of_file(&exe)
+        .map_err(|e| hash_failed(&exe, &e))?
+        .0;
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args.args)
         .stdin(std::process::Stdio::null())
@@ -116,21 +141,80 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
         cmd.current_dir(parent);
     }
     keep_output_from_children();
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         TypedFailure::new(
             "LaunchFailed",
             format!("could not start {}: {e}", exe.display()),
             "check the executable architecture and any required DLLs beside it",
         )
     })?;
+    drop(unchanged);
+    let relaunched = instances::relaunched(&exe, &mut child, &already_running);
     common::print_json(&json!({
         "ok": true,
         "remote": false,
         "pid": child.id(),
         "exe": exe,
+        "sha256": sha256,
+        "build_sha256": built.as_ref().map(|artifact| &artifact.sha256),
+        "matches_build": matches_build(built.as_ref(), &sha256),
+        "relaunched": relaunched,
+        "already_running": already_running,
         "args": args.args,
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether the file is still what the build wrote, or None when it is not from a known build.
+fn matches_build(built: Option<&Artifact>, sha256: &str) -> Option<bool> {
+    built.map(|artifact| artifact.sha256.eq_ignore_ascii_case(sha256))
+}
+
+fn report_already_running(exe: &Path, found: &[Instance]) -> Result<ExitCode, TypedFailure> {
+    let list = found
+        .iter()
+        .map(|instance| {
+            let sha256 = instance.sha256.as_deref().unwrap_or("unknown");
+            format!("pid {} (sha256 {sha256})", instance.pid)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let failure = ErrorEnvelope::from(TypedFailure::new(
+        "AlreadyRunning",
+        format!(
+            "{} is already running as {list}; no second instance was started",
+            exe.display()
+        ),
+        "use the running instance if its sha256 is the build you want, or close it and launch again",
+    ));
+    common::print_json(&failure.with_result(json!({
+        "exe": exe,
+        "sha256": BinaryId::of_file(exe).ok().map(|id| id.0),
+        "already_running": found,
+    })))?;
+    Ok(ExitCode::from(1))
+}
+
+fn hash_failed(exe: &Path, error: &std::io::Error) -> TypedFailure {
+    TypedFailure::new(
+        "HashFailed",
+        format!("could not hash {}: {error}", exe.display()),
+        "wait for whatever is writing the file, such as a build, and launch again",
+    )
+}
+
+/// Keeps the file from being written or replaced until the returned handle is dropped, so the
+/// binary that starts is the one that was hashed. Other systems have no such lock.
+fn hold_unchanged(exe: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(exe)
 }
 
 /// Stops programs started after this from inheriting this process's output. A launched program
@@ -157,9 +241,10 @@ fn keep_output_from_children() {
 #[cfg(not(windows))]
 fn keep_output_from_children() {}
 
-fn resolve_exe(args: &LaunchArgs) -> Result<PathBuf, TypedFailure> {
+/// The EXE to start, and what its build recorded about it.
+fn resolve_exe(args: &LaunchArgs) -> Result<(PathBuf, Option<Artifact>), TypedFailure> {
     if let Some(exe) = &args.exe {
-        return Ok(exe.clone());
+        return Ok((exe.clone(), built_beside(exe)));
     }
     let manifest_path = if args.self_test {
         let path = BuildManifest::path_in(&build::self_test_dir());
@@ -193,5 +278,16 @@ fn resolve_exe(args: &LaunchArgs) -> Result<PathBuf, TypedFailure> {
             "rebuild with `makingrest-wb build --spec <cheat.toml>`",
         )
     })?;
-    Ok(PathBuf::from(&artifact.path))
+    Ok((PathBuf::from(&artifact.path), Some(artifact.clone())))
+}
+
+/// What the manifest in the EXE's own folder says about it, when a build wrote it there.
+fn built_beside(exe: &Path) -> Option<Artifact> {
+    let manifest = BuildManifest::load(&BuildManifest::path_in(exe.parent()?)).ok()?;
+    let name = exe.file_name()?;
+    manifest.artifacts.into_iter().find(|artifact| {
+        Path::new(&artifact.path)
+            .file_name()
+            .is_some_and(|built| built.eq_ignore_ascii_case(name))
+    })
 }

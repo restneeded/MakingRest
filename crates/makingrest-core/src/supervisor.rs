@@ -598,6 +598,10 @@ struct RunState {
     forbidden: Vec<Forbidden>,
     ladder: Ladder,
     stuck: StuckState,
+    /// The planner's record of failed visual probes when this executor's run started. The
+    /// planner takes in what the run added to it. See `VisualGuard::absorb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visual_seed: Option<crate::stuck::VisualGuard>,
     recent: VecDeque<RecentAction>,
     /// (record id, step) for records shown in a briefing.
     shown: Vec<(u64, u32)>,
@@ -720,6 +724,20 @@ struct RunState {
     game_brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     game_brief_key: Option<String>,
+}
+
+/// Whether `new` has a step still to do that `old` did not have. Marking, reordering, or
+/// dropping steps is not a new plan.
+fn brings_new_work(old: &[PlanStep], new: &[PlanStep]) -> bool {
+    new.iter().filter(|step| !step.settled()).any(|step| {
+        !old.iter().any(|o| {
+            o.title == step.title
+                && o.detail == step.detail
+                && o.checks == step.checks
+                && o.owns == step.owns
+                && o.actions == step.actions
+        })
+    })
 }
 
 /// The system prompt for supervised runs.
@@ -2165,6 +2183,8 @@ struct Supervisor<'a> {
     seen_actions: std::collections::HashSet<String>,
     /// This step took a successful action it had not taken before.
     step_learned: bool,
+    /// What the model wrote along with the calls being handled.
+    reply_text: String,
     /// Set when the last check verdict was reused instead of run. See checkmemo.
     check_reused: std::cell::Cell<bool>,
     /// In the last round of checks, all that kept them from passing was that some passed
@@ -2255,7 +2275,20 @@ pub fn start_run(
         services.model.name(),
         &settings_json,
     )?;
-    let mut sup = Supervisor::new(services, run_id, contract, settings, RunState::default());
+    // The planner saved its state just before the handoff, also for an executor in a process
+    // of its own, so failed visual probes are not guessed again by each new executor.
+    let mut state = RunState::default();
+    if let Some(of) = &settings.executor_of
+        && delegate::visual_goal(&contract.goal)
+        && let Some(planner) = services.tasks.run(&of.run)?
+        && let Ok(seed) = serde_json::from_value::<crate::stuck::VisualGuard>(
+            planner.state["stuck"]["visual"].clone(),
+        )
+    {
+        state.stuck.visual = seed.clone();
+        state.visual_seed = Some(seed);
+    }
+    let mut sup = Supervisor::new(services, run_id, contract, settings, state);
     let image_labels: Vec<&str> = images.iter().map(|i| i.label.as_str()).collect();
     sup.event(
         EventKind::RunStarted,
@@ -2706,7 +2739,9 @@ impl<'a> Supervisor<'a> {
         // section so that one can still be taken off the end.
         if planner && delegate::visual_goal(&contract.goal) {
             base_prompt.push_str("\n\n");
-            base_prompt.push_str(delegate::visual_stages_prompt());
+            base_prompt.push_str(&delegate::visual_stages_prompt(delegate::visibility_goal(
+                &contract.goal,
+            )));
         }
         // Last, so a change of executor during the run can add it or take it off again.
         if services
@@ -2836,6 +2871,7 @@ impl<'a> Supervisor<'a> {
             specs,
             seen_actions: Default::default(),
             step_learned: false,
+            reply_text: String::new(),
             check_reused: std::cell::Cell::new(false),
             only_unproven: false,
             steps: 0,
@@ -4443,6 +4479,7 @@ impl<'a> Supervisor<'a> {
             // Several delegate calls in one reply are work to run at once: they go out
             // side by side as one handoff, in place of the first of them.
             let together = self.delegates_together(&calls);
+            self.reply_text.clone_from(&text);
             self.prefetch(&calls);
             for call in &calls {
                 if let Some(merged) = &together
@@ -4612,6 +4649,9 @@ impl<'a> Supervisor<'a> {
                 } else {
                     " Carry out a phase by handing it out with its own `owns`, `detail`, `actions`, and checks."
                 });
+                if brings_new_work(&self.state.plan, &plan) {
+                    self.state.stuck.visual.replanned();
+                }
                 self.state.plan = plan;
                 self.state.plan_brief = brief.chars().take(PLAN_BRIEF_CHARS).collect();
                 self.event(
@@ -6676,6 +6716,13 @@ impl<'a> Supervisor<'a> {
             .iter_mut()
             .find(|d| d.number == number)
         {
+            if d.outcome.is_none()
+                && let Some(child) = self.tasks.run(&d.run_id)?
+                && let Ok(child) = serde_json::from_value::<RunState>(child.state)
+                && let Some(seed) = &child.visual_seed
+            {
+                self.state.stuck.visual.absorb(seed, &child.stuck.visual);
+            }
             d.outcome = Some(outcome.to_string());
             d.steps = steps;
             d.tokens = tokens;
@@ -7922,6 +7969,37 @@ impl<'a> Supervisor<'a> {
             }
         }
 
+        // Another heap offset guess for a visual input whose guesses keep failing is
+        // refused, though it is a different command each time.
+        let visual_probe = if delegate::visual_goal(&self.contract.goal) {
+            crate::stuck::VisualProbe::of(&call.name, &args, &self.reply_text)
+        } else {
+            None
+        };
+        if let Some(probe) = &visual_probe
+            && let Some(content) = self.state.stuck.visual.refusal(probe)
+        {
+            self.event(
+                EventKind::Memory,
+                json!({
+                    "step": step,
+                    "action": "visual_probe_refused",
+                    "reason": "DATA_MISSING",
+                    "context": description,
+                }),
+            )?;
+            self.answer(
+                step,
+                call,
+                false,
+                &content,
+                json!({"refused": true, "visual_probe": true}),
+            )?;
+            self.state.stuck.note_repeat(step, criterion);
+            self.remember(step, key, description, false);
+            return Ok(());
+        }
+
         // An identical repeat of an action this run has already tried twice without it
         // working is refused here, before it costs a step. This is the loop breaker: it
         // does not wait for the stuck signals, which need several steps to notice.
@@ -8279,6 +8357,9 @@ impl<'a> Supervisor<'a> {
             failure_record.map(|id| id.0),
             (!succeeded).then_some(said),
         );
+        if let Some(probe) = &visual_probe {
+            self.state.stuck.visual.note(step, probe, result.ok, said);
+        }
         if changed && !failed && !job_started {
             for open in &mut self.state.open_failures {
                 if open.key != description {
@@ -11139,7 +11220,7 @@ mod tests {
             setup.guarded = guarded;
             setup.prompt(&mut h).0
         };
-        let stages = delegate::visual_stages_prompt();
+        let stages = delegate::visual_stages_prompt(false);
         // A planner's prompt gains exactly the stages, before the guarded section.
         let plain = prompt("say hello", true, false, false);
         assert!(!plain.contains(delegate::VISUAL_STAGES_HEADING));
@@ -11183,7 +11264,7 @@ mod tests {
         setup.goal = "Show off-screen indicators for enemies".into();
         setup.with(&mut h, |sup| {
             let plain = sup.system.text();
-            assert!(plain.ends_with(delegate::visual_stages_prompt()));
+            assert!(plain.ends_with(&delegate::visual_stages_prompt(false)));
             sup.brief_for_executor(true);
             assert_eq!(sup.system.text(), format!("{plain}{}", guarded_section()));
             sup.brief_for_executor(false);
@@ -11204,7 +11285,7 @@ mod tests {
             "Hide players that are occluded",
             "Stop it locking through walls",
         ];
-        let stages = delegate::visual_stages_prompt();
+        let stages = delegate::visual_stages_prompt(true);
         let guarded = delegate::guarded_executor_prompt();
         // No screen, a screen with control, and a screen without.
         let screens: [Option<fn(&mut DesktopSettings)>; 3] =
@@ -11249,6 +11330,65 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_esp_goal_stages_the_planner_without_visibility() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut prompt = |goal: &str, planner: bool, guarded: bool| {
+            let mut setup = Setup::new(&dir);
+            setup.goal = goal.into();
+            setup.planner = planner;
+            setup.launcher = planner;
+            setup.asks_planner = !planner;
+            setup.guarded = guarded;
+            setup.prompt(&mut h).0
+        };
+        let rob_run = "This is a previous cheat for rob run that needs to be fixed, im having esp issues not attaching to players";
+        let plain = prompt("say hello", true, false);
+        let stages = delegate::visual_stages_prompt(false);
+        let text = prompt(rob_run, true, false);
+        assert_eq!(text, format!("{plain}\n\n{stages}"));
+        for part in [
+            "DATA_SOURCE_UNAVAILABLE",
+            "ATTACH_FAILED",
+            "FRAME_STALLED",
+            "record_screen",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        assert!(!text.contains("VISIBILITY_VALIDATION"));
+        // The guarded section still comes last.
+        assert_eq!(
+            prompt(rob_run, true, true),
+            format!(
+                "{plain}\n\n{stages}\n\n{}",
+                delegate::guarded_executor_prompt()
+            )
+        );
+        // The same ESP with chams or aim in the goal has visibility validated.
+        for goal in ["Fix the ESP boxes and chams", "fix the esp and aim"] {
+            assert_eq!(
+                prompt(goal, true, false),
+                format!("{plain}\n\n{}", delegate::visual_stages_prompt(true)),
+                "{goal}"
+            );
+        }
+        // Near misses leave the planner's prompt as it was, and no executor is told of it.
+        for goal in [
+            "Flash the ESP32 board",
+            "Track the esp register across calls",
+            "Speed up the build, esp. on Windows",
+        ] {
+            assert_eq!(prompt(goal, true, false), plain, "{goal}");
+        }
+        for guarded in [false, true] {
+            assert_eq!(
+                prompt(rob_run, false, guarded),
+                prompt("say hello", false, guarded)
+            );
         }
     }
 
@@ -14132,6 +14272,176 @@ mod tests {
                 .iter()
                 .any(|m| m["action"] == "repeat_refused")
         );
+    }
+
+    /// A command that is a heap probe by its text and prints that the read failed.
+    fn heap_probe(what: &str, addr: u32) -> Value {
+        call(
+            "shell",
+            json!({"command": format!(
+                "echo 'ReadProcessMemory {what} {addr:#x}: no candidate'; exit 3"
+            )}),
+        )
+    }
+
+    fn finish(summary: &str) -> Value {
+        call("finish", json!({"summary": summary}))
+    }
+
+    impl Harness {
+        /// The shell calls that ran, and the results of those refused as visual guesses,
+        /// in the planner's log or in executor `number`'s.
+        fn visual_probes(&self, number: Option<u32>) -> (usize, Vec<Value>) {
+            let results: Vec<Value> = match number {
+                None => self
+                    .events(EventKind::ToolResult)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                Some(number) => self
+                    .log
+                    .events()
+                    .iter()
+                    .filter_map(delegate::unwrap)
+                    .filter(|(n, e)| *n == number && e.kind == EventKind::ToolResult)
+                    .map(|(_, e)| e.data)
+                    .collect(),
+            };
+            let shell = results.into_iter().filter(|r| r["name"] == "shell");
+            let (refused, ran): (Vec<Value>, Vec<Value>) =
+                shell.partition(|r| r["visual_probe"] == true);
+            assert!(refused.iter().all(|r| r["refused"] == true));
+            (ran.len(), refused)
+        }
+    }
+
+    #[test]
+    fn a_visual_goal_stops_guessing_camera_and_transform_offsets() {
+        let mut h = Harness::new();
+        let mut steps: Vec<Value> = (0x10..0x13).map(|a| heap_probe("camera", a)).collect();
+        steps.push(heap_probe("transform", 0x20));
+        // The camera is used up. The transform has two guesses left, then none.
+        steps.push(heap_probe("camera", 0x13));
+        steps.extend((0x21..0x24).map(|a| heap_probe("transform", a)));
+        // Neither is a guess for a visual input.
+        steps.push(call("shell", json!({"command": "echo camera"})));
+        steps.push(heap_probe("health", 0x30));
+        steps.push(finish("DATA_MISSING"));
+        let mut model = script(Value::Array(steps));
+        h.start(
+            &mut model,
+            GoalContract::new("draw an ESP over the enemies", 40, 600),
+            settings(),
+        );
+
+        let (ran, refused) = h.visual_probes(None);
+        assert_eq!((ran, refused.len()), (8, 2), "{refused:?}");
+        let said = |i: usize| refused[i]["content"].as_str().unwrap();
+        assert!(said(0).starts_with("refused: DATA_MISSING for camera/view/projection."));
+        assert!(said(1).starts_with("refused: DATA_MISSING for transform/world position."));
+        let logged = h.events(EventKind::Memory);
+        let logged = logged
+            .iter()
+            .filter(|m| m["action"] == "visual_probe_refused");
+        assert_eq!(logged.count(), 2);
+    }
+
+    #[test]
+    fn what_the_model_wrote_names_a_visual_probe_whose_command_does_not() {
+        let mut h = Harness::new();
+        let mut steps: Vec<Value> = (0x10..0x15).map(|a| heap_probe("value", a)).collect();
+        for step in &mut steps {
+            step["text"] = json!("Reading the view matrix.");
+        }
+        steps.push(finish("DATA_MISSING"));
+        let mut model = script(Value::Array(steps));
+        h.start(
+            &mut model,
+            GoalContract::new("draw an ESP over the enemies", 40, 600),
+            settings(),
+        );
+        let (ran, refused) = h.visual_probes(None);
+        assert_eq!((ran, refused.len()), (4, 1));
+    }
+
+    #[test]
+    fn a_goal_that_is_not_visual_may_probe_the_camera_as_it_likes() {
+        let mut h = Harness::new();
+        let mut steps: Vec<Value> = (0x10..0x16).map(|a| heap_probe("camera", a)).collect();
+        steps.push(finish("gave up"));
+        let mut model = script(Value::Array(steps));
+        h.start(
+            &mut model,
+            GoalContract::new("find where the save file is kept", 40, 600),
+            settings(),
+        );
+        let (ran, refused) = h.visual_probes(None);
+        assert_eq!((ran, refused.len()), (6, 0));
+    }
+
+    #[test]
+    fn executors_share_the_failed_visual_probes_until_the_plan_changes() {
+        let mut h = Harness::new();
+        let plan = |title: &str| call("update_plan", json!({"steps": [{"title": title}]}));
+        let hand_out = |task: &str| call("delegate", json!({"task": task, "step": 1}));
+        let mut planner = script(json!([
+            plan("Find the camera on the heap"),
+            hand_out("Find the camera by its offsets."),
+            // The same plan again is no new plan.
+            plan("Find the camera on the heap"),
+            hand_out("Look for the view matrix once more."),
+            plan("Resolve the camera through the engine"),
+            hand_out("Resolve the main camera from metadata."),
+            finish("DATA_MISSING"),
+            audit_passes(),
+        ]));
+        let mut steps: Vec<Value> = (0x10..0x15).map(|a| heap_probe("camera", a)).collect();
+        steps.push(finish("DATA_MISSING"));
+        // A new executor starts with what the first one found.
+        steps.push(heap_probe("camera", 0x20));
+        steps.push(finish("DATA_MISSING"));
+        // The new plan gives three more guesses, and no more than that.
+        steps.extend((0x30..0x35).map(|a| heap_probe("camera", a)));
+        steps.push(finish("DATA_MISSING"));
+        let mut executor = script(Value::Array(steps));
+        h.start_planning(
+            &mut planner,
+            &mut executor,
+            GoalContract::new("draw an ESP over the enemies", 40, 600),
+        );
+
+        let count = |n: u32| {
+            let (ran, refused) = h.visual_probes(Some(n));
+            (ran, refused.len())
+        };
+        assert_eq!(count(1), (4, 1));
+        assert_eq!(count(2), (0, 1));
+        assert_eq!(count(3), (3, 2));
+        // The planner's own record has all of it, for the next executor and a resume.
+        let saved = h.tasks.run("run-1").unwrap().unwrap().state;
+        let camera = &saved["stuck"]["visual"]["areas"]["camera"];
+        assert_eq!(camera["failures"], 7, "{saved}");
+        assert_eq!(camera["distinct"], 3);
+    }
+
+    #[test]
+    fn only_new_work_makes_a_new_plan() {
+        let plan = |steps: Value| delegate::parse_plan(&json!({"steps": steps})).unwrap();
+        let old = plan(json!([{"title": "Find it"}, {"title": "Draw it"}]));
+        assert!(!brings_new_work(&old, &old));
+        for same in [
+            json!([{"title": "Draw it"}, {"title": "Find it"}]),
+            json!([{"title": "Find it", "status": "done"}, {"title": "Draw it"}]),
+            json!([{"title": "Draw it"}]),
+        ] {
+            assert!(!brings_new_work(&old, &plan(same.clone())), "{same}");
+        }
+        for new in [
+            json!([{"title": "Find it", "detail": "from metadata"}, {"title": "Draw it"}]),
+            json!([{"title": "Find it"}, {"title": "Resolve it"}, {"title": "Draw it"}]),
+        ] {
+            assert!(brings_new_work(&old, &plan(new.clone())), "{new}");
+        }
     }
 
     #[test]

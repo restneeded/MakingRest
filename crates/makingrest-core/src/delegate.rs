@@ -864,13 +864,126 @@ pub fn guarded_executor_prompt() -> &'static str {
 /// The heading of `visual_stages_prompt`, for finding it in a prompt.
 pub const VISUAL_STAGES_HEADING: &str = "## A goal that draws what the game shows";
 
-/// Whether `goal` asks for drawing on top of the game's view: world positions projected to
-/// the screen, boxes around entities, skeleton displays, or off-screen indicators; or for
-/// what depends on whether the game shows a target: chams, visibility checks, occlusion,
-/// aim targeting and locks, bones, or shooting and locking through walls. Such a goal gets `visual_stages_prompt` in its planner's prompt; any other goal does not.
-pub fn visual_goal(goal: &str) -> bool {
-    // Lowercase words separated by single spaces, with one in front, so a phrase matches
-    // only from the start of a word and a plural still matches ("entity boxes").
+/// Phrases of a goal that draws on the game's view, matched by `has_phrase`.
+const DRAWING_PHRASES: &[&str] = &[
+    " world to screen",
+    " worldtoscreen",
+    " w2s ",
+    " projected world position",
+    " project world position",
+    " projecting world position",
+    " projects world position",
+    " entity box",
+    " entity bounding box",
+    " esp box",
+    " box esp",
+    " skeleton display",
+    " skeleton esp",
+    " skeleton overlay",
+    " skeleton lines",
+    " display skeleton",
+    " draw skeleton",
+    " render skeleton",
+    " bone esp",
+    " off screen indicator",
+    " offscreen indicator",
+    " off screen arrow",
+    " offscreen arrow",
+    // Bones, by the whole word only ("bonus" and "trombone" are not bones).
+    " bone ",
+    " bones ",
+];
+
+/// Phrases of a goal that depends on whether the game shows a target.
+const VISIBILITY_PHRASES: &[&str] = &[
+    // Chams: models drawn in one appearance when visible and another when occluded.
+    " chams",
+    " cham ",
+    " xqz ",
+    // Visibility checks and occlusion.
+    " visibility check",
+    " visible check",
+    " vis check",
+    " vischeck",
+    " visibility test",
+    " visible test",
+    " visible bone",
+    " visible target",
+    " visible enem",
+    " visible player",
+    " line of sight",
+    " occlu",
+    // Aim targeting and locks.
+    " aimbot",
+    " aim bot",
+    " aim assist",
+    " aim target",
+    " aim lock",
+    " aimlock",
+    " aim at target",
+    " aim at enem",
+    " aim at player",
+    " silent aim",
+    " triggerbot",
+    " trigger bot",
+    " target lock",
+    " lock on target",
+    " lock onto target",
+    // Shooting or locking through walls.
+    " shoot through wall",
+    " shoots through wall",
+    " shooting through wall",
+    " shot through wall",
+    " lock through wall",
+    " locks through wall",
+    " locking through wall",
+    " aim through wall",
+    " aims through wall",
+    " aiming through wall",
+    " target through wall",
+    " targeting through wall",
+    " wallbang",
+];
+
+/// Phrases that ask for visibility only in a goal already known to draw on the game's
+/// view; alone they could be about any interface.
+const DRAWN_VISIBILITY_PHRASES: &[&str] = &[
+    " visibility ",
+    " when visible",
+    " while visible",
+    " if visible",
+    " only visible",
+    " visible only",
+    " aims ",
+    " aiming ",
+];
+
+/// Phrases of the other things called ESP: the x86 stack pointer, the IPsec protocol, and
+/// the Espressif chips.
+const OTHER_ESP_PHRASES: &[&str] = &[
+    " ebp ",
+    " esp register",
+    " esp relative",
+    " esp based",
+    " esp delta",
+    " stack pointer",
+    " stack frame",
+    " mov esp",
+    " push esp",
+    " pop esp",
+    " ipsec",
+    " encapsulating security",
+    " esp packet",
+    " esp header",
+    " esp idf",
+    " espressif",
+    " microcontroller",
+    " firmware",
+];
+
+/// `goal` as lowercase words separated by single spaces, with one on each side, so a phrase
+/// matches only from the start of a word and a plural still matches ("entity boxes").
+fn spaced_words(goal: &str) -> String {
     let mut text = String::from(" ");
     for c in goal.chars().flat_map(char::to_lowercase) {
         if c.is_alphanumeric() {
@@ -879,97 +992,228 @@ pub fn visual_goal(goal: &str) -> bool {
             text.push(' ');
         }
     }
-    const PHRASES: &[&str] = &[
-        " world to screen",
-        " worldtoscreen",
-        " w2s ",
-        " projected world position",
-        " project world position",
-        " projecting world position",
-        " projects world position",
-        " entity box",
-        " entity bounding box",
-        " esp box",
-        " box esp",
-        " skeleton display",
-        " skeleton esp",
-        " skeleton overlay",
-        " skeleton lines",
-        " display skeleton",
-        " draw skeleton",
-        " render skeleton",
-        " bone esp",
-        " off screen indicator",
-        " offscreen indicator",
-        " off screen arrow",
-        " offscreen arrow",
-        // Chams: models drawn in one appearance when visible and another when occluded.
-        " chams",
-        " cham ",
-        " xqz ",
-        // Visibility checks and occlusion.
-        " visibility check",
-        " visible check",
-        " vis check",
-        " vischeck",
-        " visibility test",
-        " visible test",
-        " visible bone",
-        " visible target",
-        " visible enem",
-        " visible player",
-        " line of sight",
-        " occlu",
-        // Aim targeting and locks.
-        " aimbot",
-        " aim bot",
-        " aim assist",
-        " aim target",
-        " aim lock",
-        " aimlock",
-        " aim at target",
-        " aim at enem",
-        " aim at player",
-        " silent aim",
-        " triggerbot",
-        " trigger bot",
-        " target lock",
-        " lock on target",
-        " lock onto target",
-        // Bones, by the whole word only ("bonus" and "trombone" are not bones).
-        " bone ",
-        " bones ",
-        // Shooting or locking through walls.
-        " shoot through wall",
-        " shoots through wall",
-        " shooting through wall",
-        " shot through wall",
-        " lock through wall",
-        " locks through wall",
-        " locking through wall",
-        " aim through wall",
-        " aims through wall",
-        " aiming through wall",
-        " target through wall",
-        " targeting through wall",
-        " wallbang",
-    ];
     text.push(' ');
-    PHRASES.iter().any(|phrase| text.contains(phrase))
+    text
+}
+
+fn has_phrase(text: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|phrase| text.contains(phrase))
+}
+
+/// Whether `goal` names an ESP, the overlay, by that word alone. `text` is its
+/// `spaced_words`. "esp." for "especially", and the other things called ESP, do not count.
+fn names_esp(goal: &str, text: &str) -> bool {
+    if has_phrase(text, OTHER_ESP_PHRASES) {
+        return false;
+    }
+    let lower = goal.to_ascii_lowercase();
+    lower.match_indices("esp").any(|(at, word)| {
+        let (before, after) = (&lower[..at], &lower[at + word.len()..]);
+        if before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric) {
+            return false;
+        }
+        let next = after
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|w| !w.is_empty())
+            .unwrap_or("");
+        // A bare number follows a register or a chip ("esp+8", "ESP 32"), not an overlay
+        // ("esp 2d boxes").
+        if next.starts_with("0x") || (!next.is_empty() && next.chars().all(|c| c.is_ascii_digit()))
+        {
+            return false;
+        }
+        // "esp." or ", esp" and then a word that opens a clause means "especially".
+        let opens_clause = matches!(
+            next,
+            "the" | "when" | "if" | "for" | "with" | "on" | "in" | "during" | "under" | "around"
+        );
+        let aside = before.trim_end().ends_with([',', '(', ';']);
+        let dotted = after.starts_with('.');
+        let abbreviated = !goal[at..].starts_with("ESP")
+            && ((opens_clause && (aside || dotted)) || (aside && dotted && !next.is_empty()));
+        !abbreviated
+    })
+}
+
+/// Whether the goal complains that something drawn does not keep to who it is drawn for:
+/// a drawn thing, a negation, attach, follow, stick, or track, and a target, in that order
+/// ("the boxes are not sticking to players"). `text` is the goal's `spaced_words`.
+fn drawing_not_attached(text: &str) -> bool {
+    /// How many words may come between one part of the complaint and the next.
+    const GAP: usize = 4;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let drawn = |i: usize| match words[i] {
+        "esp" | "boxes" | "overlay" | "overlays" | "skeleton" | "skeletons" | "tracers"
+        | "snaplines" | "nametags" => true,
+        // Not the box of a form.
+        "box" => {
+            i == 0
+                || !matches!(
+                    words[i - 1],
+                    "text" | "search" | "check" | "combo" | "list" | "dialog" | "input" | "loot"
+                )
+        }
+        _ => false,
+    };
+    let negated = |i: usize| {
+        matches!(
+            words[i],
+            "not"
+                | "isn"
+                | "isnt"
+                | "aren"
+                | "arent"
+                | "doesn"
+                | "doesnt"
+                | "don"
+                | "dont"
+                | "won"
+                | "wont"
+                | "never"
+                | "no"
+                | "stop"
+                | "stops"
+                | "stopped"
+                | "fail"
+                | "fails"
+                | "failing"
+        )
+    };
+    let keeps = |i: usize| {
+        matches!(
+            words[i],
+            "attach"
+                | "attaches"
+                | "attached"
+                | "attaching"
+                | "follow"
+                | "follows"
+                | "following"
+                | "stick"
+                | "sticks"
+                | "sticking"
+                | "track"
+                | "tracks"
+                | "tracking"
+        )
+    };
+    let target = |i: usize| {
+        matches!(
+            words[i],
+            "player"
+                | "players"
+                | "enemy"
+                | "enemies"
+                | "entity"
+                | "entities"
+                | "teammate"
+                | "teammates"
+                | "npc"
+                | "npcs"
+        )
+    };
+    let after = |i: usize| i + 1..words.len().min(i + 2 + GAP);
+    (0..words.len()).filter(|&i| drawn(i)).any(|i| {
+        after(i)
+            .filter(|&j| negated(j))
+            .any(|j| after(j).filter(|&k| keeps(k)).any(|k| after(k).any(target)))
+    })
+}
+
+/// Whether `goal` draws on top of the game's view: world positions projected to the screen,
+/// boxes around entities, an ESP, skeleton displays, bones, or off-screen indicators.
+fn drawing_goal(goal: &str, text: &str) -> bool {
+    has_phrase(text, DRAWING_PHRASES) || names_esp(goal, text) || drawing_not_attached(text)
+}
+
+/// Whether `goal` asks for drawing on top of the game's view, or is a `visibility_goal`.
+/// Such a goal gets `visual_stages_prompt` in its planner's prompt; any other goal does not.
+pub fn visual_goal(goal: &str) -> bool {
+    visibility_goal(goal) || drawing_goal(goal, &spaced_words(goal))
+}
+
+/// Whether `goal` asks for what depends on whether the game shows a target: chams,
+/// visibility checks, occlusion, aim targeting and locks, or shooting and locking through
+/// walls. Its stages then validate visibility; an ordinary ESP box needs none.
+pub fn visibility_goal(goal: &str) -> bool {
+    let text = spaced_words(goal);
+    if has_phrase(&text, VISIBILITY_PHRASES) {
+        return true;
+    }
+    // "fix the esp and aim", but not "my aim is to fix the esp".
+    let aims = || {
+        let mut words = text.split_whitespace().skip_while(|w| *w != "aim");
+        words.next().is_some() && !matches!(words.next(), Some("is" | "to" | "of" | "for" | "here"))
+    };
+    drawing_goal(goal, &text) && (has_phrase(&text, DRAWN_VISIBILITY_PHRASES) || aims())
 }
 
 /// Added to the planner's prompt when its goal is a `visual_goal`, so the work is staged
-/// and a failure is found in its stage rather than by rebuilding everything. Executors
-/// never see it; each gets one stage from the planner's handoff.
-pub fn visual_stages_prompt() -> &'static str {
-    "## A goal that draws what the game shows\n\
-     This goal projects world positions to the screen, draws entity boxes, skeletons, chams, or off-screen indicators, or checks visibility to draw, aim at, or lock onto targets. Such work can fail in several separate places, and rebuilding all of it does not tell you which. Work through these stages in order, and hand each executor exactly one stage: never put two stages in one handoff.\n\
-     1. Inputs. Complete the semantic inputs first: every value the drawing needs (the view or view-projection matrix, the screen size, the entity list, positions, bones, and per-bone visibility where the goal uses them), each resolved, named, and stored where the drawing code reads it. Hand out no drawing work before this stage is done.\n\
-     2. Samples. Validate live samples of the matrix and the entities: read the matrix and a few entities and check that they make sense (finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene). Report a sample that fails; do not draw around it.\n\
-     3. Visibility validation (VISIBILITY_VALIDATION). Required after the samples pass and before any rendering or targeting. For each bone or target the goal draws, aims at, or locks onto, collect known visible samples and known occluded samples (the same bone in clear view and behind a wall) and check that the visibility read tells every one of them apart. Require fresh, explicit visibility read per bone for the current frame: never infer visibility from health, team, distance, or whether the point projects onto the screen, and treat visibility that is unknown or stale as not visible. Select targets only after occluded ones are filtered out, and release a lock as soon as its target's visibility becomes unknown, stale, or occluded. A goal that neither draws by visibility nor targets still has this stage confirm that nothing it draws or selects reads visibility.\n\
-     4. Render self-test. Run the renderer's deterministic self-test (fixed shapes at fixed screen positions, with no game data) and see it draw before you debug any input. If it does not draw, the render host is at fault, not the data. For chams, the self-test draws the visible appearance and the occluded appearance as separate fixed cases and tests each independently: one passing never stands in for the other.\n\
-     5. Live check. After launch, take timed screenshots, a few seconds apart and only once the game window has had time to draw, and compare them with what the goal asks to see.\n\
-     When a stage fails, have the executor classify the failure as exactly one of these, with its evidence: DATA_MISSING (an input is absent or unresolved), PROJECTION_INVALID (the inputs are present but projected points are off screen, not finite, or in the wrong place), RENDER_HOST_FAILED (the self-test does not draw, or the overlay or its window does not show), NO_VISIBLE_TARGET (everything works but nothing to draw is in view), VISIBILITY_MISSING (fresh, explicit per-bone visibility is absent, stale, or only inferred from health, team, distance, or projection), or OCCLUDED_TARGET (a target known to be occluded is drawn as visible, selected, or kept locked). Then hand out a narrow fix for that one stage: for VISIBILITY_MISSING, only the per-bone visibility read; for OCCLUDED_TARGET, only the occlusion filter, the target selection, or the lock release. Do not rebuild the inputs, the projection, and the renderer together, and do not redo a stage that has already passed."
+/// and a failure is found in its stage rather than by rebuilding everything. `visibility`
+/// is whether it is a `visibility_goal`, which adds the visibility stage, its self-test
+/// cases, and its failures. Executors never see it; each gets one stage from the planner's
+/// handoff.
+pub fn visual_stages_prompt(visibility: bool) -> String {
+    let (intro, inputs) = if visibility {
+        (
+            "This goal draws on the game's view (boxes, skeletons, chams, or off-screen indicators), or checks visibility to draw, aim at, or lock onto targets.",
+            "positions, bones, and per-bone visibility where the goal uses them",
+        )
+    } else {
+        (
+            "This goal projects world positions to the screen, or draws entity boxes, skeletons, or off-screen indicators.",
+            "positions, and bones where the goal uses them",
+        )
+    };
+    let mut stages = vec![
+        "Attach and preflight. Before any research into inputs, confirm that the program runs against the live game: the driver, device, or memory source it reads through is present and opens; the game's process and window are found and attached to; one known value, such as the header at the main module's base, reads back right; and the frame counter, log, or snapshot keeps advancing. Hand out no work on offsets, matrices, bones, or drawing before this stage passes.".to_string(),
+        format!("Inputs. Complete the semantic inputs first: every value the drawing needs (the view or view-projection matrix, the screen size, the entity list, {inputs}), each resolved, named, and stored where the drawing code reads it. Hand out no drawing work before this stage is done."),
+        "Samples. Validate live samples of the matrix and the entities: read the matrix and a few entities and check that they make sense (finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene). Report a sample that fails; do not draw around it.".to_string(),
+    ];
+    if visibility {
+        stages.push("Visibility validation (VISIBILITY_VALIDATION). Required after the samples pass and before any rendering or targeting. For each bone or target the goal draws, aims at, or locks onto, collect known visible samples and known occluded samples (the same bone in clear view and behind a wall) and check that the visibility read tells every one of them apart. Require fresh, explicit visibility read per bone for the current frame: never infer visibility from health, team, distance, or whether the point projects onto the screen, and treat visibility that is unknown or stale as not visible. Select targets only after occluded ones are filtered out, and release a lock as soon as its target's visibility becomes unknown, stale, or occluded.".into());
+    }
+    let mut self_test = String::from(
+        "Render self-test. Run the renderer's deterministic self-test (fixed shapes at fixed screen positions, with no game data) and see it draw before you debug any input. If it does not draw, the render host is at fault, not the data.",
+    );
+    if visibility {
+        self_test.push_str(" For chams, the self-test draws the visible appearance and the occluded appearance as separate fixed cases and tests each independently: one passing never stands in for the other.");
+    }
+    stages.push(self_test);
+    stages.push("Live check. After launch, and only once the game window has had time to draw, have an executor that takes images use record_screen, whose timed frames show whether what is drawn keeps to its target while the target and the camera move, and compare the frames with what the goal asks to see. One still screenshot does not show tracking. Without record_screen, live tracking is unchecked: say so when you finish, and do not claim that it works.".into());
+
+    let mut failures = vec![
+        "DATA_SOURCE_UNAVAILABLE (the driver, device, or memory source it reads through is absent or does not open)",
+        "ATTACH_FAILED (the source works, but the game, its process, or its window was not found or attached to)",
+        "FRAME_STALLED (it attached, but the frame, log, or snapshot stopped updating)",
+        "DATA_MISSING (an input is absent or unresolved)",
+        "PROJECTION_INVALID (the inputs are present but projected points are off screen, not finite, or in the wrong place)",
+        "RENDER_HOST_FAILED (the self-test does not draw, or the overlay or its window does not show)",
+        "NO_VISIBLE_TARGET (everything works but nothing to draw is in view)",
+    ];
+    let mut fixes = String::from(
+        "for DATA_SOURCE_UNAVAILABLE, only getting the source the project already uses present and open, or telling the person what they need to start or connect; for ATTACH_FAILED, only finding and attaching to the process or window; for FRAME_STALLED, only the loop, thread, or snapshot handoff that stopped",
+    );
+    if visibility {
+        failures.extend([
+            "VISIBILITY_MISSING (fresh, explicit per-bone visibility is absent, stale, or only inferred from health, team, distance, or projection)",
+            "OCCLUDED_TARGET (a target known to be occluded is drawn as visible, selected, or kept locked)",
+        ]);
+        fixes.push_str("; for VISIBILITY_MISSING, only the per-bone visibility read; for OCCLUDED_TARGET, only the occlusion filter, the target selection, or the lock release");
+    }
+    let last = failures.pop().unwrap_or_default();
+
+    let mut text = format!(
+        "{VISUAL_STAGES_HEADING}\n{intro} Such work can fail in several separate places, and rebuilding all of it does not tell you which. Work through these stages in order, and hand each executor exactly one stage: never put two stages in one handoff.\n"
+    );
+    for (i, stage) in stages.iter().enumerate() {
+        text.push_str(&format!("{}. {stage}\n", i + 1));
+    }
+    text.push_str(&format!(
+        "When a stage fails, have the executor classify the failure as exactly one of these, with its evidence: {}, or {last}. Rule out the first three, in that order, before any research into geometry (matrices, offsets, bones, or projection): an absent source or a frozen frame makes correct geometry look wrong. Then hand out a narrow fix for that one stage: {fixes}. Do not rebuild the inputs, the projection, and the renderer together, and do not redo a stage that has already passed.",
+        failures.join(", ")
+    ));
+    text
 }
 
 /// Told to the planner when the person changes the executor to one that differs in whether
@@ -2528,6 +2772,8 @@ mod tests {
             "Implement a world-to-screen function and an ESP box overlay",
             "draw_skeleton for every entity",
             "Render skeleton lines between bones",
+            "Read the head bone position",
+            "Pick the closest of the bones",
         ] {
             assert!(visual_goal(goal), "{goal}");
         }
@@ -2548,15 +2794,19 @@ mod tests {
 
     #[test]
     fn visual_stages_are_ordered_one_per_handoff_and_classify_failures() {
-        let text = visual_stages_prompt();
+        let text = visual_stages_prompt(true);
         assert!(text.starts_with(VISUAL_STAGES_HEADING), "{text}");
         let order = [
-            "1. Inputs. Complete the semantic inputs first",
-            "2. Samples. Validate live samples of the matrix and the entities",
-            "3. Visibility validation (VISIBILITY_VALIDATION).",
-            "4. Render self-test. Run the renderer's deterministic self-test",
+            "1. Attach and preflight. Before any research into inputs",
+            "2. Inputs. Complete the semantic inputs first",
+            "3. Samples. Validate live samples of the matrix and the entities",
+            "4. Visibility validation (VISIBILITY_VALIDATION).",
+            "5. Render self-test. Run the renderer's deterministic self-test",
             "before you debug any input",
-            "5. Live check. After launch, take timed screenshots",
+            "6. Live check. After launch",
+            "DATA_SOURCE_UNAVAILABLE",
+            "ATTACH_FAILED",
+            "FRAME_STALLED",
             "DATA_MISSING",
             "PROJECTION_INVALID",
             "RENDER_HOST_FAILED",
@@ -2637,9 +2887,6 @@ mod tests {
         "Keep the target lock while the key is held",
         "Lock on target when the key is pressed",
         "Lock onto targets in view",
-        // Bones.
-        "Read the head bone position",
-        "Pick the closest of the bones",
         // Through walls.
         "Stop it shooting through walls",
         "It shoots through walls",
@@ -2660,6 +2907,7 @@ mod tests {
     fn chams_aim_and_visibility_goals_are_visual_goals() {
         for goal in VISIBILITY_GOALS {
             assert!(visual_goal(goal), "{goal}");
+            assert!(visibility_goal(goal), "{goal}");
         }
         // Near misses that share letters or words, and goals that never were visual.
         for goal in [
@@ -2686,13 +2934,13 @@ mod tests {
 
     #[test]
     fn visibility_is_validated_per_bone_before_rendering_or_targeting() {
-        let text = visual_stages_prompt();
-        // The new stage sits after the samples and before the render self-test, and the
+        let text = visual_stages_prompt(true);
+        // The stage sits after the samples and before the render self-test, and the
         // other stages keep their order.
-        let samples = text.find("2. Samples.").unwrap();
-        let visibility = text.find("3. Visibility validation").unwrap();
-        let render = text.find("4. Render self-test.").unwrap();
-        let live = text.find("5. Live check.").unwrap();
+        let samples = text.find("3. Samples.").unwrap();
+        let visibility = text.find("4. Visibility validation").unwrap();
+        let render = text.find("5. Render self-test.").unwrap();
+        let live = text.find("6. Live check.").unwrap();
         assert!(
             samples < visibility && visibility < render && render < live,
             "{text}"
@@ -2739,6 +2987,9 @@ mod tests {
                 let prompt = executor_goal("Read the bone visibility mask", goal, probe);
                 for word in [
                     VISUAL_STAGES_HEADING,
+                    "DATA_SOURCE_UNAVAILABLE",
+                    "ATTACH_FAILED",
+                    "FRAME_STALLED",
                     "VISIBILITY_VALIDATION",
                     "VISIBILITY_MISSING",
                     "OCCLUDED_TARGET",
@@ -2748,6 +2999,9 @@ mod tests {
             }
         }
         for word in [
+            "DATA_SOURCE_UNAVAILABLE",
+            "ATTACH_FAILED",
+            "FRAME_STALLED",
             "VISIBILITY_VALIDATION",
             "VISIBILITY_MISSING",
             "OCCLUDED_TARGET",
@@ -2761,6 +3015,168 @@ mod tests {
                 for side_by_side in [false, true] {
                     assert!(!planner_prompt(desktop, side_by_side).contains(word));
                 }
+            }
+        }
+    }
+
+    /// A person's own words, as given to a run that then got no stages.
+    const ROB_RUN_GOAL: &str = "This is a previous cheat for rob run that needs to be fixed, im having esp issues not attaching to players";
+
+    #[test]
+    fn an_esp_and_its_attach_complaints_are_ordinary_visual_goals() {
+        for goal in [
+            ROB_RUN_GOAL,
+            // The word on its own.
+            "fix esp",
+            "ESP",
+            "Add ESP for enemies",
+            "add esp, menu and config",
+            "fix the radar, ESP in the menu too",
+            "My ESP: names are wrong",
+            "fix the esp. it broke after the update",
+            "esp 2d is offset",
+            "The aim is to fix the ESP",
+            // Attach, follow, stick, and track, with the word and without it.
+            "esp won't attach to players",
+            "ESP not following enemies",
+            "the esp doesn't stick to players",
+            "esp stopped tracking players",
+            "The boxes are not attaching to players",
+            "boxes dont follow the enemy",
+            "overlay isn't sticking to the players",
+            "Skeletons never track the right entity",
+            "the box does not stay attached to a player",
+        ] {
+            assert!(visual_goal(goal), "{goal}");
+            assert!(!visibility_goal(goal), "{goal}");
+        }
+        for goal in [
+            // Other words, and other things called ESP.
+            "Add an espresso timer",
+            "Scrape scores from ESPN",
+            "Write a response parser",
+            "Flash the ESP32 board",
+            "Read a sensor with ESP-IDF",
+            "Blink an LED on an ESP 32",
+            "Fix mov eax, [esp+8] in the lifter",
+            "Track the esp register across calls",
+            "Restore esp from ebp in the epilogue",
+            "Parse IPsec ESP and AH packets",
+            // "Especially".
+            "Speed up the build, esp. on Windows",
+            "Improve the docs (esp. error messages)",
+            "Clean up the parser, esp when input is empty",
+            // The verbs without a drawing that fails to keep to someone.
+            "Attach the debugger to the player process",
+            "The debugger is not attaching to the player process",
+            "Track player stats in a table",
+            "Follow players on the social page",
+            "The search box does not follow player names",
+            "The boxes do not stick to the grid",
+            "The overlay tracks player stats",
+        ] {
+            assert!(!visual_goal(goal), "{goal}");
+            assert!(!visibility_goal(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn only_goals_that_depend_on_visibility_ask_for_it() {
+        for goal in [
+            "Draw entity boxes around every player",
+            "Draw ESP boxes and names",
+            "Add a skeleton display for each enemy",
+            "Show off-screen indicators for enemies behind the camera",
+            "Read the head bone position",
+            "My aim is to fix the ESP boxes",
+        ] {
+            assert!(visual_goal(goal) && !visibility_goal(goal), "{goal}");
+        }
+        for goal in [
+            "Fix the esp and aim",
+            "Color the ESP boxes by visibility",
+            "Draw ESP only when visible",
+            "Fix the ESP boxes and chams",
+            "aim at the head bone",
+        ] {
+            assert!(visual_goal(goal) && visibility_goal(goal), "{goal}");
+        }
+        // Words that ask for visibility only beside a drawing.
+        for goal in ["Toggle the sidebar visibility", "Show it only when visible"] {
+            assert!(!visual_goal(goal) && !visibility_goal(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_esp_keeps_every_stage_but_visibility() {
+        let ordinary = visual_stages_prompt(false);
+        let full = visual_stages_prompt(true);
+        for part in [
+            "VISIBILITY",
+            "Visibility",
+            "visibility",
+            "occluded",
+            "OCCLUDED_TARGET",
+            "chams",
+            "aim at",
+            "lock",
+        ] {
+            assert!(!ordinary.contains(part), "{part}");
+        }
+        let mut from = 0;
+        for part in [
+            VISUAL_STAGES_HEADING,
+            "\n1. Attach and preflight.",
+            "\n2. Inputs.",
+            "\n3. Samples.",
+            "\n4. Render self-test.",
+            "\n5. Live check.",
+            "DATA_SOURCE_UNAVAILABLE (",
+            "ATTACH_FAILED (",
+            "FRAME_STALLED (",
+            "DATA_MISSING (",
+            "PROJECTION_INVALID (",
+            "RENDER_HOST_FAILED (",
+            "or NO_VISIBLE_TARGET (",
+        ] {
+            let at = ordinary[from..]
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} after byte {from}"));
+            from += at + part.len();
+        }
+        // The stages both have are worded the same in both.
+        for name in ["Attach and preflight.", "Samples.", "Live check."] {
+            let stage = |text: &str| {
+                text.lines()
+                    .find_map(|l| l.split_once(". ").filter(|(_, l)| l.starts_with(name)))
+                    .map(|(_, l)| l.to_string())
+                    .unwrap_or_else(|| panic!("{name}"))
+            };
+            assert_eq!(stage(&ordinary), stage(&full));
+        }
+        assert!(ordinary.contains("hand each executor exactly one stage"));
+    }
+
+    #[test]
+    fn source_attach_and_frame_failures_are_fixed_before_geometry() {
+        for text in [visual_stages_prompt(false), visual_stages_prompt(true)] {
+            for part in [
+                "Before any research into inputs, confirm that the program runs against the live game",
+                "Hand out no work on offsets, matrices, bones, or drawing before this stage passes",
+                "DATA_SOURCE_UNAVAILABLE (the driver, device, or memory source it reads through is absent or does not open)",
+                "ATTACH_FAILED (the source works, but the game, its process, or its window was not found or attached to)",
+                "FRAME_STALLED (it attached, but the frame, log, or snapshot stopped updating)",
+                "Rule out the first three, in that order, before any research into geometry",
+                "for DATA_SOURCE_UNAVAILABLE, only getting the source the project already uses present and open",
+                "for ATTACH_FAILED, only finding and attaching to the process or window",
+                "for FRAME_STALLED, only the loop, thread, or snapshot handoff that stopped",
+                "Do not rebuild the inputs, the projection, and the renderer together",
+                // Tracking is judged from timed frames, and never claimed without them.
+                "have an executor that takes images use record_screen",
+                "One still screenshot does not show tracking",
+                "Without record_screen, live tracking is unchecked",
+            ] {
+                assert!(text.contains(part), "{part}");
             }
         }
     }

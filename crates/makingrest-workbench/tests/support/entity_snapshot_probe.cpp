@@ -848,7 +848,435 @@ void check_visibility() {
     rejected("max_age not finite", [](Layout& l) { l.visibility.max_age = kNan; });
 }
 
+constexpr std::uint64_t kFrame = 0x51000000;
+constexpr std::uint64_t kActiveCamera = 0x52000000;  // A pointer to one of the cameras
+constexpr std::uint64_t kCameras = 0x53000000;
+constexpr std::uint64_t kCameraMatrix = 0x40;
+constexpr std::uint64_t kCameraFrame = 0x80;
+constexpr std::uint64_t kTransforms = 0x60000000;
+constexpr std::uint32_t kTransform = 0x60;  // In the entity, a pointer to its transform
+
+// Entities whose positions are sums over a transform hierarchy, seen by the active camera. What is
+// stored at kPosition and kHead in them is wrong, so that any use of it shows.
+struct SemanticWorld : VisibleWorld {
+    static constexpr int kDepth = 3;
+    int generation_calls = 0;
+    int matrix_calls = 0;
+    int position_calls = 0;
+    std::vector<std::uint32_t> asked;  // Slots of the last position call
+    bool positions_fail = false;
+    bool failed = false;  // A read failed as a whole.
+
+    SemanticWorld() {
+        layout.view_matrix = 0;
+        layout.position = 0;
+        layout.head.reset();
+        layout.head_rise[1] = 2.0f;
+        layout.semantic.generation = read_generation;
+        layout.semantic.view_projection = read_matrix;
+        layout.semantic.positions = read_positions;
+        layout.semantic.context = this;
+        put_frame(7, 0, 10.0f);
+        for (int i = 0; i < 3; ++i) memory.put<std::uint64_t>(at(i) + kTransform, transform(i));
+    }
+    SemanticWorld(const SemanticWorld&) = delete;
+    SemanticWorld& operator=(const SemanticWorld&) = delete;
+
+    static std::uint64_t transform(int i) {
+        return kTransforms + static_cast<std::uint64_t>(i) * 0x10000;
+    }
+    static std::uint64_t hierarchy(int i) { return transform(i) + 0x1000; }
+    static std::uint64_t camera(int number) {
+        return kCameras + static_cast<std::uint64_t>(number) * 0x1000;
+    }
+
+    // Everything the game changes in one frame. Entity i ends up at (x + i, 2, 5).
+    void put_frame(std::uint32_t frame, int active, float x) {
+        memory.put(kFrame, frame);
+        memory.put<std::uint64_t>(kActiveCamera, camera(active));
+        for (int c = 0; c < 2; ++c) {
+            const float matrix[16] = {1.5f + static_cast<float>(c), 0, 0, 0, 0, 2, 0, 0, 0, 0, 1,
+                                      -0.1f, 0, 0, 1, 0};
+            memory.put(camera(c) + kCameraMatrix, matrix);
+            memory.put(camera(c) + kCameraFrame, frame);
+        }
+        for (int i = 0; i < 3; ++i) {
+            memory.put<std::uint64_t>(transform(i), hierarchy(i));
+            memory.put<std::int32_t>(transform(i) + 8, kDepth - 1);
+            memory.put<std::uint64_t>(hierarchy(i), hierarchy(i) + 0x1000);
+            memory.put<std::uint64_t>(hierarchy(i) + 8, hierarchy(i) + 0x2000);
+            memory.put(hierarchy(i) + 16, frame);
+            const Point locals[kDepth] = {{x, 0, 5}, {static_cast<float>(i), 0, 0}, {0, 2, 0}};
+            const std::int32_t parents[kDepth] = {-1, 0, 1};
+            memory.put(hierarchy(i) + 0x1000, locals);
+            memory.put(hierarchy(i) + 0x2000, parents);
+        }
+    }
+
+    template <typename T>
+    bool fetch(const MemoryReader& reader, std::uint64_t address, T& value) {
+        if (address < kLowestAddress) return false;
+        ReadRange range{address, &value, sizeof(value), 0};
+        if (!reader.read(reader.context, &range, 1)) {
+            failed = true;
+            return false;
+        }
+        return range.bytes_read == sizeof(value);
+    }
+
+    static bool read_generation(void* context, const MemoryReader& reader,
+                                std::uint64_t& generation) {
+        SemanticWorld& world = *static_cast<SemanticWorld*>(context);
+        ++world.generation_calls;
+        std::uint32_t frame = 0;
+        if (!world.fetch(reader, kFrame, frame)) return false;
+        generation = frame;
+        return true;
+    }
+
+    static bool read_matrix(void* context, const MemoryReader& reader, std::uint64_t,
+                            SemanticMatrix& matrix) {
+        SemanticWorld& world = *static_cast<SemanticWorld*>(context);
+        ++world.matrix_calls;
+        world.failed = false;
+        std::uint64_t active = 0;
+        std::uint32_t frame = 0;
+        if (world.fetch(reader, kActiveCamera, active) && active != 0 &&
+            world.fetch(reader, active + kCameraMatrix, matrix.values) &&
+            world.fetch(reader, active + kCameraFrame, frame)) {
+            matrix.generation = frame;
+        }
+        return !world.failed;
+    }
+
+    static bool read_positions(void* context, const MemoryReader& reader, std::uint64_t,
+                               SemanticPosition* entities, std::size_t count) {
+        SemanticWorld& world = *static_cast<SemanticWorld*>(context);
+        ++world.position_calls;
+        world.failed = false;
+        world.asked.clear();
+        for (std::size_t i = 0; i < count; ++i) {
+            world.asked.push_back(entities[i].index);
+            world.read_position(reader, entities[i]);
+        }
+        return !world.failed && !world.positions_fail;
+    }
+
+    void read_position(const MemoryReader& reader, SemanticPosition& entity) {
+        std::uint64_t address = 0, tree = 0, locals = 0, parents = 0;
+        std::int32_t node = -1;
+        std::uint32_t frame = 0;
+        if (!fetch(reader, entity.address + kTransform, address) ||
+            !fetch(reader, address, tree) || !fetch(reader, address + 8, node) ||
+            !fetch(reader, tree, locals) || !fetch(reader, tree + 8, parents) ||
+            !fetch(reader, tree + 16, frame)) {
+            return;
+        }
+        for (int depth = 0; node >= 0; ++depth) {
+            Point local{};
+            const auto place = static_cast<std::uint64_t>(node);
+            if (depth == kDepth || !fetch(reader, locals + place * sizeof(local), local) ||
+                !fetch(reader, parents + place * sizeof(node), node)) {
+                return;
+            }
+            entity.position[0] += local.x;
+            entity.position[1] += local.y;
+            entity.position[2] += local.z;
+        }
+        entity.generation = frame;
+    }
+};
+
+// True when the matrix, every position and the generation are all of one put_frame.
+bool holds_frame(const Snapshot& snapshot, std::uint64_t frame, int camera, float x) {
+    if (snapshot.source_generation != frame ||
+        snapshot.view_matrix[0] != 1.5f + static_cast<float>(camera)) {
+        return false;
+    }
+    for (const Entity& entity : snapshot.entities) {
+        if (entity.position[0] != x + static_cast<float>(entity.index) ||
+            entity.position[1] != 2.0f || entity.position[2] != 5.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void check_semantic_values() {
+    SemanticWorld world;
+    Collector collector;
+    const auto update = [&] { return collector.update(world.memory.reader(64), world.layout); };
+    report("semantic snapshot published", update() == UpdateStatus::Published);
+    const auto first = collector.current();
+    report("semantic matrix and positions",
+           indices(*first) == "0 1 2" && holds_frame(*first, 7, 0, 10.0f));
+    report("semantic head from rise", first->entities[1].head[0] == 11.0f &&
+                                          first->entities[1].head[1] == 4.0f &&
+                                          first->entities[1].head[2] == 5.0f);
+    report("other fields beside semantic positions",
+           first->entities[1].health == 51.0 && std::string(first->entities[1].name) == "unit 1" &&
+               first->entities[1].address == world.at(1) && flags_of(*first, 1) == "VVVV");
+    report("one matrix and one position call per update",
+           world.matrix_calls == 1 && world.position_calls == 1 && world.generation_calls == 2 &&
+               world.asked == std::vector<std::uint32_t>{0, 1, 2});
+
+    world.put_frame(8, 1, 20.0f);
+    report("active camera changed", update() == UpdateStatus::Published);
+    report("new camera and positions in the next snapshot",
+           collector.current()->frame == 2 && holds_frame(*collector.current(), 8, 1, 20.0f));
+    report("earlier semantic snapshot unchanged", holds_frame(*first, 7, 0, 10.0f));
+    world.memory.put<std::uint64_t>(kActiveCamera, SemanticWorld::camera(0));
+    update();
+    report("camera change alone", holds_frame(*collector.current(), 8, 0, 20.0f));
+
+    world.layout.transpose_matrix = true;
+    update();
+    const float* matrix = collector.current()->view_matrix;
+    report("semantic matrix transposed",
+           matrix[0] == 1.5f && matrix[14] == -0.1f && matrix[11] == 1.0f);
+    world.layout.transpose_matrix = false;
+
+    // The entity's own head offset is still allowed, and is read in the same generation.
+    world.layout.head = kHead;
+    update();
+    report("head from the entity", collector.current()->entities[2].head[0] == 2.0f &&
+                                       collector.current()->entities[2].position[0] == 22.0f);
+
+    world.layout.max_entities = 0;
+    report("no entities: no position call",
+           update() == UpdateStatus::Published && world.position_calls == 5 &&
+               collector.current()->entities.empty());
+}
+
+void check_semantic_partial() {
+    const auto omits = [](const char* name, const char* expected, auto change) {
+        SemanticWorld world;
+        change(world);
+        expect_indices(name, world, expected);
+        Collector collector;
+        collector.update(world.memory.reader(1), world.layout);
+        report("  others keep their positions", indices(*collector.current()) == expected &&
+                                                    holds_frame(*collector.current(), 7, 0, 10.0f));
+    };
+    omits("null transform omitted", "0 2", [](SemanticWorld& w) {
+        w.memory.put<std::uint64_t>(w.at(1) + kTransform, 0);
+    });
+    omits("stale transform omitted", "0 2", [](SemanticWorld& w) {
+        w.memory.put<std::uint32_t>(SemanticWorld::hierarchy(1) + 16, 6);
+    });
+    omits("transform from a later generation omitted", "0 2", [](SemanticWorld& w) {
+        w.memory.put<std::uint32_t>(SemanticWorld::hierarchy(1) + 16, 8);
+    });
+    omits("unreadable hierarchy omitted", "1 2", [](SemanticWorld& w) {
+        w.memory.pages.erase((SemanticWorld::hierarchy(0) + 0x1000) / kPageSize);
+    });
+    omits("semantic NaN omitted", "0 1", [](SemanticWorld& w) {
+        w.memory.put(SemanticWorld::hierarchy(2) + 0x1000, kNan);
+    });
+    omits("semantic infinity omitted", "0 1", [](SemanticWorld& w) {
+        w.memory.put(SemanticWorld::hierarchy(2) + 0x1000, kInf);
+    });
+    omits("semantic position out of range omitted", "0 1", [](SemanticWorld& w) {
+        w.memory.put(SemanticWorld::hierarchy(2) + 0x1000, 2e6f);
+    });
+    omits("every transform null: empty snapshot", "", [](SemanticWorld& w) {
+        for (int i = 0; i < 3; ++i) w.memory.put<std::uint64_t>(w.at(i) + kTransform, 0);
+    });
+
+    SemanticWorld world;
+    world.memory.pages.erase(world.at(0) / kPageSize);
+    world.memory.put<std::int32_t>(world.at(2) + kHealth, -1);
+    expect_indices("unreadable and invalid entities omitted", world, "1");
+    report("  without asking for their positions", world.asked == std::vector<std::uint32_t>{1});
+
+    // Entities in the list itself. All are gone, so the list is unreadable, and then one is back.
+    SemanticWorld in_list;
+    in_list.layout.entity_pointers = false;
+    in_list.layout.entity_list = kHeap;
+    in_list.layout.stride = 0x10000;
+    expect_indices("semantic positions of inline entities", in_list, "0 1 2");
+    const auto pages = in_list.memory.pages;
+    for (int i = 0; i < 3; ++i) in_list.memory.pages.erase(in_list.at(i) / kPageSize);
+    expect_status("inline entities unreadable", in_list, UpdateStatus::ReadFailed);
+    in_list.memory.pages = pages;
+    in_list.memory.pages.erase(in_list.at(1) / kPageSize);
+    expect_indices("one inline entity unreadable", in_list, "0 2");
+
+    SemanticWorld narrow;
+    narrow.layout.pointer_size = 4;
+    narrow.layout.stride = 4;
+    for (int i = 0; i < 3; ++i) {
+        narrow.memory.put(narrow.slot(i), static_cast<std::uint32_t>(narrow.at(i)));
+    }
+    expect_indices("semantic positions through 32-bit pointers", narrow, "0 1 2");
+}
+
+void check_semantic_stale() {
+    // Each change leaves new positions in memory, none of which may show.
+    const auto preserves = [](const char* name, UpdateStatus expected, auto change) {
+        SemanticWorld world;
+        Collector collector;
+        collector.update(world.memory.reader(64), world.layout);
+        const auto before = collector.current();
+        world.put_frame(8, 1, 20.0f);
+        change(world);
+        const UpdateStatus status = collector.update(world.memory.reader(64), world.layout);
+        const bool passed = status == expected && collector.current() == before &&
+                            before->frame == 1 && indices(*before) == "0 1 2" &&
+                            holds_frame(*before, 7, 0, 10.0f);
+        report(name, passed);
+        if (!passed) std::printf("     status %d\n", static_cast<int>(status));
+    };
+    const auto active = SemanticWorld::camera(1);
+    preserves("stale: no active camera", UpdateStatus::ReadFailed, [](SemanticWorld& w) {
+        w.memory.put<std::uint64_t>(kActiveCamera, 0);
+    });
+    preserves("stale: camera unreadable", UpdateStatus::ReadFailed, [&](SemanticWorld& w) {
+        w.memory.pages.erase(active / kPageSize);
+    });
+    preserves("stale: matrix from an earlier generation", UpdateStatus::ReadFailed,
+              [&](SemanticWorld& w) { w.memory.put<std::uint32_t>(active + kCameraFrame, 7); });
+    preserves("stale: semantic matrix not finite", UpdateStatus::InvalidData,
+              [&](SemanticWorld& w) { w.memory.put(active + kCameraMatrix + 60, kNan); });
+    preserves("stale: generation unreadable", UpdateStatus::ReadFailed,
+              [](SemanticWorld& w) { w.memory.pages.erase(kFrame / kPageSize); });
+    preserves("stale: position source failed", UpdateStatus::ReadFailed,
+              [](SemanticWorld& w) { w.positions_fail = true; });
+    preserves("stale: no fixed matrix instead", UpdateStatus::BadSetup, [](SemanticWorld& w) {
+        w.memory.put<std::uint64_t>(kActiveCamera, 0);
+        w.layout.view_matrix = kMatrix;
+    });
+
+    // The game moves on, or a read fails, at each read of an update in turn.
+    SemanticWorld counted;
+    Collector counter;
+    counter.update(counted.memory.reader(64), counted.layout);
+    const int calls = counted.memory.calls;
+    bool moved = true, failed = true;
+    for (int i = 0; i < calls; ++i) {
+        SemanticWorld world;
+        Collector collector;
+        collector.update(world.memory.reader(64), world.layout);
+        const auto before = collector.current();
+        world.memory.reset_counts();
+        world.memory.before_call = [&](int call) {
+            if (call == i) world.put_frame(8, 1, 20.0f);
+        };
+        const UpdateStatus status = collector.update(world.memory.reader(64), world.layout);
+        const auto after = collector.current();
+        // Only a change before the first read is in time for this update.
+        moved = moved && (i == 0 ? status == UpdateStatus::Published &&
+                                       holds_frame(*after, 8, 1, 20.0f) && indices(*after) == "0 1 2"
+                                 : status == UpdateStatus::ReadFailed && after == before);
+        world.memory.before_call = nullptr;
+        world.memory.reset_counts();
+        world.memory.fail_call = i;
+        failed = failed &&
+                 collector.update(world.memory.reader(64), world.layout) ==
+                     UpdateStatus::ReadFailed &&
+                 collector.current() == after;
+        world.memory.fail_call = -1;
+        moved = moved &&
+                collector.update(world.memory.reader(64), world.layout) ==
+                    UpdateStatus::Published &&
+                holds_frame(*collector.current(), 8, 1, 20.0f);
+    }
+    report("generations never mixed, whenever the game moves on", calls > 10 && moved);
+    report("any failed read keeps the semantic snapshot", failed);
+
+    SemanticWorld world;
+    Collector collector;
+    collector.update(world.memory.reader(64), world.layout);
+    const auto before = collector.current();
+    world.memory.put<std::uint64_t>(kActiveCamera, 0);
+    collector.update(world.memory.reader(64), world.layout);
+    report("a preserved semantic snapshot keeps its age and expires",
+           collector.current() == before &&
+               candidates_of(*before, 1, std::chrono::milliseconds(50)) == "1111" &&
+               candidates_of(*before, 1, std::chrono::milliseconds(51)) == "0000");
+}
+
+void check_semantic_setup() {
+    const auto rejected = [](const char* name, auto change) {
+        SemanticWorld world;
+        change(world.layout);
+        expect_status(name, world, UpdateStatus::BadSetup);
+        report("  without reading", world.memory.calls == 0 && world.generation_calls == 0 &&
+                                        world.matrix_calls == 0 && world.position_calls == 0);
+    };
+    rejected("both matrix sources", [](Layout& l) { l.view_matrix = kMatrix; });
+    rejected("both position sources", [](Layout& l) { l.position = kPosition; });
+    rejected("semantic matrix with fixed positions", [](Layout& l) {
+        l.semantic.positions = nullptr;
+        l.position = kPosition;
+    });
+    rejected("fixed matrix with semantic positions", [](Layout& l) {
+        l.semantic.view_projection = nullptr;
+        l.view_matrix = kMatrix;
+    });
+    rejected("semantic matrix alone", [](Layout& l) { l.semantic.positions = nullptr; });
+    rejected("semantic positions alone", [](Layout& l) { l.semantic.view_projection = nullptr; });
+    rejected("semantic sources without a generation",
+             [](Layout& l) { l.semantic.generation = nullptr; });
+
+    // The same collector can change between the two kinds, but never within a snapshot.
+    SemanticWorld world;
+    Collector collector;
+    const Layout semantic = world.layout;
+    Layout fixed = semantic;
+    fixed.semantic = SemanticSources{};
+    fixed.semantic.context = &world;  // Not a source by itself
+    fixed.view_matrix = kMatrix;
+    fixed.position = kPosition;
+    collector.update(world.memory.reader(64), semantic);
+    collector.update(world.memory.reader(64), fixed);
+    const auto snapshot = collector.current();
+    report("fixed layout after a semantic one",
+           snapshot->frame == 2 && !snapshot->source_generation && world.matrix_calls == 1 &&
+               snapshot->entities.size() == 3 && snapshot->entities[1].position[0] == 1.0f &&
+               snapshot->entities[1].position[1] == -1.0f);
+}
+
 #ifdef MAKINGREST_OVERLAY
+void check_semantic_figures() {
+    SemanticWorld world;
+    world.memory.put<std::uint64_t>(world.at(1) + kTransform, 0);
+    world.put_frame(7, 0, -1.0f);  // Near the middle of the view
+    world.layout.head_rise[1] = 0.25f;  // Any higher and it is above the view.
+    Collector collector;
+    const auto draw = [&] {
+        collector.update(world.memory.reader(64), world.layout);
+        const auto snapshot = collector.current();
+        bool matches = true;
+        std::string slots;
+        imgui_stub::reset();
+        for_each_figure(
+            *snapshot, FigureOptions{800.0f, 600.0f},
+            [](const Entity&) { return makingrest_figure::StyleRole::Neutral; },
+            [&](const FigureItem& item) {
+                slots += std::to_string(item.entity.index);
+                matches = matches && item.figure.bottom_world == item.entity.position &&
+                          item.figure.row_major_matrix == snapshot->view_matrix;
+                makingrest_figure::draw_figure(item.figure, item.style);
+            });
+        return matches && slots == "02" && imgui_stub::background.rects.size() == 2;
+    };
+    // Entity 2 is at x = 1 and depth 5, so it is right of the middle by 1.5 / 5 of half the width,
+    // then by 2.5 / 5 once the other camera is active.
+    const auto middle = [] {
+        const auto& rects = imgui_stub::background.rects;
+        return rects.size() == 2 ? (rects[1].a.x + rects[1].b.x) / 2.0f : kNan;
+    };
+    report("semantic figures drawn", draw());
+    report("semantic figure place", std::fabs(middle() - 520.0f) < 1.0f);
+    world.put_frame(8, 1, -1.0f);
+    report("semantic figures drawn after a camera change", draw());
+    report("figure follows the active camera", std::fabs(middle() - 600.0f) < 1.0f);
+    world.memory.put<std::uint64_t>(kActiveCamera, 0);
+    report("figures stay while there is no camera",
+           draw() && std::fabs(middle() - 600.0f) < 1.0f && collector.current()->frame == 2);
+}
+
 void check_figures() {
     using makingrest_figure::StyleRole;
     InlineWorld world(3);
@@ -922,8 +1350,13 @@ int main() {
     check_bounds();
     check_order();
     check_visibility();
+    check_semantic_values();
+    check_semantic_partial();
+    check_semantic_stale();
+    check_semantic_setup();
 #ifdef MAKINGREST_OVERLAY
     check_figures();
+    check_semantic_figures();
 #endif
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

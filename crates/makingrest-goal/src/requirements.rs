@@ -113,6 +113,7 @@ pub struct LedgerItem {
 /// The requirements the words of `goal` state. Never empty for a goal with any text.
 pub fn derive_requirements(goal: &str) -> Vec<Requirement> {
     let mut found: Vec<(String, RequirementKind, Proof)> = Vec::new();
+    let topic = Topic::of(goal);
     for line in goal.lines() {
         let line = strip_bullet(line.trim());
         if line.starts_with("```") || is_heading(line) {
@@ -123,26 +124,35 @@ pub fn derive_requirements(goal: &str) -> Vec<Requirement> {
             let listed: Vec<&str> = parts
                 .iter()
                 .copied()
-                .filter(|part| states_condition(part))
+                .filter(|part| states_condition(part, topic))
                 .collect();
             if parts.len() < 2 || listed.is_empty() {
-                push(&mut found, sentence, kind_of(sentence), proof_of(sentence));
+                push(
+                    &mut found,
+                    sentence,
+                    kind_of(sentence),
+                    proof_of(sentence, topic),
+                );
                 continue;
             }
             // The sentence as a whole is judged by what it opens with; its conditions
-            // carry their own proof.
-            push(
-                &mut found,
-                sentence,
-                RequirementKind::Deliverable,
-                proof_of(parts[0]),
-            );
+            // carry their own proof. What is wrong on screen is the point of a sentence
+            // wherever it stands in it.
+            let opening = proof_of(parts[0], topic);
+            let proof = if opening != Proof::UserConfirmation
+                && is_mainly_visual(sentence, &parts, &listed, topic)
+            {
+                Proof::Screenshot
+            } else {
+                opening
+            };
+            push(&mut found, sentence, RequirementKind::Deliverable, proof);
             for part in listed {
                 push(
                     &mut found,
                     part,
                     RequirementKind::Constraint,
-                    proof_of(part),
+                    proof_of(part, topic),
                 );
             }
         }
@@ -152,7 +162,7 @@ pub fn derive_requirements(goal: &str) -> Vec<Requirement> {
             &mut found,
             goal.trim(),
             RequirementKind::Deliverable,
-            proof_of(goal),
+            proof_of(goal, topic),
         );
     }
     if found.len() > MAX_DERIVED {
@@ -283,14 +293,14 @@ fn conditions(sentence: &str) -> Vec<&str> {
 
 /// Whether a part of a sentence is a condition of its own rather than one more thing in
 /// a list.
-fn states_condition(part: &str) -> bool {
+fn states_condition(part: &str, topic: Topic) -> bool {
     let words = Words::of(part);
     // A word or two alone, such as "logs", says too little to be judged.
     if part.split_whitespace().count() < 2 && !part.contains('-') {
         return false;
     }
     matches!(
-        proof_of(part),
+        proof_of(part, topic),
         Proof::LiveTest | Proof::Log | Proof::Screenshot
     ) || words.has_any(&["/w3", "/w4", "/wx", "/wall", "warning", "warnings"])
         || words.starts_any(&["without", "no", "never", "do not", "don't", "must not"])
@@ -321,15 +331,230 @@ fn kind_of(text: &str) -> RequirementKind {
     }
 }
 
-fn proof_of(text: &str) -> Proof {
+/// What a goal means by "ESP", read from all of it, so one sentence can lean on another.
+#[derive(Debug, Clone, Copy, Default)]
+struct Topic {
+    /// The goal is about an ESP drawn on screen.
+    overlay: bool,
+    /// The goal uses the letters for something else, such as a microcontroller.
+    other: bool,
+}
+
+impl Topic {
+    fn of(goal: &str) -> Self {
+        let other = Words::plain(goal).has_any(&[
+            "esp32",
+            "esp8266",
+            "esp 32",
+            "esp 8266",
+            "esp idf",
+            "espressif",
+            "microcontroller",
+            "arduino",
+            "platformio",
+            "efi system partition",
+            "ipsec",
+            "email service provider",
+        ]);
+        let overlay = goal
+            .lines()
+            .flat_map(sentences)
+            .flat_map(conditions)
+            .any(|part| names_esp(&Words::plain(part), other));
+        Self { overlay, other }
+    }
+}
+
+/// Whether `words` ask for something about an ESP overlay, which only shows on screen.
+fn names_esp(words: &Words, other: bool) -> bool {
+    if other || !words.has_any(&["esp"]) {
+        return false;
+    }
+    // The x86 register, the boot partition, a chip, and a mail service.
+    if words.has_any(&[
+        "esp register",
+        "register esp",
+        "registers",
+        "mov esp",
+        "sub esp",
+        "ebp",
+        "eax",
+        "stack pointer",
+        "stack frame",
+        "calling convention",
+        "partition",
+        "efi",
+        "uefi",
+        "bootloader",
+        "firmware",
+        "gpio",
+        "mqtt",
+        "wifi",
+        "email",
+        "emails",
+        "newsletter",
+    ]) {
+        return false;
+    }
+    // Work around an ESP that a command or a log does show, or that leaves it alone.
+    has_visual_fault(words)
+        || !(words.starts_any(&["do not", "dont", "never", "not", "no", "without", "leave"])
+            || words.has_any(&[
+                "unit test",
+                "unit tests",
+                "readme",
+                "docs",
+                "documentation",
+                "changelog",
+                "rename",
+                "compile error",
+                "compile errors",
+                "build error",
+                "build errors",
+                "logs",
+                "log file",
+            ]))
+}
+
+/// Whether `words` say that something stopped keeping up: frozen, stuck, or not attaching,
+/// following, sticking, tracking, or moving.
+fn has_visual_fault(words: &Words) -> bool {
+    const NOT: [&str; 21] = [
+        "not", "isnt", "arent", "wasnt", "wont", "doesnt", "dont", "didnt", "cant", "cannot",
+        "never", "aint", "stop", "stops", "stopped", "fail", "fails", "failing", "failed",
+        "longer", "without",
+    ];
+    const KEEPS_UP: [&str; 21] = [
+        "attach",
+        "attaches",
+        "attached",
+        "attaching",
+        "follow",
+        "follows",
+        "followed",
+        "following",
+        "stick",
+        "sticks",
+        "sticking",
+        "stuck",
+        "track",
+        "tracks",
+        "tracked",
+        "tracking",
+        "move",
+        "moves",
+        "moved",
+        "moving",
+        "stay",
+    ];
+    if words.has_any(&["frozen", "freeze", "freezes", "freezing", "stuck"]) {
+        return true;
+    }
+    let all: Vec<&str> = words.0.split_whitespace().collect();
+    // Up to two words may stand between, as in "not even properly sticking".
+    all.iter().enumerate().any(|(at, word)| {
+        NOT.contains(word)
+            && all[at + 1..]
+                .iter()
+                .take(3)
+                .any(|next| KEEPS_UP.contains(next))
+    })
+}
+
+/// Whether `words` complain about something drawn on screen that does not keep up.
+fn is_visual_complaint(words: &Words, topic: Topic) -> bool {
+    if !has_visual_fault(words) {
+        return false;
+    }
+    if names_esp(words, topic.other) {
+        return true;
+    }
+    // Attaching to a process and a machine that hangs are not about the picture.
+    if words.has_any(&[
+        "esp",
+        "process",
+        "debugger",
+        "debug",
+        "container",
+        "docker",
+        "vagrant",
+        "linux",
+        "ssh",
+        "server",
+        "vm",
+        "ci",
+        "git",
+        "repo",
+        "lockfile",
+        "build",
+    ]) {
+        return false;
+    }
+    let drawn = words.has_any(&[
+        "box",
+        "boxes",
+        "overlay",
+        "overlays",
+        "tracer",
+        "tracers",
+        "skeleton",
+        "skeletons",
+        "chams",
+        "nametag",
+        "nametags",
+        "name tags",
+        "healthbar",
+        "healthbars",
+        "health bar",
+        "health bars",
+    ]);
+    let on_players = words.has_any(&["attach", "attached", "attaching", "stick", "sticking"])
+        && words.has_any(&["player", "players", "enemy", "enemies"]);
+    // "It still is not sticking", after a sentence that named the ESP.
+    let leans_back = topic.overlay
+        && (words.has_any(&["it", "its", "they", "theyre", "them"])
+            || words.starts_any(&["not", "still", "wont", "doesnt", "isnt", "arent"]));
+    drawn || on_players || leans_back
+}
+
+fn is_visual(text: &str, topic: Topic) -> bool {
+    let words = Words::plain(text);
+    names_esp(&words, topic.other) || is_visual_complaint(&words, topic)
+}
+
+/// Whether a sentence that joins several things is mainly about what an ESP shows, even
+/// when it opens with something else.
+fn is_mainly_visual(sentence: &str, parts: &[&str], listed: &[&str], topic: Topic) -> bool {
+    is_visual(parts[0], topic)
+        || is_visual_complaint(&Words::plain(sentence), topic)
+        || parts.iter().any(|part| {
+            let words = Words::plain(part);
+            names_esp(&words, topic.other)
+                // A bare "ESP" in a list has no item of its own to carry the proof.
+                && (!listed.contains(part)
+                    || words.has_any(&[
+                        "issue", "issues", "problem", "problems", "trouble", "bug", "bugs",
+                        "bugged", "broken", "wrong", "fix", "working", "work", "works",
+                    ]))
+        })
+}
+
+fn proof_of(text: &str, topic: Topic) -> Proof {
     let words = Words::of(text);
+    let visual = is_visual(text, topic);
+    let complains = is_visual_complaint(&Words::plain(text), topic);
     let asks = text.trim_end().ends_with('?')
-        && !words.starts_any(&["can you", "could you", "would you", "will you", "please"]);
+        && !words.starts_any(&["can you", "could you", "would you", "will you", "please"])
+        // "My ESP is not sticking, can you fix it?" is work too.
+        && !(complains
+            && words.has_any(&["can you", "could you", "would you", "will you", "please"]));
     if asks
         || words.starts_any(&[
-            "explain", "describe", "what", "why", "how", "who", "when", "which", "tell", "answer",
-            "discuss", "say", "hi", "hello",
+            "explain", "describe", "what", "why", "how", "who", "which", "tell", "answer",
+            "discuss", "say",
         ])
+        // A greeting or "when I move" can open a complaint.
+        || (!visual && words.starts_any(&["when", "hi", "hello"]))
         || words.has_any(&[
             "ask me",
             "i confirm",
@@ -340,6 +565,11 @@ fn proof_of(text: &str) -> Proof {
         ])
     {
         return Proof::UserConfirmation;
+    }
+    // Before the live test, which a command can show: source that reads right does not
+    // show that a box is on a player.
+    if visual {
+        return Proof::Screenshot;
     }
     if words.has_cvar()
         || words.has_any(&[
@@ -411,6 +641,11 @@ impl Words {
             out.push(' ');
         }
         Self(out)
+    }
+
+    /// The same with apostrophes dropped, so "isn't", "isn’t", and "isnt" are one word.
+    fn plain(text: &str) -> Self {
+        Self::of(&text.replace(['\'', '’'], ""))
     }
 
     fn has_any(&self, phrases: &[&str]) -> bool {
@@ -521,6 +756,121 @@ mod tests {
             proof_for("Add a login catalog page", "login"),
             Proof::Command
         );
+    }
+
+    #[test]
+    fn an_esp_complaint_needs_a_screenshot() {
+        for goal in [
+            "im having esp issues not attaching to players",
+            "ESP still is not sticking",
+            "boxes frozen",
+            "the boxes aren't following players",
+            "the boxes aren’t moving",
+            "ESP won't track enemies in game",
+            "esp stopped following players on the live server",
+            "tracers no longer stick to players",
+            "not attaching to players",
+            "hi my esp is stuck",
+            "When I move the ESP boxes freeze",
+            "my esp isnt sticking, can you fix it?",
+            "Can you fix the ESP?",
+        ] {
+            let all = derive_requirements(goal);
+            assert_eq!(all[0].text, goal.trim_end_matches('.'));
+            assert_eq!(all[0].proof, Proof::Screenshot, "{all:#?}");
+        }
+        let all = derive_requirements("im having esp issues not attaching to players");
+        assert_eq!(all.len(), 1, "{all:#?}");
+        assert_eq!(all[0].kind, RequirementKind::Deliverable);
+    }
+
+    #[test]
+    fn making_an_esp_needs_a_screenshot() {
+        for goal in [
+            "Create an ESP",
+            "add player ESP boxes",
+            "Build an ESP overlay in game",
+            "Register the ESP draw callback",
+            "Build a menu with radar, ESP",
+        ] {
+            let all = derive_requirements(goal);
+            assert_eq!(all[0].proof, Proof::Screenshot, "{all:#?}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_goal_about_the_esp_keeps_the_other_proofs() {
+        let all = derive_requirements(
+            "im using the loader and my esp is not attaching to players, clean /W4, sv_allowcslua 0",
+        );
+        let proofs: Vec<Proof> = all.iter().map(|r| r.proof).collect();
+        assert_eq!(
+            proofs,
+            [
+                Proof::Screenshot,
+                Proof::Screenshot,
+                Proof::Command,
+                Proof::LiveTest,
+            ],
+            "{all:#?}"
+        );
+        let all = derive_requirements("im on the new build and having esp issues");
+        assert_eq!(all[0].proof, Proof::Screenshot, "{all:#?}");
+
+        // A later sentence leans on the one that named it, and only when it does.
+        let all =
+            derive_requirements("Fix the ESP. It is still not sticking. The CI job is stuck.");
+        let proofs: Vec<Proof> = all.iter().map(|r| r.proof).collect();
+        assert_eq!(
+            proofs,
+            [Proof::Screenshot, Proof::Screenshot, Proof::Command],
+            "{all:#?}"
+        );
+
+        // Where the ESP is one more thing, its own item carries the screenshot.
+        let all = derive_requirements("Fix the login page and add an ESP toggle");
+        let proofs: Vec<Proof> = all.iter().map(|r| r.proof).collect();
+        assert_eq!(proofs, [Proof::Command, Proof::Screenshot], "{all:#?}");
+    }
+
+    #[test]
+    fn other_uses_of_the_esp_words_are_unchanged() {
+        for goal in [
+            "Restore the esp register before the call returns",
+            "Fix the mov esp, ebp epilogue",
+            "Build the ESP-IDF project",
+            "Port the driver to ESP32. Fix the ESP reset code.",
+            "Mount the ESP partition at /boot",
+            "Add the email ESP webhook",
+            "Fix the espresso timer",
+            "Fix the ESP build errors",
+            "Write unit tests for the ESP config parser",
+            "Refactor the loader and do not touch the ESP code",
+            "Do not change the ESP code",
+            "Attach the debugger to the game process",
+            "The overlay is not attaching to the process",
+            "Follow the style guide",
+            "Track the player count",
+            "Install with a frozen lockfile",
+            "git is not tracking the new file",
+            "The upload is stuck",
+            "It does not follow redirects",
+            "Move the boxes into a grid",
+            "Uncheck the checkboxes",
+        ] {
+            let all = derive_requirements(goal);
+            assert!(all.iter().all(|r| r.proof == Proof::Command), "{all:#?}");
+        }
+        assert_eq!(
+            proof_for("Why is the ESP not sticking?", "ESP"),
+            Proof::UserConfirmation
+        );
+        assert_eq!(
+            proof_for("Write the ESP target count to the log file", "ESP"),
+            Proof::Log
+        );
+        assert_eq!(proof_for("Test it in game", "game"), Proof::LiveTest);
+        assert_eq!(proof_for("hi", "hi"), Proof::UserConfirmation);
     }
 
     #[test]

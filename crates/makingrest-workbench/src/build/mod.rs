@@ -343,9 +343,13 @@ pub fn build(
             "check that the output folder is writable",
         )
     })?;
+    // What `launch` starts from this build and reports the same hash for.
+    let output = manifest.launch_artifact();
     common::print_json(&json!({
         "ok": true,
         "mode": mode,
+        "exe": output.map(|artifact| &artifact.path),
+        "sha256": output.map(|artifact| &artifact.sha256),
         "out_dir": out_dir,
         "manifest": manifest_path,
         "artifacts": artifacts,

@@ -5,6 +5,7 @@ pub mod ce;
 pub mod db;
 pub mod dma;
 pub mod dump;
+mod instances;
 pub mod launch;
 mod layout;
 pub mod mem;

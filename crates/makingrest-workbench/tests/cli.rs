@@ -1208,6 +1208,8 @@ output = "cheat.exe"
     ]);
     assert_eq!(launched["remote"], false);
     assert!(launched["pid"].as_u64().unwrap() > 0);
+    assert_eq!(launched["sha256"], artifact["sha256"]);
+    assert_eq!(built["sha256"], artifact["sha256"]);
 
     // Capture-card launch is a typed manual-launch failure.
     let (code, stdout, _) = env.run(&["launch", "--exe", exe.to_str().unwrap(), "--capture-card"]);
@@ -1252,12 +1254,15 @@ loader_output = "loader.exe"
         .map(|a| a["role"].as_str().unwrap())
         .collect();
     assert_eq!(roles, vec!["dll", "loader"]);
+    assert_eq!(built["exe"], built["artifacts"][1]["path"]);
+    assert_eq!(built["sha256"], built["artifacts"][1]["sha256"]);
     let manifest_internal = built["manifest"].as_str().unwrap();
     let launched = env.ok_json(&["launch", "--manifest", manifest_internal]);
     assert!(
         launched["exe"].as_str().unwrap().ends_with("loader.exe"),
         "{launched}"
     );
+    assert_eq!(launched["sha256"], built["sha256"]);
 }
 
 #[test]

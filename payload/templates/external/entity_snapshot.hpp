@@ -2,6 +2,7 @@
 
 // Collects the fields a frame needs in a few large reads, checks them, and publishes them together
 // as an immutable snapshot. It never touches a process itself: memory is read through a callback.
+// A matrix or positions that have to be computed come from Layout::semantic.
 //
 //   makingrest_snapshot::Collector collector;
 //   collector.update(reader, layout);          // Once per frame, or on a thread of its own
@@ -265,6 +266,48 @@ inline bool has_visibility(const VisibilityFields& fields) {
     return fields.entity_type != ScalarType::None || fields.bone_type != ScalarType::None;
 }
 
+// What the callbacks below fill in. `generation` is that of the frame the value belongs to. Leave it
+// unset when there is no value, as for a null or unreadable pointer. A value from any generation but
+// the update's own is stale and is never used.
+struct SemanticMatrix {
+    float values[16] = {};  // View-projection. Layout::transpose_matrix applies to it.
+    std::optional<std::uint64_t> generation;
+};
+
+struct SemanticPosition {
+    std::uint32_t index = 0;    // The entity's slot and address, set by the collector
+    std::uint64_t address = 0;
+    float position[3] = {};     // In world space
+    std::optional<std::uint64_t> generation;
+};
+
+// Works out the matrix and positions where no fixed address or offset holds them, such as the matrix
+// of whichever camera is active, or a position that is the product of a transform hierarchy. Set all
+// three callbacks or none. They replace Layout::view_matrix and Layout::position, which must then
+// stay 0: there is no falling back from one kind of source to the other.
+//
+// Each is called on every update, so a change of camera shows in the next snapshot. Return false
+// when the operation itself failed, which abandons the update.
+struct SemanticSources {
+    // The game's current frame counter. It is read before and after everything else, and an update
+    // that it changed during is abandoned. Changes that don't move it can't be noticed.
+    bool (*generation)(void* context, const MemoryReader& reader,
+                       std::uint64_t& generation) = nullptr;
+    // Having no matrix, or a stale one, abandons the update.
+    bool (*view_projection)(void* context, const MemoryReader& reader, std::uint64_t generation,
+                            SemanticMatrix& matrix) = nullptr;
+    // Given every readable entity at once, so that their reads can be batched. An entity whose
+    // position is absent, stale, not finite or not believable is left out, and no other.
+    bool (*positions)(void* context, const MemoryReader& reader, std::uint64_t generation,
+                      SemanticPosition* entities, std::size_t count) = nullptr;
+    void* context = nullptr;
+};
+
+inline bool has_semantic_sources(const SemanticSources& sources) {
+    return sources.generation != nullptr || sources.view_projection != nullptr ||
+           sources.positions != nullptr;
+}
+
 struct Layout {
     std::uint64_t view_matrix = 0;  // 16 floats
     // Set this for a matrix stored for row vectors (v * M). See project_ndc in projection.hpp.
@@ -279,7 +322,8 @@ struct Layout {
     // Address of a 32-bit slot count. 0 reads max_entities slots every time.
     std::uint64_t count_address = 0;
 
-    // Offsets in the entity. Position and head are always required.
+    // Offsets in the entity. Position and head are always required. With semantic sources, position
+    // stays 0 and comes from them.
     std::uint32_t position = 0;
     std::optional<std::uint32_t> head;
     float head_rise[3] = {0.0f, 0.0f, 0.0f};  // Added to position when `head` isn't set.
@@ -290,6 +334,7 @@ struct Layout {
     NameField name;
     BoneField bones;
     VisibilityFields visibility;
+    SemanticSources semantic;
 };
 
 inline std::size_t scalar_size(ScalarType type) {
@@ -312,7 +357,8 @@ inline std::uint64_t entity_extent(const Layout& layout) {
     const auto include = [&](std::uint64_t offset, std::uint64_t size) {
         if (size > 0 && offset + size > extent) extent = offset + size;
     };
-    include(layout.position, 12);
+    // With semantic sources only the entity's first byte is read, to see that it is there.
+    include(layout.position, has_semantic_sources(layout.semantic) ? 1 : 12);
     if (layout.head) include(*layout.head, 12);
     for (const ScalarField* field : {&layout.health, &layout.armor, &layout.team}) {
         include(field->offset, scalar_size(field->type));
@@ -356,7 +402,16 @@ inline bool valid_visibility(const Layout& layout) {
            std::isfinite(fields.max_age) && fields.max_age >= 0.0;
 }
 
+// Refuses a matrix from one kind of source with positions from the other, or both kinds for either.
+inline bool valid_semantic(const Layout& layout) {
+    const SemanticSources& sources = layout.semantic;
+    if (!has_semantic_sources(sources)) return true;
+    return sources.generation != nullptr && sources.view_projection != nullptr &&
+           sources.positions != nullptr && layout.view_matrix == 0 && layout.position == 0;
+}
+
 inline bool valid_layout(const Layout& layout) {
+    if (!valid_semantic(layout)) return false;
     if (layout.pointer_size != 4 && layout.pointer_size != 8) return false;
     if (layout.max_entities > kMaxEntities) return false;
     if (layout.stride < (layout.entity_pointers ? layout.pointer_size : entity_extent(layout))) {
@@ -413,6 +468,8 @@ struct Snapshot {
     std::vector<Entity> entities;  // Ordered by index
     std::vector<float> bones;      // 3 floats per bone
     std::vector<Visibility> bone_visibility;  // One per bone
+    // The one generation that everything here was read in, when there are semantic sources
+    std::optional<std::uint64_t> source_generation;
 
     const float* bones_of(const Entity& entity) const {
         return entity.bone_count > 0 ? bones.data() + entity.first_bone * 3 : nullptr;
@@ -476,7 +533,8 @@ inline std::size_t utf8_length(const unsigned char* text, std::size_t size) {
 enum class UpdateStatus {
     Published,
     BadSetup,     // The reader or layout can't be used.
-    ReadFailed,   // A callback failed, or the matrix, count or whole list was unreadable.
+    ReadFailed,   // A callback failed, the matrix, count or whole list was unreadable, or the
+                  // semantic matrix was stale or the generation changed during the update.
     InvalidData,  // The matrix isn't finite, or the count is above max_entities.
 };
 
@@ -492,7 +550,14 @@ public:
         const Clock::time_point taken_at = Clock::now();
         const std::uint64_t highest = layout.pointer_size == 4 ? UINT32_MAX : UINT64_MAX;
         plan_.clear(highest);
-        const std::size_t matrix = plan_.add(layout.view_matrix, 0, sizeof(float) * 16);
+        const SemanticSources& sources = layout.semantic;
+        const bool semantic = has_semantic_sources(sources);
+        std::uint64_t generation = 0;
+        if (semantic && !sources.generation(sources.context, reader, generation)) {
+            return UpdateStatus::ReadFailed;
+        }
+        const std::size_t matrix =
+            semantic ? 0 : plan_.add(layout.view_matrix, 0, sizeof(float) * 16);
 
         std::uint32_t count = layout.max_entities;
         if (layout.count_address != 0) {
@@ -541,14 +606,24 @@ public:
                 list_readable = list_readable || plan_.complete(record.position);
             }
         }
-        if (!list_readable || !plan_.complete(matrix)) return UpdateStatus::ReadFailed;
+        if (!list_readable) return UpdateStatus::ReadFailed;
+        SemanticMatrix captured;
+        if (semantic) {
+            if (!sources.view_projection(sources.context, reader, generation, captured) ||
+                captured.generation != generation) {
+                return UpdateStatus::ReadFailed;
+            }
+        } else {
+            if (!plan_.complete(matrix)) return UpdateStatus::ReadFailed;
+            std::memcpy(captured.values, plan_.data(matrix), sizeof(captured.values));
+        }
 
         auto next = std::make_shared<Snapshot>();
         next->taken_at = taken_at;
+        if (semantic) next->source_generation = generation;
         if (visibility) next->visibility_clock = number(layout.visibility.generation_type, clock);
         for (std::size_t i = 0; i < 16; ++i) {
-            float value;
-            std::memcpy(&value, plan_.data(matrix) + i * sizeof(value), sizeof(value));
+            const float value = captured.values[i];
             if (!std::isfinite(value)) return UpdateStatus::InvalidData;
             next->view_matrix[layout.transpose_matrix ? i % 4 * 4 + i / 4 : i] = value;
         }
@@ -557,6 +632,7 @@ public:
         records_.erase(std::remove_if(records_.begin(), records_.end(),
                                       [&](Record& record) { return !parse_fields(layout, record); }),
                        records_.end());
+        if (semantic && !place_records(reader, layout, generation)) return UpdateStatus::ReadFailed;
         for (Record& record : records_) {
             if (layout.name.size > 0 && layout.name.indirect) {
                 record.name = plan_.add(pointer(layout, record.name), 0, layout.name.size);
@@ -574,6 +650,13 @@ public:
             }
         }
         if (!plan_.flush(reader)) return UpdateStatus::ReadFailed;
+        if (semantic) {
+            // Everything has been read. If the game moved on meanwhile, it may not belong together.
+            std::uint64_t now = 0;
+            if (!sources.generation(sources.context, reader, now) || now != generation) {
+                return UpdateStatus::ReadFailed;
+            }
+        }
 
         next->entities.reserve(records_.size());
         for (Record& record : records_) {
@@ -610,6 +693,7 @@ private:
     // An entity being built, with the plan's ids for its fields. Ids of absent fields are unused.
     struct Record {
         Entity entity;
+        // With semantic sources, position is the entity's first byte.
         std::size_t position = 0, head = 0, health = 0, armor = 0, team = 0;
         std::size_t name = 0;   // The text, or the pointer to it
         std::size_t bones = 0;  // The first of the bones, or the pointer to them
@@ -653,7 +737,8 @@ private:
         Record record;
         record.entity.index = index;
         record.entity.address = address;
-        record.position = plan_.add(address, layout.position, 12);
+        record.position =
+            plan_.add(address, layout.position, has_semantic_sources(layout.semantic) ? 1 : 12);
         if (layout.head) record.head = plan_.add(address, *layout.head, 12);
         const auto scalar = [&](ScalarType type, std::uint32_t offset) {
             const std::size_t size = scalar_size(type);
@@ -786,15 +871,51 @@ private:
         return *value >= full ? 1.0f : static_cast<float>(*value / full);
     }
 
-    // Parses everything but the name and bones. Returns false when the entity must be dropped.
+    // Works out the head of an entity that has its position.
+    bool parse_head(const Layout& layout, Record& record) const {
+        Entity& entity = record.entity;
+        if (layout.head) return parse_point(layout, record.head, entity.head);
+        for (int i = 0; i < 3; ++i) entity.head[i] = entity.position[i] + layout.head_rise[i];
+        return believable(layout, entity.head);
+    }
+
+    // Asks the semantic source for the position of every record, and drops those without a current
+    // one. Returns false when the source failed.
+    bool place_records(const MemoryReader& reader, const Layout& layout, std::uint64_t generation) {
+        if (records_.empty()) return true;
+        positions_.clear();
+        for (const Record& record : records_) {
+            SemanticPosition request;
+            request.index = record.entity.index;
+            request.address = record.entity.address;
+            positions_.push_back(request);
+        }
+        const SemanticSources& sources = layout.semantic;
+        if (!sources.positions(sources.context, reader, generation, positions_.data(),
+                               positions_.size())) {
+            return false;
+        }
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < records_.size(); ++i) {
+            const SemanticPosition& found = positions_[i];
+            if (found.generation != generation || !believable(layout, found.position)) continue;
+            Record& record = records_[i];
+            std::copy(found.position, found.position + 3, record.entity.position);
+            if (parse_head(layout, record)) records_[kept++] = record;
+        }
+        records_.resize(kept);
+        return true;
+    }
+
+    // Parses everything but the name and bones, and semantic positions with the heads that depend on
+    // them. Returns false when the entity must be dropped.
     bool parse_fields(const Layout& layout, Record& record) const {
         Entity& entity = record.entity;
-        if (!parse_point(layout, record.position, entity.position)) return false;
-        if (layout.head) {
-            if (!parse_point(layout, record.head, entity.head)) return false;
-        } else {
-            for (int i = 0; i < 3; ++i) entity.head[i] = entity.position[i] + layout.head_rise[i];
-            if (!believable(layout, entity.head)) return false;
+        if (has_semantic_sources(layout.semantic)) {
+            if (!plan_.complete(record.position)) return false;
+        } else if (!parse_point(layout, record.position, entity.position) ||
+                   !parse_head(layout, record)) {
+            return false;
         }
         if (!parse_scalar(layout.health, record.health, entity.health) ||
             !parse_scalar(layout.armor, record.armor, entity.armor) ||
@@ -841,6 +962,7 @@ private:
 
     ReadPlan plan_;
     std::vector<Record> records_;
+    std::vector<SemanticPosition> positions_;
     mutable std::mutex mutex_;
     std::shared_ptr<const Snapshot> current_ = std::make_shared<const Snapshot>();
 };

@@ -16,8 +16,14 @@
 //! When a signal fires the runtime climbs one rung. After each rung the signals wait
 //! `cooldown_steps` steps and start counting again, so every rung gets a fair chance
 //! before the next one.
+//!
+//! Beside the ladder, `VisualGuard` stops one loop the signals miss: guessing heap offset
+//! after heap offset for the camera, a transform, a rig, or the entity list. Each guess is
+//! a new action, so nothing repeats, and a guess that reads zeros counts as having worked.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +112,9 @@ pub struct StuckState {
     verified_step_counts: Vec<u32>,
     /// No signal fires before this step.
     quiet_until: u32,
+    /// Heap guesses for visual inputs. Neither a rung nor a passed check clears it.
+    #[serde(default)]
+    pub visual: VisualGuard,
 }
 
 impl StuckState {
@@ -223,6 +232,488 @@ impl StuckState {
     }
 }
 
+/// Distinct failed heap probes one area gets before the next one is refused.
+pub const VISUAL_AREA_LIMIT: u32 = 3;
+/// Failed heap probes the goal must have had, over all areas, before any is refused.
+pub const VISUAL_FAILURE_FLOOR: u32 = 4;
+/// Rejected probes kept for each area, newest last.
+const VISUAL_REJECTED_MAX: usize = 32;
+/// Rejected probes a refusal lists, and how much of each.
+const VISUAL_SHOWN: usize = 5;
+const VISUAL_SHOWN_CHARS: usize = 160;
+
+/// What a visual probe is looking for. World positions belong to `Transform`, since an
+/// engine reads them from one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualArea {
+    Camera,
+    Transform,
+    Rig,
+    EntityList,
+}
+
+impl VisualArea {
+    const ALL: [VisualArea; 4] = [
+        VisualArea::Camera,
+        VisualArea::Transform,
+        VisualArea::Rig,
+        VisualArea::EntityList,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VisualArea::Camera => "camera/view/projection",
+            VisualArea::Transform => "transform/world position",
+            VisualArea::Rig => "rig/skeleton",
+            VisualArea::EntityList => "entity list",
+        }
+    }
+
+    /// Phrases that name the area in text made by `words`.
+    fn phrases(self) -> &'static [&'static str] {
+        match self {
+            VisualArea::Camera => &[
+                " camera",
+                " view matrix",
+                " viewmatrix",
+                " view proj",
+                " viewproj",
+                " projection",
+            ],
+            VisualArea::Transform => &[
+                " transform ",
+                " transforms ",
+                " world pos",
+                " worldpos",
+                " local to world",
+            ],
+            VisualArea::Rig => &[" rig ", " rigs ", " skeleton", " bone ", " bones "],
+            VisualArea::EntityList => &[" entity list", " entitylist"],
+        }
+    }
+
+    fn named_in(text: &str) -> Vec<VisualArea> {
+        let text = words(text);
+        Self::ALL
+            .into_iter()
+            .filter(|area| area.phrases().iter().any(|p| text.contains(p)))
+            .collect()
+    }
+}
+
+/// Lowercase words with one space around each. A capital after a small letter starts a
+/// word, so `mainCamera` and `main_camera` read alike.
+fn words(text: &str) -> String {
+    let mut out = String::from(" ");
+    let mut small = false;
+    for c in text.chars() {
+        let starts_word = !c.is_alphanumeric() || (small && c.is_uppercase());
+        if starts_word && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        }
+        small = c.is_lowercase();
+    }
+    if !out.ends_with(' ') {
+        out.push(' ');
+    }
+    out
+}
+
+/// FNV-1a. The value is saved with the run, so it must not change between builds.
+fn stable_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    /// Reads addresses its own command line gives, so the command identifies the guess.
+    Command,
+    /// Runs a script. Its guesses are in the file, so its output tells them apart.
+    Script,
+    /// Not a heap guess: any other tool, or a lookup through the engine's own objects.
+    Other,
+}
+
+/// A `shell` or `workbench` call of a visual goal that names what it is looking for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualProbe {
+    areas: Vec<VisualArea>,
+    kind: ProbeKind,
+    command: String,
+}
+
+impl VisualProbe {
+    /// Reads a call. `said` is what the model wrote along with it, used when the command
+    /// itself names no area: `mem read --addr 0x1f00` does not say what it is after.
+    /// Ask only for a visual goal.
+    pub fn of(tool: &str, args: &Value, said: &str) -> Option<Self> {
+        if !matches!(tool, "shell" | "workbench") {
+            return None;
+        }
+        let command = args.get("command").and_then(Value::as_str)?;
+        let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        let kind = probe_kind(tool, args);
+        let mut areas = VisualArea::named_in(&command);
+        if areas.is_empty() && kind != ProbeKind::Other {
+            areas = VisualArea::named_in(said);
+        }
+        (!areas.is_empty()).then_some(Self {
+            areas,
+            kind,
+            command,
+        })
+    }
+}
+
+fn probe_kind(tool: &str, args: &Value) -> ProbeKind {
+    // Ways to a live object through the engine. This is what a refusal asks for.
+    const RESOLVERS: &[&str] = &[
+        "il2cpp_",
+        "mono_",
+        "findobjectoftype",
+        "findobjectsoftype",
+        "findfirstobjectbytype",
+        "get_main",
+        "static_fields",
+        "gworld",
+        "guobjectarray",
+        "createinterface",
+    ];
+    const READS: &[&str] = &[
+        "readprocessmemory",
+        "read_process_memory",
+        "ntreadvirtualmemory",
+        "pymem",
+    ];
+    // Programs that only look at, write, or build source that mentions a memory read.
+    const NOT_PROBES: &[&str] = &[
+        "select-string",
+        "get-content",
+        "set-content",
+        "add-content",
+        "rg",
+        "grep",
+        "findstr",
+        "cat",
+        "type",
+        "git",
+        "cargo",
+    ];
+    const INTERPRETERS: &[&str] = &["python", "python3", "py", "pwsh", "powershell", "node"];
+
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if RESOLVERS.iter().any(|r| command.contains(r)) {
+        return ProbeKind::Other;
+    }
+    if tool == "workbench" {
+        return if reads_with_mem(&command) {
+            ProbeKind::Command
+        } else {
+            ProbeKind::Other
+        };
+    }
+    let mut kind = ProbeKind::Other;
+    for part in command.split([';', '|', '&', '\n']) {
+        let program = part.split_whitespace().next().unwrap_or_default();
+        let program = program.trim_matches(['"', '\'']);
+        let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let program = program.strip_suffix(".exe").unwrap_or(program);
+        if NOT_PROBES.contains(&program) {
+            continue;
+        }
+        let helper = part
+            .find("makingrest-wb")
+            .or_else(|| part.find("makingrest_wb"));
+        if helper.is_some_and(|at| {
+            let after = part[at..].split_once(char::is_whitespace);
+            after.is_some_and(|(_, rest)| reads_with_mem(rest))
+        }) || READS.iter().any(|r| part.contains(r))
+        {
+            return ProbeKind::Command;
+        }
+        let script = INTERPRETERS.contains(&program)
+            || program.ends_with(".py")
+            || program.ends_with(".ps1");
+        if script
+            && ["probe", "heap", "memscan"]
+                .iter()
+                .any(|w| part.contains(w))
+        {
+            kind = ProbeKind::Script;
+        }
+    }
+    kind
+}
+
+/// Whether the helper's arguments are a `mem` command that reads the target.
+fn reads_with_mem(arguments: &str) -> bool {
+    let mut words = arguments.split_whitespace();
+    words.next() == Some("mem") && matches!(words.next(), Some("read" | "ptr" | "struct" | "scan"))
+}
+
+/// What a probe's result says about the guess behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeResult {
+    /// The guess was wrong: unreadable, empty, or nothing but zeros.
+    Rejected,
+    /// It read something. That neither counts against the area nor clears it.
+    Evidence,
+    /// The output says a live sample passed validation.
+    Validated,
+    /// It says nothing about the guess: the game was not running, or the call was wrong.
+    Inconclusive,
+}
+
+fn probe_result(ok: bool, output: &str) -> ProbeResult {
+    // A shell result has its exit code and headings around what the command printed.
+    let report = output.find('{').and_then(|at| {
+        serde_json::Deserializer::from_str(&output[at..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    });
+    if let Some(report) = &report {
+        if let Some(code) = report["code"].as_str() {
+            let unreadable = [
+                "ReadFailed",
+                "PartialRead",
+                "PointerUnreadable",
+                "BatchReadFailed",
+            ];
+            return if unreadable.contains(&code) {
+                ProbeResult::Rejected
+            } else {
+                ProbeResult::Inconclusive
+            };
+        }
+        if ok && report["validated"] == true {
+            return ProbeResult::Validated;
+        }
+        // An empty scan exits with 0 and `"ok": false`.
+        if report["ok"] == false || report["validated"] == false {
+            return ProbeResult::Rejected;
+        }
+        let mut values = Vec::new();
+        collect_values(report, &mut values);
+        if !values.is_empty() && values.iter().all(|v| is_blank(v)) {
+            return ProbeResult::Rejected;
+        }
+    }
+    if !ok {
+        let slips = [
+            "ParserError",
+            "ParseException",
+            "SyntaxError",
+            "IndentationError",
+            "ModuleNotFoundError",
+            "ImportError",
+            "CommandNotFoundException",
+            "can't open file",
+        ];
+        return if slips.iter().any(|s| output.contains(s)) {
+            ProbeResult::Inconclusive
+        } else {
+            ProbeResult::Rejected
+        };
+    }
+    let said = words(output);
+    let nothing = [
+        " no candidate",
+        " 0 candidates ",
+        " no match",
+        " 0 matches ",
+        " no valid ",
+        " all zero",
+        " implausible ",
+        " sample rejected ",
+        " hypothesis rejected ",
+        " data missing ",
+    ];
+    if report.is_none() && nothing.iter().any(|n| said.contains(n)) {
+        ProbeResult::Rejected
+    } else {
+        ProbeResult::Evidence
+    }
+}
+
+/// Every `value` in a report of the workbench, at any depth.
+fn collect_values<'a>(report: &'a Value, out: &mut Vec<&'a Value>) {
+    match report {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                if name == "value" {
+                    out.push(field);
+                } else {
+                    collect_values(field, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_values(item, out)),
+        _ => {}
+    }
+}
+
+/// Zero, a null pointer, or a number that is not finite, which JSON writes as null.
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            let digits = s.strip_prefix("0x").unwrap_or(&s);
+            digits.chars().all(|c| c == '0') || s == "nan"
+        }
+        Value::Array(items) => items.iter().all(is_blank),
+        Value::Object(fields) => fields.values().all(is_blank),
+        Value::Bool(_) => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RejectedProbe {
+    fingerprint: u64,
+    step: u32,
+    what: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AreaRecord {
+    /// Every failed probe, the same one again included.
+    failures: u32,
+    /// Distinct failed probes since the area was last opened by a new plan.
+    distinct: u32,
+    rejected: Vec<RejectedProbe>,
+}
+
+/// Failed heap guesses by area. Part of `StuckState`, so it is saved with the run and
+/// outlives a compaction, a fresh context, and a resume.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualGuard {
+    areas: BTreeMap<VisualArea, AreaRecord>,
+}
+
+impl VisualGuard {
+    /// Why `probe` must not run, or `None` when it may. It is refused only when every area
+    /// it names is used up, so a probe that also looks somewhere new still runs.
+    pub fn refusal(&self, probe: &VisualProbe) -> Option<String> {
+        let failures: u32 = self.areas.values().map(|a| a.failures).sum();
+        if probe.kind == ProbeKind::Other || failures < VISUAL_FAILURE_FLOOR {
+            return None;
+        }
+        let mut records = Vec::new();
+        for area in &probe.areas {
+            let record = self.areas.get(area)?;
+            if record.distinct < VISUAL_AREA_LIMIT {
+                return None;
+            }
+            records.push((area.label(), record));
+        }
+        let names: Vec<&str> = records.iter().map(|(name, _)| *name).collect();
+        let mut text = format!(
+            "refused: DATA_MISSING for {}. Different heap probes for it keep failing, so another offset guess will not run. Resolve the live object through the engine instead: in Unity, through il2cpp or mono metadata and its static fields (`Camera.get_main`, `FindObjectsOfType`, the component's own `Transform`); in another engine, through its global object or interface (`GWorld`, `CreateInterface`). If that is not possible, report DATA_MISSING with this evidence so the planner can plan again. A sample that passes validation, reported as `\"validated\": true`, opens this area again.\nAlready rejected:",
+            names.join(" and ")
+        );
+        for (_, record) in &records {
+            for probe in record.rejected.iter().rev().take(VISUAL_SHOWN) {
+                text.push_str(&format!("\n- step {}: {}", probe.step, probe.what));
+            }
+        }
+        Some(text)
+    }
+
+    /// Takes in how `probe` went. `ok` and `output` are the tool's own.
+    pub fn note(&mut self, step: u32, probe: &VisualProbe, ok: bool, output: &str) -> ProbeResult {
+        let result = probe_result(ok, output);
+        match result {
+            ProbeResult::Validated => {
+                for area in &probe.areas {
+                    self.areas.remove(area);
+                }
+            }
+            ProbeResult::Rejected if probe.kind != ProbeKind::Other => {
+                let fingerprint = if probe.kind == ProbeKind::Script {
+                    stable_hash(&format!("{}\n{output}", probe.command))
+                } else {
+                    stable_hash(&probe.command)
+                };
+                for area in &probe.areas {
+                    let record = self.areas.entry(*area).or_default();
+                    record.failures = record.failures.saturating_add(1);
+                    if record.rejected.iter().any(|r| r.fingerprint == fingerprint) {
+                        continue;
+                    }
+                    record.distinct = record.distinct.saturating_add(1);
+                    record.rejected.push(RejectedProbe {
+                        fingerprint,
+                        step,
+                        what: probe.command.chars().take(VISUAL_SHOWN_CHARS).collect(),
+                    });
+                    if record.rejected.len() > VISUAL_REJECTED_MAX {
+                        record.rejected.remove(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    /// The planner changed the plan: every area gets a few new guesses. What was rejected
+    /// stays on record.
+    pub fn replanned(&mut self) {
+        for record in self.areas.values_mut() {
+            record.distinct = 0;
+        }
+    }
+
+    /// Takes in what an executor's run found. It started from `seed`, a copy of this guard
+    /// at the handoff, and ended with `child`. Only what it added counts, so executors that
+    /// ran side by side add up, and a plan changed meanwhile keeps its new guesses.
+    pub fn absorb(&mut self, seed: &Self, child: &Self) {
+        let holds = |record: &AreaRecord, fingerprint: u64| {
+            record.rejected.iter().any(|r| r.fingerprint == fingerprint)
+        };
+        for area in VisualArea::ALL {
+            let mut before = seed.areas.get(&area);
+            let after = child.areas.get(&area);
+            // Only a validated sample removes an area's record.
+            let last = before.and_then(|b| b.rejected.last());
+            if last.is_some_and(|l| !after.is_some_and(|a| holds(a, l.fingerprint))) {
+                self.areas.remove(&area);
+                before = None;
+            }
+            let Some(after) = after else { continue };
+            let known = before.map_or(0, |b| b.failures);
+            if after.failures <= known {
+                continue;
+            }
+            let record = self.areas.entry(area).or_default();
+            record.failures = record.failures.saturating_add(after.failures - known);
+            for probe in &after.rejected {
+                if before.is_some_and(|b| holds(b, probe.fingerprint))
+                    || holds(record, probe.fingerprint)
+                {
+                    continue;
+                }
+                record.distinct = record.distinct.saturating_add(1);
+                record.rejected.push(probe.clone());
+            }
+            let extra = record.rejected.len().saturating_sub(VISUAL_REJECTED_MAX);
+            record.rejected.drain(..extra);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rung {
@@ -304,6 +795,7 @@ impl Ladder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn three_repeats_in_the_window_fire() {
@@ -432,5 +924,252 @@ mod tests {
         let rungs: Vec<Rung> = (0..5).map(|_| ladder.climb_on(&EXECUTOR_LADDER)).collect();
         assert_eq!(&rungs[..4], &EXECUTOR_LADDER);
         assert_eq!(rungs[4], Rung::Stop);
+    }
+
+    const READ_FAILED: &str = r#"{"ok": false, "code": "ReadFailed", "message": "could not read 0x1f00", "fix": "check it", "retryable": true}"#;
+
+    fn mem_read(what: &str, addr: u32) -> VisualProbe {
+        let args = json!({"command": format!("mem read --type f32 --addr {addr:#x}")});
+        VisualProbe::of("workbench", &args, &format!("Reading the {what} here.")).unwrap()
+    }
+
+    fn fail(guard: &mut VisualGuard, what: &str, addrs: std::ops::Range<u32>) {
+        for addr in addrs {
+            let probe = mem_read(what, addr);
+            assert_eq!(guard.refusal(&probe), None, "{what} {addr:#x}");
+            assert_eq!(
+                guard.note(addr, &probe, false, READ_FAILED),
+                ProbeResult::Rejected
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_camera_and_transform_probes_are_refused() {
+        let mut guard = VisualGuard::default();
+        fail(&mut guard, "main camera", 0x10..0x13);
+        // Three failures are under the floor of the whole goal. The fourth is another area.
+        fail(&mut guard, "player Transform", 0x20..0x21);
+        let refusal = guard.refusal(&mem_read("view matrix", 0x99)).unwrap();
+        assert!(refusal.starts_with("refused: DATA_MISSING for camera/view/projection."));
+        assert!(refusal.contains("FindObjectsOfType") && refusal.contains("planner"));
+        assert!(refusal.contains("- step 18: mem read --type f32 --addr 0x12"));
+
+        // The transform has guesses left, and then has none.
+        fail(&mut guard, "worldPosition", 0x21..0x23);
+        let refusal = guard.refusal(&mem_read("transform", 0x99)).unwrap();
+        assert!(refusal.contains("DATA_MISSING for transform/world position."));
+        // A probe that also looks for something not used up runs.
+        assert_eq!(guard.refusal(&mem_read("camera and entity list", 1)), None);
+    }
+
+    #[test]
+    fn the_same_failure_again_is_not_a_distinct_one() {
+        let mut guard = VisualGuard::default();
+        for step in 0..6 {
+            guard.note(step, &mem_read("camera", 0x10), false, READ_FAILED);
+        }
+        assert_eq!(guard.refusal(&mem_read("camera", 0x11)), None);
+    }
+
+    #[test]
+    fn a_probe_that_reads_something_does_not_count() {
+        let mut guard = VisualGuard::default();
+        for addr in 0..10 {
+            let output = format!(r#"{{"ok": true, "value": 1.5, "address": "{addr:#x}"}}"#);
+            let result = guard.note(addr, &mem_read("camera", addr), true, &output);
+            assert_eq!(result, ProbeResult::Evidence);
+        }
+        assert_eq!(guard, VisualGuard::default());
+        // Nor does it clear what failed before.
+        fail(&mut guard, "camera", 0x10..0x14);
+        guard.note(20, &mem_read("camera", 1), true, r#"{"value": 1.5}"#);
+        assert!(guard.refusal(&mem_read("camera", 2)).is_some());
+    }
+
+    #[test]
+    fn results_are_read_from_what_the_tools_print() {
+        use ProbeResult::*;
+        for (ok, output, expected) in [
+            // An empty scan and zeros exit with 0.
+            (
+                true,
+                r#"{"ok": false, "empty": true, "count": 0}"#,
+                Rejected,
+            ),
+            (true, r#"{"ok": true, "value": [0.0, 0.0, null]}"#, Rejected),
+            (
+                true,
+                r#"{"entries": [{"value": "0x0"}, {"value": 0}]}"#,
+                Rejected,
+            ),
+            (
+                true,
+                r#"{"entries": [{"value": "0x0"}, {"value": 7}]}"#,
+                Evidence,
+            ),
+            (true, "exit code 0\n\nstdout:\n0 candidates left", Rejected),
+            (true, "exit code 0\n\nstdout:\n10 candidates left", Evidence),
+            (false, "exit code 1\n\nstdout:\nbad matrix", Rejected),
+            // These say nothing about the guess.
+            (
+                false,
+                r#"{"ok": false, "code": "ProcessNotRunning"}"#,
+                Inconclusive,
+            ),
+            (false, r#"{"ok": false, "code": "Timeout"}"#, Inconclusive),
+            (
+                false,
+                "exit code 1\n\nstderr:\nSyntaxError: x",
+                Inconclusive,
+            ),
+            (
+                true,
+                "exit code 0\n\nstdout:\n{\"validated\": true}",
+                Validated,
+            ),
+            (false, r#"{"validated": true}"#, Rejected),
+        ] {
+            assert_eq!(probe_result(ok, output), expected, "{output}");
+        }
+    }
+
+    #[test]
+    fn the_guard_outlives_rungs_passed_checks_and_a_resume() {
+        let config = StuckConfig::default();
+        let mut state = StuckState::default();
+        fail(&mut state.visual, "camera", 0x10..0x14);
+        state.cool_down(9, &config);
+        state.criterion_verified();
+        let saved = serde_json::to_string(&state).unwrap();
+        let mut resumed: StuckState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(resumed, state);
+        let next = mem_read("camera", 0x50);
+        assert!(resumed.visual.refusal(&next).unwrap().contains("0x13"));
+
+        // A new plan opens the area, but not for guesses already rejected.
+        resumed.visual.replanned();
+        assert_eq!(resumed.visual.refusal(&next), None);
+        resumed
+            .visual
+            .note(30, &mem_read("camera", 0x10), false, READ_FAILED);
+        assert_eq!(resumed.visual.areas[&VisualArea::Camera].distinct, 0);
+        fail(&mut resumed.visual, "camera", 0x50..0x53);
+        assert!(resumed.visual.refusal(&mem_read("camera", 0x60)).is_some());
+
+        // A run saved before there was a guard still loads.
+        let mut old = serde_json::to_value(StuckState::default()).unwrap();
+        old.as_object_mut().unwrap().remove("visual");
+        let old: StuckState = serde_json::from_value(old).unwrap();
+        assert_eq!(old, StuckState::default());
+    }
+
+    #[test]
+    fn what_executors_found_adds_up() {
+        let mut planner = VisualGuard::default();
+        fail(&mut planner, "camera", 0x10..0x12);
+        let seed = planner.clone();
+        let (mut one, mut two, mut three) = (seed.clone(), seed.clone(), seed.clone());
+        fail(&mut one, "camera", 0x20..0x21);
+        // The same guess as the other's, and one of its own.
+        fail(&mut two, "camera", 0x20..0x22);
+        planner.absorb(&seed, &one);
+        assert_eq!(planner, one);
+        planner.absorb(&seed, &two);
+        let camera = &planner.areas[&VisualArea::Camera];
+        assert_eq!((camera.failures, camera.distinct), (5, 4));
+        assert_eq!(camera.rejected.len(), 4);
+        assert!(planner.refusal(&mem_read("camera", 0x60)).is_some());
+
+        // One that found nothing new changes nothing.
+        let before = planner.clone();
+        planner.absorb(&seed, &seed);
+        assert_eq!(planner, before);
+
+        // A plan changed while one works keeps its new guesses, less those that one used.
+        planner.replanned();
+        fail(&mut three, "camera", 0x30..0x31);
+        planner.absorb(&seed, &three);
+        assert_eq!(planner.areas[&VisualArea::Camera].distinct, 1);
+
+        // A sample an executor validated opens the area for the whole goal.
+        let seed = planner.clone();
+        let mut child = seed.clone();
+        child.note(50, &mem_read("camera", 1), true, r#"{"validated": true}"#);
+        planner.absorb(&seed, &child);
+        assert_eq!(planner, VisualGuard::default());
+    }
+
+    #[test]
+    fn work_that_is_no_visual_heap_probe_is_left_alone() {
+        let mut guard = VisualGuard::default();
+        fail(&mut guard, "camera", 0x10..0x14);
+        let command = |tool: &str, command: &str| {
+            VisualProbe::of(tool, &json!({"command": command}), "For the camera.")
+        };
+        // Nothing here names an area and reads memory.
+        let health = json!({"command": "mem read --addr 0x10"});
+        assert_eq!(
+            VisualProbe::of("workbench", &health, "Player health."),
+            None
+        );
+        assert_eq!(command("shell", "cargo test"), None);
+        assert_eq!(command("read_file", "camera"), None);
+        // These name the camera, but are not heap guesses.
+        for (tool, text) in [
+            ("shell", "cargo test camera_probe"),
+            ("shell", "rg ReadProcessMemory src/camera.rs"),
+            ("shell", "python build_camera_menu.py"),
+            ("workbench", "static xrefs --name Camera"),
+            (
+                "shell",
+                "python probe.py --via il2cpp_class_get --name Camera",
+            ),
+        ] {
+            let probe = command(tool, text).unwrap();
+            assert_eq!(guard.refusal(&probe), None, "{text}");
+            let before = guard.clone();
+            guard.note(9, &probe, false, "exit code 1");
+            assert_eq!(guard, before, "{text}");
+        }
+        // These are heap guesses in the shell.
+        for text in [
+            "& $env:MAKINGREST_WB mem ptr --base 0x10",
+            "cd tools; python heap_camera.py",
+            "@'\nk.ReadProcessMemory(h, 0x10)\n'@ | python -",
+        ] {
+            let probe = command("shell", text).unwrap();
+            assert!(guard.refusal(&probe).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_script_run_again_counts_by_what_it_printed() {
+        let mut guard = VisualGuard::default();
+        let args = json!({"command": "python probe_camera.py"});
+        let probe = VisualProbe::of("shell", &args, "").unwrap();
+        for step in 0..4 {
+            let output = format!("exit code 1\n\nstdout:\nnothing at offset {step}");
+            guard.note(step, &probe, false, &output);
+        }
+        assert!(guard.refusal(&probe).is_some());
+    }
+
+    #[test]
+    fn a_validated_sample_opens_its_area_only() {
+        let mut guard = VisualGuard::default();
+        fail(&mut guard, "camera", 0x10..0x14);
+        fail(&mut guard, "transform", 0x20..0x23);
+        // It comes from the engine's own objects, which is never refused.
+        let args = json!({"command": "python resolve.py il2cpp_ Camera get_main"});
+        let resolved = VisualProbe::of("shell", &args, "").unwrap();
+        assert_eq!(guard.refusal(&resolved), None);
+        let result = guard.note(40, &resolved, true, r#"{"validated": true}"#);
+        assert_eq!(result, ProbeResult::Validated);
+        assert!(!guard.areas.contains_key(&VisualArea::Camera));
+        assert_eq!(guard.refusal(&mem_read("camera", 0x50)), None);
+        fail(&mut guard, "camera", 0x50..0x53);
+        assert!(guard.refusal(&mem_read("camera", 0x60)).is_some());
+        assert!(guard.refusal(&mem_read("transform", 0x60)).is_some());
     }
 }
