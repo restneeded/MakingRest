@@ -3661,6 +3661,36 @@ fn repeated_replies_that_are_all_thinking_get_one_adjusted_retry() {
 }
 
 #[test]
+fn an_exhausted_length_recovery_goes_back_to_the_loop_without_a_token_error() {
+    let exhausted =
+        || json!({"text": "Half of it", "finish_reason": crate::agent::LENGTH_RECOVERY_EXHAUSTED});
+    let mut h = Harness::new();
+    let mut model = script(json!([
+        exhausted(),
+        call(
+            "write_file",
+            json!({"path": "part.txt", "content": "whole"})
+        ),
+        exhausted(),
+        call("finish", json!({"summary": "done"})),
+    ]));
+    let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+    assert_needs_review(&report, "done");
+    assert!(h.path("part.txt").exists());
+    assert!(user_texts(&model, 1).iter().any(|t| t == TRUNCATED));
+    assert!(h.events(EventKind::ModelError).is_empty());
+
+    // Without progress it ends as any run whose model stops acting.
+    let mut h = Harness::new();
+    let mut model = script(json!([exhausted(), exhausted()]));
+    let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+    assert!(
+        matches!(&report.outcome, Outcome::ModelStopped { last_text } if last_text == "Half of it"),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn a_whole_reply_between_cut_off_ones_starts_the_count_again() {
     let mut h = Harness::new();
     let whole = |file: &str| call("write_file", json!({"path": file, "content": "whole"}));

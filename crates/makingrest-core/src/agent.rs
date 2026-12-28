@@ -5,7 +5,8 @@
 use crate::draft::Draft;
 use crate::eventlog::{EventKind, EventLog, EventLogError};
 use makingrest_models::{
-    ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse, Role,
+    AutomaticOutput, ContentPart, Message, ModelError, ModelProvider, ModelRequest, ModelResponse,
+    Role,
 };
 use makingrest_tools::{ToolContext, Toolbox};
 use serde_json::{Value, json};
@@ -65,6 +66,20 @@ const CUT_OFF_CALL: &str = "not run: the reply was cut off at the output token l
 /// Goes with the one retry of a reply that spent its whole output limit on thinking. It is
 /// not kept in the conversation.
 const ANSWER_NOW: &str = "Your last try at this reply used up the output token limit on thinking and ended before an answer or a tool call. Think only briefly this time, then answer or make the next tool call right away.";
+
+/// Extra requests one automatically bounded model call may make for a reply that was cut off.
+const MAX_LENGTH_RECOVERIES: u32 = 2;
+/// The finish reason of an automatically bounded reply that was still cut off after its
+/// recoveries. Its text is what was usable and it has no tool calls, so a run treats it as
+/// any other reply that did nothing, not as a limit the person has to change.
+pub(crate) const LENGTH_RECOVERY_EXHAUSTED: &str = "length_recovery_exhausted";
+/// Follows the text so far of a reply that was cut off. Not kept in the conversation.
+const CONTINUE: &str = "Your reply above was cut off at the output token limit. Continue it from exactly where it stopped, without repeating any of it or starting over. Think only briefly, and make the next tool call as soon as the text is done.";
+/// A piece of text shorter than this many bytes that a continuation seems to repeat may be
+/// a coincidence, so it is kept.
+const MIN_REPEAT: usize = 12;
+/// How far back from the cut a continuation is checked for repeated text, in bytes.
+const REPEAT_WINDOW: usize = 8_000;
 
 /// Limits on a run. There is no money budget. Steps and wall clock time are the limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +237,8 @@ pub fn run(
             };
 
         let cut_off = response.truncated();
+        let recovery_exhausted =
+            response.finish_reason.as_deref() == Some(LENGTH_RECOVERY_EXHAUSTED);
         let reply = response.message;
         let text = reply.text();
         log.append(
@@ -268,11 +285,12 @@ pub fn run(
             if idle_replies >= MAX_IDLE_REPLIES {
                 break RunEnd::ModelStopped { last_text: text };
             }
+            let nudge = if recovery_exhausted { CUT_OFF } else { NUDGE };
             log.append(
                 EventKind::UserMessage,
-                json!({ "from": "runtime", "text": NUDGE }),
+                json!({ "from": "runtime", "text": nudge }),
             )?;
-            messages.push(Message::user(NUDGE));
+            messages.push(Message::user(nudge));
             continue;
         }
         idle_replies = 0;
@@ -348,8 +366,71 @@ pub(crate) fn complete_with_retry(
     start: Instant,
     budget: Budget,
     stop: &dyn Fn() -> bool,
-    mut draft: Option<&mut Draft>,
+    draft: Option<&mut Draft>,
 ) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
+    complete_with_output(
+        model,
+        request,
+        log,
+        step,
+        start,
+        budget,
+        stop,
+        draft,
+        AutomaticOutput::default(),
+    )
+}
+
+/// `complete_with_retry` with automatic output limits, which hold for this call only: they
+/// are off again when it returns, since other roles may share the provider.
+///
+/// When the automatic bound applies, a reply it cuts off is recovered here, at most
+/// `MAX_LENGTH_RECOVERIES` times and always with the same limits. Usable text is continued,
+/// a reply that was all thinking is asked for again, and cut off tool calls are asked for
+/// in smaller pieces. The reply returned has the text of all the pieces and only the tool
+/// calls of a whole reply. If the last one is cut off too, it has no tool calls and
+/// finishes with `LENGTH_RECOVERY_EXHAUSTED`.
+///
+/// A limit from the config wins over the automatic one, and then this does what
+/// `complete_with_retry` does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_with_output(
+    model: &mut dyn ModelProvider,
+    request: &ModelRequest,
+    log: &mut dyn EventLog,
+    step: u32,
+    start: Instant,
+    budget: Budget,
+    stop: &dyn Fn() -> bool,
+    draft: Option<&mut Draft>,
+    automatic: AutomaticOutput,
+) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
+    let controlled = automatic != AutomaticOutput::default();
+    if controlled {
+        model.automatic_output(automatic);
+    }
+    let answer = complete_attempts(
+        model, request, log, step, start, budget, stop, draft, automatic,
+    );
+    if controlled {
+        model.automatic_output(AutomaticOutput::default());
+    }
+    answer
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_attempts(
+    model: &mut dyn ModelProvider,
+    request: &ModelRequest,
+    log: &mut dyn EventLog,
+    step: u32,
+    start: Instant,
+    budget: Budget,
+    stop: &dyn Fn() -> bool,
+    mut draft: Option<&mut Draft>,
+    automatic: AutomaticOutput,
+) -> Result<Result<ModelResponse, ModelError>, EventLogError> {
+    let mut recovery = Recovery::default();
     let mut attempt = 1;
     let mut waited = Duration::ZERO;
     let mut first = true;
@@ -360,12 +441,83 @@ pub(crate) fn complete_with_retry(
             draft.restart();
         }
         first = false;
-        let sent = concise.as_ref().map_or(request, |(request, _)| request);
+        let sent = recovery
+            .request
+            .as_ref()
+            .or(concise.as_ref().map(|(request, _)| request))
+            .unwrap_or(request);
         let reply = match draft.as_deref_mut() {
             Some(draft) => model.complete_until(sent, Some(&mut |delta| draft.add(delta)), stop),
             None => model.complete_until(sent, None, stop),
         };
         match reply {
+            // Asking again with the same controls says which still apply, since the server
+            // may have refused the bound.
+            Ok(mut response)
+                if response.truncated()
+                    && (recovery.tries > 0
+                        || (automatic.max_output_tokens.is_some()
+                            && model
+                                .automatic_output(automatic)
+                                .max_output_tokens
+                                .is_some())) =>
+            {
+                let price = model.capabilities().price;
+                let cost = response.usage.and_then(|u| u.cost_at(price));
+                let stopping = stop();
+                let retrying = !stopping
+                    && recovery.tries < MAX_LENGTH_RECOVERIES
+                    && start.elapsed() < budget.max_wall;
+                let calls = &response.message.tool_calls;
+                log.append(
+                    EventKind::ModelError,
+                    json!({
+                        "step": step,
+                        "attempt": attempt,
+                        "message": "the reply was cut off at the automatic output limit",
+                        "truncated": true,
+                        "retrying": retrying,
+                        "recovery": recovery.tries,
+                        "text": response.message.text(),
+                        "tool_calls_not_run": calls.iter().map(|c| json!({
+                            "id": c.id, "name": c.name, "arguments": c.arguments,
+                        })).collect::<Vec<Value>>(),
+                        "reasoning": response.message.reasoning,
+                        "usage": response.usage.map(|u| json!({
+                            "prompt_tokens": u.prompt_tokens,
+                            "completion_tokens": u.completion_tokens,
+                            "cached_tokens": u.cached_tokens,
+                            "cost_micros": cost,
+                        })),
+                    }),
+                )?;
+                if stopping {
+                    break Err(ModelError::Stopped);
+                }
+                let note = recovery.keep(&response.message);
+                if retrying {
+                    recovery.tries += 1;
+                    recovery.spent = match (recovery.spent, cost) {
+                        (None, None) => None,
+                        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                    };
+                    recovery.request = Some(with_note(request, &recovery.text, &note));
+                    continue;
+                }
+                response.message.tool_calls.clear();
+                response.message.content = recovery.content();
+                response.finish_reason = Some(LENGTH_RECOVERY_EXHAUSTED.into());
+                recovery.charge(&mut response, cost);
+                break Ok(response);
+            }
+            Ok(mut response) if recovery.tries > 0 => {
+                recovery.add(&response.message.text());
+                response.message.content = recovery.content();
+                let price = model.capabilities().price;
+                let cost = response.usage.and_then(|u| u.cost_at(price));
+                recovery.charge(&mut response, cost);
+                break Ok(response);
+            }
             Ok(mut response) => {
                 let raised = if response.truncated() {
                     model.raise_output_limit(&response)
@@ -398,7 +550,7 @@ pub(crate) fn complete_with_retry(
                             "less_thinking": model.think_less(true),
                         }),
                     )?;
-                    concise = Some((asking_for_an_answer(request), cost));
+                    concise = Some((with_note(request, "", ANSWER_NOW), cost));
                     continue;
                 }
                 // The first reply was paid for too. Its tokens stay out of the counts,
@@ -445,19 +597,125 @@ pub(crate) fn complete_with_retry(
     Ok(answer)
 }
 
-/// `request` with a note at its end to think briefly and answer. The note joins a message
-/// from the user that is already last, since some models want the roles to alternate.
-fn asking_for_an_answer(request: &ModelRequest) -> ModelRequest {
+/// What has been put together of an automatically bounded reply that was cut off.
+#[derive(Default)]
+struct Recovery {
+    /// Recoveries asked for so far.
+    tries: u32,
+    /// The usable text of the pieces so far.
+    text: String,
+    /// `text` came before a tool call, so it was whole and the next text is separate.
+    text_done: bool,
+    /// The request that asks for the rest.
+    request: Option<ModelRequest>,
+    /// What the pieces before the last one cost.
+    spent: Option<u64>,
+}
+
+impl Recovery {
+    /// Keeps what is usable of a reply that was cut off, and returns the note that asks for
+    /// the rest. The tool calls are never kept, not even those that look whole.
+    fn keep(&mut self, reply: &Message) -> String {
+        self.add(usable_text(&reply.text()));
+        if !reply.tool_calls.is_empty() {
+            self.text_done = true;
+            let mut names: Vec<&str> = reply.tool_calls.iter().map(|c| c.name.as_str()).collect();
+            names.dedup();
+            return format!(
+                "Your reply was cut off at the output token limit while it was calling tools ({}). None of its tool calls were run, since their arguments may be incomplete. Make them again in smaller pieces, for example write a large file in several parts with one part in each reply. Think only briefly, and do not repeat the text that came before the calls.",
+                names.join(", ")
+            );
+        }
+        if self.text.is_empty() {
+            ANSWER_NOW.into()
+        } else {
+            CONTINUE.into()
+        }
+    }
+
+    fn add(&mut self, next: &str) {
+        if !next.trim().is_empty() {
+            self.text = join_text(&self.text, next, self.text_done);
+            self.text_done = false;
+        }
+    }
+
+    fn content(&self) -> Vec<ContentPart> {
+        if self.text.is_empty() {
+            vec![]
+        } else {
+            vec![ContentPart::Text(self.text.clone())]
+        }
+    }
+
+    /// Adds the cost of the earlier pieces to the last one's. Their tokens stay out of the
+    /// counts, which also say how full the context is; the log has them.
+    fn charge(&self, response: &mut ModelResponse, cost: Option<u64>) {
+        if let Some(spent) = self.spent
+            && let Some(usage) = response.usage.as_mut()
+        {
+            usage.cost_micros = Some(spent + cost.unwrap_or(0));
+        }
+    }
+}
+
+/// The text of a cut off reply, or nothing when it is only thinking that a local server
+/// left between tags.
+fn usable_text(text: &str) -> &str {
+    match text.trim_start().strip_prefix("<think>") {
+        Some(thought) => match thought.split_once("</think>") {
+            Some((_, answer)) if !answer.trim().is_empty() => text,
+            _ => "",
+        },
+        None => text,
+    }
+}
+
+/// `kept` and the text that continues it, without what the continuation says again: all of
+/// `kept` when the model started over, or the last part of it.
+fn join_text(kept: &str, next: &str, separate: bool) -> String {
+    let before = kept.trim_end();
+    let after = next.trim_start();
+    if after.starts_with(before.trim_start()) {
+        return next.into();
+    }
+    let again = after.trim_end();
+    if again.len() >= MIN_REPEAT && before.trim_start().starts_with(again) {
+        return kept.into();
+    }
+    let window = before.len().saturating_sub(REPEAT_WINDOW);
+    let repeated = before
+        .char_indices()
+        .map(|(at, _)| at)
+        .skip_while(|at| *at < window)
+        .take_while(|at| before.len() - at >= MIN_REPEAT)
+        .find(|at| after.starts_with(&before[*at..]));
+    match repeated {
+        Some(at) => format!("{before}{}", &after[before.len() - at..]),
+        None if separate => format!("{before}\n{after}"),
+        None => format!("{kept}{next}"),
+    }
+}
+
+/// `request` with the reply so far, when there is one, and a note at its end. Without a
+/// reply the note joins a message from the user that is already last, since some models want
+/// the roles to alternate.
+fn with_note(request: &ModelRequest, so_far: &str, note: &str) -> ModelRequest {
     let mut request = request.clone();
+    if !so_far.is_empty() {
+        request
+            .messages
+            .push(Message::assistant(Some(so_far.into()), vec![]));
+    }
     match request.messages.last_mut() {
         Some(last) if last.role == Role::User => match last.content.last_mut() {
             Some(ContentPart::Text(text)) => {
                 text.push_str("\n\n");
-                text.push_str(ANSWER_NOW);
+                text.push_str(note);
             }
-            _ => last.content.push(ContentPart::Text(ANSWER_NOW.into())),
+            _ => last.content.push(ContentPart::Text(note.into())),
         },
-        _ => request.messages.push(Message::user(ANSWER_NOW)),
+        _ => request.messages.push(Message::user(note)),
     }
     request
 }
@@ -802,6 +1060,300 @@ mod tests {
         let retry = &log.events()[0].data;
         assert_eq!(retry["output_limit"], 131_072);
         assert_eq!(retry["less_thinking"], true);
+    }
+
+    const AUTOMATIC: AutomaticOutput = AutomaticOutput {
+        max_output_tokens: Some(16_000),
+        low_reasoning: true,
+    };
+
+    /// A scripted model that takes automatic limits, unless the config sets its own, and
+    /// keeps the ones each request went out with.
+    struct Bounded {
+        inner: FakeModel,
+        configured: bool,
+        controls: AutomaticOutput,
+        sent: Vec<AutomaticOutput>,
+        raised: u32,
+        less: Vec<bool>,
+    }
+
+    impl Bounded {
+        fn new(script: Value) -> Self {
+            Self {
+                inner: FakeModel::from_json(&script.to_string()).unwrap(),
+                configured: false,
+                controls: AutomaticOutput::default(),
+                sent: vec![],
+                raised: 0,
+                less: vec![],
+            }
+        }
+
+        fn ask(
+            &mut self,
+            automatic: AutomaticOutput,
+            stop: &dyn Fn() -> bool,
+        ) -> (Result<ModelResponse, ModelError>, InMemoryEventLog) {
+            let mut log = InMemoryEventLog::new();
+            let request = ModelRequest {
+                messages: vec![Message::user("go")],
+                tools: vec![],
+            };
+            let budget = settings("g", 5).budget;
+            let now = Instant::now();
+            let reply = complete_with_output(
+                self, &request, &mut log, 1, now, budget, stop, None, automatic,
+            )
+            .unwrap();
+            (reply, log)
+        }
+
+        fn asked(&self, request: usize) -> &[Message] {
+            &self.inner.requests()[request].messages
+        }
+
+        /// Every request had the same limits, nothing was raised, and none are left on.
+        fn assert_same_limits(&self, requests: usize) {
+            assert_eq!(self.sent, vec![AUTOMATIC; requests]);
+            assert_eq!(self.raised, 0);
+            assert!(self.less.is_empty());
+            assert_eq!(self.controls, AutomaticOutput::default());
+        }
+    }
+
+    impl ModelProvider for Bounded {
+        fn name(&self) -> &str {
+            "bounded"
+        }
+
+        fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.sent.push(self.controls);
+            self.inner.complete(request)
+        }
+
+        fn raise_output_limit(&mut self, _: &ModelResponse) -> Option<u32> {
+            self.raised += 1;
+            None
+        }
+
+        fn think_less(&mut self, on: bool) -> bool {
+            self.less.push(on);
+            false
+        }
+
+        fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+            self.controls = controls;
+            if self.configured {
+                AutomaticOutput::default()
+            } else {
+                controls
+            }
+        }
+    }
+
+    fn cut_text(text: &str) -> Value {
+        json!({
+            "text": text,
+            "finish_reason": "length",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 16_000, "cost_micros": 40},
+        })
+    }
+
+    fn cut_call(text: Option<&str>) -> Value {
+        json!({
+            "text": text,
+            "tool_calls": [
+                {"name": "read_file", "arguments": {"path": "whole.txt"}},
+                {"name": "write_file", "arguments": {"path": "half.txt", "content": "cut"}},
+            ],
+            "finish_reason": "max_tokens",
+        })
+    }
+
+    #[test]
+    fn bounded_text_is_continued_into_one_reply() {
+        let mut last = finish();
+        last["text"] = json!(" the third.");
+        let mut model = Bounded::new(json!([
+            cut_text("The first part,"),
+            cut_text(" the second part,"),
+            last,
+        ]));
+        let (reply, log) = model.ask(AUTOMATIC, &|| false);
+        let reply = reply.unwrap();
+        assert_eq!(
+            reply.message.text(),
+            "The first part, the second part, the third."
+        );
+        assert_eq!(reply.message.tool_calls.len(), 1);
+        assert!(!reply.truncated());
+        assert_eq!(reply.usage.unwrap().cost_micros, Some(85));
+        assert_eq!(reply.usage.unwrap().completion_tokens, 50);
+        model.assert_same_limits(3);
+
+        // Each request has the original conversation and all the text so far, once.
+        let asked = model.asked(2);
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[1].role, Role::Assistant);
+        assert_eq!(asked[1].text(), "The first part, the second part,");
+        assert_eq!(asked[2].text(), CONTINUE);
+        assert!(
+            log.events()
+                .iter()
+                .all(|e| e.data["truncated"] == true && e.data["retrying"] == true)
+        );
+        assert_eq!(log.events().len(), 2);
+    }
+
+    #[test]
+    fn bounded_thinking_is_asked_for_again_with_the_same_limits() {
+        for thinking in [
+            thinking_only(),
+            cut_text("<think>so first"),
+            cut_text("<think>so first</think>\n"),
+        ] {
+            let mut model = Bounded::new(json!([thinking, finish()]));
+            let (reply, _) = model.ask(AUTOMATIC, &|| false);
+            let reply = reply.unwrap();
+            assert_eq!(reply.message.text(), "");
+            assert_eq!(reply.message.tool_calls.len(), 1);
+            assert_eq!(reply.usage.unwrap().cost_micros, Some(45));
+            assert_eq!(model.asked(1).len(), 1);
+            assert!(model.asked(1)[0].text().ends_with(ANSWER_NOW));
+            model.assert_same_limits(2);
+        }
+    }
+
+    #[test]
+    fn bounded_tool_calls_are_asked_for_in_smaller_pieces_and_never_returned() {
+        for text in [None, Some("I will write it.")] {
+            let mut model = Bounded::new(json!([cut_call(text), finish()]));
+            let (reply, log) = model.ask(AUTOMATIC, &|| false);
+            let reply = reply.unwrap();
+            let names: Vec<_> = reply.message.tool_calls.iter().map(|c| &c.name).collect();
+            assert_eq!(names, ["finish"]);
+            assert_eq!(reply.message.text(), text.unwrap_or(""));
+            let asked = model.asked(1);
+            assert_eq!(asked.len(), if text.is_some() { 3 } else { 1 });
+            assert!(asked.iter().all(|m| m.tool_calls.is_empty()));
+            let note = asked.last().unwrap().text();
+            assert!(note.contains("smaller pieces"), "{note}");
+            assert!(note.contains("read_file, write_file"), "{note}");
+            assert_eq!(
+                log.events()[0].data["tool_calls_not_run"][1]["name"],
+                "write_file"
+            );
+            model.assert_same_limits(2);
+        }
+    }
+
+    #[test]
+    fn mixed_cut_offs_keep_the_text_and_share_the_two_recoveries() {
+        let mut last = finish();
+        last["text"] = json!("In parts.");
+        let mut model = Bounded::new(json!([cut_call(Some("Writing.")), thinking_only(), last]));
+        let (reply, _) = model.ask(AUTOMATIC, &|| false);
+        assert_eq!(reply.unwrap().message.text(), "Writing.\nIn parts.");
+        assert_eq!(model.asked(2).last().unwrap().text(), CONTINUE);
+        model.assert_same_limits(3);
+    }
+
+    #[test]
+    fn exhausted_recovery_returns_the_text_without_calls_or_a_token_error() {
+        for shape in [cut_text("Some text"), thinking_only(), cut_call(None)] {
+            let mut model = Bounded::new(Value::Array(vec![shape.clone(); 5]));
+            let (reply, log) = model.ask(AUTOMATIC, &|| false);
+            let reply = reply.unwrap();
+            assert!(reply.message.tool_calls.is_empty());
+            assert!(!reply.truncated());
+            assert_eq!(
+                reply.finish_reason.as_deref(),
+                Some(LENGTH_RECOVERY_EXHAUSTED)
+            );
+            assert_eq!(reply.message.text(), shape["text"].as_str().unwrap_or(""));
+            model.assert_same_limits(3);
+            let retrying: Vec<_> = log.events().iter().map(|e| &e.data["retrying"]).collect();
+            assert_eq!(retrying, [true, true, false]);
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_bounded_recovery_without_another_request() {
+        for (stop_after, requests) in [(0, 1), (1, 2)] {
+            let mut model = Bounded::new(Value::Array(vec![cut_call(Some("Text")); 5]));
+            let checks = std::cell::Cell::new(0);
+            let (reply, log) = model.ask(AUTOMATIC, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() > stop_after
+            });
+            assert_eq!(reply, Err(ModelError::Stopped));
+            assert_eq!(log.events().last().unwrap().data["retrying"], false);
+            model.assert_same_limits(requests);
+        }
+    }
+
+    #[test]
+    fn a_failed_bounded_call_leaves_no_limits_on_for_the_next_role() {
+        let mut model = Bounded::new(json!([cut_text("Some text")]));
+        let (reply, _) = model.ask(AUTOMATIC, &|| false);
+        assert_eq!(reply, Err(ModelError::ScriptExhausted));
+        model.assert_same_limits(2);
+
+        model.inner = FakeModel::from_json(&json!([finish()]).to_string()).unwrap();
+        model.sent.clear();
+        let (reply, _) = model.ask(AutomaticOutput::default(), &|| false);
+        assert!(reply.is_ok());
+        assert_eq!(model.sent, [AutomaticOutput::default()]);
+    }
+
+    #[test]
+    fn a_limit_from_the_config_keeps_the_ordinary_handling() {
+        for shape in [cut_text("Some text"), cut_call(None), thinking_only()] {
+            let run = |automatic| {
+                let mut model = Bounded::new(json!([shape, shape, finish()]));
+                model.configured = true;
+                let (reply, log) = model.ask(automatic, &|| false);
+                let events: Vec<_> = log.events().iter().map(|e| e.data.clone()).collect();
+                let asked = model.inner.requests().to_vec();
+                (reply.unwrap(), events, asked, model.raised, model.less)
+            };
+            let explicit = run(AUTOMATIC);
+            assert_eq!(explicit, run(AutomaticOutput::default()));
+            assert!(explicit.0.truncated());
+            assert!(explicit.3 > 0);
+        }
+    }
+
+    #[test]
+    fn a_continuation_does_not_repeat_the_text_before_it() {
+        let kept = "First we read the file. Then we change the header";
+        for (next, joined) in [
+            (" and build.", format!("{kept} and build.")),
+            // It started over, wholly or only for the last sentence.
+            (
+                "First we read the file. Then we change the header and build.",
+                format!("{kept} and build."),
+            ),
+            (
+                "\nThen we change the header and build.",
+                format!("{kept} and build."),
+            ),
+            ("First we read the file.", kept.to_string()),
+            ("we change the header", kept.to_string()),
+            // Too short to be sure of.
+            ("header", format!("{kept}header")),
+        ] {
+            assert_eq!(join_text(kept, next, false), joined, "{next}");
+        }
+        assert_eq!(join_text("", "text", false), "text");
+        assert_eq!(join_text("One.", "Two.", true), "One.\nTwo.");
+        assert_eq!(
+            join_text("naïve – übergrößen", "– übergrößen étés", false),
+            "naïve – übergrößen étés"
+        );
+        let long = "é".repeat(REPEAT_WINDOW);
+        assert_eq!(join_text(&long, "x", false), format!("{long}x"));
     }
 
     /// Fails once with a rate limit, then hands over to the hello demo script.

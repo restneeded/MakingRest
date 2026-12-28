@@ -56,7 +56,7 @@ mod types;
 mod unreported;
 mod verification;
 
-use crate::agent::{Budget, GoalImage, complete_with_retry};
+use crate::agent::{Budget, GoalImage, LENGTH_RECOVERY_EXHAUSTED, complete_with_retry};
 use crate::delegate::{
     self, ASK_TOOL, DEFAULT_EXECUTOR_STEPS, DELEGATE_TOOL, Delegation, EXECUTOR_ONLY, ExecutorLog,
     PLAN_TOOL, PLANNER_QUESTIONS, PlanStep, Report, StepStatus,
@@ -1044,7 +1044,10 @@ impl<'a> Supervisor<'a> {
             self.memory_events(events)?;
 
             if calls.is_empty() {
-                if std::mem::take(&mut self.answering_person) && !text.trim().is_empty() {
+                // Text that was still cut off after its recoveries answers nobody yet.
+                let cut_off = response.finish_reason.as_deref() == Some(LENGTH_RECOVERY_EXHAUSTED);
+                if !cut_off && std::mem::take(&mut self.answering_person) && !text.trim().is_empty()
+                {
                     // A plain answer to the person. It is not a missed tool call.
                     self.say("runtime", CHAT_NUDGE.into())?;
                     self.save()?;
@@ -1054,7 +1057,12 @@ impl<'a> Supervisor<'a> {
                 if self.state.idle_replies >= MAX_IDLE_REPLIES {
                     return Ok(Outcome::ModelStopped { last_text: text });
                 }
-                self.say("runtime", nudge(&text))?;
+                let nudge = if cut_off {
+                    TRUNCATED.into()
+                } else {
+                    nudge(&text)
+                };
+                self.say("runtime", nudge)?;
                 self.save()?;
                 continue;
             }
