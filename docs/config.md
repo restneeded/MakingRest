@@ -144,7 +144,7 @@ For model keys, see [providers.md](providers.md#built-in-providers).
 | Variable | Use |
 | --- | --- |
 | `MAKINGREST_KEY_STORE=none` | Ignore saved keys and use only variables |
-| `TAVILY_API_KEY`, `BRAVE_API_KEY` | Web search, Tavily first. Without either, DuckDuckGo is used, and when it gives no results, Stack Overflow and Wikipedia |
+| `TAVILY_API_KEY`, `BRAVE_API_KEY` | Web search, Tavily first. Without either, DuckDuckGo is used, and when it gives no results, Parallel's free search, then Stack Overflow and Wikipedia |
 | `GITHUB_TOKEN`, `GH_TOKEN` | GitHub. Without either, the `gh` login is used |
 | `MAKINGREST_POWERSHELL` | PowerShell program to run. Default: PowerShell 7 if installed |
 | `MAKINGREST_SHELL_HOST=0` | Start a new PowerShell for each command |

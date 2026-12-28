@@ -3946,6 +3946,7 @@ mod tests {
                 duckduckgo_lite: format!("{base}/lite/"),
                 brave: format!("{base}/brave"),
                 tavily: format!("{base}/tavily"),
+                parallel: format!("{base}/parallel"),
                 stack_overflow: format!("{base}/stack"),
                 wikipedia: format!("{base}/wiki"),
             },

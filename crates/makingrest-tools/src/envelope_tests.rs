@@ -640,6 +640,7 @@ fn a_failed_search_says_whether_trying_again_may_help() {
                 duckduckgo_lite: at(page),
                 brave: at("down"),
                 tavily: at("text"),
+                parallel: at("text"),
                 stack_overflow: at("down"),
                 wikipedia: at("text"),
             },
@@ -651,6 +652,7 @@ fn a_failed_search_says_whether_trying_again_may_help() {
             "Tavily",
             "Brave",
             "DuckDuckGo",
+            "Parallel",
             "Stack Overflow",
             "Wikipedia",
         ] {

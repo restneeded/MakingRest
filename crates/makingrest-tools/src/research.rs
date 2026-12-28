@@ -2,8 +2,8 @@
 //!
 //! `web_search` needs no key. It uses the best backend that is available: Tavily when a
 //! key is saved, then Brave Search when a key is saved, then DuckDuckGo's HTML pages, then
-//! the open APIs of Stack Overflow and Wikipedia. If a backend fails, the next one is tried
-//! and the answer says so. `web_fetch` reads a page and returns its readable text, cut to a
+//! Parallel's free search for agents, then the open APIs of Stack Overflow and Wikipedia. If
+//! a backend fails, the next one is tried and the answer says so. `web_fetch` reads a page and returns its readable text, cut to a
 //! length the model asks for.
 
 use crate::failure::ToolFailure;
@@ -11,6 +11,9 @@ use crate::html::{self, attribute, decode_entities, inline_text, percent_decode}
 use crate::{Tool, ToolContext, ToolResult, object_schema};
 use makingrest_models::ToolSpec;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::io::Read;
 use std::time::Duration;
 
@@ -46,6 +49,7 @@ pub struct Endpoints {
     pub duckduckgo_lite: String,
     pub brave: String,
     pub tavily: String,
+    pub parallel: String,
     pub stack_overflow: String,
     pub wikipedia: String,
 }
@@ -57,6 +61,7 @@ impl Default for Endpoints {
             duckduckgo_lite: "https://lite.duckduckgo.com/lite/".into(),
             brave: "https://api.search.brave.com/res/v1/web/search".into(),
             tavily: "https://api.tavily.com/search".into(),
+            parallel: "https://mcp.parallel.ai/mcp".into(),
             stack_overflow: "https://api.stackexchange.com/2.3/similar".into(),
             wikipedia: "https://en.wikipedia.org/w/api.php".into(),
         }
@@ -410,6 +415,82 @@ fn search_duckduckgo(
     })
 }
 
+/// Asks Parallel's hosted MCP server, whose search is free without a key. One call is enough:
+/// the server keeps no state that has to be set up first. `session` is how it counts use.
+fn search_parallel(endpoint: &str, session: &str, query: &str) -> Result<Vec<Hit>, ToolFailure> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "web_search",
+            "arguments": {
+                "objective": query,
+                "search_queries": [query],
+                "session_id": session,
+            },
+        },
+    });
+    let response = agent(SEARCH_TIMEOUT)
+        .post(endpoint)
+        .set("User-Agent", API_USER_AGENT)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream")
+        .send_string(&body.to_string())
+        .map_err(describe)?;
+    let text = read_text(response)?;
+    // The answer is plain JSON, or the last message of an event stream.
+    let message = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap_or(&text);
+    let value: Value = serde_json::from_str(message).map_err(bad_answer)?;
+    // Its words are not quoted: they tell the reader what to do next.
+    if value["error"].is_object() || value["result"]["isError"] == true {
+        return Err(ToolFailure::new(
+            "ServiceUnavailable",
+            "the service reported an error",
+            TRY_AGAIN,
+        )
+        .retryable(true));
+    }
+    let Some(items) = value["result"]["structuredContent"]["results"].as_array() else {
+        return Err(no_list());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let url = item["url"].as_str().filter(|u| u.starts_with("http"))?;
+            let excerpts: Vec<&str> = item["excerpts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .flat_map(str::split_whitespace)
+                .collect();
+            Some(Hit {
+                title: item["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(url)
+                    .to_string(),
+                url: url.to_string(),
+                snippet: cut(&excerpts.join(" "), 400),
+            })
+        })
+        .collect())
+}
+
+fn no_list() -> ToolFailure {
+    ToolFailure::new(
+        "BadResponse",
+        "bad answer: it has no list of results",
+        "use another source",
+    )
+}
+
 /// Asks an open API that needs no key, and returns the list of results at `list`, a JSON
 /// pointer. An answer without that list is an error, not an empty result.
 fn open_api(
@@ -427,11 +508,7 @@ fn open_api(
     let mut value: Value = serde_json::from_str(&read_text(response)?).map_err(bad_answer)?;
     match value.pointer_mut(list).map(Value::take) {
         Some(Value::Array(items)) => Ok(items),
-        _ => Err(ToolFailure::new(
-            "BadResponse",
-            "bad answer: it has no list of results",
-            "use another source",
-        )),
+        _ => Err(no_list()),
     }
 }
 
@@ -506,8 +583,26 @@ fn search_wikipedia(endpoint: &str, query: &str, count: usize) -> Result<Vec<Hit
         .collect())
 }
 
-/// Asks Stack Overflow and Wikipedia, and takes their results in turn, so that neither
-/// crowds the other out. Returns which of them had results. Problems go to `notes`.
+/// The words of a text that say what it is about, in lower case and without a plural `s`.
+fn topic_words(text: &str) -> HashSet<String> {
+    const COMMON: [&str; 24] = [
+        "a", "an", "and", "are", "at", "by", "can", "do", "does", "for", "from", "how", "in", "is",
+        "it", "of", "on", "or", "the", "to", "what", "when", "who", "with",
+    ];
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !COMMON.contains(w))
+        .map(|w| match w.strip_suffix('s') {
+            Some(stem) if stem.len() > 2 => stem.to_string(),
+            _ => w.to_string(),
+        })
+        .collect()
+}
+
+/// Asks Stack Overflow and Wikipedia. Results that share more words with the query come
+/// first, with a word in the title worth more than one in the snippet, because either site
+/// answers questions outside its field with something unrelated. Equal ones take turns, so
+/// that neither site crowds the other out. Returns which of them had results. Problems go to `notes`.
 fn search_open_sources(
     endpoints: &Endpoints,
     query: &str,
@@ -542,7 +637,7 @@ fn search_open_sources(
     };
     let (mut stack, mut wiki) = (stack.into_iter(), wiki.into_iter());
     let mut hits = Vec::new();
-    while hits.len() < count {
+    loop {
         let before = hits.len();
         hits.extend(stack.next());
         hits.extend(wiki.next());
@@ -550,13 +645,22 @@ fn search_open_sources(
             break;
         }
     }
+    let wanted = topic_words(query);
+    let shared = |text: &str| topic_words(text).intersection(&wanted).count();
+    hits.sort_by_cached_key(|h| Reverse(2 * shared(&h.title) + shared(&h.snippet)));
     Some((backend, hits))
+}
+
+fn random() -> u64 {
+    std::hash::RandomState::new().hash_one(0)
 }
 
 /// Searches the web, with no key needed.
 pub struct WebSearch {
     keys: Box<dyn Fn() -> ResearchKeys + Send + Sync>,
     endpoints: Endpoints,
+    /// Random, and new for every tool, so it says nothing about the person.
+    session: String,
 }
 
 impl WebSearch {
@@ -578,6 +682,7 @@ impl WebSearch {
         Self {
             keys: Box::new(keys),
             endpoints,
+            session: format!("{:016x}{:016x}", random(), random()),
         }
     }
 
@@ -611,7 +716,18 @@ impl WebSearch {
                 Ok(hits) => ("DuckDuckGo", hits, None),
                 Err(e) => {
                     notes.push(format!("DuckDuckGo failed ({})", e.message()));
-                    match search_open_sources(&self.endpoints, query, count, &mut notes) {
+                    let general = search_parallel(&self.endpoints.parallel, &self.session, query);
+                    let found = match general {
+                        Ok(hits) if !hits.is_empty() => Some(("Parallel", hits)),
+                        other => {
+                            notes.push(match other {
+                                Ok(_) => "Parallel found nothing".into(),
+                                Err(e) => format!("Parallel failed ({})", e.message()),
+                            });
+                            search_open_sources(&self.endpoints, query, count, &mut notes)
+                        }
+                    };
+                    match found {
                         Some((backend, hits)) => (backend, hits, None),
                         None => {
                             let message = format!("web search failed: {}", notes.join("; "));
@@ -897,6 +1013,7 @@ mod tests {
             duckduckgo_lite: format!("{}/lite/", server.base),
             brave: format!("{}/brave", server.base),
             tavily: format!("{}/tavily", server.base),
+            parallel: format!("{}/parallel", server.base),
             stack_overflow: format!("{}/stack", server.base),
             wikipedia: format!("{}/wiki", server.base),
         }
@@ -1016,7 +1133,8 @@ mod tests {
             }
             assert!(!text.contains("\n4. "), "{text}");
             let seen = server.seen.lock().unwrap();
-            assert_eq!(seen.len(), 4, "each source is asked once: {seen:?}");
+            assert_eq!(seen.len(), 5, "each source is asked once: {seen:?}");
+            assert!(seen[2].starts_with("POST /parallel "), "{seen:?}");
             for request in &seen[2..] {
                 let request = request.to_ascii_lowercase();
                 assert!(
@@ -1026,6 +1144,140 @@ mod tests {
                 assert!(!request.contains("mozilla"), "{request}");
             }
         }
+    }
+
+    const PARALLEL: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"structuredContent":{"results":[
+        {"url":"https://learn.example/span","title":" Span<T> docs ","excerpts":["First\n\n  part of Vec<T>.","Second."]},
+        {"url":"https://news.example/today","title":null,"excerpts":[]},
+        {"url":"javascript:alert(1)","title":"Not a page","excerpts":["no"]},
+        {"title":"No address","excerpts":["no"]}]}}}"#;
+
+    #[test]
+    fn a_blocked_duckduckgo_falls_back_to_parallel_first() {
+        let stream = format!(
+            "event: message\ndata: {{\"method\":\"notifications/message\"}}\n\nevent: message\ndata: {}\n\n",
+            PARALLEL.replace('\n', "")
+        );
+        for (kind, reply) in [
+            ("application/json", PARALLEL.to_string()),
+            ("text/event-stream", stream),
+        ] {
+            let server = serve(vec![
+                ("/parallel", 200, kind, reply),
+                ("/", 202, "text/html", CHALLENGE.into()),
+            ]);
+            let search = keyless(&server);
+            let result = search.call(&ctx(), &json!({"query": "span \"docs\""}));
+            let text = &result.content;
+            assert!(result.ok, "{text}");
+            assert!(text.contains("from Parallel:"), "{text}");
+            assert!(text.contains("bot check"), "{text}");
+            assert!(
+                text.contains("\n1. Span<T> docs\n   https://learn.example/span\n   First part of Vec<T>. Second.\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("\n2. https://news.example/today\n   https://news.example/today\n"),
+                "{text}"
+            );
+            assert!(!text.contains("\n3. "), "{text}");
+
+            let one = search.call(&ctx(), &json!({"query": "span", "count": 1}));
+            assert!(!one.content.contains("\n2. "), "{}", one.content);
+            let seen = server.seen.lock().unwrap();
+            assert_eq!(seen.len(), 6, "nothing after Parallel is asked: {seen:?}");
+            let sent = |request: &str| -> Value {
+                serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap()
+            };
+            let (first, second) = (sent(&seen[2]), sent(&seen[5]));
+            let arguments = &first["params"]["arguments"];
+            assert_eq!(arguments["objective"], "span \"docs\"");
+            assert_eq!(arguments["search_queries"], json!(["span \"docs\""]));
+            let session = &arguments["session_id"];
+            assert_eq!(session.as_str().unwrap().len(), 32);
+            assert_eq!(session, &second["params"]["arguments"]["session_id"]);
+        }
+    }
+
+    #[test]
+    fn a_failing_parallel_falls_back_to_the_open_sources() {
+        for (what, status, reply, note) in [
+            ("limited", 429, "{}", "rate limiting"),
+            ("refused", 403, "{}", "refused the request"),
+            ("down", 503, "{}", "answered 503"),
+            ("challenge", 200, CHALLENGE, "bad answer"),
+            ("empty body", 200, "", "bad answer"),
+            ("cut short", 200, "data: {\"result\":{", "bad answer"),
+            ("no list", 200, r#"{"result":{}}"#, "no list of results"),
+            (
+                "tool error",
+                200,
+                r#"{"result":{"isError":true,"content":[{"type":"text","text":"SIGN UP"}]}}"#,
+                "reported an error",
+            ),
+            (
+                "protocol error",
+                200,
+                r#"{"error":{"code":-32000,"message":"SIGN UP"}}"#,
+                "reported an error",
+            ),
+            (
+                "no results",
+                200,
+                r#"{"result":{"structuredContent":{"results":[]}}}"#,
+                "Parallel found nothing",
+            ),
+        ] {
+            let server = serve(vec![
+                ("/parallel", status, "application/json", reply.into()),
+                ("/stack", 200, "application/json", STACK.into()),
+                ("/wiki", 200, "application/json", WIKI.into()),
+                ("/", 202, "text/html", CHALLENGE.into()),
+            ]);
+            let result = keyless(&server).call(&ctx(), &json!({"query": "x"}));
+            let text = &result.content;
+            assert!(result.ok, "{what}: {text}");
+            assert!(
+                text.contains("from Stack Overflow and Wikipedia:"),
+                "{what}: {text}"
+            );
+            assert!(text.contains("Parallel f"), "{what}: {text}");
+            assert!(text.contains(note), "{what}: {text}");
+            assert!(!text.contains("SIGN UP"), "{what}: {text}");
+            assert!(!text.contains("anomaly"), "{what}: {text}");
+        }
+    }
+
+    #[test]
+    fn open_sources_are_ordered_by_what_they_share_with_the_query() {
+        let stack = r#"{"items":[
+            {"title":"Regex to match the history of a string","link":"https://stackoverflow.com/questions/1/a","body":"<p>How do I match it?</p>"},
+            {"title":"How to do this in the shell","link":"https://stackoverflow.com/questions/2/b","body":"<p>no</p>"}]}"#;
+        let wiki = r#"{"query":{"search":[
+            {"title":"Pont du Gard","snippet":"a Roman aqueduct bridge"},
+            {"title":"Roman aqueduct","snippet":"The Romans built aqueducts"}]}}"#;
+        let server = serve(vec![
+            ("/stack", 200, "application/json", stack.into()),
+            ("/wiki", 200, "application/json", wiki.into()),
+            ("/", 202, "text/html", CHALLENGE.into()),
+        ]);
+        let search = |count: usize| {
+            let args = json!({"query": "history of the Roman aqueducts", "count": count});
+            keyless(&server).call(&ctx(), &args).content
+        };
+        let text = search(4);
+        for hit in [
+            "\n1. Roman aqueduct\n",
+            // As good as the next one, which comes second in its own list.
+            "\n2. Regex to match",
+            "\n3. Pont du Gard\n",
+            "\n4. How to do this",
+        ] {
+            assert!(text.contains(hit), "{hit} is not in {text}");
+        }
+        // The best one is kept even when it is not the first of its own list.
+        let text = search(1);
+        assert!(text.contains("\n1. Roman aqueduct\n"), "{text}");
     }
 
     #[test]
