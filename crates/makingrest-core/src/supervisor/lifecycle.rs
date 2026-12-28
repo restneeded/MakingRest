@@ -60,7 +60,7 @@ pub fn start_run(
         state.stuck.visual = seed.clone();
         state.visual_seed = Some(seed);
     }
-    let mut sup = Supervisor::new(services, run_id, contract, settings, state);
+    let mut sup = Supervisor::new(services, run_id, contract, settings, state, false);
     let image_labels: Vec<&str> = images.iter().map(|i| i.label.as_str()).collect();
     sup.event(
         EventKind::RunStarted,
@@ -307,7 +307,7 @@ pub fn resume_run(
         state.audit_rejections = 0;
         state.early_audits = 0;
     }
-    let mut sup = Supervisor::new(services, run_id, contract, settings, state);
+    let mut sup = Supervisor::new(services, run_id, contract, settings, state, true);
     sup.update_active_target()?;
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;

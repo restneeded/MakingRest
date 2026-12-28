@@ -34,6 +34,7 @@ struct Setup {
     desktop: Option<DesktopSession>,
     /// The state it starts from, as a resume or an executor's seed gives it.
     state: RunState,
+    resumed: bool,
 }
 
 impl Setup {
@@ -48,6 +49,7 @@ impl Setup {
             asks_planner: false,
             desktop: None,
             state: RunState::default(),
+            resumed: false,
         }
     }
 
@@ -98,6 +100,7 @@ impl Setup {
             GoalContract::new(self.goal, 5, 60),
             self.settings,
             self.state,
+            self.resumed,
         ))
     }
 
@@ -389,6 +392,274 @@ fn a_declared_engine_keeps_every_other_choice_of_the_profile() {
             }
         }
     }
+}
+
+/// Fresh runs whose goal may declare an engine: alone or a planner, without a stored
+/// profile or with one that knows everything but the engine.
+fn startup_profiles() -> [Option<makingrest_wbcore::ToolProfile>; 2] {
+    use makingrest_wbcore::{AntiCheatClass, Mode, ProfileInputs, resolve};
+    [
+        None,
+        Some(resolve(&ProfileInputs {
+            mode: Mode::Dma,
+            anti_cheat: Some(AntiCheatClass::Kernel),
+            preferred_mode: Some(Mode::External),
+            menu_template: true,
+            visual_goal: true,
+            allow_control: true,
+            ..ProfileInputs::default()
+        })),
+    ]
+}
+
+fn workbench_with(
+    profile: Option<makingrest_wbcore::ToolProfile>,
+) -> makingrest_wbcore::WorkbenchSettings {
+    makingrest_wbcore::WorkbenchSettings {
+        mode: profile.as_ref().map(|p| p.mode).unwrap_or_default(),
+        profile,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_declared_engine_guides_a_fresh_run_from_its_first_request() {
+    use makingrest_wbcore::{EngineFamily, TargetKindHint};
+    // The first request's system prompt and tools, and the profile the run started with.
+    let first = |planner: bool, stored: Option<makingrest_wbcore::ToolProfile>, goal: &str| {
+        let mut h = Harness::new();
+        h.tools = h
+            .tools
+            .with_workbench(&makingrest_wbcore::resolve(&Default::default()));
+        let mut model = script(json!([call("finish", json!({"summary": "looked"}))]));
+        let mut executor = script(json!([]));
+        let mut s = settings();
+        s.workbench = Some(workbench_with(stored));
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: if planner { Some(&mut executor) } else { None },
+            planner: None,
+            launcher: None,
+        };
+        start_run(
+            services,
+            "run-1",
+            GoalContract::new(goal, 5, 60),
+            &[],
+            s.clone(),
+        )
+        .unwrap();
+        let started = h.events(EventKind::RunStarted)[0].clone();
+        assert_eq!(
+            started["settings"]["workbench"],
+            serde_json::to_value(&s.workbench).unwrap(),
+            "the hint is not stored as a setting"
+        );
+        assert!(
+            !user_texts(&model, 0)
+                .join("\n")
+                .contains("Tool profile update")
+        );
+        let request = model.requests()[0].clone();
+        (
+            request.messages[0].text(),
+            request.tools,
+            started["profile"].clone(),
+        )
+    };
+    for planner in [false, true] {
+        for stored in startup_profiles() {
+            let (plain, tools, before) = first(planner, stored.clone(), "Update the cheat.");
+            assert!(plain.contains("Target engine is not known yet"), "{plain}");
+            assert_eq!(before["engine"], "unknown");
+            for (goal, engine, target_kind, recipe) in [
+                (
+                    "Update the cheat for this Unity IL2CPP game.",
+                    EngineFamily::UnityIl2Cpp,
+                    TargetKindHint::UnityIl2Cpp,
+                    "Unity IL2CPP target.",
+                ),
+                (
+                    "Update the cheat.\nengine: unreal",
+                    EngineFamily::Unreal,
+                    TargetKindHint::Unreal,
+                    "Unreal target.",
+                ),
+            ] {
+                let (system, hinted_tools, profile) = first(planner, stored.clone(), goal);
+                assert!(system.contains(recipe), "{system}");
+                assert!(
+                    !system.contains("Target engine is not known yet"),
+                    "{system}"
+                );
+                assert_eq!(profile["engine"], json!(engine), "{goal}");
+                assert_eq!(profile["target_kind"], json!(target_kind), "{goal}");
+                assert_eq!(hinted_tools, tools, "the tools do not depend on the hint");
+                for kept in [
+                    "mode",
+                    "anti_cheat",
+                    "capabilities",
+                    "helper_commands",
+                    "re_tools",
+                ] {
+                    assert_eq!(profile[kept], before[kept], "{kept}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_prompt_and_profile_of_a_hinted_run_are_built_from_one_profile() {
+    let mut h = Harness::new();
+    let dir = h.dir.path().to_path_buf();
+    for planner in [false, true] {
+        for stored in startup_profiles() {
+            let mut setup = Setup::new(&dir);
+            setup.planner = planner;
+            setup.goal = "engine: unity_il2cpp".into();
+            setup.settings.workbench = Some(workbench_with(stored));
+            let (system, profile, key) = setup.with(&mut h, |sup| {
+                (
+                    sup.system.text(),
+                    sup.state.tool_profile.clone().unwrap(),
+                    sup.state.tool_profile_key.clone(),
+                )
+            });
+            let block = makingrest_wbcore::prompt(&workbench_with(Some(profile.clone())));
+            assert!(system.contains(&block), "{system}");
+            assert_eq!(key, Some(profile_key(&profile)));
+        }
+    }
+}
+
+#[test]
+fn a_goal_that_may_not_set_the_engine_leaves_the_start_unchanged() {
+    use makingrest_wbcore::{EngineFamily, ProfileInputs, resolve};
+    let mut h = Harness::new();
+    let dir = h.dir.path().to_path_buf();
+    let mut start = |goal: &str, change: &dyn Fn(&mut Setup)| {
+        let mut setup = Setup::new(&dir);
+        setup.goal = goal.into();
+        setup.settings.workbench = Some(Default::default());
+        change(&mut setup);
+        setup.with(&mut h, |sup| {
+            (
+                sup.system.text(),
+                sup.state.tool_profile.clone(),
+                sup.state.tool_profile_key.clone(),
+            )
+        })
+    };
+    let declared = "Update this Unity IL2CPP game.";
+    let plain = start("say hello", &|_| {});
+    assert_ne!(start(declared, &|_| {}), plain);
+    for goal in [
+        "Inspect GameAssembly.dll",
+        "Unity IL2CPP",
+        "This is not a Unity IL2CPP game.",
+        "engine: not unreal",
+    ] {
+        assert_eq!(start(goal, &|_| {}), plain, "{goal}");
+    }
+
+    let known = resolve(&ProfileInputs {
+        engine: Some(EngineFamily::DotNet),
+        ..ProfileInputs::default()
+    });
+    let carried = known.clone();
+    type Change = Box<dyn Fn(&mut Setup)>;
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "a stored engine",
+            Box::new(move |s| s.settings.workbench = Some(workbench_with(Some(known.clone())))),
+        ),
+        (
+            "the workbench is off",
+            Box::new(|s| s.settings.workbench.as_mut().unwrap().enabled = false),
+        ),
+        ("no workbench", Box::new(|s| s.settings.workbench = None)),
+        (
+            "an executor in its own process",
+            Box::new(|s| {
+                s.settings.executor_of = Some(ExecutorOf {
+                    run: "planner".into(),
+                    number: 1,
+                    planner: None,
+                })
+            }),
+        ),
+        ("an executor's planner", Box::new(|s| s.asks_planner = true)),
+        (
+            "a resume from before profiles",
+            Box::new(|s| s.resumed = true),
+        ),
+        (
+            "a resume with a profile",
+            Box::new(move |s| {
+                s.resumed = true;
+                s.state.tool_profile = Some(carried.clone());
+            }),
+        ),
+    ];
+    for (name, change) in &changes {
+        assert_eq!(
+            start(declared, change),
+            start("say hello", change),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn resuming_a_run_does_not_read_its_goal_for_an_engine() {
+    let mut h = Harness::new();
+    let mut s = settings();
+    s.workbench = Some(Default::default());
+    let mut model = script(writes(1));
+    h.start(
+        &mut model,
+        GoalContract::new("Update this Unreal Engine game.", 1, 60),
+        s.clone(),
+    );
+    assert!(
+        model.requests()[0].messages[0]
+            .text()
+            .contains("Unreal target.")
+    );
+    let events = h.log.events().to_vec();
+    let mut model = script(writes(2));
+    let services = Services {
+        model: &mut model,
+        tools: &h.tools,
+        ctx: &h.ctx,
+        log: &mut h.log,
+        tasks: &mut h.tasks,
+        memory: &mut h.memory,
+        desktop: None,
+        judge: None,
+        reflector: None,
+        stop: None,
+        executor: None,
+        planner: None,
+        launcher: None,
+    };
+    resume_run(services, "run-1", &events, s, Some(2), None).unwrap();
+    let system = model.requests()[0].messages[0].text();
+    assert!(
+        system.contains("Target engine is not known yet"),
+        "{system}"
+    );
+    assert!(!system.contains("Unreal target."), "{system}");
 }
 
 #[test]
@@ -964,6 +1235,7 @@ fn a_guarded_planner_with_an_unguarded_executor_gets_no_guidance() {
         GoalContract::new("g", 5, 60),
         settings(),
         RunState::default(),
+        false,
     );
     assert!(!sup.system.text().contains("may decline work"));
 }

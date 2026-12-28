@@ -64,10 +64,6 @@ pub(super) fn initial_profile(
 /// `profile` with the engine that `text` plainly declares, or None when nothing changes:
 /// the profile already knows its engine or target, or `text` declares no single engine.
 /// The hint lives in the returned profile only; nothing is saved as a fact.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "run startup and delegation do not use it yet")
-)]
 pub(super) fn with_declared_engine(
     profile: &makingrest_wbcore::ToolProfile,
     text: &str,

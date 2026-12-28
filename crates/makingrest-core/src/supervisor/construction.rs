@@ -3,12 +3,15 @@
 use super::*;
 
 impl<'a> Supervisor<'a> {
+    /// `resumed` is whether the run goes on from an earlier session. Its `state` cannot
+    /// say so, since one from an older version may lack the profile.
     pub(super) fn new(
         services: Services<'a>,
         run_id: &str,
         contract: GoalContract,
         settings: SupervisorSettings,
         state: RunState,
+        resumed: bool,
     ) -> Self {
         let planner = services.executor.is_some();
         let mut specs = services.tools.specs();
@@ -71,19 +74,33 @@ impl<'a> Supervisor<'a> {
         if marks_plan {
             specs.push(delegate::mark_spec());
         }
+        let profile_control = settings
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.scope.allow_control);
+        let mut workbench = settings
+            .workbench
+            .as_ref()
+            .map(prompt_memo::workbench_inputs);
+        // An engine the goal plainly declares is in the prompt and the profile from the
+        // first request. An executor's goal quotes its planner's, so it is not read here.
+        // The settings stay as they are: the hint is not a stored choice.
+        if !resumed
+            && settings.executor_of.is_none()
+            && !asks_planner
+            && let Some(wb) = workbench.as_mut().filter(|wb| wb.enabled)
+            && let Some(profile) = prompting::initial_profile(Some(wb), profile_control)
+            && let Some(hinted) = prompting::with_declared_engine(&profile, &contract.goal)
+        {
+            wb.profile = Some(hinted);
+        }
         let stable = prompt_memo::stable(
             StableInputs {
                 workdir: prompt_memo::spelled(&services.ctx.workdir),
                 planner,
                 game_dir: settings.game_dir.as_deref().map(prompt_memo::spelled),
-                workbench: settings
-                    .workbench
-                    .as_ref()
-                    .map(prompt_memo::workbench_inputs),
-                profile_control: settings
-                    .desktop
-                    .as_ref()
-                    .is_some_and(|d| d.scope.allow_control),
+                workbench,
+                profile_control,
                 screen,
                 parallel,
                 asks_planner,
