@@ -4,6 +4,8 @@
 use crate::backend;
 use makingrest_core::paths;
 use makingrest_payload::{EntryKind, Payload, PayloadError, Resolved};
+use makingrest_wbcore::provider::{AttemptStage, BridgeConfig, ProviderId, ProviderStatus};
+use makingrest_wbcore::{TypedFailure, WorkbenchSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
@@ -34,8 +36,8 @@ pub struct ReadinessItem {
     pub fix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    /// Optional hardware checks (the DMA card and paired agent) are reported but do not
-    /// hold back the overall "everything is installed" result.
+    /// Optional checks (the DMA card, the paired agent, and the memory provider) are
+    /// reported but do not hold back the overall "everything is installed" result.
     pub required: bool,
 }
 
@@ -113,6 +115,7 @@ trait ProbeRunner: Sync {
     fn target(&self) -> ProbeOutcome;
     fn agent(&self) -> ProbeOutcome;
     fn menu_templates(&self) -> ProbeOutcome;
+    fn memory_provider(&self) -> ProbeOutcome;
 }
 
 fn now_ms() -> u64 {
@@ -125,30 +128,42 @@ fn now_ms() -> u64 {
 fn compose(runner: &dyn ProbeRunner) -> ReadinessReport {
     // The hardware and helper probes are independent subprocess/network calls. Run them
     // together, while retaining the stable display order below.
-    let (cli, payload, workbench, analysis, cheat_engine, dma, target, agent, menu_templates) =
-        std::thread::scope(|scope| {
-            let cli = scope.spawn(|| runner.cli());
-            let payload = scope.spawn(|| runner.payload());
-            let workbench = scope.spawn(|| runner.workbench());
-            let analysis = scope.spawn(|| runner.analysis());
-            let cheat_engine = scope.spawn(|| runner.cheat_engine());
-            let dma = scope.spawn(|| runner.dma());
-            let target = scope.spawn(|| runner.target());
-            let agent = scope.spawn(|| runner.agent());
-            let menu_templates = scope.spawn(|| runner.menu_templates());
-            (
-                cli.join().unwrap(),
-                payload.join().unwrap(),
-                workbench.join().unwrap(),
-                analysis.join().unwrap(),
-                cheat_engine.join().unwrap(),
-                dma.join().unwrap(),
-                target.join().unwrap(),
-                agent.join().unwrap(),
-                menu_templates.join().unwrap(),
-            )
-        });
-    let checks: [(&str, &str, bool, ProbeOutcome); 9] = [
+    let (
+        cli,
+        payload,
+        workbench,
+        analysis,
+        cheat_engine,
+        dma,
+        target,
+        agent,
+        menu_templates,
+        memory_provider,
+    ) = std::thread::scope(|scope| {
+        let cli = scope.spawn(|| runner.cli());
+        let payload = scope.spawn(|| runner.payload());
+        let workbench = scope.spawn(|| runner.workbench());
+        let analysis = scope.spawn(|| runner.analysis());
+        let cheat_engine = scope.spawn(|| runner.cheat_engine());
+        let dma = scope.spawn(|| runner.dma());
+        let target = scope.spawn(|| runner.target());
+        let agent = scope.spawn(|| runner.agent());
+        let menu_templates = scope.spawn(|| runner.menu_templates());
+        let memory_provider = scope.spawn(|| runner.memory_provider());
+        (
+            cli.join().unwrap(),
+            payload.join().unwrap(),
+            workbench.join().unwrap(),
+            analysis.join().unwrap(),
+            cheat_engine.join().unwrap(),
+            dma.join().unwrap(),
+            target.join().unwrap(),
+            agent.join().unwrap(),
+            menu_templates.join().unwrap(),
+            memory_provider.join().unwrap(),
+        )
+    });
+    let checks: [(&str, &str, bool, ProbeOutcome); 10] = [
         ("cli", "MakingRest CLI", true, cli),
         ("payload", "Bundled tools", true, payload),
         ("workbench", "Workbench helper", true, workbench),
@@ -158,6 +173,12 @@ fn compose(runner: &dyn ProbeRunner) -> ReadinessReport {
         ("target", "Screen, capture and admin probes", true, target),
         ("agent", "DMA helper pairing", false, agent),
         ("menu_templates", "Menu templates", true, menu_templates),
+        (
+            "memory_provider",
+            "Live memory provider",
+            false,
+            memory_provider,
+        ),
     ];
     let items: Vec<ReadinessItem> = checks
         .into_iter()
@@ -282,6 +303,124 @@ fn read_in_background(
         let _ = send.send(read.map(|_| bytes));
     });
     receive
+}
+
+/// The session saved most recently by any run, executor runs included, because it is the
+/// executor that checks a provider.
+fn latest_session(state_dir: &Path) -> Result<Option<WorkbenchSession>, TypedFailure> {
+    let newest = std::fs::read_dir(paths::runs_dir(state_dir))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|run| run.path().join("workbench").join("session.json"))
+        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .max();
+    newest.map_or(Ok(None), |(_, path)| WorkbenchSession::load(&path))
+}
+
+/// What the settings and the last saved attempt say about one provider.
+struct ProviderReport {
+    status: ProviderStatus,
+    detail: String,
+    fix: Option<String>,
+}
+
+/// Follows the same rules as `makingrest-wb backend status`: only a read of known bytes
+/// validates a provider, and being configured or installed leaves it unprobed.
+fn provider_report(
+    session: Option<&WorkbenchSession>,
+    bridge: &Result<Option<BridgeConfig>, TypedFailure>,
+    provider: ProviderId,
+) -> ProviderReport {
+    let (name, configured) = match provider {
+        ProviderId::Process => ("process access", Ok(true)),
+        ProviderId::ConfiguredBridge => (
+            "memory bridge",
+            bridge.clone().and_then(|config| {
+                config.as_ref().map_or(Ok(()), BridgeConfig::validate)?;
+                Ok(config.is_some())
+            }),
+        ),
+    };
+    let attempt = session
+        .and_then(WorkbenchSession::last_attempt)
+        // The settings are read again here, so an attempt that stopped at them is out of date.
+        .filter(|a| a.provider == provider && a.stage != AttemptStage::Configure);
+    let (status, stage, failure) = match configured {
+        Err(e) => (ProviderStatus::Failed, AttemptStage::Configure, Some(e)),
+        Ok(false) => (ProviderStatus::NotConfigured, AttemptStage::Configure, None),
+        Ok(true) => attempt.map_or(
+            (ProviderStatus::Unprobed, AttemptStage::Configure, None),
+            |a| (a.status(), a.stage, a.error.clone()),
+        ),
+    };
+    let target = session
+        .and_then(|s| s.process.as_ref())
+        .map(|p| p.name.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("the game");
+    let step = match stage {
+        AttemptStage::Configure => "reading its settings",
+        AttemptStage::Open => "opening",
+        AttemptStage::Handshake => "the handshake",
+        AttemptStage::Read => "reading memory",
+    };
+    let mut detail = match status {
+        ProviderStatus::Validated => {
+            format!("{name} validated: the last check read known bytes from {target}")
+        }
+        ProviderStatus::Unprobed if stage != AttemptStage::Configure => {
+            format!("{name} unprobed: it opened, but no known bytes were read")
+        }
+        ProviderStatus::Unprobed if provider == ProviderId::ConfiguredBridge => {
+            format!("{name} configured, but unprobed")
+        }
+        ProviderStatus::Unprobed => format!("{name} unprobed"),
+        ProviderStatus::Failed => format!("{name} failed at {step}"),
+        ProviderStatus::Unsupported => format!("{name} unsupported at {step}"),
+        ProviderStatus::NotConfigured => format!("{name} not configured"),
+    };
+    if let Some(e) = &failure {
+        detail.push_str(&format!(": {} ({})", e.message, e.code));
+    }
+    ProviderReport {
+        status,
+        detail,
+        fix: failure.map(|e| e.fix),
+    }
+}
+
+/// The state of the selected provider, with the other one named after it.
+fn provider_outcome(
+    session: Option<&WorkbenchSession>,
+    bridge: &Result<Option<BridgeConfig>, TypedFailure>,
+) -> ProbeOutcome {
+    let selected = session
+        .and_then(WorkbenchSession::selected_provider)
+        .unwrap_or_default();
+    let other = match selected {
+        ProviderId::Process => ProviderId::ConfiguredBridge,
+        ProviderId::ConfiguredBridge => ProviderId::Process,
+    };
+    let report = provider_report(session, bridge, selected);
+    let other = provider_report(session, bridge, other);
+    let mut detail = format!("{} \u{00b7} {}", report.detail, other.detail);
+    if let Some(fix) = other.fix {
+        detail.push_str(&format!(". Fix: {fix}"));
+    }
+    if report.status.is_available() {
+        return ProbeOutcome::ready(detail, None);
+    }
+    if report.status == ProviderStatus::NotConfigured {
+        return ProbeOutcome::missing(
+            detail,
+            "set [workbench.bridge] in config.toml, or let the run use process access",
+        );
+    }
+    let fix = report.fix.unwrap_or_else(|| {
+        "start a run while the game is open; its executor checks the provider with `makingrest-wb backend start`".into()
+    });
+    ProbeOutcome::unavailable(detail, fix)
 }
 
 struct SystemProbes {
@@ -643,11 +782,23 @@ impl ProbeRunner for SystemProbes {
             Err(e) => ProbeOutcome::missing(format!("menu template store: {}", e.message), e.fix),
         }
     }
+
+    /// Reads saved state and settings only. It opens no process and starts no bridge.
+    fn memory_provider(&self) -> ProbeOutcome {
+        let bridge = backend::load_config(&self.state_dir)
+            .map(|config| config.workbench.bridge)
+            .map_err(|e| TypedFailure::new("ConfigInvalid", e, "correct config.toml"));
+        match latest_session(&self.state_dir) {
+            Ok(session) => provider_outcome(session.as_ref(), &bridge),
+            Err(e) => ProbeOutcome::unavailable(e.message, e.fix),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makingrest_wbcore::{Mode, ProcessInfo, ProviderAttempt};
 
     struct FakeProbes {
         overrides: std::collections::HashMap<&'static str, ProbeOutcome>,
@@ -701,6 +852,9 @@ mod tests {
         fn menu_templates(&self) -> ProbeOutcome {
             self.get("menu_templates")
         }
+        fn memory_provider(&self) -> ProbeOutcome {
+            self.get("memory_provider")
+        }
     }
 
     const CHILD_ENV: &str = "MAKINGREST_TEST_HELPER_CHILD";
@@ -753,7 +907,7 @@ mod tests {
     fn readiness_reports_ready_when_every_probe_succeeds() {
         let report = compose(&FakeProbes::all_ready());
         assert!(report.ready, "{}", report.summary);
-        assert_eq!(report.items.len(), 9);
+        assert_eq!(report.items.len(), 10);
         assert!(
             report
                 .items
@@ -761,7 +915,7 @@ mod tests {
                 .all(|i| i.state == ReadinessState::Ready)
         );
         assert!(report.items.iter().all(|i| i.fix.is_none()));
-        assert!(report.summary.contains("9 of 9"), "{}", report.summary);
+        assert!(report.summary.contains("10 of 10"), "{}", report.summary);
         let ids: Vec<&str> = report.items.iter().map(|i| i.id.as_str()).collect();
         for expected in [
             "cli",
@@ -773,6 +927,7 @@ mod tests {
             "target",
             "agent",
             "menu_templates",
+            "memory_provider",
         ] {
             assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
         }
@@ -833,7 +988,7 @@ mod tests {
             .iter()
             .filter(|item| item.id != "cheat_engine")
             .collect();
-        assert_eq!(others.len(), 8);
+        assert_eq!(others.len(), 9);
         assert!(
             others
                 .iter()
@@ -871,5 +1026,183 @@ mod tests {
         );
         let agent = report.items.iter().find(|i| i.id == "agent").unwrap();
         assert_eq!(agent.action.as_deref(), Some("pair"));
+    }
+
+    const BRIDGE: ProviderId = ProviderId::ConfiguredBridge;
+    type BridgeSetting = Result<Option<BridgeConfig>, TypedFailure>;
+
+    fn bridge_at(executable: &Path) -> BridgeSetting {
+        let config = serde_json::json!({ "executable": executable });
+        Ok(Some(serde_json::from_value(config).unwrap()))
+    }
+
+    fn some_bridge() -> BridgeSetting {
+        bridge_at(&std::env::temp_dir().join("bridge.exe"))
+    }
+
+    /// A session on game.exe with `selected` chosen and `attempt` as its last attempt.
+    fn session(selected: ProviderId, attempt: Option<ProviderAttempt>) -> WorkbenchSession {
+        let mut session = WorkbenchSession::new(Mode::External);
+        session.set_process(ProcessInfo {
+            pid: 42,
+            name: "game.exe".into(),
+            start_time: Some(100),
+            arch: None,
+        });
+        session.select_provider(selected).unwrap();
+        if let Some(attempt) = attempt {
+            session.record_attempt(attempt).unwrap();
+        }
+        session
+    }
+
+    fn passed(provider: ProviderId, stage: AttemptStage) -> Option<ProviderAttempt> {
+        Some(ProviderAttempt::new(provider, stage, None))
+    }
+
+    fn failed(provider: ProviderId, stage: AttemptStage, code: &str) -> Option<ProviderAttempt> {
+        let error = TypedFailure::new(code, "it was refused", "do the repair");
+        Some(ProviderAttempt::new(provider, stage, Some(error)))
+    }
+
+    #[test]
+    fn a_provider_nothing_has_checked_is_unprobed() {
+        let none = provider_outcome(None, &Ok(None));
+        assert_eq!(none.state, ReadinessState::Unavailable);
+        assert_eq!(
+            none.detail,
+            "process access unprobed \u{00b7} memory bridge not configured"
+        );
+        assert!(none.fix.unwrap().contains("backend start"));
+
+        let configured = provider_outcome(None, &some_bridge());
+        assert_eq!(configured.state, ReadinessState::Unavailable);
+        assert!(
+            configured
+                .detail
+                .contains("bridge configured, but unprobed"),
+            "{}",
+            configured.detail
+        );
+    }
+
+    #[test]
+    fn an_installed_bridge_is_not_ready_until_it_reads_known_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("bridge.exe");
+        std::fs::write(&program, "installed").unwrap();
+        let bridge = bridge_at(&program);
+
+        for attempt in [
+            None,
+            passed(BRIDGE, AttemptStage::Open),
+            passed(BRIDGE, AttemptStage::Handshake),
+            // Another provider's success says nothing about the bridge.
+            passed(ProviderId::Process, AttemptStage::Read),
+        ] {
+            let outcome = provider_outcome(Some(&session(BRIDGE, attempt)), &bridge);
+            assert_eq!(outcome.state, ReadinessState::Unavailable);
+            assert!(outcome.detail.contains("unprobed"), "{}", outcome.detail);
+        }
+    }
+
+    #[test]
+    fn a_read_of_known_bytes_makes_the_selected_provider_ready() {
+        for provider in [ProviderId::Process, BRIDGE] {
+            let session = session(provider, passed(provider, AttemptStage::Read));
+            let outcome = provider_outcome(Some(&session), &some_bridge());
+            assert_eq!(outcome.state, ReadinessState::Ready);
+            assert!(
+                outcome.detail.contains("known bytes from game.exe"),
+                "{}",
+                outcome.detail
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_provider_keeps_its_diagnostic() {
+        for (code, word) in [("OpenRefused", "failed"), ("Unsupported", "unsupported")] {
+            let session = session(BRIDGE, failed(BRIDGE, AttemptStage::Open, code));
+            let outcome = provider_outcome(Some(&session), &some_bridge());
+            assert_eq!(outcome.state, ReadinessState::Unavailable);
+            let expected = format!("memory bridge {word} at opening: it was refused ({code})");
+            assert!(outcome.detail.contains(&expected), "{}", outcome.detail);
+            assert_eq!(outcome.fix.as_deref(), Some("do the repair"));
+        }
+    }
+
+    #[test]
+    fn bridge_settings_decide_before_an_old_attempt_does() {
+        let session = session(BRIDGE, passed(BRIDGE, AttemptStage::Read));
+        let removed = provider_outcome(Some(&session), &Ok(None));
+        assert_eq!(removed.state, ReadinessState::Missing);
+        assert!(removed.detail.contains("bridge not configured"));
+
+        let invalid = provider_outcome(Some(&session), &bridge_at(Path::new("bridge.exe")));
+        assert_eq!(invalid.state, ReadinessState::Unavailable);
+        assert!(
+            invalid.detail.contains("BridgeConfigInvalid"),
+            "{}",
+            invalid.detail
+        );
+        assert!(invalid.fix.unwrap().contains("full path"));
+
+        // An unselected bridge with bad settings is still named, with its repair.
+        let unused = provider_outcome(None, &bridge_at(Path::new("bridge.exe")));
+        assert!(unused.detail.contains("Fix: give the full path"));
+    }
+
+    #[test]
+    fn the_most_recently_saved_session_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(latest_session(dir.path()).unwrap(), None);
+        let save = |run: &str, age: u64, mut session: WorkbenchSession| {
+            let path = paths::run_dir(dir.path(), run)
+                .join("workbench")
+                .join("session.json");
+            session.save(&path).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+            path
+        };
+        save("a", 10, session(BRIDGE, passed(BRIDGE, AttemptStage::Read)));
+        save("b", 100, session(ProviderId::Process, None));
+        let latest = latest_session(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            provider_outcome(Some(&latest), &some_bridge()).state,
+            ReadinessState::Ready
+        );
+
+        let broken = save("c", 0, session(BRIDGE, None));
+        std::fs::write(broken, "not json").unwrap();
+        let error = latest_session(dir.path()).unwrap_err();
+        assert_eq!(error.code, "SessionInvalid");
+    }
+
+    #[test]
+    fn a_missing_or_failed_provider_does_not_hold_back_the_overall_result() {
+        let failure = session(
+            ProviderId::Process,
+            failed(ProviderId::Process, AttemptStage::Open, "OpenRefused"),
+        );
+        for outcome in [
+            provider_outcome(None, &Ok(None)),
+            provider_outcome(Some(&session(BRIDGE, None)), &Ok(None)),
+            provider_outcome(Some(&failure), &Ok(None)),
+        ] {
+            let report = compose(&FakeProbes::all_ready().with("memory_provider", outcome.clone()));
+            assert!(report.ready, "{}", report.summary);
+            let item = report
+                .items
+                .iter()
+                .find(|i| i.id == "memory_provider")
+                .unwrap();
+            assert!(!item.required);
+            assert_eq!(item.state, outcome.state);
+            assert_ne!(item.state, ReadinessState::Ready);
+            assert_eq!(item.detail, outcome.detail);
+        }
     }
 }
