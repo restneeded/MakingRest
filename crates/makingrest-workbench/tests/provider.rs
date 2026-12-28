@@ -1467,6 +1467,120 @@ fn a_scene_is_not_read_without_known_bytes() {
     assert_eq!(env.status()["providers"][1]["status"], "unprobed");
 }
 
+impl Env {
+    /// A DMA session with a ready recipe. The bridge is selected and would serve the scene, so
+    /// using it instead of DMA would succeed and leave requests.
+    fn with_dma_scene() -> Self {
+        let env = Self::with_scene("scene");
+        env.change_session(|s| s.mode = Mode::Dma);
+        env
+    }
+
+    /// Writes a stand-in for a MemProcFS mount with the memory of the fake bridge's `scene`
+    /// mode, and `stamp` in its PE header as in `use_image`.
+    fn dma_mount(&self, stamp: u8) -> PathBuf {
+        const BASE: usize = 0x1000;
+        let mut memory = vec![0; BASE + 0x200];
+        let mut put = |at: usize, bytes: &[u8]| {
+            memory[BASE + at..BASE + at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0, b"MZ");
+        put(60, &[64]);
+        put(64, b"PE\0\0");
+        put(68, &[stamp; 20]);
+        put(0x60, &0x1080u64.to_le_bytes());
+        put(0x80, &0x1100u64.to_le_bytes());
+        put(0x88, &0x9000u64.to_le_bytes());
+        for (at, value) in [(0x130, 1f32), (0x134, 1.0), (0x138, 2.0)] {
+            put(at, &value.to_le_bytes());
+        }
+        for element in [0, 5, 10, 14] {
+            put(0x140 + element * 4, &1f32.to_le_bytes());
+        }
+        let mount = self.dir.path().join("mount");
+        let process = mount.join("pid").join(pid());
+        std::fs::create_dir_all(&process).unwrap();
+        std::fs::write(process.join("memory.pmem"), memory).unwrap();
+        std::fs::write(process.join("maps.txt"), "0x1000 0x200 rw image\n").unwrap();
+        std::fs::write(
+            process.join("modules.txt"),
+            "game.exe 0x1000 0x200 C:\\game\\game.exe\n",
+        )
+        .unwrap();
+        mount
+    }
+
+    fn check_dma_scene(&self, mount: Option<&Path>) -> (i32, Value) {
+        let mut command =
+            self.command(&["goal", "visual-check", "--width", "800", "--height", "400"]);
+        if let Some(mount) = mount {
+            command.env("MAKINGREST_DMA_ROOT", mount);
+        }
+        let out = command.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        (out.status.code().unwrap(), value)
+    }
+
+    /// Expects the DMA root to fail its check because of `cause`, with no scene and no use of a
+    /// local provider.
+    #[track_caller]
+    fn dma_scene_fails(&self, mount: Option<&Path>, cause: &str) {
+        let (exit, value) = self.check_dma_scene(mount);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], "ProviderUnvalidated", "{value}");
+        assert!(
+            value["message"].as_str().unwrap().contains(cause),
+            "{value}"
+        );
+        assert!(value.get("camera").is_none(), "{value}");
+        assert!(value.get("attempts").is_none(), "{value}");
+        self.no_local_provider_was_used();
+    }
+
+    #[track_caller]
+    fn no_local_provider_was_used(&self) {
+        assert_eq!(self.requests(), "");
+        let value = self.status();
+        assert_eq!(value["last_attempt"], Value::Null, "{value}");
+        for provider in value["providers"].as_array().unwrap() {
+            assert_eq!(provider["status"], "unprobed", "{value}");
+        }
+    }
+}
+
+#[test]
+fn a_scene_of_a_dma_session_is_read_through_dma() {
+    let env = Env::with_dma_scene();
+    let mount = env.dma_mount(7);
+    let (exit, value) = env.check_dma_scene(Some(&mount));
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["camera"]["address"], 0x1140, "{value}");
+    let entities = value["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), 1, "{value}");
+    assert_eq!(entities[0]["entity"], 0x1100);
+    assert_eq!(entities[0]["world_screen"], json!({"x": 600.0, "y": 100.0}));
+    assert_eq!(value["errors"][0]["entity"], 0x9000, "{value}");
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_scene_is_not_read_through_dma_when_the_known_bytes_differ() {
+    let env = Env::with_dma_scene();
+    // The rest of the scene is there, so only the check of the known bytes can stop it.
+    let mount = env.dma_mount(8);
+    env.dma_scene_fails(Some(&mount), "KnownBytesMismatch");
+}
+
+#[test]
+fn a_dma_scene_without_a_mount_never_falls_back_to_a_local_provider() {
+    let env = Env::with_dma_scene();
+    env.dma_scene_fails(None, "DmaUnavailable");
+    let missing = env.dir.path().join("missing");
+    env.dma_scene_fails(Some(&missing), "MountUnavailable");
+}
+
 #[test]
 fn a_scene_is_not_read_through_a_bridge_that_cannot_read() {
     let env = Env::with_bridge("service-only");

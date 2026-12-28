@@ -172,8 +172,19 @@ fn start() -> WbResult<ExitCode> {
 }
 
 /// Checks the session's provider as `backend start` does, and fails unless it is validated.
+/// A DMA session has its DMA root checked instead, and no local provider is opened.
 pub(crate) fn require_ready() -> WbResult<()> {
     let session = common::require_session()?;
+    if session.mode == Mode::Dma {
+        let pid = common::resolve_pid(None, true)?;
+        return check_dma(pid, session.binary.as_ref()).map_err(|e| {
+            TypedFailure::new(
+                "ProviderUnvalidated",
+                format!("the DMA root is not validated: {}: {}", e.code, e.message),
+                e.fix,
+            )
+        });
+    }
     let provider = session.selected_provider().unwrap_or_default();
     let checked = check_and_record(&session, provider)?;
     if let Err(e) = checked.known {
@@ -186,6 +197,23 @@ pub(crate) fn require_ready() -> WbResult<()> {
             "run `makingrest-wb backend start` and fix what it reports",
         )
         .with_attempts(checked.attempts));
+    }
+    Ok(())
+}
+
+/// Compares the known bytes with what the DMA root reads at their address.
+fn check_dma(pid: u32, binary: Option<&BinaryInfo>) -> WbResult<()> {
+    let root = common::open_root("dma", pid, None)?;
+    let known = known_bytes(root.as_ref(), binary)?;
+    if root.read_exact(known.address, known.bytes.len())? != known.bytes {
+        return Err(TypedFailure::new(
+            "KnownBytesMismatch",
+            format!(
+                "the bytes at 0x{:x} are not those of the session's executable",
+                known.address
+            ),
+            "check that the DMA mount is of the machine and process of the session",
+        ));
     }
     Ok(())
 }

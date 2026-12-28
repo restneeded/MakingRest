@@ -8,7 +8,7 @@ use makingrest_access::{FrameStamp, SceneFailure, SceneFrame, classify_scene, ev
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::source::Provenance;
-use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{Mode, Source, TypedFailure, WbResult, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -201,7 +201,8 @@ pub struct VisualCheckArgs {
 
 /// Reads the scene of the session's process `frames` times, `interval_ms` apart. More than one
 /// frame must show a change and no [`SceneFailure`], unless they are streamed. The target is
-/// opened once, only for a recipe that is ready, and through the provider selected for it.
+/// opened once, only for a recipe that is ready, and through DMA in a DMA session or else the
+/// provider selected for it.
 pub fn check_scene(
     args: VisualCheckArgs,
     session: Option<&WorkbenchSession>,
@@ -258,7 +259,12 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     }
     crate::cmd::backend::require_ready()?;
     let pid = common::resolve_pid(None, true)?;
-    let root = common::open_root("auto", pid, None)?;
+    let root_kind = if session.is_some_and(|session| session.mode == Mode::Dma) {
+        "dma"
+    } else {
+        "auto"
+    };
+    let root = common::open_root(root_kind, pid, None)?;
     // The system clock can be set back during the check, so it is read only once.
     let (started_ms, started) = (now_ms(), Instant::now());
     let evaluate = |sequence: u32| {
