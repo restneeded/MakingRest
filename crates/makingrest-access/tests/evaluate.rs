@@ -1,6 +1,9 @@
 //! Fixed-size visual roles read from made-up memory.
 
-use makingrest_access::evaluate::{evaluate_entity_list, evaluate_entity_role};
+use makingrest_access::evaluate::{
+    EvaluatedRole, evaluate_entity_list, evaluate_entity_role, project_world,
+};
+use makingrest_access::scene::{self, Matrix4, Vector3};
 use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo, evaluate_role};
 use makingrest_bindb::visual::{Location, ReadyRole};
 use makingrest_wbcore::{AddressRef, FactStatus, PointerPath, TypedFailure, WbResult};
@@ -645,4 +648,160 @@ fn an_entity_list_is_never_cut_short() {
     let err = evaluate_entity_list(&root, &role, &stride(8), 3000).unwrap_err();
     assert_eq!(err.code, "EntityListTooLong");
     assert_eq!(root.reads().len(), 1 + 3001);
+}
+
+/// A role with `values` as the bytes of an array of `float`, which is f32 or f64.
+fn floats(role: &'static str, float: &str, values: &[f64]) -> EvaluatedRole {
+    let bytes = values
+        .iter()
+        .flat_map(|value| match float {
+            "f32" => (*value as f32).to_le_bytes().to_vec(),
+            _ => value.to_le_bytes().to_vec(),
+        })
+        .collect();
+    EvaluatedRole {
+        role,
+        address: BASE,
+        ty: format!("{float}[{}]", values.len()),
+        bytes,
+    }
+}
+
+const IDENTITY: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+/// Divides by the depth. It is its own transpose, so the order of the matrix does not matter.
+const PERSPECTIVE: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+];
+
+#[test]
+fn a_position_is_projected_from_the_bytes_of_its_roles() {
+    for (matrix, position, x, y) in [
+        (IDENTITY, [0.0, 0.0, 0.5], 400.0, 200.0),
+        (IDENTITY, [0.5, 0.5, 0.5], 600.0, 100.0),
+        (PERSPECTIVE, [1.0, 1.0, 2.0], 600.0, 100.0),
+        (PERSPECTIVE, [1.0, 1.0, 4.0], 500.0, 150.0),
+    ] {
+        for matrix_float in ["f32", "f64"] {
+            for float in ["f32", "f64"] {
+                for name in ["world_position", "head_position"] {
+                    let matrix = floats("view_matrix", matrix_float, &matrix);
+                    let position = floats(name, float, &position);
+                    let point = project_world(&matrix, &position, 800, 400)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!((point.x, point.y), (x, y), "{matrix_float} {float} {name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_values_of_a_role_keep_their_order() {
+    let mut values = IDENTITY;
+    for (index, value) in values.iter_mut().enumerate() {
+        *value += index as f64 / 64.0;
+    }
+    let [x, y, z] = [0.125, 0.25, 0.5];
+    let wanted = scene::project(&Matrix4(values), Vector3 { x, y, z }, 800, 400);
+    assert!(wanted.is_some());
+    for float in ["f32", "f64"] {
+        let matrix = floats("view_matrix", float, &values);
+        let position = floats("world_position", float, &[x, y, z]);
+        let found = project_world(&matrix, &position, 800, 400).unwrap();
+        assert_eq!(found, wanted, "{float}");
+    }
+}
+
+#[test]
+fn a_projection_of_the_wrong_role_or_type_is_refused() {
+    let matrix = || floats("view_matrix", "f32", &IDENTITY);
+    let position = || floats("world_position", "f32", &[0.0; 3]);
+    let typed = |role: EvaluatedRole, ty: &str| EvaluatedRole {
+        ty: ty.into(),
+        ..role
+    };
+    let mut cases = vec![
+        (position(), matrix(), "InvalidArgument"),
+        (matrix(), matrix(), "InvalidArgument"),
+        (
+            floats("entity_list", "f32", &IDENTITY),
+            position(),
+            "InvalidArgument",
+        ),
+        (
+            matrix(),
+            floats("entity_list", "f32", &[0.0; 3]),
+            "InvalidArgument",
+        ),
+    ];
+    for ty in ["f32", "f32[3]", "f64[3]", "u8[64]", "bytes", "none", ""] {
+        cases.push((typed(matrix(), ty), position(), "Unsupported"));
+    }
+    for ty in ["f32", "f32[2]", "f32[16]", "f64[2]", "u8[12]", "none", ""] {
+        cases.push((matrix(), typed(position(), ty), "Unsupported"));
+    }
+    for (matrix, position, code) in cases {
+        let err = project_world(&matrix, &position, 800, 400).unwrap_err();
+        assert_eq!(err.code, code, "{matrix:?} {position:?}");
+    }
+}
+
+#[test]
+fn a_projection_of_too_few_or_too_many_bytes_is_refused() {
+    for float in ["f32", "f64"] {
+        let matrix = floats("view_matrix", float, &IDENTITY);
+        let position = floats("head_position", float, &[0.0, 0.0, 0.5]);
+        assert!(project_world(&matrix, &position, 800, 400).is_ok());
+        let resized = |role: &EvaluatedRole, len: usize| {
+            let mut role = role.clone();
+            role.bytes.resize(len, 0);
+            role
+        };
+        for change in [-1, 1] {
+            for (matrix, position) in [
+                (
+                    resized(&matrix, matrix.bytes.len().saturating_add_signed(change)),
+                    position.clone(),
+                ),
+                (
+                    matrix.clone(),
+                    resized(
+                        &position,
+                        position.bytes.len().saturating_add_signed(change),
+                    ),
+                ),
+            ] {
+                let err = project_world(&matrix, &position, 800, 400).unwrap_err();
+                assert_eq!(err.code, "InvalidArgument", "{matrix:?} {position:?}");
+            }
+        }
+        for (matrix, position) in [
+            (resized(&matrix, 0), position.clone()),
+            (matrix.clone(), resized(&position, 0)),
+        ] {
+            let err = project_world(&matrix, &position, 800, 400).unwrap_err();
+            assert_eq!(err.code, "InvalidArgument");
+        }
+    }
+}
+
+#[test]
+fn a_projection_of_nan_has_no_point() {
+    for float in ["f32", "f64"] {
+        let matrix = floats("view_matrix", float, &IDENTITY);
+        for axis in 0..3 {
+            let mut values = [0.0, 0.0, 0.5];
+            values[axis] = f64::NAN;
+            let position = floats("world_position", float, &values);
+            let found = project_world(&matrix, &position, 800, 400).unwrap();
+            assert_eq!(found, None, "{float} {axis}");
+        }
+        let matrix = floats("view_matrix", float, &[f64::NAN; 16]);
+        let position = floats("world_position", float, &[0.0, 0.0, 0.5]);
+        let found = project_world(&matrix, &position, 800, 400).unwrap();
+        assert_eq!(found, None, "{float}");
+    }
 }

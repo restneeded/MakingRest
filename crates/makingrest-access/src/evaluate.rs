@@ -1,6 +1,7 @@
 //! Reads the bytes of a visual role that is at one address and has a fixed size.
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
+use crate::scene::{self, Matrix4, ScreenPoint, Vector3};
 use makingrest_bindb::visual::{Location, ReadyRole};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::Serialize;
@@ -193,6 +194,81 @@ pub fn evaluate_entity_list(
         }
     }
     Ok(entities)
+}
+
+/// Projects the position in `position_role` to the screen with the matrix in `matrix_role`.
+/// The roles must be a `view_matrix` of 16 floats, and a `world_position` or `head_position`
+/// of 3, with exactly the bytes of their types.
+pub fn project_world(
+    matrix_role: &EvaluatedRole,
+    position_role: &EvaluatedRole,
+    width: u32,
+    height: u32,
+) -> WbResult<Option<ScreenPoint>> {
+    if matrix_role.role != "view_matrix" {
+        return Err(TypedFailure::invalid_argument(
+            format!("role {} is not view_matrix", matrix_role.role),
+            "pass the view_matrix role and then the position role",
+        ));
+    }
+    if !matches!(position_role.role, "world_position" | "head_position") {
+        return Err(TypedFailure::invalid_argument(
+            format!(
+                "role {} is not world_position or head_position",
+                position_role.role
+            ),
+            "pass the view_matrix role and then the position role",
+        ));
+    }
+    let matrix = decode_matrix(matrix_role)?;
+    let position = decode_vector(position_role)?;
+    Ok(scene::project(&matrix, position, width, height))
+}
+
+fn decode_vector(role: &EvaluatedRole) -> WbResult<Vector3> {
+    let [x, y, z] = decode_floats(role)?;
+    Ok(Vector3 { x, y, z })
+}
+
+fn decode_matrix(role: &EvaluatedRole) -> WbResult<Matrix4> {
+    Ok(Matrix4(decode_floats::<16>(role)?))
+}
+
+/// Decodes the bytes of an array of `N` little-endian f32 or f64 values.
+fn decode_floats<const N: usize>(role: &EvaluatedRole) -> WbResult<[f64; N]> {
+    let single = role.ty == format!("f32[{N}]");
+    if !single && role.ty != format!("f64[{N}]") {
+        return Err(TypedFailure::unsupported(
+            format!("role {} cannot have the type {}", role.role, role.ty),
+            format!("use f32[{N}] or f64[{N}]"),
+        ));
+    }
+    let size = if single { 4 } else { 8 };
+    if role.bytes.len() != N * size {
+        return Err(TypedFailure::invalid_argument(
+            format!(
+                "role {} has {} bytes, but {} has {}",
+                role.role,
+                role.bytes.len(),
+                role.ty,
+                N * size
+            ),
+            "pass the role as it was evaluated",
+        ));
+    }
+    let mut values = [0.0; N];
+    for (value, bytes) in values.iter_mut().zip(role.bytes.chunks_exact(size)) {
+        *value = if single {
+            let mut raw = [0; 4];
+            raw.copy_from_slice(bytes);
+            f32::from_le_bytes(raw).into()
+        } else {
+            let mut raw = [0; 8];
+            raw.copy_from_slice(bytes);
+            f64::from_le_bytes(raw)
+        };
+    }
+    Ok(values)
 }
 
 /// The address of a role that is an address or a pointer path.
