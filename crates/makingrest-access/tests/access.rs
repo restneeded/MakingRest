@@ -255,6 +255,41 @@ fn snapshot_diff_tells_launches_apart_and_never_assumes_an_unknown_one_matches()
 }
 
 #[test]
+fn snapshot_diff_rejects_two_known_providers_that_differ() {
+    let taken = |provider: Option<&str>| {
+        let mut snap = capture("s", &[], &[(0x1000, "private", vec![0; 16])]);
+        snap.provider = provider.map(Into::into);
+        snap
+    };
+    let compare = |before: &Snapshot, after: &Snapshot| diff(before, after, &DiffFilter::default());
+    let known = ["process", "configured_bridge", "dma"];
+    for first in known {
+        for second in known {
+            let result = compare(&taken(Some(first)), &taken(Some(second)));
+            if first == second {
+                assert_eq!(result.unwrap().launch, LaunchMatch::Verified);
+            } else {
+                assert_eq!(result.unwrap_err().code, "SnapshotProviderMismatch");
+            }
+        }
+        // An unknown provider is accepted, but the other identity rules still apply.
+        for (before, after) in [(None, Some(first)), (Some(first), None), (None, None)] {
+            let (before, mut after) = (taken(before), taken(after));
+            assert_eq!(
+                compare(&before, &after).unwrap().launch,
+                LaunchMatch::Verified
+            );
+            after.process_start_time = Some(200);
+            let err = compare(&before, &after).unwrap_err();
+            assert_eq!(err.code, "SnapshotLaunchMismatch");
+            after.pid += 1;
+            let err = compare(&before, &after).unwrap_err();
+            assert_eq!(err.code, "SnapshotTargetMismatch");
+        }
+    }
+}
+
+#[test]
 fn provider_metadata_has_stable_names_and_safe_defaults() {
     use makingrest_access::{
         AttemptOutcome, AttemptStage, ProviderAttempt, ProviderId, ProviderStatus,

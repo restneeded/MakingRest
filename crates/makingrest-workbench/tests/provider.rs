@@ -728,6 +728,85 @@ fn a_bridge_failure_fails_the_snapshot_without_using_the_process() {
     fails(&env, "BridgeNotConfigured");
 }
 
+impl Env {
+    /// Changes a saved snapshot file.
+    fn change_snapshot(&self, tag: &str, change: impl FnOnce(&mut Value)) {
+        let path = self.dir.path().join("snaps").join(format!("{tag}.json"));
+        let mut saved = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        change(&mut saved);
+        std::fs::write(&path, saved.to_string()).unwrap();
+    }
+
+    fn diff(&self, before: &str, after: &str) -> (i32, Value) {
+        self.wb(&["mem", "diff", "--before", before, "--after", after])
+    }
+
+    #[track_caller]
+    fn diff_fails(&self, before: &str, after: &str, code: &str) {
+        let (exit, value) = self.diff(before, after);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+    }
+}
+
+#[test]
+fn a_diff_compares_what_the_selected_provider_read() {
+    let env = Env::with_bridge("ok");
+    env.select_bridge();
+    env.snaps("before", &[]);
+    env.snaps("after", &[]);
+    // The first four bytes the bridge serves are 00 01 02 03.
+    env.change_snapshot("before", |s| {
+        let bytes = s["regions"][0]["bytes"].as_str().unwrap();
+        s["regions"][0]["bytes"] = json!(format!("ff{}", &bytes[2..]));
+    });
+    let requests = env.requests();
+    let (exit, value) = env.diff("before", "after");
+    assert_eq!(exit, 0, "{value}");
+    let changes = value["result"]["changes"].as_array().unwrap();
+    assert_eq!(changes[0]["address"], 0x1000, "{value}");
+    assert_eq!(changes[0]["new"], 0x0302_0100, "{value}");
+    // The files hold everything, so the target is not opened again.
+    assert_eq!(env.requests(), requests);
+}
+
+#[test]
+fn snapshots_from_different_providers_are_not_compared() {
+    let env = Env::with_bridge("ok");
+    env.select_bridge();
+    env.snaps("bridge", &[]);
+    env.select("process");
+    env.snaps("process", &["--max-total-bytes", "65536"]);
+    env.diff_fails("bridge", "process", "SnapshotProviderMismatch");
+    env.diff_fails("process", "bridge", "SnapshotProviderMismatch");
+    let (exit, value) = env.wb(&[
+        "goal", "plan", "--goal", "health", "--before", "bridge", "--after", "process",
+    ]);
+    assert_eq!(exit, 1, "{value}");
+    assert_eq!(value["code"], "SnapshotProviderMismatch", "{value}");
+}
+
+#[test]
+fn a_snapshot_with_an_unknown_provider_keeps_the_other_identity_rules() {
+    let env = Env::with_bridge("ok");
+    env.select_bridge();
+    env.snaps("new", &[]);
+    env.snaps("old", &[]);
+    env.change_snapshot("old", |s| {
+        s.as_object_mut().unwrap().remove("provider").unwrap();
+    });
+    for (before, after) in [("old", "new"), ("new", "old"), ("old", "old")] {
+        let (exit, value) = env.diff(before, after);
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(value["result"]["launch"], "verified", "{value}");
+    }
+    env.change_snapshot("old", |s| s["process_start_time"] = json!(1));
+    env.diff_fails("old", "new", "SnapshotLaunchMismatch");
+    env.change_snapshot("old", |s| s["pid"] = json!(1));
+    env.diff_fails("old", "new", "SnapshotTargetMismatch");
+}
+
 #[test]
 fn a_region_over_the_bridge_limit_is_read_in_parts() {
     let mut env = Env::with_bridge("large");

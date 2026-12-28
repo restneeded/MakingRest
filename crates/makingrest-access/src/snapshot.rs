@@ -39,7 +39,8 @@ pub struct Snapshot {
     pub process_start_time: Option<u64>,
     /// What the memory was read through: `process`, `configured_bridge`, or another root's
     /// name. [`snapshot`] leaves it empty for the caller that chose the root to fill in.
-    /// Older snapshot files do not have it, so their provider is unknown.
+    /// Older snapshot files do not have it, so their provider is unknown. [`diff`] rejects two
+    /// snapshots whose known providers differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,6 +540,20 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatc
         }
         _ => LaunchMatch::Unverified,
     };
+    // Providers can differ in what they reach, which would look like changed memory. An older
+    // file does not say what it was read through, so only two known providers can disagree.
+    if let (Some(first), Some(second)) = (&before.provider, &after.provider)
+        && first != second
+    {
+        return Err(TypedFailure::new(
+            "SnapshotProviderMismatch",
+            format!(
+                "snapshot `{}` was read through {first} and `{}` through {second}",
+                before.tag, after.tag
+            ),
+            "recapture both snapshots through the same provider",
+        ));
+    }
     // A running game loads and unloads modules, which `diff` allows for. Without proof of one
     // launch the difference may be another launch, and an empty list is one that could not
     // be read.

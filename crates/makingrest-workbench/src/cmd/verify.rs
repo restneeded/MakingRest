@@ -782,6 +782,188 @@ mod tests {
         assert_eq!(desktop.actions(), [Action::Key { combo: "f5".into() }]);
     }
 
+    /// A write revert opens the target through the provider the session selected. The session
+    /// and bridge come from the environment, so each revert runs in a copy of this program.
+    #[cfg(windows)]
+    mod write_revert {
+        use super::*;
+        use makingrest_wbcore::provider::BRIDGE_ENV;
+        use makingrest_wbcore::{Mode, ProcessInfo, ProviderId, WorkbenchSession};
+        use std::path::PathBuf;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        const ARGS_ENV: &str = "MAKINGREST_TEST_REVERT_ARGS";
+        /// How a report shows the value read back after a revert to 7.
+        const REVERTED: &str = "7 (0x00000007)";
+
+        struct Env {
+            dir: tempfile::TempDir,
+            bridge: Option<String>,
+            /// Lies in this process, which a process handle can write.
+            marker: Box<AtomicU32>,
+        }
+
+        impl Env {
+            /// A session on this process. The fake bridge serves 64 bytes at 0x1000 and
+            /// writes each request it gets to `requests`.
+            fn new(mode: Option<&str>, selected: Option<ProviderId>) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let requests = dir.path().join("requests");
+                std::fs::write(&requests, "").unwrap();
+                let bridge = mode.map(|mode| {
+                    let exe = std::env::current_exe().unwrap();
+                    // Cargo versions differ in how deep below the profile folder tests lie.
+                    let fake: PathBuf = exe
+                        .ancestors()
+                        .skip(1)
+                        .map(|dir| dir.join("makingrest-target-fixture.exe"))
+                        .find(|path| path.is_file())
+                        .expect("build the workspace first");
+                    json!({
+                        "executable": fake,
+                        "args": ["bridge", mode, requests],
+                        "timeout_ms": 20_000,
+                    })
+                    .to_string()
+                });
+                let pid = std::process::id();
+                let mut session = WorkbenchSession::new(Mode::External);
+                session.process = Some(ProcessInfo {
+                    pid,
+                    name: String::new(),
+                    start_time: makingrest_target::PinnedProcess::open(pid)
+                        .unwrap()
+                        .start_time(),
+                    arch: None,
+                });
+                if let Some(provider) = selected {
+                    session.select_provider(provider).unwrap();
+                }
+                session.save(&dir.path().join("session.json")).unwrap();
+                Self {
+                    dir,
+                    bridge,
+                    marker: Box::new(AtomicU32::new(5)),
+                }
+            }
+
+            fn requests(&self) -> String {
+                std::fs::read_to_string(self.dir.path().join("requests")).unwrap()
+            }
+
+            fn marker_address(&self) -> String {
+                format!("0x{:x}", self.marker.as_ptr() as usize)
+            }
+
+            fn marker(&self) -> u32 {
+                self.marker.load(Ordering::SeqCst)
+            }
+
+            /// Fails a check that reverts `address` to 7, and returns its report or error.
+            fn revert(&self, address: &str, root: &str) -> Value {
+                let args = json!([
+                    "--expect",
+                    "100",
+                    "--revert",
+                    format!("write:{address}=7"),
+                    "--root",
+                    root,
+                ]);
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--ignored", "--exact"])
+                    .arg("cmd::verify::tests::write_revert::reverts_as_the_environment_says")
+                    .env(ARGS_ENV, args.to_string())
+                    .env("MAKINGREST_WORKBENCH_DIR", self.dir.path())
+                    .env("MAKINGREST_DMA_ROOT", self.dir.path().join("mount"))
+                    .env_remove(BRIDGE_ENV);
+                if let Some(bridge) = &self.bridge {
+                    command.env(BRIDGE_ENV, bridge);
+                }
+                let out = command.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let report = std::fs::read_to_string(self.dir.path().join("report")).unwrap();
+                serde_json::from_str(&report).unwrap()
+            }
+        }
+
+        #[test]
+        #[ignore = "the other tests here run it with an environment"]
+        fn reverts_as_the_environment_says() {
+            let args: Vec<String> =
+                serde_json::from_str(&std::env::var(ARGS_ENV).unwrap()).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let args = parse(&[&["--window-id", "7"], args.as_slice()].concat()).unwrap();
+            let expected = Expected::parse(&args).unwrap();
+            let mut desktop = FakeDesktop::new(vec![drawn(7, "Game", &["hp 98"])]);
+            let report = check_number(&mut desktop, &args, &expected, Duration::ZERO, 7, None)
+                .unwrap_or_else(|e| json!(ErrorEnvelope::from(e)));
+            std::fs::write(common::workbench_dir().join("report"), report.to_string()).unwrap();
+        }
+
+        #[test]
+        fn uses_the_selected_bridge() {
+            for root in ["auto", "process"] {
+                let env = Env::new(Some("ok"), Some(ProviderId::ConfiguredBridge));
+                let report = env.revert("0x1000", root);
+                assert_eq!(report["reverted"], true, "{report}");
+                assert_eq!(report["revert"]["after_revert"], REVERTED, "{report}");
+                let requests = env.requests();
+                let (_, after) = requests.split_once("write").expect(&requests);
+                assert!(after.contains("read"), "{requests}");
+            }
+        }
+
+        #[test]
+        fn without_a_selection_uses_the_process() {
+            let env = Env::new(Some("ok"), None);
+            let report = env.revert(&env.marker_address(), "auto");
+            assert_eq!(report["revert"]["after_revert"], REVERTED, "{report}");
+            assert_eq!(env.marker(), 7);
+            assert_eq!(env.requests(), "");
+        }
+
+        #[test]
+        fn never_uses_the_process_after_the_bridge_fails() {
+            for (mode, code) in [
+                (Some("refuse"), Some("BridgeFailed")),
+                (None, Some("BridgeNotConfigured")),
+                (Some("read-only"), None),
+                (Some("service-only"), None),
+                (Some("exit-read"), None),
+            ] {
+                let env = Env::new(mode, Some(ProviderId::ConfiguredBridge));
+                let error = env.revert(&env.marker_address(), "auto");
+                crate::envelope_check::assert_error(&error);
+                assert_ne!(error["code"], "VerifyFailed", "{mode:?}: {error}");
+                if let Some(code) = code {
+                    assert_eq!(error["code"], code, "{error}");
+                    assert!(error["attempts"].is_array(), "{error}");
+                }
+                assert_eq!(env.marker(), 5, "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn explicit_dma_ignores_the_selection() {
+            let env = Env::new(Some("ok"), Some(ProviderId::ConfiguredBridge));
+            // A stand-in for a MemProcFS mount.
+            let pid = std::process::id().to_string();
+            let process = env.dir.path().join("mount").join("pid").join(pid);
+            std::fs::create_dir_all(&process).unwrap();
+            let memory = process.join("memory.pmem");
+            std::fs::write(&memory, vec![0xAB; 0x2000]).unwrap();
+            let report = env.revert("0x1000", "dma");
+            assert_eq!(report["revert"]["after_revert"], REVERTED, "{report}");
+            assert_eq!(
+                std::fs::read(&memory).unwrap()[0x1000..0x1004],
+                [7, 0, 0, 0]
+            );
+            assert_eq!(env.requests(), "");
+        }
+    }
+
     #[test]
     fn a_window_is_picked_by_exact_id_or_by_a_title_only_it_has() {
         let windows = FakeDesktop::new(vec![
