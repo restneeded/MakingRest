@@ -12,6 +12,7 @@ pub mod menu;
 pub mod mode;
 pub mod profile;
 pub mod prompt;
+pub mod provider;
 pub mod session;
 pub mod source;
 pub mod taxonomy;
@@ -32,7 +33,8 @@ pub use profile::{
     view,
 };
 pub use prompt::prompt;
-pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, WorkbenchSession};
+pub use provider::{AttemptOutcome, AttemptStage, ProviderAttempt, ProviderId, ProviderStatus};
+pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, TargetProvider, WorkbenchSession};
 pub use source::{Provenance, Source};
 pub use taxonomy::{AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus};
 pub use workbench::{
