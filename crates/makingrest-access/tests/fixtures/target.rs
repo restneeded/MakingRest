@@ -1,6 +1,10 @@
 //! A tiny target process for access tests. It prints its PID, module base, and the RVAs
 //! of known data so tests can read them by module+RVA. Commands arrive on stdin:
 //! `set <health>`, `touch` (calls the writer function), and `quit`.
+//!
+//! With `bridge <mode>` as arguments it is a fake memory bridge instead.
+
+mod bridge;
 
 use std::io::{BufRead, Write};
 
@@ -73,6 +77,10 @@ fn rel(addr: u64, base: u64) -> u64 {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "bridge") {
+        return bridge::run(&args[1], args.get(2).map(String::as_str));
+    }
     unsafe {
         let data = &raw mut DATA;
         std::ptr::write_bytes((*data).wide.as_mut_ptr(), 0, 8);

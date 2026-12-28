@@ -628,6 +628,181 @@ mod bridge {
     }
 }
 
+/// Runs the fixture as a fake bridge. Its memory is 64 bytes at 0x1000, counting up from 0.
+mod bridge_root {
+    use makingrest_access::MemoryAccess;
+    use makingrest_access::roots::bridge::{BridgeConfig, BridgeRoot};
+    use std::fs::File;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    struct Fake {
+        config: BridgeConfig,
+        lock: File,
+        dir: TempDir,
+    }
+
+    /// The fake holds a lock on a file for as long as it runs. The odd file name shows
+    /// that arguments reach the bridge as written.
+    fn fake(mode: &str) -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a b & %PATH% ^c.lock");
+        let lock = File::create(&path).unwrap();
+        let config = BridgeConfig {
+            executable: env!("CARGO_BIN_EXE_makingrest-target-fixture").into(),
+            args: vec![
+                "bridge".into(),
+                mode.into(),
+                path.to_str().unwrap().to_string(),
+            ],
+            timeout_ms: 20_000,
+            max_message_bytes: 4096,
+        };
+        Fake { config, lock, dir }
+    }
+
+    impl Fake {
+        fn connect(&self) -> BridgeRoot {
+            let root = BridgeRoot::connect(self.config.clone(), 42).unwrap();
+            assert!(self.lock.try_lock().is_err(), "the fake is not running");
+            root
+        }
+
+        fn connect_error(&self) -> String {
+            // This process can be opened, so a fallback would succeed here.
+            BridgeRoot::connect(self.config.clone(), std::process::id())
+                .unwrap_err()
+                .code
+        }
+
+        /// The fake itself would run for a minute more. Windows may release the lock of an
+        /// ended process a little late.
+        fn assert_stopped(&self) {
+            let start = Instant::now();
+            while self.lock.try_lock().is_err() {
+                assert!(start.elapsed() < Duration::from_secs(5), "still running");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn reads_and_writes_round_trip() {
+        let fake = fake("ok");
+        let root = fake.connect();
+        let info = root.info();
+        assert_eq!((info.kind.as_str(), info.pid), ("bridge", Some(42)));
+        assert!(info.writable);
+
+        assert_eq!(root.read(0x1002, 3).unwrap(), [2, 3, 4]);
+        root.write(0x1003, &[0xAA, 0xBB]).unwrap();
+        assert_eq!(root.read_exact(0x1002, 4).unwrap(), [2, 0xAA, 0xBB, 5]);
+        assert!(root.read(0x1000, 0).unwrap().is_empty());
+        root.write(0x1000, &[]).unwrap();
+
+        // An error the bridge reports leaves it usable.
+        assert_eq!(root.read(0x9000, 1).unwrap_err().code, "ReadFailed");
+        assert_eq!(root.write(0x9000, &[1]).unwrap_err().code, "WriteFailed");
+        assert_eq!(root.read(0x1000, 1).unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_read_only_bridge_refuses_writes() {
+        let fake = fake("read-only");
+        let root = fake.connect();
+        assert!(!root.info().writable);
+        assert_eq!(root.write(0x1000, &[9]).unwrap_err().code, "Unsupported");
+        assert_eq!(root.read(0x1000, 1).unwrap(), [0]);
+    }
+
+    #[test]
+    fn short_reads_and_writes_fail() {
+        let fake = fake("short");
+        let root = fake.connect();
+        assert_eq!(root.read(0x1000, 4).unwrap_err().code, "PartialRead");
+        assert_eq!(
+            root.write(0x1000, &[1, 2]).unwrap_err().code,
+            "PartialWrite"
+        );
+    }
+
+    #[test]
+    fn overflowing_and_oversized_requests_are_never_sent() {
+        let fake = fake("ok");
+        let root = fake.connect();
+        // The fake would answer these with a read or write failure.
+        for (addr, len) in [(u64::MAX, 2), (u64::MAX - 2, 4), (1 << 63, 1 << 63 | 1)] {
+            let err = root.read(addr, len).unwrap_err();
+            assert_eq!(err.code, "InvalidArgument", "{addr:x} {len}");
+        }
+        let err = root.write(u64::MAX, &[1, 2]).unwrap_err();
+        assert_eq!(err.code, "InvalidArgument");
+        // The last address itself is a valid one to ask for.
+        assert_eq!(root.read(u64::MAX, 1).unwrap_err().code, "ReadFailed");
+
+        let limit = fake.config.max_data_bytes();
+        assert_eq!(root.read(0x1000, limit).unwrap_err().code, "ReadFailed");
+        let err = root.read(0x1000, limit + 1).unwrap_err();
+        assert_eq!(err.code, "BridgeTooLarge");
+        let err = root.write(0x1000, &vec![0; limit + 1]).unwrap_err();
+        assert_eq!(err.code, "BridgeTooLarge");
+        assert_eq!(root.read(0x1000, 1).unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_silent_bridge_times_out_and_is_stopped() {
+        let mut hello = fake("hang-hello");
+        hello.config.timeout_ms = 300;
+        assert_eq!(hello.connect_error(), "BridgeTimeout");
+        hello.assert_stopped();
+
+        let mut read = fake("hang-read");
+        read.config.timeout_ms = 3_000;
+        let root = read.connect();
+        let start = Instant::now();
+        assert_eq!(root.read(0x1000, 1).unwrap_err().code, "BridgeTimeout");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        // It is stopped at once, not when the root is dropped, and stays stopped.
+        read.assert_stopped();
+        assert_eq!(root.read(0x1000, 1).unwrap_err().code, "BridgeClosed");
+    }
+
+    #[test]
+    fn a_bad_handshake_fails_and_stops_the_bridge() {
+        for (mode, code) in [
+            ("banner", "BridgeMalformed"),
+            ("old-version", "BridgeVersionMismatch"),
+            ("wrong-id", "BridgeIdMismatch"),
+            ("endless", "BridgeTooLarge"),
+            ("exit", "BridgeClosed"),
+            ("refuse", "BridgeFailed"),
+        ] {
+            let fake = fake(mode);
+            assert_eq!(fake.connect_error(), code, "{mode}");
+            fake.assert_stopped();
+        }
+    }
+
+    #[test]
+    fn a_bridge_that_cannot_start_fails() {
+        let mut fake = fake("ok");
+        fake.config.executable = fake.dir.path().join("missing.exe");
+        assert_eq!(fake.connect_error(), "BridgeStartFailed");
+        fake.config.executable = "missing.exe".into();
+        assert_eq!(fake.connect_error(), "BridgeConfigInvalid");
+    }
+
+    #[test]
+    fn dropping_the_root_stops_the_bridge() {
+        // The second one keeps running after its stdin closes.
+        for mode in ["ok", "stubborn"] {
+            let fake = fake(mode);
+            drop(fake.connect());
+            fake.assert_stopped();
+        }
+    }
+}
+
 fn image(name: &str, base: u64, size: u64) -> ModuleInfo {
     ModuleInfo {
         name: name.into(),

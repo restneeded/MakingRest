@@ -1,11 +1,18 @@
-//! Configuration and messages for the memory bridge a user supplies.
+//! The memory bridge a user supplies: its configuration, messages, and running process.
 //!
 //! Each message is one line of JSON. A request carries the protocol version and an ID,
-//! and its response must repeat both. Bytes travel as hex. Nothing here starts a process.
+//! and its response must repeat both. Bytes travel as hex. The bridge reads requests from
+//! stdin, answers on stdout, and should exit when stdin closes.
 
+use super::{MemoryAccess, ModuleInfo, Region, RootInfo};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The only protocol version this build speaks.
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
@@ -19,6 +26,10 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const ENVELOPE_BYTES: usize = 256;
 /// How much of the bridge's own error text is kept.
 const ERROR_TEXT_CHARS: usize = 300;
+/// How long a working bridge gets to exit by itself once its stdin closes.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+/// How long to wait for a killed bridge. One stuck in its driver may never exit.
+const KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// How to run the bridge. Arguments are passed as written, never through a shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +309,269 @@ fn too_large(message: String) -> TypedFailure {
         "BridgeTooLarge",
         message,
         "use smaller requests or raise the bridge's `max_message_bytes`",
+    )
+}
+
+/// Target memory through a running bridge. Dropping it stops the bridge.
+#[derive(Debug)]
+pub struct BridgeRoot {
+    config: BridgeConfig,
+    pid: u32,
+    writable: bool,
+    link: Mutex<Link>,
+}
+
+impl BridgeRoot {
+    /// Starts the bridge and has it attach to the target. This never opens the target
+    /// itself, whether or not the bridge works.
+    pub fn connect(config: BridgeConfig, pid: u32) -> WbResult<Self> {
+        config.validate()?;
+        let mut link = Link::start(&config)?;
+        match link.request(&config, BridgeOp::Hello { pid })? {
+            BridgeReply::Ready { writable } => Ok(Self {
+                config,
+                pid,
+                writable,
+                link: Mutex::new(link),
+            }),
+            _ => Err(malformed("the result does not answer this request")),
+        }
+    }
+
+    fn request(&self, op: BridgeOp) -> WbResult<BridgeReply> {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .request(&self.config, op)
+    }
+}
+
+impl MemoryAccess for BridgeRoot {
+    fn info(&self) -> RootInfo {
+        RootInfo {
+            kind: "bridge".into(),
+            pid: Some(self.pid),
+            writable: self.writable,
+            detail: Some(self.config.executable.display().to_string()),
+        }
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        Err(TypedFailure::unsupported(
+            "the bridge does not list memory regions",
+            "use an address you already know",
+        ))
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        Err(TypedFailure::unsupported(
+            "the bridge does not list modules",
+            "use an absolute address",
+        ))
+    }
+
+    /// Reads exactly `len` bytes or fails.
+    fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+        check_range(addr, len)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        match self.request(BridgeOp::Read { address: addr, len })? {
+            BridgeReply::Data { data } => Ok(data),
+            _ => Err(malformed("the result does not answer this request")),
+        }
+    }
+
+    fn write(&self, addr: u64, bytes: &[u8]) -> WbResult<()> {
+        if !self.writable {
+            return Err(TypedFailure::unsupported(
+                "the bridge is read-only",
+                "use a bridge that can write",
+            ));
+        }
+        check_range(addr, bytes.len())?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let data = bytes.to_vec();
+        self.request(BridgeOp::Write {
+            address: addr,
+            data,
+        })?;
+        Ok(())
+    }
+}
+
+/// Refuses a range that runs past the last address.
+fn check_range(addr: u64, len: usize) -> WbResult<()> {
+    if addr.checked_add(len.saturating_sub(1) as u64).is_none() {
+        return Err(TypedFailure::invalid_argument(
+            format!("{len} bytes at 0x{addr:x} run past the end of the address space"),
+            "check the address and length",
+        ));
+    }
+    Ok(())
+}
+
+/// The bridge process and the thread that talks to it. Pipes have no timeouts, so the
+/// thread does the blocking work and this side stops waiting when time is up.
+#[derive(Debug)]
+struct Link {
+    child: Child,
+    /// `None` once the bridge is stopped.
+    requests: Option<Sender<Vec<u8>>>,
+    responses: Receiver<io::Result<Vec<u8>>>,
+    next_id: u64,
+}
+
+impl Link {
+    fn start(config: &BridgeConfig) -> WbResult<Self> {
+        let mut command = Command::new(&config.executable);
+        command
+            .args(&config.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|e| {
+            TypedFailure::new(
+                "BridgeStartFailed",
+                format!("could not start `{}`: {e}", config.executable.display()),
+                "check the bridge path and that it runs on this computer",
+            )
+        })?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (requests, inbox) = channel();
+        let (outbox, responses) = channel();
+        let limit = config.max_message_bytes;
+        std::thread::spawn(move || {
+            exchange(stdin, BufReader::new(stdout), &inbox, &outbox, limit);
+        });
+        Ok(Self {
+            child,
+            requests: Some(requests),
+            responses,
+            next_id: 1,
+        })
+    }
+
+    /// Sends one request and waits for its answer. A failure that leaves the two sides out
+    /// of step stops the bridge, so a late answer is never taken for another request.
+    fn request(&mut self, config: &BridgeConfig, op: BridgeOp) -> WbResult<BridgeReply> {
+        let request = BridgeRequest::new(self.next_id, op);
+        let line = request.encode(config)?;
+        self.next_id += 1;
+        let result = self
+            .exchange_line(line, Duration::from_millis(config.timeout_ms))
+            .and_then(|line| request.decode_response(&line, config));
+        // Every other code comes from a well-formed answer to this request.
+        if result.as_ref().is_err_and(|e| e.code.starts_with("Bridge")) {
+            self.stop(Duration::ZERO);
+        }
+        result
+    }
+
+    fn exchange_line(&self, line: Vec<u8>, timeout: Duration) -> WbResult<Vec<u8>> {
+        let sent = self.requests.as_ref().is_some_and(|r| r.send(line).is_ok());
+        if !sent {
+            return Err(closed("it was stopped after an earlier failure"));
+        }
+        match self.responses.recv_timeout(timeout) {
+            Ok(Ok(line)) => Ok(line),
+            Ok(Err(e)) => Err(closed(e)),
+            Err(RecvTimeoutError::Disconnected) => Err(closed("its pipes closed")),
+            Err(RecvTimeoutError::Timeout) => Err(TypedFailure::new(
+                "BridgeTimeout",
+                format!(
+                    "the bridge did not answer within {} ms",
+                    timeout.as_millis()
+                ),
+                "check the bridge is working or raise its `timeout_ms`",
+            )),
+        }
+    }
+
+    /// Closes the bridge's stdin, and kills it if it is still running after `grace`.
+    fn stop(&mut self, grace: Duration) {
+        self.requests = None;
+        if !self.exits_within(grace) {
+            let _ = self.child.kill();
+            self.exits_within(KILL_WAIT);
+        }
+    }
+
+    fn exits_within(&mut self, limit: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // A bridge that is already stopped gets no second grace period.
+        let grace = self
+            .requests
+            .as_ref()
+            .map_or(Duration::ZERO, |_| EXIT_GRACE);
+        self.stop(grace);
+    }
+}
+
+/// Writes each request and reads one line back, until either side closes.
+fn exchange(
+    mut stdin: ChildStdin,
+    mut stdout: BufReader<ChildStdout>,
+    requests: &Receiver<Vec<u8>>,
+    responses: &Sender<io::Result<Vec<u8>>>,
+    limit: usize,
+) {
+    for request in requests {
+        let response = stdin
+            .write_all(&request)
+            .and_then(|()| stdin.flush())
+            .and_then(|()| read_line(&mut stdout, limit));
+        let failed = response.is_err();
+        if responses.send(response).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// One line without its newline. A longer line than `limit` is cut one byte past it, which
+/// is enough for `decode_response` to refuse it.
+fn read_line(stdout: &mut impl BufRead, limit: usize) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    stdout.take(limit as u64 + 1).read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    } else if line.len() <= limit {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "it exited before answering",
+        ));
+    }
+    Ok(line)
+}
+
+fn closed(reason: impl std::fmt::Display) -> TypedFailure {
+    TypedFailure::new(
+        "BridgeClosed",
+        format!("the bridge is not running: {reason}"),
+        "check the bridge program, then open it again",
     )
 }
 
