@@ -61,6 +61,389 @@ pub(super) fn initial_profile(
     ))
 }
 
+/// `profile` with the engine that `text` plainly declares, or None when nothing changes:
+/// the profile already knows its engine or target, or `text` declares no single engine.
+/// The hint lives in the returned profile only; nothing is saved as a fact.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "run startup and delegation do not use it yet")
+)]
+pub(super) fn with_declared_engine(
+    profile: &makingrest_wbcore::ToolProfile,
+    text: &str,
+) -> Option<makingrest_wbcore::ToolProfile> {
+    use makingrest_wbcore::{Capability, EngineFamily, Mode, ProfileInputs, TargetKindHint};
+    if profile.engine != EngineFamily::Unknown || profile.target_kind != TargetKindHint::Unknown {
+        return None;
+    }
+    let engine = declared_engine(text)?;
+    let has = |capability| profile.capabilities.contains(&capability);
+    let mut inputs = ProfileInputs {
+        mode: profile.mode,
+        engine: None,
+        anti_cheat: Some(profile.anti_cheat),
+        preferred_mode: None,
+        target_kind: None,
+        menu_template: has(Capability::OverlayMenu),
+        visual_goal: has(Capability::DesktopCapture),
+        allow_control: has(Capability::DesktopControl),
+    };
+    // A profile keeps the game's preferred mode only as a note.
+    inputs.preferred_mode = [Mode::External, Mode::Internal, Mode::Dma]
+        .into_iter()
+        .find(|mode| {
+            let preferred = ProfileInputs {
+                preferred_mode: Some(*mode),
+                ..inputs.clone()
+            };
+            makingrest_wbcore::resolve(&preferred).notes == profile.notes
+        });
+    inputs.engine = Some(engine);
+    Some(makingrest_wbcore::resolve(&inputs))
+}
+
+/// A piece of text that may declare an engine.
+#[derive(Debug, PartialEq)]
+enum Piece {
+    /// A lowercased word, and whether it was capitalized.
+    Word(String, bool),
+    /// A comma, bracket, or dash.
+    Soft,
+    /// `:` or `=`.
+    Assign,
+    /// A line break inside a paragraph.
+    Line,
+    /// The end of a sentence, or the start of a list item or paragraph.
+    Stop,
+    Question,
+}
+
+impl Piece {
+    fn word(&self) -> Option<&str> {
+        match self {
+            Piece::Word(word, _) => Some(word),
+            _ => None,
+        }
+    }
+}
+
+/// Words that deny what they are said of.
+const DENIALS: &[&str] = &[
+    "not", "no", "never", "non", "neither", "nor", "cannot", "without", "except", "unlike", "isnt",
+    "wasnt", "arent", "dont", "doesnt",
+];
+
+/// Words that compare, doubt, or suppose instead of declaring.
+const HEDGES: &[&str] = &[
+    "like",
+    "than",
+    "versus",
+    "vs",
+    "similar",
+    "compare",
+    "compared",
+    "comparing",
+    "comparison",
+    "whereas",
+    "instead",
+    "rather",
+    "resembles",
+    "if",
+    "whether",
+    "maybe",
+    "perhaps",
+    "probably",
+    "possibly",
+    "presumably",
+    "likely",
+    "might",
+    "may",
+    "could",
+    "or",
+    "either",
+    "unless",
+    "assume",
+    "assuming",
+    "suppose",
+    "seems",
+    "appears",
+    "looks",
+    "unsure",
+    "unclear",
+    "unconfirmed",
+    "guess",
+    "confirm",
+    "determine",
+    "was",
+    "formerly",
+    "previously",
+    "example",
+    "e.g",
+];
+
+/// Words that, right before an engine, make the game some other or no particular one.
+const OTHERS: &[&str] = &[
+    "another",
+    "other",
+    "different",
+    "previous",
+    "old",
+    "former",
+    "any",
+    "every",
+    "each",
+    "such",
+];
+
+/// Lowercase words that can follow `<engine> game` and leave it the game itself, unlike in
+/// `Unreal Engine game docs`.
+const FOLLOWERS: &[&str] = &[
+    "and",
+    "at",
+    "behind",
+    "by",
+    "called",
+    "for",
+    "from",
+    "has",
+    "in",
+    "is",
+    "named",
+    "on",
+    "protected",
+    "running",
+    "so",
+    "that",
+    "through",
+    "titled",
+    "under",
+    "uses",
+    "using",
+    "via",
+    "where",
+    "which",
+    "whose",
+    "with",
+];
+
+fn denies(word: &str) -> bool {
+    DENIALS.contains(&word) || word.ends_with("n't") || word.starts_with("non-")
+}
+
+fn hedges(word: &str) -> bool {
+    denies(word) || HEDGES.contains(&word)
+}
+
+fn pieces(text: &str) -> Vec<Piece> {
+    fn flush(word: &mut String, out: &mut Vec<Piece>) {
+        let raw = std::mem::take(word);
+        let raw = raw.trim_matches('\'');
+        let bare = raw.trim_end_matches('.');
+        if bare.chars().any(char::is_alphanumeric) {
+            let capital = bare.starts_with(char::is_uppercase);
+            let lower = bare.to_lowercase();
+            let abbreviation = matches!(lower.as_str(), "e.g" | "i.e" | "vs");
+            out.push(Piece::Word(lower, capital));
+            if bare.len() < raw.len() && !abbreviation {
+                out.push(Piece::Stop);
+            }
+        } else if raw == "-" || raw == "--" {
+            out.push(Piece::Soft);
+        } else if raw.starts_with('.') {
+            out.push(Piece::Stop);
+        }
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let starts_item = line.trim_start().chars().next().is_none_or(|first| {
+            matches!(first, '-' | '*' | '•' | '#' | '>' | '+') || first.is_ascii_digit()
+        });
+        out.push(if starts_item {
+            Piece::Stop
+        } else {
+            Piece::Line
+        });
+        let mut word = String::new();
+        for c in line.chars() {
+            let piece = match c {
+                ',' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '—' | '–' => Some(Piece::Soft),
+                ':' | '=' => Some(Piece::Assign),
+                '?' => Some(Piece::Question),
+                '!' | ';' => Some(Piece::Stop),
+                '"' | '`' | '*' | '“' | '”' => None,
+                c if c.is_whitespace() => None,
+                c => {
+                    word.push(if c == '’' { '\'' } else { c });
+                    continue;
+                }
+            };
+            flush(&mut word, &mut out);
+            out.extend(piece);
+        }
+        flush(&mut word, &mut out);
+    }
+    out
+}
+
+/// The engine named at the start of `pieces`, and how many pieces name it. The engine is
+/// None for Unity without its scripting backend, which is not enough to pick one.
+fn engine_name(pieces: &[Piece]) -> Option<(Option<makingrest_wbcore::EngineFamily>, usize)> {
+    use makingrest_wbcore::EngineFamily::{DotNet, UnityIl2Cpp, UnityMono, Unreal};
+    let word = |at: usize| pieces.get(at).and_then(Piece::word);
+    let version = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_digit())
+            && word.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    // `Engine` and a version may follow the name.
+    let named = || {
+        let at = 1 + usize::from(word(1) == Some("engine"));
+        at + usize::from(word(at).is_some_and(version))
+    };
+    Some(match word(0)? {
+        "unity" => {
+            let at = named();
+            match word(at) {
+                Some("il2cpp") => (Some(UnityIl2Cpp), at + 1),
+                Some("mono") => (Some(UnityMono), at + 1),
+                _ => (None, at),
+            }
+        }
+        "unity_il2cpp" | "unity-il2cpp" | "il2cpp" => (Some(UnityIl2Cpp), 1),
+        "unity_mono" | "unity-mono" => (Some(UnityMono), 1),
+        "unreal" | "ue" => (Some(Unreal), named()),
+        "unreal_engine" | "unreal-engine" => (Some(Unreal), 1),
+        "dotnet" | ".net" => (Some(DotNet), 1),
+        other if other.strip_prefix("ue").is_some_and(version) => (Some(Unreal), 1),
+        _ => return None,
+    })
+}
+
+/// Whether two named engines cannot both be the game's.
+fn engines_differ(
+    a: &Option<makingrest_wbcore::EngineFamily>,
+    b: &Option<makingrest_wbcore::EngineFamily>,
+) -> bool {
+    use makingrest_wbcore::EngineFamily::{UnityIl2Cpp, UnityMono};
+    match (a, b) {
+        (Some(a), Some(b)) => a != b,
+        (None, None) => false,
+        (Some(one), None) | (None, Some(one)) => !matches!(one, UnityIl2Cpp | UnityMono),
+    }
+}
+
+/// The one engine `text` declares, as `engine: <name>` or `<name> game`. A file name, a
+/// denial, a comparison, a guess, or a question declares nothing, and declarations that
+/// disagree cancel out. When in doubt it is None: the run then finds the engine itself.
+fn declared_engine(text: &str) -> Option<makingrest_wbcore::EngineFamily> {
+    use makingrest_wbcore::EngineFamily;
+    let pieces = pieces(text);
+    let word = |at: usize| pieces.get(at).and_then(Piece::word);
+    let mut declared = Vec::new();
+    let mut denied = Vec::new();
+    let mut at = 0;
+    while at < pieces.len() {
+        let label = word(at) == Some("engine")
+            && pieces.get(at + 1) == Some(&Piece::Assign)
+            && word(at + 2).is_some_and(|value| value != "unknown")
+            && match at.checked_sub(1) {
+                Some(before) if matches!(word(before), Some("game" | "target")) => {
+                    before == 0 || word(before - 1).is_none()
+                }
+                Some(before) => word(before).is_none(),
+                None => true,
+            };
+        let start = if label { at + 2 } else { at };
+        let name = engine_name(&pieces[start..]).or_else(|| match word(start) {
+            // Too common as plain words to count without the label.
+            Some("mono") if label => Some((Some(EngineFamily::UnityMono), 1)),
+            Some("source") if label => Some((
+                Some(EngineFamily::Source),
+                1 + usize::from(word(start + 1) == Some("engine")),
+            )),
+            _ => None,
+        });
+        let Some((engine, len)) = name else {
+            if label {
+                // It declares an engine this does not know.
+                return None;
+            }
+            at += 1;
+            continue;
+        };
+        let mut end = start + len;
+        at = end;
+        let is_game = word(end) == Some("game");
+        end += usize::from(is_game);
+        if !label && !is_game {
+            continue;
+        }
+
+        // What leads up to it. A labelled line stands on its own.
+        let from = pieces[..start]
+            .iter()
+            .rposition(|p| {
+                matches!(p, Piece::Stop | Piece::Question) || (label && *p == Piece::Line)
+            })
+            .map_or(0, |stop| stop + 1);
+        let before = || pieces[from..start].iter().filter_map(Piece::word);
+        if before().any(denies) {
+            denied.push(engine);
+            continue;
+        }
+        let to = pieces[end..]
+            .iter()
+            .position(|p| {
+                matches!(p, Piece::Stop | Piece::Question) || (label && *p == Piece::Line)
+            })
+            .map_or(pieces.len(), |stop| end + stop);
+        let mut clear = !before().any(hedges)
+            && !(start > 0 && word(start - 1).is_some_and(|w| OTHERS.contains(&w)))
+            && pieces.get(to) != Some(&Piece::Question);
+
+        // What follows it, up to the end of the clause and the first word after that.
+        clear &= match pieces.get(end) {
+            Some(Piece::Word(next, capital)) => {
+                !label && (*capital || FOLLOWERS.contains(&next.as_str()))
+            }
+            Some(Piece::Assign) => !label,
+            _ => true,
+        };
+        for (offset, piece) in pieces[end..to].iter().enumerate() {
+            match piece {
+                Piece::Word(next, _) => clear &= next == "or" || !hedges(next),
+                Piece::Line => {
+                    // A capitalized line starts something new; another continues this one.
+                    if matches!(pieces.get(end + offset + 1), Some(Piece::Word(_, true))) {
+                        break;
+                    }
+                }
+                _ => {
+                    clear &= !word(end + offset + 1).is_some_and(hedges);
+                    break;
+                }
+            }
+        }
+
+        // Another engine in the same sentence leaves open which one is the game's.
+        clear &= !(from..to).any(|other| {
+            engine_name(&pieces[other..]).is_some_and(|(other, _)| {
+                other != Some(EngineFamily::DotNet) && engines_differ(&engine, &other)
+            })
+        });
+        if clear {
+            declared.push(engine);
+        } else if label {
+            return None;
+        }
+        at = end;
+    }
+    let engine = declared.iter().flatten().next()?.clone();
+    let named = Some(engine.clone());
+    let agreed = !declared.iter().any(|other| engines_differ(&named, other))
+        && !denied.iter().any(|other| !engines_differ(&named, other));
+    agreed.then_some(engine)
+}
+
 /// Resolves run choices and the selected game's persisted facts into profile inputs.
 /// Session and target facts discovered later are folded in by the supervisor.
 pub fn profile_inputs(

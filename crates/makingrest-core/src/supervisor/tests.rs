@@ -187,6 +187,211 @@ fn constructing_the_same_run_again_reuses_its_stable_prompt_and_profile() {
 }
 
 #[test]
+fn a_plainly_declared_engine_fills_an_unknown_profile() {
+    use makingrest_wbcore::{EngineFamily, ProfileInputs, TargetKindHint, resolve};
+    let unknown = resolve(&ProfileInputs::default());
+    let il2cpp = (EngineFamily::UnityIl2Cpp, TargetKindHint::UnityIl2Cpp);
+    let mono = (EngineFamily::UnityMono, TargetKindHint::UnityMono);
+    let unreal = (EngineFamily::Unreal, TargetKindHint::Unreal);
+    let dotnet = (EngineFamily::DotNet, TargetKindHint::DotNet);
+    let source = (EngineFamily::Source, TargetKindHint::Source);
+    for (text, (engine, target_kind)) in [
+        ("engine: unity_il2cpp", &il2cpp),
+        ("Engine = IL2CPP", &il2cpp),
+        ("**Engine:** Unity IL2CPP", &il2cpp),
+        ("- Game engine: `unity-il2cpp`, anti-cheat: EAC", &il2cpp),
+        ("{\"engine\": \"unity_il2cpp\", \"mode\": \"dma\"}", &il2cpp),
+        (
+            "mode: not dma\nengine: unity_il2cpp\nanti-cheat: none",
+            &il2cpp,
+        ),
+        ("engine: unity_mono", &mono),
+        ("engine: mono", &mono),
+        ("target engine: Unreal Engine 5.3", &unreal),
+        ("engine: ue5", &unreal),
+        ("engine: UE4.27", &unreal),
+        ("engine: .NET", &dotnet),
+        ("engine: dotnet", &dotnet),
+        ("engine: Source Engine", &source),
+        ("Unity IL2CPP game", &il2cpp),
+        (
+            "Repair the ESP for this Unity IL2CPP game with EAC.",
+            &il2cpp,
+        ),
+        ("Show other players in the Unity IL2CPP game Demo.", &il2cpp),
+        ("Unity 2021.3 IL2CPP game. Do not inject.", &il2cpp),
+        ("IL2CPP game", &il2cpp),
+        ("Unity Mono game", &mono),
+        ("Unreal Engine game", &unreal),
+        ("An Unreal game, protected by EAC", &unreal),
+        ("UE5 game", &unreal),
+        (".NET game", &dotnet),
+        // Declarations that agree, a less exact one, and a denial of another engine.
+        ("Unity IL2CPP game.\nengine: unity_il2cpp", &il2cpp),
+        ("Unity game. engine: il2cpp", &il2cpp),
+        ("engine: unknown\nUnity IL2CPP game", &il2cpp),
+        ("This is not an Unreal Engine game. Engine: il2cpp", &il2cpp),
+    ] {
+        let merged = prompting::with_declared_engine(&unknown, text)
+            .unwrap_or_else(|| panic!("nothing declared: {text}"));
+        assert_eq!(&merged.engine, engine, "{text}");
+        assert_eq!(&merged.target_kind, target_kind, "{text}");
+    }
+}
+
+#[test]
+fn text_that_does_not_plainly_declare_one_engine_changes_nothing() {
+    let unknown = makingrest_wbcore::resolve(&makingrest_wbcore::ProfileInputs::default());
+    for text in [
+        "",
+        "say hello",
+        // File names, paths, and bare mentions.
+        "GameAssembly.dll",
+        "Inspect GameAssembly.dll and global-metadata.dat",
+        "engine: GameAssembly.dll",
+        "engine: unity_il2cpp.dll",
+        "UnrealEngine.dll",
+        "Unreal Engine game.exe",
+        "D:\\work\\unity_il2cpp\\game",
+        "my-unity-il2cpp-game",
+        "Unity IL2CPP",
+        "dump run --engine unity_il2cpp",
+        "Read the Unreal Engine game docs",
+        "Unreal Engine games",
+        "an open source engine game",
+        "a mono game",
+        "search engine: unreal",
+        // Unity alone does not say which backend.
+        "engine: unity",
+        "Unity game",
+        "engine: unknown",
+        "engine: godot",
+        "engine:",
+        // Denials.
+        "not a Unity IL2CPP game",
+        "This isn't an Unreal Engine game",
+        "This isn’t an Unreal Engine game",
+        "This is not\na Unity IL2CPP game",
+        "a non-Unity IL2CPP game",
+        "engine: not unreal",
+        "engine: unreal, not confirmed",
+        "The Unity IL2CPP game is not the target",
+        "engine: il2cpp. This is not a Unity IL2CPP game.",
+        // Comparisons, guesses, and questions.
+        "like a Unity IL2CPP game",
+        "Works better than an Unreal Engine game",
+        "Compare it with the Unreal Engine game",
+        "Unity IL2CPP vs. Unreal Engine game",
+        "engine == unreal",
+        "engine != unreal",
+        "If it is a Unity IL2CPP game, dump it",
+        "probably an Unreal Engine game",
+        "engine: unreal (maybe)",
+        "engine: unreal?",
+        "Is this an Unreal Engine game?",
+        "e.g. an Unreal Engine game",
+        "another Unity IL2CPP game",
+        // Declarations that disagree.
+        "engine: unity_il2cpp\nengine: unreal",
+        "engine: unity_il2cpp or unreal",
+        "engine: unreal, unity_il2cpp",
+        "engine: godot\nUnreal Engine game",
+        "Unity IL2CPP game. Unreal Engine game.",
+        "Unity Mono game. engine: il2cpp",
+        "Unity game. engine: unreal",
+        "Unity IL2CPP and Unreal Engine game",
+        "Port the Unreal Engine game to Unity",
+    ] {
+        assert_eq!(
+            prompting::with_declared_engine(&unknown, text),
+            None,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_engine_never_replaces_a_known_engine_or_target() {
+    use makingrest_wbcore::{EngineFamily, ProfileInputs, TargetKindHint, resolve};
+    for (engine, target_kind) in [
+        (Some(EngineFamily::DotNet), None),
+        (Some(EngineFamily::UnityIl2Cpp), None),
+        (Some(EngineFamily::Custom("godot".into())), None),
+        (None, Some(TargetKindHint::NativePe)),
+        (None, Some(TargetKindHint::DotNet)),
+    ] {
+        let known = resolve(&ProfileInputs {
+            engine,
+            target_kind,
+            ..ProfileInputs::default()
+        });
+        for text in ["engine: unreal", "Unity IL2CPP game"] {
+            assert_eq!(
+                prompting::with_declared_engine(&known, text),
+                None,
+                "{known:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_declared_engine_keeps_every_other_choice_of_the_profile() {
+    use makingrest_wbcore::{AntiCheatClass, EngineFamily, Mode, ProfileInputs, resolve};
+    let modes = [Mode::External, Mode::Internal, Mode::Dma];
+    for mode in modes {
+        for preferred_mode in [None, Some(Mode::External), Some(Mode::Dma)] {
+            for anti_cheat in [
+                None,
+                Some(AntiCheatClass::None),
+                Some(AntiCheatClass::UserMode),
+                Some(AntiCheatClass::Kernel),
+                Some(AntiCheatClass::DmaAware),
+            ] {
+                for flags in 0..8 {
+                    let inputs = ProfileInputs {
+                        mode,
+                        engine: None,
+                        anti_cheat,
+                        preferred_mode,
+                        target_kind: None,
+                        menu_template: flags & 1 != 0,
+                        visual_goal: flags & 2 != 0,
+                        allow_control: flags & 4 != 0,
+                    };
+                    let before = resolve(&inputs);
+                    let merged =
+                        prompting::with_declared_engine(&before, "engine: unity_il2cpp").unwrap();
+                    // Just as if the engine had been known from the start.
+                    let known = resolve(&ProfileInputs {
+                        engine: Some(EngineFamily::UnityIl2Cpp),
+                        ..inputs.clone()
+                    });
+                    assert_eq!(merged, known, "{inputs:?}");
+                    assert_eq!(merged.mode, before.mode);
+                    assert_eq!(merged.anti_cheat, before.anti_cheat);
+                    assert_eq!(merged.capabilities, before.capabilities);
+                    assert_eq!(merged.helper_commands, before.helper_commands);
+                    assert_eq!(merged.re_tools, before.re_tools);
+                    for tool in [
+                        "re_probe",
+                        "re_inspect",
+                        "re_search",
+                        "re_decompile",
+                        "re_evidence",
+                        "re_crash_analyze",
+                        "re_crash_logs",
+                        "re_crash_correlate",
+                    ] {
+                        assert!(merged.re_tools.iter().any(|t| t == tool), "{tool}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn every_choice_a_run_is_constructed_with_changes_its_prompt() {
     use makingrest_wbcore::{Mode, WorkbenchSettings};
     let mut h = Harness::new();
