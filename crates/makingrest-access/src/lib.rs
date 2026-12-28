@@ -3,6 +3,7 @@
 pub mod driver;
 pub mod evaluate;
 pub mod roots;
+pub mod scene;
 pub mod snapshot;
 pub mod trace;
 pub mod value;
