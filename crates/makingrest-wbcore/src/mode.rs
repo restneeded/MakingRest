@@ -8,7 +8,8 @@ use std::str::FromStr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Separate EXE reading via a handle, driver, or Cheat Engine. No harness injection.
+    /// Separate EXE on this machine, reading through the selected local memory provider. No
+    /// harness injection.
     #[default]
     External,
     /// DLL plus a loader the model writes; the loader injects the DLL.
@@ -31,7 +32,7 @@ impl Mode {
     pub fn guidance(&self) -> &'static str {
         match self {
             Mode::External => {
-                "External mode: the produced cheat is a separate EXE. Read via the process handle, the stealth CE bridge, or the CE driver; build with `makingrest-wb build`; an overlay, when used, is a separate window."
+                "External mode: the produced cheat is a separate EXE on this machine. Read through the selected local memory provider, by default the process handle. A provider counts as working only once it has read the target; until then, make no live-memory claims, but continue static, source, analysis, build, and menu work. Build with `makingrest-wb build`; an overlay, when used, is a separate window."
             }
             Mode::Internal => {
                 "Internal mode: the produced cheat is a DLL plus a loader EXE the model writes. The loader injects the DLL; the harness never injects. Rendering belongs in the game's frame callback."

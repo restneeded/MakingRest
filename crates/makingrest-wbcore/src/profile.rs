@@ -830,6 +830,64 @@ mod tests {
     }
 
     #[test]
+    fn external_is_the_default_and_continues_without_a_memory_provider() {
+        let external = resolve(&ProfileInputs::default());
+        assert_eq!(external.mode, Mode::External);
+        for capability in [
+            Capability::AnalysisNative,
+            Capability::DumpEngine,
+            Capability::StaticTools,
+            Capability::MemoryLocal,
+            Capability::BuildExternal,
+        ] {
+            assert!(
+                external.capabilities.contains(&capability),
+                "{capability:?}"
+            );
+        }
+        for family in ["db", "static", "dump", "menu", "build"] {
+            assert!(
+                external.helper_commands.contains(&family.to_string()),
+                "{family}"
+            );
+        }
+        let text = prompt_block(&external);
+        for part in [
+            "separate EXE on this machine",
+            "selected local memory provider, by default the process handle",
+            "only once it has read the target",
+            "make no live-memory claims",
+            "continue static, source, analysis, build, and menu work",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[test]
+    fn dma_shares_no_memory_build_or_launch_with_external() {
+        let external = resolve(&inputs(Mode::External, None)).capabilities;
+        let dma = resolve(&inputs(Mode::Dma, None));
+        for capability in [
+            Capability::MemoryLocal,
+            Capability::BuildExternal,
+            Capability::LaunchLocal,
+        ] {
+            assert!(external.contains(&capability), "{capability:?}");
+            assert!(!dma.capabilities.contains(&capability), "{capability:?}");
+        }
+        for capability in [
+            Capability::MemoryDma,
+            Capability::AgentRemote,
+            Capability::BuildDma,
+            Capability::LaunchRemote,
+        ] {
+            assert!(!external.contains(&capability), "{capability:?}");
+            assert!(dma.capabilities.contains(&capability), "{capability:?}");
+        }
+        assert!(!prompt_block(&dma).contains("local memory provider"));
+    }
+
+    #[test]
     fn every_mode_allows_menu_checks() {
         for mode in [Mode::External, Mode::Internal, Mode::Dma] {
             for menu_template in [false, true] {
