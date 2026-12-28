@@ -3,6 +3,7 @@
 //!
 //! - `turns.json`: what to answer, one entry for each message it is sent, over all the
 //!   processes started from that folder.
+//! - `no_effort`: when it is there, `--effort` is an option it does not know.
 //! - `auth.json`: what `claude auth status` prints. Without it, it prints nothing useful.
 //!
 //! It writes what it was started with and sent to `log.jsonl` in the same folder.
@@ -97,8 +98,14 @@ fn main() {
             "cwd": std::env::current_dir().unwrap(),
             "system": after("--system-prompt-file").and_then(|p| std::fs::read_to_string(p).ok()),
             "account_env": ACCOUNT_ENV.iter().filter(|n| std::env::var_os(n).is_some()).collect::<Vec<_>>(),
+            "output_limit": std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").ok(),
+            "thinking_limit": std::env::var("MAX_THINKING_TOKENS").ok(),
         }),
     );
+    if dir.join("no_effort").exists() && args.iter().any(|a| a == "--effort") {
+        eprintln!("error: unknown option '--effort'");
+        std::process::exit(1);
+    }
 
     let mut cost = 0.0;
     for line in std::io::stdin().lock().lines() {
@@ -145,10 +152,11 @@ fn main() {
             continue;
         }
 
-        let text = turn["say"].as_str().unwrap_or("");
-        let stop = turn["stop_reason"].as_str().unwrap_or("end_turn");
+        let mut text = turn["say"].as_str().unwrap_or("");
+        let mut stop = turn["stop_reason"].as_str().unwrap_or("end_turn");
         let stream = |event: Value| say(json!({"type": "stream_event", "event": event}));
-        stream(json!({"type": "message_start"}));
+        let usage = json!({"input_tokens": 1, "cache_read_input_tokens": 9, "output_tokens": 1});
+        stream(json!({"type": "message_start", "message": {"usage": usage}}));
         if let Some(thinking) = turn["thinking"].as_str() {
             stream(json!({
                 "type": "content_block_delta",
@@ -162,7 +170,18 @@ fn main() {
                 "delta": {"type": "text_delta", "text": piece.iter().collect::<String>()},
             }));
         }
-        stream(json!({"type": "message_delta", "delta": {"stop_reason": stop}}));
+        stream(json!({
+            "type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5},
+        }));
+        if let Some(more) = turn["goes_on"].as_str() {
+            // Claude Code asks for the rest by itself after a cut off reply.
+            (text, stop) = (more, "end_turn");
+            stream(json!({"type": "message_start"}));
+            stream(json!({
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": more},
+            }));
+            stream(json!({"type": "message_delta", "delta": {"stop_reason": stop}}));
+        }
         cost += 0.01;
         say(json!({
             "type": "result", "subtype": "success", "is_error": false, "result": text,

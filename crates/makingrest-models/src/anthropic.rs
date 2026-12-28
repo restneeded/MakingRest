@@ -16,14 +16,14 @@
 //! * Replies stream as server sent events when `stream` is on. The events are put back
 //!   together into the same JSON a plain request returns, so one parser reads both.
 
-use crate::capabilities::raised_output_limit;
+use crate::capabilities::{automatic_bound, raised_output_limit};
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::media::parse_data_url;
 use crate::registry::ProviderSettings;
 use crate::{
-    Capabilities, Claude, ClaudeThinking, ContentPart, Effort, LiveDelta, Message, ModelError,
-    ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
-    thinking_mismatch, tool_choice_refused,
+    AutomaticOutput, Capabilities, Claude, ClaudeThinking, ContentPart, Effort, LiveDelta, Message,
+    ModelError, ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role,
+    ToolCall, Usage, claude_limit_refused, refused, thinking_mismatch, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -50,6 +50,13 @@ pub struct Anthropic {
     raised: Option<u32>,
     /// Ask for the least thinking in place of the configured amount.
     think_less: bool,
+    /// Whether the model takes `output_config.effort`.
+    takes_effort: bool,
+    /// The limits the harness asked for, before the config has its say.
+    automatic: AutomaticOutput,
+    /// The server refused the automatic reply limit, or the automatic effort.
+    automatic_bound_refused: bool,
+    automatic_effort_refused: bool,
     stream: bool,
     prompt_cache: bool,
     capabilities: Capabilities,
@@ -86,6 +93,10 @@ impl Anthropic {
                 || settings.extra_body.contains_key("max_tokens"),
             raised: None,
             think_less: false,
+            takes_effort: claude.takes_effort(),
+            automatic: AutomaticOutput::default(),
+            automatic_bound_refused: false,
+            automatic_effort_refused: false,
             model,
             http: Http::new(settings.timeout, headers).with_secret(settings.api_key.as_ref()),
             extra_body: settings.extra_body,
@@ -98,7 +109,42 @@ impl Anthropic {
         }
     }
 
+    /// The thinking budget the config puts into the request.
+    fn configured_budget(&self) -> Option<u32> {
+        match self.extra_body.get("thinking") {
+            Some(thinking) => thinking["budget_tokens"]
+                .as_u64()
+                .and_then(|budget| u32::try_from(budget).ok()),
+            None if matches!(self.thinking, ClaudeThinking::Adaptive { .. }) => None,
+            None => self.thinking_budget,
+        }
+    }
+
+    /// The automatic limits that go into the next request. The config wins over each.
+    fn automatic(&self) -> AutomaticOutput {
+        let effort_configured = self.effort.is_some()
+            || self.thinking_budget.is_some()
+            || self.extra_body.contains_key("thinking")
+            || self
+                .extra_body
+                .get("output_config")
+                .is_some_and(|config| !config.is_object() || config.get("effort").is_some());
+        AutomaticOutput {
+            max_output_tokens: self
+                .automatic
+                .max_output_tokens
+                .filter(|_| !self.limit_configured && !self.automatic_bound_refused)
+                .map(|bound| automatic_bound(bound, self.configured_budget(), self.output_limit)),
+            low_reasoning: self.automatic.low_reasoning
+                && self.takes_effort
+                && self.capabilities.reasoning
+                && !effort_configured
+                && !self.automatic_effort_refused,
+        }
+    }
+
     pub fn request_body(&self, request: &ModelRequest) -> Value {
+        let automatic = self.automatic();
         let mut system = Vec::new();
         let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
         for message in &request.messages {
@@ -131,7 +177,10 @@ impl Anthropic {
             .map(|(role, content)| json!({ "role": role, "content": content }))
             .collect();
 
-        let mut max_tokens = self.raised.unwrap_or(self.capabilities.max_output_tokens);
+        let mut max_tokens = automatic
+            .max_output_tokens
+            .or(self.raised)
+            .unwrap_or(self.capabilities.max_output_tokens);
         let mut body = json!({ "model": self.model, "messages": messages });
         if !system.is_empty() {
             let mut block = json!({ "type": "text", "text": system.join("\n\n") });
@@ -170,7 +219,11 @@ impl Anthropic {
                     }
                     // The budget counts against max_tokens, so leave room for the visible
                     // reply, within what the model allows.
-                    let wanted = max_tokens.saturating_add(budget);
+                    // An automatic limit already counts it.
+                    let wanted = match automatic.max_output_tokens {
+                        Some(total) => automatic_bound(total, Some(budget), None),
+                        None => max_tokens.saturating_add(budget),
+                    };
                     max_tokens = self.output_limit.map_or(wanted, |limit| wanted.min(limit));
                     // When the model's limit cut the total, the budget gives way so the
                     // reply keeps some room. The API needs the budget under max_tokens.
@@ -200,6 +253,10 @@ impl Anthropic {
             }
         }
         merge_extra(&mut body, &self.extra_body);
+        if automatic.low_reasoning {
+            // Next to whatever else the config has in `output_config`.
+            body["output_config"]["effort"] = json!(Effort::Low.as_str());
+        }
         body
     }
 }
@@ -267,7 +324,9 @@ impl ModelProvider for Anthropic {
     /// Only up to a limit MakingRest knows, since the API refuses more. A reply that long
     /// needs streaming.
     fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
-        if self.limit_configured || !self.stream {
+        // An automatic bound stays where it was put.
+        let bounded = self.automatic().max_output_tokens.is_some();
+        if self.limit_configured || bounded || !self.stream {
             return None;
         }
         let used = reply.usage.map_or(0, |u| u.completion_tokens);
@@ -288,31 +347,57 @@ impl ModelProvider for Anthropic {
         self.think_less
     }
 
+    fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+        self.automatic = controls;
+        self.automatic()
+    }
+
     fn complete_live(
         &mut self,
         request: &ModelRequest,
         live: &mut dyn FnMut(LiveDelta),
     ) -> Result<ModelResponse, ModelError> {
-        let mut body = self.request_body(request);
-        if self.stream {
-            body["stream"] = json!(true);
-        }
-        let reply = match self.send(&body, live) {
-            Err(error) if body.get("tool_choice").is_some() && tool_choice_refused(&error) => {
-                self.require_tool = false;
-                if let Some(map) = body.as_object_mut() {
-                    map.remove("tool_choice");
-                }
-                self.send(&body, live)?
+        let mut without_tool_choice = false;
+        let mut without_thinking = false;
+        // Every arm that goes again turns off what it matched on, so each runs once.
+        let reply = loop {
+            let mut body = self.request_body(request);
+            if self.stream {
+                body["stream"] = json!(true);
             }
-            Err(error) if thinking_mismatch(&error) => {
+            if without_tool_choice && let Some(map) = body.as_object_mut() {
+                map.remove("tool_choice");
+            }
+            if without_thinking {
+                strip_thinking(&mut body);
+            }
+            match self.send(&body, live) {
+                Err(error) if body.get("tool_choice").is_some() && tool_choice_refused(&error) => {
+                    self.require_tool = false;
+                    without_tool_choice = true;
+                }
                 // The reasoning sent back no longer matches the conversation, because an
                 // earlier message changed or another model wrote it. The API takes the
                 // history without it, so try once more that way.
-                strip_thinking(&mut body);
-                self.send(&body, live)?
+                Err(error) if !without_thinking && thinking_mismatch(&error) => {
+                    without_thinking = true;
+                }
+                // The server does not take the automatic effort or limit. Go on with what
+                // is sent without them.
+                Err(error)
+                    if self.automatic().low_reasoning
+                        && (refused(&error, "effort") || refused(&error, "output_config")) =>
+                {
+                    self.automatic_effort_refused = true;
+                }
+                Err(error)
+                    if self.automatic().max_output_tokens.is_some()
+                        && claude_limit_refused(&error) =>
+                {
+                    self.automatic_bound_refused = true;
+                }
+                other => break other?,
             }
-            other => other?,
         };
         parse_response(&reply).map_err(|e| match e {
             ModelError::Rejected(m) => ModelError::Rejected(self.http.scrub(&m)),
@@ -1011,5 +1096,235 @@ mod tests {
             ),
         );
         assert_eq!(p.url, "https://api.anthropic.com/v1/messages");
+    }
+
+    const AUTOMATIC: AutomaticOutput = AutomaticOutput {
+        max_output_tokens: Some(16_000),
+        low_reasoning: true,
+    };
+
+    fn claude(model: &str, base: &str, change: impl FnOnce(&mut ProviderSettings)) -> Anthropic {
+        let mut s =
+            ProviderSettings::new("anthropic", ProviderKind::Anthropic, base).with_key("ant-key");
+        s.capabilities.reasoning = true;
+        s.capabilities.max_output_tokens = 32_000;
+        change(&mut s);
+        Anthropic::new(model, s)
+    }
+
+    fn refusal(message: &str) -> (u16, String) {
+        (
+            400,
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+                .to_string(),
+        )
+    }
+
+    fn finished(stop: &str) -> (u16, String) {
+        (
+            200,
+            json!({"type": "message", "content": [{"type": "text", "text": "done"}], "stop_reason": stop,
+                "usage": {"input_tokens": 5, "output_tokens": 16_000}})
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn automatic_controls_are_sent_and_leave_nothing_behind() {
+        let (base, seen) = serve(vec![finished("end_turn")]);
+        let mut p = claude("claude-opus-5-6", &base, |_| {});
+        let before = p.request_body(&request()).to_string();
+        assert_eq!(p.automatic_output(AUTOMATIC), AUTOMATIC);
+        p.complete(&request()).unwrap();
+        let body = seen.recv().unwrap().body;
+        assert_eq!(body["max_tokens"], 16_000);
+        assert_eq!(body["output_config"], json!({ "effort": "low" }));
+        assert_eq!(body["thinking"]["type"], "adaptive");
+
+        p.automatic_output(AutomaticOutput::default());
+        assert_eq!(p.request_body(&request()).to_string(), before);
+    }
+
+    #[test]
+    fn low_effort_goes_only_to_models_that_take_it() {
+        for (model, takes) in [
+            ("claude-opus-5-6", true),
+            ("claude-opus-4-5", true),
+            ("claude-sonnet-4-5", false),
+            ("claude-test", false),
+        ] {
+            let mut p = claude(model, "http://unused", |_| {});
+            let applied = p.automatic_output(AUTOMATIC);
+            assert_eq!(applied.low_reasoning, takes, "{model}");
+            assert_eq!(applied.max_output_tokens, Some(16_000), "{model}");
+            let body = p.request_body(&request());
+            assert_eq!(body.get("output_config").is_some(), takes, "{model}");
+            assert_eq!(body["max_tokens"], 16_000, "{model}");
+        }
+        let mut p = claude("claude-opus-4-5", "http://unused", |_| {});
+        let limit = p.output_limit;
+        assert!(limit.is_some());
+        let applied = p.automatic_output(AutomaticOutput {
+            max_output_tokens: Some(1_000_000),
+            ..AUTOMATIC
+        });
+        assert_eq!(applied.max_output_tokens, limit, "the model's own limit");
+    }
+
+    #[test]
+    fn configured_settings_win_over_automatic_ones_field_by_field() {
+        type Configure = fn(&mut ProviderSettings);
+        // What the config sets, then the limit and the effort sent.
+        let cases: [(&str, Configure, u32, Value); 6] = [
+            (
+                "limit",
+                |s| s.max_output_tokens = Some(50_000),
+                50_000,
+                json!("low"),
+            ),
+            (
+                "effort",
+                |s| s.effort = Some(Effort::High),
+                16_000,
+                json!("high"),
+            ),
+            (
+                "extra limit",
+                |s| {
+                    s.extra_body.insert("max_tokens".into(), json!(3_000));
+                },
+                3_000,
+                json!("low"),
+            ),
+            (
+                "extra effort",
+                |s| {
+                    s.extra_body
+                        .insert("output_config".into(), json!({ "effort": "max" }));
+                },
+                16_000,
+                json!("max"),
+            ),
+            (
+                "other output settings",
+                |s| {
+                    s.extra_body
+                        .insert("output_config".into(), json!({ "format": 1 }));
+                },
+                16_000,
+                json!("low"),
+            ),
+            (
+                "extra thinking",
+                |s| {
+                    s.extra_body
+                        .insert("thinking".into(), json!({ "type": "disabled" }));
+                },
+                16_000,
+                Value::Null,
+            ),
+        ];
+        for (name, configure, limit, effort) in cases {
+            let mut p = claude("claude-opus-5-6", "http://unused", configure);
+            let applied = p.automatic_output(AUTOMATIC);
+            let body = p.request_body(&request());
+            assert_eq!(body["max_tokens"], limit, "{name}");
+            assert_eq!(body["output_config"]["effort"], effort, "{name}");
+            assert_eq!(
+                applied.max_output_tokens.is_some(),
+                limit == 16_000,
+                "{name}"
+            );
+            assert_eq!(applied.low_reasoning, effort == "low", "{name}");
+            if name == "other output settings" {
+                assert_eq!(body["output_config"]["format"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_configured_thinking_budget_counts_inside_the_automatic_limit() {
+        for (budget, total) in [(2_048, 16_000), (20_000, 24_096)] {
+            let mut p = claude("claude-sonnet-4-5", "http://unused", |s| {
+                s.thinking_budget = Some(budget);
+            });
+            let applied = p.automatic_output(AUTOMATIC);
+            assert_eq!(applied.max_output_tokens, Some(total));
+            let body = p.request_body(&request());
+            assert_eq!(body["max_tokens"], total);
+            assert_eq!(body["thinking"]["budget_tokens"], budget);
+        }
+    }
+
+    #[test]
+    fn refused_automatic_fields_are_dropped_one_by_one_and_not_sent_again() {
+        let (base, seen) = serve(vec![
+            refusal("output_config.effort: Extra inputs are not permitted"),
+            refusal("max_tokens: 16000 > 8192, which is the maximum allowed"),
+            finished("end_turn"),
+            finished("end_turn"),
+        ]);
+        let mut p = claude("claude-opus-5-6", &base, |s| {
+            s.capabilities.max_output_tokens = 8_192;
+        });
+        p.automatic_output(AUTOMATIC);
+        p.complete(&request()).unwrap();
+        assert_eq!(p.automatic_output(AUTOMATIC), AutomaticOutput::default());
+        p.complete(&request()).unwrap();
+        let sent: Vec<(Value, Value)> = (0..4)
+            .map(|_| {
+                let body = seen.recv().unwrap().body;
+                (
+                    body["max_tokens"].clone(),
+                    body["output_config"]["effort"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (json!(16_000), json!("low")),
+                (json!(16_000), Value::Null),
+                (json!(8_192), Value::Null),
+                (json!(8_192), Value::Null),
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_that_no_automatic_field_caused_are_not_retried() {
+        for message in [
+            "input length and `max_tokens` exceed context limit: 199000 + 16000 > 200000",
+            "messages: at least one message is required",
+        ] {
+            let (base, seen) = serve(vec![refusal(message)]);
+            let mut p = claude("claude-opus-5-6", &base, |_| {});
+            p.automatic_output(AUTOMATIC);
+            assert!(p.complete(&request()).is_err());
+            seen.recv().unwrap();
+            assert!(seen.try_recv().is_err());
+            assert_eq!(p.automatic_output(AUTOMATIC), AUTOMATIC, "{message}");
+        }
+        // Without automatic controls a refused configured effort is the caller's to see.
+        let (base, seen) = serve(vec![refusal("effort is not supported")]);
+        let mut p = claude("claude-opus-5-6", &base, |s| s.effort = Some(Effort::High));
+        assert!(p.complete(&request()).is_err());
+        seen.recv().unwrap();
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_reply_cut_off_at_the_automatic_limit_is_seen_and_the_limit_stays() {
+        let (base, _seen) = serve(vec![finished("max_tokens")]);
+        let mut p = claude("claude-opus-5-6", &base, |_| {});
+        p.automatic_output(AUTOMATIC);
+        let reply = p.complete(&request()).unwrap();
+        assert!(reply.truncated());
+        p.stream = true;
+        assert_eq!(p.raise_output_limit(&reply), None);
+        assert_eq!(p.request_body(&request())["max_tokens"], 16_000);
+        // Once the bound is off, the limit can be raised as before.
+        p.automatic_output(AutomaticOutput::default());
+        assert!(p.raise_output_limit(&reply).is_some());
     }
 }

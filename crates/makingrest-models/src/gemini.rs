@@ -13,14 +13,14 @@
 //! * Replies stream from `streamGenerateContent` as server sent events when `stream` is
 //!   on. Each event carries the next parts; text parts are joined back together.
 
-use crate::capabilities::{output_limit, raised_output_limit};
+use crate::capabilities::{automatic_bound, output_limit, raised_output_limit};
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::media::{mime_from_url, parse_data_url};
 use crate::registry::ProviderSettings;
 use crate::{
-    Capabilities, ContentPart, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, thinking_mismatch,
-    tool_choice_refused,
+    AutomaticOutput, Capabilities, ContentPart, LiveDelta, Message, ModelError, ModelProvider,
+    ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, refused,
+    thinking_mismatch, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -60,6 +60,45 @@ const SCHEMA_KEYS: &[&str] = &[
 /// A thinking budget every Gemini model that thinks accepts.
 const LITTLE_THINKING: u32 = 1024;
 
+/// How a model is asked for low effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LowThinking {
+    /// Gemini 3 and later: `thinkingLevel`.
+    Level,
+    /// Gemini 2.5, which refuses a level: a small `thinkingBudget`.
+    Budget,
+}
+
+/// How `model` takes low effort, or `None` for one that is not known to think unless it is
+/// asked to. A budget would turn thinking on for Flash-Lite 2.5, and image and speech
+/// models do not all take a level.
+fn low_thinking(model: &str) -> Option<LowThinking> {
+    let m = model.to_ascii_lowercase();
+    let starts = |names: &[&str]| names.iter().any(|name| m.starts_with(name));
+    if ["image", "tts", "audio", "live"]
+        .iter()
+        .any(|other| m.contains(other))
+    {
+        None
+    } else if starts(&["gemini-3", "gemini-4", "gemini-helium"]) {
+        Some(LowThinking::Level)
+    } else if starts(&["gemini-2.5-pro", "gemini-2.5-flash"]) && !m.contains("lite") {
+        Some(LowThinking::Budget)
+    } else {
+        None
+    }
+}
+
+/// The names `generationConfig` and its fields have. The API takes both spellings.
+const GENERATION: [&str; 2] = ["generationConfig", "generation_config"];
+const OUTPUT_LIMIT: [&str; 2] = ["maxOutputTokens", "max_output_tokens"];
+const THINKING: [&str; 2] = ["thinkingConfig", "thinking_config"];
+const THINKING_BUDGET: [&str; 2] = ["thinkingBudget", "thinking_budget"];
+
+fn either<'a>(value: &'a Value, names: [&str; 2]) -> Option<&'a Value> {
+    names.iter().find_map(|name| value.get(name))
+}
+
 #[derive(Debug)]
 pub struct Gemini {
     label: String,
@@ -76,6 +115,14 @@ pub struct Gemini {
     raised: Option<u32>,
     /// Ask for little thinking in place of the configured budget.
     think_less: bool,
+    /// Whether the config sets an effort, which this API has no field for.
+    effort_configured: bool,
+    low_thinking: Option<LowThinking>,
+    /// The limits the harness asked for, before the config has its say.
+    automatic: AutomaticOutput,
+    /// The server refused the automatic reply limit, or the automatic low effort.
+    automatic_bound_refused: bool,
+    automatic_effort_refused: bool,
     capabilities: Capabilities,
     /// Send `toolConfig` with mode `ANY` when tools are on offer.
     require_tool: bool,
@@ -111,11 +158,53 @@ impl Gemini {
             output_limit: output_limit(&settings.provider, &path_model),
             raised: None,
             think_less: false,
+            effort_configured: settings.effort.is_some(),
+            low_thinking: low_thinking(&path_model),
+            automatic: AutomaticOutput::default(),
+            automatic_bound_refused: false,
+            automatic_effort_refused: false,
             capabilities: settings.capabilities,
             require_tool: false,
             needs_signatures: !["gemini-1", "gemini-2"]
                 .iter()
                 .any(|old| path_model.starts_with(old)),
+        }
+    }
+
+    /// The config file's own `generationConfig`, which replaces the one built here, and the
+    /// name it has there.
+    fn own_generation(&self) -> Option<(&'static str, &Value)> {
+        GENERATION
+            .into_iter()
+            .find_map(|name| Some((name, self.extra_body.get(name)?)))
+    }
+
+    /// The automatic limits that go into the next request. The config wins over each.
+    fn automatic(&self) -> AutomaticOutput {
+        let own = self.own_generation().map(|(_, own)| own);
+        let own_has =
+            |names| own.is_some_and(|own| !own.is_object() || either(own, names).is_some());
+        let budget = match own {
+            Some(own) => either(own, THINKING)
+                .and_then(|thinking| either(thinking, THINKING_BUDGET))
+                .and_then(Value::as_u64)
+                .and_then(|budget| u32::try_from(budget).ok()),
+            None => self.thinking_budget,
+        };
+        let limit_configured = self.max_output_tokens.is_some() || own_has(OUTPUT_LIMIT);
+        let effort_configured =
+            self.effort_configured || self.thinking_budget.is_some() || own_has(THINKING);
+        AutomaticOutput {
+            max_output_tokens: self
+                .automatic
+                .max_output_tokens
+                .filter(|_| !limit_configured && !self.automatic_bound_refused)
+                .map(|bound| automatic_bound(bound, budget, self.output_limit)),
+            low_reasoning: self.automatic.low_reasoning
+                && self.low_thinking.is_some()
+                && self.capabilities.reasoning
+                && !effort_configured
+                && !self.automatic_effort_refused,
         }
     }
 
@@ -181,7 +270,12 @@ impl Gemini {
             }
         }
         let mut generation = Map::new();
-        if let Some(limit) = self.max_output_tokens.or(self.raised) {
+        let automatic = self.automatic();
+        // An automatic limit goes in below.
+        let raised = self
+            .raised
+            .filter(|_| automatic.max_output_tokens.is_none());
+        if let Some(limit) = self.max_output_tokens.or(raised) {
             generation.insert("maxOutputTokens".into(), json!(limit));
         }
         if let Some(mut budget) = self.thinking_budget {
@@ -197,6 +291,19 @@ impl Gemini {
             body["generationConfig"] = Value::Object(generation);
         }
         merge_extra(&mut body, &self.extra_body);
+        // After the config file's fields, to go next to the ones it has.
+        let name = self
+            .own_generation()
+            .map_or(GENERATION[0], |(name, _)| name);
+        if let Some(limit) = automatic.max_output_tokens {
+            body[name][OUTPUT_LIMIT[0]] = json!(limit);
+        }
+        if automatic.low_reasoning {
+            body[name][THINKING[0]] = match self.low_thinking {
+                Some(LowThinking::Budget) => json!({ "thinkingBudget": LITTLE_THINKING }),
+                _ => json!({ "thinkingLevel": "LOW" }),
+            };
+        }
         body
     }
 }
@@ -293,8 +400,12 @@ impl ModelProvider for Gemini {
 
     /// Only up to a limit MakingRest knows, since the API refuses more.
     fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
-        // `generationConfig` from the config file replaces the one built here.
-        if self.max_output_tokens.is_some() || self.extra_body.contains_key("generationConfig") {
+        // An automatic bound stays where it was put, and `generationConfig` from the config
+        // file replaces the one built here.
+        if self.automatic().max_output_tokens.is_some()
+            || self.max_output_tokens.is_some()
+            || self.extra_body.contains_key("generationConfig")
+        {
             return None;
         }
         let used = reply.usage.map_or(0, |u| u.completion_tokens);
@@ -310,6 +421,11 @@ impl ModelProvider for Gemini {
         self.think_less
     }
 
+    fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+        self.automatic = controls;
+        self.automatic()
+    }
+
     fn complete_live(
         &mut self,
         request: &ModelRequest,
@@ -322,6 +438,20 @@ impl ModelProvider for Gemini {
             && tool_choice_refused(error)
         {
             self.require_tool = false;
+            body = self.request_body(request);
+            answer = self.send(&body, live);
+        }
+        // The model does not take the automatic effort or limit. Go on with what is sent
+        // without them. Each is turned off here, so this ends.
+        while let Err(error) = &answer {
+            let automatic = self.automatic();
+            if automatic.low_reasoning && refused(error, "thinking") && !thinking_mismatch(error) {
+                self.automatic_effort_refused = true;
+            } else if automatic.max_output_tokens.is_some() && limit_refused(error) {
+                self.automatic_bound_refused = true;
+            } else {
+                break;
+            }
             body = self.request_body(request);
             answer = self.send(&body, live);
         }
@@ -362,6 +492,13 @@ impl Gemini {
         };
         parse_response(&reply)
     }
+}
+
+/// Whether `error` is about the reply limit asked for.
+fn limit_refused(error: &ModelError) -> bool {
+    ["maxoutputtokens", "max_output_tokens", "max output tokens"]
+        .iter()
+        .any(|word| refused(error, word))
 }
 
 /// Removes the thoughts and signatures from every earlier reply, which keeps its text and
@@ -1064,5 +1201,184 @@ mod tests {
         assert_eq!(shown[0], LiveDelta::Thinking("Think".into()));
         assert_eq!(shown[3], LiveDelta::Text("there.".into()));
         assert_eq!(shown[4], LiveDelta::ToolStart("finish".into()));
+    }
+
+    const AUTOMATIC: AutomaticOutput = AutomaticOutput {
+        max_output_tokens: Some(16_000),
+        low_reasoning: true,
+    };
+
+    fn thinker(model: &str, base: &str, change: impl FnOnce(&mut ProviderSettings)) -> Gemini {
+        let mut s = ProviderSettings::new("gemini", ProviderKind::Gemini, format!("{base}/v1beta"))
+            .with_key("g-key");
+        s.capabilities.reasoning = true;
+        change(&mut s);
+        Gemini::new(model, s)
+    }
+
+    fn go() -> ModelRequest {
+        ModelRequest {
+            messages: vec![Message::user("go")],
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn automatic_controls_are_sent_the_way_each_model_takes_them() {
+        let level = json!({ "thinkingLevel": "LOW" });
+        let budget = json!({ "thinkingBudget": LITTLE_THINKING });
+        for (model, thinking) in [
+            ("gemini-3-pro", level.clone()),
+            ("gemini-4-neon", level),
+            ("gemini-2.5-pro", budget.clone()),
+            ("gemini-2.5-flash", budget),
+            ("gemini-2.5-flash-lite", Value::Null),
+            ("gemini-3-pro-image", Value::Null),
+            ("gemini-test", Value::Null),
+        ] {
+            let (base, seen) = serve(vec![(200, done())]);
+            let mut p = thinker(model, &base, |_| {});
+            let before = p.request_body(&go()).to_string();
+            let applied = p.automatic_output(AUTOMATIC);
+            p.complete(&go()).unwrap();
+            let generation = &seen.recv().unwrap().body["generationConfig"];
+            assert_eq!(generation["maxOutputTokens"], 16_000, "{model}");
+            assert_eq!(generation["thinkingConfig"], thinking, "{model}");
+            assert_eq!(applied.max_output_tokens, Some(16_000), "{model}");
+            assert_eq!(applied.low_reasoning, !thinking.is_null(), "{model}");
+            p.automatic_output(AutomaticOutput::default());
+            assert_eq!(p.request_body(&go()).to_string(), before, "{model}");
+        }
+        let mut p = thinker("gemini-2.5-pro", "http://unused", |_| {});
+        let applied = p.automatic_output(AutomaticOutput {
+            max_output_tokens: Some(1_000_000),
+            ..AUTOMATIC
+        });
+        assert_eq!(applied.max_output_tokens, Some(65_536), "the model's own");
+    }
+
+    #[test]
+    fn configured_settings_win_over_automatic_ones_field_by_field() {
+        type Configure = fn(&mut ProviderSettings);
+        let low = json!({ "thinkingLevel": "LOW" });
+        // What the config sets, then the whole `generationConfig` sent.
+        let cases: [(&str, Configure, Value); 6] = [
+            (
+                "limit",
+                |s| s.max_output_tokens = Some(50_000),
+                json!({ "maxOutputTokens": 50_000, "thinkingConfig": low }),
+            ),
+            (
+                "small budget",
+                |s| s.thinking_budget = Some(2_000),
+                json!({ "maxOutputTokens": 16_000, "thinkingConfig": { "thinkingBudget": 2_000, "includeThoughts": true } }),
+            ),
+            (
+                "large budget",
+                |s| s.thinking_budget = Some(20_000),
+                json!({ "maxOutputTokens": 24_096, "thinkingConfig": { "thinkingBudget": 20_000, "includeThoughts": true } }),
+            ),
+            (
+                "extra limit",
+                |s| {
+                    s.extra_body.insert(
+                        "generationConfig".into(),
+                        json!({ "maxOutputTokens": 3_000 }),
+                    );
+                },
+                json!({ "maxOutputTokens": 3_000, "thinkingConfig": low }),
+            ),
+            (
+                "extra thinking",
+                |s| {
+                    s.extra_body.insert(
+                        "generationConfig".into(),
+                        json!({ "thinkingConfig": { "thinkingLevel": "HIGH" } }),
+                    );
+                },
+                json!({ "maxOutputTokens": 16_000, "thinkingConfig": { "thinkingLevel": "HIGH" } }),
+            ),
+            (
+                "other extra",
+                |s| {
+                    s.extra_body
+                        .insert("generationConfig".into(), json!({ "temperature": 0.5 }));
+                },
+                json!({ "temperature": 0.5, "maxOutputTokens": 16_000, "thinkingConfig": low }),
+            ),
+        ];
+        for (name, configure, expected) in cases {
+            let mut p = thinker("gemini-3-pro", "http://unused", configure);
+            let applied = p.automatic_output(AUTOMATIC);
+            let sent = &p.request_body(&go())["generationConfig"];
+            assert_eq!(sent, &expected, "{name}");
+            assert_eq!(
+                applied.max_output_tokens.is_some(),
+                !name.ends_with("limit"),
+                "{name}"
+            );
+            assert_eq!(applied.low_reasoning, expected["thinkingConfig"] == low);
+        }
+        // The other spelling the API takes counts as well.
+        let mut p = thinker("gemini-3-pro", "http://unused", |s| {
+            s.extra_body.insert(
+                "generation_config".into(),
+                json!({ "max_output_tokens": 3_000, "thinking_config": {} }),
+            );
+        });
+        assert_eq!(p.automatic_output(AUTOMATIC), AutomaticOutput::default());
+        assert!(p.request_body(&go()).get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn refused_automatic_fields_are_dropped_one_by_one_and_not_sent_again() {
+        let (base, seen) = serve(vec![
+            (
+                400,
+                refusal("Thinking level is not supported for this model."),
+            ),
+            (400, refusal("Invalid value for maxOutputTokens")),
+            (200, done()),
+            (200, done()),
+        ]);
+        let mut p = thinker("gemini-3-pro", &base, |_| {});
+        p.automatic_output(AUTOMATIC);
+        p.complete(&go()).unwrap();
+        assert_eq!(p.automatic_output(AUTOMATIC), AutomaticOutput::default());
+        p.complete(&go()).unwrap();
+        let sent: Vec<Value> = (0..4)
+            .map(|_| seen.recv().unwrap().body["generationConfig"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({ "maxOutputTokens": 16_000, "thinkingConfig": { "thinkingLevel": "LOW" } }),
+                json!({ "maxOutputTokens": 16_000 }),
+                Value::Null,
+                Value::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_off_at_the_automatic_limit_is_seen_and_the_limit_stays() {
+        for reason in ["MAX_TOKENS", "CONTINUATION"] {
+            let body = json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "half"}]}, "finishReason": reason}],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 16_000}
+            });
+            let (base, _seen) = serve(vec![(200, body.to_string())]);
+            let mut p = thinker("gemini-3-pro", &base, |_| {});
+            p.automatic_output(AUTOMATIC);
+            let reply = p.complete(&go()).unwrap();
+            assert!(reply.truncated(), "{reason}");
+            assert_eq!(p.raise_output_limit(&reply), None);
+            assert_eq!(
+                p.request_body(&go())["generationConfig"]["maxOutputTokens"],
+                16_000
+            );
+            p.automatic_output(AutomaticOutput::default());
+            assert_eq!(p.raise_output_limit(&reply), Some(65_536));
+        }
     }
 }

@@ -265,8 +265,9 @@ impl ModelResponse {
                 .as_deref()
                 .map(str::to_ascii_lowercase)
                 .as_deref(),
-            // Anthropic, OpenAI style, and Gemini spell it differently.
-            Some("max_tokens" | "length" | "model_length")
+            // Anthropic, OpenAI style, and Gemini spell it differently. Gemini says
+            // `CONTINUATION` when one request may not write more and the reply goes on.
+            Some("max_tokens" | "length" | "model_length" | "continuation")
         )
     }
 
@@ -358,6 +359,25 @@ impl ModelError {
             _ => None,
         }
     }
+}
+
+/// Whether `error` is a server refusing a request field named `word`.
+pub(crate) fn refused(error: &ModelError, word: &str) -> bool {
+    match error {
+        ModelError::Http {
+            status: 400 | 422,
+            body,
+            ..
+        } => body.to_ascii_lowercase().contains(word),
+        ModelError::Rejected(message) => message.to_ascii_lowercase().contains(word),
+        _ => false,
+    }
+}
+
+/// Whether Claude refused the reply limit itself. An error about a conversation that no
+/// longer fits names `max_tokens` too, and another limit does not help that.
+pub(crate) fn claude_limit_refused(error: &ModelError) -> bool {
+    refused(error, "max_tokens") && !refused(error, "context") && !refused(error, "input length")
 }
 
 /// The server refused the request because of the tool choice setting, so it should go

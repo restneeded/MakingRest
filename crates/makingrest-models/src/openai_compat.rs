@@ -16,7 +16,7 @@ use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
     AutomaticOutput, Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError,
     ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
-    thinking_mismatch, tool_choice_refused,
+    refused, thinking_mismatch, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -340,19 +340,6 @@ impl OpenAiCompatible {
             self.http.post_json(&self.url, body)?
         };
         parse_response(&reply)
-    }
-}
-
-/// Whether `error` is a server refusing a request field named `word`.
-fn refused(error: &ModelError, word: &str) -> bool {
-    match error {
-        ModelError::Http {
-            status: 400 | 422,
-            body,
-            ..
-        } => body.to_ascii_lowercase().contains(word),
-        ModelError::Rejected(message) => message.to_ascii_lowercase().contains(word),
-        _ => false,
     }
 }
 

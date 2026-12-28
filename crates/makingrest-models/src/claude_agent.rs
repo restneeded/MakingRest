@@ -10,13 +10,20 @@
 //! When the history no longer extends what the process was sent, as after compaction, or
 //! the process is gone, a new one is started and given the whole history. Nothing is kept
 //! in Claude Code's own session list.
+//!
+//! The reply limit and the effort are given to a process when it starts, so a request with
+//! other automatic limits than the one before gets a new process too. Claude Code goes on
+//! by itself after a reply that was cut off. Under an automatic limit that would undo the
+//! limit unseen, so the process is ended there and the caller gets the cut off reply.
 
+use crate::capabilities::{Claude, automatic_bound};
 use crate::claude_cli::{self, Process};
 use crate::media;
 use crate::registry::ProviderSettings;
 use crate::{
-    Capabilities, ContentPart, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, ToolSpec, Usage,
+    AutomaticOutput, Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError,
+    ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall,
+    ToolSpec, Usage, claude_limit_refused, refused,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -61,6 +68,16 @@ Messages reach you as JSON objects, one per line. Their `role` says who wrote th
 
 const HISTORY_PROTOCOL: &str = "The conversation is given as JSON objects, one per line, and `role` says who wrote each. Answer the last message in plain text, not as a JSON object, unless it asks for JSON.";
 
+/// Claude Code's own variables for the reply limit and the thinking. One the person has set
+/// wins over the automatic limits.
+const LIMIT_ENV: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
+const EFFORT_ENV: &str = "CLAUDE_CODE_EFFORT_LEVEL";
+const THINKING_ENV: &str = "MAX_THINKING_TOKENS";
+
+/// The thinking budget that goes with low effort. Only models before Claude 4.6 look at
+/// it. Claude Code would let them think for the whole reply.
+const LITTLE_THINKING: u32 = 1024;
+
 const CALL_A_TOOL: &str = "This reply must include at least one tool call.";
 
 pub struct ClaudeAgent {
@@ -72,6 +89,14 @@ pub struct ClaudeAgent {
     program: Option<PathBuf>,
     session: Option<Session>,
     require_tools: bool,
+    /// The limits the harness asked for, before the config has its say.
+    automatic: AutomaticOutput,
+    /// Whether the person's environment sets the reply limit, or the thinking.
+    limit_inherited: bool,
+    effort_inherited: bool,
+    /// Claude Code or the API refused the automatic reply limit, or the automatic effort.
+    automatic_bound_refused: bool,
+    automatic_effort_refused: bool,
     /// Makes the ids of tool calls differ between runs that share a history.
     id_prefix: String,
     calls: u64,
@@ -82,6 +107,7 @@ impl ClaudeAgent {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
+        let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
         Self {
             name: format!("{}:{model}", settings.provider),
             model,
@@ -89,6 +115,11 @@ impl ClaudeAgent {
             program: None,
             session: None,
             require_tools: false,
+            automatic: AutomaticOutput::default(),
+            limit_inherited: set(LIMIT_ENV),
+            effort_inherited: set(EFFORT_ENV) || set(THINKING_ENV),
+            automatic_bound_refused: false,
+            automatic_effort_refused: false,
             id_prefix: format!("call_{now:x}"),
             calls: 0,
         }
@@ -100,9 +131,55 @@ impl ClaudeAgent {
         self
     }
 
+    /// Says whether the environment sets the reply limit and the thinking, in place of
+    /// looking. For tests.
+    #[doc(hidden)]
+    pub fn with_inherited(mut self, limit: bool, effort: bool) -> Self {
+        self.limit_inherited = limit;
+        self.effort_inherited = effort;
+        self
+    }
+
+    /// The automatic limits for the next request. The config and the person's environment
+    /// win over each.
+    fn automatic(&self) -> AutomaticOutput {
+        let limit_configured = self.settings.max_output_tokens.is_some() || self.limit_inherited;
+        let effort_configured = self.settings.effort.is_some()
+            || self.settings.thinking_budget.is_some()
+            || self.effort_inherited;
+        AutomaticOutput {
+            max_output_tokens: self
+                .automatic
+                .max_output_tokens
+                .filter(|_| !limit_configured && !self.automatic_bound_refused)
+                .map(|bound| {
+                    automatic_bound(bound, None, Claude::parse(&self.model).output_limit())
+                }),
+            low_reasoning: self.automatic.low_reasoning
+                && self.settings.capabilities.reasoning
+                && !effort_configured
+                && !self.automatic_effort_refused,
+        }
+    }
+
+    /// Whether `error` came from an automatic limit, which is then not used again.
+    fn drop_refused(&mut self, error: &ModelError, no_effort: bool) -> bool {
+        let automatic = self.automatic();
+        if automatic.low_reasoning && (no_effort || refused(error, "effort")) {
+            self.automatic_effort_refused = true;
+            return true;
+        }
+        if automatic.max_output_tokens.is_some() && claude_limit_refused(error) {
+            self.automatic_bound_refused = true;
+            return true;
+        }
+        false
+    }
+
     /// The conversation to go on with, and how many of the request's messages it has had.
     fn session_for(&mut self, request: &ModelRequest) -> Result<(Session, usize), ModelError> {
-        let key = opening(request);
+        let automatic = self.automatic();
+        let key = (opening(request), automatic);
         let hashes: Vec<u64> = request.messages.iter().map(fingerprint).collect();
         // A request without tools is a question on the side, such as a summary. It gets a
         // process of its own, and the run's stays as it is.
@@ -120,7 +197,8 @@ impl ClaudeAgent {
             Some(program) => program.clone(),
             None => claude_cli::find().ok_or_else(|| ModelError::Config(NOT_INSTALLED.into()))?,
         };
-        let mut session = Session::start(&program, &self.model, &self.settings, request)?;
+        let mut session =
+            Session::start(&program, &self.model, &self.settings, automatic, request)?;
         session.key = key;
         session.seen = hashes;
         Ok((session, 0))
@@ -137,11 +215,17 @@ impl ClaudeAgent {
             return Err(ModelError::Stopped);
         }
         let tools = !request.tools.is_empty();
-        let (mut session, had) = self.session_for(request)?;
-        let content = turn(request, had, tools && self.require_tools);
         // On any error `session` is dropped, which ends the process. The next call starts
         // a new one from the whole history.
-        let mut reply = session.exchange(content, tools, self.settings.timeout, live, stop)?;
+        let (mut session, mut reply) = loop {
+            let (mut session, had) = self.session_for(request)?;
+            let content = turn(request, had, tools && self.require_tools);
+            match session.exchange(content, tools, self.settings.timeout, live, stop) {
+                Ok(reply) => break (session, reply),
+                Err(error) if self.drop_refused(&error, session.no_effort) => {}
+                Err(error) => return Err(error),
+            }
+        };
         let (text, calls) = if !tools || reply.cut_off() {
             let text = if tools {
                 reply.partial.clone()
@@ -176,6 +260,14 @@ impl ClaudeAgent {
                 }
             }
         };
+        // The process was ended in the middle of this reply. The calls it had begun are
+        // given too, incomplete as they are, so the caller can ask for them again.
+        let ended = session.bounded() && reply.cut_off();
+        let calls = if ended {
+            std::mem::take(&mut reply.calls)
+        } else {
+            calls
+        };
         let calls: Vec<ToolCall> = calls
             .into_iter()
             .map(|(name, arguments)| {
@@ -187,7 +279,7 @@ impl ClaudeAgent {
                 }
             })
             .collect();
-        let finish_reason = if calls.is_empty() {
+        let finish_reason = if calls.is_empty() || ended {
             reply.stop_reason.clone()
         } else {
             Some("tool_use".to_string())
@@ -200,7 +292,7 @@ impl ClaudeAgent {
         });
         let message = Message::assistant((!text.is_empty()).then_some(text), calls);
         let refused = reply.refused();
-        if tools && !refused {
+        if tools && !refused && !ended {
             session.seen.push(fingerprint(&message));
             self.session = Some(session);
         }
@@ -223,6 +315,11 @@ impl ModelProvider for ClaudeAgent {
 
     fn require_tool_calls(&mut self, on: bool) {
         self.require_tools = on;
+    }
+
+    fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+        self.automatic = controls;
+        self.automatic()
     }
 
     fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
@@ -497,7 +594,10 @@ struct Session {
     input: Sender<Vec<u8>>,
     lines: Receiver<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
-    key: u64,
+    /// What it was started with: the opening and the automatic limits.
+    key: (u64, AutomaticOutput),
+    /// It is too old to know `--effort`.
+    no_effort: bool,
     /// The messages the process has had, its own replies included.
     seen: Vec<u64>,
     /// Claude Code reports the cost of the whole conversation so far.
@@ -509,6 +609,7 @@ impl Session {
         program: &std::path::Path,
         model: &str,
         settings: &ProviderSettings,
+        automatic: AutomaticOutput,
         request: &ModelRequest,
     ) -> Result<Self, ModelError> {
         let trouble = |what: &str, e: std::io::Error| {
@@ -541,9 +642,13 @@ impl Session {
             .stderr(Stdio::piped());
         if let Some(effort) = settings.effort {
             command.args(["--effort", effort.as_str()]);
+        } else if automatic.low_reasoning {
+            command
+                .args(["--effort", Effort::Low.as_str()])
+                .env(THINKING_ENV, LITTLE_THINKING.to_string());
         }
-        if let Some(limit) = settings.max_output_tokens {
-            command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limit.to_string());
+        if let Some(limit) = settings.max_output_tokens.or(automatic.max_output_tokens) {
+            command.env(LIMIT_ENV, limit.to_string());
         }
         let mut process = Process::start(&mut command).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -607,10 +712,16 @@ impl Session {
             input,
             lines,
             stderr,
-            key: 0,
+            key: (0, automatic),
+            no_effort: false,
             seen: Vec::new(),
             cost: 0.0,
         })
+    }
+
+    /// Whether an automatic reply limit is on.
+    fn bounded(&self) -> bool {
+        self.key.1.max_output_tokens.is_some()
     }
 
     fn alive(&mut self) -> bool {
@@ -657,6 +768,10 @@ impl Session {
                     if let Some(result) = reply.take(&event, live)? {
                         return self.finish(reply, &result);
                     }
+                    if self.bounded() && reply.cut_off() {
+                        // Claude Code would now ask for more by itself.
+                        return Ok(reply);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) if heard.elapsed() >= timeout => {
                     return Err(ModelError::Transport(format!(
@@ -680,6 +795,7 @@ impl Session {
             String::from_utf8_lossy(&tail).into_owned()
         };
         if said.contains("unknown option") || said.contains("unknown argument") {
+            self.no_effort = said.contains("--effort");
             return ModelError::Config(TOO_OLD.into());
         }
         if signed_out(&said) {
@@ -855,6 +971,8 @@ struct Reply {
     /// The `text` field as far as it was read, for a reply that was cut off.
     partial: String,
     thinking: String,
+    /// The name and arguments of each tool call as far as they were read.
+    calls: Vec<(String, String)>,
     stop_reason: Option<String>,
     usage: Option<Usage>,
     /// The plan limit that turned the request away.
@@ -868,6 +986,7 @@ impl Reply {
             text: String::new(),
             partial: String::new(),
             thinking: String::new(),
+            calls: Vec::new(),
             stop_reason: None,
             usage: None,
             limit: None,
@@ -913,11 +1032,13 @@ impl Reply {
                     self.text.clear();
                     self.partial.clear();
                     self.thinking.clear();
+                    self.calls.clear();
                     if let Some(scan) = &mut self.scan {
                         *scan = Scan::default();
                     }
                 }
                 self.stop_reason = None;
+                self.usage = stream_usage(&event["message"]["usage"], None);
             }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
@@ -926,8 +1047,17 @@ impl Reply {
                     match &mut self.scan {
                         Some(scan) => {
                             for piece in scan.feed(text) {
-                                if let LiveDelta::Text(text) = &piece {
-                                    self.partial.push_str(text);
+                                match &piece {
+                                    LiveDelta::Text(text) => self.partial.push_str(text),
+                                    LiveDelta::ToolStart(name) => {
+                                        self.calls.push((name.clone(), String::new()));
+                                    }
+                                    LiveDelta::ToolInput(input) => {
+                                        if let Some((_, arguments)) = self.calls.last_mut() {
+                                            arguments.push_str(input);
+                                        }
+                                    }
+                                    LiveDelta::Thinking(_) => {}
                                 }
                                 live(piece);
                             }
@@ -948,10 +1078,30 @@ impl Reply {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_string());
                 }
+                self.usage = stream_usage(&event["usage"], self.usage);
             }
             _ => {}
         }
     }
+}
+
+/// The usage in a stream event, with what it leaves out taken from `before`. The result at
+/// the end of a turn has the whole of it, so this only counts when there is none.
+fn stream_usage(usage: &Value, before: Option<Usage>) -> Option<Usage> {
+    if !usage.is_object() {
+        return before;
+    }
+    let count = |name: &str| usage[name].as_u64();
+    let mut all = before.unwrap_or_default();
+    if let Some(input) = count("input_tokens") {
+        let cached = count("cache_read_input_tokens").unwrap_or(0);
+        all.prompt_tokens = input + count("cache_creation_input_tokens").unwrap_or(0) + cached;
+        all.cached_tokens = cached;
+    }
+    if let Some(output) = count("output_tokens") {
+        all.completion_tokens = output;
+    }
+    Some(all)
 }
 
 /// Makes sure Claude Code came up with nothing of its own to run. Which account it uses is

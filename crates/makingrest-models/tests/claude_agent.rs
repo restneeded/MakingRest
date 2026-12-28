@@ -3,8 +3,8 @@
 
 use makingrest_models::claude_cli::{self, ClaudeAccount, ClaudeState};
 use makingrest_models::{
-    ClaudeAgent, LiveDelta, Message, ModelError, ModelProvider, ModelRequest, ProviderKind,
-    ProviderSettings, ToolSpec,
+    AutomaticOutput, ClaudeAgent, Effort, LiveDelta, Message, ModelError, ModelProvider,
+    ModelRequest, ProviderKind, ProviderSettings, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,9 @@ impl Fake {
         let mut settings = ProviderSettings::new("claude-agent", ProviderKind::ClaudeAgent, "");
         settings.timeout = Duration::from_secs(20);
         change(&mut settings);
-        ClaudeAgent::new(model.into(), settings).with_program(&self.program)
+        ClaudeAgent::new(model.into(), settings)
+            .with_program(&self.program)
+            .with_inherited(false, false)
     }
 
     fn log(&self, key: &str) -> Vec<Value> {
@@ -555,4 +557,158 @@ fn the_status_says_what_is_missing() {
         assert_eq!((status.state, status.account), (state, account));
         assert!(!format!("{status:?}").contains("me@"));
     }
+}
+
+const AUTOMATIC: AutomaticOutput = AutomaticOutput {
+    max_output_tokens: Some(16_000),
+    low_reasoning: true,
+};
+
+/// The reply limit and the effort each process was started with.
+fn limits(fake: &Fake) -> Vec<(Option<String>, Option<String>)> {
+    fake.log("started")
+        .iter()
+        .map(|entry| {
+            let args = entry["started"].as_array().unwrap();
+            let effort = args
+                .iter()
+                .position(|a| a == "--effort")
+                .map(|at| args[at + 1].as_str().unwrap().to_string());
+            (entry["output_limit"].as_str().map(str::to_string), effort)
+        })
+        .collect()
+}
+
+fn pair(limit: &str, effort: &str) -> (Option<String>, Option<String>) {
+    let given = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    (given(limit), given(effort))
+}
+
+#[test]
+fn automatic_limits_start_a_process_of_their_own_which_is_then_reused() {
+    let fake = Fake::new(json!([
+        reply("One.", json!([])),
+        reply("Two.", json!([])),
+        reply("Three.", json!([])),
+    ]));
+    let mut agent = fake.agent_with("sonnet", |s| s.capabilities.reasoning = true);
+    let mut messages = start();
+    for (controls, text) in [
+        (AUTOMATIC, "One."),
+        (AUTOMATIC, "Two."),
+        (AutomaticOutput::default(), "Three."),
+    ] {
+        assert_eq!(agent.automatic_output(controls), controls);
+        let response = agent.complete(&request(messages.clone())).unwrap();
+        agent.automatic_output(AutomaticOutput::default());
+        assert_eq!(response.message.text(), text);
+        messages.push(response.message);
+        messages.push(Message::user("go on"));
+    }
+    assert_eq!(limits(&fake), [pair("16000", "low"), pair("", "")]);
+    assert_eq!(fake.log("started")[0]["thinking_limit"], "1024");
+    let sent = fake.sent();
+    assert_eq!(sent[1].len(), 1, "the same process gets only what is new");
+    assert!(sent[2].len() > 1, "a new one gets the whole history");
+}
+
+#[test]
+fn configured_and_inherited_settings_win_over_automatic_ones_field_by_field() {
+    type Configure = fn(&mut ProviderSettings);
+    let cases: [(Configure, (bool, bool), _); 5] = [
+        (
+            |s| s.max_output_tokens = Some(50_000),
+            (false, false),
+            pair("50000", "low"),
+        ),
+        (
+            |s| s.effort = Some(Effort::High),
+            (false, false),
+            pair("16000", "high"),
+        ),
+        (
+            |s| s.capabilities.reasoning = false,
+            (false, false),
+            pair("16000", ""),
+        ),
+        (|_| {}, (true, false), pair("", "low")),
+        (|_| {}, (false, true), pair("16000", "")),
+    ];
+    for (configure, (limit, effort), expected) in cases {
+        let fake = Fake::new(json!([reply("ok", json!([]))]));
+        let mut agent = fake
+            .agent_with("sonnet", |s| {
+                s.capabilities.reasoning = true;
+                configure(s);
+            })
+            .with_inherited(limit, effort);
+        let applied = agent.automatic_output(AUTOMATIC);
+        agent.complete(&request(start())).unwrap();
+        assert_eq!(limits(&fake), std::slice::from_ref(&expected));
+        assert_eq!(
+            applied.max_output_tokens.is_some(),
+            expected.0.as_deref() == Some("16000")
+        );
+        assert_eq!(applied.low_reasoning, expected.1.as_deref() == Some("low"));
+    }
+}
+
+#[test]
+fn a_reply_cut_off_at_an_automatic_limit_is_not_continued_unseen() {
+    let turn = json!({
+        "say": "{\"text\": \"Half\", \"tool_calls\": [{\"name\": \"read_file\", \"arguments\": {\"pa",
+        "stop_reason": "max_tokens",
+        "goes_on": "th\": \"a.txt\"}}]}",
+    });
+    let fake = Fake::new(json!([turn, reply("Shorter.", json!([]))]));
+    let mut agent = fake.agent("sonnet");
+    let applied = agent.automatic_output(AUTOMATIC);
+    assert_eq!(applied.max_output_tokens, Some(16_000));
+    let response = agent.complete(&request(start())).unwrap();
+    assert!(response.truncated());
+    assert_eq!(response.message.text(), "Half");
+    // The call it had begun shows what to ask for again. Its arguments do not parse.
+    let call = &response.message.tool_calls[0];
+    assert_eq!(call.name, "read_file");
+    assert!(serde_json::from_str::<Value>(&call.arguments).is_err());
+    let usage = response.usage.unwrap();
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 5));
+    // The bound still holds, so the caller recovers inside it, in a new process.
+    assert_eq!(agent.automatic_output(AUTOMATIC), applied);
+    let next = agent.complete(&request(start())).unwrap();
+    assert_eq!(next.message.text(), "Shorter.");
+    assert_eq!(limits(&fake), [pair("16000", ""), pair("16000", "")]);
+
+    // Without an automatic limit Claude Code goes on as it always did.
+    let fake = Fake::new(json!([turn]));
+    let response = fake.agent("sonnet").complete(&request(start())).unwrap();
+    assert!(!response.truncated());
+    assert_eq!(
+        response.message.tool_calls[0].arguments,
+        r#"{"path":"a.txt"}"#
+    );
+}
+
+#[test]
+fn refused_automatic_limits_are_dropped_and_the_request_goes_again() {
+    let fake = Fake::new(json!([
+        {"fail": {
+            "result": "API Error: 400 max_tokens: 16000 > 8192, which is the maximum allowed",
+            "api_error_status": 400,
+        }},
+        reply("ok", json!([])),
+    ]));
+    std::fs::write(fake.dir.path().join("no_effort"), "").unwrap();
+    let mut agent = fake.agent_with("sonnet", |s| s.capabilities.reasoning = true);
+    agent.automatic_output(AUTOMATIC);
+    let response = agent.complete(&request(start())).unwrap();
+    assert_eq!(response.message.text(), "ok");
+    assert_eq!(
+        limits(&fake),
+        [pair("16000", "low"), pair("16000", ""), pair("", "")]
+    );
+    assert_eq!(
+        agent.automatic_output(AUTOMATIC),
+        AutomaticOutput::default()
+    );
 }

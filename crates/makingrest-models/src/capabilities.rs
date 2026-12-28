@@ -245,7 +245,11 @@ fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
         );
     }
     if kind == ProviderKind::Gemini || has("gemini") {
-        let reasoning = has("2.5") || has("gemini-3") || has("thinking");
+        let reasoning = has("2.5")
+            || has("gemini-3")
+            || has("gemini-4")
+            || has("gemini-helium")
+            || has("thinking");
         return caps(true, reasoning, 1_048_576, 8_192);
     }
     if has("gpt-5") {
@@ -355,6 +359,17 @@ pub(crate) fn raised_output_limit(
     (want > used.max(asked.unwrap_or(0))).then_some(want)
 }
 
+/// The room for an answer next to a thinking budget from the config.
+const ANSWER_ROOM: u32 = 4096;
+
+/// The automatic reply limit to send, thinking included. A thinking `budget` from the
+/// config is kept, so the limit grows when the budget would leave no room for an answer.
+/// It is never more than the model's own `limit`.
+pub(crate) fn automatic_bound(bound: u32, budget: Option<u32>, limit: Option<u32>) -> u32 {
+    let least = budget.map_or(0, |budget| budget.saturating_add(ANSWER_ROOM));
+    bound.max(least).min(limit.unwrap_or(u32::MAX))
+}
+
 /// How a Claude model takes its thinking settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaudeThinking {
@@ -438,6 +453,12 @@ impl Claude {
         } else {
             ClaudeThinking::None
         }
+    }
+
+    /// Whether the API takes `output_config.effort`: every model with adaptive thinking, and
+    /// Opus 4.5.
+    pub(crate) fn takes_effort(self) -> bool {
+        self.adaptive() || (self.family == ClaudeFamily::Opus && self.version == (4, 5))
     }
 
     fn reasoning(self) -> bool {
