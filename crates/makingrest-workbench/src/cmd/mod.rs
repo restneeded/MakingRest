@@ -1,6 +1,7 @@
 //! The workbench subcommands.
 
 pub mod agent;
+pub mod backend;
 pub mod ce;
 pub mod db;
 pub mod dma;

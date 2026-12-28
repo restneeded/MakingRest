@@ -5,9 +5,9 @@
 #[path = "support/envelope_check.rs"]
 mod envelope_check;
 
-use envelope_check::assert_error;
+use envelope_check::{assert_error, assert_only_envelopes};
 use makingrest_wbcore::provider::BRIDGE_ENV;
-use makingrest_wbcore::{ProviderId, WorkbenchSession};
+use makingrest_wbcore::{BinaryId, Mode, ProviderId, WorkbenchSession};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -271,4 +271,232 @@ fn explicit_dma_ignores_the_selection() {
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["value"], 0xABAB_ABABu32, "{value}");
     assert_eq!(env.requests(), "");
+}
+
+const BRIDGE: &str = "configured_bridge";
+
+impl Env {
+    /// Makes the session's executable a file that the fake bridge lists as loaded at 0x1000.
+    /// With `stamp` 7 it is what the bridge's `image` mode has in memory.
+    fn use_image(&self, stamp: u8) -> PathBuf {
+        let mut image = vec![0; 128];
+        image[..2].copy_from_slice(b"MZ");
+        image[60] = 64;
+        image[64..68].copy_from_slice(b"PE\0\0");
+        image[68..88].fill(stamp);
+        let path = self.dir.path().join("game.exe");
+        std::fs::write(&path, &image).unwrap();
+        self.change_session(|s| {
+            let binary = s.binary.as_mut().unwrap();
+            binary.path = path.to_str().unwrap().into();
+            binary.sha256 = BinaryId::of_bytes(&image).0;
+        });
+        path
+    }
+
+    #[track_caller]
+    fn probe(&self, provider: &str) -> Value {
+        let (exit, value) = self.wb(&["backend", "probe", "--provider", provider]);
+        assert_eq!(exit, 0, "{value}");
+        assert_only_envelopes(&value);
+        value
+    }
+
+    #[track_caller]
+    fn probe_fails(&self, code: &str) -> Value {
+        let (exit, value) = self.wb(&["backend", "probe", "--provider", BRIDGE]);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        value["attempts"].clone()
+    }
+
+    #[track_caller]
+    fn status(&self) -> Value {
+        let (exit, value) = self.wb(&["backend", "status"]);
+        assert_eq!(exit, 0, "{value}");
+        assert_only_envelopes(&value);
+        value
+    }
+}
+
+#[test]
+fn backend_status_starts_nothing_and_changes_nothing() {
+    let env = Env::with_bridge("ok");
+    let (exit, value) = env.wb(&["backend", "status"]);
+    assert_eq!((exit, &value["code"]), (1, &json!("SessionMissing")));
+
+    env.select_bridge();
+    // Status has no use for a running process either.
+    env.change_session(|s| {
+        s.process.as_mut().unwrap().pid = u32::MAX;
+        s.providers[0].pid = u32::MAX;
+    });
+    let before = std::fs::read(env.session_path()).unwrap();
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["active"], BRIDGE);
+    assert_eq!(value["last_attempt"], Value::Null);
+    assert_eq!(
+        value["providers"],
+        json!([
+            {"provider": "process", "status": "unprobed"},
+            {"provider": BRIDGE, "status": "unprobed"},
+        ])
+    );
+    assert_eq!(env.requests(), "");
+    assert_eq!(std::fs::read(env.session_path()).unwrap(), before);
+}
+
+#[test]
+fn backend_status_checks_the_bridge_settings_without_using_them() {
+    let mut env = Env::new();
+    env.init_session();
+    let value = env.status();
+    assert_eq!(value["selected"], Value::Null);
+    assert_eq!(value["active"], "process");
+    assert_eq!(value["providers"][1]["status"], "not_configured");
+    env.probe_fails("BridgeNotConfigured");
+
+    for bad in ["{", r#"{"executable":"relative.exe"}"#] {
+        env.bridge = Some(bad.into());
+        let bridge = env.status()["providers"][1].clone();
+        assert_eq!(bridge["status"], "failed");
+        assert_eq!(bridge["failure"]["code"], "BridgeConfigInvalid");
+        assert_eq!(
+            env.probe_fails("BridgeConfigInvalid"),
+            json!([attempt(BRIDGE, "configure", "failed")])
+        );
+    }
+    // Once the settings are corrected, the failure they caused no longer counts.
+    env.bridge = Some(json!({"executable": fake_bridge()}).to_string());
+    assert_eq!(env.status()["providers"][1]["status"], "unprobed");
+}
+
+#[test]
+fn known_bytes_validate_the_process_without_selecting_it() {
+    let env = Env::with_bridge("ok");
+    env.init_session();
+    let (exit, value) = env.wb(&["backend", "probe"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["provider"], "process");
+    assert_eq!(value["status"], "validated");
+    assert_eq!(value["selected"], Value::Null);
+    assert_eq!(value["known_bytes"]["len"], 24);
+    assert_eq!(
+        value["attempts"],
+        json!([
+            attempt("process", "open", "succeeded"),
+            attempt("process", "read", "succeeded"),
+        ])
+    );
+    let value = env.status();
+    assert_eq!(value["selected"], Value::Null);
+    assert_eq!(value["providers"][0]["status"], "validated");
+    assert_eq!(value["providers"][1]["status"], "unprobed");
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn known_bytes_validate_the_bridge_without_selecting_it() {
+    let env = Env::with_bridge("image");
+    env.init_session();
+    env.use_image(7);
+    env.change_session(|s| s.select_provider(ProviderId::Process).unwrap());
+    let value = env.probe("bridge");
+    assert_eq!(value["provider"], BRIDGE);
+    assert_eq!(value["status"], "validated");
+    assert_eq!(value["known_bytes"]["address"], "0x1040");
+    assert!(!env.requests().contains("write"));
+    let value = env.status();
+    assert_eq!(value["selected"], "process");
+    assert_eq!(value["providers"][1]["status"], "validated");
+    assert_eq!(value["last_attempt"], attempt(BRIDGE, "read", "succeeded"));
+}
+
+#[test]
+fn a_failed_probe_reports_and_records_its_attempts_and_keeps_the_selection() {
+    for (mode, stamp, code, stage) in [
+        ("refuse", 7, "BridgeFailed", "handshake"),
+        ("service-only", 7, "ReadFailed", "read"),
+        ("image", 8, "KnownBytesMismatch", "read"),
+    ] {
+        let env = Env::with_bridge(mode);
+        env.init_session();
+        env.use_image(stamp);
+        env.change_session(|s| s.select_provider(ProviderId::ConfiguredBridge).unwrap());
+        let attempts = env.probe_fails(code);
+        let last = attempts.as_array().unwrap().last().unwrap();
+        assert_eq!(last, &attempt(BRIDGE, stage, "failed"), "{mode}");
+        assert_eq!(attempts[0], attempt(BRIDGE, "configure", "succeeded"));
+
+        let value = env.status();
+        assert_eq!(value["selected"], BRIDGE);
+        assert_eq!(&value["last_attempt"], last);
+        assert_eq!(value["providers"][0]["status"], "unprobed");
+        assert_eq!(value["providers"][1]["status"], "failed");
+        assert_eq!(value["providers"][1]["failure"]["code"], code);
+    }
+}
+
+#[test]
+fn without_known_bytes_a_provider_stays_unprobed_and_is_not_read() {
+    #[track_caller]
+    fn inconclusive(env: &Env, provider: &str, code: &str) {
+        let value = env.probe(provider);
+        assert_eq!(value["status"], "unprobed", "{value}");
+        assert_eq!(value["failure"]["code"], code, "{value}");
+        assert!(value.get("known_bytes").is_none(), "{value}");
+        let value = env.status();
+        assert_ne!(value["last_attempt"]["stage"], "read", "{value}");
+        for provider in value["providers"].as_array().unwrap() {
+            assert_eq!(provider["status"], "unprobed", "{value}");
+        }
+        assert!(!env.requests().contains("read"));
+    }
+
+    // The bridge cannot say where the executable is loaded.
+    let env = Env::with_bridge("no-lists");
+    env.init_session();
+    env.use_image(7);
+    inconclusive(&env, BRIDGE, "Unsupported");
+
+    let env = Env::with_bridge("image");
+    env.init_session();
+    // The bridge does not list this test's own executable.
+    inconclusive(&env, BRIDGE, "ModuleNotFound");
+    let path = env.use_image(7);
+    std::fs::write(&path, "an update").unwrap();
+    inconclusive(&env, BRIDGE, "BinaryChanged");
+    env.change_session(|s| s.binary = None);
+    inconclusive(&env, BRIDGE, "KnownBytesUnavailable");
+    inconclusive(&env, "process", "KnownBytesUnavailable");
+}
+
+#[test]
+fn a_probe_needs_the_process_the_session_recorded() {
+    let env = Env::with_bridge("image");
+    env.init_session();
+    env.change_session(|s| *s.process.as_mut().unwrap().start_time.as_mut().unwrap() -= 1);
+    let (exit, value) = env.wb(&["backend", "probe", "--provider", BRIDGE]);
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "SessionProcessChanged");
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn dma_is_reported_apart_from_the_local_providers() {
+    let env = Env::new();
+    env.init_session();
+    env.change_session(|s| s.mode = Mode::Dma);
+    for value in [env.status(), env.probe("process")] {
+        assert_eq!(value["dma"]["mode"], true, "{value}");
+        assert_eq!(value["dma"]["root"], Value::Null, "{value}");
+        assert_eq!(value["dma"]["status"], "unprobed", "{value}");
+    }
+    // It is not a provider that can be probed here.
+    let (exit, value) = env.wb(&["backend", "probe", "--provider", "dma"]);
+    assert_eq!(exit, 2, "{value}");
+    assert_error(&value);
 }

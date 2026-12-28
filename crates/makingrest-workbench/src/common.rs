@@ -158,7 +158,7 @@ fn selected_provider(pid: u32) -> WbResult<ProviderId> {
 }
 
 /// The run's bridge settings, which the harness passes in the environment.
-fn configured_bridge() -> WbResult<Option<BridgeConfig>> {
+pub fn configured_bridge() -> WbResult<Option<BridgeConfig>> {
     let Some(text) = std::env::var_os(BRIDGE_ENV).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };

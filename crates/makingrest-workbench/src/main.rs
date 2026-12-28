@@ -42,6 +42,11 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::ce::CeCmd,
     },
+    /// Show and check the local memory providers.
+    Backend {
+        #[command(subcommand)]
+        cmd: cmd::backend::BackendCmd,
+    },
     /// Create, attach, and show the run's session.
     Session {
         #[command(subcommand)]
@@ -111,6 +116,7 @@ fn main() -> ExitCode {
         Command::Payload { cmd } => cmd::payload::run(cmd),
         Command::Mem { cmd } => cmd::mem::run(cmd),
         Command::Ce { cmd } => cmd::ce::run(cmd),
+        Command::Backend { cmd } => cmd::backend::run(cmd),
         Command::Session { cmd } => cmd::session::run(cmd),
         Command::Target { cmd } => cmd::target::run(cmd),
         Command::Dump { cmd } => cmd::dump::run(cmd),

@@ -17,6 +17,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
     });
     let mut memory: Vec<u8> = match mode {
         "blank" => vec![0; 64],
+        "image" => image(),
         _ => (0..64).collect(),
     };
     for line in std::io::stdin().lock().lines() {
@@ -50,6 +51,16 @@ pub fn run(mode: &str, lock: Option<&str>) {
         hang();
     }
     drop(lock);
+}
+
+/// The start of a PE executable, with its PE header at 64.
+fn image() -> Vec<u8> {
+    let mut image = vec![0; 128];
+    image[..2].copy_from_slice(b"MZ");
+    image[60] = 64;
+    image[64..68].copy_from_slice(b"PE\0\0");
+    image[68..88].fill(7);
+    image
 }
 
 /// Long enough to fail a test, short enough not to stay behind for good.
