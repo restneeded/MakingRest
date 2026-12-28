@@ -332,27 +332,27 @@ fn provider_report(
     bridge: &Result<Option<BridgeConfig>, TypedFailure>,
     provider: ProviderId,
 ) -> ProviderReport {
-    let (name, configured) = match provider {
-        ProviderId::Process => ("process access", Ok(true)),
+    let (name, settings) = match provider {
+        ProviderId::Process => ("process access", Ok(None)),
         ProviderId::ConfiguredBridge => (
             "memory bridge",
             bridge.clone().and_then(|config| {
                 config.as_ref().map_or(Ok(()), BridgeConfig::validate)?;
-                Ok(config.is_some())
+                Ok(config)
             }),
         ),
     };
-    let attempt = session
-        .and_then(WorkbenchSession::last_attempt)
-        // The settings are read again here, so an attempt that stopped at them is out of date.
-        .filter(|a| a.provider == provider && a.stage != AttemptStage::Configure);
-    let (status, stage, failure) = match configured {
+    let (status, stage, failure) = match settings {
         Err(e) => (ProviderStatus::Failed, AttemptStage::Configure, Some(e)),
-        Ok(false) => (ProviderStatus::NotConfigured, AttemptStage::Configure, None),
-        Ok(true) => attempt.map_or(
-            (ProviderStatus::Unprobed, AttemptStage::Configure, None),
-            |a| (a.status(), a.stage, a.error.clone()),
-        ),
+        Ok(None) if provider == ProviderId::ConfiguredBridge => {
+            (ProviderStatus::NotConfigured, AttemptStage::Configure, None)
+        }
+        Ok(config) => session
+            .and_then(|s| s.attempt_with(provider, config.as_ref()))
+            .map_or(
+                (ProviderStatus::Unprobed, AttemptStage::Configure, None),
+                |a| (a.status(), a.stage, a.error.clone()),
+            ),
     };
     let target = session
         .and_then(|s| s.process.as_ref())
@@ -1040,7 +1040,8 @@ mod tests {
         bridge_at(&std::env::temp_dir().join("bridge.exe"))
     }
 
-    /// A session on game.exe with `selected` chosen and `attempt` as its last attempt.
+    /// A session on game.exe with `selected` chosen and `attempt` as its last attempt, made
+    /// with `some_bridge` when it is one of the bridge.
     fn session(selected: ProviderId, attempt: Option<ProviderAttempt>) -> WorkbenchSession {
         let mut session = WorkbenchSession::new(Mode::External);
         session.set_process(ProcessInfo {
@@ -1051,7 +1052,10 @@ mod tests {
         });
         session.select_provider(selected).unwrap();
         if let Some(attempt) = attempt {
-            session.record_attempt(attempt).unwrap();
+            let bridge = some_bridge()
+                .unwrap()
+                .filter(|_| attempt.provider == BRIDGE);
+            session.record_attempt(attempt, bridge.as_ref()).unwrap();
         }
         session
     }
@@ -1100,7 +1104,12 @@ mod tests {
             // Another provider's success says nothing about the bridge.
             passed(ProviderId::Process, AttemptStage::Read),
         ] {
-            let outcome = provider_outcome(Some(&session(BRIDGE, attempt)), &bridge);
+            let mut session = session(BRIDGE, None);
+            if let Some(attempt) = attempt {
+                let used = bridge.as_ref().unwrap().as_ref();
+                session.record_attempt(attempt, used).unwrap();
+            }
+            let outcome = provider_outcome(Some(&session), &bridge);
             assert_eq!(outcome.state, ReadinessState::Unavailable);
             assert!(outcome.detail.contains("unprobed"), "{}", outcome.detail);
         }
@@ -1151,6 +1160,43 @@ mod tests {
         // An unselected bridge with bad settings is still named, with its repair.
         let unused = provider_outcome(None, &bridge_at(Path::new("bridge.exe")));
         assert!(unused.detail.contains("Fix: give the full path"));
+    }
+
+    #[test]
+    fn an_attempt_with_one_bridge_says_nothing_about_another() {
+        let mut other_args = some_bridge().unwrap().unwrap();
+        other_args.args.push("--other".into());
+        let others = [
+            bridge_at(&std::env::temp_dir().join("other.exe")),
+            Ok(Some(other_args)),
+        ];
+        for (attempt, before) in [
+            (passed(BRIDGE, AttemptStage::Read), ReadinessState::Ready),
+            (
+                failed(BRIDGE, AttemptStage::Open, "OpenRefused"),
+                ReadinessState::Unavailable,
+            ),
+        ] {
+            let session = session(BRIDGE, attempt);
+            let used = provider_outcome(Some(&session), &some_bridge());
+            assert_eq!(used.state, before);
+            assert!(
+                !used.detail.contains("unprobed \u{00b7}"),
+                "{}",
+                used.detail
+            );
+            for other in &others {
+                let outcome = provider_outcome(Some(&session), other);
+                assert_eq!(outcome.state, ReadinessState::Unavailable);
+                assert!(
+                    outcome
+                        .detail
+                        .starts_with("memory bridge configured, but unprobed"),
+                    "{}",
+                    outcome.detail
+                );
+            }
+        }
     }
 
     #[test]

@@ -100,20 +100,20 @@ fn status() -> WbResult<ExitCode> {
 
 /// What the saved state says about one provider.
 fn provider_report(session: &WorkbenchSession, provider: ProviderId) -> Value {
-    let settings = match provider {
-        ProviderId::Process => Ok(true),
+    let bridge = match provider {
+        ProviderId::Process => Ok(None),
         ProviderId::ConfiguredBridge => common::configured_bridge().and_then(|config| {
             config.as_ref().map_or(Ok(()), BridgeConfig::validate)?;
-            Ok(config.is_some())
+            Ok(config)
         }),
     };
-    let (status, failure) = match settings {
+    let (status, failure) = match bridge {
         Err(e) => (ProviderStatus::Failed, Some(e)),
-        Ok(false) => (ProviderStatus::NotConfigured, None),
-        // The settings are fine now, so an attempt that stopped at them is out of date.
-        Ok(true) => session
-            .last_attempt()
-            .filter(|a| a.provider == provider && a.stage != AttemptStage::Configure)
+        Ok(None) if provider == ProviderId::ConfiguredBridge => {
+            (ProviderStatus::NotConfigured, None)
+        }
+        Ok(bridge) => session
+            .attempt_with(provider, bridge.as_ref())
             .map_or((ProviderStatus::Unprobed, None), |a| {
                 (a.status(), a.error.clone())
             }),
@@ -213,7 +213,12 @@ fn checked_report(session: &WorkbenchSession, provider: ProviderId, checked: Che
 fn record(probed: &WorkbenchSession, attempt: ProviderAttempt) -> WbResult<()> {
     let mut session = common::require_session()?;
     if session.process == probed.process && session.binary == probed.binary {
-        session.record_attempt(attempt)?;
+        let bridge = match attempt.provider {
+            ProviderId::Process => None,
+            // Settings that cannot be read are the failure being recorded.
+            ProviderId::ConfiguredBridge => common::configured_bridge().ok().flatten(),
+        };
+        session.record_attempt(attempt, bridge.as_ref())?;
         common::save_session(&mut session)?;
     }
     Ok(())

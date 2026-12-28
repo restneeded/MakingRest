@@ -1,6 +1,7 @@
 //! Local memory providers and the record of each attempt to use one.
 
 use crate::error::{TypedFailure, WbResult};
+use crate::ids::BinaryId;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -177,6 +178,12 @@ impl BridgeConfig {
             );
         }
         Ok(())
+    }
+
+    /// Tells these settings from any others. It is a hash, because arguments may hold secrets.
+    pub fn fingerprint(&self) -> Option<String> {
+        let settings = serde_json::to_vec(self).ok()?;
+        Some(BinaryId::of_bytes(&settings).0)
     }
 
     /// The most memory one read or write can carry within the message limit.

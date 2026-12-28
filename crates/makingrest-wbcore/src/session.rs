@@ -4,7 +4,7 @@
 use crate::error::{TypedFailure, WbResult, now_ms};
 use crate::ids::BinaryId;
 use crate::mode::Mode;
-use crate::provider::{ProviderAttempt, ProviderId};
+use crate::provider::{AttemptStage, BridgeConfig, ProviderAttempt, ProviderId};
 use crate::taxonomy::{AdminStatus, AntiCheatClass, EngineFamily, Fact};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -61,6 +61,9 @@ pub struct TargetProvider {
     /// The last attempt with any provider, not only the selected one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attempt: Option<ProviderAttempt>,
+    /// The fingerprint of the bridge settings the last attempt used, if it used any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bridge: Option<String>,
 }
 
 /// State saved under `<workbench_dir>/session.json`.
@@ -139,6 +142,26 @@ impl WorkbenchSession {
         self.target_provider()?.last_attempt.as_ref()
     }
 
+    /// The last attempt when it still tells something about `provider`. An attempt with other
+    /// bridge settings does not, nor does one that stopped at the settings, since the caller
+    /// has checked them again.
+    pub fn attempt_with(
+        &self,
+        provider: ProviderId,
+        bridge: Option<&BridgeConfig>,
+    ) -> Option<&ProviderAttempt> {
+        let entry = self.target_provider()?;
+        let attempt = entry.last_attempt.as_ref()?;
+        let same_settings = match provider {
+            ProviderId::Process => true,
+            ProviderId::ConfiguredBridge => bridge
+                .and_then(BridgeConfig::fingerprint)
+                .is_some_and(|now| entry.last_bridge.as_ref() == Some(&now)),
+        };
+        (attempt.provider == provider && attempt.stage != AttemptStage::Configure && same_settings)
+            .then_some(attempt)
+    }
+
     /// Chooses the provider for the current target. This does not claim that it works.
     pub fn select_provider(&mut self, provider: ProviderId) -> WbResult<()> {
         self.target_provider_mut()?.selected = Some(provider);
@@ -146,9 +169,16 @@ impl WorkbenchSession {
         Ok(())
     }
 
-    /// Records an attempt on the current target without changing the selection.
-    pub fn record_attempt(&mut self, attempt: ProviderAttempt) -> WbResult<()> {
-        self.target_provider_mut()?.last_attempt = Some(attempt);
+    /// Records an attempt on the current target, and the bridge settings it used, without
+    /// changing the selection.
+    pub fn record_attempt(
+        &mut self,
+        attempt: ProviderAttempt,
+        bridge: Option<&BridgeConfig>,
+    ) -> WbResult<()> {
+        let entry = self.target_provider_mut()?;
+        entry.last_attempt = Some(attempt);
+        entry.last_bridge = bridge.and_then(BridgeConfig::fingerprint);
         self.touch();
         Ok(())
     }
@@ -186,6 +216,7 @@ impl WorkbenchSession {
                     binary_id: self.binary.as_ref().map(|b| b.sha256.clone()),
                     selected: None,
                     last_attempt: None,
+                    last_bridge: None,
                 });
                 self.providers.len() - 1
             }
@@ -272,6 +303,11 @@ mod tests {
 
     const BRIDGE: ProviderId = ProviderId::ConfiguredBridge;
 
+    fn bridge(args: &[&str]) -> BridgeConfig {
+        let config = serde_json::json!({"executable": "C:\\bridge.exe", "args": args});
+        serde_json::from_value(config).unwrap()
+    }
+
     fn process(pid: u32, start_time: Option<u64>) -> ProcessInfo {
         ProcessInfo {
             pid,
@@ -300,7 +336,10 @@ mod tests {
         session.set_binary(binary("ab"));
         session.select_provider(BRIDGE).unwrap();
         session
-            .record_attempt(ProviderAttempt::new(BRIDGE, AttemptStage::Read, None))
+            .record_attempt(
+                ProviderAttempt::new(BRIDGE, AttemptStage::Read, None),
+                Some(&bridge(&[])),
+            )
             .unwrap();
         assert_eq!(session.selected_provider(), Some(BRIDGE));
         session
@@ -420,7 +459,7 @@ mod tests {
         ] {
             let mut session = bridged(Some(100));
             let attempt = ProviderAttempt::new(BRIDGE, stage, error);
-            session.record_attempt(attempt.clone()).unwrap();
+            session.record_attempt(attempt.clone(), None).unwrap();
             let loaded = reload(&mut session);
             assert_eq!(loaded.last_attempt(), Some(&attempt));
             assert_eq!(loaded.last_attempt().unwrap().status(), status);
@@ -432,9 +471,29 @@ mod tests {
         session.set_process(process(42, Some(100)));
         let attempt = ProviderAttempt::new(BRIDGE, AttemptStage::Read, None);
         assert_eq!(attempt.outcome, AttemptOutcome::Succeeded);
-        session.record_attempt(attempt).unwrap();
+        session.record_attempt(attempt, None).unwrap();
         assert_eq!(session.selected_provider(), None);
         assert!(session.last_attempt().is_some());
+    }
+
+    #[test]
+    fn an_attempt_counts_only_for_the_bridge_settings_it_used() {
+        let session = reload(&mut bridged(Some(100)));
+        let with = |config: Option<&BridgeConfig>| session.attempt_with(BRIDGE, config);
+        assert_eq!(with(Some(&bridge(&[]))), session.last_attempt());
+        assert_eq!(with(Some(&bridge(&["other"]))), None);
+        assert_eq!(with(None), None);
+        assert_eq!(session.attempt_with(ProviderId::Process, None), None);
+
+        // A session saved before settings were recorded cannot tell which ones it used.
+        let mut old = session.clone();
+        old.providers[0].last_bridge = None;
+        assert_eq!(old.attempt_with(BRIDGE, Some(&bridge(&[]))), None);
+
+        // Process access has no settings, so the bridge ones do not matter to it.
+        let attempt = ProviderAttempt::new(ProviderId::Process, AttemptStage::Read, None);
+        old.record_attempt(attempt, None).unwrap();
+        assert!(old.attempt_with(ProviderId::Process, None).is_some());
     }
 
     #[test]

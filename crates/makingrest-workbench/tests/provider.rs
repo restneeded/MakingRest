@@ -9,8 +9,10 @@ use envelope_check::{assert_error, assert_only_envelopes};
 use makingrest_wbcore::provider::BRIDGE_ENV;
 use makingrest_wbcore::{BinaryId, Mode, ProviderId, WorkbenchSession};
 use serde_json::{Value, json};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Lies in this test's own memory, which a process handle can read.
 static MARKER: u32 = 0x5EED_CAFE;
@@ -838,4 +840,164 @@ fn a_part_that_cannot_be_read_is_reported_as_skipped() {
     assert_eq!(saved["regions"][0]["bytes"], large(0..3840));
     assert_eq!(saved["regions"][1]["base"], 0x1000 + 5760);
     assert_eq!(saved["regions"][1]["bytes"], large(5760..10_000));
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn GetMessageW(message: *mut [u64; 8], window: *mut c_void, first: u32, last: u32) -> i32;
+    fn DispatchMessageW(message: *const [u64; 8]) -> isize;
+}
+
+/// Shows a small window with `text` until this program ends, and returns its id. It never
+/// takes the focus.
+fn show_window(text: &'static str) -> String {
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const WS_POPUP_VISIBLE: u32 = 0x9000_0000;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (class, title) = (wide("STATIC"), wide(text));
+        let none = std::ptr::null_mut();
+        // SAFETY: both strings end in a zero and outlive the call, and null is allowed for
+        // everything else.
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP_VISIBLE,
+                0,
+                0,
+                200,
+                60,
+                none,
+                none,
+                none,
+                none,
+            )
+        };
+        send.send(window as usize).unwrap();
+        // Larger than a MSG, and as aligned.
+        let mut message = [0u64; 8];
+        // SAFETY: `message` has room for a MSG, and only filled ones are dispatched.
+        unsafe {
+            while GetMessageW(&mut message, none, 0, 0) > 0 {
+                DispatchMessageW(&message);
+            }
+        }
+    });
+    let window = receive.recv().unwrap();
+    assert_ne!(window, 0, "no window: {}", std::io::Error::last_os_error());
+    window.to_string()
+}
+
+#[test]
+fn a_bridge_serves_the_whole_chain_and_is_not_replaced_once_it_breaks() {
+    let mut env = Env::with_bridge("image");
+    // A copy, so that it can be removed while the settings stay the same.
+    let program = env.dir.path().join("bridge.exe");
+    std::fs::copy(fake_bridge(), &program).unwrap();
+    let mut bridge: Value = serde_json::from_str(env.bridge.as_ref().unwrap()).unwrap();
+    bridge["executable"] = json!(program);
+    env.bridge = Some(bridge.to_string());
+    env.init_session();
+    env.use_image(7);
+
+    assert_eq!(env.probe(BRIDGE)["status"], "validated");
+    assert_eq!(env.status()["selected"], Value::Null);
+    assert_eq!(env.select(BRIDGE)["status"], "validated");
+    assert_eq!(env.start()["ready"], true);
+
+    for tag in ["before", "after"] {
+        let (_, saved) = env.snaps(tag, &[]);
+        assert_eq!(saved["provider"], BRIDGE);
+        assert_eq!(saved["regions"][0]["base"], 0x1000);
+    }
+    // Each command starts the fake afresh, so its memory only differs if the file does.
+    env.change_snapshot("before", |s| {
+        let bytes = s["regions"][0]["bytes"].as_str().unwrap();
+        assert!(bytes.starts_with("4d5a0000"), "{bytes}");
+        s["regions"][0]["bytes"] = json!(format!("ff{}", &bytes[2..]));
+    });
+    let (exit, value) = env.diff("before", "after");
+    assert_eq!(exit, 0, "{value}");
+    let changes = value["result"]["changes"].as_array().unwrap();
+    assert_eq!(changes[0]["address"], 0x1000, "{value}");
+    assert_eq!(changes[0]["new"], 0x5A4D, "{value}");
+
+    let window = show_window("Health 98");
+    let verify = |more: &[&str]| {
+        let args = ["verify", "number", "--window-id", &window];
+        env.wb(&[&args, more].concat())
+    };
+    let (exit, value) = verify(&["--expect", "98", "--timeout", "20s"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["passed"], true, "{value}");
+    // Only the revert of a failed check uses memory.
+    let revert = |address: &str| {
+        let revert = format!("write:{address}=7");
+        verify(&["--expect", "100", "--timeout", "0s", "--revert", &revert])
+    };
+    assert!(!env.requests().contains("write"));
+    let (exit, value) = revert("0x1000");
+    assert_eq!(exit, 1, "{value}");
+    assert_eq!(value["code"], "VerifyFailed", "{value}");
+    assert_eq!(value["reverted"], true, "{value}");
+    let requests = env.requests();
+    let (_, after) = requests.split_once("write").expect(&requests);
+    assert!(after.contains("read"), "{requests}");
+
+    std::fs::remove_file(&program).unwrap();
+    // Each of these would succeed through a handle to this process.
+    let target = AtomicU32::new(5);
+    let address = format!("0x{:x}", target.as_ptr() as usize);
+    let attempts = json!([
+        attempt(BRIDGE, "configure", "succeeded"),
+        attempt(BRIDGE, "open", "failed"),
+    ]);
+    assert_eq!(env.fails("BridgeStartFailed"), attempts);
+    for (exit, value) in [
+        env.snap("broken", &["--max-total-bytes", "65536"]),
+        revert(&address),
+        env.wb(&["backend", "start"]),
+    ] {
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], "BridgeStartFailed", "{value}");
+        assert_eq!(value["attempts"], attempts, "{value}");
+    }
+    assert_eq!(target.load(Ordering::SeqCst), 5);
+    env.diff_fails("before", "broken", "SnapshotReadFailed");
+    assert_eq!(env.requests(), requests);
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["providers"][0]["status"], "unprobed");
+    assert_eq!(value["providers"][1]["status"], "failed");
+}
+
+#[test]
+fn a_check_of_one_bridge_says_nothing_about_another() {
+    let mut env = Env::with_bridge("image");
+    env.init_session();
+    env.use_image(7);
+    env.select(BRIDGE);
+    env.start();
+    let used = env.bridge.clone();
+    env.limit_messages();
+    assert_eq!(env.status()["providers"][1]["status"], "unprobed");
+    env.bridge = used;
+    assert_eq!(env.status()["providers"][1]["status"], "validated");
 }
