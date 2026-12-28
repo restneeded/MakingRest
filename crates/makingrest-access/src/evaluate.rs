@@ -2,7 +2,7 @@
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ScreenPoint, Vector3};
-use makingrest_bindb::visual::{Location, ReadyRole};
+use makingrest_bindb::visual::{Location, ReadyRole, VisualStatus};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::Serialize;
 
@@ -19,6 +19,105 @@ pub struct EvaluatedRole {
     pub ty: String,
     /// As many bytes as `ty` has, undecoded.
     pub bytes: Vec<u8>,
+}
+
+/// The camera and the entities of one pass over an entity list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneFrame {
+    pub camera: EvaluatedRole,
+    /// The entities that could be read, in the order of the list.
+    pub entities: Vec<SceneEntity>,
+    /// The entities that could not, with one error for each.
+    pub errors: Vec<SceneError>,
+}
+
+/// The positions of one entity. A screen point is `None` when the position is behind the
+/// camera or off the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneEntity {
+    pub entity: u64,
+    pub world: EvaluatedRole,
+    pub world_screen: Option<ScreenPoint>,
+    /// `None` when the recipe has no head position.
+    pub head: Option<EvaluatedRole>,
+    pub head_screen: Option<ScreenPoint>,
+}
+
+/// Why an entity of the list is not in the scene.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneError {
+    pub entity: u64,
+    pub error: TypedFailure,
+}
+
+/// Reads the camera, the entity list, and the positions of each entity once, and projects the
+/// positions to a `width` by `height` screen. An entity that cannot be read is an entry in
+/// `errors`. A camera, a list, or a role that cannot be evaluated is an error of the scene.
+pub fn evaluate_scene(
+    root: &dyn MemoryAccess,
+    visual: &VisualStatus,
+    width: u32,
+    height: u32,
+    maximum: usize,
+) -> WbResult<SceneFrame> {
+    if !visual.ready() {
+        return Err(TypedFailure::invalid_argument(
+            format!(
+                "the visual data is {} for {}",
+                visual.status, visual.feature
+            ),
+            "store the roles that are missing or invalid first",
+        ));
+    }
+    let find = |name: &str| {
+        visual
+            .roles
+            .iter()
+            .find(|role| role.role == name && role.location != Location::Absent)
+    };
+    let required = |name: &str| {
+        find(name).ok_or_else(|| {
+            TypedFailure::invalid_argument(
+                format!("the visual data has no {name}"),
+                format!("store the {name} role first"),
+            )
+        })
+    };
+    let view_matrix = required("view_matrix")?;
+    let entity_list = required("entity_list")?;
+    let list_stride = required("list_stride")?;
+    let world_position = required("world_position")?;
+    let head_position = find("head_position");
+
+    let camera = evaluate_role(root, view_matrix)?;
+    // Without entities nothing else would refuse a camera of the wrong type.
+    decode_matrix(&camera)?;
+    let listed = evaluate_entity_list(root, entity_list, list_stride, maximum)?;
+    let project = |role: &EvaluatedRole| project_world(&camera, role, width, height);
+    let mut entities = Vec::new();
+    let mut errors = Vec::new();
+    for entity in listed {
+        let read = |role: &ReadyRole| evaluate_entity_role(root, entity, role);
+        let positions = read(world_position)
+            .and_then(|world| Ok((world, head_position.map(read).transpose()?)));
+        match positions {
+            Ok((world, head)) => entities.push(SceneEntity {
+                entity,
+                world_screen: project(&world)?,
+                head_screen: head.as_ref().map(project).transpose()?.flatten(),
+                world,
+                head,
+            }),
+            // The role is at fault, not the entity, so every other one would fail too.
+            Err(error) if error.code == "Unsupported" => return Err(error),
+            Err(error) => errors.push(SceneError { entity, error }),
+        }
+    }
+    Ok(SceneFrame {
+        camera,
+        entities,
+        errors,
+    })
 }
 
 /// Resolves a role that is an address or a pointer path, and reads exactly the bytes of its

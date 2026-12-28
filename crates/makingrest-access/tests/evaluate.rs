@@ -1,11 +1,11 @@
 //! Fixed-size visual roles read from made-up memory.
 
 use makingrest_access::evaluate::{
-    EvaluatedRole, evaluate_entity_list, evaluate_entity_role, project_world,
+    EvaluatedRole, evaluate_entity_list, evaluate_entity_role, evaluate_scene, project_world,
 };
 use makingrest_access::scene::{self, Matrix4, Vector3};
 use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo, evaluate_role};
-use makingrest_bindb::visual::{Location, ReadyRole};
+use makingrest_bindb::visual::{Feature, InvalidRole, Location, ReadyRole, VisualStatus};
 use makingrest_wbcore::{AddressRef, FactStatus, PointerPath, TypedFailure, WbResult};
 use std::sync::Mutex;
 
@@ -803,5 +803,286 @@ fn a_projection_of_nan_has_no_point() {
         let position = floats("world_position", float, &[0.0, 0.0, 0.5]);
         let found = project_world(&matrix, &position, 800, 400).unwrap();
         assert_eq!(found, None, "{float}");
+    }
+}
+
+/// The address of the camera in `scene_root`.
+const CAMERA: u64 = BASE + 0x100;
+/// The address of its list.
+const SCENE_LIST: u64 = BASE + 0x180;
+/// A position on the screen, at (600, 100) of 800 by 400.
+const SHOWN: [f64; 3] = [1.0, 1.0, 2.0];
+/// Another one, at (500, 150).
+const FARTHER: [f64; 3] = [1.0, 1.0, 4.0];
+
+/// The address of an entity in `scene_root`. Its component is 0x40 after it.
+fn entity(index: u64) -> u64 {
+    BASE + 0x200 + index * 0x80
+}
+
+fn put(root: &mut FakeRoot, address: u64, bytes: &[u8]) {
+    let at = (address - BASE) as usize;
+    root.data[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+/// Memory with a perspective camera and a list of up to 4 entities. Each has a pointer at 0x8
+/// to a component, which has the world position at 0x10 and the head position at 0x20.
+fn scene_root(entities: &[([f64; 3], [f64; 3])]) -> FakeRoot {
+    let mut root = FakeRoot::new(&[(0x8, SCENE_LIST)]);
+    root.data.resize(0x400, 0);
+    let camera = floats("view_matrix", "f32", &PERSPECTIVE);
+    put(&mut root, CAMERA, &camera.bytes);
+    for (index, (world, head)) in (0..).zip(entities) {
+        let entity = entity(index);
+        put(&mut root, SCENE_LIST + index * 8, &entity.to_le_bytes());
+        put(&mut root, entity + 0x8, &(entity + 0x40).to_le_bytes());
+        for (offset, position) in [(0x50, world), (0x60, head)] {
+            let position = floats("world_position", "f32", position);
+            put(&mut root, entity + offset, &position.bytes);
+        }
+    }
+    root
+}
+
+fn named(role: &'static str, ready: ReadyRole) -> ReadyRole {
+    ReadyRole { role, ..ready }
+}
+
+/// The recipe of `scene_root`.
+fn visual() -> VisualStatus {
+    VisualStatus {
+        status: "READY",
+        feature: Feature::Overlay,
+        visibility: "VISIBILITY_MISSING",
+        features: vec![],
+        missing: vec![],
+        invalid: vec![],
+        roles: vec![
+            global(CAMERA - BASE, "f32[16]"),
+            list(global(0x8, "ptr")),
+            stride(8),
+            named("world_position", components(&[0x8, 0x10], "f32[3]")),
+            named("head_position", components(&[0x8, 0x20], "f32[3]")),
+        ],
+    }
+}
+
+/// The recipe with `role` in place of the one with the same name.
+fn visual_with(role: ReadyRole) -> VisualStatus {
+    let mut visual = visual();
+    for old in &mut visual.roles {
+        if old.role == role.role {
+            *old = role.clone();
+        }
+    }
+    visual
+}
+
+fn pixels(point: Option<scene::ScreenPoint>) -> Option<(f32, f32)> {
+    point.map(|point| (point.x, point.y))
+}
+
+#[test]
+fn a_scene_has_the_camera_and_every_entity() {
+    let root = scene_root(&[(SHOWN, FARTHER), (FARTHER, SHOWN)]);
+    let frame = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap();
+    assert_eq!(frame.camera.role, "view_matrix");
+    assert_eq!(frame.camera.address, CAMERA);
+    assert_eq!(frame.camera.bytes, root.at(0x100, 64));
+    assert_eq!(frame.errors, []);
+    assert_eq!(frame.entities.len(), 2);
+    let (near, far) = (Some((600.0, 100.0)), Some((500.0, 150.0)));
+    for (index, world_screen, head_screen) in [(0, near, far), (1, far, near)] {
+        let found = &frame.entities[index];
+        let base = entity(index as u64);
+        assert_eq!(found.entity, base);
+        assert_eq!(found.world.role, "world_position");
+        assert_eq!(found.world.address, base + 0x50);
+        let at = (base - BASE) as usize;
+        assert_eq!(found.world.bytes, root.at(at + 0x50, 12));
+        assert_eq!(pixels(found.world_screen), world_screen);
+        let head = found.head.as_ref().unwrap();
+        assert_eq!(head.role, "head_position");
+        assert_eq!(head.address, base + 0x60);
+        assert_eq!(head.bytes, root.at(at + 0x60, 12));
+        assert_eq!(pixels(found.head_screen), head_screen);
+    }
+
+    // The camera and the list are read once, whatever the number of entities.
+    let mut reads = vec![(CAMERA, 64), (0x1008, 8)];
+    reads.extend((0..3).map(|index| (SCENE_LIST + index * 8, 8)));
+    for base in [entity(0), entity(1)] {
+        reads.extend([(base + 0x8, 8), (base + 0x50, 12)]);
+        reads.extend([(base + 0x8, 8), (base + 0x60, 12)]);
+    }
+    assert_eq!(root.reads(), reads);
+}
+
+#[test]
+fn a_scene_without_entities_is_only_the_camera() {
+    let frame = evaluate_scene(&scene_root(&[]), &visual(), 800, 400, 10).unwrap();
+    assert_eq!(frame.camera.address, CAMERA);
+    assert_eq!(frame.entities, []);
+    assert_eq!(frame.errors, []);
+}
+
+#[test]
+fn a_stale_entity_is_one_error_and_the_others_are_kept() {
+    let mut root = scene_root(&[(SHOWN, SHOWN); 4]);
+    // The first is not in memory, the second has no component, and the component of the third
+    // ends before the head.
+    put(&mut root, SCENE_LIST, &0x9000u64.to_le_bytes());
+    put(&mut root, entity(1) + 0x8, &[0; 8]);
+    let end = BASE + root.data.len() as u64;
+    let cut = end - 0x20;
+    put(&mut root, entity(2) + 0x8, &cut.to_le_bytes());
+    let frame = evaluate_scene(&root, &visual(), 800, 400, 4).unwrap();
+    let errors: Vec<_> = frame
+        .errors
+        .iter()
+        .map(|failed| (failed.entity, failed.error.code.as_str()))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (0x9000, "ReadFailed"),
+            (entity(1), "PointerUnreadable"),
+            (entity(2), "PartialRead"),
+        ]
+    );
+    assert_eq!(frame.entities.len(), 1);
+    assert_eq!(frame.entities[0].entity, entity(3));
+    assert_eq!(pixels(frame.entities[0].world_screen), Some((600.0, 100.0)));
+}
+
+#[test]
+fn a_position_that_is_not_on_the_screen_keeps_its_bytes() {
+    let off = [3.0, 0.0, 2.0];
+    let behind = [0.0, 0.0, -2.0];
+    let root = scene_root(&[(SHOWN, off), (behind, SHOWN), (off, behind)]);
+    let frame = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap();
+    assert_eq!(frame.errors, []);
+    let shown: Vec<_> = frame
+        .entities
+        .iter()
+        .map(|found| (found.world_screen.is_some(), found.head_screen.is_some()))
+        .collect();
+    assert_eq!(shown, [(true, false), (false, true), (false, false)]);
+    let last = &frame.entities[2];
+    assert_eq!(last.world.bytes, floats("", "f32", &off).bytes);
+    let head = last.head.as_ref().unwrap();
+    assert_eq!(head.bytes, floats("", "f32", &behind).bytes);
+}
+
+#[test]
+fn a_scene_without_all_of_its_roles_is_refused_before_a_read() {
+    let root = scene_root(&[(SHOWN, SHOWN)]);
+    let mut cases = Vec::new();
+    for name in [
+        "view_matrix",
+        "entity_list",
+        "list_stride",
+        "world_position",
+    ] {
+        let mut without = visual();
+        without.roles.retain(|role| role.role != name);
+        cases.push((without, name));
+        cases.push((
+            visual_with(named(name, ready(Location::Absent, None))),
+            name,
+        ));
+    }
+    let mut missing = visual();
+    missing.status = "INCOMPLETE";
+    missing.missing.push("health");
+    cases.push((missing, "INCOMPLETE for overlay"));
+    let mut invalid = visual();
+    invalid.status = "INCOMPLETE";
+    invalid.invalid.push(InvalidRole {
+        role: "health",
+        reason: "the role is stale".into(),
+    });
+    cases.push((invalid, "INCOMPLETE for overlay"));
+    for (visual, wanted) in cases {
+        let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+        assert_eq!(err.code, "InvalidArgument", "{wanted}");
+        assert!(err.message.ends_with(wanted), "{}", err.message);
+    }
+    assert_eq!(root.reads(), []);
+}
+
+#[test]
+fn a_camera_that_cannot_be_read_stops_a_scene() {
+    let root = scene_root(&[(SHOWN, SHOWN)]);
+    let err = evaluate_scene(&root, &visual_with(global(0x9000, "f32[16]")), 800, 400, 10);
+    assert_eq!(err.unwrap_err().code, "ReadFailed");
+    assert_eq!(root.reads(), [(0xA000, 64)]);
+
+    // A camera of the wrong type is refused also when there is nothing to project.
+    let root = scene_root(&[]);
+    let err = evaluate_scene(&root, &visual_with(global(0x100, "f32[3]")), 800, 400, 10);
+    assert_eq!(err.unwrap_err().code, "Unsupported");
+}
+
+#[test]
+fn a_list_that_cannot_be_read_stops_a_scene() {
+    let mut root = scene_root(&[(SHOWN, SHOWN)]);
+    put(&mut root, 0x1008, &0x9000u64.to_le_bytes());
+    let err = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap_err();
+    assert_eq!(err.code, "ReadFailed");
+    assert_eq!(root.reads(), [(CAMERA, 64), (0x1008, 8), (0x9000, 8)]);
+
+    let root = scene_root(&[(SHOWN, SHOWN)]);
+    let err = evaluate_scene(&root, &visual_with(stride(0)), 800, 400, 10).unwrap_err();
+    assert_eq!(err.code, "InvalidArgument");
+}
+
+#[test]
+fn a_position_role_that_no_entity_can_have_stops_a_scene() {
+    let root = scene_root(&[(SHOWN, SHOWN); 2]);
+    for name in ["world_position", "head_position"] {
+        for role in [
+            global(0x20, "f32[3]"),
+            components(&[0x8, 0x10], "cstr"),
+            components(&[0x8, 0x10], "f32[2]"),
+        ] {
+            let visual = visual_with(named(name, role));
+            let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+            assert_eq!(err.code, "Unsupported", "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_scene_has_no_more_entities_than_its_maximum() {
+    let root = scene_root(&[(SHOWN, SHOWN); 2]);
+    for (maximum, code) in [
+        (0, "InvalidArgument"),
+        (1, "EntityListTooLong"),
+        (3001, "InvalidArgument"),
+    ] {
+        let err = evaluate_scene(&root, &visual(), 800, 400, maximum).unwrap_err();
+        assert_eq!(err.code, code, "{maximum}");
+    }
+    for maximum in [2, 3000] {
+        let frame = evaluate_scene(&root, &visual(), 800, 400, maximum).unwrap();
+        assert_eq!(frame.entities.len(), 2);
+    }
+}
+
+#[test]
+fn a_scene_can_do_without_head_positions() {
+    let mut without = visual();
+    without.roles.retain(|role| role.role != "head_position");
+    let absent = visual_with(named("head_position", ready(Location::Absent, None)));
+    for visual in [without, absent] {
+        let root = scene_root(&[(SHOWN, SHOWN)]);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.errors, []);
+        let found = &frame.entities[0];
+        assert_eq!(pixels(found.world_screen), Some((600.0, 100.0)));
+        assert_eq!(found.head, None);
+        assert_eq!(found.head_screen, None);
+        assert_eq!(root.reads().last(), Some(&(entity(0) + 0x50, 12)));
     }
 }
