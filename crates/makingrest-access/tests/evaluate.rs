@@ -1,5 +1,6 @@
 //! Fixed-size visual roles read from made-up memory.
 
+use makingrest_access::evaluate::evaluate_entity_role;
 use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo, evaluate_role};
 use makingrest_bindb::visual::{Location, ReadyRole};
 use makingrest_wbcore::{AddressRef, FactStatus, PointerPath, TypedFailure, WbResult};
@@ -265,4 +266,88 @@ fn a_module_that_is_not_loaded_is_named() {
     let role = ready(Location::Address { address }, Some("ptr"));
     let err = evaluate_role(&FakeRoot::new(&[]), &role).unwrap_err();
     assert_eq!(err.code, "ModuleNotFound");
+}
+
+fn field(offset: u64, ty: &str) -> ReadyRole {
+    ready(Location::Offset { offset }, Some(ty))
+}
+
+#[test]
+fn an_entity_role_is_read_at_its_offset_from_each_base() {
+    for (base, offset, ty, len) in [
+        (0x1010, 0x20, "f32[3]", 12),
+        (0x1080, 0x20, "f32[3]", 12),
+        (0x1010, 0x8, "f32", 4),
+        (0x1080, 0x8, "f32", 4),
+        (0x1080, 0, "f32", 4),
+    ] {
+        let root = FakeRoot::new(&[]);
+        let found = evaluate_entity_role(&root, base, &field(offset, ty)).unwrap();
+        let address = base + offset;
+        assert_eq!(found.role, "view_matrix");
+        assert_eq!(found.address, address);
+        assert_eq!(found.ty, ty);
+        assert_eq!(found.bytes, root.at((address - BASE) as usize, len));
+        assert_eq!(root.reads(), [(address, len)]);
+    }
+}
+
+#[test]
+fn an_entity_role_that_cannot_be_read_is_refused_before_a_read() {
+    let address = AddressRef::module_rva(MODULE, 0x20);
+    let mut untyped = field(0x20, "ptr");
+    untyped.ty = None;
+    let mut cases = vec![
+        (0, field(0x20, "f32"), "InvalidArgument"),
+        (u64::MAX, field(1, "f32"), "InvalidArgument"),
+        (BASE, field(u64::MAX, "f32"), "InvalidArgument"),
+        // One byte over the limit of the root.
+        (BASE, field(0x20, "f32[16]"), "InvalidArgument"),
+        (BASE, untyped, "Unsupported"),
+    ];
+    for ty in [
+        "cstr", "wstr", "bytes", "inline", "f32[4]", "f32[]", "u8[16]", "ptr[2]", "",
+    ] {
+        cases.push((BASE, field(0x20, ty), "Unsupported"));
+    }
+    for location in [
+        Location::Address {
+            address: address.clone(),
+        },
+        Location::PointerPath {
+            path: PointerPath::new(address.clone(), vec![0x10]),
+        },
+        Location::AddressOperand {
+            operand: address.clone(),
+            next: address.clone(),
+        },
+        Location::OffsetOperand {
+            operand: address,
+            size: 4,
+        },
+        Location::Stride { stride: 8 },
+        Location::Links {
+            links: vec![(0, 1)],
+        },
+        Location::Bone { bone: 8 },
+        Location::Absent,
+    ] {
+        cases.push((BASE, ready(location, Some("ptr")), "Unsupported"));
+    }
+    let root = FakeRoot::new(&[]).limited(63);
+    for (base, role, code) in cases {
+        let err = evaluate_entity_role(&root, base, &role).unwrap_err();
+        assert_eq!(err.code, code, "0x{base:x} {role}");
+    }
+    assert_eq!(root.reads(), []);
+    let root = root.limited(64);
+    assert!(evaluate_entity_role(&root, BASE, &field(0x20, "f32[16]")).is_ok());
+}
+
+#[test]
+fn a_short_read_of_an_entity_role_gives_no_bytes() {
+    let root = FakeRoot::new(&[]);
+    let err = evaluate_entity_role(&root, 0x10F0, &field(0x8, "f32[3]")).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+    assert_eq!(err.message, "wanted 12 bytes at 0x10f8, got 8");
 }

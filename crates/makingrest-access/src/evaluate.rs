@@ -25,13 +25,69 @@ pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<Eva
     let hops = match &ready.location {
         Location::Address { .. } => false,
         Location::PointerPath { path } => !path.offsets.is_empty(),
-        other => {
-            return Err(TypedFailure::unsupported(
-                format!("role {} is not at one address: {other}", ready.role),
+        _ => {
+            return Err(unsupported_location(
+                ready,
+                "at one address",
                 "evaluate only roles located by an address or a pointer path",
             ));
         }
     };
+    read_fixed(root, ready, hops, || match &ready.location {
+        Location::PointerPath { path } => resolve_pointer_path(root, path),
+        Location::Address { address } => resolve_address(root, address),
+        _ => unreachable!("other locations are refused above"),
+    })
+}
+
+/// Reads exactly the bytes of a role that is at an offset in the entity at `entity_base`. Any
+/// other location or type is refused before the target is read, and so is a read that is larger
+/// than the root allows.
+pub fn evaluate_entity_role(
+    root: &dyn MemoryAccess,
+    entity_base: u64,
+    role: &ReadyRole,
+) -> WbResult<EvaluatedRole> {
+    if entity_base == 0 {
+        return Err(TypedFailure::invalid_argument(
+            "the entity base is null",
+            "pass the address of a live entity",
+        ));
+    }
+    let Location::Offset { offset } = &role.location else {
+        return Err(unsupported_location(
+            role,
+            "at an offset in an entity",
+            "evaluate only roles located by an offset",
+        ));
+    };
+    let address = entity_base.checked_add(*offset).ok_or_else(|| {
+        TypedFailure::invalid_argument(
+            format!(
+                "role {} is past the end of the address space: 0x{entity_base:x} + 0x{offset:x}",
+                role.role
+            ),
+            "check the entity base and the offset of the role",
+        )
+    })?;
+    read_fixed(root, role, false, || Ok(address))
+}
+
+fn unsupported_location(ready: &ReadyRole, wanted: &str, hint: &str) -> TypedFailure {
+    TypedFailure::unsupported(
+        format!("role {} is not {wanted}: {}", ready.role, ready.location),
+        hint,
+    )
+}
+
+/// Reads the bytes of a role's type at `address`, which is resolved only after the type and
+/// the size of the read are accepted. `hops` says that resolving it reads pointers.
+fn read_fixed(
+    root: &dyn MemoryAccess,
+    ready: &ReadyRole,
+    hops: bool,
+    address: impl FnOnce() -> WbResult<u64>,
+) -> WbResult<EvaluatedRole> {
     let ty = ready.ty.as_deref().unwrap_or("none");
     let len = fixed_len(ty).ok_or_else(|| {
         TypedFailure::unsupported(
@@ -51,11 +107,7 @@ pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<Eva
             "use a root that allows larger reads",
         ));
     }
-    let address = match &ready.location {
-        Location::PointerPath { path } => resolve_pointer_path(root, path)?,
-        Location::Address { address } => resolve_address(root, address)?,
-        _ => unreachable!("other locations are refused above"),
-    };
+    let address = address()?;
     Ok(EvaluatedRole {
         role: ready.role,
         address,
