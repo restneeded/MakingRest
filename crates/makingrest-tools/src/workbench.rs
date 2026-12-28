@@ -265,6 +265,20 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
+/// The `backend` commands: they check, choose, and start the local memory provider. The
+/// supervisor keeps a planner to `status` and `probe`.
+const BACKEND_COMMANDS: &[&str] = &["status", "probe", "select", "start"];
+
+/// The command families a profile may run. Only external mode has a local memory provider
+/// to choose, so `backend` goes with the mode, also for profiles stored before it existed.
+fn families(profile: &ToolProfile) -> Vec<&str> {
+    let mut families: Vec<&str> = profile.helper_commands.iter().map(String::as_str).collect();
+    if profile.mode == Mode::External && !families.contains(&"backend") {
+        families.push("backend");
+    }
+    families
+}
+
 /// The tool description: the mode's allowed command families and how to use them. What is
 /// learned about the target (engine, kind, anti-cheat) is left to the system prompt and
 /// the profile notes, so the tool list, which comes first in the provider's prompt cache,
@@ -273,7 +287,7 @@ pub fn describe(profile: &ToolProfile) -> String {
     let mut text = format!(
         "Build a working cheat: inspect the target, discover offsets on local game binaries, build, launch, and verify. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run in {} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
         profile.mode,
-        profile.helper_commands.join(", "),
+        families(profile).join(", "),
     );
     text.push_str(" To read code in a local binary, drop the `static` workbench call and call the analysis tool directly: for `static disasm` use `re_decompile` with view `assembly`; for `static xrefs` use `re_decompile` with view `callers`; to check a byte signature use `re_search` with kind `bytes`. Keep `static sig make` only to store a signature in the binary database.");
     text.push_str(" A result over 4K is saved to a file: the reply is then JSON with its `path`, the first 10 `entries`, and the total `count`. Add `--cap 16K` to a command to raise that limit.");
@@ -390,12 +404,8 @@ impl Tool for WorkbenchTool {
             .into();
         }
         let family = tokens[0].to_ascii_lowercase();
-        let allowed = wb
-            .profile
-            .helper_commands
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&family));
-        if !allowed {
+        let families = families(&wb.profile);
+        if !families.iter().any(|c| c.eq_ignore_ascii_case(&family)) {
             let profile = &wb.profile;
             return ToolFailure::new(
                 "CommandNotAllowed",
@@ -407,10 +417,21 @@ impl Tool for WorkbenchTool {
                 ),
                 format!(
                     "use one of the available helper commands: {}",
-                    profile.helper_commands.join(", ")
+                    families.join(", ")
                 ),
             )
             .into();
+        }
+        if family == "backend" {
+            let command = tokens.get(1).map_or("", String::as_str);
+            if !BACKEND_COMMANDS.contains(&command) {
+                return ToolFailure::new(
+                    "CommandNotAllowed",
+                    format!("`backend {command}` is not a backend command"),
+                    format!("use `backend` with one of: {}", BACKEND_COMMANDS.join(", ")),
+                )
+                .into();
+            }
         }
         if let Some(guard) = StateGuard::of(ctx)
             && names_state(&guard, &tokens)
@@ -699,6 +720,58 @@ mod tests {
         let out = tools.call(&ctx, "workbench", r#"{"command": "target probe --json"}"#);
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("ok"), "{}", out.content);
+    }
+
+    #[test]
+    fn backend_commands_run_in_external_mode_and_unknown_ones_are_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = fake_helper(dir.path(), "echo ran");
+        let known = [
+            "backend status",
+            "backend probe --provider process",
+            "backend select configured_bridge",
+            "backend start",
+        ];
+        let unknown = [
+            "backend",
+            "backend stop",
+            "backend --help",
+            "backend Select process",
+            "backend \"status start\"",
+        ];
+        for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+            let profile = profile(mode);
+            let external = mode == Mode::External;
+            assert_eq!(describe(&profile).contains("backend"), external, "{mode}");
+            let tools = Toolbox::standard().with_workbench(&profile);
+            let mut ctx = ToolContext::new(dir.path());
+            ctx.workbench = Some(context_for(
+                &helper,
+                dir.path(),
+                dir.path().join("wb"),
+                None,
+                profile,
+            ));
+            let run = |command: &str| {
+                tools.call(&ctx, "workbench", &json!({"command": command}).to_string())
+            };
+            for command in known {
+                let out = run(command);
+                if external {
+                    assert!(out.ok && out.content.contains("ran"), "{}", out.content);
+                } else {
+                    crate::failure::check::error(&out, "CommandNotAllowed", false);
+                    assert!(
+                        out.content.contains("not available for this profile"),
+                        "{}",
+                        out.content
+                    );
+                }
+            }
+            for command in unknown {
+                crate::failure::check::error(&run(command), "CommandNotAllowed", false);
+            }
+        }
     }
 
     #[test]

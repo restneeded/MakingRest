@@ -353,6 +353,15 @@ mod tests {
             .collect()
     }
 
+    /// Only external mode adds the `backend` family to those its profile lists.
+    fn backend_family(mode: Mode) -> &'static str {
+        if mode == Mode::External {
+            ", backend"
+        } else {
+            ""
+        }
+    }
+
     #[test]
     fn hinted_and_stored_profiles_get_the_same_tools_in_every_mode() {
         let default = offered(&resolve(&ProfileInputs::default()));
@@ -366,8 +375,9 @@ mod tests {
             assert_eq!(without_workbench(&expected), without_workbench(&default));
             let workbench = expected.iter().find(|s| s.name == "workbench").unwrap();
             let families = format!(
-                "in {mode} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
-                unhinted.helper_commands.join(", ")
+                "in {mode} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}{}.",
+                unhinted.helper_commands.join(", "),
+                backend_family(mode)
             );
             assert!(workbench.description.contains(&families), "{workbench:?}");
 
@@ -412,12 +422,11 @@ mod tests {
             let specs = offered(&old);
             assert_eq!(without_workbench(&specs), without_workbench(&default));
             let workbench = specs.iter().find(|s| s.name == "workbench").unwrap();
-            assert!(
-                workbench
-                    .description
-                    .contains("Allowed command families: target, session, build."),
-                "{workbench:?}"
+            let families = format!(
+                "Allowed command families: target, session, build{}.",
+                backend_family(mode)
             );
+            assert!(workbench.description.contains(&families), "{workbench:?}");
         }
     }
 

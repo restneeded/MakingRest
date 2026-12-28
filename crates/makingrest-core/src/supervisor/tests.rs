@@ -3806,6 +3806,9 @@ fn planner_workbench_commands_are_read_only() {
         "mem modules --pid 42 --cap 16K",
         "static disasm --binary \"C:\\Games\\My Driver\\client.dll\" --rva 0x10 --len 16",
         "payload verify-all",
+        "backend status",
+        "backend probe",
+        "backend probe --provider configured_bridge",
         "goal visual-status",
         "goal visual-status --binary game.exe",
         "goal visual-status --binary game.exe --feature overlay",
@@ -3827,6 +3830,12 @@ fn planner_workbench_commands_are_read_only() {
         "build --mode internal",
         "launch --pid 42",
         "verify number 100",
+        // Setting up the memory provider is the executor's work.
+        "backend select configured_bridge",
+        "backend start",
+        "\"backend\" 'start'",
+        "backend stop",
+        "backend",
         // A read through the driver root starts the driver service first.
         "mem read --root driver --pid 42 --addr 0x1234",
         "mem read --root=driver --pid 42 --addr 0x1234",
