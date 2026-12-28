@@ -83,8 +83,8 @@ pub use fingerprint::{
 };
 pub use game::{
     EXECUTABLE_KINDS, GAME_BRIEF_TOKENS, GameBrief, GameDetail, GamePatch, GameProfile, GameRecipe,
-    GameSummary, GameTarget, RecipeSlot, TargetCrash, TargetFact, TargetLink, TargetMemory,
-    UnlinkedTarget, target_fact_from_db, target_fact_from_re,
+    GameSummary, GameTarget, PreferredRoute, ROUTE_SLOT, RecipeSlot, TargetCrash, TargetFact,
+    TargetLink, TargetMemory, UnlinkedTarget, target_fact_from_db, target_fact_from_re,
 };
 pub use improve::{
     Debrief, DebriefInput, Insight, Proposal, analyse, save as save_debrief, write_back,

@@ -15,8 +15,8 @@ use crate::matching::{FactQuery, Match};
 use crate::re_evidence::{ReFact, ReTarget, ReTargetSeen};
 use crate::sqlite::backend;
 use crate::{
-    MemoryError, MemoryRecord, PlatformTag, RecordId, RecordKind, RecordStatus, Scope, SqliteStore,
-    Topic, normalize_key,
+    Evidence, MemoryError, MemoryRecord, MemoryStore, Origin, Placed as PlacedRecord, PlatformTag,
+    Proposed, RecordId, RecordKind, RecordStatus, Scope, SqliteStore, Topic, normalize_key,
 };
 use makingrest_bindb::BinaryDb;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -178,6 +178,22 @@ pub struct GameRecipe {
     pub menu: Option<RecipeSlot>,
     pub mode: Option<String>,
     pub target_hash: Option<String>,
+}
+
+/// The slot that holds a game's preferred route: the provider or path a run works through.
+pub const ROUTE_SLOT: &str = "route.preferred";
+
+/// Longest route name, in bytes.
+const ROUTE_NAME_MAX: usize = 64;
+
+/// The route chosen for a game, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreferredRoute {
+    pub record_id: u64,
+    pub route: String,
+    pub reason: Option<String>,
+    pub run_id: Option<String>,
+    pub updated_at: i64,
 }
 
 /// Everything the Memory tab and CLI show for one game.
@@ -1299,6 +1315,97 @@ impl SqliteStore {
         };
         let ids = self.ids(sql, params![scope, game_id])?;
         self.get_all(ids)
+    }
+
+    /// Stores the route a run chose for a game. Only the parent run calls this: a subagent
+    /// reports what it found and the parent decides. The same route confirms the stored
+    /// choice and keeps its reason, another one replaces it.
+    ///
+    /// `route` is a short name such as `configured_bridge`: lower case letters, digits,
+    /// `_`, `-`, and `.`. The three separators count as the same character.
+    pub fn set_route_for_game(
+        &mut self,
+        game_id: &str,
+        run_id: &str,
+        route: &str,
+        reason: &str,
+    ) -> Result<PlacedRecord, MemoryError> {
+        let game_id = self
+            .game_profile(game_id)?
+            .ok_or_else(|| MemoryError::Backend(format!("no game has the id `{game_id}`")))?
+            .id;
+        let route = route.trim();
+        let named = route.contains(|c: char| c.is_ascii_alphanumeric())
+            && route.len() <= ROUTE_NAME_MAX
+            && route.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.')
+            });
+        if !named {
+            return Err(MemoryError::Backend(format!(
+                "`{route}` is not a route name: use up to {ROUTE_NAME_MAX} lower case letters, digits, `_`, `-`, or `.`"
+            )));
+        }
+        let reason = crate::redact(reason.trim()).as_str().to_string();
+        // Canonical keys drop bare numbers and word endings and ignore slots. One joined
+        // word keeps `bridge-1` and `bridge-2` apart, and a route apart from other notes.
+        let trigger = format!("preferred_{}_route", route.replace(['-', '.'], "_"));
+        let placed = self.place(Proposed {
+            run_id: run_id.to_string(),
+            project_id: None,
+            game_id: Some(game_id.clone()),
+            target_hash: None,
+            kind: RecordKind::Fact,
+            origin: Origin::Decision,
+            topic: Some(Topic::Tooling),
+            slot: Some(ROUTE_SLOT.to_string()),
+            trigger,
+            action: route.to_string(),
+            why: (!reason.is_empty()).then_some(reason),
+            paths: vec![],
+            check: None,
+            evidence: vec![],
+        })?;
+        // Merged games can bring a route each. The one just chosen is the only one left.
+        for other in self.route_records(&game_id)? {
+            if other.id != placed.id() {
+                self.supersede(
+                    other.id,
+                    placed.id(),
+                    &format!("run {run_id} chose the route {route}"),
+                )?;
+            }
+        }
+        Ok(placed)
+    }
+
+    /// The preferred route of a game, or None when no run has chosen one.
+    pub fn route_for_game(&self, game_id: &str) -> Result<Option<PreferredRoute>, MemoryError> {
+        let Some(record) = self.route_records(game_id)?.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(Some(PreferredRoute {
+            record_id: record.id.0,
+            route: record.body.note,
+            reason: record.body.meta.why,
+            run_id: record.body.evidence.iter().rev().find_map(|e| match e {
+                Evidence::Run(run) => Some(run.clone()),
+                _ => None,
+            }),
+            updated_at: record
+                .updated_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        }))
+    }
+
+    /// Live records in a game's route slot, newest first.
+    fn route_records(&self, game_id: &str) -> Result<Vec<MemoryRecord>, MemoryError> {
+        let mut records = self.records_for_game(game_id, false)?;
+        records.retain(|record| {
+            record.body.meta.slot.as_deref() == Some(ROUTE_SLOT)
+                && matches!(record.body.scope, Scope::Game(_))
+        });
+        Ok(records)
     }
 }
 
