@@ -53,6 +53,7 @@ mod repeats;
 mod session;
 mod tool_dispatch;
 mod types;
+mod unreported;
 mod verification;
 
 use crate::agent::{Budget, GoalImage, complete_with_retry};

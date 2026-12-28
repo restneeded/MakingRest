@@ -6555,6 +6555,294 @@ impl crate::parallel::Launcher for FakeLauncher {
     fn stop_run(&self, _run_id: &str) {}
 }
 
+/// The first handoff of the stored run.
+fn first_handoff(h: &Harness) -> Delegation {
+    let state = h.tasks.run("run-1").unwrap().unwrap().state;
+    let state: RunState = serde_json::from_value(state).unwrap();
+    state.delegations.into_iter().next().unwrap()
+}
+
+/// What is kept of executor 1 when it logged `events` into the planner's log and ended
+/// as `outcome`. The planner's log has a file when `on_disk`.
+fn kept_of(
+    events: &[(EventKind, Value)],
+    outcome: &str,
+    detail: Option<&str>,
+    on_disk: bool,
+) -> Option<crate::delegate::Unreported> {
+    let mut h = Harness::new();
+    let dir = h.dir.path().to_path_buf();
+    if on_disk {
+        std::fs::write(dir.join("events.jsonl"), "").unwrap();
+    }
+    for (kind, data) in events {
+        h.log
+            .append(
+                EventKind::Executor,
+                crate::delegate::wrap(1, *kind, data.clone()),
+            )
+            .unwrap();
+    }
+    // Another executor's events are not this one's.
+    let other = json!({"step": 9, "text": "someone else"});
+    h.log
+        .append(
+            EventKind::Executor,
+            crate::delegate::wrap(2, EventKind::ModelMessage, other),
+        )
+        .unwrap();
+    let mut setup = Setup::new(&dir);
+    setup.settings.run_dir = Some(dir.clone());
+    setup.state.delegations = vec![Delegation {
+        number: 1,
+        ..Delegation::default()
+    }];
+    setup.with(&mut h, |sup| {
+        sup.note_unreported(1, outcome, detail, None);
+        sup.state.delegations[0].unreported.clone()
+    })
+}
+
+#[test]
+fn an_executor_that_stops_after_text_leaves_its_last_message() {
+    let mut h = Harness::new();
+    let mut planner = plan_and_delegate();
+    let mut executor = script(json!([
+        {"text": "Looking around first."},
+        {"text": "The parser is in lexer.rs."},
+    ]));
+    h.start_planning(
+        &mut planner,
+        &mut executor,
+        GoalContract::new("create done.txt", 6, 600),
+    );
+    let handoff = first_handoff(&h);
+    assert_eq!(handoff.outcome.as_deref(), Some("model_stopped"));
+    let kept = handoff.unreported.unwrap();
+    assert_eq!(kept.reason, "model_stopped: The parser is in lexer.rs.");
+    assert_eq!(kept.message.unwrap().text, "The parser is in lexer.rs.");
+    assert_eq!(kept.action, None);
+    // This run logs in memory only, which is said rather than a path made up.
+    assert_eq!(
+        kept.log,
+        crate::delegate::ChildLog::Missing {
+            why: "the planner's run has no log file".into()
+        }
+    );
+}
+
+#[test]
+fn an_executor_that_stops_after_a_tool_call_leaves_the_call_and_its_status() {
+    use crate::delegate::{ActionStatus, ChildLog};
+    let message = (
+        EventKind::ModelMessage,
+        json!({"step": 3, "text": "Running the tests."}),
+    );
+    let silent = (EventKind::ModelMessage, json!({"step": 4, "text": " "}));
+    let called = (
+        EventKind::ToolCall,
+        json!({"step": 4, "id": "c4", "name": "shell", "arguments": "{\"command\": \"cargo test\"}"}),
+    );
+    let answered = |id: &str, ok: bool| {
+        (
+            EventKind::ToolResult,
+            json!({"step": 4, "id": id, "name": "shell", "ok": ok, "content": "2 failed"}),
+        )
+    };
+    let begun = vec![message, silent, called];
+    for (answer, status, result) in [
+        (None, ActionStatus::Unanswered, None),
+        (Some(answered("c3", true)), ActionStatus::Unanswered, None),
+        (
+            Some(answered("c4", false)),
+            ActionStatus::Failed,
+            Some("2 failed"),
+        ),
+        (
+            Some(answered("c4", true)),
+            ActionStatus::Ok,
+            Some("2 failed"),
+        ),
+    ] {
+        let mut events = begun.clone();
+        events.extend(answer);
+        let kept = kept_of(&events, "step_budget", None, true).unwrap();
+        assert_eq!(kept.reason, "step_budget");
+        let said = kept.message.unwrap();
+        assert_eq!((said.step, said.text.as_str()), (3, "Running the tests."));
+        let action = kept.action.unwrap();
+        assert_eq!((action.step, action.status), (4, status));
+        assert_eq!(action.call, "shell: cargo test");
+        assert_eq!(action.result.as_deref(), result);
+        assert!(
+            matches!(&kept.log, ChildLog::Planner { path, executor: 1 } if path.ends_with("events.jsonl")),
+            "{:?}",
+            kept.log
+        );
+    }
+}
+
+#[test]
+fn an_executor_that_stops_before_any_activity_says_so() {
+    use crate::delegate::ChildLog;
+    let started = [(EventKind::RunStarted, json!({"goal": "x"}))];
+    let kept = kept_of(&started, "stopped", Some("the stop hotkey"), true).unwrap();
+    assert_eq!(kept.reason, "stopped: the stop hotkey");
+    assert_eq!((kept.message, kept.action), (None, None));
+    assert!(matches!(kept.log, ChildLog::Planner { .. }));
+
+    let kept = kept_of(&[], "not_run", Some("no model"), true).unwrap();
+    assert_eq!((kept.message, kept.action), (None, None));
+    assert_eq!(
+        kept.log,
+        ChildLog::Missing {
+            why: "it ended before it logged anything".into()
+        }
+    );
+}
+
+#[test]
+fn what_is_kept_of_an_executor_without_a_report_is_clipped() {
+    let long = "x".repeat(50_000);
+    let events = [
+        (EventKind::ModelMessage, json!({"step": 1, "text": long})),
+        (
+            EventKind::ToolCall,
+            json!({"step": 1, "id": "a", "name": "write_file",
+                "arguments": json!({"path": long, "content": long}).to_string()}),
+        ),
+        (
+            EventKind::ToolResult,
+            json!({"step": 1, "id": "a", "ok": false, "content": long}),
+        ),
+    ];
+    let kept = kept_of(&events, "model_failed", Some(&long), true).unwrap();
+    let action = kept.action.unwrap();
+    for text in [
+        kept.reason,
+        kept.message.unwrap().text,
+        action.call,
+        action.result.unwrap(),
+    ] {
+        assert!(text.chars().count() <= 601, "{}", text.chars().count());
+        assert!(text.ends_with('\u{2026}'));
+    }
+}
+
+#[test]
+fn an_executor_that_reported_keeps_no_last_activity() {
+    let events = [(EventKind::ModelMessage, json!({"step": 1, "text": "hi"}))];
+    for outcome in ["verified", "finished", "needs_review", "stuck"] {
+        assert_eq!(kept_of(&events, outcome, Some("a report"), true), None);
+    }
+    assert!(kept_of(&events, "stuck", Some(" "), true).is_some());
+
+    let mut h = Harness::new();
+    let mut planner = plan_and_delegate();
+    let mut executor = script(json!([
+        call("write_file", json!({"path": "done.txt", "content": "yes"})),
+        call("finish", json!({"summary": "wrote done.txt"})),
+    ]));
+    let mut contract = GoalContract::new("create done.txt", 20, 600);
+    contract.add_command(file_exists_check(), 0);
+    h.start_planning(&mut planner, &mut executor, contract);
+    let handoff = first_handoff(&h);
+    assert_eq!(handoff.summary.as_deref(), Some("wrote done.txt"));
+    let stored = serde_json::to_value(&handoff).unwrap();
+    assert!(stored.get("unreported").is_none(), "{stored}");
+}
+
+#[test]
+fn a_side_by_side_executor_without_a_report_points_at_its_own_log() {
+    use crate::delegate::ChildLog;
+    let mut h = Harness::new();
+    let state = tempfile::tempdir().unwrap();
+    let there = crate::paths::events_path(state.path(), "run-1-x1");
+    let mut log = crate::eventlog::JsonlEventLog::create(&there).unwrap();
+    log.append(
+        EventKind::ModelMessage,
+        json!({"step": 2, "text": "Halfway."}),
+    )
+    .unwrap();
+    let gone = crate::paths::events_path(state.path(), "run-1-x2");
+    let mut setup = Setup::new(h.dir.path());
+    setup.settings.run_dir = Some(crate::paths::run_dir(state.path(), "run-1"));
+    // Killed while both ran: each is looked for in its own run folder.
+    setup.state.delegations = [1, 2]
+        .map(|number| Delegation {
+            number,
+            run_id: format!("run-1-x{number}"),
+            worktree: Some("gone".into()),
+            ..Delegation::default()
+        })
+        .to_vec();
+    let settled = setup.with(&mut h, |sup| {
+        sup.settle_interrupted_delegation().unwrap();
+        sup.state.delegations.clone()
+    });
+    let [first, second] = [0, 1].map(|i| settled[i].unreported.clone().unwrap());
+    assert_eq!(settled[0].outcome.as_deref(), Some("interrupted"));
+    assert!(first.reason.starts_with("interrupted: "));
+    assert_eq!(first.message.unwrap().text, "Halfway.");
+    assert_eq!(
+        first.log,
+        ChildLog::Own {
+            path: there.display().to_string()
+        }
+    );
+    assert_eq!((second.message, second.action), (None, None));
+    assert!(
+        matches!(&second.log, ChildLog::Missing { why } if why.contains(&gone.display().to_string())),
+        "{:?}",
+        second.log
+    );
+}
+
+#[test]
+fn a_batch_keeps_why_each_executor_without_a_report_stopped() {
+    let mut h = Harness::new();
+    if !two_files(&h) {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let launcher = FailingLauncher {
+        logs: state.path().to_path_buf(),
+        launched: Default::default(),
+    };
+    let task = |file: &str| {
+        json!({"task": format!("Make {file} hold the line yes."), "step": 1, "owns": [file], "checks": ["exit 1"],
+            "detail": format!("{file} is a fixture on its own; nothing else reads it, so write only {file}."),
+            "actions": [format!("Create {file} holding the single line yes"), format!("In {file}, end the line with a newline")]})
+    };
+    let mut planner = script(json!([
+        call(
+            "update_plan",
+            json!({"brief": "Two plain text files in a test repository. Each holds one short line ending in a newline; nothing reads them but the checks.", "steps": [
+                {"title": "Fixtures", "detail": "Write a and b, side by side."},
+            ]})
+        ),
+        call(
+            "delegate_parallel",
+            json!({"tasks": [task("a.txt"), task("b.txt")]})
+        ),
+        call("finish", json!({"summary": "gave up"})),
+    ]));
+    run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+    assert_eq!(
+        launcher.launched.borrow().len(),
+        2,
+        "{:?}",
+        h.events(EventKind::ToolResult)
+    );
+    let kept = first_handoff(&h).unreported.unwrap();
+    assert_eq!(kept.reason, "step_budget: out of steps");
+    assert!(
+        matches!(&kept.log, crate::delegate::ChildLog::Own { path } if Path::new(path).is_file()),
+        "{:?}",
+        kept.log
+    );
+}
+
 /// Stands in for two executor processes: the first finishes, the second is stopped by
 /// the person through the stop file in its own run folder.
 struct StoppedLauncher {

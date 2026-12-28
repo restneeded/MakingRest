@@ -215,6 +215,7 @@ impl<'a> Supervisor<'a> {
             Ok(report) => report,
             Err(SupervisorError::Setup(message)) => {
                 let content = format!("not run: {message}");
+                self.note_unreported(number, "not_run", Some(&message), None);
                 self.finish_delegation(number, "not_run", 0, TokenTotals::default())?;
                 self.set_step_status(ask.step, StepStatus::Failed, "delegate failed")?;
                 self.answer(step, call, false, &content, json!({"executor": number}))?;
@@ -290,6 +291,7 @@ impl<'a> Supervisor<'a> {
         }
         let declined = delegate::declined(label, report.outcome.detail());
         self.note_declined(number, declined);
+        self.note_unreported(number, label, report.outcome.detail(), None);
         self.finish_delegation(number, label, report.steps, child_state.tokens)?;
         self.note_summary(number, report.outcome.detail());
         let status = if done {
@@ -1018,6 +1020,11 @@ impl<'a> Supervisor<'a> {
                 follower.number,
                 delegate::declined(label, detail.as_deref()),
             );
+            let own_log = follower
+                .events
+                .clone()
+                .ok_or_else(|| "it did not start, so it has no log".to_string());
+            self.note_unreported(follower.number, label, detail.as_deref(), Some(own_log));
             self.finish_delegation(follower.number, label, summary.steps, summary.tokens)?;
             self.note_summary(follower.number, summary.detail.as_deref());
             // Several executors may share a phase: it is done only when none failed.
@@ -1151,6 +1158,21 @@ impl<'a> Supervisor<'a> {
             .and_then(|r| serde_json::from_value::<RunState>(r.state).ok())
             .map(|s| s.tokens)
             .unwrap_or_default();
+        // One in its own process logs in a run folder beside the planner's.
+        let own_log = open.worktree.as_ref().map(|_| {
+            self.settings
+                .run_dir
+                .as_deref()
+                .and_then(crate::quirks::state_dir_of)
+                .map(|state| crate::paths::events_path(state, &open.run_id))
+                .ok_or_else(|| "the planner's run has no folder to find its log by".to_string())
+        });
+        self.note_unreported(
+            open.number,
+            "interrupted",
+            Some("the planner's run was stopped before it got a report"),
+            own_log,
+        );
         self.finish_delegation(open.number, "interrupted", 0, tokens)?;
         self.set_step_status(open.step, StepStatus::Pending, "interrupted")?;
         Ok(())

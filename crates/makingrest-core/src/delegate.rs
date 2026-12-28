@@ -636,6 +636,68 @@ pub struct Delegation {
     /// Its model declined the task, rather than failing at it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
+    /// What it was last doing, when it ended without a report of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreported: Option<Unreported>,
+}
+
+/// What is known of an executor run that ended without a report. Every text is clipped;
+/// the log has the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreported {
+    /// Why it stopped: its outcome, with the detail when there was one.
+    pub reason: String,
+    /// The last thing its model said, None when it said nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<LastMessage>,
+    /// Its last tool call, None when it made none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<LastAction>,
+    pub log: ChildLog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastMessage {
+    pub step: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastAction {
+    pub step: u32,
+    /// The tool and what it was called with, in a line.
+    pub call: String,
+    pub status: ActionStatus,
+    /// What the tool answered, None while it is unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    Ok,
+    Failed,
+    /// The run ended before the tool answered.
+    Unanswered,
+}
+
+/// Where an executor run's events are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChildLog {
+    /// In a log of its own, as a run beside others has.
+    Own {
+        path: String,
+    },
+    /// In the planner's log, as the `Executor` events with this number.
+    Planner {
+        path: String,
+        executor: u32,
+    },
+    Missing {
+        why: String,
+    },
 }
 
 /// What the planner asked for in a `delegate` call.
