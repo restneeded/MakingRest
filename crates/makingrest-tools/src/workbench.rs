@@ -478,6 +478,9 @@ impl Tool for WorkbenchTool {
         if let Some(dir) = &ctx.game_dir {
             envs.push(("MAKINGREST_GAME_DIR".into(), dir.display().to_string()));
         }
+        if let Some(run_id) = &ctx.run_id {
+            envs.push((crate::shell::RUN_ID_ENV.into(), run_id.clone()));
+        }
         let env_refs: Vec<(&str, &str)> =
             envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let output = match run_program(

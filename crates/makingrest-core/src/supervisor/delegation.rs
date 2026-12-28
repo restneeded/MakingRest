@@ -186,6 +186,8 @@ impl<'a> Supervisor<'a> {
         };
         // A command it runs is cut short by its own stop as well as the run's.
         let mut child_ctx = self.ctx.clone();
+        // What it finds is recorded as its own, not as this run's.
+        child_ctx.run_id = Some(child_id.clone());
         child_ctx
             .keep_out
             .extend(beside.into_iter().flat_map(|(_, owns)| owns));
@@ -223,6 +225,7 @@ impl<'a> Supervisor<'a> {
                 if let Some(unreported) = self.unreported(number) {
                     content.push_str(&format!("\n\n{}", unreported.activity()));
                 }
+                content.push_str(&format!("\n\n{}", self.child_facts(&child_id)));
                 self.finish_delegation(number, "not_run", 0, TokenTotals::default())?;
                 self.set_step_status(ask.step, StepStatus::Failed, "delegate failed")?;
                 self.answer(step, call, false, &content, json!({"executor": number}))?;
@@ -282,6 +285,7 @@ impl<'a> Supervisor<'a> {
             person: &child_state.person_messages,
         }
         .text();
+        content.push_str(&format!("\n\n{}", self.child_facts(&child_id)));
         if person_stopped {
             content.push_str(PERSON_STOPPED);
         }
@@ -1028,13 +1032,14 @@ impl<'a> Supervisor<'a> {
                 )
             };
             reports.push(format!(
-                "Task{}: {}\n{text}\n{merge}{crosswork}{}",
+                "Task{}: {}\n{text}\n{merge}{crosswork}\n\n{}{}",
                 if lone {
                     String::new()
                 } else {
                     format!(" {}", i + 1)
                 },
                 clip_line(&run.task, 120),
+                self.child_facts(&run.run_id),
                 if follower.person_stopped {
                     PERSON_STOPPED
                 } else {
@@ -1217,10 +1222,11 @@ impl<'a> Supervisor<'a> {
         // The call that handed it out is answered as interrupted, without a report.
         if let Some(unreported) = self.unreported(open.number) {
             let note = format!(
-                "Executor run {} left no report. Why it stopped: {}\n{}",
+                "Executor run {} left no report. Why it stopped: {}\n{}\n\n{}",
                 open.number,
                 unreported.reason,
-                unreported.activity()
+                unreported.activity(),
+                self.child_facts(&open.run_id)
             );
             self.pending_notes.push(note);
         }

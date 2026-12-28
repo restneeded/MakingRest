@@ -183,7 +183,11 @@ fn syntax_note() -> &'static str {
     }
 }
 
-pub(crate) fn shell_command(command: &str) -> io::Result<Prepared> {
+/// Names the run a command's facts belong to, for the helper that records them.
+pub(crate) const RUN_ID_ENV: &str = "MAKINGREST_RUN_ID";
+
+/// `run_id` is set only for a run that is not the one this process was started for.
+pub(crate) fn shell_command(command: &str, run_id: Option<&str>) -> io::Result<Prepared> {
     #[cfg(windows)]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,6 +206,12 @@ pub(crate) fn shell_command(command: &str) -> io::Result<Prepared> {
         } else {
             chain_for_classic(command)
         };
+        // Set by the script, since a PowerShell kept running has its environment already.
+        // It puts that back after each script.
+        if let Some(run_id) = run_id {
+            let run_id = run_id.replace('\'', "''");
+            bytes.extend_from_slice(format!("$env:{RUN_ID_ENV} = '{run_id}'\n").as_bytes());
+        }
         bytes.extend_from_slice(powershell_script(&command).as_bytes());
         std::fs::write(&path, bytes)?;
         let mut cmd = Command::new(&powershell().program);
@@ -232,6 +242,9 @@ pub(crate) fn shell_command(command: &str) -> io::Result<Prepared> {
     {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command);
+        if let Some(run_id) = run_id {
+            cmd.env(RUN_ID_ENV, run_id);
+        }
         Ok(Prepared {
             command: cmd,
             script: None,
@@ -253,21 +266,23 @@ pub fn run_shell(
     timeout: Duration,
     output_cap: usize,
 ) -> io::Result<ShellOutput> {
-    run_shell_until(command, cwd, timeout, output_cap, None)
+    run_shell_until(command, cwd, timeout, output_cap, None, None)
 }
 
-/// `run_shell`, but the command is also killed as soon as `cancel` says so.
+/// `run_shell`, but the command is also killed as soon as `cancel` says so, and records
+/// facts under `run_id` when one is given.
 pub fn run_shell_until(
     command: &str,
     cwd: &Path,
     timeout: Duration,
     output_cap: usize,
     cancel: Option<&Cancel>,
+    run_id: Option<&str>,
 ) -> io::Result<ShellOutput> {
     let Prepared {
         command: mut cmd,
         script,
-    } = shell_command(command)?;
+    } = shell_command(command, run_id)?;
     // A PowerShell kept running takes the same script, without starting one each time.
     #[cfg(windows)]
     if let Some(path) = &script
@@ -675,7 +690,12 @@ impl ShellTool {
             Some(Value::Bool(true)) => {
                 return ctx
                     .jobs
-                    .start(command, &ctx.workdir, ctx.cancel.clone())
+                    .start(
+                        command,
+                        &ctx.workdir,
+                        ctx.cancel.clone(),
+                        ctx.run_id.as_deref(),
+                    )
                     .map(ToolResult::ok);
             }
             Some(other) => {
@@ -691,8 +711,15 @@ impl ShellTool {
             .map(Duration::from_secs)
             .map_or(ctx.shell_timeout, |asked| asked.min(ctx.shell_timeout));
         let cap = cap_arg(args, ctx.output_cap)?;
-        let out = run_shell_until(command, &ctx.workdir, timeout, cap, ctx.cancel.as_ref())
-            .map_err(|e| run_failure(&e))?;
+        let out = run_shell_until(
+            command,
+            &ctx.workdir,
+            timeout,
+            cap,
+            ctx.cancel.as_ref(),
+            ctx.run_id.as_deref(),
+        )
+        .map_err(|e| run_failure(&e))?;
         // Neither is retryable: the command was ended part way, and what it had done by
         // then is not undone.
         let cut_short = if out.cancelled {
@@ -956,6 +983,25 @@ mod tests {
     }
 
     #[test]
+    fn a_run_id_reaches_its_own_command_and_not_the_next() {
+        let dir = tmp();
+        let show = if cfg!(windows) {
+            "Write-Output \"run=[$env:MAKINGREST_RUN_ID]\""
+        } else {
+            "echo \"run=[$MAKINGREST_RUN_ID]\""
+        };
+        let run = |id: Option<&str>| {
+            let limit = Duration::from_secs(60);
+            run_shell_until(show, dir.path(), limit, 4096, None, id)
+                .unwrap()
+                .stdout
+        };
+        let before = run(None);
+        assert!(run(Some("it's-x1")).contains("run=[it's-x1]"));
+        assert_eq!(run(None), before);
+    }
+
+    #[test]
     fn a_cancel_kills_the_command_early() {
         let dir = tmp();
         let sleep = if cfg!(windows) {
@@ -971,6 +1017,7 @@ mod tests {
             Duration::from_secs(60),
             4096,
             Some(&cancel),
+            None,
         )
         .unwrap();
         assert!(out.cancelled);

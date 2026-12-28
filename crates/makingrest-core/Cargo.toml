@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+makingrest-bindb = { workspace = true, optional = true }
 makingrest-goal = { workspace = true, optional = true }
 makingrest-memory.workspace = true
 makingrest-models.workspace = true
@@ -28,6 +29,7 @@ dirs = "7"
 default = ["agent"]
 agent = [
     "dep:base64",
+    "dep:makingrest-bindb",
     "dep:makingrest-control",
     "dep:makingrest-goal",
     "dep:makingrest-perception",

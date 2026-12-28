@@ -316,6 +316,8 @@ struct Inner {
     current: Option<String>,
     /// What the current call asked for, kept with a saved result.
     asked: String,
+    /// The run the current call's findings are recorded under, when not the toolkit's own.
+    finder: Option<String>,
     store: Option<SqliteStore>,
     store_failed: bool,
     /// Spill counters; analysis counters come from the engine.
@@ -381,7 +383,21 @@ impl ReToolkit {
         workdir: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> ReOutput {
+        self.call_for(None, name, args, workdir, cancel)
+    }
+
+    /// `call` for an executor that shares its planner's toolkit: findings it records are
+    /// its own. Targets and crashes stay with the toolkit's run, which goes on with them.
+    pub fn call_for(
+        &self,
+        finder: Option<&str>,
+        name: &str,
+        args: &Value,
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> ReOutput {
         let mut inner = self.lock();
+        inner.finder = finder.map(str::to_string);
         inner.current = None;
         inner.asked = asked_for(args);
         let result = match name {
@@ -1348,7 +1364,7 @@ impl ReToolkit {
         hash: &str,
         items: &[Value],
     ) -> Result<Value, String> {
-        let run_id = self.cfg.run_id.clone();
+        let run_id = inner.finder.clone().or_else(|| self.cfg.run_id.clone());
         let store = self
             .store(inner)
             .ok_or("no evidence store is configured for this run, so findings cannot be saved")?;
@@ -2112,6 +2128,29 @@ mod tests {
         crate::crash::tests::write_dump(f.dir.path(), name, code, in_ntdll)
             .display()
             .to_string()
+    }
+
+    #[test]
+    fn a_finding_is_recorded_under_the_run_that_made_it() {
+        let f = fixture(4096);
+        let record = |finder: Option<&str>, key: &str| {
+            let args = json!({"path": "game.exe", "record": [
+                {"kind": "offset", "key": key, "value": "+0x10", "status": "observed"}]});
+            let out = f
+                .kit
+                .call_for(finder, "re_evidence", &args, f.dir.path(), &never);
+            assert!(out.ok, "{}", out.content);
+        };
+        record(Some("run-1-x1"), "player.hp");
+        record(None, "player.mana");
+        let store = SqliteStore::open(f.dir.path().join("memory.db")).unwrap();
+        for (run, key) in [("run-1-x1", "player.hp"), ("run-1", "player.mana")] {
+            let facts = store.re_facts_for_run(run).unwrap();
+            let keys: Vec<&str> = facts.iter().map(|f| f.key.as_str()).collect();
+            assert_eq!(keys, [key], "{run}");
+        }
+        // The target stays with the toolkit's run, which goes on with it.
+        assert!(store.re_latest_target_for_run("run-1").unwrap().is_some());
     }
 
     #[test]

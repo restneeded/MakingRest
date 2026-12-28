@@ -325,6 +325,7 @@ impl Jobs {
         command: &str,
         cwd: &Path,
         cancel: Option<Cancel>,
+        run_id: Option<&str>,
     ) -> Result<String, ToolFailure> {
         // Held until the job is in the list, so calls at the same time get ids of their
         // own and cannot pass the limit together.
@@ -346,7 +347,7 @@ impl Jobs {
         let Prepared {
             command: mut cmd,
             script,
-        } = shell_command(command).map_err(|e| run_failure(&e))?;
+        } = shell_command(command, run_id).map_err(|e| run_failure(&e))?;
         let mut child = spawn(&mut cmd, cwd).map_err(|e| {
             if let Some(script) = &script {
                 let _ = std::fs::remove_file(script);
@@ -810,7 +811,10 @@ mod tests {
         let args = json!({ "command": "echo x", "background": true }).to_string();
         check::error(&tools.call(&gone, "shell", &args), "LaunchFailed", false);
         // The folder can also go between that check and the start.
-        let late = ctx.jobs.start("echo x", &gone.workdir, None).unwrap_err();
+        let late = ctx
+            .jobs
+            .start("echo x", &gone.workdir, None, None)
+            .unwrap_err();
         check::error(&late.into(), "LaunchFailed", false);
         assert_eq!(start(&tools, &ctx, "echo x"), "job-1");
     }

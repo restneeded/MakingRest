@@ -104,6 +104,9 @@ pub struct ToolContext {
     /// MakingRest's state folder, which holds goals.db and every run's data. Tools may read
     /// it and never change it. Without it, the folder is told from `run_dir`.
     pub state_dir: Option<PathBuf>,
+    /// The run that facts found through this context are recorded under, when it is not
+    /// the one this process was started for: an executor run inside its planner's process.
+    pub run_id: Option<String>,
     /// What each step of the run changed, kept by the toolbox for `diff_since` and for
     /// `read_file` with `since`.
     pub steps: StepHistory,
@@ -125,6 +128,7 @@ impl ToolContext {
             game_dir: None,
             run_dir: None,
             state_dir: None,
+            run_id: None,
             steps: StepHistory::default(),
             jobs: Jobs::default(),
         }

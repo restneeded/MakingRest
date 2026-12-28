@@ -34,7 +34,13 @@ impl Tool for ReTool {
 
     fn call(&self, ctx: &ToolContext, args: &Value) -> ToolResult {
         let cancel = || ctx.cancel.as_ref().is_some_and(|c| c.is_set());
-        let out = self.kit.call(self.spec.name, args, &ctx.workdir, &cancel);
+        let out = self.kit.call_for(
+            ctx.run_id.as_deref(),
+            self.spec.name,
+            args,
+            &ctx.workdir,
+            &cancel,
+        );
         if out.ok {
             ToolResult::ok(out.content)
         } else {

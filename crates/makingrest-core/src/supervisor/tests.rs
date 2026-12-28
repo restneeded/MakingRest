@@ -4,6 +4,8 @@ use makingrest_models::{FakeModel, FakeStep};
 use std::cell::Cell;
 use std::path::PathBuf;
 
+mod child_facts;
+
 thread_local! {
     /// How often this test's thread built the stable prompt text.
     pub(super) static STABLE_BUILDS: Cell<usize> = const { Cell::new(0) };

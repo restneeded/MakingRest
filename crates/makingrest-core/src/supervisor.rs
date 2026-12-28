@@ -33,6 +33,7 @@ mod actions;
 mod budgets;
 mod check_updates;
 mod checkpoints;
+mod child_facts;
 mod compaction;
 mod construction;
 mod context_recovery;
