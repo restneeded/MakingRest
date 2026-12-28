@@ -937,7 +937,11 @@ fn a_hinted_run_keeps_its_prompt_and_tools_through_steps_and_compaction() {
 struct Handed {
     /// The system prompt, the tools, and the profile, in the order they were handed out.
     children: Vec<(String, Vec<ToolSpec>, makingrest_wbcore::ToolProfile)>,
+    /// The goal each of them was given.
+    goals: Vec<String>,
     parent: makingrest_wbcore::ToolProfile,
+    /// Every system prompt and tool list the planner was sent.
+    planner: Vec<(String, Vec<ToolSpec>)>,
 }
 
 /// Hands `tasks` out from a planner with `goal`: side by side in processes of their own, or
@@ -947,6 +951,19 @@ fn hand_out_tasks(
     goal: &str,
     stored: Option<makingrest_wbcore::ToolProfile>,
     tasks: [&str; 2],
+    side_by_side: bool,
+    resumed: bool,
+) -> Option<Handed> {
+    let workbench = workbench_with(stored);
+    hand_out_phases(goal, workbench, tasks, [None; 2], side_by_side, resumed)
+}
+
+/// `hand_out_tasks` with the `task_phase` each handoff names, if any.
+fn hand_out_phases(
+    goal: &str,
+    workbench: makingrest_wbcore::WorkbenchSettings,
+    tasks: [&str; 2],
+    phases: [Option<&str>; 2],
     side_by_side: bool,
     resumed: bool,
 ) -> Option<Handed> {
@@ -974,6 +991,11 @@ fn hand_out_tasks(
                 "actions": [format!("In {file}, make the only line upper case for this .NET game"), format!("In {file}, end the line with a newline")]})
         })
         .collect();
+    for (handoff, phase) in handoffs.iter_mut().zip(phases) {
+        if let Some(phase) = phase {
+            handoff["task_phase"] = json!(phase);
+        }
+    }
     let mut replies = vec![call(
         "update_plan",
         json!({"brief": "engine: dotnet\nTwo plain text files in a test repository. Each file holds short lines ending in a newline; nothing reads them but the checks.", "steps": [
@@ -1002,7 +1024,7 @@ fn hand_out_tasks(
     if resumed {
         h.start(&mut script(json!([])), contract.clone(), s.clone());
     }
-    s.workbench = Some(workbench_with(stored));
+    s.workbench = Some(workbench);
     let events = h.log.events().to_vec();
     let services = Services {
         model: &mut planner,
@@ -1029,8 +1051,17 @@ fn hand_out_tasks(
         serde_json::from_value(state["tool_profile"].clone()).unwrap()
     };
     let parent = profile_of("run-1");
+    // Each call has folders of its own, which say nothing about the handoffs.
+    let folders = [state.path(), h.dir.path()].map(|dir| dir.display().to_string());
+    let same_folders = |text: String| {
+        folders
+            .iter()
+            .fold(text, |text, dir| text.replace(dir, "<folder>"))
+    };
+    let mut goals: Vec<String> = Vec::new();
     let children = if side_by_side {
         let launched = launcher.launched.take();
+        goals.extend(launched.iter().map(|l| l.goal.clone()));
         let dir = h.dir.path().to_path_buf();
         launched
             .into_iter()
@@ -1047,13 +1078,16 @@ fn hand_out_tasks(
                 });
                 child.with(&mut h, |sup| {
                     assert_eq!(sup.state.tool_profile.as_ref(), Some(&profile));
-                    (sup.system.text(), sup.specs.clone(), profile)
+                    (same_folders(sup.system.text()), sup.specs.clone(), profile)
                 })
             })
             .collect()
     } else {
         let requests = executor.requests();
         assert_eq!(requests.len(), 2, "one reply each");
+        for run in ["run-1-x1", "run-1-x2"] {
+            goals.push(h.tasks.run(run).unwrap().unwrap().contract.goal);
+        }
         requests
             .iter()
             .zip(["run-1-x1", "run-1-x2"])
@@ -1062,11 +1096,21 @@ fn hand_out_tasks(
                 let settings = h.tasks.run(run).unwrap().unwrap().settings;
                 let profile = settings["workbench"]["profile"].clone();
                 let profile = serde_json::from_value(profile).unwrap();
-                (r.messages[0].text(), r.tools.clone(), profile)
+                (same_folders(r.messages[0].text()), r.tools.clone(), profile)
             })
             .collect()
     };
-    let handed = Handed { children, parent };
+    let planner = planner
+        .requests()
+        .iter()
+        .map(|r| (same_folders(r.messages[0].text()), r.tools.clone()))
+        .collect();
+    let handed = Handed {
+        children,
+        goals,
+        parent,
+        planner,
+    };
     assert_eq!(handed.children.len(), 2);
     Some(handed)
 }
@@ -1124,6 +1168,119 @@ fn an_engine_a_task_declares_reaches_that_executor_only() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_named_phase_guides_that_executor_only() {
+    use makingrest_wbcore::profile::{TaskPhase, phase_recipe};
+    use makingrest_wbcore::{Mode, ProfileInputs, resolve};
+    let has_recipe = |text: &str| {
+        TaskPhase::ALL
+            .into_iter()
+            .any(|p| text.contains(phase_recipe(p)))
+    };
+    for side_by_side in [false, true] {
+        for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+            let workbench = || {
+                let mut workbench = workbench_with(Some(resolve(&ProfileInputs {
+                    mode,
+                    ..ProfileInputs::default()
+                })));
+                workbench.mode = mode;
+                workbench
+            };
+            // The first task also declares an engine, which the phase leaves alone.
+            let tasks = ["Make a.txt upper case. engine: unreal", PLAIN_TASKS[1]];
+            let hand_out = |phases| {
+                hand_out_phases("two files", workbench(), tasks, phases, side_by_side, false)
+            };
+            let Some(plain) = hand_out([None; 2]) else {
+                return;
+            };
+            // A handoff that names no phase is what it was before there were any.
+            assert!(!plain.goals.iter().any(|goal| has_recipe(goal)));
+            for phase in TaskPhase::ALL {
+                for named in [0, 1] {
+                    let mut phases = [None; 2];
+                    phases[named] = Some(phase.as_str());
+                    let handed = hand_out(phases).unwrap();
+                    let recipe = phase_recipe(phase);
+                    let expected = format!("{}\n\n{recipe}", plain.goals[named]);
+                    assert_eq!(handed.goals[named], expected);
+                    assert_eq!(handed.goals[1 - named], plain.goals[1 - named]);
+                    // Prompts with their mode's notes, tools, and profiles stay the same.
+                    assert!(handed.children == plain.children, "{phase:?} {mode}");
+                    assert_eq!(handed.parent, plain.parent);
+                    assert!(handed.planner == plain.planner, "{phase:?} {mode}");
+                    // Nor does it read as other work: a visual goal, or steps of a plan.
+                    for (goal, before) in handed.goals.iter().zip(&plain.goals) {
+                        assert_eq!(delegate::visual_goal(goal), delegate::visual_goal(before));
+                        assert_eq!(delegate::goal_actions(goal), delegate::goal_actions(before));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_probe_gets_the_probe_guidance_only_with_the_workbench() {
+    use makingrest_wbcore::profile::{TaskPhase, phase_recipe};
+    for (args, phase) in [
+        (json!({"task": "Look around"}), None),
+        (
+            json!({"task": "Look around", "probe": true}),
+            Some(TaskPhase::Probe),
+        ),
+        (
+            json!({"task": "Build it", "task_phase": "build"}),
+            Some(TaskPhase::Build),
+        ),
+    ] {
+        let ask = delegate::parse_delegate(&args, 0).unwrap();
+        let bare = delegate::executor_goal(&ask.task, "two files", ask.probe);
+        for enabled in [None, Some(false), Some(true)] {
+            let mut h = Harness::new();
+            let mut setup = Setup::new(h.dir.path());
+            setup.goal = "two files".into();
+            setup.settings.workbench = enabled.map(|enabled| {
+                let mut workbench = session_workbench(&h);
+                workbench.enabled = enabled;
+                workbench
+            });
+            let goal = setup.with(&mut h, |sup| sup.child_goal(&ask));
+            let expected = match phase.filter(|_| enabled == Some(true)) {
+                Some(phase) => format!("{bare}\n\n{}", phase_recipe(phase)),
+                None => bare.clone(),
+            };
+            assert_eq!(goal, expected, "{args} {enabled:?}");
+        }
+    }
+}
+
+#[test]
+fn a_resumed_executor_keeps_the_guidance_of_its_phase() {
+    use makingrest_wbcore::profile::{TaskPhase, phase_recipe};
+    for phase in TaskPhase::ALL {
+        let recipe = phase_recipe(phase);
+        let task = delegate::executor_goal("Work on a.txt", "two files", false);
+        let contract = GoalContract::new(format!("{task}\n\n{recipe}"), 8, 600);
+        let stored = serde_json::to_string(&contract).unwrap();
+        let contract: GoalContract = serde_json::from_str(&stored).unwrap();
+        let mut h = Harness::new();
+        let mut s = in_run_dir(&h);
+        s.workbench = Some(session_workbench(&h));
+        s.executor_of = Some(ExecutorOf {
+            run: "run-0".into(),
+            number: 1,
+            planner: None,
+        });
+        h.start(&mut script(json!([])), contract, s.clone());
+        let mut model = script(json!([call("finish", json!({"summary": "done"}))]));
+        h.try_resume(&mut model, s).unwrap();
+        let asked = user_texts(&model, 0).join("\n");
+        assert_eq!(asked.matches(recipe).count(), 1, "{asked}");
     }
 }
 

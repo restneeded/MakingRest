@@ -14,6 +14,7 @@ pub use crate::eventlog::unwrap_executor as unwrap;
 use crate::eventlog::{Event, EventKind, EventLog, EventLogError};
 use crate::usage::TokenTotals;
 use makingrest_models::ToolSpec;
+use makingrest_wbcore::profile::TaskPhase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -758,6 +759,9 @@ pub struct DelegateArgs {
     pub reads: Vec<String>,
     /// A short read-only environment probe: no files, report, or git required.
     pub probe: bool,
+    /// The workbench phase the planner named for this task, or probe for a `probe`. It adds
+    /// guidance for this executor and changes nothing else; None adds none.
+    pub task_phase: Option<TaskPhase>,
     /// Whether its actions are exact changes or outcomes to reach.
     pub kind: HandoffKind,
     /// An outcome handoff sent without `owns`: it only reports what it finds. Kept from
@@ -1436,6 +1440,11 @@ pub fn declined(outcome: &str, detail: Option<&str>) -> bool {
     })
 }
 
+/// The argument that names the workbench phase of one handoff.
+pub(crate) fn task_phase_property() -> Value {
+    json!({"type": "string", "enum": TaskPhase::ALL.map(TaskPhase::as_str), "description": "Optional, for workbench work: what kind of work this one task is, which gives its executor guidance for it. probe: find out what the target is. import: get engine types and offsets into the database. analyze: find things out from the binary. build: change and build. live_verify: launch the build and measure it. Not the plan's step number, which is `step`."})
+}
+
 pub fn planner_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -1479,7 +1488,8 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                     "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done. Left out for an outcome handoff that only reports."},
                     "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
                     "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."},
-                    "probe": {"type": "boolean", "description": "For a short read-only environment probe: no owns, checks, report file, or git required; at most two actions and six steps. Use for session setup and tool/compiler discovery."}
+                    "probe": {"type": "boolean", "description": "For a short read-only environment probe: no owns, checks, report file, or git required; at most two actions and six steps. Use for session setup and tool/compiler discovery."},
+                    "task_phase": task_phase_property()
                 },
                 "required": []
             }),
@@ -1742,6 +1752,24 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
             HandoffKind::Edit
         }
     };
+    let probe = args["probe"].as_bool().unwrap_or(false);
+    let task_phase = match text_field(args, "task_phase", &mut problems) {
+        "" => probe.then_some(TaskPhase::Probe),
+        name => {
+            let phase = TaskPhase::parse(name);
+            if phase.is_none() {
+                problems.push(format!(
+                    "`task_phase` is `{name}`: use one of {}, or leave it out",
+                    TaskPhase::ALL.map(TaskPhase::as_str).join(", ")
+                ));
+            } else if probe && phase != Some(TaskPhase::Probe) {
+                problems.push(format!(
+                    "`task_phase` is `{name}`, but `probe` is true and a probe only reads: drop one of them"
+                ));
+            }
+            phase
+        }
+    };
     let owns = list_field(args, "owns", &mut problems);
     let ask = DelegateArgs {
         task: task.to_string(),
@@ -1761,7 +1789,8 @@ pub fn parse_delegate(args: &Value, plan_len: usize) -> Result<DelegateArgs, Str
             .into_iter()
             .take(MAX_READS)
             .collect(),
-        probe: args["probe"].as_bool().unwrap_or(false),
+        probe,
+        task_phase,
         report_only: kind == HandoffKind::Outcome && owns.is_empty(),
         kind,
         owns,
@@ -2398,6 +2427,69 @@ mod tests {
         }), 0)
         .unwrap();
         assert!(!vague_handoff(&too_many, "", true, false).is_empty());
+    }
+
+    #[test]
+    fn only_a_named_phase_or_a_probe_gives_a_handoff_a_phase() {
+        let parse = |extra: Value| {
+            let mut args = json!({
+                "task": "Build the overlay, launch it, and verify number",
+                "actions": ["Run build", "Run launch", "Run verify number"],
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            parse_delegate(&args, 3)
+        };
+        // Handoffs from before the field, whatever their words and order say.
+        for old in [
+            json!({}),
+            json!({"probe": false}),
+            json!({"kind": "outcome", "step": 2}),
+            json!({"phase": 2}),
+            json!({"task_phase": null}),
+        ] {
+            assert_eq!(parse(old.clone()).unwrap().task_phase, None, "{old}");
+        }
+        let probe = parse(json!({"probe": true})).unwrap();
+        assert_eq!(probe.task_phase, Some(TaskPhase::Probe));
+        let plain = parse(json!({})).unwrap();
+        for phase in TaskPhase::ALL {
+            let ask = parse(json!({"task_phase": phase.as_str()})).unwrap();
+            assert_eq!(ask.task_phase, Some(phase));
+            // Nothing else about the handoff follows from it.
+            let without = DelegateArgs {
+                task_phase: None,
+                ..ask
+            };
+            assert_eq!(without, plain);
+        }
+        let named = parse(json!({"probe": true, "task_phase": "probe"})).unwrap();
+        assert_eq!(named, probe);
+        for (wrong, says) in [
+            (json!({"task_phase": "deploy"}), "use one of probe, import"),
+            (json!({"task_phase": 2}), "`task_phase` must be a string"),
+            (json!({"probe": true, "task_phase": "build"}), "only reads"),
+        ] {
+            let message = parse(wrong).unwrap_err();
+            assert!(message.contains(says), "{message}");
+        }
+    }
+
+    #[test]
+    fn both_handoff_tools_offer_the_same_phases() {
+        let names = json!(["probe", "import", "analyze", "build", "live_verify"]);
+        let specs = planner_specs();
+        let one = &specs
+            .iter()
+            .find(|s| s.name == DELEGATE_TOOL)
+            .unwrap()
+            .parameters["properties"]["task_phase"];
+        assert_eq!(one["enum"], names);
+        let many = crate::parallel::spec().parameters;
+        let item = &many["properties"]["tasks"]["items"];
+        assert_eq!(&item["properties"]["task_phase"], one);
+        assert_eq!(item["required"], json!([]));
     }
 
     #[test]

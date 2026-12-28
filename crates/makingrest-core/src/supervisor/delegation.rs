@@ -1,6 +1,7 @@
 //! Handing work to executors: starting them, following them, and settling what they did.
 
 use super::*;
+use makingrest_wbcore::profile::phase_recipe;
 
 impl<'a> Supervisor<'a> {
     /// Handles `delegate`: runs the piece of work as an executor run of its own and
@@ -118,11 +119,8 @@ impl<'a> Supervisor<'a> {
             child_id = format!("{}-x{number}", self.run_id);
         }
         let max_steps = self.handoff_budget(ask.max_steps, ask.probe);
-        let mut contract = GoalContract::new(
-            delegate::executor_goal(&ask.task, &self.contract.goal, ask.probe),
-            max_steps,
-            remaining.as_secs().max(1),
-        );
+        let mut contract =
+            GoalContract::new(self.child_goal(&ask), max_steps, remaining.as_secs().max(1));
         for check in &ask.checks {
             contract.add_command(check.clone(), 0);
         }
@@ -569,6 +567,19 @@ impl<'a> Supervisor<'a> {
             .or_else(|| Some(profile.clone()))
     }
 
+    /// The goal one executor's run gets, with the guidance for its own task's phase last.
+    /// It is part of the goal because a run keeps that through refreshes of its profile and
+    /// when it is resumed. The guidance names workbench commands, so a run without the
+    /// workbench gets none.
+    pub(super) fn child_goal(&self, ask: &delegate::DelegateArgs) -> String {
+        let goal = delegate::executor_goal(&ask.task, &self.contract.goal, ask.probe);
+        let enabled = self.settings.workbench.as_ref().is_some_and(|w| w.enabled);
+        match ask.task_phase.filter(|_| enabled) {
+            Some(phase) => format!("{goal}\n\n{}", phase_recipe(phase)),
+            None => goal,
+        }
+    }
+
     /// Gives each of `asks` its own copy of the repository and starts its executor there.
     fn hand_out(
         &mut self,
@@ -775,7 +786,7 @@ impl<'a> Supervisor<'a> {
                     run_id: place.run_id,
                     number: place.number,
                     parent_run: self.run_id.clone(),
-                    goal: delegate::executor_goal(&ask.task, &self.contract.goal, ask.probe),
+                    goal: self.child_goal(&ask),
                     checks: ask.checks.clone(),
                     max_steps: self.handoff_budget(ask.max_steps, ask.probe),
                     max_secs: remaining.as_secs().max(1),

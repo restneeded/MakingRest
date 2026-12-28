@@ -395,6 +395,64 @@ fn effective_kind(engine: &EngineFamily, hint: Option<TargetKindHint>) -> Target
     }
 }
 
+/// The kind of workbench work one handed-out task does. It selects guidance for that task's
+/// executor only: tools, mode, and engine stay as the profile has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPhase {
+    Probe,
+    Import,
+    Analyze,
+    Build,
+    LiveVerify,
+}
+
+impl TaskPhase {
+    pub const ALL: [Self; 5] = [
+        Self::Probe,
+        Self::Import,
+        Self::Analyze,
+        Self::Build,
+        Self::LiveVerify,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Import => "import",
+            Self::Analyze => "analyze",
+            Self::Build => "build",
+            Self::LiveVerify => "live_verify",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.as_str() == name)
+    }
+}
+
+/// What an executor is told about the phase its task is in. The engine and mode notes say
+/// which commands fit the target, so this does not repeat them.
+pub fn phase_recipe(phase: TaskPhase) -> &'static str {
+    match phase {
+        TaskPhase::Probe => {
+            "Probe phase: establish the facts later work needs with `target probe`, `re_probe`, and `session show`; run `session init` only when the task asks for it. Report the engine, the architecture, and what is missing. Do not dump, build, or launch."
+        }
+        TaskPhase::Import => {
+            "Import phase: bring the engine's types and offsets into the workbench database with the `dump run` or `dump import` that fits the target, then confirm them with `db stats` and `db find`. Report what was stored and what is missing. Do not build or launch."
+        }
+        TaskPhase::Analyze => {
+            "Analyze phase: look in the database first (`db brief`, `db find`), then use `re_inspect`, `re_search`, `re_decompile`, and `static` for what it lacks. Keep findings with `re_evidence`, and say which are confirmed and which are inferred. Do not build or launch."
+        }
+        TaskPhase::Build => {
+            "Build phase: make the change, then run `build` for this run's mode and fix what it reports until it succeeds. Report the artifact's path. Do not launch it: live verification is a task of its own."
+        }
+        TaskPhase::LiveVerify => {
+            "Live verification phase: `launch` the existing build the way this run's mode says, then compare real values with `verify number`. Report what was measured, failures included; a successful build or launch is not proof. Do not change the source or rebuild unless the task says so."
+        }
+    }
+}
+
 fn engine_recipe(kind: TargetKindHint) -> &'static str {
     match kind {
         TargetKindHint::Unknown => {
@@ -990,6 +1048,41 @@ mod tests {
             assert!(note.contains(&engine.to_string()), "{note}");
             assert!(note.contains("kernel"), "{note}");
             assert!(note.len() <= 620, "note too long: {}", note.len());
+        }
+    }
+
+    #[test]
+    fn each_task_phase_has_a_name_and_a_recipe_of_its_own() {
+        let mut recipes = BTreeSet::new();
+        for phase in TaskPhase::ALL {
+            let name = phase.as_str();
+            assert_eq!(TaskPhase::parse(name), Some(phase));
+            assert_eq!(serde_json::to_value(phase).unwrap(), name);
+            let recipe = phase_recipe(phase);
+            assert!(recipe.len() <= 400, "{name}: {}", recipe.len());
+            assert!(recipes.insert(recipe), "{name}");
+            // Only build and live verification tell an executor to build or launch.
+            let holds_back = recipe.contains("Do not build or launch")
+                || recipe.contains("Do not dump, build, or launch");
+            let acts = matches!(phase, TaskPhase::Build | TaskPhase::LiveVerify);
+            assert_eq!(holds_back, !acts, "{name}");
+        }
+        for other in ["", "Build", "verify", "live-verify", "1"] {
+            assert_eq!(TaskPhase::parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_profile_never_carries_a_task_phase() {
+        for mode in MODES {
+            let profile = resolve(&ProfileInputs {
+                mode,
+                ..ProfileInputs::default()
+            });
+            let text = prompt_block(&profile);
+            for phase in TaskPhase::ALL {
+                assert!(!text.contains(phase_recipe(phase)), "{mode}");
+            }
         }
     }
 
