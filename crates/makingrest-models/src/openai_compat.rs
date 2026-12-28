@@ -14,9 +14,9 @@ use crate::capabilities::{output_limit, raised_output_limit};
 use crate::http::{HeaderValue, Http, Secret, arguments_object, merge_extra};
 use crate::registry::{ProviderKind, ProviderSettings, ReasoningPassback};
 use crate::{
-    Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError, ModelProvider, ModelRequest,
-    ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage, thinking_mismatch,
-    tool_choice_refused,
+    AutomaticOutput, Capabilities, ContentPart, Effort, LiveDelta, Message, ModelError,
+    ModelProvider, ModelRequest, ModelResponse, Reasoning, ReasoningFormat, Role, ToolCall, Usage,
+    thinking_mismatch, tool_choice_refused,
 };
 use serde_json::{Map, Value, json};
 
@@ -43,6 +43,14 @@ pub struct OpenAiCompatible {
     think_less: bool,
     /// `reasoning_effort`, or OpenRouter's `reasoning.effort`, when the config sets one.
     effort: Option<(&'static str, &'static str)>,
+    /// Where this provider reads the effort.
+    effort_field: &'static str,
+    /// The limits the harness asked for. `automatic` says which of them apply.
+    automatic: AutomaticOutput,
+    /// The server refused the automatic bound, or the automatic effort, so it is not sent
+    /// again.
+    automatic_bound_refused: bool,
+    automatic_effort_refused: bool,
     capabilities: Capabilities,
     /// Send `tool_choice: "required"` when tools are on offer.
     require_tool: bool,
@@ -98,6 +106,10 @@ impl OpenAiCompatible {
             effort: settings
                 .effort
                 .map(|e| (effort_field(&settings.provider), openai_effort(e))),
+            effort_field: effort_field(&settings.provider),
+            automatic: AutomaticOutput::default(),
+            automatic_bound_refused: false,
+            automatic_effort_refused: false,
             capabilities: settings.capabilities,
             require_tool: false,
             stream: settings.stream,
@@ -113,6 +125,33 @@ impl OpenAiCompatible {
         &self.url
     }
 
+    /// Whether the config sets the reply limit.
+    fn limit_configured(&self) -> bool {
+        self.max_tokens.is_some()
+            || MAX_TOKENS_FIELDS
+                .iter()
+                .any(|field| self.extra_body.contains_key(*field))
+    }
+
+    /// The automatic limits that go into the next request. The config wins over each.
+    fn automatic(&self) -> AutomaticOutput {
+        let effort_configured = self.effort.is_some()
+            || REASONING_SETTINGS
+                .iter()
+                .any(|field| self.extra_body.contains_key(*field));
+        AutomaticOutput {
+            max_output_tokens: self
+                .automatic
+                .max_output_tokens
+                .filter(|_| !self.limit_configured() && !self.automatic_bound_refused)
+                .map(|bound| self.output_limit.map_or(bound, |limit| bound.min(limit))),
+            low_reasoning: self.automatic.low_reasoning
+                && self.capabilities.reasoning
+                && !effort_configured
+                && !self.automatic_effort_refused,
+        }
+    }
+
     /// Builds the JSON body for `/chat/completions`.
     pub fn request_body(&self, request: &ModelRequest) -> Value {
         let mut body = request_body(
@@ -120,7 +159,12 @@ impl OpenAiCompatible {
             request,
             self.passback,
         );
-        if let Some(limit) = self.max_tokens.or(self.raised) {
+        let automatic = self.automatic();
+        if let Some(limit) = self
+            .max_tokens
+            .or(automatic.max_output_tokens)
+            .or(self.raised)
+        {
             body[self.max_tokens_field] = json!(limit);
         }
         if self.require_tool && !request.tools.is_empty() {
@@ -128,6 +172,9 @@ impl OpenAiCompatible {
         }
         let effort = match self.effort {
             Some((field, _)) if self.think_less => Some((field, openai_effort(Effort::Low))),
+            None if automatic.low_reasoning => {
+                Some((self.effort_field, openai_effort(Effort::Low)))
+            }
             other => other,
         };
         match effort {
@@ -165,11 +212,9 @@ impl ModelProvider for OpenAiCompatible {
     }
 
     fn raise_output_limit(&mut self, reply: &ModelResponse) -> Option<u32> {
-        let configured = self.max_tokens.is_some()
-            || MAX_TOKENS_FIELDS
-                .iter()
-                .any(|field| self.extra_body.contains_key(*field));
-        if configured || self.raise_refused {
+        // An automatic bound stays where it was put.
+        let bounded = self.automatic().max_output_tokens.is_some();
+        if self.limit_configured() || bounded || self.raise_refused {
             return None;
         }
         let used = reply.usage.map_or(0, |u| u.completion_tokens);
@@ -185,6 +230,11 @@ impl ModelProvider for OpenAiCompatible {
                 .effort
                 .is_some_and(|(field, level)| level != low && !self.extra_body.contains_key(field));
         self.think_less
+    }
+
+    fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+        self.automatic = controls;
+        self.automatic()
     }
 
     fn complete_live(
@@ -224,6 +274,19 @@ impl ModelProvider for OpenAiCompatible {
                         && wants_newer_limit_field(&error) =>
                 {
                     self.max_tokens_field = "max_completion_tokens";
+                }
+                // It does not take the automatic bound. A raised limit is the same field
+                // with a higher number, so that goes too.
+                Err(error)
+                    if self.automatic().max_output_tokens.is_some() && limit_refused(&error) =>
+                {
+                    self.automatic_bound_refused = true;
+                    self.raised = None;
+                    self.raise_refused = true;
+                }
+                // It does not take the automatic effort.
+                Err(error) if self.automatic().low_reasoning && effort_refused(&error) => {
+                    self.automatic_effort_refused = true;
                 }
                 // It does not take the raised limit, or not one that high. Its default
                 // was good enough for every reply before the one that was cut off. A limit
@@ -330,6 +393,28 @@ fn limit_refused(error: &ModelError) -> bool {
         ModelError::Rejected(message) => about_limit(message),
         _ => false,
     }
+}
+
+/// The request fields a config can set the thinking with. With any of them there, no
+/// automatic effort is sent.
+const REASONING_SETTINGS: [&str; 6] = [
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "thinking_budget",
+    "enable_thinking",
+    "chat_template_kwargs",
+];
+
+/// Whether `error` is about the effort asked for, and not about the reasoning sent back
+/// with earlier replies.
+fn effort_refused(error: &ModelError) -> bool {
+    refused(error, "effort")
+        // Ollama's words for a model that does not think.
+        || refused(error, "not support thinking")
+        || (refused(error, "reasoning")
+            && !REASONING_FIELDS.iter().any(|field| refused(error, field))
+            && !thinking_mismatch(error))
 }
 
 /// The message fields reasoning goes back in.
@@ -1093,6 +1178,372 @@ mod tests {
                 .get("reasoning_effort")
                 .is_none()
         );
+    }
+
+    const AUTOMATIC: AutomaticOutput = AutomaticOutput {
+        max_output_tokens: Some(16_000),
+        low_reasoning: true,
+    };
+
+    /// A provider for a model known to reason, which takes both automatic fields.
+    fn reasoner(provider: &str, base: &str) -> ProviderSettings {
+        let mut s = settings(provider, base);
+        s.capabilities.reasoning = true;
+        s
+    }
+
+    #[test]
+    fn requests_without_automatic_controls_keep_their_exact_bytes() {
+        let request = ModelRequest {
+            messages: vec![Message::user("go")],
+            tools: vec![],
+        };
+        let mut plain = OpenAiCompatible::new("m", reasoner("lab", "http://x"));
+        let expected = json!({
+            "messages": [{ "role": "user", "content": "go" }],
+            "model": "m",
+        })
+        .to_string();
+        assert_eq!(plain.request_body(&request).to_string(), expected);
+        assert_eq!(
+            plain.automatic_output(AutomaticOutput::default()),
+            AutomaticOutput::default()
+        );
+        assert_eq!(plain.request_body(&request).to_string(), expected);
+
+        let mut s = reasoner("lab", "http://x");
+        s.max_output_tokens = Some(2_000);
+        s.effort = Some(Effort::High);
+        s.stream = true;
+        s.extra_body.insert("temperature".into(), json!(0.5));
+        let mut configured = OpenAiCompatible::new("m", s);
+        let expected = json!({
+            "messages": [{ "role": "user", "content": "go" }],
+            "model": "m",
+            "max_tokens": 2_000,
+            "reasoning_effort": "high",
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "temperature": 0.5,
+        })
+        .to_string();
+        assert_eq!(configured.request_body(&request).to_string(), expected);
+
+        // Turning the controls on and off again leaves nothing behind, and with both
+        // fields configured they change nothing even while on.
+        plain.automatic_output(AUTOMATIC);
+        plain.automatic_output(AutomaticOutput::default());
+        let untouched = OpenAiCompatible::new("m", reasoner("lab", "http://x"));
+        assert_eq!(
+            plain.request_body(&request).to_string(),
+            untouched.request_body(&request).to_string()
+        );
+        configured.automatic_output(AUTOMATIC);
+        assert_eq!(configured.request_body(&request).to_string(), expected);
+    }
+
+    #[test]
+    fn automatic_controls_go_only_where_they_are_supported() {
+        let body = |provider: &str, model: &str, reasoning: bool, controls: AutomaticOutput| {
+            let mut s = settings(provider, "http://x");
+            s.capabilities.reasoning = reasoning;
+            let mut p = OpenAiCompatible::new(model, s);
+            let applied = p.automatic_output(controls);
+            (p.request_body(&sample_request()), applied)
+        };
+        let (lab, applied) = body("lab", "m", true, AUTOMATIC);
+        assert_eq!(lab["max_tokens"], 16_000);
+        assert_eq!(lab["reasoning_effort"], "low");
+        assert_eq!(applied, AUTOMATIC);
+
+        let (openai, _) = body("openai", "o4", true, AUTOMATIC);
+        assert_eq!(openai["max_completion_tokens"], 16_000);
+        assert!(openai.get("max_tokens").is_none());
+        assert_eq!(openai["reasoning_effort"], "low");
+
+        let (router, _) = body("openrouter", "m", true, AUTOMATIC);
+        assert_eq!(router["reasoning"], json!({ "effort": "low" }));
+        assert!(router.get("reasoning_effort").is_none());
+
+        // A model not known to reason gets the bound alone.
+        let (plain, applied) = body("lab", "m", false, AUTOMATIC);
+        assert_eq!(plain["max_tokens"], 16_000);
+        assert!(plain.get("reasoning_effort").is_none());
+        assert!(!applied.low_reasoning);
+
+        // Each field works without the other.
+        let bound = AutomaticOutput {
+            low_reasoning: false,
+            ..AUTOMATIC
+        };
+        let (only_bound, _) = body("lab", "m", true, bound);
+        assert_eq!(only_bound["max_tokens"], 16_000);
+        assert!(only_bound.get("reasoning_effort").is_none());
+        let low = AutomaticOutput {
+            max_output_tokens: None,
+            ..AUTOMATIC
+        };
+        let (only_low, _) = body("lab", "m", true, low);
+        assert!(only_low.get("max_tokens").is_none());
+        assert_eq!(only_low["reasoning_effort"], "low");
+
+        // Never above the model's own limit.
+        let huge = AutomaticOutput {
+            max_output_tokens: Some(1_000_000),
+            ..AUTOMATIC
+        };
+        let (capped, applied) = body("refuseless", "gemma-4-26b-storyteller", false, huge);
+        assert_eq!(capped["max_tokens"], 32_768);
+        assert_eq!(applied.max_output_tokens, Some(32_768));
+    }
+
+    #[test]
+    fn configured_output_settings_win_over_automatic_ones_field_by_field() {
+        type Configure = fn(&mut ProviderSettings);
+        // What the config sets, then the limit, the newer limit, and the effort sent.
+        let cases: [(&str, Configure, Value, Value, Value); 7] = [
+            ("nothing", |_| {}, json!(16_000), Value::Null, json!("low")),
+            (
+                "limit",
+                |s| s.max_output_tokens = Some(50_000),
+                json!(50_000),
+                Value::Null,
+                json!("low"),
+            ),
+            (
+                "effort",
+                |s| s.effort = Some(Effort::High),
+                json!(16_000),
+                Value::Null,
+                json!("high"),
+            ),
+            (
+                "both",
+                |s| {
+                    s.max_output_tokens = Some(50_000);
+                    s.effort = Some(Effort::Medium);
+                },
+                json!(50_000),
+                Value::Null,
+                json!("medium"),
+            ),
+            (
+                "extra limit",
+                |s| {
+                    s.extra_body.insert("max_tokens".into(), json!(3_000));
+                },
+                json!(3_000),
+                Value::Null,
+                json!("low"),
+            ),
+            (
+                "extra limit under the other name",
+                |s| {
+                    s.extra_body
+                        .insert("max_completion_tokens".into(), json!(3_000));
+                },
+                Value::Null,
+                json!(3_000),
+                json!("low"),
+            ),
+            (
+                "extra effort",
+                |s| {
+                    s.extra_body
+                        .insert("reasoning_effort".into(), json!("high"));
+                },
+                json!(16_000),
+                Value::Null,
+                json!("high"),
+            ),
+        ];
+        for (name, configure, limit, newer, effort) in cases {
+            let mut s = reasoner("lab", "http://x");
+            configure(&mut s);
+            let mut provider = OpenAiCompatible::new("m", s);
+            let applied = provider.automatic_output(AUTOMATIC);
+            let body = provider.request_body(&sample_request());
+            assert_eq!(body["max_tokens"], limit, "{name}");
+            assert_eq!(body["max_completion_tokens"], newer, "{name}");
+            assert_eq!(body["reasoning_effort"], effort, "{name}");
+            assert_eq!(
+                applied.max_output_tokens.is_some(),
+                limit == 16_000,
+                "{name}"
+            );
+            assert_eq!(applied.low_reasoning, effort == "low", "{name}");
+        }
+        // Any other way of setting the thinking in the config counts too.
+        for field in REASONING_SETTINGS {
+            let mut s = reasoner("lab", "http://x");
+            s.extra_body.insert(field.into(), json!({ "set": true }));
+            let mut provider = OpenAiCompatible::new("m", s);
+            assert!(!provider.automatic_output(AUTOMATIC).low_reasoning);
+            let body = provider.request_body(&sample_request());
+            assert_eq!(body[field], json!({ "set": true }), "{field}");
+            assert!(field == "reasoning_effort" || body.get("reasoning_effort").is_none());
+        }
+    }
+
+    #[test]
+    fn an_automatic_bound_is_not_raised_and_replaces_a_raised_one() {
+        let mut provider = OpenAiCompatible::new("m", settings("lab", "http://x"));
+        assert_eq!(provider.raise_output_limit(&cut_off(900)), Some(32_768));
+        provider.automatic_output(AUTOMATIC);
+        assert_eq!(provider.raise_output_limit(&cut_off(16_000)), None);
+        let request = sample_request();
+        assert_eq!(provider.request_body(&request)["max_tokens"], 16_000);
+        provider.automatic_output(AutomaticOutput::default());
+        assert_eq!(provider.request_body(&request)["max_tokens"], 32_768);
+    }
+
+    #[test]
+    fn a_refused_automatic_field_is_dropped_after_one_retry_and_the_other_kept() {
+        for (message, dropped, kept) in [
+            (
+                "Unsupported parameter: max_tokens",
+                "max_tokens",
+                "reasoning_effort",
+            ),
+            (
+                "max_tokens is too large: 16000",
+                "max_tokens",
+                "reasoning_effort",
+            ),
+            (
+                "Unsupported parameter: 'reasoning_effort'",
+                "reasoning_effort",
+                "max_tokens",
+            ),
+            (
+                "\"m\" does not support thinking",
+                "reasoning_effort",
+                "max_tokens",
+            ),
+        ] {
+            let (base, seen) = serve(vec![
+                (400, refusal(message)),
+                (200, answer()),
+                (200, answer()),
+            ]);
+            let mut provider = OpenAiCompatible::new("m", reasoner("lab", &base));
+            provider.automatic_output(AUTOMATIC);
+            assert_eq!(
+                provider.complete(&sample_request()).unwrap().message.text(),
+                "ok"
+            );
+            assert!(seen.recv().unwrap().body.get(dropped).is_some());
+            let again = seen.recv().unwrap().body;
+            assert!(again.get(dropped).is_none(), "{message}");
+            assert!(again.get(kept).is_some(), "{message}");
+            // Asking for it again does not send it again.
+            let applied = provider.automatic_output(AUTOMATIC);
+            assert_eq!(applied.max_output_tokens.is_none(), dropped == "max_tokens");
+            assert_eq!(applied.low_reasoning, dropped == "max_tokens");
+            provider.complete(&sample_request()).unwrap();
+            assert!(
+                seen.recv().unwrap().body.get(dropped).is_none(),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_fields_are_each_retried_once_and_configured_ones_never_dropped() {
+        // Both refused in turn, then a refusal that no field is left to answer for.
+        let (base, seen) = serve(vec![
+            (400, refusal("reasoning_effort is not supported")),
+            (400, refusal("max_tokens is not supported")),
+            (400, refusal("max_tokens is not supported")),
+        ]);
+        let mut provider = OpenAiCompatible::new("m", reasoner("lab", &base));
+        provider.automatic_output(AUTOMATIC);
+        assert!(provider.complete(&sample_request()).is_err());
+        assert!(seen.recv().unwrap().body.get("reasoning_effort").is_some());
+        assert!(seen.recv().unwrap().body.get("max_tokens").is_some());
+        let last = seen.recv().unwrap().body;
+        assert!(last.get("max_tokens").is_none() && last.get("reasoning_effort").is_none());
+
+        for message in [
+            "max_tokens is too large",
+            "reasoning_effort is not supported",
+        ] {
+            let (base, _seen) = serve(vec![(400, refusal(message)), (200, answer())]);
+            let mut s = reasoner("lab", &base);
+            s.max_output_tokens = Some(2_000);
+            s.effort = Some(Effort::High);
+            let mut provider = OpenAiCompatible::new("m", s);
+            provider.automatic_output(AUTOMATIC);
+            assert!(provider.complete(&sample_request()).is_err(), "{message}");
+        }
+
+        // An error about something else is not taken for a refused field.
+        let (base, _seen) = serve(vec![(400, refusal("bad tool schema")), (200, answer())]);
+        let mut provider = OpenAiCompatible::new("m", reasoner("lab", &base));
+        assert_eq!(provider.automatic_output(AUTOMATIC), AUTOMATIC);
+        assert!(provider.complete(&sample_request()).is_err());
+        assert_eq!(provider.automatic_output(AUTOMATIC), AUTOMATIC);
+    }
+
+    #[test]
+    fn an_automatic_bound_moves_to_the_newer_field() {
+        let newer = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+        let (base, seen) = serve(vec![(400, refusal(newer)), (200, answer())]);
+        let mut provider = OpenAiCompatible::new("m", reasoner("lab", &base));
+        provider.automatic_output(AUTOMATIC);
+        provider.complete(&sample_request()).unwrap();
+        assert_eq!(seen.recv().unwrap().body["max_tokens"], 16_000);
+        let again = seen.recv().unwrap().body;
+        assert!(again.get("max_tokens").is_none());
+        assert_eq!(again["max_completion_tokens"], 16_000);
+    }
+
+    #[test]
+    fn a_reply_cut_off_at_the_automatic_bound_is_seen_streamed_or_not() {
+        let whole = |text: Value, reasoning: Value, reason: &str| {
+            json!({"choices": [{
+                "finish_reason": reason,
+                "message": { "content": text, "reasoning_content": reasoning },
+            }]})
+            .to_string()
+        };
+        let streamed = |text: Value, reasoning: Value, reason: &str| {
+            chunks(&[
+                json!({"choices": [{"index": 0, "delta": { "content": text, "reasoning_content": reasoning }}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}),
+            ])
+        };
+        for stream in [false, true] {
+            let reply = |text: Value, reasoning: Value, reason: &str| {
+                let body = if stream {
+                    streamed(text, reasoning, reason)
+                } else {
+                    whole(text, reasoning, reason)
+                };
+                (200, body)
+            };
+            let (base, seen) = serve(vec![
+                reply(json!("The first half"), Value::Null, "length"),
+                reply(Value::Null, json!("First I"), "length"),
+                reply(json!("All of it"), Value::Null, "stop"),
+            ]);
+            let mut s = reasoner("lab", &base);
+            s.stream = stream;
+            let mut provider = OpenAiCompatible::new("m", s);
+            provider.automatic_output(AUTOMATIC);
+
+            let partial = provider.complete(&sample_request()).unwrap();
+            assert!(partial.truncated() && !partial.only_thinking(), "{stream}");
+            assert_eq!(partial.message.text(), "The first half");
+            let thought = provider.complete(&sample_request()).unwrap();
+            assert!(thought.truncated() && thought.only_thinking(), "{stream}");
+            let done = provider.complete(&sample_request()).unwrap();
+            assert!(!done.truncated(), "{stream}");
+
+            let sent = seen.recv().unwrap().body;
+            assert_eq!(sent.get("stream").is_some(), stream);
+            assert_eq!(sent["max_tokens"], 16_000);
+        }
     }
 
     #[test]

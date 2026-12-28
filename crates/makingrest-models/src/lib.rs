@@ -483,6 +483,17 @@ impl Effort {
     }
 }
 
+/// Limits the harness puts on a reply by itself, with nothing set by the person. Each
+/// field only fills in for a setting the config leaves open. The default asks for nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutomaticOutput {
+    /// Most tokens one reply may take, thinking included. The model's own limit is used
+    /// when it is known to be lower.
+    pub max_output_tokens: Option<u32>,
+    /// Ask for low effort, from a model known to take an effort setting.
+    pub low_reasoning: bool,
+}
+
 /// A piece of a reply as it streams in, for showing the reply while it is written. The
 /// finished `ModelResponse` is what the run acts on; these are only for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +538,14 @@ pub trait ModelProvider {
     fn think_less(&mut self, on: bool) -> bool {
         let _ = on;
         false
+    }
+
+    /// Sets the automatic limits for the requests that follow, until it is called again.
+    /// Returns the ones that apply: a field the config sets, the model does not take, or
+    /// the server has refused is left out. Providers without support apply none.
+    fn automatic_output(&mut self, controls: AutomaticOutput) -> AutomaticOutput {
+        let _ = controls;
+        AutomaticOutput::default()
     }
 
     /// `complete`, passing pieces of the reply to `live` as they arrive when the provider
