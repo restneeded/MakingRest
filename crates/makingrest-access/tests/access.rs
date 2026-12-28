@@ -254,6 +254,101 @@ fn snapshot_diff_tells_launches_apart_and_never_assumes_an_unknown_one_matches()
     assert_eq!(Snapshot::load(&path).unwrap(), new);
 }
 
+#[test]
+fn provider_metadata_has_stable_names_and_safe_defaults() {
+    use makingrest_access::{
+        AttemptOutcome, AttemptStage, ProviderAttempt, ProviderId, ProviderStatus,
+    };
+    use serde_json::{from_value, json, to_value};
+
+    assert_eq!(ProviderId::default(), ProviderId::Process);
+    assert_eq!(ProviderStatus::default(), ProviderStatus::Unprobed);
+    for (id, name) in [
+        (ProviderId::Process, "process"),
+        (ProviderId::ConfiguredBridge, "configured_bridge"),
+    ] {
+        assert_eq!(to_value(id).unwrap(), name);
+        assert_eq!(from_value::<ProviderId>(json!(name)).unwrap(), id);
+    }
+    assert!(from_value::<ProviderId>(json!("dma")).is_err());
+    for (status, name) in [
+        (ProviderStatus::Unprobed, "unprobed"),
+        (ProviderStatus::Validated, "validated"),
+        (ProviderStatus::Failed, "failed"),
+        (ProviderStatus::Unsupported, "unsupported"),
+        (ProviderStatus::NotConfigured, "not_configured"),
+    ] {
+        assert_eq!(to_value(status).unwrap(), name);
+        assert_eq!(from_value::<ProviderStatus>(json!(name)).unwrap(), status);
+    }
+
+    let failed = ProviderAttempt {
+        provider: ProviderId::ConfiguredBridge,
+        stage: AttemptStage::Handshake,
+        outcome: AttemptOutcome::Failed,
+        error: Some(makingrest_wbcore::TypedFailure::new("Code", "what", "fix")),
+    };
+    let value = to_value(&failed).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "provider": "configured_bridge",
+            "stage": "handshake",
+            "outcome": "failed",
+            "error": {"code": "Code", "message": "what", "fix": "fix"},
+        })
+    );
+    assert_eq!(from_value::<ProviderAttempt>(value).unwrap(), failed);
+
+    // An attempt without an error leaves the field out and loads without it.
+    let read = json!({"provider": "process", "stage": "read", "outcome": "succeeded"});
+    let loaded: ProviderAttempt = from_value(read.clone()).unwrap();
+    assert_eq!(loaded.error, None);
+    assert_eq!(to_value(&loaded).unwrap(), read);
+}
+
+#[test]
+fn only_a_successful_target_read_makes_a_provider_available() {
+    use makingrest_access::{
+        AttemptOutcome, AttemptStage, ProviderAttempt, ProviderId, ProviderStatus,
+    };
+
+    assert!(!ProviderStatus::default().is_available());
+    for provider in [ProviderId::Process, ProviderId::ConfiguredBridge] {
+        let status = |stage, outcome| {
+            ProviderAttempt {
+                provider,
+                stage,
+                outcome,
+                error: None,
+            }
+            .status()
+        };
+        // Installed, opened, or answering a handshake is still unprobed.
+        for stage in [
+            AttemptStage::Configure,
+            AttemptStage::Open,
+            AttemptStage::Handshake,
+        ] {
+            let status = status(stage, AttemptOutcome::Succeeded);
+            assert_eq!(status, ProviderStatus::Unprobed, "{stage:?}");
+            assert!(!status.is_available(), "{stage:?}");
+        }
+        for (outcome, expected) in [
+            (AttemptOutcome::Failed, ProviderStatus::Failed),
+            (AttemptOutcome::Unsupported, ProviderStatus::Unsupported),
+            (AttemptOutcome::NotConfigured, ProviderStatus::NotConfigured),
+        ] {
+            let status = status(AttemptStage::Read, outcome);
+            assert_eq!(status, expected);
+            assert!(!status.is_available(), "{outcome:?}");
+        }
+        let read = status(AttemptStage::Read, AttemptOutcome::Succeeded);
+        assert_eq!(read, ProviderStatus::Validated);
+        assert!(read.is_available());
+    }
+}
+
 fn image(name: &str, base: u64, size: u64) -> ModuleInfo {
     ModuleInfo {
         name: name.into(),
