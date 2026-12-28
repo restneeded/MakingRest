@@ -129,7 +129,8 @@ pub fn workbench_tool_context(
 mod tests {
     use super::*;
     use makingrest_memory::{ReTarget, SqliteStore};
-    use makingrest_wbcore::{AntiCheatClass, EngineFamily, resolve};
+    use makingrest_models::ToolSpec;
+    use makingrest_wbcore::{AntiCheatClass, EngineFamily, TargetKindHint, resolve};
 
     #[test]
     fn profile_inputs_read_the_game_profile() {
@@ -287,5 +288,224 @@ mod tests {
         assert_eq!(parse_profile_flag(&text).unwrap(), profile);
         let err = parse_profile_flag("{bad").unwrap_err();
         assert!(err.contains("--workbench-profile"), "{err}");
+    }
+
+    const MODES: [Mode; 3] = [Mode::External, Mode::Internal, Mode::Dma];
+
+    /// The tools a run with `profile` is offered, workbench included.
+    fn offered(profile: &ToolProfile) -> Vec<ToolSpec> {
+        let state = Path::new("state");
+        build_toolbox(
+            Toolbox::standard(),
+            &Config::default(),
+            state,
+            Some(profile),
+            true,
+            None,
+            &state.join("run"),
+            "run",
+        )
+        .specs()
+    }
+
+    fn without_workbench(specs: &[ToolSpec]) -> Vec<&ToolSpec> {
+        specs.iter().filter(|s| s.name != "workbench").collect()
+    }
+
+    /// Profiles of `mode` as a run gets them once an engine or target kind is hinted.
+    fn hinted_profiles(mode: Mode) -> Vec<ToolProfile> {
+        let engines = [
+            EngineFamily::Unknown,
+            EngineFamily::DotNet,
+            EngineFamily::UnityMono,
+            EngineFamily::UnityIl2Cpp,
+            EngineFamily::Unreal,
+            EngineFamily::Source,
+            EngineFamily::Custom("inhouse".into()),
+        ];
+        let kinds = [
+            TargetKindHint::NativePe,
+            TargetKindHint::DotNet,
+            TargetKindHint::UnityMono,
+            TargetKindHint::UnityIl2Cpp,
+            TargetKindHint::Unreal,
+            TargetKindHint::Source,
+        ];
+        let hints = engines
+            .into_iter()
+            .map(|engine| (Some(engine), None))
+            .chain(kinds.into_iter().map(|kind| (None, Some(kind))));
+        hints
+            .flat_map(|(engine, target_kind)| {
+                [false, true].map(|choices| {
+                    resolve(&ProfileInputs {
+                        mode,
+                        engine: engine.clone(),
+                        target_kind,
+                        anti_cheat: choices.then_some(AntiCheatClass::Kernel),
+                        preferred_mode: choices.then_some(Mode::Dma),
+                        menu_template: choices,
+                        visual_goal: choices,
+                        allow_control: choices,
+                    })
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hinted_and_stored_profiles_get_the_same_tools_in_every_mode() {
+        let default = offered(&resolve(&ProfileInputs::default()));
+        for mode in MODES {
+            let unhinted = resolve(&ProfileInputs {
+                mode,
+                ..ProfileInputs::default()
+            });
+            let expected = offered(&unhinted);
+            // Only the workbench tool speaks of the mode.
+            assert_eq!(without_workbench(&expected), without_workbench(&default));
+            let workbench = expected.iter().find(|s| s.name == "workbench").unwrap();
+            let families = format!(
+                "in {mode} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
+                unhinted.helper_commands.join(", ")
+            );
+            assert!(workbench.description.contains(&families), "{workbench:?}");
+
+            for profile in hinted_profiles(mode) {
+                assert_eq!(offered(&profile), expected, "{profile:?}");
+                // An executor gets its profile as text.
+                let text = serde_json::to_string(&profile).unwrap();
+                let read = parse_profile_flag(&text).unwrap();
+                assert_eq!(read, profile);
+                assert_eq!(offered(&read), expected, "{profile:?}");
+                // Older versions stored fewer analysis tools, down to none.
+                for kept in [0, 1, 4] {
+                    let mut old = serde_json::to_value(&profile).unwrap();
+                    old["re_tools"].as_array_mut().unwrap().truncate(kept);
+                    let old = parse_profile_flag(&old.to_string()).unwrap();
+                    assert_eq!(old.re_tools.len(), kept);
+                    assert_eq!(offered(&old), expected, "{old:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_stored_profile_keeps_its_helper_families_and_gets_every_analysis_tool() {
+        let default = offered(&resolve(&ProfileInputs::default()));
+        for mode in MODES {
+            let text = serde_json::json!({
+                "schema": 1,
+                "mode": mode.to_string(),
+                "engine": "dot_net",
+                "anti_cheat": "unknown",
+                "target_kind": "dot_net",
+                "capabilities": ["analysis_dotnet", "analysis_crash", "static_tools"],
+                "re_tools": ["re_probe", "re_inspect", "re_decompile"],
+                "helper_commands": ["target", "session", "build"],
+                "notes": ["A stored note."],
+            })
+            .to_string();
+            let old = parse_profile_flag(&text).unwrap();
+            assert_eq!(old.engine, EngineFamily::DotNet);
+            assert_eq!(old.target_kind, TargetKindHint::DotNet);
+            let specs = offered(&old);
+            assert_eq!(without_workbench(&specs), without_workbench(&default));
+            let workbench = specs.iter().find(|s| s.name == "workbench").unwrap();
+            assert!(
+                workbench
+                    .description
+                    .contains("Allowed command families: target, session, build."),
+                "{workbench:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_analysis_tools_are_offered_whole() {
+        let specs = offered(&resolve(&ProfileInputs {
+            engine: Some(EngineFamily::DotNet),
+            ..ProfileInputs::default()
+        }));
+        let re: Vec<_> = specs
+            .iter()
+            .filter(|s| s.name.starts_with("re_"))
+            .map(|s| (s.name.as_str(), s.description.as_str(), &s.parameters))
+            .collect();
+        let full = makingrest_tools::re::specs();
+        let full: Vec<_> = full
+            .iter()
+            .map(|s| (s.name, s.description, &s.parameters))
+            .collect();
+        assert_eq!(re, full);
+
+        let stable = [
+            "re_probe",
+            "re_inspect",
+            "re_search",
+            "re_decompile",
+            "re_evidence",
+            "re_crash_analyze",
+            "re_crash_logs",
+            "re_crash_correlate",
+        ];
+        let names: Vec<&str> = re
+            .iter()
+            .map(|(name, ..)| *name)
+            .filter(|name| stable.contains(name))
+            .collect();
+        assert_eq!(names, stable);
+
+        let spec = |name: &str| re.iter().find(|(n, ..)| *n == name).unwrap();
+        for (name, at, values) in [
+            (
+                "re_inspect",
+                "/properties/view/enum",
+                "summary sections imports exports strings load_config resources entropy types native",
+            ),
+            (
+                "re_search",
+                "/properties/kind/enum",
+                "strings symbols procedures instructions bytes",
+            ),
+            (
+                "re_decompile",
+                "/properties/view/enum",
+                "pseudocode assembly callers callees",
+            ),
+            (
+                "re_evidence",
+                "/properties/kind/enum",
+                "symbol struct offset finding note",
+            ),
+            (
+                "re_evidence",
+                "/properties/record/items/properties/kind/enum",
+                "symbol struct offset finding note crash",
+            ),
+            (
+                "re_evidence",
+                "/properties/record/items/properties/status/enum",
+                "observed inferred confirmed refuted diagnosed fixed wontfix",
+            ),
+            (
+                "re_crash_logs",
+                "/properties/sources/items/enum",
+                "events dumps logs",
+            ),
+        ] {
+            let values: Vec<&str> = values.split(' ').collect();
+            let offered = spec(name).2.pointer(at);
+            assert_eq!(offered, Some(&serde_json::json!(values)), "{name} {at}");
+        }
+        // The two tools that differ by target describe both kinds.
+        for (name, parts) in [
+            ("re_inspect", ["PE views", "On managed targets"]),
+            ("re_decompile", ["capstone assembly", "dnSpyEx C#"]),
+        ] {
+            for part in parts {
+                assert!(spec(name).1.contains(part), "{name}: {part}");
+            }
+        }
     }
 }

@@ -900,4 +900,182 @@ mod tests {
             assert!(note.len() <= 620, "note too long: {}", note.len());
         }
     }
+
+    const MODES: [Mode; 3] = [Mode::External, Mode::Internal, Mode::Dma];
+
+    /// The analysis tools every run is offered, whatever is known about its target.
+    const STABLE_RE_TOOLS: [&str; 8] = [
+        "re_probe",
+        "re_inspect",
+        "re_search",
+        "re_decompile",
+        "re_evidence",
+        "re_crash_analyze",
+        "re_crash_logs",
+        "re_crash_correlate",
+    ];
+
+    fn assert_every_re_tool(p: &ToolProfile) {
+        let stable: Vec<&str> = p
+            .re_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|name| STABLE_RE_TOOLS.contains(name))
+            .collect();
+        assert_eq!(stable, STABLE_RE_TOOLS, "{p:?}");
+        assert_eq!(p.re_tools, ALL_RE_TOOLS, "{p:?}");
+    }
+
+    /// The helper families of a mode. `ce` is left out: it is there only while Cheat Engine
+    /// is supported.
+    fn assert_helper_families(p: &ToolProfile) {
+        let mut expected = vec![
+            "payload", "target", "session", "db", "static", "dump", "menu", "build", "launch",
+            "verify", "mode", "mem",
+        ];
+        if p.mode == Mode::Dma {
+            expected.extend(["dma", "agent"]);
+        }
+        expected.push("goal");
+        let families: Vec<&str> = p
+            .helper_commands
+            .iter()
+            .map(String::as_str)
+            .filter(|family| *family != "ce")
+            .collect();
+        assert_eq!(families, expected, "{p:?}");
+    }
+
+    /// What a profile can do apart from the analysis its target prefers.
+    fn beyond_analysis(p: &ToolProfile) -> Vec<String> {
+        p.capabilities
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap().as_str().unwrap().into())
+            .filter(|name: &String| !name.starts_with("analysis_"))
+            .collect()
+    }
+
+    #[test]
+    fn a_hinted_engine_changes_only_guidance_in_every_mode() {
+        use EngineFamily as E;
+        use TargetKindHint as K;
+        let unknown = ["Target engine is not known yet.", "`target probe`"];
+        let native = ["Native target.", "`re_inspect` PE views"];
+        let dotnet = ["Managed .NET target.", "`re_decompile` C#/IL"];
+        let mono = ["Unity Mono target.", "`Assembly-CSharp.dll`"];
+        let il2cpp = [
+            "Unity IL2CPP target.",
+            "`dump run ... --engine unity_il2cpp`",
+        ];
+        let unreal = ["Unreal target.", "`dump run ... --engine unreal`"];
+        let custom = || Some(E::Custom("inhouse".into()));
+        // The engine, the target kind, the kind they resolve to, and its recipe.
+        let cases = [
+            (None, None, K::Unknown, unknown),
+            (Some(E::Unknown), None, K::Unknown, unknown),
+            (custom(), None, K::Unknown, unknown),
+            (custom(), Some(K::Unreal), K::NativePe, native),
+            (None, Some(K::NativePe), K::NativePe, native),
+            (Some(E::Source), None, K::Source, native),
+            (None, Some(K::Source), K::Source, native),
+            (Some(E::DotNet), None, K::DotNet, dotnet),
+            (None, Some(K::DotNet), K::DotNet, dotnet),
+            (Some(E::UnityMono), None, K::UnityMono, mono),
+            (None, Some(K::UnityMono), K::UnityMono, mono),
+            (Some(E::UnityIl2Cpp), None, K::UnityIl2Cpp, il2cpp),
+            (None, Some(K::UnityIl2Cpp), K::UnityIl2Cpp, il2cpp),
+            (Some(E::Unreal), None, K::Unreal, unreal),
+            (None, Some(K::Unreal), K::Unreal, unreal),
+        ];
+        for mode in MODES {
+            for choices in [false, true] {
+                let base = ProfileInputs {
+                    mode,
+                    anti_cheat: choices.then_some(AntiCheatClass::Kernel),
+                    preferred_mode: choices.then_some(Mode::Dma),
+                    menu_template: choices,
+                    visual_goal: choices,
+                    allow_control: choices,
+                    ..ProfileInputs::default()
+                };
+                let plain = resolve(&base);
+                for (engine, target_kind, kind, recipe) in cases.clone() {
+                    let p = resolve(&ProfileInputs {
+                        engine: engine.clone(),
+                        target_kind,
+                        ..base.clone()
+                    });
+                    assert_every_re_tool(&p);
+                    assert_helper_families(&p);
+                    assert_eq!(p.engine, engine.unwrap_or_default());
+                    assert_eq!(p.target_kind, kind);
+                    assert_eq!(p.notes[0], engine_recipe(kind));
+                    for part in recipe {
+                        assert!(p.notes[0].contains(part), "{part}: {}", p.notes[0]);
+                    }
+                    assert!(prompt_block(&p).contains(&p.notes[0]));
+
+                    assert_eq!(p.schema, plain.schema);
+                    assert_eq!(p.mode, mode);
+                    assert_eq!(p.anti_cheat, plain.anti_cheat);
+                    assert_eq!(p.helper_commands, plain.helper_commands);
+                    assert_eq!(p.notes[1..], plain.notes[1..]);
+                    assert_eq!(beyond_analysis(&p), beyond_analysis(&plain));
+
+                    let text = serde_json::to_string(&p).unwrap();
+                    assert_eq!(serde_json::from_str::<ToolProfile>(&text).unwrap(), p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_stored_with_fewer_tools_still_reads_and_resolves_to_all_of_them() {
+        // The engine and target kind as stored, with the older spelling of .NET.
+        for (engine, kind, parsed) in [
+            ("unknown", "unknown", EngineFamily::Unknown),
+            ("dot_net", "dot_net", EngineFamily::DotNet),
+            ("dotnet", "dotnet", EngineFamily::DotNet),
+            ("unity_mono", "unity_mono", EngineFamily::UnityMono),
+            ("unity_il2cpp", "unity_il2_cpp", EngineFamily::UnityIl2Cpp),
+            ("unreal", "unreal", EngineFamily::Unreal),
+            ("source", "source", EngineFamily::Source),
+        ] {
+            for mode in MODES {
+                let stored = serde_json::json!({
+                    "schema": 1,
+                    "mode": mode.to_string(),
+                    "engine": engine,
+                    "anti_cheat": "user_mode",
+                    "target_kind": kind,
+                    "capabilities": ["analysis_crash", "static_tools", "verify_number"],
+                    "re_tools": ["re_probe", "re_inspect", "re_evidence"],
+                    "helper_commands": ["target", "session", "build"],
+                    "notes": ["A stored note."],
+                });
+                let old: ToolProfile = serde_json::from_value(stored).unwrap();
+                assert_eq!(old.mode, mode);
+                assert_eq!(old.engine, parsed);
+                assert_eq!(old.target_kind, TargetKindHint::from_engine(parsed.clone()));
+                assert_eq!(old.re_tools, ["re_probe", "re_inspect", "re_evidence"]);
+                assert_eq!(old.helper_commands, ["target", "session", "build"]);
+                assert_eq!(old.notes, ["A stored note."]);
+                let text = serde_json::to_string(&old).unwrap();
+                assert_eq!(serde_json::from_str::<ToolProfile>(&text).unwrap(), old);
+
+                let now = resolve(&ProfileInputs {
+                    mode: old.mode,
+                    engine: Some(old.engine.clone()),
+                    anti_cheat: Some(old.anti_cheat),
+                    target_kind: Some(old.target_kind),
+                    ..ProfileInputs::default()
+                });
+                assert_every_re_tool(&now);
+                assert_helper_families(&now);
+                assert_eq!(now.engine, old.engine);
+                assert_eq!(now.target_kind, old.target_kind);
+                assert_eq!(now.notes[0], engine_recipe(old.target_kind));
+            }
+        }
+    }
 }
