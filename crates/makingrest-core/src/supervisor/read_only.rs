@@ -1,5 +1,9 @@
 //! Deciding whether a shell command only reads.
 
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path};
+
 /// Programs and cmdlets that only read, list, or print.
 const READ_ONLY_PROGRAMS: &[&str] = &[
     "get-content",
@@ -444,4 +448,609 @@ fn block_reads(text: &str, depth: usize) -> bool {
         }
     }
     any
+}
+
+/// Programs that run whatever they are given: shells, interpreters, launchers, and build
+/// tools. A copy of one inside the project is still not a probe.
+const WRAPPERS: &[&str] = &[
+    "ash",
+    "bash",
+    "bun",
+    "busybox",
+    "bundle",
+    "cargo",
+    "cc",
+    "cl",
+    "clang",
+    "clang++",
+    "cmake",
+    "cmd",
+    "conda",
+    "cscript",
+    "csi",
+    "dash",
+    "deno",
+    "dotnet",
+    "env",
+    "fish",
+    "g++",
+    "gcc",
+    "git",
+    "go",
+    "gradle",
+    "gsudo",
+    "java",
+    "javaw",
+    "ksh",
+    "link",
+    "lua",
+    "luajit",
+    "make",
+    "meson",
+    "msbuild",
+    "mshta",
+    "nice",
+    "ninja",
+    "nmake",
+    "node",
+    "nohup",
+    "npm",
+    "npx",
+    "perl",
+    "php",
+    "pip",
+    "pnpm",
+    "poetry",
+    "powershell",
+    "psexec",
+    "pwsh",
+    "py",
+    "pypy",
+    "pytest",
+    "python",
+    "pythonw",
+    "regsvr",
+    "ruby",
+    "rundll",
+    "rustc",
+    "rustup",
+    "setsid",
+    "sh",
+    "sudo",
+    "tclsh",
+    "time",
+    "timeout",
+    "ts-node",
+    "tsx",
+    "uv",
+    "uvx",
+    "wscript",
+    "wsl",
+    "xargs",
+    "yarn",
+    "zsh",
+];
+
+/// Words in an option's name that say its value is a file or folder to write.
+const OUTPUT_WORDS: &[&str] = &[
+    "append",
+    "dest",
+    "destination",
+    "export",
+    "exportto",
+    "out",
+    "outdir",
+    "outfile",
+    "outpath",
+    "save",
+    "saveas",
+    "saveto",
+    "tee",
+    "write",
+    "writefile",
+    "writeto",
+];
+
+/// Whether a command is a declared read-only probe: `read_only` is true, and the command
+/// is one executable that exists inside `workdir`, reached without links or `..`, followed
+/// by literal arguments that name no recognizable output file. Otherwise the error says
+/// which restriction failed.
+///
+/// `read_only` is the caller's declaration of intent, not proof. Only the shape of the
+/// command is checked here. Nothing looks at what the executable does once it runs, so one
+/// that writes files or changes a process on its own still passes.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the planner's shell does not offer the flag yet")
+)]
+pub(crate) fn check_declared_read_only(
+    command: &str,
+    workdir: &Path,
+    read_only: Option<bool>,
+) -> Result<(), &'static str> {
+    if read_only != Some(true) {
+        return Err("read_only was not set to true");
+    }
+    let mut command = command.trim_matches([' ', '\t']);
+    // PowerShell runs a quoted path only after its call operator. In sh a leading `&` is
+    // an error.
+    let mut called = false;
+    if cfg!(windows)
+        && let Some(rest) = command.strip_prefix('&')
+    {
+        command = rest.trim_start_matches([' ', '\t']);
+        called = true;
+    }
+    let words = literal_words(command)?;
+    let Some((program, args)) = words.split_first() else {
+        return Err("the command is empty");
+    };
+    if cfg!(windows) && program.quoted && !called {
+        return Err("PowerShell runs a quoted program path only after the call operator `&`");
+    }
+    check_project_executable(&program.text, workdir)?;
+    if args.iter().any(|arg| arg.text.starts_with('@')) {
+        return Err("a response file hides the program's real arguments");
+    }
+    if args.iter().any(|arg| names_output_file(&arg.text)) {
+        return Err("an argument names an output file");
+    }
+    Ok(())
+}
+
+/// One word of a command, with its quotes removed.
+struct Word {
+    text: String,
+    /// The word began with a quote.
+    quoted: bool,
+}
+
+/// The words of a single command in which the shell changes nothing. Anything it would
+/// expand, escape, redirect, or chain is an error, and so is quoting that a program could
+/// split differently from the shell.
+fn literal_words(command: &str) -> Result<Vec<Word>, &'static str> {
+    let mut words = Vec::new();
+    let mut chars = command.chars().peekable();
+    while let Some(&first) = chars.peek() {
+        if matches!(first, ' ' | '\t') {
+            chars.next();
+            continue;
+        }
+        let mut word = Word {
+            text: String::new(),
+            quoted: matches!(first, '\'' | '"'),
+        };
+        let mut quote: Option<char> = None;
+        while let Some(&c) = chars.peek() {
+            if quote.is_none() && matches!(c, ' ' | '\t') {
+                break;
+            }
+            chars.next();
+            match c {
+                '\n' | '\r' => return Err("a line break chains commands"),
+                // PowerShell reads curly quotes as quotes.
+                '\u{2018}'..='\u{201f}' => return Err("curly quotes are not literal text"),
+                _ if c.is_control() && c != '\t' => {
+                    return Err("a control character is not literal text");
+                }
+                _ => {}
+            }
+            match quote {
+                Some(q) if c == q => {
+                    if chars.peek().is_some_and(|n| !matches!(n, ' ' | '\t')) {
+                        return Err("a closing quote must end its argument");
+                    }
+                    quote = None;
+                }
+                Some('"') if matches!(c, '$' | '`') => {
+                    return Err("substitution is not allowed, even inside double quotes");
+                }
+                Some('"') if c == '\\' && !cfg!(windows) => {
+                    return Err("a backslash inside double quotes is an escape, not literal text");
+                }
+                // Windows PowerShell passes these on unescaped, and the program then
+                // splits its arguments there.
+                Some(_) if c == '"' => return Err("a quoted argument holds a double quote"),
+                Some(_) => word.text.push(c),
+                None => match c {
+                    '\'' | '"' => quote = Some(c),
+                    '|' => return Err("a pipeline is not one executable"),
+                    '<' | '>' => return Err("redirection is not allowed"),
+                    ';' | '&' => return Err("chaining and background commands are not allowed"),
+                    '$' | '`' | '(' | ')' | '{' | '}' | '@' => {
+                        return Err("substitution is not allowed");
+                    }
+                    '*' | '?' | '[' | ']' | '~' | '#' | ',' => {
+                        return Err("an unquoted special character is not literal text; quote it");
+                    }
+                    '\\' if !cfg!(windows) => {
+                        return Err("an unquoted backslash is an escape, not literal text");
+                    }
+                    _ if c.is_whitespace() => {
+                        return Err("unusual whitespace is not literal text");
+                    }
+                    _ => word.text.push(c),
+                },
+            }
+        }
+        if quote.is_some() {
+            return Err("a quote is not closed");
+        }
+        // Windows PowerShell puts quotes around an argument with spaces, and a backslash
+        // at its end escapes the closing one, which joins it to the next argument.
+        if cfg!(windows) && word.text.contains([' ', '\t']) && word.text.ends_with('\\') {
+            return Err("a quoted argument ends in a backslash");
+        }
+        if word.text == "--%" {
+            return Err("`--%` stops PowerShell from parsing the arguments");
+        }
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// Whether `program` names an existing executable inside `workdir`, with no link on the way.
+fn check_project_executable(program: &str, workdir: &Path) -> Result<(), &'static str> {
+    let typed = Path::new(program);
+    // A bare name is looked up on the PATH, not in the project.
+    if !program.contains('/') && !(cfg!(windows) && program.contains('\\')) {
+        return Err("the program must be a path inside the project, not a bare name");
+    }
+    if typed.components().any(|c| c == Component::ParentDir) {
+        return Err("the program's path must not contain `..`");
+    }
+    // `C:tool.exe` and `\tool.exe` depend on the current drive.
+    if typed.has_root() != typed.is_absolute()
+        || (!typed.is_absolute() && matches!(typed.components().next(), Some(Component::Prefix(_))))
+    {
+        return Err("the program's path must be relative or fully absolute");
+    }
+    // `file:stream` names an alternate data stream.
+    if cfg!(windows)
+        && typed
+            .components()
+            .any(|c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')))
+    {
+        return Err("the program's path names a data stream");
+    }
+    let root = fs::canonicalize(workdir).map_err(|_| "the project folder was not found")?;
+    let path = workdir.join(typed);
+    let real = fs::canonicalize(&path).map_err(|_| "the program does not exist")?;
+    let mut inside = false;
+    for part in path.ancestors() {
+        if part == workdir {
+            inside = true;
+            break;
+        }
+        if fs::symlink_metadata(part).map_or(true, |m| m.is_symlink()) {
+            return Err("the program's path goes through a link");
+        }
+        if fs::canonicalize(part).is_ok_and(|p| p == root) {
+            inside = true;
+            break;
+        }
+    }
+    if !inside || !real.starts_with(&root) {
+        return Err("the program is outside the project");
+    }
+    if !real.is_file() {
+        return Err("the program is not a file");
+    }
+    // The real name, since a short 8.3 name can hide what a file is.
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    // `python3.12` and `clang-18` are `python` and `clang`.
+    let family = stem.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'));
+    if WRAPPERS.contains(&family) {
+        return Err("the program is a shell, interpreter, launcher, or build tool");
+    }
+    // The typed name too: without its extension PowerShell may pick a script beside it.
+    if cfg!(windows) && !(name.ends_with(".exe") && program.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return Err("the program must be an .exe file, not a script");
+    }
+    if !is_native_executable(&real) {
+        return Err("the program is a script or not an executable");
+    }
+    Ok(())
+}
+
+/// Whether a file starts like a program of this system rather than a script: PE on
+/// Windows, ELF or Mach-O elsewhere.
+fn is_native_executable(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    if fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_err()
+    {
+        return false;
+    }
+    if cfg!(windows) {
+        magic.starts_with(b"MZ")
+    } else {
+        matches!(
+            magic,
+            [0x7f, b'E', b'L', b'F'] | [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe]
+        )
+    }
+}
+
+/// Whether an argument is an option that recognizably names a file to write: `-o`,
+/// `-oresult.txt`, `--output`, `--save-to=x`, `/out:x`, `of=x`. A program can have others
+/// this cannot know.
+fn names_output_file(arg: &str) -> bool {
+    let body = if arg.starts_with('-') {
+        arg.trim_start_matches('-')
+    } else if cfg!(windows) && arg.starts_with('/') {
+        &arg[1..]
+    } else if arg.contains('=') {
+        arg
+    } else {
+        return false;
+    };
+    let name = body
+        .split(['=', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "o" | "of" | "log" | "logfile" | "log-file" | "log_file"
+    ) {
+        return true;
+    }
+    // A path joined to `-o`. `-offset` is another option.
+    let joined = arg.starts_with('-')
+        && !arg.starts_with("--")
+        && body.starts_with(['o', 'O'])
+        && !body.contains('=')
+        && body.contains(['.', '/', '\\']);
+    joined
+        || name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.starts_with("output") || OUTPUT_WORDS.contains(&word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAGIC: &[u8] = if cfg!(windows) {
+        b"MZ\x90\x00"
+    } else {
+        b"\x7fELF"
+    };
+
+    /// A project with probes in `tools`, and a program beside the project.
+    fn project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("tools/with space")).unwrap();
+        for name in [
+            "project/tools/matchscan.exe",
+            "project/tools/with space/match scan.exe",
+            "project/tools/python3.12.exe",
+            "project/tools/cmd.exe",
+            "project/tools/cargo.exe",
+            "outside.exe",
+        ] {
+            fs::write(dir.path().join(name), MAGIC).unwrap();
+        }
+        for name in ["scan.ps1", "scan.cmd", "scan.py", "scan.sh", "fake.exe"] {
+            fs::write(root.join("tools").join(name), "#!/bin/sh\necho hi\n").unwrap();
+        }
+        (dir, root)
+    }
+
+    fn check(command: &str, root: &Path) -> Result<(), &'static str> {
+        check_declared_read_only(command, root, Some(true))
+    }
+
+    #[track_caller]
+    fn refused(command: &str, root: &Path, why: &str) {
+        let error = check(command, root).expect_err(command);
+        assert!(error.contains(why), "{command}: {error}");
+    }
+
+    /// How this system's shell runs a quoted program path.
+    fn quoted(path: &str) -> String {
+        if cfg!(windows) {
+            format!("& \"{path}\"")
+        } else {
+            format!("\"{path}\"")
+        }
+    }
+
+    #[test]
+    fn a_declared_project_executable_with_literal_arguments_passes() {
+        let (_dir, root) = project();
+        for command in [
+            "tools/matchscan.exe",
+            "./tools/matchscan.exe game.bin --limit 20",
+            "tools/matchscan.exe 'dumps/a b.bin' \"48 8B ?? ?? | > ; &\"",
+            "tools/matchscan.exe --name=\"a b\" -offset 0x10 --outline --log-level debug",
+        ] {
+            assert_eq!(check(command, &root), Ok(()), "{command}");
+        }
+        for path in [
+            "tools/with space/match scan.exe".to_string(),
+            root.join("tools/matchscan.exe")
+                .display()
+                .to_string()
+                .replace('\\', "/"),
+        ] {
+            let command = format!("{} 'a b.bin'", quoted(&path));
+            assert_eq!(check(&command, &root), Ok(()), "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_and_the_call_operator_pass() {
+        let (_dir, root) = project();
+        for command in [
+            r"tools\matchscan.exe",
+            r"tools\matchscan.exe C:\dumps\game.bin 0x1000",
+            r".\tools\matchscan.exe",
+            r"& tools\matchscan.exe",
+            r"& '.\tools\with space\match scan.exe' 'C:\my dumps\a.bin'",
+        ] {
+            assert_eq!(check(command, &root), Ok(()), "{command}");
+        }
+        refused(r#""tools\matchscan.exe""#, &root, "call operator");
+        refused(r"tools\matchscan", &root, "does not exist");
+        refused(r"tools\matchscan.exe 'a b\' 'c -o d'", &root, "backslash");
+        refused(r"tools\matchscan.exe --% -x", &root, "--%");
+        refused(r"tools\matchscan.exe:s.exe", &root, "data stream");
+        refused(r"\tools\matchscan.exe", &root, "fully absolute");
+        refused(r"C:tools\matchscan.exe", &root, "fully absolute");
+        refused(r"tools\matchscan.exe /out:a.txt", &root, "output file");
+    }
+
+    #[test]
+    fn the_flag_must_be_present_and_true() {
+        let (_dir, root) = project();
+        for flag in [None, Some(false)] {
+            let error = check_declared_read_only("tools/matchscan.exe", &root, flag).unwrap_err();
+            assert!(error.contains("read_only"), "{error}");
+        }
+        // The ordinary check is unchanged: it does not know the program.
+        assert!(!is_read_only_command("tools/matchscan.exe"));
+    }
+
+    #[test]
+    fn wrappers_and_scripts_are_refused() {
+        let (_dir, root) = project();
+        for command in [
+            "tools/python3.12.exe scan",
+            "tools/cmd.exe /c dir",
+            "tools/cargo.exe build",
+        ] {
+            refused(command, &root, "interpreter");
+        }
+        for command in ["python tools/scan.py", "cargo build", "matchscan.exe"] {
+            refused(command, &root, "bare name");
+        }
+        for script in ["scan.ps1", "scan.cmd", "scan.py", "scan.sh", "fake.exe"] {
+            refused(&format!("tools/{script}"), &root, "script");
+        }
+    }
+
+    #[test]
+    fn shell_syntax_is_refused() {
+        let (_dir, root) = project();
+        for (rest, why) in [
+            ("| sort", "pipeline"),
+            ("|| echo", "pipeline"),
+            ("> a.txt", "redirection"),
+            ("2>&1", "redirection"),
+            ("< a.txt", "redirection"),
+            ("; echo", "chaining"),
+            ("&& echo", "chaining"),
+            ("&", "chaining"),
+            ("\necho", "line break"),
+            ("'a\nb'", "line break"),
+            ("$x", "substitution"),
+            ("$(echo)", "substitution"),
+            ("(echo)", "substitution"),
+            ("{ echo }", "substitution"),
+            ("`echo`", "substitution"),
+            ("@args", "substitution"),
+            ("\"$(echo)\"", "substitution"),
+            ("\"$x\"", "substitution"),
+            ("*.bin", "special character"),
+            ("a,b", "special character"),
+            ("\u{201c}a\u{201d}", "curly quotes"),
+            ("a\u{a0}b", "whitespace"),
+            ("'a", "not closed"),
+            ("'a''b'", "closing quote"),
+            ("'a\" -o \"b'", "double quote"),
+        ] {
+            refused(&format!("tools/matchscan.exe {rest}"), &root, why);
+        }
+        refused("", &root, "empty");
+    }
+
+    #[test]
+    fn output_file_arguments_are_refused() {
+        let (_dir, root) = project();
+        for arg in [
+            "-o a.txt",
+            "-oa.txt",
+            "-out a.txt",
+            "--output a.txt",
+            "--output=a.txt",
+            "\"--output=a b.txt\"",
+            "'--output' a.txt",
+            "--outputFile a.txt",
+            "--out-dir a",
+            "--save-to a.txt",
+            "--write a.txt",
+            "--export a.txt",
+            "--log-file a.txt",
+            "of=a.txt",
+        ] {
+            refused(&format!("tools/matchscan.exe {arg}"), &root, "output file");
+        }
+        refused("tools/matchscan.exe '@args.txt'", &root, "response file");
+    }
+
+    #[test]
+    fn paths_that_are_missing_or_leave_the_project_are_refused() {
+        let (dir, root) = project();
+        refused("tools/missing.exe", &root, "does not exist");
+        refused("../outside.exe", &root, "`..`");
+        refused("tools/../tools/matchscan.exe", &root, "`..`");
+        let outside = fs::canonicalize(dir.path()).unwrap().join("outside.exe");
+        let outside = outside.display().to_string();
+        let outside = outside.trim_start_matches(r"\\?\").replace('\\', "/");
+        refused(&quoted(&outside), &root, "outside the project");
+        fs::create_dir(root.join("tools/folder.exe")).unwrap();
+        refused("tools/folder.exe", &root, "not a file");
+    }
+
+    #[test]
+    fn paths_through_links_are_refused() {
+        let (dir, root) = project();
+        // One link leaves the project, one stays in it, and one leads back to its top.
+        for (name, target) in [
+            ("out", dir.path().to_path_buf()),
+            ("in", root.join("tools")),
+            ("top", root.clone()),
+        ] {
+            link_folder(&target, &root.join(name));
+        }
+        refused("out/outside.exe", &root, "link");
+        refused("in/matchscan.exe", &root, "link");
+        refused("top/tools/matchscan.exe", &root, "link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join("tools/matchscan.exe"),
+                root.join("tools/linked.exe"),
+            )
+            .unwrap();
+            refused("tools/linked.exe", &root, "link");
+        }
+    }
+
+    #[cfg(unix)]
+    fn link_folder(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// A junction, which needs no special right, unlike a symbolic link.
+    #[cfg(windows)]
+    fn link_folder(target: &Path, link: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
 }
