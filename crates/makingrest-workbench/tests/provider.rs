@@ -14,8 +14,9 @@ use makingrest_wbcore::{
 };
 use serde_json::{Value, json};
 use std::ffi::c_void;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Lies in this test's own memory, which a process handle can read.
@@ -85,7 +86,7 @@ impl Env {
         self.change_session(|s| s.select_provider(ProviderId::ConfiguredBridge).unwrap());
     }
 
-    fn wb(&self, args: &[&str]) -> (i32, Value) {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_makingrest-wb"));
         command
             .args(args)
@@ -98,7 +99,11 @@ impl Env {
         if let Some(bridge) = &self.bridge {
             command.env(BRIDGE_ENV, bridge);
         }
-        let out = command.output().unwrap();
+        command
+    }
+
+    fn wb(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.command(args).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         let value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"));
         (out.status.code().unwrap(), value)
@@ -1236,6 +1241,124 @@ fn a_bridge_that_fails_between_frames_is_not_replaced() {
     let value = env.status();
     assert_eq!(value["selected"], BRIDGE);
     assert_eq!(value["providers"][0]["status"], "unprobed");
+}
+
+impl Env {
+    fn stream_command(&self, frames: &str, interval_ms: &str) -> Command {
+        self.command(&[
+            "goal",
+            "visual-check",
+            "--width",
+            "800",
+            "--height",
+            "400",
+            "--frames",
+            frames,
+            "--interval-ms",
+            interval_ms,
+            "--stream",
+        ])
+    }
+
+    /// The exit code of a whole stream, its frames, and its stderr.
+    fn stream(&self, frames: &str, interval_ms: &str) -> (i32, Vec<Value>, String) {
+        let out = self.stream_command(frames, interval_ms).output().unwrap();
+        let lines = String::from_utf8(out.stdout).unwrap();
+        let frames = lines.lines().map(frame).collect();
+        let errors = String::from_utf8(out.stderr).unwrap();
+        (out.status.code().unwrap(), frames, errors)
+    }
+
+    /// Expects a stream to end with `code` on stderr, and returns the frames before it.
+    #[track_caller]
+    fn stream_fails(&self, frames: &str, interval_ms: &str, code: &str) -> Vec<Value> {
+        let (exit, frames, errors) = self.stream(frames, interval_ms);
+        assert_eq!(exit, 1, "{errors}");
+        let value: Value = serde_json::from_str(&errors).unwrap();
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        frames
+    }
+}
+
+/// Parses one line of a stream, which must be a whole frame.
+#[track_caller]
+fn frame(line: &str) -> Value {
+    let value: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    assert!(value["camera"].is_object(), "{value}");
+    assert!(value["entities"].is_array(), "{value}");
+    value
+}
+
+#[test]
+fn a_stream_prints_each_frame_when_it_is_read() {
+    let env = Env::with_scene("scene-moves");
+    // All the frames take two minutes, so these lines cannot come from a finished command.
+    let mut child = env
+        .stream_command("120", "1000")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || frame(&lines.next().unwrap().unwrap());
+    let (first, second) = (next(), next());
+    let running = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The bridge holds this lock until it ends too.
+    let requests = std::fs::File::open(env.requests_path()).unwrap();
+    requests.lock().unwrap();
+    assert!(running);
+    let screen = |frame: &Value| frame["entities"][0]["world_screen"].clone();
+    assert_eq!(screen(&first), json!({"x": 600.0, "y": 100.0}));
+    assert_eq!(screen(&second), json!({"x": 400.0, "y": 100.0}));
+}
+
+#[test]
+fn a_stream_has_the_frames_of_the_whole_result_and_nothing_else() {
+    let env = Env::with_scene("scene-moves");
+    let (exit, frames, errors) = env.stream("3", "1");
+    assert_eq!((exit, errors.as_str()), (0, ""));
+    let (_, whole) = env.check_frames("3", "1");
+    assert_eq!(json!(frames), whole["frames"]);
+}
+
+#[test]
+fn a_stream_without_a_change_fails_after_its_frames() {
+    let env = Env::with_scene("scene");
+    let frames = env.stream_fails("3", "1", "FrameNotAdvancing");
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0], frames[2]);
+}
+
+#[test]
+fn a_stream_keeps_its_frames_when_the_bridge_fails_and_is_not_replaced() {
+    let env = Env::with_scene("scene-ends");
+    assert_eq!(env.stream_fails("3", "1", "ReadFailed").len(), 1);
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["providers"][0]["status"], "unprobed");
+}
+
+#[test]
+fn a_stream_is_refused_before_the_target_is_opened() {
+    let env = Env::with_scene("scene-moves");
+    for (frames, interval_ms) in [("0", "1"), ("1", "1"), ("121", "1"), ("2", "1001")] {
+        let printed = env.stream_fails(frames, interval_ms, "InvalidArgument");
+        assert!(printed.is_empty());
+    }
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn a_stream_checks_the_provider_first() {
+    let env = Env::with_bridge("scene");
+    env.init_session();
+    env.use_image(8);
+    env.select(BRIDGE);
+    env.bind_scene();
+    let printed = env.stream_fails("2", "1", "KnownBytesMismatch");
+    assert!(printed.is_empty());
 }
 
 #[test]

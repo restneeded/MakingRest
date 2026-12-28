@@ -2,6 +2,7 @@
 
 use super::bind::{batch_entries, batch_text, evidence_items, target_binary};
 use crate::common;
+use crate::envelope::ErrorEnvelope;
 use clap::Args;
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
 use makingrest_wbcore::session::WorkbenchSession;
@@ -9,6 +10,7 @@ use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Source, TypedFailure, WbResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -170,18 +172,58 @@ pub fn status(
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Args)]
+pub struct VisualCheckArgs {
+    #[arg(long)]
+    binary: Option<String>,
+    #[arg(long)]
+    width: u32,
+    #[arg(long)]
+    height: u32,
+    /// The most entities to read, up to 3000.
+    #[arg(long, default_value_t = 3000)]
+    maximum: usize,
+    /// How many times to read them, up to 120. With more than 1, a frame must differ from
+    /// the others.
+    #[arg(long, default_value_t = 1)]
+    frames: u32,
+    /// The milliseconds to wait between frames, up to 1000.
+    #[arg(long, default_value_t = 16)]
+    interval_ms: u64,
+    /// Print each frame as one line of JSON as soon as it is read, and nothing else. Needs more
+    /// than 1 frame. An error is one line of JSON on stderr, after the frames already printed.
+    #[arg(long)]
+    stream: bool,
+}
+
 /// Reads the scene of the session's process `frames` times, `interval_ms` apart. More than one
 /// frame must show a change. The target is opened once, only for a recipe that is ready, and
 /// through the provider selected for it.
 pub fn check_scene(
-    binary: Option<&str>,
-    width: u32,
-    height: u32,
-    maximum: usize,
-    frames: u32,
-    interval_ms: u64,
+    args: VisualCheckArgs,
     session: Option<&WorkbenchSession>,
 ) -> WbResult<ExitCode> {
+    let stream = args.stream;
+    match read_scene(args, session) {
+        // Only frames go to the stdout of a stream.
+        Err(e) if stream => {
+            eprintln!("{}", json!(ErrorEnvelope::from(e)));
+            Ok(ExitCode::from(1))
+        }
+        result => result,
+    }
+}
+
+fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbResult<ExitCode> {
+    let VisualCheckArgs {
+        binary,
+        width,
+        height,
+        maximum,
+        frames,
+        interval_ms,
+        stream,
+    } = args;
     if !(1..=120).contains(&frames) {
         return Err(TypedFailure::invalid_argument(
             format!("frames is {frames}"),
@@ -194,7 +236,13 @@ pub fn check_scene(
             "pass --interval-ms from 0 to 1000",
         ));
     }
-    let binary_id = target_binary(binary, session)?;
+    if stream && frames == 1 {
+        return Err(TypedFailure::invalid_argument(
+            "a stream needs more than 1 frame",
+            "pass --frames from 2 to 120 with --stream, or leave --stream out",
+        ));
+    }
+    let binary_id = target_binary(binary.as_deref(), session)?;
     let visual = common::open_db()?.visual_status(&binary_id, Feature::Overlay)?;
     if !visual.ready() {
         return Err(TypedFailure::invalid_argument(
@@ -214,24 +262,50 @@ pub fn check_scene(
         common::print_json(&evaluate()?)?;
         return Ok(ExitCode::SUCCESS);
     }
+    // A stream keeps only its first frame, to compare the others with.
     let mut captured: Vec<Value> = Vec::new();
+    let mut changed = false;
     for at in 0..frames {
         if at > 0 {
             std::thread::sleep(Duration::from_millis(interval_ms));
         }
-        captured.push(json!(evaluate()?));
+        let frame = json!(evaluate()?);
+        changed |= captured.first().is_some_and(|first| *first != frame);
+        if stream {
+            print_line(&frame)?;
+        }
+        if !stream || captured.is_empty() {
+            captured.push(frame);
+        }
     }
-    if captured.iter().all(|frame| *frame == captured[0]) {
+    if !changed {
         return Err(TypedFailure::new(
             "FrameNotAdvancing",
             format!("all {frames} frames of the scene are the same"),
             "check that the game is running and its camera or an entity moves, or pass more --frames or a longer --interval-ms",
         ));
     }
-    common::print_json(&json!({
-        "ok": true,
-        "frame_count": captured.len(),
-        "frames": captured,
-    }))?;
+    if !stream {
+        common::print_json(&json!({
+            "ok": true,
+            "frame_count": captured.len(),
+            "frames": captured,
+        }))?;
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prints `value` on one line that a reader gets at once. A reader that has gone is an error,
+/// so that the target is not read for nobody.
+fn print_line(value: &Value) -> WbResult<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{value}")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| {
+            TypedFailure::new(
+                "OutputFailed",
+                format!("could not print a frame: {e}"),
+                "keep the reader of stdout open until the command ends",
+            )
+        })
 }
