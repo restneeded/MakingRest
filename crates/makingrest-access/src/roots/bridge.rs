@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The only protocol version this build speaks.
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
@@ -120,6 +120,10 @@ pub enum BridgeOp {
         #[serde(with = "hex_data")]
         data: Vec<u8>,
     },
+    /// List the loaded modules. Only sent to a bridge that said it can.
+    Modules,
+    /// List the memory regions. Only sent to a bridge that said it can.
+    Regions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,8 +138,12 @@ pub struct BridgeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeReply {
-    /// Answers `hello`.
-    Ready { writable: bool },
+    /// Answers `hello` with what the bridge can do besides reading.
+    Ready {
+        writable: bool,
+        modules: bool,
+        regions: bool,
+    },
     /// Answers `read` with exactly the bytes asked for.
     Data {
         #[serde(with = "hex_data")]
@@ -143,11 +151,108 @@ pub enum BridgeReply {
     },
     /// Answers `write` with the number of bytes written.
     Written { len: usize },
+    /// Answers `modules` with every loaded module.
+    Modules { modules: Vec<BridgeModule> },
+    /// Answers `regions` with every memory region.
+    Regions { regions: Vec<BridgeRegion> },
     /// The request failed.
     Error {
         kind: BridgeErrorKind,
         message: String,
     },
+}
+
+/// One module as the bridge sends it. Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeModule {
+    pub name: String,
+    pub base: u64,
+    pub size: u64,
+    /// Empty when the bridge does not know it.
+    pub path: String,
+}
+
+impl BridgeModule {
+    fn check(&self) -> WbResult<()> {
+        if self.name.trim().is_empty() {
+            return Err(malformed(format!(
+                "the module at 0x{:x} has no name",
+                self.base
+            )));
+        }
+        check_extent("module", self.base, self.size)
+    }
+}
+
+impl From<BridgeModule> for ModuleInfo {
+    fn from(module: BridgeModule) -> Self {
+        Self {
+            name: module.name,
+            base: module.base,
+            size: module.size,
+            path: module.path,
+        }
+    }
+}
+
+/// One region as the bridge sends it. Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeRegion {
+    pub base: u64,
+    pub size: u64,
+    /// `noaccess`, `r`, `rw`, `rwc`, `x`, `rx`, `rwx`, or `rwxc`, with `+guard` after it for
+    /// a guard page.
+    pub protection: String,
+    /// `commit` or `reserve`.
+    pub state: String,
+    /// `image`, `mapped`, `private`, or `free`.
+    pub kind: String,
+}
+
+impl BridgeRegion {
+    /// `Region` finds access rights by looking for letters, so other words could pass for
+    /// rights the region does not have.
+    fn check(&self) -> WbResult<()> {
+        let protection = self
+            .protection
+            .strip_suffix("+guard")
+            .unwrap_or(&self.protection);
+        let known = matches!(
+            protection,
+            "noaccess" | "r" | "rw" | "rwc" | "x" | "rx" | "rwx" | "rwxc"
+        ) && matches!(self.state.as_str(), "commit" | "reserve")
+            && matches!(self.kind.as_str(), "image" | "mapped" | "private" | "free");
+        if !known {
+            return Err(malformed(format!(
+                "the region at 0x{:x} has an unknown protection, state, or kind",
+                self.base
+            )));
+        }
+        check_extent("region", self.base, self.size)
+    }
+}
+
+impl From<BridgeRegion> for Region {
+    fn from(region: BridgeRegion) -> Self {
+        Self {
+            base: region.base,
+            size: region.size,
+            protection: region.protection,
+            state: region.state,
+            kind: region.kind,
+        }
+    }
+}
+
+fn check_extent(what: &str, base: u64, size: u64) -> WbResult<()> {
+    if size == 0 || base.checked_add(size - 1).is_none() {
+        return Err(malformed(format!(
+            "the {what} at 0x{base:x} has a bad size of {size}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +290,7 @@ impl BridgeRequest {
     /// response would be.
     pub fn encode(&self, config: &BridgeConfig) -> WbResult<Vec<u8>> {
         let data_len = match &self.request {
-            BridgeOp::Hello { .. } => 0,
+            BridgeOp::Hello { .. } | BridgeOp::Modules | BridgeOp::Regions => 0,
             BridgeOp::Read { len, .. } => *len,
             BridgeOp::Write { data, .. } => data.len(),
         };
@@ -270,6 +375,19 @@ impl BridgeRequest {
                     )));
                 }
             }
+            // A process always has modules and regions, so an empty list is not an answer.
+            (BridgeOp::Modules, BridgeReply::Modules { modules }) => {
+                if modules.is_empty() {
+                    return Err(malformed("the module list is empty"));
+                }
+                modules.iter().try_for_each(BridgeModule::check)?;
+            }
+            (BridgeOp::Regions, BridgeReply::Regions { regions }) => {
+                if regions.is_empty() {
+                    return Err(malformed("the region list is empty"));
+                }
+                regions.iter().try_for_each(BridgeRegion::check)?;
+            }
             _ => return Err(malformed("the result does not answer this request")),
         }
         Ok(response.response)
@@ -292,6 +410,16 @@ impl BridgeRequest {
             ),
             BridgeOp::Read { address, len } => TypedFailure::read_failed(*address, *len, text),
             BridgeOp::Write { address, .. } => TypedFailure::write_failed(*address, text),
+            BridgeOp::Modules => TypedFailure::new(
+                "ModulesUnavailable",
+                format!("the bridge could not list modules: {text}"),
+                "check that the process is still alive",
+            ),
+            BridgeOp::Regions => TypedFailure::new(
+                "RegionsUnavailable",
+                format!("the bridge could not list memory regions: {text}"),
+                "check that the process is still alive",
+            ),
         }
     }
 }
@@ -318,6 +446,8 @@ pub struct BridgeRoot {
     config: BridgeConfig,
     pid: u32,
     writable: bool,
+    lists_modules: bool,
+    lists_regions: bool,
     link: Mutex<Link>,
 }
 
@@ -328,10 +458,16 @@ impl BridgeRoot {
         config.validate()?;
         let mut link = Link::start(&config)?;
         match link.request(&config, BridgeOp::Hello { pid })? {
-            BridgeReply::Ready { writable } => Ok(Self {
+            BridgeReply::Ready {
+                writable,
+                modules,
+                regions,
+            } => Ok(Self {
                 config,
                 pid,
                 writable,
+                lists_modules: modules,
+                lists_regions: regions,
                 link: Mutex::new(link),
             }),
             _ => Err(malformed("the result does not answer this request")),
@@ -357,17 +493,29 @@ impl MemoryAccess for BridgeRoot {
     }
 
     fn regions(&self) -> WbResult<Vec<Region>> {
-        Err(TypedFailure::unsupported(
-            "the bridge does not list memory regions",
-            "use an address you already know",
-        ))
+        if !self.lists_regions {
+            return Err(TypedFailure::unsupported(
+                "the bridge does not list memory regions",
+                "use an address you already know",
+            ));
+        }
+        match self.request(BridgeOp::Regions)? {
+            BridgeReply::Regions { regions } => Ok(regions.into_iter().map(Into::into).collect()),
+            _ => Err(malformed("the result does not answer this request")),
+        }
     }
 
     fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
-        Err(TypedFailure::unsupported(
-            "the bridge does not list modules",
-            "use an absolute address",
-        ))
+        if !self.lists_modules {
+            return Err(TypedFailure::unsupported(
+                "the bridge does not list modules",
+                "use an absolute address",
+            ));
+        }
+        match self.request(BridgeOp::Modules)? {
+            BridgeReply::Modules { modules } => Ok(modules.into_iter().map(Into::into).collect()),
+            _ => Err(malformed("the result does not answer this request")),
+        }
     }
 
     /// Reads exactly `len` bytes or fails.

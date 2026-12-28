@@ -29,7 +29,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
                 hang();
             }
             _ => {
-                let version = if mode == "old-version" { 0 } else { 1 };
+                let version = if mode == "old-version" { 1 } else { 2 };
                 let id = message["id"].as_u64().unwrap() + u64::from(mode == "wrong-id");
                 let response = answer(mode, op, request, &mut memory);
                 println!(
@@ -55,8 +55,16 @@ fn answer(mode: &str, op: &str, request: &Value, memory: &mut [u8]) -> Value {
     if op == "hello" {
         return match mode {
             "refuse" => failed,
-            _ => json!({"result": "ready", "writable": mode != "read-only"}),
+            _ => json!({
+                "result": "ready",
+                "writable": mode != "read-only",
+                "modules": !matches!(mode, "no-lists" | "regions-only"),
+                "regions": !matches!(mode, "no-lists" | "modules-only"),
+            }),
         };
+    }
+    if op == "modules" || op == "regions" {
+        return list(mode, op);
     }
     let data: Vec<u8> = request["data"]
         .as_str()
@@ -78,4 +86,37 @@ fn answer(mode: &str, op: &str, request: &Value, memory: &mut [u8]) -> Value {
     }
     let hex: String = target[..done].iter().map(|b| format!("{b:02x}")).collect();
     json!({"result": "data", "data": hex})
+}
+
+/// The module or region list. Being asked for one it did not offer ends the fake.
+fn list(mode: &str, op: &str) -> Value {
+    let offered = match mode {
+        "no-lists" => false,
+        "modules-only" => op == "modules",
+        "regions-only" => op == "regions",
+        _ => true,
+    };
+    assert!(offered, "asked for {op}");
+    let mut item = if op == "modules" {
+        json!({"name": "game.exe", "base": BASE, "size": 64, "path": "C:\\game\\game.exe"})
+    } else {
+        json!({"base": BASE, "size": 64, "protection": "rw", "state": "commit", "kind": "image"})
+    };
+    let count = match mode {
+        "list-fails" => {
+            return json!({"result": "error", "kind": "failed", "message": "process ended"});
+        }
+        "list-unsupported" => {
+            return json!({"result": "error", "kind": "unsupported", "message": "not here"});
+        }
+        "list-empty" => 0,
+        "list-bad" => {
+            item["size"] = json!(0);
+            1
+        }
+        "list-huge" => 1000,
+        _ => 1,
+    };
+    let items = vec![item; count];
+    json!({"result": op, op: items})
 }

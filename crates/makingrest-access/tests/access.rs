@@ -365,7 +365,9 @@ fn an_unconfigured_bridge_fails_without_opening_the_process() {
 }
 
 mod bridge {
-    use makingrest_access::roots::bridge::{BridgeConfig, BridgeOp, BridgeReply, BridgeRequest};
+    use makingrest_access::roots::bridge::{
+        BridgeConfig, BridgeModule, BridgeOp, BridgeRegion, BridgeReply, BridgeRequest,
+    };
     use serde_json::{Value, from_value, json, to_value};
 
     const PROGRAM: &str = if cfg!(windows) {
@@ -398,8 +400,30 @@ mod bridge {
         )
     }
 
+    fn modules() -> BridgeRequest {
+        BridgeRequest::new(7, BridgeOp::Modules)
+    }
+
+    fn regions() -> BridgeRequest {
+        BridgeRequest::new(7, BridgeOp::Regions)
+    }
+
+    fn module() -> Value {
+        json!({"name": "game.exe", "base": 0x1000, "size": 64, "path": ""})
+    }
+
+    fn region() -> Value {
+        json!({
+            "base": 0x1000,
+            "size": 64,
+            "protection": "rx+guard",
+            "state": "commit",
+            "kind": "image",
+        })
+    }
+
     fn respond(request: &BridgeRequest, response: Value) -> Result<BridgeReply, String> {
-        let line = json!({"version": 1, "id": 7, "response": response}).to_string();
+        let line = json!({"version": 2, "id": 7, "response": response}).to_string();
         decode(request, line.as_bytes())
     }
 
@@ -475,11 +499,13 @@ mod bridge {
                 write(&[0xDE, 0x01]),
                 json!({"op": "write", "address": 0x1000, "data": "de01"}),
             ),
+            (modules(), json!({"op": "modules"})),
+            (regions(), json!({"op": "regions"})),
         ] {
             let line = request.encode(&config()).unwrap();
             assert_eq!(line.iter().position(|b| *b == b'\n'), Some(line.len() - 1));
             let value: Value = serde_json::from_slice(&line).unwrap();
-            assert_eq!(value, json!({"version": 1, "id": 7, "request": expected}));
+            assert_eq!(value, json!({"version": 2, "id": 7, "request": expected}));
             assert_eq!(from_value::<BridgeRequest>(value).unwrap(), request);
         }
     }
@@ -487,8 +513,15 @@ mod bridge {
     #[test]
     fn matching_responses_are_accepted() {
         assert_eq!(
-            respond(&hello(), json!({"result": "ready", "writable": false})),
-            Ok(BridgeReply::Ready { writable: false })
+            respond(
+                &hello(),
+                json!({"result": "ready", "writable": false, "modules": true, "regions": false})
+            ),
+            Ok(BridgeReply::Ready {
+                writable: false,
+                modules: true,
+                regions: false,
+            })
         );
         assert_eq!(
             respond(&read(2), json!({"result": "data", "data": "DE01"})),
@@ -503,20 +536,110 @@ mod bridge {
     }
 
     #[test]
+    fn module_and_region_lists_round_trip() {
+        let reply = BridgeReply::Modules {
+            modules: vec![BridgeModule {
+                name: "game.exe".into(),
+                base: 0x1000,
+                size: 64,
+                path: String::new(),
+            }],
+        };
+        let value = json!({"result": "modules", "modules": [module()]});
+        assert_eq!(to_value(&reply).unwrap(), value);
+        assert_eq!(respond(&modules(), value), Ok(reply));
+
+        let reply = BridgeReply::Regions {
+            regions: vec![BridgeRegion {
+                base: 0x1000,
+                size: 64,
+                protection: "rx+guard".into(),
+                state: "commit".into(),
+                kind: "image".into(),
+            }],
+        };
+        let value = json!({"result": "regions", "regions": [region()]});
+        assert_eq!(to_value(&reply).unwrap(), value);
+        assert_eq!(respond(&regions(), value), Ok(reply));
+    }
+
+    #[test]
+    fn malformed_lists_are_rejected() {
+        for (request, list, item, changes) in [
+            (
+                modules(),
+                "modules",
+                module(),
+                vec![
+                    json!({"name": " "}),
+                    json!({"size": 0}),
+                    json!({"base": u64::MAX, "size": 2}),
+                    json!({"base": -1}),
+                    json!({"base": "0x1000"}),
+                    json!({"more": 1}),
+                ],
+            ),
+            (
+                regions(),
+                "regions",
+                region(),
+                vec![
+                    json!({"size": 0}),
+                    json!({"base": u64::MAX, "size": 2}),
+                    // These hold an `r` or `w` without meaning that right.
+                    json!({"protection": "unreadable"}),
+                    json!({"protection": "write"}),
+                    json!({"protection": ""}),
+                    json!({"state": "free"}),
+                    json!({"kind": "stack"}),
+                    json!({"more": 1}),
+                ],
+            ),
+        ] {
+            let send = |items: Value| respond(&request, json!({"result": list, list: items}));
+            for change in changes {
+                let mut bad = item.clone();
+                for (key, value) in change.as_object().unwrap() {
+                    bad[key] = value.clone();
+                }
+                // One bad entry spoils the list.
+                let result = send(json!([item, bad]));
+                assert_eq!(result, code("BridgeMalformed"), "{list} {change}");
+            }
+            for key in item.as_object().unwrap().keys() {
+                let mut bad = item.clone();
+                bad.as_object_mut().unwrap().remove(key);
+                let result = send(json!([bad]));
+                assert_eq!(result, code("BridgeMalformed"), "{list} without {key}");
+            }
+            assert_eq!(send(json!([])), code("BridgeMalformed"));
+            assert_eq!(send(Value::Null), code("BridgeMalformed"));
+        }
+        // A handshake has to say what the bridge can do.
+        for missing in ["writable", "modules", "regions"] {
+            let mut ready =
+                json!({"result": "ready", "writable": true, "modules": true, "regions": true});
+            ready.as_object_mut().unwrap().remove(missing);
+            let result = respond(&hello(), ready);
+            assert_eq!(result, code("BridgeMalformed"), "{missing}");
+        }
+    }
+
+    #[test]
     fn malformed_responses_are_rejected() {
         for line in [
             "",
             "ready",
             "[]",
             "{}",
-            r#"{"version":1,"id":7}"#,
-            r#"{"version":"1","id":7,"response":{"result":"data","data":"00"}}"#,
-            r#"{"version":1,"response":{"result":"data","data":"00"}}"#,
+            r#"{"version":2,"id":7}"#,
+            r#"{"version":"2","id":7,"response":{"result":"data","data":"00"}}"#,
+            r#"{"version":2,"response":{"result":"data","data":"00"}}"#,
             // Cut off, followed by more, and with an unknown field at either level.
-            r#"{"version":1,"id":7,"response":{"result":"data","data":"00""#,
-            r#"{"version":1,"id":7,"response":{"result":"data","data":"00"}} {}"#,
-            r#"{"version":1,"id":7,"response":{"result":"data","data":"00"},"more":1}"#,
-            r#"{"version":1,"id":7,"response":{"result":"data","data":"00","more":1}}"#,
+            r#"{"version":2,"id":7,"response":{"result":"data","data":"00""#,
+            r#"{"version":2,"id":7,"response":{"result":"data","data":"00"}} {}"#,
+            r#"{"version":2,"id":7,"response":{"result":"data","data":"00"},"more":1}"#,
+            r#"{"version":2,"id":7,"response":{"result":"data","data":"00","more":1}}"#,
         ] {
             let result = decode(&read(1), line.as_bytes());
             assert_eq!(result, code("BridgeMalformed"), "{line}");
@@ -529,7 +652,18 @@ mod bridge {
         }
         // Well formed, but not an answer to what was asked.
         for (request, response) in [
-            (read(1), json!({"result": "ready", "writable": true})),
+            (
+                read(1),
+                json!({"result": "ready", "writable": true, "modules": true, "regions": true}),
+            ),
+            (
+                modules(),
+                json!({"result": "regions", "regions": [region()]}),
+            ),
+            (
+                regions(),
+                json!({"result": "modules", "modules": [module()]}),
+            ),
             (read(1), json!({"result": "written", "len": 1})),
             (hello(), json!({"result": "data", "data": "00"})),
             (write(&[1]), json!({"result": "data", "data": "01"})),
@@ -544,22 +678,22 @@ mod bridge {
     #[test]
     fn another_version_or_id_is_rejected() {
         let response = json!({"result": "data", "data": "00"});
-        for version in [0, 2] {
+        for version in [0, 1, 3] {
             let line = json!({"version": version, "id": 7, "response": response}).to_string();
             let result = decode(&read(1), line.as_bytes());
             assert_eq!(result, code("BridgeVersionMismatch"));
         }
         // The version is named even when the rest of the message changed with it.
-        let result = decode(&read(1), br#"{"version":2,"reply":"new"}"#);
+        let result = decode(&read(1), br#"{"version":3,"reply":"new"}"#);
         assert_eq!(result, code("BridgeVersionMismatch"));
 
         for id in [0, 6, 8] {
-            let line = json!({"version": 1, "id": id, "response": response}).to_string();
+            let line = json!({"version": 2, "id": id, "response": response}).to_string();
             assert_eq!(decode(&read(1), line.as_bytes()), code("BridgeIdMismatch"));
         }
         // An error for another request is not taken as this one's.
         let error = json!({"result": "error", "kind": "failed", "message": "no"});
-        let line = json!({"version": 1, "id": 8, "response": error}).to_string();
+        let line = json!({"version": 2, "id": 8, "response": error}).to_string();
         assert_eq!(decode(&read(1), line.as_bytes()), code("BridgeIdMismatch"));
     }
 
@@ -574,7 +708,7 @@ mod bridge {
         assert!(request.encode(&config).unwrap().len() <= 4096);
         read(limit).encode(&config).unwrap();
         let mut line = json!({
-            "version": 1,
+            "version": 2,
             "id": 7,
             "response": {"result": "data", "data": "ab".repeat(limit)},
         })
@@ -611,6 +745,8 @@ mod bridge {
             (hello(), "BridgeFailed"),
             (read(1), "ReadFailed"),
             (write(&[1]), "WriteFailed"),
+            (modules(), "ModulesUnavailable"),
+            (regions(), "RegionsUnavailable"),
         ] {
             let error = |kind| json!({"result": "error", "kind": kind, "message": "no"});
             assert_eq!(respond(&request, error("failed")), code(expected));
@@ -620,7 +756,7 @@ mod bridge {
             assert_eq!(result, code("BridgeMalformed"));
         }
         let long = json!({"result": "error", "kind": "failed", "message": "x".repeat(10_000)});
-        let line = json!({"version": 1, "id": 7, "response": long}).to_string();
+        let line = json!({"version": 2, "id": 7, "response": long}).to_string();
         let err = read(1)
             .decode_response(line.as_bytes(), &config())
             .unwrap_err();
@@ -630,8 +766,8 @@ mod bridge {
 
 /// Runs the fixture as a fake bridge. Its memory is 64 bytes at 0x1000, counting up from 0.
 mod bridge_root {
-    use makingrest_access::MemoryAccess;
     use makingrest_access::roots::bridge::{BridgeConfig, BridgeRoot};
+    use makingrest_access::{MemoryAccess, ModuleInfo, Region};
     use std::fs::File;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
@@ -713,6 +849,81 @@ mod bridge_root {
         assert!(!root.info().writable);
         assert_eq!(root.write(0x1000, &[9]).unwrap_err().code, "Unsupported");
         assert_eq!(root.read(0x1000, 1).unwrap(), [0]);
+    }
+
+    #[test]
+    fn modules_and_regions_come_from_the_bridge() {
+        let fake = fake("ok");
+        let root = fake.connect();
+        let module = ModuleInfo {
+            name: "game.exe".into(),
+            base: 0x1000,
+            size: 64,
+            path: "C:\\game\\game.exe".into(),
+        };
+        let region = Region {
+            base: 0x1000,
+            size: 64,
+            protection: "rw".into(),
+            state: "commit".into(),
+            kind: "image".into(),
+        };
+        assert_eq!(root.modules().unwrap(), [module]);
+        assert_eq!(root.regions().unwrap(), [region]);
+        assert_eq!(root.read(0x1000, 2).unwrap(), [0, 1]);
+    }
+
+    #[test]
+    fn a_list_the_bridge_does_not_offer_is_unsupported() {
+        for (mode, modules, regions) in [
+            ("no-lists", false, false),
+            ("modules-only", true, false),
+            ("regions-only", false, true),
+        ] {
+            let fake = fake(mode);
+            // This process can be listed, so a fallback would succeed here.
+            let root = BridgeRoot::connect(fake.config.clone(), std::process::id()).unwrap();
+            let code = |offered: bool| (!offered).then_some("Unsupported".to_string());
+            assert_eq!(root.modules().err().map(|e| e.code), code(modules));
+            assert_eq!(root.regions().err().map(|e| e.code), code(regions));
+            // The fake ends when asked for a list it did not offer, so it was not asked.
+            root.write(0x1000, &[7]).unwrap();
+            assert_eq!(root.read(0x1000, 1).unwrap(), [7]);
+        }
+    }
+
+    #[test]
+    fn a_reported_list_failure_leaves_the_bridge_usable() {
+        for (mode, modules, regions) in [
+            ("list-fails", "ModulesUnavailable", "RegionsUnavailable"),
+            ("list-unsupported", "Unsupported", "Unsupported"),
+        ] {
+            let fake = fake(mode);
+            let root = fake.connect();
+            assert_eq!(root.modules().unwrap_err().code, modules);
+            assert_eq!(root.regions().unwrap_err().code, regions);
+            assert_eq!(root.read(0x1000, 1).unwrap(), [0]);
+        }
+    }
+
+    #[test]
+    fn a_bad_list_fails_and_stops_the_bridge() {
+        for (mode, code) in [
+            ("list-empty", "BridgeMalformed"),
+            ("list-bad", "BridgeMalformed"),
+            ("list-huge", "BridgeTooLarge"),
+        ] {
+            let asked = fake(mode);
+            let root = asked.connect();
+            assert_eq!(root.modules().unwrap_err().code, code, "{mode}");
+            asked.assert_stopped();
+            assert_eq!(root.modules().unwrap_err().code, "BridgeClosed");
+
+            let asked = fake(mode);
+            let root = asked.connect();
+            assert_eq!(root.regions().unwrap_err().code, code, "{mode}");
+            asked.assert_stopped();
+        }
     }
 
     #[test]
