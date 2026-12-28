@@ -7,6 +7,7 @@
 
 use crate::mode::Mode;
 use crate::taxonomy::{AntiCheatClass, EngineFamily};
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -133,6 +134,7 @@ impl Default for ProfileInputs {
 
 /// The resolved profile. Persisted with run settings and emitted in run events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredProfile")]
 pub struct ToolProfile {
     pub schema: u32,
     pub mode: Mode,
@@ -143,6 +145,96 @@ pub struct ToolProfile {
     pub re_tools: Vec<String>,
     pub helper_commands: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// Names an older version stored in profiles. One this version no longer has is dropped
+/// when a profile is read; any other unknown capability is still an error.
+const RETIRED_CAPABILITIES: [&str; 2] = ["analysis_call_graph", "memory_ce_bridge"];
+const RETIRED_RE_TOOL: &str = "re_trace";
+const RETIRED_HELPER: &str = "ce";
+
+/// A profile as stored, before retired names are dropped.
+#[derive(Deserialize)]
+struct StoredProfile {
+    schema: u32,
+    mode: Mode,
+    engine: EngineFamily,
+    anti_cheat: AntiCheatClass,
+    target_kind: TargetKindHint,
+    capabilities: Vec<String>,
+    re_tools: Vec<String>,
+    helper_commands: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl TryFrom<StoredProfile> for ToolProfile {
+    type Error = serde::de::value::Error;
+
+    fn try_from(stored: StoredProfile) -> Result<Self, Self::Error> {
+        let current = resolve(&ProfileInputs {
+            mode: stored.mode,
+            engine: Some(stored.engine.clone()),
+            anti_cheat: Some(stored.anti_cheat),
+            target_kind: Some(stored.target_kind),
+            ..ProfileInputs::default()
+        });
+        let mut dropped = false;
+
+        let mut capabilities = BTreeSet::new();
+        for name in &stored.capabilities {
+            match Capability::deserialize(name.as_str().into_deserializer()) {
+                Ok(capability) => {
+                    capabilities.insert(capability);
+                }
+                Err(_) if RETIRED_CAPABILITIES.contains(&name.as_str()) => dropped = true,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut without = |mut names: Vec<String>, retired: &str, now: &[String]| {
+            if !now.iter().any(|name| name == retired) {
+                let before = names.len();
+                names.retain(|name| name != retired);
+                dropped |= names.len() != before;
+            }
+            names
+        };
+        let re_tools = without(stored.re_tools, RETIRED_RE_TOOL, &current.re_tools);
+        let helper_commands = without(
+            stored.helper_commands,
+            RETIRED_HELPER,
+            &current.helper_commands,
+        );
+
+        // The notes of such a profile tell the model to use what was dropped. Each one is
+        // replaced with what this version says on the same subject.
+        let mut notes = stored.notes;
+        if dropped {
+            for note in &mut notes {
+                let same = |now: &&String| note_subject(now) == note_subject(note);
+                if let Some(now) = current.notes.iter().find(same) {
+                    *note = now.clone();
+                }
+            }
+        }
+
+        Ok(ToolProfile {
+            schema: stored.schema,
+            mode: stored.mode,
+            engine: stored.engine,
+            anti_cheat: stored.anti_cheat,
+            target_kind: stored.target_kind,
+            capabilities,
+            re_tools,
+            helper_commands,
+            notes,
+        })
+    }
+}
+
+/// What a note is about: its text up to the first colon or full stop.
+fn note_subject(note: &str) -> &str {
+    let end = [": ", ". "].iter().filter_map(|mark| note.find(mark)).min();
+    &note[..end.unwrap_or(note.len())]
 }
 
 /// UI shape: groups of capabilities and short hints. Labels live in Rust.

@@ -701,6 +701,44 @@ mod tests {
         assert!(out.content.contains("ok"), "{}", out.content);
     }
 
+    #[test]
+    fn a_stored_profile_allows_only_the_helpers_this_version_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = fake_helper(dir.path(), "echo ok");
+        let stored: Vec<ToolProfile> = serde_json::from_str(include_str!(
+            "../../makingrest-wbcore/tests/fixtures/stored_profiles_2_0_7.json"
+        ))
+        .unwrap();
+        for stored in stored {
+            let current = profile(stored.mode);
+            assert_eq!(describe(&stored), describe(&current));
+            let tools = Toolbox::standard().with_workbench(&stored);
+            let mut ctx = ToolContext::new(dir.path());
+            ctx.workbench = Some(context_for(
+                &helper,
+                dir.path(),
+                dir.path().join("wb"),
+                None,
+                stored,
+            ));
+            for (family, command) in [
+                ("ce", r#"{"command": "ce status"}"#),
+                ("mem", r#"{"command": "mem regions"}"#),
+                ("target", r#"{"command": "target probe --json"}"#),
+            ] {
+                let allowed = current.helper_commands.iter().any(|c| c == family);
+                let out = tools.call(&ctx, "workbench", command);
+                assert_eq!(out.ok, allowed, "{family}: {}", out.content);
+                assert_eq!(
+                    out.content.contains("CommandNotAllowed"),
+                    !allowed,
+                    "{family}: {}",
+                    out.content
+                );
+            }
+        }
+    }
+
     /// Calls the tool with a helper that prints `body` and its arguments to stderr.
     #[cfg(windows)]
     fn call_printing(dir: &Path, body: &str, command: &str) -> ToolResult {

@@ -422,6 +422,24 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_stored_with_retired_names_gets_the_current_tools() {
+        let stored: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../makingrest-wbcore/tests/fixtures/stored_profiles_2_0_7.json"
+        ))
+        .unwrap();
+        for stored in stored {
+            let read = parse_profile_flag(&stored.to_string()).unwrap();
+            let current = resolve(&ProfileInputs {
+                mode: read.mode,
+                ..ProfileInputs::default()
+            });
+            assert_eq!(read.re_tools, current.re_tools);
+            assert_eq!(read.helper_commands, current.helper_commands);
+            assert_eq!(offered(&read), offered(&current), "{stored}");
+        }
+    }
+
+    #[test]
     fn the_analysis_tools_are_offered_whole() {
         let specs = offered(&resolve(&ProfileInputs {
             engine: Some(EngineFamily::DotNet),
