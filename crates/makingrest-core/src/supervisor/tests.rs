@@ -653,6 +653,12 @@ fn resuming_a_run_does_not_read_its_goal_for_an_engine() {
 /// Resumes the run for the steps in `replies` and returns its system prompt, which has to
 /// be the same on every request.
 fn resumed_system(h: &mut Harness, settings: SupervisorSettings, replies: Value) -> String {
+    let model = resumed_model(h, settings, replies);
+    model.requests()[0].messages[0].text()
+}
+
+/// `resumed_system`, but returns the model with every request it got.
+fn resumed_model(h: &mut Harness, settings: SupervisorSettings, replies: Value) -> FakeModel {
     let steps = replies.as_array().unwrap().len();
     let events = h.log.events().to_vec();
     let mut model = script(replies);
@@ -677,7 +683,138 @@ fn resumed_system(h: &mut Harness, settings: SupervisorSettings, replies: Value)
     for request in requests {
         assert_eq!(request.messages[0], requests[0].messages[0]);
     }
-    requests[0].messages[0].text()
+    model
+}
+
+/// The game of `plain_target("demo", "a1")`, stored, and a run on it.
+fn routed(h: &mut Harness) -> (String, SupervisorSettings) {
+    let target = plain_target("demo", "a1");
+    let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+    let game = link.game_id.unwrap();
+    let mut s = in_run_dir(h);
+    s.workbench = Some(session_workbench(h));
+    s.game_id = Some(game.clone());
+    (game, s)
+}
+
+const ROUTE_LINE: &str = "Preferred route for demo: ";
+
+#[test]
+fn a_preferred_route_is_noted_once_until_it_changes() {
+    let mut h = Harness::new();
+    let (game, s) = routed(&mut h);
+    let mut setup = hinted(&h, "engine: unreal");
+    setup.settings = s;
+    setup.with(&mut h, |sup| {
+        let routes = |sup: &Supervisor| -> Vec<String> {
+            let notes = sup.pending_notes.iter();
+            let notes = notes.filter(|note| note.contains(ROUTE_LINE));
+            notes.cloned().collect()
+        };
+        let choose = |sup: &mut Supervisor, route: &str, why: &str| {
+            sup.memory
+                .set_route_for_game(&game, "parent", route, why)
+                .unwrap();
+        };
+        // No route: nothing is said, and the state stays as it was.
+        sup.follow_target().unwrap();
+        let start = (
+            sup.state.tool_profile.clone(),
+            sup.state.tool_profile_key.clone(),
+            sup.state.target_hash.clone(),
+        );
+        assert_eq!(sup.state.profile_note, None);
+        assert!(routes(sup).is_empty());
+
+        choose(sup, "configured_bridge", "the process route\nwas refused");
+        for _ in 0..3 {
+            sup.follow_target().unwrap();
+            let notes = routes(sup);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert_eq!(sup.state.profile_note.as_ref(), Some(&notes[0]));
+            assert!(notes[0].contains("configured_bridge (the process route was refused)"));
+            assert!(notes[0].contains("Guidance only"), "{notes:?}");
+        }
+        // Choosing the same one again is no change.
+        choose(sup, "configured_bridge", "");
+        sup.follow_target().unwrap();
+        assert_eq!(routes(sup).len(), 1);
+
+        choose(sup, "process", "");
+        for _ in 0..3 {
+            sup.follow_target().unwrap();
+            let notes = routes(sup);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[1].contains("demo: process."), "{notes:?}");
+            assert_eq!(sup.state.profile_note.as_ref(), Some(&notes[1]));
+        }
+        let now = (
+            sup.state.tool_profile.clone(),
+            sup.state.tool_profile_key.clone(),
+            sup.state.target_hash.clone(),
+        );
+        assert_eq!(now, start, "a route is no input of the profile");
+        assert_eq!(sup.state.game_id.as_ref(), Some(&game));
+
+        // A change of the profile keeps the route for a reset without saying it again.
+        let patch = makingrest_memory::GamePatch {
+            engine: Some("dotnet".into()),
+            ..Default::default()
+        };
+        sup.memory.game_update(&game, &patch).unwrap();
+        sup.follow_target().unwrap();
+        assert_eq!(engine_of(sup), "dotnet");
+        assert_eq!(routes(sup).len(), 2);
+        let kept = sup.state.profile_note.clone().unwrap();
+        assert!(kept.contains(ROUTE_LINE), "{kept}");
+        assert!(kept.contains("Tool profile update"), "{kept}");
+        let carried = sup.live_carry(memory_glue::CARRY_TOKENS).unwrap().text;
+        assert!(carried.contains(ROUTE_LINE), "{carried}");
+    });
+}
+
+#[test]
+fn a_resume_notes_the_preferred_route_once_and_a_compaction_carries_it() {
+    for (route, compact) in [(false, false), (true, false), (true, true)] {
+        let mut h = Harness::new();
+        let (game, s) = routed(&mut h);
+        let mut model = script(writes(1));
+        let goal = GoalContract::new("engine: unreal", 1, 600);
+        h.start(&mut model, goal, s.clone());
+        let first = &model.requests()[0];
+        if route {
+            h.memory
+                .set_route_for_game(&game, "parent", "configured_bridge", "it worked")
+                .unwrap();
+        }
+        let mut replies = vec![write("b.txt")];
+        if compact {
+            replies.push(call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"}),
+            ));
+        }
+        replies.extend([write("c.txt"), write("d.txt")]);
+        // The replies end before the run does, so it can be resumed again.
+        for _ in 0..2 {
+            let resumed = resumed_model(&mut h, s.clone(), json!(replies));
+            for (i, request) in resumed.requests().iter().enumerate() {
+                assert_eq!(request.messages[0], first.messages[0]);
+                assert_eq!(request.tools, first.tools);
+                let said = user_texts(&resumed, i).join("\n");
+                let times = said.matches(ROUTE_LINE).count();
+                assert_eq!(times, usize::from(route), "{route} {compact} {i}: {said}");
+            }
+        }
+        let resets = h.events(EventKind::Compaction).len();
+        assert_eq!(resets, if compact { 2 } else { 0 });
+        let updates = h.events(EventKind::Memory);
+        let updates = updates.iter().filter(|e| e["action"] == "profile");
+        assert_eq!(updates.count(), usize::from(route), "{route} {compact}");
+        let state = h.tasks.run("run-1").unwrap().unwrap().state;
+        assert_eq!(state["tool_profile"]["engine"], "unreal");
+        assert_eq!(state.get("profile_note").is_some(), route);
+    }
 }
 
 #[test]

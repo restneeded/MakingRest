@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// How the line of the profile note that names the game's preferred route starts.
+const ROUTE_NOTE: &str = "Preferred route for ";
+/// Most characters of the game's name and of the reason in that line, so that it fits the
+/// share a reset keeps for the profile note.
+const ROUTE_GAME_CHARS: usize = 40;
+const ROUTE_REASON_CHARS: usize = 100;
+
 impl<'a> Supervisor<'a> {
     /// The workbench mode of this run, such as external, internal, or dma.
     pub(super) fn workbench_mode(&self) -> Option<String> {
@@ -125,7 +132,9 @@ impl<'a> Supervisor<'a> {
     /// profile already has stays, such as one the goal declared. A native PE target does not
     /// tell: Unity and Unreal games ship as plain native files too. When the
     /// profile changes, injects a short deterministic note and logs a profile event; the
-    /// system message is not rewritten, keeping the prompt cache stable.
+    /// system message is not rewritten, keeping the prompt cache stable. The game's preferred
+    /// route is a line of the same note and never an input of the profile. It is shown when
+    /// it is new or changed, also when the profile is not.
     fn refresh_profile(&mut self, keep_engine: bool) -> Result<(), SupervisorError> {
         use makingrest_wbcore::{EngineFamily, TargetKindHint};
         let Some(wb) = self.settings.workbench.as_ref() else {
@@ -179,15 +188,39 @@ impl<'a> Supervisor<'a> {
         }
         let profile = makingrest_wbcore::resolve(&inputs);
         let key = profile_key(&profile);
-        if self.state.tool_profile.as_ref() == Some(&profile)
-            && self.state.tool_profile_key.as_deref() == Some(key.as_str())
-        {
+        let same_profile = self.state.tool_profile.as_ref() == Some(&profile)
+            && self.state.tool_profile_key.as_deref() == Some(key.as_str());
+        let route = self.route_note()?;
+        let kept = self.state.profile_note.as_deref().unwrap_or_default();
+        let (kept_route, kept_profile): (Vec<&str>, Vec<&str>) =
+            kept.lines().partition(|line| line.starts_with(ROUTE_NOTE));
+        let same_route = kept_route.first().copied() == route.as_deref();
+        if same_profile && same_route {
             return Ok(());
         }
+        let update = if same_profile {
+            kept_profile.join("\n")
+        } else {
+            makingrest_wbcore::update_note(&profile)
+        };
+        // The route goes first, so a reset short of room keeps it.
+        let join = |route: Option<&str>, update: &str| {
+            let parts = route.into_iter().chain(Some(update));
+            let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+            parts.join("\n")
+        };
+        let whole = join(route.as_deref(), &update);
+        let note = join(
+            route.as_deref().filter(|_| !same_route),
+            if same_profile { "" } else { &update },
+        );
         self.state.tool_profile = Some(profile.clone());
         self.state.tool_profile_key = Some(key);
-        let note = makingrest_wbcore::update_note(&profile);
-        self.state.profile_note = Some(note.clone());
+        self.state.profile_note = (!whole.is_empty()).then_some(whole);
+        if same_profile && note.is_empty() {
+            // The route is gone, which leaves nothing to say.
+            return Ok(());
+        }
         let step = self.steps;
         let tokens = makingrest_memory::estimate_tokens(&note);
         self.memory
@@ -203,6 +236,29 @@ impl<'a> Supervisor<'a> {
             self.pending_notes.push(note);
         }
         Ok(())
+    }
+
+    /// The line that tells the model which route earlier work chose for the active game.
+    fn route_note(&self) -> Result<Option<String>, SupervisorError> {
+        let Some(game_id) = self.state.game_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(preferred) = self.memory.route_for_game(game_id)? else {
+            return Ok(None);
+        };
+        let game = self
+            .memory
+            .game_profile(game_id)?
+            .map_or_else(|| "this game".to_string(), |game| game.name);
+        let why = preferred
+            .reason
+            .map(|reason| format!(" ({})", clip_line(&reason, ROUTE_REASON_CHARS)))
+            .unwrap_or_default();
+        Ok(Some(format!(
+            "{ROUTE_NOTE}{}: {}{why}. Guidance only: the mode, engine, target, and newer attempts come first.",
+            clip_line(&game, ROUTE_GAME_CHARS),
+            preferred.route,
+        )))
     }
 
     /// Picks up a change of the active game or target and shows the game brief for it with
