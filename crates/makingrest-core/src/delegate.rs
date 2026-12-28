@@ -656,6 +656,45 @@ pub struct Unreported {
     pub log: ChildLog,
 }
 
+impl Unreported {
+    /// What the run was last doing and where the rest of it is, for its planner to read.
+    pub fn activity(&self) -> String {
+        let mut text = match &self.message {
+            Some(said) => format!("Its last message, at step {}: {}", said.step, said.text),
+            None => "No message of its model was found.".to_string(),
+        };
+        match &self.action {
+            Some(action) => {
+                let status = match action.status {
+                    ActionStatus::Ok => "it worked",
+                    ActionStatus::Failed => "it failed",
+                    ActionStatus::Unanswered => {
+                        "the run ended before it answered, so its effect is unknown"
+                    }
+                };
+                text.push_str(&format!(
+                    "\nIts last tool call, at step {}: {} ({status})",
+                    action.step, action.call
+                ));
+                if let Some(result) = action.result.as_deref().filter(|r| !r.is_empty()) {
+                    text.push_str(&format!("\nThe tool answered: {result}"));
+                }
+            }
+            None => text.push_str("\nNo tool call of it was found."),
+        }
+        text.push_str(&match &self.log {
+            ChildLog::Own { path } => format!(
+                "\nIts log: {path} (one event in each line, the latest last; read the end of it with the shell, as with Get-Content -Tail)"
+            ),
+            ChildLog::Planner { path, executor } => format!(
+                "\nIts log: the lines of {path} with `\"executor\":{executor},` (one event in each line, the latest last; find them with Select-String -SimpleMatch)"
+            ),
+            ChildLog::Missing { why } => format!("\nThere is no log of it to read: {why}"),
+        });
+        text
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastMessage {
     pub step: u32,
@@ -1887,6 +1926,8 @@ pub struct Report<'a> {
     pub number: u32,
     pub outcome: &'a str,
     pub detail: Option<&'a str>,
+    /// What is known of it, when it ended without a report. `detail` is then why it stopped.
+    pub unreported: Option<&'a Unreported>,
     pub steps: u32,
     /// Each check the executor's run had.
     pub checks: &'a [CheckLine],
@@ -1908,7 +1949,12 @@ impl Report<'_> {
             "Executor run {} ended as {} after {} steps.",
             self.number, self.outcome, self.steps
         );
-        if let Some(detail) = self.detail.map(str::trim).filter(|d| !d.is_empty()) {
+        let detail = self.detail.map(str::trim).filter(|d| !d.is_empty());
+        if let Some(unreported) = self.unreported {
+            text.push_str("\n\nIt left no report. Why it stopped:\n");
+            text.push_str(&clip(detail.unwrap_or(&unreported.reason), SUMMARY_CHARS));
+            text.push_str(&format!("\n\n{}", unreported.activity()));
+        } else if let Some(detail) = detail {
             text.push_str("\n\nIts report:\n");
             text.push_str(&clip(detail, SUMMARY_CHARS));
         }
@@ -2759,6 +2805,7 @@ mod tests {
             number: 3,
             outcome: "step_budget",
             detail: Some("Added the parser."),
+            unreported: None,
             steps: 7,
             checks: &checks,
             changed_checks: &["check #1 was changed".to_string()],
@@ -2786,6 +2833,7 @@ mod tests {
             number: 1,
             outcome: "finished",
             detail: None,
+            unreported: None,
             steps: 1,
             checks: &[],
             changed_checks: &[],
@@ -2808,6 +2856,7 @@ mod tests {
                 number: 1,
                 outcome: "model_failed",
                 detail: Some(detail),
+                unreported: None,
                 steps: 1,
                 checks: &[],
                 changed_checks: &[],
@@ -2852,6 +2901,7 @@ mod tests {
             number: 1,
             outcome: "model_stopped",
             detail: Some("I'm not going to write this one on ethical grounds."),
+            unreported: None,
             steps: 2,
             checks: &[],
             changed_checks: &[],

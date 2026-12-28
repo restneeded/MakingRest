@@ -214,8 +214,11 @@ impl<'a> Supervisor<'a> {
         let report = match result {
             Ok(report) => report,
             Err(SupervisorError::Setup(message)) => {
-                let content = format!("not run: {message}");
                 self.note_unreported(number, "not_run", Some(&message), None);
+                let mut content = format!("not run: {message}");
+                if let Some(unreported) = self.unreported(number) {
+                    content.push_str(&format!("\n\n{}", unreported.activity()));
+                }
                 self.finish_delegation(number, "not_run", 0, TokenTotals::default())?;
                 self.set_step_status(ask.step, StepStatus::Failed, "delegate failed")?;
                 self.answer(step, call, false, &content, json!({"executor": number}))?;
@@ -260,10 +263,12 @@ impl<'a> Supervisor<'a> {
             report.outcome,
             Outcome::Verified { .. } | Outcome::Finished { .. }
         );
+        self.note_unreported(number, label, report.outcome.detail(), None);
         let mut content = Report {
             number,
             outcome: label,
             detail: report.outcome.detail(),
+            unreported: self.unreported(number),
             steps: report.steps,
             checks: &checks,
             changed_checks: &changed_checks,
@@ -291,7 +296,6 @@ impl<'a> Supervisor<'a> {
         }
         let declined = delegate::declined(label, report.outcome.detail());
         self.note_declined(number, declined);
-        self.note_unreported(number, label, report.outcome.detail(), None);
         self.finish_delegation(number, label, report.steps, child_state.tokens)?;
         self.note_summary(number, report.outcome.detail());
         let status = if done {
@@ -954,10 +958,16 @@ impl<'a> Supervisor<'a> {
             let checks: Vec<delegate::CheckLine> =
                 summary.checks.iter().map(|(_, c)| c.clone()).collect();
             let (patch, merge) = &merges[i];
+            let own_log = follower
+                .events
+                .clone()
+                .ok_or_else(|| "it did not start, so it has no log".to_string());
+            self.note_unreported(follower.number, label, detail.as_deref(), Some(own_log));
             let text = Report {
                 number: follower.number,
                 outcome: label,
                 detail: detail.as_deref(),
+                unreported: self.unreported(follower.number),
                 steps: summary.steps,
                 checks: &checks,
                 changed_checks: &summary.changed_checks,
@@ -1020,11 +1030,6 @@ impl<'a> Supervisor<'a> {
                 follower.number,
                 delegate::declined(label, detail.as_deref()),
             );
-            let own_log = follower
-                .events
-                .clone()
-                .ok_or_else(|| "it did not start, so it has no log".to_string());
-            self.note_unreported(follower.number, label, detail.as_deref(), Some(own_log));
             self.finish_delegation(follower.number, label, summary.steps, summary.tokens)?;
             self.note_summary(follower.number, summary.detail.as_deref());
             // Several executors may share a phase: it is done only when none failed.
@@ -1072,6 +1077,12 @@ impl<'a> Supervisor<'a> {
             outcomes,
             failed,
         })
+    }
+
+    /// What is kept of executor `number`, when it ended without a report.
+    fn unreported(&self, number: u32) -> Option<&delegate::Unreported> {
+        let run = self.state.delegations.iter().find(|d| d.number == number)?;
+        run.unreported.as_ref()
     }
 
     fn note_declined(&mut self, number: u32, declined: bool) {
@@ -1173,6 +1184,16 @@ impl<'a> Supervisor<'a> {
             Some("the planner's run was stopped before it got a report"),
             own_log,
         );
+        // The call that handed it out is answered as interrupted, without a report.
+        if let Some(unreported) = self.unreported(open.number) {
+            let note = format!(
+                "Executor run {} left no report. Why it stopped: {}\n{}",
+                open.number,
+                unreported.reason,
+                unreported.activity()
+            );
+            self.pending_notes.push(note);
+        }
         self.finish_delegation(open.number, "interrupted", 0, tokens)?;
         self.set_step_status(open.step, StepStatus::Pending, "interrupted")?;
         Ok(())

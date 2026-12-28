@@ -6776,11 +6776,16 @@ fn a_side_by_side_executor_without_a_report_points_at_its_own_log() {
             ..Delegation::default()
         })
         .to_vec();
-    let settled = setup.with(&mut h, |sup| {
+    let (settled, notes) = setup.with(&mut h, |sup| {
         sup.settle_interrupted_delegation().unwrap();
-        sup.state.delegations.clone()
+        (sup.state.delegations.clone(), sup.pending_notes.clone())
     });
     let [first, second] = [0, 1].map(|i| settled[i].unreported.clone().unwrap());
+    // The planner is told of each once it goes on.
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].starts_with("Executor run 1 left no report."));
+    assert!(notes[0].contains("Halfway.") && notes[0].contains(&there.display().to_string()));
+    assert!(notes[1].contains("There is no log of it to read"));
     assert_eq!(settled[0].outcome.as_deref(), Some("interrupted"));
     assert!(first.reason.starts_with("interrupted: "));
     assert_eq!(first.message.unwrap().text, "Halfway.");
@@ -6841,6 +6846,204 @@ fn a_batch_keeps_why_each_executor_without_a_report_stopped() {
         "{:?}",
         kept.log
     );
+    // Each task's part of the answer points at its own executor's log and no other.
+    let answers = handoff_answers(&h, "delegate_parallel");
+    assert_eq!(answers[0]["ok"], false);
+    let told = answers[0]["content"].as_str().unwrap();
+    let (first, second) = told.split_once("\n\n---\n\n").unwrap();
+    for (part, own, other) in [(first, 1, 2), (second, 2, 1)] {
+        let log = |n: u32| {
+            let path = state.path().join(format!("run-1-x{n}.jsonl"));
+            format!("Its log: {}", path.display())
+        };
+        assert!(part.contains("It left no report. Why it stopped:\nout of steps"));
+        assert!(part.contains(&log(own)), "{part}");
+        assert!(!part.contains(&log(other)), "{part}");
+    }
+}
+
+/// What the planner was told by each of its handoffs, in order.
+fn handoff_answers(h: &Harness, tool: &str) -> Vec<Value> {
+    h.events(EventKind::ToolResult)
+        .into_iter()
+        .filter(|r| r["name"] == tool)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn the_planner_reads_what_an_executor_without_a_report_was_doing() {
+    let mut h = Harness::new();
+    let run = tempfile::tempdir().unwrap();
+    let log = run.path().join("events.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let mut planner = script(json!([
+        call(
+            "delegate",
+            json!({"task": "Create done.txt containing yes."})
+        ),
+        // The check-in, once the executor has used its one step.
+        {"text": "STOP"},
+        call(
+            "delegate",
+            json!({"task": "Create done.txt containing yes."})
+        ),
+        call("finish", json!({"summary": "gave up"})),
+    ]));
+    let mut executor = script(json!([
+        {"text": "Reading the notes.", "tool_calls": [
+            {"name": "read_file", "arguments": {"path": "missing.txt"}}
+        ]},
+    ]));
+    let services = Services {
+        model: &mut planner,
+        tools: &h.tools,
+        ctx: &h.ctx,
+        log: &mut h.log,
+        tasks: &mut h.tasks,
+        memory: &mut h.memory,
+        desktop: None,
+        judge: None,
+        reflector: None,
+        stop: None,
+        executor: Some(&mut executor),
+        planner: None,
+        launcher: None,
+    };
+    let mut s = settings();
+    s.executor_max_steps = Some(1);
+    s.run_dir = Some(run.path().to_path_buf());
+    let contract = GoalContract::new("create done.txt", 3, 600);
+    start_run(services, "run-1", contract, &[], s).unwrap();
+
+    let handoff = first_handoff(&h);
+    let kept = handoff.unreported.unwrap();
+    let answers = handoff_answers(&h, "delegate");
+    let told = answers[0]["content"].as_str().unwrap();
+    // It is still a handoff that did not work out.
+    assert_eq!(answers[0]["ok"], false);
+    assert_eq!(handoff.outcome.as_deref(), Some("step_budget"));
+    let result = kept.action.unwrap().result.unwrap();
+    for part in [
+        "It left no report. Why it stopped:\nstep_budget",
+        "Its last message, at step 1: Reading the notes.",
+        "Its last tool call, at step 1: read_file missing.txt (it failed)",
+        &format!("The tool answered: {result}"),
+        &format!(
+            "Its log: the lines of {} with `\"executor\":1,`",
+            log.display()
+        ),
+    ] {
+        assert!(told.contains(part), "{part}\n---\n{told}");
+    }
+    assert!(!told.contains("Its report:"), "{told}");
+    // The same task again is still taken for one that failed.
+    let again = answers[1]["content"].as_str().unwrap();
+    assert!(
+        again.contains("executor run 1 was given nearly the same task and ended step_budget"),
+        "{again}"
+    );
+}
+
+#[test]
+fn the_log_lines_a_planner_is_pointed_at_are_only_that_executors() {
+    use crate::delegate::{ChildLog, Unreported};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut log = crate::eventlog::JsonlEventLog::create(&path).unwrap();
+    // One that quotes another's event is still not that one's.
+    let quoted = r#"{"executor":1,"kind":"model_message"}"#;
+    for (number, text) in [(1, "mine"), (2, quoted), (11, "eleven"), (1, "mine")] {
+        log.append(
+            EventKind::Executor,
+            crate::delegate::wrap(
+                number,
+                EventKind::ModelMessage,
+                json!({"step": 1, "text": text}),
+            ),
+        )
+        .unwrap();
+    }
+    let told = Unreported {
+        reason: "step_budget".into(),
+        message: None,
+        action: None,
+        log: ChildLog::Planner {
+            path: path.display().to_string(),
+            executor: 1,
+        },
+    }
+    .activity();
+    let pattern = told.split('`').nth(1).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    let found: Vec<&str> = stored.lines().filter(|l| l.contains(pattern)).collect();
+    assert_eq!(found.len(), 2, "{pattern}: {stored}");
+    assert!(found.iter().all(|l| l.contains("mine")), "{found:?}");
+}
+
+#[test]
+fn what_a_planner_reads_of_an_executor_without_a_report_is_true_and_bounded() {
+    let report =
+        |outcome: &str, detail: Option<&str>, kept: Option<&crate::delegate::Unreported>| {
+            Report {
+                number: 1,
+                outcome,
+                detail,
+                unreported: kept,
+                steps: 1,
+                checks: &[],
+                changed_checks: &[],
+                changed: None,
+                diff: None,
+                asked: 0,
+                person: &[],
+            }
+            .text()
+        };
+    // Nothing logged: that is said, and no log is made up.
+    let kept = kept_of(&[], "stopped", None, true).unwrap();
+    let told = report("stopped", None, Some(&kept));
+    for part in [
+        "Why it stopped:\nstopped",
+        "No message of its model was found.",
+        "No tool call of it was found.",
+        "There is no log of it to read: it ended before it logged anything",
+    ] {
+        assert!(told.contains(part), "{part}\n---\n{told}");
+    }
+    assert!(!told.contains("events.jsonl"), "{told}");
+
+    // A call that was never answered is not said to have worked or failed.
+    let long = "x".repeat(50_000);
+    let mut events = vec![
+        (EventKind::ModelMessage, json!({"step": 1, "text": long})),
+        (
+            EventKind::ToolCall,
+            json!({"step": 1, "id": "a", "name": "shell",
+                "arguments": json!({"command": long}).to_string()}),
+        ),
+    ];
+    let kept = kept_of(&events, "model_failed", Some(&long), true).unwrap();
+    let told = report("model_failed", Some(&long), Some(&kept));
+    assert!(told.contains("its effect is unknown"), "{told}");
+    assert!(!told.contains("The tool answered"), "{told}");
+    events.push((
+        EventKind::ToolResult,
+        json!({"step": 1, "id": "a", "ok": true, "content": long}),
+    ));
+    let kept = kept_of(&events, "model_failed", Some(&long), true).unwrap();
+    let told = report("model_failed", Some(&long), Some(&kept));
+    assert!(told.contains("(it worked)"), "{told}");
+    assert!(told.chars().count() < 6_500, "{}", told.chars().count());
+
+    // One that reported reads as it always did.
+    for outcome in ["verified", "finished"] {
+        let kept = kept_of(&events, outcome, Some("Wrote it."), true);
+        assert_eq!(
+            report(outcome, Some("Wrote it."), kept.as_ref()),
+            format!("Executor run 1 ended as {outcome} after 1 steps.\n\nIts report:\nWrote it.")
+        );
+    }
 }
 
 /// Stands in for two executor processes: the first finishes, the second is stopped by
