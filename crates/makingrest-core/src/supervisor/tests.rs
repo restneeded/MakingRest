@@ -933,6 +933,241 @@ fn a_hinted_run_keeps_its_prompt_and_tools_through_steps_and_compaction() {
     }
 }
 
+/// What each executor of a planner began with, and the planner's own profile at the end.
+struct Handed {
+    /// The system prompt, the tools, and the profile, in the order they were handed out.
+    children: Vec<(String, Vec<ToolSpec>, makingrest_wbcore::ToolProfile)>,
+    parent: makingrest_wbcore::ToolProfile,
+}
+
+/// Hands `tasks` out from a planner with `goal`: side by side in processes of their own, or
+/// one after another with `delegate`. With `resumed` the planner had no profile before and
+/// does not read its goal for one. `None` without git.
+fn hand_out_tasks(
+    goal: &str,
+    stored: Option<makingrest_wbcore::ToolProfile>,
+    tasks: [&str; 2],
+    side_by_side: bool,
+    resumed: bool,
+) -> Option<Handed> {
+    let mut h = Harness::new();
+    if !git_repo(&h, &[("a.txt", "a\n"), ("b.txt", "b\n")]) {
+        eprintln!("git is not available, skipping");
+        return None;
+    }
+    h.tools = h
+        .tools
+        .with_workbench(&makingrest_wbcore::resolve(&Default::default()));
+    let state = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher {
+        writes: vec![("a.txt", "A\n"), ("b.txt", "B\n")],
+        logs: state.path().to_path_buf(),
+        launched: Default::default(),
+    };
+    // Everything around the tasks declares an engine too, and none of it counts.
+    let mut handoffs: Vec<Value> = tasks
+        .iter()
+        .zip(["a.txt", "b.txt"])
+        .map(|(task, file)| {
+            json!({"task": task, "step": 1, "owns": [file],
+                "detail": format!("engine: dotnet\n{file} is one of the two fixtures and shares nothing with the other, so write only {file}."),
+                "actions": [format!("In {file}, make the only line upper case for this .NET game"), format!("In {file}, end the line with a newline")]})
+        })
+        .collect();
+    let mut replies = vec![call(
+        "update_plan",
+        json!({"brief": "engine: dotnet\nTwo plain text files in a test repository. Each file holds short lines ending in a newline; nothing reads them but the checks.", "steps": [
+            {"title": "Fixtures of a .NET game", "detail": "Change a and b."},
+        ]}),
+    )];
+    if side_by_side {
+        for task in &mut handoffs {
+            task["checks"] = json!(["exit 1"]);
+        }
+        replies.push(call("delegate_parallel", json!({"tasks": handoffs})));
+    } else {
+        replies.extend(handoffs.into_iter().map(|task| call("delegate", task)));
+    }
+    replies.push(call("finish", json!({"summary": "-"})));
+    let mut planner = script(Value::Array(replies));
+    let mut executor = script(json!([
+        call("finish", json!({"summary": "did a"})),
+        call("finish", json!({"summary": "did b"})),
+    ]));
+    let mut s = settings();
+    s.model_spec = Some("fake:planner.json".into());
+    s.executor_spec = Some("fake:executor.json".into());
+    s.run_dir = Some(state.path().join("run"));
+    let contract = GoalContract::new(goal, 20, 600);
+    if resumed {
+        h.start(&mut script(json!([])), contract.clone(), s.clone());
+    }
+    s.workbench = Some(workbench_with(stored));
+    let events = h.log.events().to_vec();
+    let services = Services {
+        model: &mut planner,
+        tools: &h.tools,
+        ctx: &h.ctx,
+        log: &mut h.log,
+        tasks: &mut h.tasks,
+        memory: &mut h.memory,
+        desktop: None,
+        judge: None,
+        reflector: None,
+        stop: None,
+        executor: Some(&mut executor),
+        planner: None,
+        launcher: if side_by_side { Some(&launcher) } else { None },
+    };
+    if resumed {
+        resume_run(services, "run-1", &events, s.clone(), None, None).unwrap();
+    } else {
+        start_run(services, "run-1", contract, &[], s.clone()).unwrap();
+    }
+    let profile_of = |run: &str| -> makingrest_wbcore::ToolProfile {
+        let state = h.tasks.run(run).unwrap().unwrap().state;
+        serde_json::from_value(state["tool_profile"].clone()).unwrap()
+    };
+    let parent = profile_of("run-1");
+    let children = if side_by_side {
+        let launched = launcher.launched.take();
+        let dir = h.dir.path().to_path_buf();
+        launched
+            .into_iter()
+            .map(|launch| {
+                // Its own process builds its run from what the launch carries.
+                let profile = launch.profile.clone().unwrap();
+                let mut child = Setup::new(&dir);
+                child.goal = launch.goal;
+                child.settings.workbench = Some(workbench_with(launch.profile));
+                child.settings.executor_of = Some(ExecutorOf {
+                    run: launch.parent_run,
+                    number: launch.number,
+                    planner: None,
+                });
+                child.with(&mut h, |sup| {
+                    assert_eq!(sup.state.tool_profile.as_ref(), Some(&profile));
+                    (sup.system.text(), sup.specs.clone(), profile)
+                })
+            })
+            .collect()
+    } else {
+        let requests = executor.requests();
+        assert_eq!(requests.len(), 2, "one reply each");
+        requests
+            .iter()
+            .zip(["run-1-x1", "run-1-x2"])
+            .map(|(r, run)| {
+                // What it was started with: it may refresh its own before it ends.
+                let settings = h.tasks.run(run).unwrap().unwrap().settings;
+                let profile = settings["workbench"]["profile"].clone();
+                let profile = serde_json::from_value(profile).unwrap();
+                (r.messages[0].text(), r.tools.clone(), profile)
+            })
+            .collect()
+    };
+    let handed = Handed { children, parent };
+    assert_eq!(handed.children.len(), 2);
+    Some(handed)
+}
+
+const PLAIN_TASKS: [&str; 2] = ["Make a.txt upper case.", "Make b.txt upper case."];
+
+#[test]
+fn an_engine_a_task_declares_reaches_that_executor_only() {
+    for side_by_side in [false, true] {
+        for stored in startup_profiles() {
+            let hand_out = |tasks: [&str; 2]| {
+                hand_out_tasks("two files", stored.clone(), tasks, side_by_side, false)
+            };
+            let Some(plain) = hand_out(PLAIN_TASKS) else {
+                return;
+            };
+            // The planner may refresh its own later, so its first handoff shows what it had.
+            let had = stored.as_ref().unwrap_or(&plain.parent);
+            assert_eq!(&plain.children[0].2, had);
+            for (_, _, profile) in &plain.children {
+                assert_eq!(profile.engine.to_string(), "unknown");
+            }
+            for (declared, engine, recipe) in [
+                (
+                    "for this Unity IL2CPP game.",
+                    "unity_il2cpp",
+                    "Unity IL2CPP target.",
+                ),
+                ("now.\nengine: unreal", "unreal", "Unreal target."),
+            ] {
+                for hinted in [0, 1] {
+                    let task = format!("Make {} upper case {declared}", ["a.txt", "b.txt"][hinted]);
+                    let mut tasks = PLAIN_TASKS;
+                    tasks[hinted] = &task;
+                    let handed = hand_out(tasks).unwrap();
+                    assert_eq!(handed.parent, plain.parent, "the planner's is its own");
+                    let (_, plain_tools, before) = &plain.children[hinted];
+                    let (system, tools, profile) = &handed.children[hinted];
+                    assert_eq!(profile.engine.to_string(), engine);
+                    assert!(system.contains(recipe), "{system}");
+                    assert_eq!(tools, plain_tools);
+                    assert_eq!(profile.mode, before.mode);
+                    assert_eq!(profile.anti_cheat, before.anti_cheat);
+                    assert_eq!(profile.capabilities, before.capabilities);
+                    assert_eq!(profile.helper_commands, before.helper_commands);
+                    assert_eq!(profile.re_tools, before.re_tools);
+                    let (_, plain_tools, before) = &plain.children[1 - hinted];
+                    let (system, tools, profile) = &handed.children[1 - hinted];
+                    assert_eq!(profile, before, "nothing leaks to the other");
+                    assert!(
+                        system.contains("Target engine is not known yet"),
+                        "{system}"
+                    );
+                    assert_eq!(tools, plain_tools);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn executors_inherit_the_engine_their_planner_knows() {
+    use makingrest_wbcore::{EngineFamily, ProfileInputs, resolve};
+    let known = resolve(&ProfileInputs {
+        engine: Some(EngineFamily::Unreal),
+        ..ProfileInputs::default()
+    });
+    let declaring = ["Fix a.txt. engine: unity_il2cpp", PLAIN_TASKS[1]];
+    for side_by_side in [false, true] {
+        // Stored with the run, or declared by the planner's goal when it started.
+        for (goal, stored) in [
+            ("two files", Some(known.clone())),
+            ("Update this Unreal Engine game.", None),
+        ] {
+            let Some(handed) = hand_out_tasks(goal, stored, declaring, side_by_side, false) else {
+                return;
+            };
+            assert_eq!(handed.parent.engine, EngineFamily::Unreal);
+            for (system, _, profile) in &handed.children {
+                assert_eq!(profile, &handed.parent);
+                assert!(system.contains("Unreal target."), "{system}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_handoff_does_not_read_the_planners_goal_for_an_engine() {
+    for side_by_side in [false, true] {
+        let goal = "Update this Unreal Engine game.";
+        let Some(handed) = hand_out_tasks(goal, None, PLAIN_TASKS, side_by_side, true) else {
+            return;
+        };
+        assert_eq!(handed.parent.engine.to_string(), "unknown");
+        for (system, _, profile) in &handed.children {
+            assert_eq!(profile, &handed.parent);
+            assert!(!system.contains("Unreal target."), "{system}");
+        }
+    }
+}
+
 #[test]
 fn every_choice_a_run_is_constructed_with_changes_its_prompt() {
     use makingrest_wbcore::{Mode, WorkbenchSettings};

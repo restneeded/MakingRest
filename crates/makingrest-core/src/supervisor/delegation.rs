@@ -95,6 +95,7 @@ impl<'a> Supervisor<'a> {
             self.answer(step, call, false, &problem, json!({}))?;
             return Ok(None);
         }
+        let profile = self.executor_profile(&ask.task);
         if let Some(plan) = self.executor_plan(&ask) {
             ask.task = format!("{}\n\n{plan}", ask.task);
         }
@@ -157,6 +158,11 @@ impl<'a> Supervisor<'a> {
         if ask.probe {
             // A probe is read-only even when the planner uses git checkpoints for builds.
             settings.git_checkpoints = false;
+        }
+        if let Some(wb) = settings.workbench.as_mut().filter(|wb| wb.enabled)
+            && profile.is_some()
+        {
+            wb.profile = profile;
         }
         settings.model_spec = self.settings.executor_spec.clone();
         settings.executor_spec = None;
@@ -551,6 +557,18 @@ impl<'a> Supervisor<'a> {
         Ok(None)
     }
 
+    /// The profile one executor starts with: this run's own, with the engine its `task`
+    /// plainly declares when this run does not know one. `task` is the handoff's own text,
+    /// before the plan, the team, or the goal is added to it: those speak of other work.
+    fn executor_profile(&self, task: &str) -> Option<makingrest_wbcore::ToolProfile> {
+        let profile = self.state.tool_profile.as_ref()?;
+        let enabled = self.settings.workbench.as_ref().is_some_and(|w| w.enabled);
+        enabled
+            .then(|| prompting::with_declared_engine(profile, task))
+            .flatten()
+            .or_else(|| Some(profile.clone()))
+    }
+
     /// Gives each of `asks` its own copy of the repository and starts its executor there.
     fn hand_out(
         &mut self,
@@ -722,6 +740,7 @@ impl<'a> Supervisor<'a> {
                 .chain(&others)
                 .cloned()
                 .collect();
+            let profile = self.executor_profile(&ask.task);
             if let Some(plan) = self.executor_plan(&ask) {
                 ask.task = format!("{}\n\n{plan}", ask.task);
             }
@@ -782,7 +801,7 @@ impl<'a> Supervisor<'a> {
                         .filter(|w| w.menu_template.is_some())
                         .and(self.settings.run_dir.as_ref())
                         .map(|dir| dir.join("workbench").join("menu.json")),
-                    profile: self.state.tool_profile.clone(),
+                    profile,
                     compact_at: self.settings.compact_at_tokens,
                     keep_out,
                     owns: ask.owns.clone(),
