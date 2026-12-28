@@ -2,7 +2,7 @@
 
 use makingrest_bindb::visual::Location;
 use makingrest_bindb::{BinaryDb, FactKey, FactWrite, Feature, RoleBinding, VisualStatus};
-use makingrest_wbcore::address::AddressRef;
+use makingrest_wbcore::address::{AddressRef, PointerPath};
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Confidence, FactStatus, Source};
 use serde_json::{Value, json};
@@ -324,6 +324,84 @@ fn invalid_roles_are_refused_and_nothing_of_the_batch_is_stored() {
         assert!(error.contains(part), "{part}: {error}");
         assert_eq!(db.export_jsonl().unwrap(), before, "{part}");
     }
+}
+
+#[test]
+fn an_imported_static_path_locates_a_global_role() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "f".repeat(64);
+    let mut import = |path: Value| {
+        let value = json!({"offset": 8, "ty": "Player", "static": true, "static_path": path});
+        record(&mut db, &binary, "field", "Player::local", value);
+        let player = sourced("local_player", "field", "Player::local", "ptr");
+        let bound = bind(&mut db, &binary, vec![player]);
+        (bound, db.visual_status(&binary, Feature::Overlay).unwrap())
+    };
+
+    let (bound, status) = import(json!({"base_rva": "0x5000", "offsets": ["0xb8", "0x10"]}));
+    assert_eq!(bound.unwrap(), status);
+    assert!(status.invalid.is_empty(), "{status:?}");
+    assert_eq!(names(&status), ["local_player"]);
+    let base = AddressRef::module_rva("GameAssembly.dll", 0x5000);
+    let path = PointerPath::new(base, vec![0xb8, 0x10]);
+    assert_eq!(status.roles[0].location, Location::PointerPath { path });
+    assert_eq!(
+        location(&status, "local_player"),
+        "[GameAssembly.dll+0x5000] -> +0xb8 -> +0x10"
+    );
+
+    // The role is stored, so each of these also makes the stored one invalid.
+    for (path, part) in [
+        (json!(null), "it has no base_rva"),
+        (json!({"offsets": ["0xb8"]}), "it has no base_rva"),
+        (
+            json!({"base_rva": "here", "offsets": ["0xb8"]}),
+            "\"here\" is not a hexadecimal number",
+        ),
+        (
+            json!({"base_rva": "0x", "offsets": ["0xb8"]}),
+            "is not a hexadecimal number",
+        ),
+        (
+            json!({"base_rva": "0x0", "offsets": ["0xb8"]}),
+            "is not in a module",
+        ),
+        (
+            json!({"base_rva": "0x100000000", "offsets": ["0xb8"]}),
+            "is not in a module",
+        ),
+        (json!({"base_rva": "0x5000"}), "it has no list of offsets"),
+        (
+            json!({"base_rva": "0x5000", "offsets": "0xb8"}),
+            "it has no list of offsets",
+        ),
+        (
+            json!({"base_rva": "0x5000", "offsets": ["0xb8", "0xzz"]}),
+            "\"0xzz\" is not a hexadecimal number",
+        ),
+        (
+            json!({"base_rva": "0x5000", "offsets": ["0xb8", 8]}),
+            "8 is not a hexadecimal number",
+        ),
+    ] {
+        let (bound, status) = import(path);
+        let error = bound.unwrap_err();
+        assert!(error.contains(part), "{part}: {error}");
+        assert_eq!(invalid(&status), ["local_player"], "{part}");
+        assert!(status.invalid[0].reason.contains(part), "{status:?}");
+    }
+}
+
+#[test]
+fn a_static_path_does_not_change_an_entity_role() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "f".repeat(64);
+    let path = json!({"base_rva": "0x5000", "offsets": ["0xb8", "0x50"]});
+    let value = json!({"offset": 0x50, "ty": "f32", "static_path": path});
+    record(&mut db, &binary, "field", "Entity::health", value);
+    let health = sourced("health", "field", "Entity::health", "f32");
+    let status = bind(&mut db, &binary, vec![health]).unwrap();
+    assert_eq!(location(&status, "health"), "+0x50");
 }
 
 #[test]

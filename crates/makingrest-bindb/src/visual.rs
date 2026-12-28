@@ -867,10 +867,41 @@ fn locate(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<Locat
                 })
             }
         },
+        "field" if fact.value.get("static_path").is_some() => {
+            let path = static_path(&fact.value["static_path"])
+                .map_err(|why| format!("{named} has a static path that cannot be read: {why}"))?;
+            lasting(path.base.clone())?;
+            Ok(Location::PointerPath { path })
+        }
         _ => Err(format!(
             "{named} does not locate it; use a binding, a finding, or a signature"
         )),
     }
+}
+
+/// The path to an IL2CPP static field, stored as
+/// `{"base_rva": "0x5000", "offsets": ["0xb8", "0x8"]}`.
+fn static_path(value: &Value) -> Result<PointerPath, String> {
+    let hex = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|text| text.strip_prefix("0x"))
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+            .ok_or_else(|| format!("{value} is not a hexadecimal number"))
+    };
+    let base = hex(value.get("base_rva").ok_or("it has no base_rva")?)?;
+    let offsets = value
+        .get("offsets")
+        .and_then(Value::as_array)
+        .ok_or("it has no list of offsets")?
+        .iter()
+        .map(hex)
+        .collect::<Result<_, _>>()?;
+    Ok(PointerPath::new(
+        AddressRef::module_rva("GameAssembly.dll", base),
+        offsets,
+    ))
 }
 
 /// A signature marks code. Its instruction has the offset of a field, or the distance to a
