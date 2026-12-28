@@ -3835,6 +3835,7 @@ fn planner_workbench_commands_are_read_only() {
         "session show",
         "db brief --goal cheat",
         "db find --query offset",
+        "dump refs hzm --exclude-namespace TalkSystem",
         "static inspect --binary client.dll",
         "static sig find --name health",
         "mem read --pid 42 --addr 0x1234",

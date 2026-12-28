@@ -1,8 +1,10 @@
-//! `makingrest-wb dump import|show|run|<target>`
+//! `makingrest-wb dump import|show|refs|run|<target>`
 
 use crate::common;
 use clap::Subcommand;
 use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
+use makingrest_dump::il2cpp::Types;
+use makingrest_dump::il2cpp::refs::RefQuery;
 use makingrest_dump::{Applied, EngineModel};
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
@@ -36,6 +38,29 @@ pub enum DumpCmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+    /// Say which stored IL2CPP fields lead to a class: those that hold it, the collections and
+    /// dictionaries of it, and the way to it from static fields.
+    Refs {
+        /// Such as `hzm`, `Game.Player` or `Outer.Inner`.
+        class: String,
+        #[arg(long)]
+        binary: Option<String>,
+        /// Only holders in this namespace or inside it; `global` is for types outside any.
+        #[arg(long, value_name = "NAMESPACE")]
+        namespace: Vec<String>,
+        /// No holders in this namespace or inside it, such as that of a plugin.
+        #[arg(long, value_name = "NAMESPACE")]
+        exclude_namespace: Vec<String>,
+        /// Also what leads to the subclasses of the class.
+        #[arg(long)]
+        derived: bool,
+        /// Most fields on the way from an owner.
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=8))]
+        depth: u8,
+        /// Most entries of each list. The counts are of all of them.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(1..=100))]
+        limit: u8,
+    },
     /// Run the external engine dumper for a target (returns engine_unknown exit 0 if unknown).
     Run {
         target: String,
@@ -66,6 +91,24 @@ pub fn run(cmd: DumpCmd) -> Result<ExitCode, TypedFailure> {
             ),
         },
         DumpCmd::Show { binary, file } => show(binary.as_deref(), file.as_deref()),
+        DumpCmd::Refs {
+            class,
+            binary,
+            namespace,
+            exclude_namespace,
+            derived,
+            depth,
+            limit,
+        } => {
+            let query = RefQuery {
+                derived,
+                namespaces: namespace,
+                excluded: exclude_namespace,
+                depth: depth.into(),
+                limit: limit.into(),
+            };
+            refs(&class, binary.as_deref(), &query)
+        }
         DumpCmd::Run {
             target,
             pid,
@@ -457,6 +500,56 @@ fn show(binary: Option<&str>, file: Option<&std::path::Path>) -> Result<ExitCode
         "classes": classes,
         "enums": enums,
     }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn refs(class: &str, binary: Option<&str>, query: &RefQuery) -> WbResult<ExitCode> {
+    let session = common::load_session().ok().flatten();
+    let binary_id = target_binary(binary, session.as_ref())?;
+    let db = common::open_db()?;
+    let classes = db.facts_of_kind(&binary_id, "class")?;
+    let fields = db.facts_of_kind(&binary_id, "field")?;
+    let types = Types::of_facts(
+        classes.iter().map(|fact| (fact.key.as_str(), &fact.value)),
+        fields
+            .iter()
+            .map(|fact| (&fact.value, fact.status == FactStatus::Inferred)),
+    )
+    .ok_or_else(|| {
+        TypedFailure::new(
+            "DumpUnavailable",
+            "no IL2CPP dump is stored for this binary",
+            "import the dump.cs of the game with `makingrest-wb dump import --file <dump.cs>`",
+        )
+    })?;
+    let (at, _) = types.find(class).map_err(|several| {
+        if several.is_empty() {
+            return TypedFailure::new(
+                "StructNotFound",
+                format!("the stored dump has no type {class}"),
+                "look the name up with `makingrest-wb db find --kind class`",
+            );
+        }
+        let shown = several.iter().take(query.limit).map(String::as_str);
+        let shown = shown.collect::<Vec<_>>().join(", ");
+        TypedFailure::new(
+            "StructAmbiguous",
+            format!("{} types are named {class}: {shown}", several.len()),
+            "pass one of these names",
+        )
+    })?;
+    let mut out = json!({"ok": true, "binary_id": binary_id});
+    let report = serde_json::to_value(types.references(at, query)).map_err(|e| {
+        TypedFailure::new(
+            "EncodeFailed",
+            format!("could not encode output: {e}"),
+            "report this as a bug",
+        )
+    })?;
+    if let (Value::Object(out), Value::Object(report)) = (&mut out, report) {
+        out.extend(report);
+    }
+    common::print_json(&out)?;
     Ok(ExitCode::SUCCESS)
 }
 

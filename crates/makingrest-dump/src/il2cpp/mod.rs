@@ -7,6 +7,7 @@
 
 pub mod names;
 pub mod plan;
+pub mod refs;
 
 pub use names::{Kind, TypeName};
 
@@ -173,6 +174,8 @@ struct FieldDef {
     size: u64,
     is_static: bool,
     inferred: bool,
+    /// How to get to a static field, where the dump says.
+    static_path: Option<Value>,
 }
 
 /// A field of an instance, declared by its class or a base.
@@ -267,6 +270,7 @@ impl Types {
                     size: f.size,
                     is_static: f.is_static,
                     inferred: false,
+                    static_path: f.static_path.clone(),
                 })
                 .collect();
         }
@@ -319,6 +323,7 @@ impl Types {
                 size: value["size"].as_u64().unwrap_or(0),
                 is_static: value["static"] == true,
                 inferred,
+                static_path: value.get("static_path").cloned(),
             });
         }
         Some(out)

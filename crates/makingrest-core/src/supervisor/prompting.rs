@@ -661,7 +661,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
             | ["db", "brief" | "find" | "explain" | "stats" | "stale", ..]
             | ["static", "inspect" | "disasm" | "xrefs" | "decompile", ..]
             | ["static", "sig", "find", ..]
-            | ["dump", "show", ..]
+            | ["dump", "show" | "refs", ..]
             | [
                 "mem",
                 "read" | "regions" | "modules" | "ptr" | "struct" | "scan" | "diff",
