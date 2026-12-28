@@ -184,21 +184,22 @@ pub struct VisualCheckArgs {
     #[arg(long, default_value_t = 3000)]
     maximum: usize,
     /// How many times to read them, up to 120. With more than 1, a frame must differ from
-    /// the others.
+    /// the others, except with --stream.
     #[arg(long, default_value_t = 1)]
     frames: u32,
     /// The milliseconds to wait between frames, up to 1000.
     #[arg(long, default_value_t = 16)]
     interval_ms: u64,
     /// Print each frame as one line of JSON as soon as it is read, and nothing else. Needs more
-    /// than 1 frame. An error is one line of JSON on stderr, after the frames already printed.
+    /// than 1 frame, which can all be the same. An error is one line of JSON on stderr, after the
+    /// frames already printed.
     #[arg(long)]
     stream: bool,
 }
 
 /// Reads the scene of the session's process `frames` times, `interval_ms` apart. More than one
-/// frame must show a change. The target is opened once, only for a recipe that is ready, and
-/// through the provider selected for it.
+/// frame must show a change, unless they are streamed. The target is opened once, only for a
+/// recipe that is ready, and through the provider selected for it.
 pub fn check_scene(
     args: VisualCheckArgs,
     session: Option<&WorkbenchSession>,
@@ -262,36 +263,34 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         common::print_json(&evaluate()?)?;
         return Ok(ExitCode::SUCCESS);
     }
-    // A stream keeps only its first frame, to compare the others with.
     let mut captured: Vec<Value> = Vec::new();
-    let mut changed = false;
     for at in 0..frames {
         if at > 0 {
             std::thread::sleep(Duration::from_millis(interval_ms));
         }
         let frame = json!(evaluate()?);
-        changed |= captured.first().is_some_and(|first| *first != frame);
         if stream {
             print_line(&frame)?;
-        }
-        if !stream || captured.is_empty() {
+        } else {
             captured.push(frame);
         }
     }
-    if !changed {
+    // A scene that is paused or does not move is still a valid stream.
+    if stream {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if captured.iter().all(|frame| *frame == captured[0]) {
         return Err(TypedFailure::new(
             "FrameNotAdvancing",
             format!("all {frames} frames of the scene are the same"),
             "check that the game is running and its camera or an entity moves, or pass more --frames or a longer --interval-ms",
         ));
     }
-    if !stream {
-        common::print_json(&json!({
-            "ok": true,
-            "frame_count": captured.len(),
-            "frames": captured,
-        }))?;
-    }
+    common::print_json(&json!({
+        "ok": true,
+        "frame_count": captured.len(),
+        "frames": captured,
+    }))?;
     Ok(ExitCode::SUCCESS)
 }
 

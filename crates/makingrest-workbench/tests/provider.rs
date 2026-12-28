@@ -1324,11 +1324,12 @@ fn a_stream_has_the_frames_of_the_whole_result_and_nothing_else() {
 }
 
 #[test]
-fn a_stream_without_a_change_fails_after_its_frames() {
+fn a_stream_without_a_change_prints_all_its_frames() {
     let env = Env::with_scene("scene");
-    let frames = env.stream_fails("3", "1", "FrameNotAdvancing");
+    let (exit, frames, errors) = env.stream("3", "1");
+    assert_eq!((exit, errors.as_str()), (0, ""));
     assert_eq!(frames.len(), 3);
-    assert_eq!(frames[0], frames[2]);
+    assert!(frames.iter().all(|frame| *frame == frames[0]));
 }
 
 #[test]
