@@ -40,9 +40,9 @@ pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<Eva
     })
 }
 
-/// Reads exactly the bytes of a role that is at an offset in the entity at `entity_base`. Any
-/// other location or type is refused before the target is read, and so is a read that is larger
-/// than the root allows.
+/// Reads exactly the bytes of a role that is at an offset in the entity at `entity_base`, or at
+/// the end of a path through its components. Any other location or type is refused before the
+/// target is read, and so is a read that is larger than the root allows.
 pub fn evaluate_entity_role(
     root: &dyn MemoryAccess,
     entity_base: u64,
@@ -54,23 +54,56 @@ pub fn evaluate_entity_role(
             "pass the address of a live entity",
         ));
     }
-    let Location::Offset { offset } = &role.location else {
-        return Err(unsupported_location(
-            role,
-            "at an offset in an entity",
-            "evaluate only roles located by an offset",
+    let offsets = match &role.location {
+        Location::Offset { offset } => std::slice::from_ref(offset),
+        Location::ComponentPath { offsets } => offsets.as_slice(),
+        _ => {
+            return Err(unsupported_location(
+                role,
+                "at an offset in an entity",
+                "evaluate only roles located by an offset or a component path",
+            ));
+        }
+    };
+    let Some((first, rest)) = offsets.split_first() else {
+        return Err(TypedFailure::invalid_argument(
+            format!("the component path of role {} is empty", role.role),
+            "give the path at least the offset of the field",
         ));
     };
-    let address = entity_base.checked_add(*offset).ok_or_else(|| {
-        TypedFailure::invalid_argument(
-            format!(
-                "role {} is past the end of the address space: 0x{entity_base:x} + 0x{offset:x}",
-                role.role
-            ),
-            "check the entity base and the offset of the role",
-        )
-    })?;
-    read_fixed(root, role, false, || Ok(address))
+    let add = |base: u64, offset: u64| {
+        base.checked_add(offset).ok_or_else(|| {
+            TypedFailure::invalid_argument(
+                format!(
+                    "role {} is past the end of the address space: 0x{base:x} + 0x{offset:x}",
+                    role.role
+                ),
+                "check the entity base and the offset of the role",
+            )
+        })
+    };
+    let first = add(entity_base, *first)?;
+    read_fixed(root, role, !rest.is_empty(), || {
+        rest.iter()
+            .enumerate()
+            .try_fold(first, |address, (step, offset)| {
+                add(read_pointer(root, step, address)?, *offset)
+            })
+    })
+}
+
+/// Reads the pointer to the next component. A null one stops the path.
+fn read_pointer(root: &dyn MemoryAccess, step: usize, address: u64) -> WbResult<u64> {
+    let mut bytes = [0; POINTER_SIZE];
+    bytes.copy_from_slice(&root.read_exact(address, POINTER_SIZE)?);
+    match u64::from_le_bytes(bytes) {
+        0 => Err(TypedFailure::pointer_unreadable(
+            step,
+            address,
+            "null pointer",
+        )),
+        pointer => Ok(pointer),
+    }
 }
 
 fn unsupported_location(ready: &ReadyRole, wanted: &str, hint: &str) -> TypedFailure {

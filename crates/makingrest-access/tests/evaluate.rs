@@ -351,3 +351,105 @@ fn a_short_read_of_an_entity_role_gives_no_bytes() {
     assert_eq!(err.code, "PartialRead");
     assert_eq!(err.message, "wanted 12 bytes at 0x10f8, got 8");
 }
+
+fn components(offsets: &[u64], ty: &str) -> ReadyRole {
+    let offsets = offsets.to_vec();
+    ready(Location::ComponentPath { offsets }, Some(ty))
+}
+
+#[test]
+fn a_component_path_is_followed_from_the_entity_to_its_field() {
+    // The entity at 0x1010 points to 0x1040 at +0x8, and that to 0x1080 at +0x10.
+    let pointers = [(0x18, 0x1040), (0x50, 0x1080)];
+    for (offsets, address, hops) in [
+        (vec![0x20], 0x1030, vec![]),
+        (vec![0x8, 0x20], 0x1060, vec![(0x1018, 8)]),
+        (
+            vec![0x8, 0x10, 0x20],
+            0x10A0,
+            vec![(0x1018, 8), (0x1050, 8)],
+        ),
+    ] {
+        for (ty, len) in [("f32", 4), ("f32[3]", 12)] {
+            let root = FakeRoot::new(&pointers);
+            let role = components(&offsets, ty);
+            let found = evaluate_entity_role(&root, 0x1010, &role).unwrap();
+            assert_eq!(found.role, "view_matrix");
+            assert_eq!(found.address, address, "{role}");
+            assert_eq!(found.ty, ty);
+            assert_eq!(found.bytes, root.at((address - BASE) as usize, len));
+            let mut reads = hops.clone();
+            reads.push((address, len));
+            assert_eq!(root.reads(), reads, "{role}");
+        }
+    }
+}
+
+#[test]
+fn a_component_path_that_cannot_be_read_is_refused_before_a_read() {
+    let root = FakeRoot::new(&[(0x18, 0x1040)]).limited(63);
+    for (base, role, code) in [
+        (0, components(&[0x8, 0x20], "f32"), "InvalidArgument"),
+        (0x1010, components(&[], "f32"), "InvalidArgument"),
+        (u64::MAX, components(&[1, 0x20], "f32"), "InvalidArgument"),
+        (0x1010, components(&[u64::MAX], "f32"), "InvalidArgument"),
+        (0x1010, components(&[0x8, 0], "f32[16]"), "InvalidArgument"),
+        (0x1010, components(&[0x8, 0x20], "cstr"), "Unsupported"),
+        (0x1010, components(&[0x8, 0x20], "f32[4]"), "Unsupported"),
+    ] {
+        let err = evaluate_entity_role(&root, base, &role).unwrap_err();
+        assert_eq!(err.code, code, "0x{base:x} {role}");
+    }
+    assert_eq!(root.reads(), []);
+
+    // The value fits, but the pointer on the way to it does not.
+    let root = root.limited(4);
+    let err = evaluate_entity_role(&root, 0x1010, &components(&[0x8, 0x20], "f32")).unwrap_err();
+    assert_eq!(err.code, "InvalidArgument");
+    assert_eq!(root.reads(), []);
+    assert!(evaluate_entity_role(&root, 0x1010, &components(&[0x20], "f32")).is_ok());
+}
+
+#[test]
+fn a_component_path_stops_at_a_pointer_that_cannot_be_followed() {
+    let first = (0x1018, 8);
+
+    // A null pointer, first or later.
+    let root = FakeRoot::new(&[(0x18, 0)]);
+    let err = evaluate_entity_role(&root, 0x1010, &components(&[0x8, 0x20], "f32")).unwrap_err();
+    assert_eq!(err.code, "PointerUnreadable");
+    assert_eq!(root.reads(), [first]);
+    let root = FakeRoot::new(&[(0x18, 0x1040), (0x50, 0)]);
+    let role = components(&[0x8, 0x10, 0x20], "f32");
+    let err = evaluate_entity_role(&root, 0x1010, &role).unwrap_err();
+    assert_eq!(err.code, "PointerUnreadable");
+    assert_eq!(root.reads(), [first, (0x1050, 8)]);
+
+    // At the end of a path null is a value.
+    let found = evaluate_entity_role(&root, 0x1010, &components(&[0x8, 0x10], "ptr")).unwrap();
+    assert_eq!(found.bytes, [0; 8]);
+
+    // An offset that overflows from a pointer.
+    let root = FakeRoot::new(&[(0x18, u64::MAX)]);
+    let err = evaluate_entity_role(&root, 0x1010, &components(&[0x8, 1], "f32")).unwrap_err();
+    assert_eq!(err.code, "InvalidArgument");
+    assert_eq!(root.reads(), [first]);
+}
+
+#[test]
+fn a_short_read_on_a_component_path_gives_no_bytes() {
+    // The pointer itself is cut off.
+    let root = FakeRoot::new(&[]);
+    let err = evaluate_entity_role(&root, 0x10F0, &components(&[0xC, 0], "f32")).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+    assert_eq!(err.message, "wanted 8 bytes at 0x10fc, got 4");
+    assert_eq!(root.reads(), [(0x10FC, 8)]);
+
+    // The field is.
+    let root = FakeRoot::new(&[(0x18, 0x10F0)]);
+    let role = components(&[0x8, 0x8], "f32[3]");
+    let err = evaluate_entity_role(&root, 0x1010, &role).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+    assert_eq!(err.message, "wanted 12 bytes at 0x10f8, got 8");
+    assert_eq!(root.reads(), [(0x1018, 8), (0x10F8, 12)]);
+}
