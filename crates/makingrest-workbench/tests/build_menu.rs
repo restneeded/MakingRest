@@ -1319,6 +1319,43 @@ mod live {
         }
     }
 
+    /// Compiles scene_provider_probe.cpp and runs it. It reads fake frames, some from a copy of
+    /// itself in place of the workbench, and opens no window.
+    #[test]
+    #[ignore = "needs the staged clang and sysroot"]
+    fn scene_provider_works_when_compiled() {
+        let env = Env::new();
+        let staged = staged_payload();
+        let sysroot = staged.join("sysroot/win-x64");
+        let exe = env.dir.path().join("scene_provider_probe.exe");
+        let mut compile = Command::new(staged.join("toolchains/llvm/bin/clang++.exe"));
+        compile
+            .args(["--target=x86_64-pc-windows-msvc", "-std=c++17", "-O2"])
+            .args(["-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-isystem"])
+            .arg(sysroot.join("include"))
+            .arg("-L")
+            .arg(sysroot.join("lib"))
+            .arg("-I")
+            .arg(repo().join("payload/templates/external"))
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/support/scene_provider_probe.cpp"),
+            )
+            .arg("-o")
+            .arg(&exe);
+        for mut step in [compile, Command::new(&exe)] {
+            let output = step.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{:?}\n{stdout}{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{stdout}");
+        }
+    }
+
     /// Compiles entity_snapshot_probe.cpp on its own, then with the overlay helpers and the
     /// recording ImGui stub, and runs both. It reads fake memory and opens no window.
     #[test]

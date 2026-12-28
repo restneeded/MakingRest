@@ -1,5 +1,5 @@
-// External cheat scaffold. The harness never injects: this EXE opens the game with a
-// process handle (or reads through the CE/driver root via makingrest-wb) itself.
+// External cheat scaffold. The harness never injects, and this EXE reads no game memory: it
+// draws the screen points that makingrest-wb prints for the session's process.
 //
 // Usage: cheat.exe [pid]. Without a pid the overlay covers the primary monitor.
 #include <windows.h>
@@ -7,42 +7,52 @@
 #include <cstdlib>
 
 #ifdef MAKINGREST_OVERLAY
-#include "entity_snapshot.hpp"
+#include "imgui.h"
 #include "overlay.hpp"
+#include "scene_provider.hpp"
 
-static HANDLE g_process = nullptr;
+static makingrest_scene::Provider g_scene;
 
 // Runs once per frame after the generated menu is drawn. `state` holds its widget values.
 static void on_frame(makingrest_overlay::State& state) {
     (void)state;
-    if (!g_process) return;
-    // Read the bound field here, for example through the address saved with
-    // `makingrest-wb goal bind`. For many fields per frame, entity_snapshot.hpp reads and
-    // checks them together into one immutable snapshot. Draw projected figures, links, and
-    // off-screen indicators with figure.hpp, and pick visible/occluded callback colors with
-    // mesh_color.hpp. Use visibility.hpp for explicit per-bone visibility, occlusion-first
-    // target selection, target release, and visible/occluded callbacks.
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const auto pixels = [](float size) { return size > 0.0f ? (unsigned)size : 0u; };
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    // A rectangle at each world position and a circle at each head position.
+    for (const auto& point : g_scene.update(pixels(display.x), pixels(display.y))) {
+        if (point.world) {
+            const auto [x, y] = *point.world;
+            draw->AddRect(ImVec2(x - 5.0f, y - 5.0f), ImVec2(x + 5.0f, y + 5.0f),
+                          IM_COL32(80, 220, 120, 255));
+        }
+        if (point.head) {
+            draw->AddCircle(ImVec2(point.head->x, point.head->y), 5.0f,
+                            IM_COL32(240, 200, 80, 255));
+        }
+    }
 }
 #endif
 
 int main(int argc, char** argv) {
     DWORD pid = argc > 1 ? (DWORD)strtoul(argv[1], nullptr, 0) : 0;
-    HANDLE process = pid ? OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid) : nullptr;
-    if (pid && !process) {
-        fprintf(stderr, "could not open process %lu (error %lu)\n", pid, GetLastError());
-        return 1;
+    if (pid) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) {
+            fprintf(stderr, "could not open process %lu (error %lu)\n", pid, GetLastError());
+            return 1;
+        }
+        CloseHandle(process);
     }
     int result = 0;
 #ifdef MAKINGREST_OVERLAY
-    g_process = process;
     makingrest_overlay::Options options;
     options.target_pid = pid;
     // Insert shows or hides the menu; End closes the overlay.
     result = makingrest_overlay::run(options, on_frame);
     if (result != 0) fprintf(stderr, "the overlay stopped with code %d\n", result);
 #else
-    // Read the bound field here and print the value.
+    fprintf(stderr, "set `overlay = true` in cheat.toml to draw the scene\n");
 #endif
-    if (process) CloseHandle(process);
     return result;
 }
