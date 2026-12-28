@@ -2,6 +2,7 @@
 
 use crate::mode::Mode;
 use crate::profile::ToolProfile;
+use crate::provider::BridgeConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -29,6 +30,9 @@ pub struct WorkbenchSettings {
     pub verify_timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_process: Option<String>,
+    /// The memory bridge the user configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeConfig>,
     /// The install root holding `payload\manifest.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<PathBuf>,
@@ -92,6 +96,7 @@ impl Default for WorkbenchSettings {
             mode: Mode::External,
             verify_timeout_ms: 5_000,
             overlay_process: None,
+            bridge: None,
             root: None,
             workbench_dir: None,
             cheat_engine_lifecycle: CeLifecycle::Session,
@@ -167,6 +172,7 @@ mod tests {
         let parsed: WorkbenchSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, s);
         assert!(parsed.profile.is_none());
+        assert!(parsed.bridge.is_none());
     }
 
     #[test]
@@ -178,6 +184,26 @@ mod tests {
         assert!(parsed.profile.is_none());
         let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
         assert!(!encoded.contains("profile"));
+    }
+
+    #[test]
+    fn the_bridge_is_optional_and_round_trips() {
+        let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
+        assert!(!encoded.contains("bridge"));
+        let bridge: BridgeConfig = serde_json::from_value(serde_json::json!({
+            "executable": std::env::temp_dir().join("bridge.exe"),
+            "args": ["--device", "a b"],
+        }))
+        .unwrap();
+        bridge.validate().unwrap();
+        let s = WorkbenchSettings {
+            bridge: Some(bridge),
+            ..WorkbenchSettings::default()
+        };
+        let back: WorkbenchSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.bridge.unwrap().args, ["--device", "a b"]);
     }
 
     #[test]

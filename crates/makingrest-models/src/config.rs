@@ -68,6 +68,8 @@ pub struct WorkbenchSection {
     pub verify_timeout_ms: Option<u64>,
     /// An overlay process approved for screenshots and OCR.
     pub overlay_process: Option<String>,
+    /// The memory bridge program to run, with its arguments and limits.
+    pub bridge: Option<makingrest_wbcore::BridgeConfig>,
 }
 
 /// Stealth Cheat Engine settings.
@@ -577,5 +579,26 @@ effort = "xhigh"
         assert!(Config::parse("[dma]\nunknown = 1\n").is_err());
         let empty = Config::parse("").unwrap();
         assert_eq!(empty.workbench, super::WorkbenchSection::default());
+        assert!(empty.workbench.bridge.is_none());
+    }
+
+    #[test]
+    fn the_workbench_bridge_parses_and_can_be_validated() {
+        let parse = |text: &str| Config::parse(text).map(|c| c.workbench.bridge.unwrap());
+        let program = std::env::temp_dir().join("bridge.exe");
+        let text = format!(
+            "[workbench.bridge]\nexecutable = '{}'\nargs = [\"--device\", \"a b\"]\n",
+            program.display()
+        );
+        let bridge = parse(&text).unwrap();
+        bridge.validate().unwrap();
+        assert_eq!(bridge.executable, program);
+        assert_eq!(bridge.args, ["--device", "a b"]);
+        let saved = format!("[workbench.bridge]\n{}", toml::to_string(&bridge).unwrap());
+        assert_eq!(parse(&saved).unwrap(), bridge);
+
+        let relative = parse("[workbench.bridge]\nexecutable = \"bridge.exe\"\n").unwrap();
+        assert_eq!(relative.validate().unwrap_err().code, "BridgeConfigInvalid");
+        assert!(Config::parse(&format!("{text}unknown = 1\n")).is_err());
     }
 }

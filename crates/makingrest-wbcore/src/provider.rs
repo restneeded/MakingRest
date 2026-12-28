@@ -1,10 +1,19 @@
 //! Local memory providers and the record of each attempt to use one.
 
-use crate::error::TypedFailure;
+use crate::error::{TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// The failure code when the bridge is asked for but none is set up.
 pub const BRIDGE_NOT_CONFIGURED: &str = "BridgeNotConfigured";
+
+const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+const MAX_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MIN_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Room kept in a message for everything except its hex data.
+const ENVELOPE_BYTES: usize = 256;
 
 /// A local memory provider. DMA is a separate mode, not a local provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,5 +107,77 @@ impl ProviderAttempt {
             (AttemptOutcome::Unsupported, _) => ProviderStatus::Unsupported,
             (AttemptOutcome::NotConfigured, _) => ProviderStatus::NotConfigured,
         }
+    }
+}
+
+/// How to run the bridge. Arguments are passed as written, never through a shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeConfig {
+    /// An absolute path to the bridge program.
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// How long one request may take.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    /// The longest message accepted in either direction.
+    #[serde(default = "default_message_bytes")]
+    pub max_message_bytes: usize,
+}
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+fn default_message_bytes() -> usize {
+    DEFAULT_MESSAGE_BYTES
+}
+
+impl BridgeConfig {
+    /// Checks the settings without touching the file system.
+    pub fn validate(&self) -> WbResult<()> {
+        let invalid = |message: String, fix: &str| {
+            Err(TypedFailure::new("BridgeConfigInvalid", message, fix))
+        };
+        let shown = self.executable.display();
+        if !self.executable.is_absolute() {
+            return invalid(
+                format!("the bridge executable `{shown}` is not an absolute path"),
+                "give the full path to the bridge program",
+            );
+        }
+        // Windows runs batch files through cmd.exe, which parses arguments again.
+        if self
+            .executable
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+        {
+            return invalid(
+                format!("the bridge executable `{shown}` is a batch file"),
+                "point to the bridge program itself",
+            );
+        }
+        if !(1..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return invalid(
+                format!("a bridge timeout of {} ms is out of range", self.timeout_ms),
+                "use a timeout from 1 to 300000 ms",
+            );
+        }
+        if !(MIN_MESSAGE_BYTES..=MAX_MESSAGE_BYTES).contains(&self.max_message_bytes) {
+            return invalid(
+                format!(
+                    "a bridge message limit of {} bytes is out of range",
+                    self.max_message_bytes
+                ),
+                "use a message limit from 4096 to 67108864 bytes",
+            );
+        }
+        Ok(())
+    }
+
+    /// The most memory one read or write can carry within the message limit.
+    pub fn max_data_bytes(&self) -> usize {
+        self.max_message_bytes.saturating_sub(ENVELOPE_BYTES) / 2
     }
 }

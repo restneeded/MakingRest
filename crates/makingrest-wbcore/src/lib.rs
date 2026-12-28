@@ -33,7 +33,9 @@ pub use profile::{
     view,
 };
 pub use prompt::prompt;
-pub use provider::{AttemptOutcome, AttemptStage, ProviderAttempt, ProviderId, ProviderStatus};
+pub use provider::{
+    AttemptOutcome, AttemptStage, BridgeConfig, ProviderAttempt, ProviderId, ProviderStatus,
+};
 pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, TargetProvider, WorkbenchSession};
 pub use source::{Provenance, Source};
 pub use taxonomy::{AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus};

@@ -1357,6 +1357,7 @@ fn workbench_settings(
         settings.verify_timeout_ms = ms.max(100);
     }
     settings.overlay_process = config.workbench.overlay_process.clone();
+    settings.bridge = config.workbench.bridge.clone();
     settings.root = workbench_payload_root();
     settings.workbench_dir = Some(run_dir.join("workbench"));
     if let Some(life) = config.cheat_engine.lifecycle.as_deref() {
@@ -3836,6 +3837,30 @@ mod tests {
             &screen,
             memprocfs.as_ref()
         ));
+    }
+
+    #[test]
+    fn the_configured_bridge_is_stored_with_the_run_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        let settings = |config: &Config| {
+            workbench_settings(config, Some("external"), false, &run_dir, dir.path(), None)
+                .unwrap()
+                .unwrap()
+        };
+        let mut config = Config::default();
+        assert_eq!(settings(&config).bridge, None);
+
+        let bridge: makingrest_wbcore::BridgeConfig = serde_json::from_value(serde_json::json!({
+            "executable": dir.path().join("bridge.exe"),
+            "args": ["--device", "a b"],
+            "timeout_ms": 250,
+        }))
+        .unwrap();
+        config.workbench.bridge = Some(bridge.clone());
+        let stored: makingrest_wbcore::WorkbenchSettings =
+            serde_json::from_value(serde_json::to_value(settings(&config)).unwrap()).unwrap();
+        assert_eq!(stored.bridge, Some(bridge));
     }
 
     #[test]

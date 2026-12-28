@@ -75,6 +75,7 @@ pub(crate) fn workbench_inputs(settings: &WorkbenchSettings) -> WorkbenchSetting
         mode,
         verify_timeout_ms: _,
         overlay_process,
+        bridge: _,
         root: _,
         workbench_dir: _,
         cheat_engine_lifecycle: _,
@@ -94,6 +95,7 @@ pub(crate) fn workbench_inputs(settings: &WorkbenchSettings) -> WorkbenchSetting
         mode: *mode,
         verify_timeout_ms: 0,
         overlay_process: overlay_process.clone(),
+        bridge: None,
         root: None,
         workbench_dir: None,
         cheat_engine_lifecycle: CeLifecycle::default(),
@@ -250,6 +252,7 @@ mod tests {
         };
         let plain = makingrest_wbcore::prompt(&full);
         full.verify_timeout_ms = 9;
+        full.bridge = serde_json::from_str(r#"{"executable":"left-out"}"#).unwrap();
         full.root = Some("C:\\left-out".into());
         full.workbench_dir = Some("C:\\left-out".into());
         full.cheat_engine_lifecycle = CeLifecycle::ShortLived;
