@@ -156,6 +156,56 @@ pub fn resolve_address(
     }
 }
 
+/// Follows a pointer path to the virtual address it ends at. Without offsets that is the base
+/// itself. Otherwise the base holds a pointer, and so does every offset but the last one.
+pub fn resolve_pointer_path(
+    root: &dyn MemoryAccess,
+    path: &makingrest_wbcore::PointerPath,
+) -> WbResult<u64> {
+    let base = resolve_address(root, &path.base)?;
+    let Some((last, hops)) = path.offsets.split_last() else {
+        return Ok(base);
+    };
+    let add = |step: usize, pointer: u64, offset: u64| {
+        pointer
+            .checked_add(offset)
+            .ok_or_else(|| TypedFailure::pointer_unreadable(step, pointer, "offset overflowed"))
+    };
+    let mut pointer = read_pointer(root, base).map_err(|e| {
+        TypedFailure::new(
+            "PointerUnreadable",
+            format!("pointer at 0x{base:x} could not be read: {}", e.message),
+            "re-check the base address; a null or unmapped base stops the chain",
+        )
+    })?;
+    if pointer == 0 {
+        return Err(TypedFailure::pointer_unreadable(0, base, "null pointer"));
+    }
+    for (i, offset) in hops.iter().enumerate() {
+        let step = i + 1;
+        let addr = add(step, pointer, *offset)?;
+        pointer = read_pointer(root, addr).map_err(|e| {
+            TypedFailure::new(
+                "PointerUnreadable",
+                format!(
+                    "pointer step {step} at 0x{addr:x} could not be read: {}",
+                    e.message
+                ),
+                "re-check the offsets; a null or stale pointer stops the chain",
+            )
+        })?;
+        if pointer == 0 {
+            return Err(TypedFailure::pointer_unreadable(step, addr, "null pointer"));
+        }
+    }
+    add(path.offsets.len(), pointer, *last)
+}
+
+fn read_pointer(root: &dyn MemoryAccess, addr: u64) -> WbResult<u64> {
+    let bytes = root.read_exact(addr, 8)?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
 /// Reads a typed value at `addr`.
 pub fn read_value_at(
     root: &dyn MemoryAccess,

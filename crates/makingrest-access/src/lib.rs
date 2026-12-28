@@ -12,7 +12,8 @@ pub use roots::process::ProcessRoot;
 pub use roots::{
     AttemptOutcome, AttemptStage, KnownBytes, MemoryAccess, ModuleInfo, ProviderAttempt,
     ProviderId, ProviderStatus, Region, RootInfo, find_module, module_rva, open_auto, open_local,
-    probe_local, read_at, read_string, read_value_at, resolve_address, write_at,
+    probe_local, read_at, read_string, read_value_at, resolve_address, resolve_pointer_path,
+    write_at,
 };
 pub use snapshot::{
     Change, DiffFilter, DiffResult, LaunchMatch, NoChange, Snapshot, SnapshotRegion, diff, snapshot,

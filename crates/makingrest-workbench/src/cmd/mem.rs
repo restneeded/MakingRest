@@ -7,11 +7,11 @@ use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_static::signature::find_all;
-use makingrest_wbcore::address::AddressRef;
+use makingrest_wbcore::address::{AddressRef, PointerPath};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde_json::{Value, json};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -610,9 +610,38 @@ fn modules(target: TargetArgs) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn read_u64(root: &dyn MemoryAccess, addr: u64) -> WbResult<u64> {
-    let bytes = root.read_exact(addr, 8)?;
-    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+/// Passes reads on to `root` and keeps the address and value of every pointer read, so that
+/// `mem ptr` can show the steps of a path.
+struct PointerLog {
+    root: Box<dyn MemoryAccess>,
+    pointers: RefCell<Vec<(u64, u64)>>,
+}
+
+impl MemoryAccess for PointerLog {
+    fn info(&self) -> RootInfo {
+        self.root.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.root.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.root.modules()
+    }
+
+    fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+        let bytes = self.root.read(addr, len)?;
+        if let Ok(pointer) = bytes.as_slice().try_into() {
+            let pointer = u64::from_le_bytes(pointer);
+            self.pointers.borrow_mut().push((addr, pointer));
+        }
+        Ok(bytes)
+    }
+
+    fn write(&self, addr: u64, bytes: &[u8]) -> WbResult<()> {
+        self.root.write(addr, bytes)
+    }
 }
 
 fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
@@ -622,58 +651,30 @@ fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
     let base_ref = AddressRef::parse_loose(&args.base, args.module.as_deref()).map_err(|e| {
         TypedFailure::invalid_argument(e, "write the base as module+0xRVA or 0xADDRESS")
     })?;
-    let base_va = makingrest_access::roots::resolve_address(root.as_ref(), &base_ref)?;
-    let mut steps = Vec::new();
-    let value_va = if offsets.is_empty() {
-        base_va
-    } else {
-        let mut current = read_u64(root.as_ref(), base_va).map_err(|e| {
-            TypedFailure::new(
-                "PointerUnreadable",
-                format!("pointer at 0x{base_va:x} could not be read: {}", e.message),
-                "re-check the base address; a null or unmapped base stops the chain",
-            )
-        })?;
-        steps.push(json!({"step": 0, "address": format!("0x{base_va:x}"), "pointer": format!("0x{current:x}")}));
-        if current == 0 {
-            return Err(TypedFailure::pointer_unreadable(0, base_va, "null pointer"));
-        }
-        let mut final_va = 0u64;
-        for (i, offset) in offsets.iter().enumerate() {
-            let addr = current.checked_add(*offset).ok_or_else(|| {
-                TypedFailure::pointer_unreadable(i + 1, current, "offset overflowed")
-            })?;
-            let last = i + 1 == offsets.len();
-            if last {
-                final_va = addr;
-                steps.push(json!({"step": i + 1, "address": format!("0x{addr:x}"), "offset": format!("0x{offset:x}")}));
-            } else {
-                let next = read_u64(root.as_ref(), addr).map_err(|e| {
-                    TypedFailure::new(
-                        "PointerUnreadable",
-                        format!(
-                            "pointer step {} at 0x{addr:x} could not be read: {}",
-                            i + 1,
-                            e.message
-                        ),
-                        "re-check the offsets; a null or stale pointer stops the chain",
-                    )
-                })?;
-                steps.push(json!({"step": i + 1, "address": format!("0x{addr:x}"), "offset": format!("0x{offset:x}"), "pointer": format!("0x{next:x}")}));
-                if next == 0 {
-                    return Err(TypedFailure::pointer_unreadable(
-                        i + 1,
-                        addr,
-                        "null pointer",
-                    ));
-                }
-                current = next;
-            }
-        }
-        final_va
+    let path = PointerPath::new(base_ref, offsets);
+    let log = PointerLog {
+        root,
+        pointers: RefCell::default(),
     };
+    let value_va = makingrest_access::resolve_pointer_path(&log, &path)?;
+    let pointers = log.pointers.into_inner();
+    let base_va = pointers.first().map_or(value_va, |(addr, _)| *addr);
+    let mut steps: Vec<Value> = pointers
+        .iter()
+        .enumerate()
+        .map(|(step, (addr, pointer))| {
+            json!({"step": step, "address": format!("0x{addr:x}"), "pointer": format!("0x{pointer:x}")})
+        })
+        .collect();
+    if !path.offsets.is_empty() {
+        steps.push(json!({"step": steps.len(), "address": format!("0x{value_va:x}")}));
+    }
+    // Every step after the base is reached through an offset.
+    for (step, offset) in steps.iter_mut().skip(1).zip(&path.offsets) {
+        step["offset"] = json!(format!("0x{offset:x}"));
+    }
     let (decoded, _raw, region, module) =
-        makingrest_access::read_value_at(root.as_ref(), value_va, ty, args.len)?;
+        makingrest_access::read_value_at(log.root.as_ref(), value_va, ty, args.len)?;
     let session = common::load_session().ok().flatten();
     let binary_id = module
         .as_ref()
@@ -690,15 +691,15 @@ fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
         json!({
             "value": decoded.value,
             "type": ty.to_string(),
-            "pointer_path": {"base": base_ref, "offsets": offsets},
+            "pointer_path": path,
         }),
         Some("mem ptr".into()),
     )?;
     common::print_json(&json!({
         "ok": true,
-        "base": base_ref,
+        "base": path.base,
         "base_address": format!("0x{base_va:x}"),
-        "offsets": offsets,
+        "offsets": path.offsets,
         "steps": steps,
         "address": format!("0x{value_va:x}"),
         "type": ty.to_string(),

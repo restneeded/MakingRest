@@ -1414,6 +1414,113 @@ fn driver_root_reads_writes_and_reports_its_limits() {
     let _ = DriverConfig::default();
 }
 
+mod pointer_path {
+    use super::*;
+    use makingrest_access::resolve_pointer_path;
+    use makingrest_wbcore::{AddressRef, PointerPath, WbResult};
+
+    /// 64 bytes of `game.exe` at 0x1000 with a pointer at each of the addresses.
+    fn root(pointers: &[(u64, u64)]) -> FakeRoot {
+        let mut bytes = vec![0; 0x40];
+        for (addr, pointer) in pointers {
+            let at = (addr - 0x1000) as usize;
+            bytes[at..at + 8].copy_from_slice(&pointer.to_le_bytes());
+        }
+        FakeRoot {
+            base: 0x1000,
+            data: Arc::new(Mutex::new(bytes)),
+            modules: vec![image("game.exe", 0x1000, 0x40)],
+        }
+    }
+
+    /// Follows `offsets` from `game.exe+0x8`.
+    fn follow(root: &FakeRoot, offsets: &[u64]) -> WbResult<u64> {
+        let base = AddressRef::module_rva("game.exe", 0x8);
+        resolve_pointer_path(root, &PointerPath::new(base, offsets.to_vec()))
+    }
+
+    fn assert_unreadable(result: WbResult<u64>, message: &str) {
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "PointerUnreadable");
+        assert_eq!(err.message, message);
+    }
+
+    #[test]
+    fn no_offsets_give_the_base_without_a_read() {
+        assert_eq!(follow(&root(&[]), &[]).unwrap(), 0x1008);
+        // Nothing is mapped here, so a read would fail.
+        let path = PointerPath::new(AddressRef::absolute(0x9000), vec![]);
+        assert_eq!(resolve_pointer_path(&root(&[]), &path).unwrap(), 0x9000);
+    }
+
+    #[test]
+    fn every_offset_but_the_last_is_dereferenced() {
+        // The final address is not read, so it may be unmapped.
+        let one = root(&[(0x1008, 0x9000)]);
+        assert_eq!(follow(&one, &[0x10]).unwrap(), 0x9010);
+
+        let chain = root(&[(0x1008, 0x1010), (0x1018, 0x1020), (0x1030, 0x9000)]);
+        assert_eq!(follow(&chain, &[0x8, 0x4]).unwrap(), 0x1024);
+        assert_eq!(follow(&chain, &[0x8, 0x10, 0x4]).unwrap(), 0x9004);
+        let path = PointerPath::new(AddressRef::absolute(0x1008), vec![0x8, 0x4]);
+        assert_eq!(resolve_pointer_path(&chain, &path).unwrap(), 0x1024);
+    }
+
+    #[test]
+    fn a_null_pointer_stops_the_path() {
+        assert_unreadable(
+            follow(&root(&[]), &[0x10]),
+            "pointer step 0 at 0x1008 could not be read: null pointer",
+        );
+        assert_unreadable(
+            follow(&root(&[(0x1008, 0x1010)]), &[0x8, 0x4]),
+            "pointer step 1 at 0x1018 could not be read: null pointer",
+        );
+    }
+
+    #[test]
+    fn an_overflowing_offset_is_rejected() {
+        let high = root(&[(0x1008, u64::MAX - 1)]);
+        assert_eq!(follow(&high, &[1]).unwrap(), u64::MAX);
+        let message = "pointer step 1 at 0xfffffffffffffffe could not be read: offset overflowed";
+        assert_unreadable(follow(&high, &[2]), message);
+        assert_unreadable(follow(&high, &[2, 0]), message);
+        assert_unreadable(
+            follow(&root(&[(0x1008, 0x1010), (0x1018, u64::MAX)]), &[0x8, 1]),
+            "pointer step 2 at 0xffffffffffffffff could not be read: offset overflowed",
+        );
+    }
+
+    #[test]
+    fn a_missing_module_keeps_its_own_error() {
+        let base = AddressRef::module_rva("other.dll", 0x8);
+        for offsets in [vec![], vec![0x10]] {
+            let path = PointerPath::new(base.clone(), offsets);
+            let err = resolve_pointer_path(&root(&[]), &path).unwrap_err();
+            assert_eq!(err.code, "ModuleNotFound");
+        }
+    }
+
+    #[test]
+    fn a_short_or_failed_read_names_its_step() {
+        // Only four bytes are left at 0x103c.
+        let path = PointerPath::new(AddressRef::absolute(0x103C), vec![0x10]);
+        assert_unreadable(
+            resolve_pointer_path(&root(&[]), &path),
+            "pointer at 0x103c could not be read: wanted 8 bytes at 0x103c, got 4",
+        );
+        assert_unreadable(
+            follow(&root(&[(0x1008, 0x1030)]), &[0xC, 0x4]),
+            "pointer step 1 at 0x103c could not be read: wanted 8 bytes at 0x103c, got 4",
+        );
+        assert_unreadable(
+            follow(&root(&[(0x1008, 0x9000)]), &[0x0, 0x4]),
+            "pointer step 1 at 0x9000 could not be read: could not read 8 bytes at 0x9000: \
+             out of range",
+        );
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
