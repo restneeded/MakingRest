@@ -364,6 +364,270 @@ fn an_unconfigured_bridge_fails_without_opening_the_process() {
     assert_eq!(attempt.error, Some(err));
 }
 
+mod bridge {
+    use makingrest_access::roots::bridge::{BridgeConfig, BridgeOp, BridgeReply, BridgeRequest};
+    use serde_json::{Value, from_value, json, to_value};
+
+    const PROGRAM: &str = if cfg!(windows) {
+        r"C:\bridge\bridge.exe"
+    } else {
+        "/opt/bridge"
+    };
+
+    fn config() -> BridgeConfig {
+        from_value(json!({ "executable": PROGRAM })).unwrap()
+    }
+
+    fn hello() -> BridgeRequest {
+        BridgeRequest::new(7, BridgeOp::Hello { pid: 42 })
+    }
+
+    fn read(len: usize) -> BridgeRequest {
+        let address = 0x7FFF_0000_1000;
+        BridgeRequest::new(7, BridgeOp::Read { address, len })
+    }
+
+    fn write(data: &[u8]) -> BridgeRequest {
+        let data = data.to_vec();
+        BridgeRequest::new(
+            7,
+            BridgeOp::Write {
+                address: 0x1000,
+                data,
+            },
+        )
+    }
+
+    fn respond(request: &BridgeRequest, response: Value) -> Result<BridgeReply, String> {
+        let line = json!({"version": 1, "id": 7, "response": response}).to_string();
+        decode(request, line.as_bytes())
+    }
+
+    fn decode(request: &BridgeRequest, line: &[u8]) -> Result<BridgeReply, String> {
+        request
+            .decode_response(line, &config())
+            .map_err(|err| err.code)
+    }
+
+    fn code(code: &str) -> Result<BridgeReply, String> {
+        Err(code.into())
+    }
+
+    #[test]
+    fn config_has_safe_defaults_and_round_trips() {
+        let config = config();
+        config.validate().unwrap();
+        assert!(config.args.is_empty());
+        assert_eq!(config.timeout_ms, 5_000);
+        assert_eq!(config.max_message_bytes, 16 * 1024 * 1024);
+
+        // Arguments stay separate and are never split or unquoted.
+        let value = json!({
+            "executable": PROGRAM,
+            "args": ["--device", "a b & \"c\""],
+            "timeout_ms": 250,
+            "max_message_bytes": 4096,
+        });
+        let config: BridgeConfig = from_value(value.clone()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.args, ["--device", "a b & \"c\""]);
+        assert_eq!(to_value(&config).unwrap(), value);
+    }
+
+    #[test]
+    fn config_rejects_unsafe_settings() {
+        for change in [
+            json!({"executable": "bridge.exe"}),
+            json!({"executable": ""}),
+            json!({"executable": format!("{PROGRAM}.BAT")}),
+            json!({"executable": format!("{PROGRAM}.cmd")}),
+            json!({"timeout_ms": 0}),
+            json!({"timeout_ms": 300_001}),
+            json!({"max_message_bytes": 4095}),
+            json!({"max_message_bytes": 64 * 1024 * 1024 + 1}),
+        ] {
+            let mut value = to_value(config()).unwrap();
+            for (key, setting) in change.as_object().unwrap() {
+                value[key] = setting.clone();
+            }
+            let config: BridgeConfig = from_value(value).unwrap();
+            let err = config.validate().unwrap_err();
+            assert_eq!(err.code, "BridgeConfigInvalid", "{change}");
+        }
+        // A command line in place of the array, or a misspelled setting, does not load.
+        for value in [
+            json!({"executable": PROGRAM, "args": "--device 1"}),
+            json!({"executable": PROGRAM, "timeout": 1}),
+        ] {
+            assert!(from_value::<BridgeConfig>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn requests_have_a_stable_one_line_form() {
+        for (request, expected) in [
+            (hello(), json!({"op": "hello", "pid": 42})),
+            (
+                read(4),
+                json!({"op": "read", "address": 0x7FFF_0000_1000u64, "len": 4}),
+            ),
+            (
+                write(&[0xDE, 0x01]),
+                json!({"op": "write", "address": 0x1000, "data": "de01"}),
+            ),
+        ] {
+            let line = request.encode(&config()).unwrap();
+            assert_eq!(line.iter().position(|b| *b == b'\n'), Some(line.len() - 1));
+            let value: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(value, json!({"version": 1, "id": 7, "request": expected}));
+            assert_eq!(from_value::<BridgeRequest>(value).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn matching_responses_are_accepted() {
+        assert_eq!(
+            respond(&hello(), json!({"result": "ready", "writable": false})),
+            Ok(BridgeReply::Ready { writable: false })
+        );
+        assert_eq!(
+            respond(&read(2), json!({"result": "data", "data": "DE01"})),
+            Ok(BridgeReply::Data {
+                data: vec![0xDE, 0x01]
+            })
+        );
+        assert_eq!(
+            respond(&write(&[1, 2]), json!({"result": "written", "len": 2})),
+            Ok(BridgeReply::Written { len: 2 })
+        );
+    }
+
+    #[test]
+    fn malformed_responses_are_rejected() {
+        for line in [
+            "",
+            "ready",
+            "[]",
+            "{}",
+            r#"{"version":1,"id":7}"#,
+            r#"{"version":"1","id":7,"response":{"result":"data","data":"00"}}"#,
+            r#"{"version":1,"response":{"result":"data","data":"00"}}"#,
+            // Cut off, followed by more, and with an unknown field at either level.
+            r#"{"version":1,"id":7,"response":{"result":"data","data":"00""#,
+            r#"{"version":1,"id":7,"response":{"result":"data","data":"00"}} {}"#,
+            r#"{"version":1,"id":7,"response":{"result":"data","data":"00"},"more":1}"#,
+            r#"{"version":1,"id":7,"response":{"result":"data","data":"00","more":1}}"#,
+        ] {
+            let result = decode(&read(1), line.as_bytes());
+            assert_eq!(result, code("BridgeMalformed"), "{line}");
+        }
+        assert_eq!(decode(&read(1), &[0xFF, 0xFE]), code("BridgeMalformed"));
+
+        for data in ["0", "0g", "0x00", "00 ", "+1"] {
+            let result = respond(&read(1), json!({"result": "data", "data": data}));
+            assert_eq!(result, code("BridgeMalformed"), "{data}");
+        }
+        // Well formed, but not an answer to what was asked.
+        for (request, response) in [
+            (read(1), json!({"result": "ready", "writable": true})),
+            (read(1), json!({"result": "written", "len": 1})),
+            (hello(), json!({"result": "data", "data": "00"})),
+            (write(&[1]), json!({"result": "data", "data": "01"})),
+            (read(1), json!({"result": "data", "data": "0000"})),
+            (write(&[1]), json!({"result": "written", "len": 2})),
+        ] {
+            let result = respond(&request, response.clone());
+            assert_eq!(result, code("BridgeMalformed"), "{response}");
+        }
+    }
+
+    #[test]
+    fn another_version_or_id_is_rejected() {
+        let response = json!({"result": "data", "data": "00"});
+        for version in [0, 2] {
+            let line = json!({"version": version, "id": 7, "response": response}).to_string();
+            let result = decode(&read(1), line.as_bytes());
+            assert_eq!(result, code("BridgeVersionMismatch"));
+        }
+        // The version is named even when the rest of the message changed with it.
+        let result = decode(&read(1), br#"{"version":2,"reply":"new"}"#);
+        assert_eq!(result, code("BridgeVersionMismatch"));
+
+        for id in [0, 6, 8] {
+            let line = json!({"version": 1, "id": id, "response": response}).to_string();
+            assert_eq!(decode(&read(1), line.as_bytes()), code("BridgeIdMismatch"));
+        }
+        // An error for another request is not taken as this one's.
+        let error = json!({"result": "error", "kind": "failed", "message": "no"});
+        let line = json!({"version": 1, "id": 8, "response": error}).to_string();
+        assert_eq!(decode(&read(1), line.as_bytes()), code("BridgeIdMismatch"));
+    }
+
+    #[test]
+    fn oversized_messages_are_rejected_both_ways() {
+        let mut config = config();
+        config.max_message_bytes = 4096;
+        let limit = config.max_data_bytes();
+
+        // The largest read and write fit in both directions.
+        let request = write(&vec![0xAB; limit]);
+        assert!(request.encode(&config).unwrap().len() <= 4096);
+        read(limit).encode(&config).unwrap();
+        let mut line = json!({
+            "version": 1,
+            "id": 7,
+            "response": {"result": "data", "data": "ab".repeat(limit)},
+        })
+        .to_string()
+        .into_bytes();
+        line.resize(4096, b' ');
+        read(limit).decode_response(&line, &config).unwrap();
+
+        line.push(b' ');
+        let err = read(limit).decode_response(&line, &config).unwrap_err();
+        assert_eq!(err.code, "BridgeTooLarge");
+        for request in [
+            write(&vec![0; limit + 1]),
+            read(limit + 1),
+            read(usize::MAX),
+        ] {
+            assert_eq!(request.encode(&config).unwrap_err().code, "BridgeTooLarge");
+        }
+    }
+
+    #[test]
+    fn short_responses_are_rejected() {
+        for data in ["", "000000"] {
+            let result = respond(&read(4), json!({"result": "data", "data": data}));
+            assert_eq!(result, code("PartialRead"), "{data}");
+        }
+        let result = respond(&write(&[1, 2]), json!({"result": "written", "len": 1}));
+        assert_eq!(result, code("PartialWrite"));
+    }
+
+    #[test]
+    fn reported_errors_keep_typed_codes() {
+        for (request, expected) in [
+            (hello(), "BridgeFailed"),
+            (read(1), "ReadFailed"),
+            (write(&[1]), "WriteFailed"),
+        ] {
+            let error = |kind| json!({"result": "error", "kind": kind, "message": "no"});
+            assert_eq!(respond(&request, error("failed")), code(expected));
+            assert_eq!(respond(&request, error("unsupported")), code("Unsupported"));
+            // The bridge cannot make up a code of its own.
+            let result = respond(&request, error("BridgeNotConfigured"));
+            assert_eq!(result, code("BridgeMalformed"));
+        }
+        let long = json!({"result": "error", "kind": "failed", "message": "x".repeat(10_000)});
+        let line = json!({"version": 1, "id": 7, "response": long}).to_string();
+        let err = read(1)
+            .decode_response(line.as_bytes(), &config())
+            .unwrap_err();
+        assert!(err.message.len() < 500, "{}", err.message.len());
+    }
+}
+
 fn image(name: &str, base: u64, size: u64) -> ModuleInfo {
     ModuleInfo {
         name: name.into(),

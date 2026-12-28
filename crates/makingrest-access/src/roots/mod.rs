@@ -1,5 +1,6 @@
 //! Memory access roots and the shared trait above them.
 
+pub mod bridge;
 pub mod ce;
 pub mod process;
 
