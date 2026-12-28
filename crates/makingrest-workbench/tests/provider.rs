@@ -1146,6 +1146,98 @@ fn a_scene_check_validates_and_records_the_provider() {
     assert_eq!(value["last_attempt"], attempt(BRIDGE, "read", "succeeded"));
 }
 
+impl Env {
+    /// A session with a ready recipe for the fake bridge in a `scene` mode.
+    fn with_scene(mode: &str) -> Self {
+        let env = Self::with_bridge(mode);
+        env.init_session();
+        env.use_image(7);
+        env.select(BRIDGE);
+        env.bind_scene();
+        env
+    }
+
+    fn check_frames(&self, frames: &str, interval_ms: &str) -> (i32, Value) {
+        self.wb(&[
+            "goal",
+            "visual-check",
+            "--width",
+            "800",
+            "--height",
+            "400",
+            "--frames",
+            frames,
+            "--interval-ms",
+            interval_ms,
+        ])
+    }
+
+    #[track_caller]
+    fn frames_fail(&self, frames: &str, interval_ms: &str, code: &str) {
+        let (exit, value) = self.check_frames(frames, interval_ms);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        assert!(value.get("frames").is_none(), "{value}");
+        assert!(value.get("camera").is_none(), "{value}");
+    }
+}
+
+#[test]
+fn frames_of_a_scene_must_show_a_change() {
+    let env = Env::with_scene("scene");
+    env.frames_fail("3", "1", "FrameNotAdvancing");
+
+    let env = Env::with_scene("scene-moves");
+    let (exit, value) = env.check_frames("3", "1");
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["frame_count"], 3, "{value}");
+    let frames = value["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3, "{value}");
+    let screen = |at: usize| &frames[at]["entities"][0]["world_screen"];
+    assert_eq!(screen(0), &json!({"x": 600.0, "y": 100.0}));
+    assert_eq!(screen(1), &json!({"x": 400.0, "y": 100.0}));
+    assert_eq!(frames[1], frames[2]);
+}
+
+#[test]
+fn one_frame_of_a_scene_is_printed_as_before() {
+    let env = Env::with_scene("scene");
+    let (exit, value) = env.check_scene();
+    assert_eq!(exit, 0, "{value}");
+    let mut keys: Vec<_> = value.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["camera", "entities", "errors"]);
+    assert_eq!(env.check_frames("1", "0"), (0, value));
+}
+
+#[test]
+fn frames_and_their_interval_have_bounds() {
+    let env = Env::with_scene("scene-moves");
+    for (frames, interval_ms) in [("0", "16"), ("121", "16"), ("1", "1001"), ("2", "1001")] {
+        env.frames_fail(frames, interval_ms, "InvalidArgument");
+    }
+    assert_eq!(env.requests(), "");
+    for (frames, interval_ms, count) in [("120", "0", 120), ("2", "1000", 2)] {
+        let (exit, value) = env.check_frames(frames, interval_ms);
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(value["frame_count"], count);
+    }
+}
+
+#[test]
+fn a_bridge_that_fails_between_frames_is_not_replaced() {
+    let env = Env::with_scene("scene-ends");
+    // The first frame alone can be read.
+    let (exit, value) = env.check_scene();
+    assert_eq!(exit, 0, "{value}");
+    env.frames_fail("3", "1", "ReadFailed");
+    let value = env.status();
+    assert_eq!(value["selected"], BRIDGE);
+    assert_eq!(value["providers"][0]["status"], "unprobed");
+}
+
 #[test]
 fn a_scene_is_not_read_when_the_known_bytes_differ() {
     let env = Env::with_bridge("scene");

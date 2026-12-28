@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Args)]
 pub struct VisualBindArgs {
@@ -169,15 +170,30 @@ pub fn status(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Reads the scene of the session's process once. The target is opened only for a recipe that
-/// is ready, and through the provider selected for it.
+/// Reads the scene of the session's process `frames` times, `interval_ms` apart. More than one
+/// frame must show a change. The target is opened once, only for a recipe that is ready, and
+/// through the provider selected for it.
 pub fn check_scene(
     binary: Option<&str>,
     width: u32,
     height: u32,
     maximum: usize,
+    frames: u32,
+    interval_ms: u64,
     session: Option<&WorkbenchSession>,
 ) -> WbResult<ExitCode> {
+    if !(1..=120).contains(&frames) {
+        return Err(TypedFailure::invalid_argument(
+            format!("frames is {frames}"),
+            "pass --frames from 1 to 120",
+        ));
+    }
+    if interval_ms > 1000 {
+        return Err(TypedFailure::invalid_argument(
+            format!("interval-ms is {interval_ms}"),
+            "pass --interval-ms from 0 to 1000",
+        ));
+    }
     let binary_id = target_binary(binary, session)?;
     let visual = common::open_db()?.visual_status(&binary_id, Feature::Overlay)?;
     if !visual.ready() {
@@ -192,7 +208,30 @@ pub fn check_scene(
     crate::cmd::backend::require_ready()?;
     let pid = common::resolve_pid(None, true)?;
     let root = common::open_root("auto", pid, None)?;
-    let frame = makingrest_access::evaluate_scene(root.as_ref(), &visual, width, height, maximum)?;
-    common::print_json(&frame)?;
+    let evaluate =
+        || makingrest_access::evaluate_scene(root.as_ref(), &visual, width, height, maximum);
+    if frames == 1 {
+        common::print_json(&evaluate()?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut captured: Vec<Value> = Vec::new();
+    for at in 0..frames {
+        if at > 0 {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+        }
+        captured.push(json!(evaluate()?));
+    }
+    if captured.iter().all(|frame| *frame == captured[0]) {
+        return Err(TypedFailure::new(
+            "FrameNotAdvancing",
+            format!("all {frames} frames of the scene are the same"),
+            "check that the game is running and its camera or an entity moves, or pass more --frames or a longer --interval-ms",
+        ));
+    }
+    common::print_json(&json!({
+        "ok": true,
+        "frame_count": captured.len(),
+        "frames": captured,
+    }))?;
     Ok(ExitCode::SUCCESS)
 }

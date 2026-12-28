@@ -55,8 +55,8 @@ pub enum GoalCmd {
         #[arg(long, default_value = "overlay")]
         feature: makingrest_bindb::Feature,
     },
-    /// Read the camera and entities of the session's process once with the READY visual data,
-    /// and project their positions to a screen of this size.
+    /// Read the camera and entities of the session's process with the READY visual data, and
+    /// project their positions to a screen of this size.
     VisualCheck {
         #[arg(long)]
         binary: Option<String>,
@@ -67,6 +67,13 @@ pub enum GoalCmd {
         /// The most entities to read, up to 3000.
         #[arg(long, default_value_t = 3000)]
         maximum: usize,
+        /// How many times to read them, up to 120. With more than 1, a frame must differ from
+        /// the others.
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+        /// The milliseconds to wait between frames, up to 1000.
+        #[arg(long, default_value_t = 16)]
+        interval_ms: u64,
     },
 }
 
@@ -180,6 +187,16 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
             width,
             height,
             maximum,
-        } => visual::check_scene(binary.as_deref(), width, height, maximum, session.as_ref()),
+            frames,
+            interval_ms,
+        } => visual::check_scene(
+            binary.as_deref(),
+            width,
+            height,
+            maximum,
+            frames,
+            interval_ms,
+            session.as_ref(),
+        ),
     }
 }
