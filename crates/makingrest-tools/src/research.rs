@@ -387,26 +387,37 @@ fn search_duckduckgo(
 
 /// Searches the web, with no key needed.
 pub struct WebSearch {
-    keys: ResearchKeys,
+    keys: Box<dyn Fn() -> ResearchKeys + Send + Sync>,
     endpoints: Endpoints,
 }
 
 impl WebSearch {
+    /// Searches with the same keys every time.
     pub fn new(keys: ResearchKeys) -> Self {
-        Self {
-            keys,
-            endpoints: Endpoints::default(),
-        }
+        Self::with_endpoints(keys, Endpoints::default())
     }
 
     pub fn with_endpoints(keys: ResearchKeys, endpoints: Endpoints) -> Self {
-        Self { keys, endpoints }
+        Self::with_resolver(move || keys.clone(), endpoints)
+    }
+
+    /// Asks `keys` for the current keys once at the start of every search, so a key that
+    /// is added, replaced or removed counts from the next search on.
+    pub fn with_resolver(
+        keys: impl Fn() -> ResearchKeys + Send + Sync + 'static,
+        endpoints: Endpoints,
+    ) -> Self {
+        Self {
+            keys: Box::new(keys),
+            endpoints,
+        }
     }
 
     fn search(&self, query: &str, count: usize) -> Result<String, ToolFailure> {
+        let keys = (self.keys)();
         let mut notes: Vec<String> = Vec::new();
         let mut found: Option<(&str, Vec<Hit>, Option<String>)> = None;
-        if let Some(key) = &self.keys.tavily {
+        if let Some(key) = &keys.tavily {
             match search_tavily(&self.endpoints.tavily, key, query, count) {
                 Ok((hits, answer)) if !hits.is_empty() => found = Some(("Tavily", hits, answer)),
                 Ok(_) => notes.push("Tavily found nothing".into()),
@@ -414,7 +425,7 @@ impl WebSearch {
             }
         }
         if found.is_none()
-            && let Some(key) = &self.keys.brave
+            && let Some(key) = &keys.brave
         {
             match search_brave(&self.endpoints.brave, key, query, count) {
                 Ok(hits) if !hits.is_empty() => found = Some(("Brave Search", hits, None)),
@@ -707,16 +718,17 @@ mod tests {
         assert_eq!(hits[0].snippet, "Lite snippet");
     }
 
+    fn local(server: &Server) -> Endpoints {
+        Endpoints {
+            duckduckgo_html: format!("{}/html/", server.base),
+            duckduckgo_lite: format!("{}/lite/", server.base),
+            brave: format!("{}/brave", server.base),
+            tavily: format!("{}/tavily", server.base),
+        }
+    }
+
     fn keyless(server: &Server) -> WebSearch {
-        WebSearch::with_endpoints(
-            ResearchKeys::default(),
-            Endpoints {
-                duckduckgo_html: format!("{}/html/", server.base),
-                duckduckgo_lite: format!("{}/lite/", server.base),
-                brave: format!("{}/brave", server.base),
-                tavily: format!("{}/tavily", server.base),
-            },
-        )
+        WebSearch::with_endpoints(ResearchKeys::default(), local(server))
     }
 
     fn ctx() -> ToolContext {
@@ -769,11 +781,11 @@ mod tests {
     fn tavily_wins_when_a_key_is_saved() {
         let reply = r#"{"answer":"Short answer.","results":[{"title":"T1","url":"https://t.example/1","content":"Body   one"}]}"#;
         let server = serve(vec![("/tavily", 200, "application/json", reply.into())]);
-        let mut search = keyless(&server);
-        search.keys = ResearchKeys {
+        let keys = ResearchKeys {
             brave: Some("b".into()),
             tavily: Some("tkey".into()),
         };
+        let search = WebSearch::with_endpoints(keys, local(&server));
         let result = search.call(&ctx(), &json!({"query": "q"}));
         assert!(result.ok, "{}", result.content);
         assert!(result.content.contains("from Tavily"));
@@ -795,11 +807,11 @@ mod tests {
             ("/tavily", 401, "application/json", "{}".into()),
             ("/brave", 200, "application/json", brave.into()),
         ]);
-        let mut search = keyless(&server);
-        search.keys = ResearchKeys {
+        let keys = ResearchKeys {
             brave: Some("bkey".into()),
             tavily: Some("bad".into()),
         };
+        let search = WebSearch::with_endpoints(keys, local(&server));
         let result = search.call(&ctx(), &json!({"query": "q r"}));
         assert!(result.ok, "{}", result.content);
         assert!(result.content.contains("from Brave Search"));
@@ -814,6 +826,75 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("x-subscription-token: bkey")
         );
+    }
+
+    #[test]
+    fn key_changes_count_from_the_next_search() {
+        let tavily = r#"{"results":[{"title":"T","url":"https://t.example/","content":"t"}]}"#;
+        let brave =
+            r#"{"web":{"results":[{"title":"B","url":"https://b.example/","description":"b"}]}}"#;
+        let server = serve(vec![
+            ("/tavily", 200, "application/json", tavily.into()),
+            ("/brave", 200, "application/json", brave.into()),
+            ("/html/", 200, "text/html", DDG_PAGE.into()),
+        ]);
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(ResearchKeys::default()));
+        let source = saved.clone();
+        let search =
+            WebSearch::with_resolver(move || source.lock().unwrap().clone(), local(&server));
+
+        // Each step saves these keys, then searches once with the same tool.
+        for (brave, tavily, backend, header) in [
+            (None, None, "DuckDuckGo", None),
+            // Added.
+            (
+                Some("b1"),
+                None,
+                "Brave Search",
+                Some("x-subscription-token: b1"),
+            ),
+            (
+                Some("b1"),
+                Some("t1"),
+                "Tavily",
+                Some("authorization: bearer t1"),
+            ),
+            // Replaced.
+            (
+                Some("b1"),
+                Some("t2"),
+                "Tavily",
+                Some("authorization: bearer t2"),
+            ),
+            // Removed, and the other key replaced.
+            (
+                Some("b2"),
+                None,
+                "Brave Search",
+                Some("x-subscription-token: b2"),
+            ),
+            (None, None, "DuckDuckGo", None),
+        ] {
+            *saved.lock().unwrap() = ResearchKeys {
+                brave: brave.map(str::to_string),
+                tavily: tavily.map(str::to_string),
+            };
+            server.seen.lock().unwrap().clear();
+            let result = search.call(&ctx(), &json!({"query": "q"}));
+            assert!(result.ok, "{}", result.content);
+            assert!(
+                result.content.contains(&format!("from {backend}:")),
+                "{}",
+                result.content
+            );
+            let seen = server.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "only {backend} is asked: {seen:?}");
+            let request = seen[0].to_ascii_lowercase();
+            match header {
+                Some(header) => assert!(request.contains(&format!("{header}\r\n")), "{request}"),
+                None => assert!(request.starts_with("post /html/"), "{request}"),
+            }
+        }
     }
 
     #[test]
