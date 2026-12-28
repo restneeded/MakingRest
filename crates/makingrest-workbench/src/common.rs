@@ -126,35 +126,78 @@ pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<
             };
             Ok(Box::new(MemProcFsRoot::open(config)?))
         }
-        _ => {
-            let provider = selected_provider(pid)?;
-            let bridge = match provider {
-                ProviderId::ConfiguredBridge => configured_bridge()?,
-                ProviderId::Process => None,
-            };
-            let (root, attempts) = open_staged(provider, pid, bridge.as_ref());
-            root.map_err(|e| e.with_attempts(attempts))
-        }
+        _ => Ok(open_selected(pid)?.root),
     }
 }
 
-/// The provider the session selected for `pid`, or process when it selected none.
-fn selected_provider(pid: u32) -> WbResult<ProviderId> {
+/// An open root with what a snapshot records about it.
+pub struct SnapshotRoot {
+    pub root: Box<dyn MemoryAccess>,
+    pub provider: &'static str,
+    /// When the process being read started, or `None` when that is not known.
+    pub start_time: Option<u64>,
+}
+
+/// `open_root` for a snapshot, which records the provider and process it read.
+pub fn open_snapshot_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<SnapshotRoot> {
+    let kind = root_kind(kind)?;
+    // These still name a process on this machine, held while the root opens.
+    if matches!(kind, "ce" | "driver") {
+        let process = PinnedProcess::open(pid).ok();
+        return Ok(SnapshotRoot {
+            root: open_root(kind, pid, dma_root)?,
+            provider: kind,
+            start_time: process.and_then(|p| p.start_time()),
+        });
+    }
+    // A DMA pid is on the other machine, where this one cannot look up its start time.
+    if kind == "dma" {
+        return Ok(SnapshotRoot {
+            root: open_root(kind, pid, dma_root)?,
+            provider: kind,
+            start_time: None,
+        });
+    }
+    open_selected(pid)
+}
+
+/// Opens `pid` through the local provider selected for it.
+fn open_selected(pid: u32) -> WbResult<SnapshotRoot> {
+    let (provider, seen) = selected_provider(pid)?;
+    let (name, bridge) = match provider {
+        ProviderId::ConfiguredBridge => ("configured_bridge", configured_bridge()?),
+        ProviderId::Process => ("process", None),
+    };
+    let (root, attempts) = open_staged(provider, pid, bridge.as_ref());
+    let root = root.map_err(|e| e.with_attempts(attempts))?;
+    // A bridge cannot tell, so it gets the start time the selection was checked against.
+    let start_time = root.start_time().or(seen);
+    Ok(SnapshotRoot {
+        root,
+        provider: name,
+        start_time,
+    })
+}
+
+/// The provider the session selected for `pid`, or process when it selected none. With a
+/// selection comes the start time `pid` has now, if Windows gives it.
+fn selected_provider(pid: u32) -> WbResult<(ProviderId, Option<u64>)> {
+    let none = (ProviderId::default(), None);
     let Some(session) = load_session()? else {
-        return Ok(ProviderId::default());
+        return Ok(none);
     };
     let (Some(saved), Some(selected)) = (&session.process, session.selected_provider()) else {
-        return Ok(ProviderId::default());
+        return Ok(none);
     };
-    // A choice does not pass to another process that now has the same pid.
-    let reused = || {
-        let now = PinnedProcess::open(pid).ok().and_then(|p| p.start_time());
-        now.is_some() && saved.start_time.is_some() && now != saved.start_time
-    };
-    if saved.pid != pid || reused() {
-        return Ok(ProviderId::default());
+    if saved.pid != pid {
+        return Ok(none);
     }
-    Ok(selected)
+    // A choice does not pass to another process that now has the same pid.
+    let now = PinnedProcess::open(pid).ok().and_then(|p| p.start_time());
+    if now.is_some() && saved.start_time.is_some() && now != saved.start_time {
+        return Ok(none);
+    }
+    Ok((selected, now))
 }
 
 /// The run's bridge settings, which the harness passes in the environment.

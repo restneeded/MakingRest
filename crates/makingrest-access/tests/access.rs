@@ -1183,6 +1183,7 @@ fn capture(tag: &str, modules: &[ModuleInfo], regions: &[(u64, &str, Vec<u8>)]) 
         tag: tag.into(),
         pid: 42,
         process_start_time: Some(100),
+        provider: None,
         binary_id: Some("abc".into()),
         taken_at: 0,
         modules: modules.to_vec(),
@@ -1198,6 +1199,7 @@ fn capture(tag: &str, modules: &[ModuleInfo], regions: &[(u64, &str, Vec<u8>)]) 
             .collect(),
         bytes: 0,
         truncated: false,
+        skipped: Vec::new(),
     }
 }
 

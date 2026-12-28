@@ -7,7 +7,6 @@ use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_static::signature::find_all;
-use makingrest_target::PinnedProcess;
 use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
@@ -1170,34 +1169,37 @@ fn scan(args: MemScanArgs) -> Result<ExitCode, TypedFailure> {
 fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
     let path = common::snapshot_path(&args.tag)?;
     let pid = common::resolve_pid(args.target.pid, args.target.session)?;
-    // Held from before the root opens until the capture ends, so the start time is that
-    // of the process being read. A DMA pid is on the other machine, where this one cannot
-    // look it up.
-    let process = (common::root_kind(&args.target.root)? != "dma")
-        .then(|| PinnedProcess::open(pid).ok())
-        .flatten();
-    let root = common::open_root(&args.target.root, pid, args.target.dma_root.as_deref())?;
+    let target =
+        common::open_snapshot_root(&args.target.root, pid, args.target.dma_root.as_deref())?;
     let session = common::load_session().ok().flatten();
     let binary_id = session.and_then(|s| s.binary.map(|b| b.sha256));
     let mut snapshot = makingrest_access::snapshot(
-        root.as_ref(),
+        target.root.as_ref(),
         &args.tag,
         binary_id,
         args.module.as_deref(),
         args.max_region_bytes,
         args.max_total_bytes,
     )?;
-    snapshot.process_start_time = process.as_ref().and_then(PinnedProcess::start_time);
+    snapshot.process_start_time = target.start_time;
+    snapshot.provider = Some(target.provider.into());
     snapshot.save(&path)?;
+    let skipped_bytes: u64 = snapshot.skipped.iter().map(|s| s.size).sum();
     common::print_json(&json!({
         "ok": true,
         "tag": args.tag,
         "pid": pid,
         "process_start_time": snapshot.process_start_time,
+        "provider": snapshot.provider,
         "path": path,
         "regions": snapshot.regions.len(),
         "bytes": snapshot.bytes,
         "truncated": snapshot.truncated,
+        "skipped_ranges": snapshot.skipped.len(),
+        "skipped_bytes": skipped_bytes,
+        "warning": (skipped_bytes > 0).then_some(
+            "some memory could not be read and is not in the snapshot; its `skipped` list says where",
+        ),
     }))?;
     Ok(ExitCode::SUCCESS)
 }

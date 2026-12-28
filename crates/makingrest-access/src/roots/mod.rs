@@ -77,6 +77,16 @@ pub trait MemoryAccess: Send {
     fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>>;
     fn write(&self, addr: u64, bytes: &[u8]) -> WbResult<()>;
 
+    /// The most bytes one `read` can return.
+    fn max_read(&self) -> usize {
+        usize::MAX
+    }
+
+    /// When the process being read started, if the root itself can tell.
+    fn start_time(&self) -> Option<u64> {
+        None
+    }
+
     /// Reads `len` bytes and fails with `PartialRead` if fewer arrive.
     fn read_exact(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
         let bytes = self.read(addr, len)?;

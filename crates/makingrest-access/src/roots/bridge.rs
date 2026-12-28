@@ -451,6 +451,10 @@ impl MemoryAccess for BridgeRoot {
         }
     }
 
+    fn max_read(&self) -> usize {
+        self.config.max_data_bytes()
+    }
+
     /// Reads exactly `len` bytes or fails.
     fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
         check_range(addr, len)?;

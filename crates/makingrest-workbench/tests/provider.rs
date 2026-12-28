@@ -633,3 +633,130 @@ fn dma_is_reported_apart_from_the_local_providers() {
     assert_eq!(exit, 2, "{value}");
     assert_error(&value);
 }
+
+impl Env {
+    fn snap(&self, tag: &str, more: &[&str]) -> (i32, Value) {
+        let pid = pid();
+        let mut args = vec!["mem", "snap", "--pid", &pid, "--tag", tag];
+        args.extend(more);
+        self.wb(&args)
+    }
+
+    /// Takes a snapshot and returns the report and the saved file.
+    #[track_caller]
+    fn snaps(&self, tag: &str, more: &[&str]) -> (Value, Value) {
+        let (exit, report) = self.snap(tag, more);
+        assert_eq!(exit, 0, "{report}");
+        let text = std::fs::read_to_string(report["path"].as_str().unwrap()).unwrap();
+        let saved: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["provider"], saved["provider"]);
+        (report, saved)
+    }
+
+    /// Makes the bridge's messages too small to carry its `large` memory at once.
+    fn limit_messages(&mut self) {
+        let mut bridge: Value = serde_json::from_str(self.bridge.as_ref().unwrap()).unwrap();
+        bridge["max_message_bytes"] = json!(4096);
+        self.bridge = Some(bridge.to_string());
+    }
+}
+
+/// The hex of the fake bridge's `large` memory in this range.
+fn large(range: std::ops::Range<usize>) -> String {
+    range.map(|i| format!("{:02x}", i % 251)).collect()
+}
+
+#[test]
+fn a_snapshot_is_taken_through_the_selected_provider_and_records_it() {
+    let env = Env::with_bridge("ok");
+    env.select_bridge();
+    let session = WorkbenchSession::load(&env.session_path())
+        .unwrap()
+        .unwrap();
+    let started = session.process.unwrap().start_time.unwrap();
+    for root in ["auto", "process"] {
+        let (report, saved) = env.snaps("bridge", &["--root", root]);
+        assert_eq!(saved["provider"], BRIDGE);
+        assert_eq!(saved["process_start_time"], started);
+        assert_eq!(saved["bytes"], 64);
+        assert_eq!(saved["regions"][0]["base"], 0x1000);
+        assert_eq!(report["skipped_bytes"], 0);
+        assert!(report["warning"].is_null(), "{report}");
+    }
+}
+
+#[test]
+fn a_snapshot_without_a_selection_records_the_process() {
+    let env = Env::with_bridge("ok");
+    let (_, saved) = env.snaps("process", &["--max-total-bytes", "65536"]);
+    assert_eq!(saved["provider"], "process");
+    assert!(saved["process_start_time"].is_u64());
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn a_dma_snapshot_ignores_the_selection_and_records_dma() {
+    let env = Env::with_bridge("ok");
+    env.select_bridge();
+    let (exit, value) = env.snap("dma", &["--root", "dma"]);
+    assert_eq!((exit, &value["code"]), (1, &json!("DmaUnavailable")));
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn a_bridge_failure_fails_the_snapshot_without_using_the_process() {
+    let fails = |env: &Env, code: &str| {
+        let (exit, value) = env.snap("failed", &[]);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        let (_, diff) = env.wb(&["mem", "diff", "--before", "failed", "--after", "failed"]);
+        assert_eq!(diff["code"], "SnapshotReadFailed", "nothing is saved");
+    };
+    for (mode, code) in [
+        ("refuse", "BridgeFailed"),
+        ("no-lists", "Unsupported"),
+        ("list-fails", "RegionsUnavailable"),
+        ("exit-read", "BridgeClosed"),
+    ] {
+        let env = Env::with_bridge(mode);
+        env.select_bridge();
+        fails(&env, code);
+    }
+    let env = Env::new();
+    env.select_bridge();
+    fails(&env, "BridgeNotConfigured");
+}
+
+#[test]
+fn a_region_over_the_bridge_limit_is_read_in_parts() {
+    let mut env = Env::with_bridge("large");
+    env.limit_messages();
+    env.select_bridge();
+    let (report, saved) = env.snaps("large", &[]);
+    assert_eq!(report["regions"], 1);
+    assert_eq!(report["skipped_bytes"], 0);
+    assert_eq!(saved["bytes"], 10_000);
+    assert_eq!(saved["regions"][0]["bytes"], large(0..10_000));
+    assert_eq!(env.requests().matches("read").count(), 6);
+}
+
+#[test]
+fn a_part_that_cannot_be_read_is_reported_as_skipped() {
+    let mut env = Env::with_bridge("large-gap");
+    env.limit_messages();
+    env.select_bridge();
+    let (report, saved) = env.snaps("gap", &[]);
+    // Each part is 1920 bytes, and the third holds the unreadable byte.
+    assert_eq!(report["skipped_ranges"], 1);
+    assert_eq!(report["skipped_bytes"], 1920);
+    assert!(report["warning"].is_string(), "{report}");
+    assert_eq!(
+        saved["skipped"],
+        json!([{"base": 0x1000 + 3840, "size": 1920}])
+    );
+    assert_eq!(saved["bytes"], 10_000 - 1920);
+    assert_eq!(saved["regions"][0]["bytes"], large(0..3840));
+    assert_eq!(saved["regions"][1]["base"], 0x1000 + 5760);
+    assert_eq!(saved["regions"][1]["bytes"], large(5760..10_000));
+}

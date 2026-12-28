@@ -7,7 +7,7 @@ use makingrest_wbcore::{TypedFailure, WbResult};
 #[cfg(windows)]
 use std::ffi::c_void;
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 #[cfg(windows)]
@@ -22,8 +22,8 @@ use windows::Win32::System::ProcessStatus::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
 /// A live process opened for reading and writing.
@@ -117,6 +117,32 @@ impl MemoryAccess for ProcessRoot {
             pid: Some(self.pid),
             writable: true,
             detail: Some("OpenProcess handle".into()),
+        }
+    }
+
+    /// Asks the handle the reads go through, so it is always about the same process.
+    fn start_time(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            unsafe {
+                GetProcessTimes(
+                    self.handle,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            }
+            .ok()?;
+            Some(u64::from(creation.dwLowDateTime) | (u64::from(creation.dwHighDateTime) << 32))
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 

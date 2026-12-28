@@ -20,6 +20,13 @@ pub struct SnapshotRegion {
     pub bytes: Vec<u8>,
 }
 
+/// Memory a snapshot should hold but could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedRange {
+    pub base: u64,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub schema: u32,
@@ -30,13 +37,22 @@ pub struct Snapshot {
     /// process to fill in. Older snapshot files do not have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// What the memory was read through: `process`, `configured_bridge`, or another root's
+    /// name. [`snapshot`] leaves it empty for the caller that chose the root to fill in.
+    /// Older snapshot files do not have it, so their provider is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_id: Option<String>,
     pub taken_at: u64,
     pub modules: Vec<ModuleInfo>,
     pub regions: Vec<SnapshotRegion>,
     pub bytes: u64,
+    /// Whether a size limit left memory out.
     pub truncated: bool,
+    /// Memory within the limits that could not be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedRange>,
 }
 
 impl Snapshot {
@@ -95,7 +111,9 @@ impl Snapshot {
 }
 
 /// Captures readable committed regions. `module` limits capture to one module's range;
-/// `max_region_bytes` clips a single region and `max_total_bytes` stops the snapshot.
+/// `max_region_bytes` clips a single region and `max_total_bytes` stops the snapshot. A
+/// region larger than the root can read at once is read in parts. Memory that cannot be read
+/// is listed in `skipped`, but a bridge that stops working fails the snapshot.
 pub fn snapshot(
     root: &dyn MemoryAccess,
     tag: &str,
@@ -116,6 +134,7 @@ pub fn snapshot(
     let mut out = Vec::new();
     let mut total = 0usize;
     let mut truncated = false;
+    let mut skipped = Vec::new();
     for region in regions {
         if total >= max_total_bytes {
             truncated = true;
@@ -147,31 +166,67 @@ pub fn snapshot(
         if want == 0 {
             continue;
         }
-        let bytes = match root.read(start, want) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => continue,
-        };
-        total += bytes.len();
-        out.push(SnapshotRegion {
-            base: start,
-            size: bytes.len() as u64,
-            protection: region.protection,
-            kind: region.kind,
-            bytes,
-        });
+        for (base, bytes) in read_parts(root, start, want, &mut skipped)? {
+            total += bytes.len();
+            out.push(SnapshotRegion {
+                base,
+                size: bytes.len() as u64,
+                protection: region.protection.clone(),
+                kind: region.kind.clone(),
+                bytes,
+            });
+        }
     }
     Ok(Snapshot {
         schema: SNAPSHOT_SCHEMA,
         tag: tag.to_string(),
         pid: root.info().pid.unwrap_or(0),
         process_start_time: None,
+        provider: None,
         binary_id,
         taken_at: makingrest_wbcore::error::now_ms(),
         modules,
         regions: out,
         bytes: total as u64,
         truncated,
+        skipped,
     })
+}
+
+/// Reads `len` bytes at `start` in parts the root can return. Gives each unbroken run of
+/// bytes with its address, and adds what could not be read to `skipped`.
+fn read_parts(
+    root: &dyn MemoryAccess,
+    start: u64,
+    len: usize,
+    skipped: &mut Vec<SkippedRange>,
+) -> WbResult<Vec<(u64, Vec<u8>)>> {
+    let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut done = 0;
+    while done < len {
+        let at = start + done as u64;
+        let want = (len - done).min(root.max_read().max(1));
+        let bytes = match root.read(at, want) {
+            Ok(bytes) => bytes,
+            // The bridge itself failed, so nothing after this can be read either.
+            Err(e) if e.code.starts_with("Bridge") => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        let got = bytes.len();
+        if got < want {
+            skipped.push(SkippedRange {
+                base: at + got as u64,
+                size: (want - got) as u64,
+            });
+        }
+        match runs.last_mut() {
+            Some((base, run)) if *base + run.len() as u64 == at => run.extend(bytes),
+            _ if got > 0 => runs.push((at, bytes)),
+            _ => {}
+        }
+        done += want;
+    }
+    Ok(runs)
 }
 
 /// Which changes to report.

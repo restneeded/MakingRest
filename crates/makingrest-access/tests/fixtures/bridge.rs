@@ -8,6 +8,8 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 const BASE: u64 = 0x1000;
+/// How much the `large` modes serve instead of 64 bytes.
+const LARGE: usize = 10_000;
 
 pub fn run(mode: &str, lock: Option<&str>) {
     let mut lock = lock.map(|path| {
@@ -18,6 +20,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
     let mut memory: Vec<u8> = match mode {
         "blank" => vec![0; 64],
         "image" => image(),
+        "large" | "large-gap" => (0..LARGE).map(|i| (i % 251) as u8).collect(),
         _ => (0..64).collect(),
     };
     for line in std::io::stdin().lock().lines() {
@@ -29,7 +32,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
         }
         match (mode, op) {
             ("hang-hello", _) | ("hang-read", "read") => hang(),
-            ("exit", _) => return,
+            ("exit", _) | ("exit-read", "read") => return,
             ("banner", _) => println!("bridge ready"),
             ("endless", _) => {
                 // The other side stops reading at its limit and closes the pipe.
@@ -102,6 +105,11 @@ fn answer(mode: &str, op: &str, request: &Value, memory: &mut [u8]) -> Value {
     else {
         return failed;
     };
+    // One byte in the middle cannot be read.
+    let start = start.unwrap() as usize;
+    if mode == "large-gap" && (start..start + len).contains(&(LARGE / 2)) {
+        return failed;
+    }
     if op == "write" {
         target[..done].copy_from_slice(&data[..done]);
         return json!({"result": "written", "len": done});
@@ -119,10 +127,11 @@ fn list(mode: &str, op: &str) -> Value {
         _ => true,
     };
     assert!(offered, "asked for {op}");
+    let size = if mode.starts_with("large") { LARGE } else { 64 };
     let mut item = if op == "modules" {
-        json!({"name": "game.exe", "base": BASE, "size": 64, "path": "C:\\game\\game.exe"})
+        json!({"name": "game.exe", "base": BASE, "size": size, "path": "C:\\game\\game.exe"})
     } else {
-        json!({"base": BASE, "size": 64, "protection": "rw", "state": "commit", "kind": "image"})
+        json!({"base": BASE, "size": size, "protection": "rw", "state": "commit", "kind": "image"})
     };
     let count = match mode {
         "list-fails" => {
