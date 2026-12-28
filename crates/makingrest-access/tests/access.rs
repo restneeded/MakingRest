@@ -354,7 +354,7 @@ fn an_unconfigured_bridge_fails_without_opening_the_process() {
     use makingrest_access::{AttemptOutcome, AttemptStage, ProviderId, ProviderStatus, open_local};
 
     // This process can be opened, so a fallback would succeed here.
-    let (root, attempt) = open_local(ProviderId::ConfiguredBridge, std::process::id());
+    let (root, attempt) = open_local(ProviderId::ConfiguredBridge, std::process::id(), None);
     let err = root.err().expect("no process fallback");
     assert_eq!(err.code, "BridgeNotConfigured");
     assert_eq!(attempt.provider, ProviderId::ConfiguredBridge);
@@ -767,7 +767,10 @@ mod bridge {
 /// Runs the fixture as a fake bridge. Its memory is 64 bytes at 0x1000, counting up from 0.
 mod bridge_root {
     use makingrest_access::roots::bridge::{BridgeConfig, BridgeRoot};
-    use makingrest_access::{MemoryAccess, ModuleInfo, Region};
+    use makingrest_access::{
+        AttemptOutcome, AttemptStage, KnownBytes, MemoryAccess, ModuleInfo, ProviderAttempt,
+        ProviderId, ProviderStatus, Region, open_local, probe_local,
+    };
     use std::fs::File;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
@@ -809,6 +812,24 @@ mod bridge_root {
             BridgeRoot::connect(self.config.clone(), std::process::id())
                 .unwrap_err()
                 .code
+        }
+
+        /// Probes this process, which can be opened, so a fallback would succeed here.
+        fn probe(&self, known: Option<&KnownBytes>) -> (ProviderStatus, Vec<ProviderAttempt>) {
+            probe_local(
+                ProviderId::ConfiguredBridge,
+                std::process::id(),
+                Some(&self.config),
+                known,
+            )
+        }
+
+        /// Every request the fake got. It must have ended.
+        fn requests(&self) -> Vec<String> {
+            self.assert_stopped();
+            self.lock.unlock().unwrap();
+            let text = std::fs::read_to_string(&self.config.args[2]).unwrap();
+            text.lines().map(str::to_string).collect()
         }
 
         /// The fake itself would run for a minute more. Windows may release the lock of an
@@ -1011,6 +1032,138 @@ mod bridge_root {
             drop(fake.connect());
             fake.assert_stopped();
         }
+    }
+
+    const READY: [(AttemptStage, AttemptOutcome); 3] = [
+        (AttemptStage::Configure, AttemptOutcome::Succeeded),
+        (AttemptStage::Open, AttemptOutcome::Succeeded),
+        (AttemptStage::Handshake, AttemptOutcome::Succeeded),
+    ];
+
+    fn known(address: u64, bytes: &[u8]) -> KnownBytes {
+        KnownBytes {
+            address,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn stages(attempts: &[ProviderAttempt]) -> Vec<(AttemptStage, AttemptOutcome)> {
+        assert!(
+            attempts
+                .iter()
+                .all(|a| a.provider == ProviderId::ConfiguredBridge)
+        );
+        attempts.iter().map(|a| (a.stage, a.outcome)).collect()
+    }
+
+    fn last_code(attempts: &[ProviderAttempt]) -> &str {
+        &attempts.last().unwrap().error.as_ref().unwrap().code
+    }
+
+    #[test]
+    fn open_local_opens_the_configured_bridge() {
+        let fake = fake("ok");
+        let (root, attempt) = open_local(ProviderId::ConfiguredBridge, 42, Some(&fake.config));
+        let root = root.unwrap();
+        assert_eq!(root.info().kind, "bridge");
+        assert_eq!(root.read(0x1001, 2).unwrap(), [1, 2]);
+        // An open bridge has only shown that it answers.
+        assert_eq!(stages(std::slice::from_ref(&attempt)), READY[2..]);
+        assert_eq!(attempt.status(), ProviderStatus::Unprobed);
+    }
+
+    #[test]
+    fn a_known_byte_read_validates_the_bridge() {
+        for mode in ["ok", "read-only", "no-lists"] {
+            let fake = fake(mode);
+            let (status, attempts) = fake.probe(Some(&known(0x1001, &[1, 2, 3, 4])));
+            assert_eq!(status, ProviderStatus::Validated, "{mode}");
+            let read = (AttemptStage::Read, AttemptOutcome::Succeeded);
+            assert_eq!(stages(&attempts), [&READY[..], &[read]].concat());
+            assert!(attempts.iter().all(|a| a.error.is_none()));
+            // One read, no lists, and no writes.
+            assert_eq!(fake.requests(), ["hello", "read"], "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_handshake_without_usable_known_bytes_stays_unprobed() {
+        for known in [
+            None,
+            Some(known(0x1000, &[])),
+            // The first byte really is zero, but a blank buffer would match it too.
+            Some(known(0x1000, &[0])),
+        ] {
+            let fake = fake("ok");
+            let (status, attempts) = fake.probe(known.as_ref());
+            assert_eq!(status, ProviderStatus::Unprobed, "{known:?}");
+            assert!(!status.is_available());
+            assert_eq!(stages(&attempts), READY);
+            assert_eq!(fake.requests(), ["hello"]);
+        }
+    }
+
+    #[test]
+    fn a_running_bridge_that_cannot_read_the_target_fails() {
+        for (mode, address, code) in [
+            ("service-only", 0x1001, "ReadFailed"),
+            ("ok", 0x9000, "ReadFailed"),
+            ("short", 0x1001, "PartialRead"),
+            ("blank", 0x1001, "KnownBytesMismatch"),
+        ] {
+            let fake = fake(mode);
+            let (status, attempts) = fake.probe(Some(&known(address, &[1, 2])));
+            assert_eq!(status, ProviderStatus::Failed, "{mode}");
+            let read = (AttemptStage::Read, AttemptOutcome::Failed);
+            assert_eq!(stages(&attempts), [&READY[..], &[read]].concat());
+            assert_eq!(last_code(&attempts), code, "{mode}");
+            assert_eq!(fake.requests(), ["hello", "read"], "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_failed_bridge_reports_its_stage_and_never_falls_back() {
+        // The process provider could read these bytes from this process.
+        let bytes = [0x5A_u8, 0xC3, 0x17, 0x88];
+        let here = known(bytes.as_ptr() as u64, &bytes);
+        #[cfg(windows)]
+        assert_eq!(
+            probe_local(ProviderId::Process, std::process::id(), None, Some(&here)).0,
+            ProviderStatus::Validated
+        );
+
+        let mut relative = fake("ok");
+        relative.config.executable = "missing.exe".into();
+        let mut missing = fake("ok");
+        missing.config.executable = missing.dir.path().join("missing.exe");
+        for (fake, stage, code) in [
+            (relative, AttemptStage::Configure, "BridgeConfigInvalid"),
+            (missing, AttemptStage::Open, "BridgeStartFailed"),
+            (fake("refuse"), AttemptStage::Handshake, "BridgeFailed"),
+            (fake("ok"), AttemptStage::Read, "ReadFailed"),
+        ] {
+            let (status, attempts) = fake.probe(Some(&here));
+            assert_eq!(status, ProviderStatus::Failed, "{code}");
+            assert_eq!(last_code(&attempts), code);
+            let (last, before) = attempts.split_last().unwrap();
+            assert_eq!(last.stage, stage);
+            assert_eq!(stages(before), READY[..before.len()]);
+
+            if stage != AttemptStage::Read {
+                let bridge = ProviderId::ConfiguredBridge;
+                let (root, attempt) = open_local(bridge, std::process::id(), Some(&fake.config));
+                assert_eq!(root.err().expect("no process fallback").code, code);
+                assert_eq!(attempt.stage, stage);
+            }
+        }
+
+        let bridge = ProviderId::ConfiguredBridge;
+        let (status, attempts) = probe_local(bridge, std::process::id(), None, Some(&here));
+        assert_eq!(status, ProviderStatus::NotConfigured);
+        assert_eq!(
+            stages(&attempts),
+            [(AttemptStage::Configure, AttemptOutcome::NotConfigured)]
+        );
     }
 }
 
@@ -1431,7 +1584,7 @@ mod windows {
 
         let fixture = start_fixture();
         let pid = fixture.values["PID"] as u32;
-        let (root, attempt) = open_local(ProviderId::Process, pid);
+        let (root, attempt) = open_local(ProviderId::Process, pid, None);
         let root = root.unwrap();
         assert_eq!(root.info(), ProcessRoot::open(pid).unwrap().info());
         let health = root.read_exact(fixture.values["DATA"] + 4, 4).unwrap();
@@ -1445,7 +1598,7 @@ mod windows {
 
         // A failed open keeps the error callers of `open_auto` already see.
         let missing = 0xFFF0_0000;
-        let (root, attempt) = open_local(ProviderId::Process, missing);
+        let (root, attempt) = open_local(ProviderId::Process, missing, None);
         let err = root.err().unwrap();
         assert_eq!(err, ProcessRoot::open(missing).unwrap_err());
         assert_eq!(open_auto(missing).err().unwrap(), err);
@@ -1453,6 +1606,46 @@ mod windows {
         assert_eq!(attempt.stage, AttemptStage::Open);
         assert_eq!(attempt.outcome, AttemptOutcome::Failed);
         assert_eq!(attempt.error, Some(err));
+    }
+
+    #[test]
+    fn probing_the_process_reads_known_bytes() {
+        use makingrest_access::{
+            AttemptOutcome, AttemptStage, KnownBytes, ProviderId, ProviderStatus, probe_local,
+        };
+
+        let fixture = start_fixture();
+        let pid = fixture.values["PID"] as u32;
+        let probe = |known: Option<&KnownBytes>| {
+            let (status, attempts) = probe_local(ProviderId::Process, pid, None, known);
+            let stages: Vec<_> = attempts.iter().map(|a| (a.stage, a.outcome)).collect();
+            (status, stages)
+        };
+        let open = (AttemptStage::Open, AttemptOutcome::Succeeded);
+        let read = |outcome| (AttemptStage::Read, outcome);
+        let health = KnownBytes {
+            address: fixture.values["DATA"] + 4,
+            bytes: 100u32.to_le_bytes().to_vec(),
+        };
+        assert_eq!(probe(None), (ProviderStatus::Unprobed, vec![open]));
+        assert_eq!(
+            probe(Some(&health)),
+            (
+                ProviderStatus::Validated,
+                vec![open, read(AttemptOutcome::Succeeded)]
+            )
+        );
+        let unmapped = KnownBytes {
+            address: 0x10,
+            ..health
+        };
+        assert_eq!(
+            probe(Some(&unmapped)),
+            (
+                ProviderStatus::Failed,
+                vec![open, read(AttemptOutcome::Failed)]
+            )
+        );
     }
 
     #[test]

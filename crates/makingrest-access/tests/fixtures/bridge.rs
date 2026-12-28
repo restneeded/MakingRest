@@ -1,5 +1,6 @@
 //! A fake memory bridge. It serves 64 bytes at 0x1000 and misbehaves as `mode` says. While
-//! it runs it holds a lock on the given file, so a test can tell when it has ended.
+//! it runs it holds a lock on the given file, so a test can tell when it has ended. It
+//! writes each request it gets to that file.
 
 use serde_json::{Value, json};
 use std::fs::File;
@@ -9,16 +10,22 @@ use std::time::Duration;
 const BASE: u64 = 0x1000;
 
 pub fn run(mode: &str, lock: Option<&str>) {
-    let lock = lock.map(|path| {
+    let mut lock = lock.map(|path| {
         let file = File::options().write(true).open(path).unwrap();
         file.lock().unwrap();
         file
     });
-    let mut memory: Vec<u8> = (0..64).collect();
+    let mut memory: Vec<u8> = match mode {
+        "blank" => vec![0; 64],
+        _ => (0..64).collect(),
+    };
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let request = &message["request"];
         let op = request["op"].as_str().unwrap();
+        if let Some(file) = &mut lock {
+            writeln!(file, "{op}").unwrap();
+        }
         match (mode, op) {
             ("hang-hello", _) | ("hang-read", "read") => hang(),
             ("exit", _) => return,
@@ -65,6 +72,10 @@ fn answer(mode: &str, op: &str, request: &Value, memory: &mut [u8]) -> Value {
     }
     if op == "modules" || op == "regions" {
         return list(mode, op);
+    }
+    // The bridge and its driver service run, but reads of the target do not work.
+    if mode == "service-only" {
+        return failed;
     }
     let data: Vec<u8> = request["data"]
         .as_str()

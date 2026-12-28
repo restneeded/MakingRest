@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod ce;
 pub mod process;
 
+use bridge::{BridgeConfig, BridgeRoot};
 use makingrest_wbcore::ids::ValueType;
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,22 @@ pub struct ProviderAttempt {
 }
 
 impl ProviderAttempt {
+    /// A stage that succeeded, or failed with `error`.
+    fn new(provider: ProviderId, stage: AttemptStage, error: Option<TypedFailure>) -> Self {
+        let outcome = match error.as_ref().map(|e| e.code.as_str()) {
+            None => AttemptOutcome::Succeeded,
+            Some("Unsupported") => AttemptOutcome::Unsupported,
+            Some(BRIDGE_NOT_CONFIGURED) => AttemptOutcome::NotConfigured,
+            Some(_) => AttemptOutcome::Failed,
+        };
+        Self {
+            provider,
+            stage,
+            outcome,
+            error,
+        }
+    }
+
     /// The status this attempt supports. Success before `Read` proves nothing yet.
     pub fn status(&self) -> ProviderStatus {
         match (self.outcome, self.stage) {
@@ -300,41 +317,98 @@ pub fn open_auto(pid: u32) -> WbResult<Box<dyn MemoryAccess>> {
     {
         return Ok(Box::new(root));
     }
-    open_local(ProviderId::Process, pid).0
+    open_local(ProviderId::Process, pid, None).0
 }
 
-/// Opens the target through one provider and reports how that went. A provider that fails
-/// is never replaced by another one.
+/// Opens the target through one provider and reports the last stage it reached. A provider
+/// that fails is never replaced by another one. Only the bridge uses `bridge`.
 pub fn open_local(
     provider: ProviderId,
     pid: u32,
+    bridge: Option<&BridgeConfig>,
 ) -> (WbResult<Box<dyn MemoryAccess>>, ProviderAttempt) {
-    let (stage, root) = match provider {
-        ProviderId::Process => (
-            AttemptStage::Open,
-            process::ProcessRoot::open(pid).map(|root| Box::new(root) as Box<dyn MemoryAccess>),
-        ),
-        ProviderId::ConfiguredBridge => (
-            AttemptStage::Configure,
+    let (root, mut attempts) = open_staged(provider, pid, bridge);
+    let last = attempts.pop().expect("opening has at least one stage");
+    (root, last)
+}
+
+/// Bytes the target is known to hold, such as part of its executable's header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownBytes {
+    pub address: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Opens the target through one provider, checks it with one read, and closes it again.
+/// Returns an attempt for every stage reached. The provider is validated only when the
+/// read returns the known bytes. Without any it stays unprobed, and all zeros count as
+/// none, since a broken driver may return a blank buffer. This never writes to the target.
+pub fn probe_local(
+    provider: ProviderId,
+    pid: u32,
+    bridge: Option<&BridgeConfig>,
+    known: Option<&KnownBytes>,
+) -> (ProviderStatus, Vec<ProviderAttempt>) {
+    let (root, mut attempts) = open_staged(provider, pid, bridge);
+    let known = known.filter(|known| known.bytes.iter().any(|byte| *byte != 0));
+    if let (Ok(root), Some(known)) = (root, known) {
+        let result = root
+            .read_exact(known.address, known.bytes.len())
+            .and_then(|bytes| {
+                if bytes == known.bytes {
+                    return Ok(());
+                }
+                Err(TypedFailure::new(
+                    "KnownBytesMismatch",
+                    format!("the bytes at 0x{:x} are not the known ones", known.address),
+                    "check the address and bytes, then the provider",
+                ))
+            });
+        attempts.push(ProviderAttempt::new(
+            provider,
+            AttemptStage::Read,
+            result.err(),
+        ));
+    }
+    let status = attempts
+        .last()
+        .map_or(ProviderStatus::Unprobed, ProviderAttempt::status);
+    (status, attempts)
+}
+
+/// Opens the target and returns an attempt for every stage reached. Only the last can fail.
+fn open_staged(
+    provider: ProviderId,
+    pid: u32,
+    bridge: Option<&BridgeConfig>,
+) -> (WbResult<Box<dyn MemoryAccess>>, Vec<ProviderAttempt>) {
+    let mut reached = Vec::new();
+    let root = match (provider, bridge) {
+        (ProviderId::Process, _) => {
+            reached.push(AttemptStage::Open);
+            process::ProcessRoot::open(pid).map(|root| Box::new(root) as Box<dyn MemoryAccess>)
+        }
+        (ProviderId::ConfiguredBridge, Some(config)) => {
+            BridgeRoot::connect_staged(config.clone(), pid, &mut reached)
+                .map(|root| Box::new(root) as Box<dyn MemoryAccess>)
+        }
+        (ProviderId::ConfiguredBridge, None) => {
+            reached.push(AttemptStage::Configure);
             Err(TypedFailure::new(
                 BRIDGE_NOT_CONFIGURED,
                 "no memory bridge is configured",
                 "use the process provider",
-            )),
-        ),
+            ))
+        }
     };
-    let error = root.as_ref().err().cloned();
-    let outcome = match error.as_ref().map(|e| e.code.as_str()) {
-        None => AttemptOutcome::Succeeded,
-        Some("Unsupported") => AttemptOutcome::Unsupported,
-        Some(BRIDGE_NOT_CONFIGURED) => AttemptOutcome::NotConfigured,
-        Some(_) => AttemptOutcome::Failed,
-    };
-    let attempt = ProviderAttempt {
-        provider,
-        stage,
-        outcome,
-        error,
-    };
-    (root, attempt)
+    let last = reached.len().saturating_sub(1);
+    let attempts = reached
+        .into_iter()
+        .enumerate()
+        .map(|(i, stage)| {
+            let error = root.as_ref().err().filter(|_| i == last).cloned();
+            ProviderAttempt::new(provider, stage, error)
+        })
+        .collect();
+    (root, attempts)
 }

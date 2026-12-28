@@ -4,7 +4,7 @@
 //! and its response must repeat both. Bytes travel as hex. The bridge reads requests from
 //! stdin, answers on stdout, and should exit when stdin closes.
 
-use super::{MemoryAccess, ModuleInfo, Region, RootInfo};
+use super::{AttemptStage, MemoryAccess, ModuleInfo, Region, RootInfo};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -455,8 +455,20 @@ impl BridgeRoot {
     /// Starts the bridge and has it attach to the target. This never opens the target
     /// itself, whether or not the bridge works.
     pub fn connect(config: BridgeConfig, pid: u32) -> WbResult<Self> {
+        Self::connect_staged(config, pid, &mut Vec::new())
+    }
+
+    /// `connect`, adding each stage to `reached` as it begins.
+    pub(super) fn connect_staged(
+        config: BridgeConfig,
+        pid: u32,
+        reached: &mut Vec<AttemptStage>,
+    ) -> WbResult<Self> {
+        reached.push(AttemptStage::Configure);
         config.validate()?;
+        reached.push(AttemptStage::Open);
         let mut link = Link::start(&config)?;
+        reached.push(AttemptStage::Handshake);
         match link.request(&config, BridgeOp::Hello { pid })? {
             BridgeReply::Ready {
                 writable,
