@@ -14,6 +14,9 @@ use crate::value::{decode, encode};
 /// A decoded value, the bytes it came from, and where they live.
 pub type ValueRead = (DecodedValue, Vec<u8>, Option<Region>, Option<ModuleInfo>);
 
+/// The failure code when the bridge is asked for but none is set up.
+const BRIDGE_NOT_CONFIGURED: &str = "BridgeNotConfigured";
+
 /// Where a root's bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootInfo {
@@ -296,5 +299,41 @@ pub fn open_auto(pid: u32) -> WbResult<Box<dyn MemoryAccess>> {
     {
         return Ok(Box::new(root));
     }
-    Ok(Box::new(process::ProcessRoot::open(pid)?))
+    open_local(ProviderId::Process, pid).0
+}
+
+/// Opens the target through one provider and reports how that went. A provider that fails
+/// is never replaced by another one.
+pub fn open_local(
+    provider: ProviderId,
+    pid: u32,
+) -> (WbResult<Box<dyn MemoryAccess>>, ProviderAttempt) {
+    let (stage, root) = match provider {
+        ProviderId::Process => (
+            AttemptStage::Open,
+            process::ProcessRoot::open(pid).map(|root| Box::new(root) as Box<dyn MemoryAccess>),
+        ),
+        ProviderId::ConfiguredBridge => (
+            AttemptStage::Configure,
+            Err(TypedFailure::new(
+                BRIDGE_NOT_CONFIGURED,
+                "no memory bridge is configured",
+                "use the process provider",
+            )),
+        ),
+    };
+    let error = root.as_ref().err().cloned();
+    let outcome = match error.as_ref().map(|e| e.code.as_str()) {
+        None => AttemptOutcome::Succeeded,
+        Some("Unsupported") => AttemptOutcome::Unsupported,
+        Some(BRIDGE_NOT_CONFIGURED) => AttemptOutcome::NotConfigured,
+        Some(_) => AttemptOutcome::Failed,
+    };
+    let attempt = ProviderAttempt {
+        provider,
+        stage,
+        outcome,
+        error,
+    };
+    (root, attempt)
 }

@@ -349,6 +349,21 @@ fn only_a_successful_target_read_makes_a_provider_available() {
     }
 }
 
+#[test]
+fn an_unconfigured_bridge_fails_without_opening_the_process() {
+    use makingrest_access::{AttemptOutcome, AttemptStage, ProviderId, ProviderStatus, open_local};
+
+    // This process can be opened, so a fallback would succeed here.
+    let (root, attempt) = open_local(ProviderId::ConfiguredBridge, std::process::id());
+    let err = root.err().expect("no process fallback");
+    assert_eq!(err.code, "BridgeNotConfigured");
+    assert_eq!(attempt.provider, ProviderId::ConfiguredBridge);
+    assert_eq!(attempt.stage, AttemptStage::Configure);
+    assert_eq!(attempt.outcome, AttemptOutcome::NotConfigured);
+    assert_eq!(attempt.status(), ProviderStatus::NotConfigured);
+    assert_eq!(attempt.error, Some(err));
+}
+
 fn image(name: &str, base: u64, size: u64) -> ModuleInfo {
     ModuleInfo {
         name: name.into(),
@@ -756,6 +771,38 @@ mod windows {
     fn wrong_pid_is_process_not_found() {
         let err = ProcessRoot::open(0xFFF0_0000).unwrap_err();
         assert_eq!(err.code, "ProcessNotFound", "{err}");
+    }
+
+    #[test]
+    fn open_local_opens_the_process_and_reports_the_attempt() {
+        use makingrest_access::{
+            AttemptOutcome, AttemptStage, ProviderId, ProviderStatus, open_auto, open_local,
+        };
+
+        let fixture = start_fixture();
+        let pid = fixture.values["PID"] as u32;
+        let (root, attempt) = open_local(ProviderId::Process, pid);
+        let root = root.unwrap();
+        assert_eq!(root.info(), ProcessRoot::open(pid).unwrap().info());
+        let health = root.read_exact(fixture.values["DATA"] + 4, 4).unwrap();
+        assert_eq!(decode(ValueType::U32, &health).unwrap().value, 100);
+        assert_eq!(attempt.provider, ProviderId::Process);
+        assert_eq!(attempt.stage, AttemptStage::Open);
+        assert_eq!(attempt.outcome, AttemptOutcome::Succeeded);
+        assert_eq!(attempt.error, None);
+        // Opening is not a read, so it does not count as validated.
+        assert_eq!(attempt.status(), ProviderStatus::Unprobed);
+
+        // A failed open keeps the error callers of `open_auto` already see.
+        let missing = 0xFFF0_0000;
+        let (root, attempt) = open_local(ProviderId::Process, missing);
+        let err = root.err().unwrap();
+        assert_eq!(err, ProcessRoot::open(missing).unwrap_err());
+        assert_eq!(open_auto(missing).err().unwrap(), err);
+        assert_eq!(attempt.provider, ProviderId::Process);
+        assert_eq!(attempt.stage, AttemptStage::Open);
+        assert_eq!(attempt.outcome, AttemptOutcome::Failed);
+        assert_eq!(attempt.error, Some(err));
     }
 
     #[test]
