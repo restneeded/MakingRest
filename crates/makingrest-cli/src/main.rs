@@ -3946,6 +3946,8 @@ mod tests {
                 duckduckgo_lite: format!("{base}/lite/"),
                 brave: format!("{base}/brave"),
                 tavily: format!("{base}/tavily"),
+                stack_overflow: format!("{base}/stack"),
+                wikipedia: format!("{base}/wiki"),
             },
         );
         let search = || {

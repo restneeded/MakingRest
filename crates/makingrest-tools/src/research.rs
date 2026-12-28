@@ -1,9 +1,10 @@
 //! Research tools: `web_search` and `web_fetch`.
 //!
 //! `web_search` needs no key. It uses the best backend that is available: Tavily when a
-//! key is saved, then Brave Search when a key is saved, then DuckDuckGo's HTML pages. If a
-//! keyed backend fails, the next one is tried and the answer says so. `web_fetch` reads a
-//! page and returns its readable text, cut to a length the model asks for.
+//! key is saved, then Brave Search when a key is saved, then DuckDuckGo's HTML pages, then
+//! the open APIs of Stack Overflow and Wikipedia. If a backend fails, the next one is tried
+//! and the answer says so. `web_fetch` reads a page and returns its readable text, cut to a
+//! length the model asks for.
 
 use crate::failure::ToolFailure;
 use crate::html::{self, attribute, decode_entities, inline_text, percent_decode};
@@ -14,7 +15,13 @@ use std::io::Read;
 use std::time::Duration;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 MakingRest";
+/// Sent to the open APIs. Wikipedia's refuses programs that call themselves a browser.
+const API_USER_AGENT: &str = "web-search-tool/1.0";
+/// A saved Stack Exchange response filter: only the title, link and body of a question, and
+/// the body, score and accepted mark of its answers.
+const STACK_FILTER: &str = "!6VClTWCtynKljFM.W(OG)XM9e";
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Most bytes read from one page.
@@ -39,6 +46,8 @@ pub struct Endpoints {
     pub duckduckgo_lite: String,
     pub brave: String,
     pub tavily: String,
+    pub stack_overflow: String,
+    pub wikipedia: String,
 }
 
 impl Default for Endpoints {
@@ -48,6 +57,8 @@ impl Default for Endpoints {
             duckduckgo_lite: "https://lite.duckduckgo.com/lite/".into(),
             brave: "https://api.search.brave.com/res/v1/web/search".into(),
             tavily: "https://api.tavily.com/search".into(),
+            stack_overflow: "https://api.stackexchange.com/2.3/similar".into(),
+            wikipedia: "https://en.wikipedia.org/w/api.php".into(),
         }
     }
 }
@@ -354,26 +365,34 @@ fn search_duckduckgo(
         match agent(SEARCH_TIMEOUT)
             .post(endpoint)
             .send_form(&[("q", query), ("kl", "us-en")])
+            .map_err(describe)
+            .and_then(|response| Ok((response.status(), read_text(response)?)))
         {
-            Ok(response) => {
-                let page = read_text(response)?;
+            Ok((status, page)) => {
                 let hits = parse_duckduckgo(&page, link, snippet);
                 if !hits.is_empty() {
                     return Ok(hits);
                 }
-                problems.push(if blocked_page(&page) {
+                // The bot check comes with status 202, whatever its page says.
+                let problem = if status == 202 || blocked_page(&page) {
                     trouble = true;
-                    "DuckDuckGo asked for a bot check".to_string()
+                    "DuckDuckGo asked for a bot check"
+                } else if page.trim().is_empty() {
+                    trouble = true;
+                    "DuckDuckGo sent an empty page"
                 } else {
-                    "DuckDuckGo returned no results".to_string()
-                });
+                    "DuckDuckGo returned no results"
+                };
+                problems.push(problem.to_string());
             }
             Err(e) => {
                 trouble = true;
-                problems.push(describe(e).message().to_string());
+                problems.push(e.message().to_string());
             }
         }
     }
+    // Both pages usually fail the same way.
+    problems.dedup();
     let problems = problems.join("; ");
     Err(if trouble {
         ToolFailure::new(
@@ -389,6 +408,149 @@ fn search_duckduckgo(
             "search for other or fewer words, or ask the person to add a Brave or Tavily key in Settings, Keys",
         )
     })
+}
+
+/// Asks an open API that needs no key, and returns the list of results at `list`, a JSON
+/// pointer. An answer without that list is an error, not an empty result.
+fn open_api(
+    endpoint: &str,
+    params: &[(&str, &str)],
+    list: &str,
+) -> Result<Vec<Value>, ToolFailure> {
+    let mut request = agent(OPEN_SEARCH_TIMEOUT)
+        .get(endpoint)
+        .set("User-Agent", API_USER_AGENT);
+    for (name, value) in params {
+        request = request.query(name, value);
+    }
+    let response = request.call().map_err(describe)?;
+    let mut value: Value = serde_json::from_str(&read_text(response)?).map_err(bad_answer)?;
+    match value.pointer_mut(list).map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(ToolFailure::new(
+            "BadResponse",
+            "bad answer: it has no list of results",
+            "use another source",
+        )),
+    }
+}
+
+/// Questions like the query. The snippet is the best answer when there is one, because
+/// Stack Overflow's own pages turn `web_fetch` away.
+fn search_stack_overflow(
+    endpoint: &str,
+    query: &str,
+    count: usize,
+) -> Result<Vec<Hit>, ToolFailure> {
+    let items = open_api(
+        endpoint,
+        &[
+            ("site", "stackoverflow"),
+            ("order", "desc"),
+            ("sort", "relevance"),
+            ("filter", STACK_FILTER),
+            ("pagesize", &count.to_string()),
+            ("title", query),
+        ],
+        "/items",
+    )?;
+    let text = |post: &Value| inline_text(post["body"].as_str().unwrap_or(""));
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let answer = item["answers"].as_array().and_then(|answers| {
+                answers.iter().max_by_key(|a| {
+                    (
+                        a["is_accepted"].as_bool().unwrap_or(false),
+                        a["score"].as_i64().unwrap_or(0),
+                    )
+                })
+            });
+            Some(Hit {
+                title: inline_text(item["title"].as_str()?),
+                url: item["link"].as_str()?.to_string(),
+                snippet: match answer {
+                    Some(answer) => cut(&format!("Answer: {}", text(answer)), 400),
+                    None => cut(&text(item), 400),
+                },
+            })
+        })
+        .collect())
+}
+
+fn search_wikipedia(endpoint: &str, query: &str, count: usize) -> Result<Vec<Hit>, ToolFailure> {
+    let items = open_api(
+        endpoint,
+        &[
+            ("action", "query"),
+            ("list", "search"),
+            ("format", "json"),
+            ("srlimit", &count.to_string()),
+            ("srsearch", query),
+        ],
+        "/query/search",
+    )?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let title = item["title"].as_str()?;
+            Some(Hit {
+                title: title.to_string(),
+                url: format!(
+                    "https://en.wikipedia.org/wiki/{}",
+                    html::percent_encode(&title.replace(' ', "_"))
+                ),
+                snippet: cut(&inline_text(item["snippet"].as_str().unwrap_or("")), 400),
+            })
+        })
+        .collect())
+}
+
+/// Asks Stack Overflow and Wikipedia, and takes their results in turn, so that neither
+/// crowds the other out. Returns which of them had results. Problems go to `notes`.
+fn search_open_sources(
+    endpoints: &Endpoints,
+    query: &str,
+    count: usize,
+    notes: &mut Vec<String>,
+) -> Option<(&'static str, Vec<Hit>)> {
+    let mut hits_or_note = |name: &str, found: Result<Vec<Hit>, ToolFailure>| match found {
+        Ok(hits) => {
+            if hits.is_empty() {
+                notes.push(format!("{name} found nothing"));
+            }
+            hits
+        }
+        Err(e) => {
+            notes.push(format!("{name} failed ({})", e.message()));
+            Vec::new()
+        }
+    };
+    let stack = hits_or_note(
+        "Stack Overflow",
+        search_stack_overflow(&endpoints.stack_overflow, query, count),
+    );
+    let wiki = hits_or_note(
+        "Wikipedia",
+        search_wikipedia(&endpoints.wikipedia, query, count),
+    );
+    let backend = match (stack.is_empty(), wiki.is_empty()) {
+        (true, true) => return None,
+        (false, true) => "Stack Overflow",
+        (true, false) => "Wikipedia",
+        (false, false) => "Stack Overflow and Wikipedia",
+    };
+    let (mut stack, mut wiki) = (stack.into_iter(), wiki.into_iter());
+    let mut hits = Vec::new();
+    while hits.len() < count {
+        let before = hits.len();
+        hits.extend(stack.next());
+        hits.extend(wiki.next());
+        if hits.len() == before {
+            break;
+        }
+    }
+    Some((backend, hits))
 }
 
 /// Searches the web, with no key needed.
@@ -449,8 +611,13 @@ impl WebSearch {
                 Ok(hits) => ("DuckDuckGo", hits, None),
                 Err(e) => {
                     notes.push(format!("DuckDuckGo failed ({})", e.message()));
-                    let message = format!("web search failed: {}", notes.join("; "));
-                    return Err(e.with_message(message));
+                    match search_open_sources(&self.endpoints, query, count, &mut notes) {
+                        Some((backend, hits)) => (backend, hits, None),
+                        None => {
+                            let message = format!("web search failed: {}", notes.join("; "));
+                            return Err(e.with_message(message));
+                        }
+                    }
                 }
             },
         };
@@ -730,6 +897,8 @@ mod tests {
             duckduckgo_lite: format!("{}/lite/", server.base),
             brave: format!("{}/brave", server.base),
             tavily: format!("{}/tavily", server.base),
+            stack_overflow: format!("{}/stack", server.base),
+            wikipedia: format!("{}/wiki", server.base),
         }
     }
 
@@ -781,6 +950,144 @@ mod tests {
         assert!(!result.ok);
         assert!(result.content.contains("bot check"));
         assert!(result.content.contains("Brave or Tavily key"));
+    }
+
+    const CHALLENGE: &str = "<form id='challenge-form'><div class='anomaly-modal__title'>Unfortunately, bots use DuckDuckGo too.</div><a href='https://duckduckgo.com/'>DuckDuckGo</a></form>";
+    const STACK: &str = r#"{"items":[
+        {"title":"Is &lt;T&gt; ok?","link":"https://stackoverflow.com/questions/1/a","body":"<p>question one</p>","answers":[
+            {"is_accepted":true,"score":2,"body":"<p>Use <code>gather</code> &amp; wait.</p>"},
+            {"is_accepted":false,"score":90,"body":"<p>popular</p>"}]},
+        {"title":"Second","link":"https://stackoverflow.com/questions/2/b","body":"<p>question two</p>"},
+        {"title":"No link"}]}"#;
+    const WIKI: &str = r#"{"query":{"search":[{"title":"C++ (language)","snippet":"A <span class=\"searchmatch\">general</span> &quot;purpose&quot; one"}]}}"#;
+    const NO_STACK: &str = r#"{"items":[]}"#;
+    const NO_WIKI: &str = r#"{"query":{"search":[]}}"#;
+
+    #[test]
+    fn a_blocked_duckduckgo_falls_back_to_the_open_sources() {
+        for (what, status, page, note) in [
+            ("bot check", 202, CHALLENGE, "asked for a bot check"),
+            (
+                "bot check with 200",
+                200,
+                CHALLENGE,
+                "asked for a bot check",
+            ),
+            (
+                "unknown bot check",
+                202,
+                "<p>new</p>",
+                "asked for a bot check",
+            ),
+            ("refused", 403, "no", "refused the request"),
+            ("limited", 429, "no", "rate limiting"),
+            ("down", 503, "no", "answered 503"),
+            ("empty", 200, " \n", "sent an empty page"),
+            (
+                "cut short",
+                200,
+                "<a class=\"result__a\" href=",
+                "no results",
+            ),
+            ("no results", 200, "<html>none</html>", "no results"),
+        ] {
+            let server = serve(vec![
+                ("/html/", status, "text/html", page.into()),
+                ("/lite/", status, "text/html", page.into()),
+                ("/stack", 200, "application/json", STACK.into()),
+                ("/wiki", 200, "application/json", WIKI.into()),
+            ]);
+            let result = keyless(&server).call(&ctx(), &json!({"query": "a b"}));
+            let text = &result.content;
+            assert!(result.ok, "{what}: {text}");
+            assert!(
+                text.contains("from Stack Overflow and Wikipedia:"),
+                "{text}"
+            );
+            assert!(text.contains("(Note: DuckDuckGo failed ("), "{text}");
+            assert_eq!(text.matches(note).count(), 1, "{what}: {text}");
+            // The two take turns, and nothing of DuckDuckGo's page is a result.
+            for hit in [
+                "\n1. Is <T> ok?\n   https://stackoverflow.com/questions/1/a\n   Answer: Use gather & wait.\n",
+                "\n2. C++ (language)\n   https://en.wikipedia.org/wiki/C%2B%2B_%28language%29\n   A general \"purpose\" one\n",
+                "\n3. Second\n   https://stackoverflow.com/questions/2/b\n   question two\n",
+            ] {
+                assert!(text.contains(hit), "{hit} is not in {text}");
+            }
+            assert!(!text.contains("\n4. "), "{text}");
+            let seen = server.seen.lock().unwrap();
+            assert_eq!(seen.len(), 4, "each source is asked once: {seen:?}");
+            for request in &seen[2..] {
+                let request = request.to_ascii_lowercase();
+                assert!(
+                    request.contains(&format!("user-agent: {API_USER_AGENT}\r\n")),
+                    "{request}"
+                );
+                assert!(!request.contains("mozilla"), "{request}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_lite_page_is_asked_when_reading_the_html_page_fails() {
+        use std::io::{BufRead, BufReader, Write};
+        // Promises more than it sends, so reading the body fails.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let broken = format!("http://{}/html/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            // Takes in the form, so that closing does not reset the connection.
+            let _ = reader.fill_buf();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n<html>");
+        });
+        let lite = r#"<a class="result-link" href="https://l.example/">Lite hit</a>"#;
+        let server = serve(vec![("/lite/", 200, "text/html", lite.into())]);
+        let mut endpoints = local(&server);
+        endpoints.duckduckgo_html = broken;
+        let search = WebSearch::with_endpoints(ResearchKeys::default(), endpoints);
+        let result = search.call(&ctx(), &json!({"query": "x"}));
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("from DuckDuckGo:"));
+        assert!(result.content.contains("Lite hit"));
+    }
+
+    #[test]
+    fn one_open_source_is_enough_and_count_is_honored() {
+        for (stack, wiki, backend, note) in [
+            (STACK, NO_WIKI, "Stack Overflow", "Wikipedia found nothing"),
+            // An error that comes with status 200.
+            (
+                STACK,
+                r#"{"error":{"code":"x"}}"#,
+                "Stack Overflow",
+                "Wikipedia failed (bad answer",
+            ),
+            (NO_STACK, WIKI, "Wikipedia", "Stack Overflow found nothing"),
+            (
+                "<html>busy</html>",
+                WIKI,
+                "Wikipedia",
+                "Stack Overflow failed (bad answer",
+            ),
+        ] {
+            let server = serve(vec![
+                ("/stack", 200, "application/json", stack.into()),
+                ("/wiki", 200, "application/json", wiki.into()),
+                ("/", 202, "text/html", CHALLENGE.into()),
+            ]);
+            let result = keyless(&server).call(&ctx(), &json!({"query": "x", "count": 1}));
+            let text = &result.content;
+            assert!(result.ok, "{text}");
+            assert!(text.contains(&format!("from {backend}:")), "{text}");
+            assert!(text.contains(note), "{text}");
+            assert!(text.contains("\n1. ") && !text.contains("\n2. "), "{text}");
+            assert!(!text.contains("busy"), "{text}");
+        }
     }
 
     #[test]

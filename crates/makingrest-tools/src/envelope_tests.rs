@@ -640,12 +640,20 @@ fn a_failed_search_says_whether_trying_again_may_help() {
                 duckduckgo_lite: at(page),
                 brave: at("down"),
                 tavily: at("text"),
+                stack_overflow: at("down"),
+                wikipedia: at("text"),
             },
         );
         let result = search.call(&ctx, &json!({"query": "x"}));
         let value = check::error(&result, code, retryable);
         let message = value["message"].as_str().unwrap();
-        for service in ["Tavily", "Brave", "DuckDuckGo"] {
+        for service in [
+            "Tavily",
+            "Brave",
+            "DuckDuckGo",
+            "Stack Overflow",
+            "Wikipedia",
+        ] {
             assert!(message.contains(service), "{message}");
         }
     }
