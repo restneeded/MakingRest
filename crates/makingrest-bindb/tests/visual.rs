@@ -404,6 +404,133 @@ fn a_static_path_does_not_change_an_entity_role() {
     assert_eq!(location(&status, "health"), "+0x50");
 }
 
+fn with_path(binding: RoleBinding, path: &[u64]) -> RoleBinding {
+    RoleBinding {
+        path: path.to_vec(),
+        ..binding
+    }
+}
+
+#[test]
+fn a_component_path_locates_an_entity_role() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "f".repeat(64);
+    for (key, offset) in [("Health::value", 0x18), ("Shield::value", 0x18)] {
+        let value = json!({"offset": offset, "ty": "f32"});
+        record(&mut db, &binary, "field", key, value);
+    }
+    let health = |path: &[u64]| with_path(sourced("health", "field", "Health::value", "f32"), path);
+    let armor = |path: &[u64]| with_path(sourced("armor", "field", "Shield::value", "f32"), path);
+
+    let status = bind(&mut db, &binary, vec![health(&[0x30, 0x18])]).unwrap();
+    assert_eq!(status, db.visual_status(&binary, Feature::Overlay).unwrap());
+    let offsets = vec![0x30, 0x18];
+    assert_eq!(
+        status.roles[0].location,
+        Location::ComponentPath { offsets }
+    );
+    assert_eq!(location(&status, "health"), "+0x30 -> +0x18");
+    assert_eq!(
+        json!(status.roles[0].location),
+        json!({"form": "component_path", "offsets": [0x30, 0x18]})
+    );
+
+    // The same path is one place whatever the class; another component is another place.
+    let error = bind(&mut db, &binary, vec![armor(&[0x30, 0x18])]).unwrap_err();
+    assert!(error.contains("same place as health"), "{error}");
+    let status = bind(&mut db, &binary, vec![armor(&[0x38, 0x18])]).unwrap();
+    assert_eq!(location(&status, "armor"), "+0x38 -> +0x18");
+
+    // A path of one offset is the same place as the plain field.
+    let plain = sourced("armor", "field", "Health::value", "f32");
+    let error = bind(&mut db, &binary, vec![health(&[0x18]), plain]).unwrap_err();
+    assert!(error.contains("same place as health"), "{error}");
+
+    // Without a path it is a field of the entity, as before.
+    let status = bind(&mut db, &binary, vec![health(&[])]).unwrap();
+    assert_eq!(status.roles[0].location, Location::Offset { offset: 0x18 });
+
+    // The longest path with the largest offset.
+    let mut longest = vec![0x10_0000; 15];
+    longest.push(0x18);
+    let status = bind(&mut db, &binary, vec![health(&longest)]).unwrap();
+    assert!(status.invalid.is_empty(), "{status:?}");
+
+    // The path does not follow a field that moves.
+    let value = json!({"offset": 0x20, "ty": "f32"});
+    record(&mut db, &binary, "field", "Health::value", value);
+    let status = db.visual_status(&binary, Feature::Overlay).unwrap();
+    assert_eq!(invalid(&status), ["health"]);
+}
+
+#[test]
+fn a_path_is_stored_only_when_there_is_one() {
+    let old = json!({"role": "health", "source": {"kind": "field", "key": "Entity::health"}, "ty": "f32", "evidence": ["read"]});
+    let binding = role(old.clone());
+    assert!(binding.path.is_empty());
+    assert_eq!(json!(binding), old);
+
+    let binding = with_path(binding, &[0x30, 0x50]);
+    let stored = json!(binding);
+    assert_eq!(stored["path"], json!([0x30, 0x50]));
+    assert_eq!(role(stored), binding);
+}
+
+#[test]
+fn a_path_that_does_not_lead_to_the_field_is_refused() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "f".repeat(64);
+    discover(&mut db, &binary);
+    let before = db.export_jsonl().unwrap();
+    let health =
+        |path: &[u64]| with_path(sourced("health", "field", "Entity::health", "f32"), path);
+    let matrix = sourced("view_matrix", "binding", "Camera::matrix", "f32[16]");
+    let absent = role(json!({"role": "armor", "absent": true}));
+    let stride = role(json!({"role": "list_stride", "stride": 8}));
+    let list = || sourced("entity_list", "binding", "World::entities", "ptr");
+    for (bad, part) in [
+        (
+            health(&[0x30, 0x18]),
+            "its path ends at +0x18, but the field is at +0x50",
+        ),
+        (health(&[0x50; 17]), "it needs a path of 1 to 16 offsets"),
+        (
+            health(&[0x10_0001, 0x50]),
+            "path offset 1048577 is not from 0 to",
+        ),
+        (health(&[u64::MAX, 0x50]), "is not from 0 to"),
+        (with_path(matrix, &[0x30, 0x18]), "it takes no path"),
+        (
+            with_path(absent, &[0x30, 0x18]),
+            "it is absent, so it takes no path",
+        ),
+        (with_path(stride, &[0x8]), "it takes no path"),
+    ] {
+        let error = bind(&mut db, &binary, vec![list(), bad]).unwrap_err();
+        assert!(error.starts_with("batch entry 1: "), "{error}");
+        assert!(error.contains(part), "{part}: {error}");
+        assert_eq!(db.export_jsonl().unwrap(), before, "{part}");
+    }
+}
+
+#[test]
+fn an_update_keeps_a_path_only_when_the_signature_has_its_last_offset() {
+    for (mask, kept) in [("ffffffffffffff", true), ("ffffff00000000", false)] {
+        let mut db = BinaryDb::open_in_memory().unwrap();
+        let (old, new) = ("5".repeat(64), "6".repeat(64));
+        sign(&mut db, &old, "health", "48", mask);
+        let health = with_path(signed("health", "health", "f32"), &[0x30, 0x100]);
+        let status = bind(&mut db, &old, vec![health]).unwrap();
+        assert_eq!(location(&status, "health"), "+0x30 -> +0x100");
+        let scan = |_: &[u8], _: &[u8]| vec![0x3000];
+        makingrest_bindb::carry_missing_signatures(db.conn_mut(), &old, &new, scan, &source())
+            .unwrap();
+        let status = db.visual_status(&new, Feature::Overlay).unwrap();
+        assert_eq!(names(&status).contains(&"health"), kept, "{mask}");
+        assert!(status.invalid.is_empty(), "{status:?}");
+    }
+}
+
 #[test]
 fn a_role_follows_its_fact_and_is_invalid_when_the_fact_is() {
     let mut db = BinaryDb::open_in_memory().unwrap();

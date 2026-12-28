@@ -28,6 +28,10 @@ pub struct VisualBindArgs {
     /// binding of a known field, or a signature. A signature also needs `operand`, the byte
     /// where its instruction has the displacement (`"operand_size": 1` for a short one), and
     /// for a place in a module `next`, the byte where the next instruction starts.
+    /// A field in a component of the entity also takes `path`, the 1 to 16 offsets from B02's
+    /// owner chain that lead from the entity to it, with the field's own offset last:
+    /// `"path": [48, 24]` reads the pointer at +0x30 of the entity, and the field is at +0x18
+    /// of what it points to.
     /// `ty` can be left out when the fact has a type of the role. For entity_list and
     /// skeleton_root it is `ptr`, or `inline` when the array itself is there.
     /// list_stride takes `stride`, and bone_links takes `links` such as `[[0, 1], [1, 2]]`.
@@ -61,6 +65,7 @@ struct Request {
     operand: Option<u64>,
     operand_size: Option<u64>,
     next: Option<u64>,
+    path: Option<Vec<u64>>,
     min: Option<f64>,
     max: Option<f64>,
     stride: Option<u64>,
@@ -121,6 +126,13 @@ fn check(request: Request) -> WbResult<(RoleBinding, bool)> {
             ));
         }
     };
+    // A binding with no offsets is one without a path, so this would be lost.
+    if request.path.as_ref().is_some_and(Vec::is_empty) {
+        return Err(TypedFailure::invalid_argument(
+            format!("{}: path is empty", request.role),
+            "leave path out for a field of the entity itself",
+        ));
+    }
     let confirm = request.confirm || evidence.len() >= 2;
     let binding = RoleBinding {
         role: request.role,
@@ -129,6 +141,7 @@ fn check(request: Request) -> WbResult<(RoleBinding, bool)> {
         operand: request.operand,
         operand_size: request.operand_size,
         next: request.next,
+        path: request.path.unwrap_or_default(),
         min: request.min,
         max: request.max,
         stride: request.stride,

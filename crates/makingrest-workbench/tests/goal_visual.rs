@@ -204,6 +204,51 @@ fn a_refused_or_failed_batch_changes_nothing() {
 }
 
 #[test]
+fn a_path_leads_through_a_component_to_a_field() {
+    let env = Env::new();
+    let health = |path: Value| {
+        let mut batch = recipe();
+        batch[5]["path"] = path;
+        batch
+    };
+    let bad = "InvalidArgument";
+    env.refuses(
+        &health(json!([])),
+        bad,
+        "batch entry 5: health: path is empty",
+    );
+    env.refuses(
+        &health(json!([0x30, 0x18])),
+        bad,
+        "batch entry 5: health: its path ends at +0x18, but the field is at +0x50",
+    );
+    env.refuses(&health(json!([-1, 0x50])), bad, "");
+    let mut global = recipe();
+    global[0]["path"] = json!([0x30, 0x18]);
+    env.refuses(&global, bad, "batch entry 0: view_matrix: it takes no path");
+
+    let batch = health(json!([0x30, 0x50])).to_string();
+    let bound = env.ok(&["goal", "visual-bind", "--batch", &batch]);
+    assert_eq!(bound["visual"]["status"], "READY", "{bound}");
+    assert_eq!(bound["facts"][5]["value"]["path"], json!([0x30, 0x50]));
+    assert_eq!(bound["facts"][4]["value"].get("path"), None);
+    let status = env.ok(&["goal", "visual-status"]);
+    let of = |name: &str| {
+        let roles = status["roles"].as_array().unwrap();
+        roles.iter().find(|r| r["role"] == name).unwrap()
+    };
+    assert_eq!(of("health")["at"], "+0x30 -> +0x50");
+    assert_eq!(
+        of("health")["location"],
+        json!({"form": "component_path", "offsets": [0x30, 0x50]})
+    );
+    assert_eq!(
+        of("world_position")["location"],
+        json!({"form": "offset", "offset": 0x30})
+    );
+}
+
+#[test]
 fn visibility_is_bound_and_reported_apart_from_other_roles() {
     let env = Env::new();
     let feature = |name: &str| env.ok(&["goal", "visual-status", "--feature", name]);

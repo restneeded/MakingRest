@@ -19,6 +19,7 @@ const KIND: &str = "binding";
 const PREFIX: &str = "visual::";
 /// No field is this far into an entity, and no list entry is this large.
 const MAX_OFFSET: u64 = 0x10_0000;
+const MAX_PATH: usize = 16;
 const MAX_LINKS: usize = 512;
 const MAX_BONE: u32 = 4095;
 /// Older visibility than this says nothing about what can be seen now.
@@ -175,6 +176,10 @@ pub struct RoleBinding {
     /// counts from there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,
+    /// The offsets from an entity through its components to the field, whose own offset is the
+    /// last one. Empty when the field is in the entity itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +214,11 @@ pub enum Location {
     Offset {
         offset: u64,
     },
+    /// Every offset but the last is of a pointer to the next component, the first one in the
+    /// entity. The last is of the field.
+    ComponentPath {
+        offsets: Vec<u64>,
+    },
     /// The address is `next` plus the i32 at `operand`.
     AddressOperand {
         operand: AddressRef,
@@ -242,6 +252,10 @@ impl fmt::Display for Location {
                     .try_for_each(|o| write!(f, " -> +0x{o:x}"))
             }
             Location::Offset { offset } => write!(f, "+0x{offset:x}"),
+            Location::ComponentPath { offsets } => {
+                let offsets: Vec<String> = offsets.iter().map(|o| format!("+0x{o:x}")).collect();
+                f.write_str(&offsets.join(" -> "))
+            }
             Location::AddressOperand { operand, next } => write!(f, "{next} + i32[{operand}]"),
             Location::OffsetOperand { operand, size } => write!(f, "+i{}[{operand}]", size * 8),
             Location::Stride { stride } => write!(f, "0x{stride:x}"),
@@ -635,14 +649,23 @@ fn check(
                         "it needs max_age_ms from 1 to {MAX_AGE_MS}, after which the visibility is unknown"
                     ));
                 }
-                let location = locate(role, binding, fact)?;
+                let mut location = locate(role, binding, fact)?;
+                if !binding.path.is_empty() {
+                    location = component_path(&binding.path, &location)?;
+                }
                 if role.name != "local_player" {
                     // The local player can be the first entry of the list. An offset is only
-                    // the same place within one class.
-                    let class = match (&location, fact.key.rsplit_once("::")) {
-                        (Location::Offset { .. }, Some((class, _))) => class,
-                        (Location::Offset { .. }, None) => fact.key.as_str(),
-                        _ => "",
+                    // the same place within one class, also as a path of one offset. A longer
+                    // path starts at the entity, whatever the class of its field.
+                    let in_class = match &location {
+                        Location::Offset { .. } => true,
+                        Location::ComponentPath { offsets } => offsets.len() == 1,
+                        _ => false,
+                    };
+                    let class = match fact.key.rsplit_once("::") {
+                        _ if !in_class => "",
+                        Some((class, _)) => class,
+                        None => fact.key.as_str(),
                     };
                     place = Some(format!("{class} {location}"));
                 }
@@ -672,6 +695,11 @@ fn only_its_own_settings(role: &Role, binding: &RoleBinding) -> Result<(), Strin
         ("operand", binding.operand.is_some(), located),
         ("operand_size", binding.operand_size.is_some(), located),
         ("next", binding.next.is_some(), located),
+        (
+            "path",
+            !binding.path.is_empty(),
+            role.shape == Shape::Entity && !binding.absent,
+        ),
         ("min", binding.min.is_some(), ranged),
         ("max", binding.max.is_some(), ranged),
         (
@@ -994,6 +1022,30 @@ fn entity_offset(offset: i128) -> Result<u64, String> {
         .ok()
         .filter(|offset| *offset <= MAX_OFFSET)
         .ok_or_else(|| format!("offset {offset} is not from 0 to {MAX_OFFSET}"))
+}
+
+/// The path to a field that `field` locates in its own component.
+fn component_path(path: &[u64], field: &Location) -> Result<Location, String> {
+    if path.len() > MAX_PATH {
+        return Err(format!("it needs a path of 1 to {MAX_PATH} offsets"));
+    }
+    for offset in path {
+        entity_offset(*offset as i128).map_err(|why| format!("path {why}"))?;
+    }
+    let Location::Offset { offset } = field else {
+        return Err(format!(
+            "its path cannot be checked, because the offset of the field is not known: {field}"
+        ));
+    };
+    match path.last() {
+        Some(last) if last == offset => Ok(Location::ComponentPath {
+            offsets: path.to_vec(),
+        }),
+        last => Err(format!(
+            "its path ends at +0x{:x}, but the field is at +0x{offset:x}",
+            last.copied().unwrap_or_default()
+        )),
+    }
 }
 
 /// Stores every role in one transaction, or none when one is not valid together with the
