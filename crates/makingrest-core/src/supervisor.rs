@@ -629,6 +629,11 @@ struct RunState {
     /// The last few messages the person sent, so a compaction or fresh start keeps what
     /// they asked for.
     person_messages: Vec<String>,
+    /// The visual stages the person's messages brought in, beyond what the goal calls for.
+    /// See `delegate::visual_stages_of`. Kept here so a resume has them though the messages
+    /// are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visual_follow_up: Option<bool>,
     /// The planner's plan, when the run has an executor.
     plan: Vec<PlanStep>,
     /// Each piece of work handed to the executor, oldest first.
@@ -726,17 +731,25 @@ struct RunState {
     game_brief_key: Option<String>,
 }
 
-/// Whether `new` has a step still to do that `old` did not have. Marking, reordering, or
-/// dropping steps is not a new plan.
-fn brings_new_work(old: &[PlanStep], new: &[PlanStep]) -> bool {
-    new.iter().filter(|step| !step.settled()).any(|step| {
-        !old.iter().any(|o| {
-            o.title == step.title
-                && o.detail == step.detail
-                && o.checks == step.checks
-                && o.owns == step.owns
-                && o.actions == step.actions
-        })
+impl RunState {
+    /// Keys the failed visual probes, and an executor's seed of them, to the current target,
+    /// so guesses rejected for one binary never refuse probes of another. See
+    /// `VisualGuard::bind_target`.
+    fn bind_visual_target(&mut self) {
+        let target = self.target_hash.as_deref();
+        self.stuck.visual.bind_target(target);
+        if let Some(seed) = &mut self.visual_seed {
+            seed.bind_target(target);
+        }
+    }
+}
+
+/// The steps still to do in `new` that `old` did not have. Marking, reordering, or dropping
+/// steps adds none.
+fn added_steps<'a>(old: &'a [PlanStep], new: &'a [PlanStep]) -> impl Iterator<Item = &'a PlanStep> {
+    new.iter().filter(|step| !step.settled()).filter(|step| {
+        !old.iter()
+            .any(|o| o.title == step.title && o.detail == step.detail && o.actions == step.actions)
     })
 }
 
@@ -953,6 +966,14 @@ fn guarded_section() -> String {
     format!("\n\n{}", delegate::guarded_executor_prompt())
 }
 
+/// What the system prompt has after its stable text, and before the guarded section, when
+/// the work calls for `stages`.
+fn stages_section(reader: delegate::StagesFor, stages: Option<bool>) -> String {
+    stages.map_or_else(String::new, |visibility| {
+        format!("\n\n{}", delegate::visual_stages_prompt(reader, visibility))
+    })
+}
+
 /// Added to the report of an executor run the person stopped on its own.
 const PERSON_STOPPED: &str = "\n\nThe person stopped this executor run while it worked; the rest of the run goes on. What it changed before it stopped is kept. Do not hand the same task out again as it was: look at what it did, then go on another way, give the work a different shape, or leave it out.";
 
@@ -988,7 +1009,7 @@ const PLANNER_KEEPS: &[&str] = &[
 const PLANNER_SHELL: &str = "Run a command that only reads, to look at the project and check executors' work: Get-Content, Select-String, git status, git diff, git log, and the like. A command that writes, builds, installs, or runs the project is refused: hand that work to an executor.";
 
 /// The workbench tool as the planner is offered it.
-const PLANNER_WORKBENCH: &str = "Read workbench targets, local binaries, memory, and saved knowledge without changing the target or the project. Read-only commands are target probe, session show, db brief/find/explain/stats/stale, static inspect/disasm/xrefs/decompile/sig find, dump show, mem read/regions/modules/ptr/struct/scan/diff, mode show, and payload path/verify/verify-all/list/pins. `--root driver` is refused, since it starts the driver service. Delegate session init, signature creation, builds, launches, memory writes, and every other change to an executor.";
+const PLANNER_WORKBENCH: &str = "Read workbench targets, local binaries, memory, and saved knowledge without changing the target or the project. Read-only commands are target probe, session show, db brief/find/explain/stats/stale, static inspect/disasm/xrefs/decompile/sig find, dump show, mem read/regions/modules/ptr/struct/scan/diff, mode show, payload path/verify/verify-all/list/pins, and `goal visual-status --binary <id> --feature overlay|chams|aim`, which says whether the binary's visual recipe is READY or which roles are missing or invalid. `--root driver` is refused, since it starts the driver service. Delegate session init, signature creation, builds, launches, memory writes, and every other change to an executor.";
 
 fn planner_tool_kept(name: &str) -> bool {
     PLANNER_KEEPS.contains(&name) || name == "workbench" || name.starts_with("re_")
@@ -1032,7 +1053,33 @@ fn planner_workbench_read_only(args: &Value) -> bool {
                 "path" | "verify" | "verify-all" | "list" | "pins",
                 ..
             ]
-    )
+    ) || matches!(command.as_slice(), ["goal", "visual-status", rest @ ..] if visual_status_args(rest))
+}
+
+/// Whether `rest` is what `goal visual-status` takes: `--binary <id>` and
+/// `--feature overlay|chams|aim`, each at most once. Only reads the recipe's status.
+fn visual_status_args(rest: &[&str]) -> bool {
+    let mut seen = Vec::new();
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        let (flag, value) = match word.split_once('=') {
+            Some((flag, value)) => (flag, Some(value).filter(|v| !v.is_empty())),
+            None => (*word, words.next().copied()),
+        };
+        let Some(value) = value.filter(|v| !v.starts_with("--")) else {
+            return false;
+        };
+        let fits = match flag {
+            "--binary" => !value.trim().is_empty(),
+            "--feature" => matches!(value, "overlay" | "chams" | "aim"),
+            _ => false,
+        };
+        if !fits || seen.contains(&flag) {
+            return false;
+        }
+        seen.push(flag);
+    }
+    true
 }
 
 /// Refused hands-on calls since the planner's last handoff before it is reminded, in
@@ -2228,6 +2275,8 @@ struct Supervisor<'a> {
     card: Card,
     /// The system prompt without the card, so the card can be rebuilt after a reset.
     base_prompt: String,
+    /// Who the visual stages are worded for, None for an executor, which is never told them.
+    stages_for: Option<delegate::StagesFor>,
 }
 
 /// Starts a new supervised run. Writes the run and its tasks to the task store, logs the
@@ -2734,14 +2783,20 @@ impl<'a> Supervisor<'a> {
             stable_prompt,
         );
         let mut base_prompt = stable.text.to_string();
-        // A goal that draws on the game's view has its planner stage the work. It depends on
-        // the goal, so it stays out of the stable text, and comes before the guarded
+        // A goal that draws on the game's view has its planner stage the work, or the model
+        // itself when it works alone. It depends on the goal and on what the person has
+        // asked for since, so it stays out of the stable text, and comes before the guarded
         // section so that one can still be taken off the end.
-        if planner && delegate::visual_goal(&contract.goal) {
-            base_prompt.push_str("\n\n");
-            base_prompt.push_str(&delegate::visual_stages_prompt(delegate::visibility_goal(
-                &contract.goal,
-            )));
+        let stages_for = if planner {
+            Some(delegate::StagesFor::Planner)
+        } else if settings.executor_of.is_none() && !asks_planner {
+            Some(delegate::StagesFor::Alone)
+        } else {
+            None
+        };
+        if let Some(reader) = stages_for {
+            let stages = delegate::visual_stages_of(&contract.goal).max(state.visual_follow_up);
+            base_prompt.push_str(&stages_section(reader, stages));
         }
         // Last, so a change of executor during the run can add it or take it off again.
         if services
@@ -2784,6 +2839,9 @@ impl<'a> Supervisor<'a> {
                 state.target_hash = Some(target.target_hash);
             }
         }
+        // Also on a resume whose game changed, and for an executor whose target is not its
+        // planner's.
+        state.bind_visual_target();
         // The card goes in the system message once, so it is byte identical on every
         // request of the run. A card that cannot be built is left out rather than
         // stopping the run.
@@ -2862,6 +2920,7 @@ impl<'a> Supervisor<'a> {
             platform,
             card,
             base_prompt,
+            stages_for,
             contract,
             settings,
             state,
@@ -3031,6 +3090,7 @@ impl<'a> Supervisor<'a> {
             apply_feedback(&mut self.state.feedback, &helped, true, true);
             self.memory_events(events)?;
         }
+        self.stage_follow_up();
         self.answering_person = true;
         // The goal has moved, so the audit's patience starts over.
         self.state.audit_rejections = 0;
@@ -3267,6 +3327,41 @@ impl<'a> Supervisor<'a> {
             .push(delegate::guarded_change_note(guarded));
     }
 
+    /// Adds the visual stages once the goal and the person's messages together call for more
+    /// of them than the run has. A message never takes stages away. As in
+    /// `brief_for_executor`, the note is what the model goes by until the conversation is
+    /// compacted, and what it was told so far stays as it was.
+    fn stage_follow_up(&mut self) {
+        let Some(reader) = self.stages_for else {
+            return;
+        };
+        let had = delegate::visual_stages_of(&self.contract.goal).max(self.state.visual_follow_up);
+        let asked = format!(
+            "{}\n{}",
+            self.contract.goal,
+            self.state.person_messages.join("\n")
+        );
+        let stages = delegate::visual_stages_of(&asked).max(had);
+        let Some(visibility) = stages.filter(|_| stages > had) else {
+            return;
+        };
+        let guarded = guarded_section();
+        let (base, tail) = match self.base_prompt.strip_suffix(&guarded) {
+            Some(base) => (base, guarded.as_str()),
+            None => (self.base_prompt.as_str(), ""),
+        };
+        let base = base
+            .strip_suffix(&stages_section(reader, had))
+            .unwrap_or(base);
+        self.base_prompt = format!("{base}{}{tail}", stages_section(reader, stages));
+        self.system = Message::system(self.prompt_with_card(&self.card));
+        self.state.visual_follow_up = stages;
+        self.pending_notes.push(delegate::visual_follow_up_note(
+            &delegate::visual_stages_prompt(reader, visibility),
+            had.is_some(),
+        ));
+    }
+
     /// The system prompt with `card` after it.
     fn prompt_with_card(&self, card: &Card) -> String {
         let mut prompt = self.base_prompt.clone();
@@ -3491,6 +3586,7 @@ impl<'a> Supervisor<'a> {
                 self.state.target_hash = Some(target.hash);
             }
         }
+        self.state.bind_visual_target();
         self.refresh_profile()?;
         Ok(())
     }
@@ -4649,8 +4745,11 @@ impl<'a> Supervisor<'a> {
                 } else {
                     " Carry out a phase by handing it out with its own `owns`, `detail`, `actions`, and checks."
                 });
-                if brings_new_work(&self.state.plan, &plan) {
-                    self.state.stuck.visual.replanned();
+                if delegate::visual_goal(&self.contract.goal) {
+                    for added in added_steps(&self.state.plan, &plan) {
+                        let body = format!("{}\n{}", added.detail, added.actions.join("\n"));
+                        self.state.stuck.visual.replanned(&added.title, &body);
+                    }
                 }
                 self.state.plan = plan;
                 self.state.plan_brief = brief.chars().take(PLAN_BRIEF_CHARS).collect();
@@ -5197,6 +5296,10 @@ impl<'a> Supervisor<'a> {
             .len()
             .saturating_sub(PERSON_MESSAGES_KEPT);
         self.state.person_messages.drain(..extra);
+        // What the person told the executor is part of what they want from the whole run.
+        if !child_state.person_messages.is_empty() {
+            self.stage_follow_up();
+        }
         let declined = delegate::declined(label, report.outcome.detail());
         self.note_declined(number, declined);
         self.finish_delegation(number, label, report.steps, child_state.tokens)?;
@@ -6985,11 +7088,20 @@ impl<'a> Supervisor<'a> {
             .filter(|job| job.started_ms < changed_at)
             .flat_map(|job| job.executors.iter().map(|e| e.number))
             .collect();
-        self.log.scan_from(0, &mut |event| {
+        self.log.scan_from(0, &mut |mut event| {
             let from = event.data["executor"].as_u64();
             if event.kind != EventKind::Executor
                 || !from.is_some_and(|n| stale.contains(&(n as u32)))
             {
+                // A recording of another machine than the one the overlay is drawn on
+                // is no timed tracking evidence, whatever its log line says.
+                if event.kind == EventKind::ToolResult {
+                    crate::desktop::drop_off_machine_timing(&mut event.data);
+                } else if event.kind == EventKind::Executor
+                    && event.data["kind"] == json!(EventKind::ToolResult)
+                {
+                    crate::desktop::drop_off_machine_timing(&mut event.data["data"]);
+                }
                 catalog.note(event);
             }
             true
@@ -7097,7 +7209,7 @@ impl<'a> Supervisor<'a> {
         ));
         if self.model.capabilities().images
             && !self.text_only
-            && requirements.iter().any(|r| r.proof == Proof::Screenshot)
+            && requirements.iter().any(|r| r.proof.shown_in_pictures())
         {
             for (label, file) in catalog.pictures(AUDIT_PICTURES) {
                 if let Ok(bytes) = std::fs::read(&file) {
@@ -10859,6 +10971,8 @@ mod tests {
         launcher: bool,
         asks_planner: bool,
         desktop: Option<DesktopSession>,
+        /// The state it starts from, as a resume or an executor's seed gives it.
+        state: RunState,
     }
 
     impl Setup {
@@ -10872,6 +10986,7 @@ mod tests {
                 launcher: false,
                 asks_planner: false,
                 desktop: None,
+                state: RunState::default(),
             }
         }
 
@@ -10921,7 +11036,7 @@ mod tests {
                 "run-1",
                 GoalContract::new(self.goal, 5, 60),
                 self.settings,
-                RunState::default(),
+                self.state,
             ))
         }
 
@@ -11207,7 +11322,7 @@ mod tests {
     }
 
     #[test]
-    fn a_visual_goal_stages_only_the_planners_prompt() {
+    fn a_visual_goal_stages_the_planner_or_a_model_alone_but_no_executor() {
         let mut h = Harness::new();
         let dir = h.dir.path().to_path_buf();
         let visual = "Draw entity boxes and a skeleton display over every enemy";
@@ -11220,7 +11335,7 @@ mod tests {
             setup.guarded = guarded;
             setup.prompt(&mut h).0
         };
-        let stages = delegate::visual_stages_prompt(false);
+        let stages = delegate::visual_stages_prompt(delegate::StagesFor::Planner, false);
         // A planner's prompt gains exactly the stages, before the guarded section.
         let plain = prompt("say hello", true, false, false);
         assert!(!plain.contains(delegate::VISUAL_STAGES_HEADING));
@@ -11244,14 +11359,17 @@ mod tests {
             prompt("say hello", true, false, true),
             format!("{plain}\n\n{}", delegate::guarded_executor_prompt())
         );
-        // An executor, or a run without a planner, is told nothing of it.
-        for asks_planner in [true, false] {
-            for guarded in [true, false] {
-                let executor = prompt(visual, false, asks_planner, guarded);
-                assert_eq!(executor, prompt("say hello", false, asks_planner, guarded));
-                assert!(!executor.contains(delegate::VISUAL_STAGES_HEADING));
-                assert!(!executor.contains("RENDER_HOST_FAILED"));
-            }
+        // An executor is told nothing of it. A model that works alone does the stages itself.
+        let alone = delegate::visual_stages_prompt(delegate::StagesFor::Alone, false);
+        for guarded in [true, false] {
+            let executor = prompt(visual, false, true, guarded);
+            assert_eq!(executor, prompt("say hello", false, true, guarded));
+            assert!(!executor.contains(delegate::VISUAL_STAGES_HEADING));
+            assert!(!executor.contains("RENDER_HOST_FAILED"));
+            assert_eq!(
+                prompt(visual, false, false, guarded),
+                format!("{}\n\n{alone}", prompt("say hello", false, false, guarded))
+            );
         }
     }
 
@@ -11264,7 +11382,10 @@ mod tests {
         setup.goal = "Show off-screen indicators for enemies".into();
         setup.with(&mut h, |sup| {
             let plain = sup.system.text();
-            assert!(plain.ends_with(&delegate::visual_stages_prompt(false)));
+            assert!(plain.ends_with(&delegate::visual_stages_prompt(
+                delegate::StagesFor::Planner,
+                false
+            )));
             sup.brief_for_executor(true);
             assert_eq!(sup.system.text(), format!("{plain}{}", guarded_section()));
             sup.brief_for_executor(false);
@@ -11285,7 +11406,8 @@ mod tests {
             "Hide players that are occluded",
             "Stop it locking through walls",
         ];
-        let stages = delegate::visual_stages_prompt(true);
+        let stages = delegate::visual_stages_prompt(delegate::StagesFor::Planner, true);
+        let alone = delegate::visual_stages_prompt(delegate::StagesFor::Alone, true);
         let guarded = delegate::guarded_executor_prompt();
         // No screen, a screen with control, and a screen without.
         let screens: [Option<fn(&mut DesktopSettings)>; 3] =
@@ -11312,9 +11434,11 @@ mod tests {
                     assert!(!plain.contains("VISIBILITY_VALIDATION"));
                     for goal in goals {
                         let text = prompt(goal);
-                        if !planner {
-                            // An executor, or a run without a planner, is told nothing of it.
+                        if asks_planner {
+                            // An executor is told nothing of it.
                             assert_eq!(text, plain, "{goal}");
+                        } else if !planner {
+                            assert_eq!(text, format!("{plain}\n\n{alone}"), "{goal}");
                         } else if is_guarded {
                             let unguarded = plain
                                 .strip_suffix(&format!("\n\n{guarded}"))
@@ -11346,10 +11470,10 @@ mod tests {
             setup.guarded = guarded;
             setup.prompt(&mut h).0
         };
-        let rob_run = "This is a previous cheat for rob run that needs to be fixed, im having esp issues not attaching to players";
+        let bare_esp = "This is a previous cheat for my game that needs to be fixed, im having esp issues not attaching to players";
         let plain = prompt("say hello", true, false);
-        let stages = delegate::visual_stages_prompt(false);
-        let text = prompt(rob_run, true, false);
+        let stages = delegate::visual_stages_prompt(delegate::StagesFor::Planner, false);
+        let text = prompt(bare_esp, true, false);
         assert_eq!(text, format!("{plain}\n\n{stages}"));
         for part in [
             "DATA_SOURCE_UNAVAILABLE",
@@ -11362,7 +11486,7 @@ mod tests {
         assert!(!text.contains("VISIBILITY_VALIDATION"));
         // The guarded section still comes last.
         assert_eq!(
-            prompt(rob_run, true, true),
+            prompt(bare_esp, true, true),
             format!(
                 "{plain}\n\n{stages}\n\n{}",
                 delegate::guarded_executor_prompt()
@@ -11372,7 +11496,10 @@ mod tests {
         for goal in ["Fix the ESP boxes and chams", "fix the esp and aim"] {
             assert_eq!(
                 prompt(goal, true, false),
-                format!("{plain}\n\n{}", delegate::visual_stages_prompt(true)),
+                format!(
+                    "{plain}\n\n{}",
+                    delegate::visual_stages_prompt(delegate::StagesFor::Planner, true)
+                ),
                 "{goal}"
             );
         }
@@ -11386,10 +11513,170 @@ mod tests {
         }
         for guarded in [false, true] {
             assert_eq!(
-                prompt(rob_run, false, guarded),
+                prompt(bare_esp, false, guarded),
                 prompt("say hello", false, guarded)
             );
         }
+    }
+
+    #[test]
+    fn a_bare_esp_goal_without_a_planner_stages_the_model_itself() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut prompt = |goal: &str| {
+            let mut setup = Setup::new(&dir);
+            setup.goal = goal.into();
+            setup.prompt(&mut h).0
+        };
+        let plain = prompt("say hello");
+        assert!(!plain.contains(delegate::VISUAL_STAGES_HEADING));
+        let stages = delegate::visual_stages_prompt(delegate::StagesFor::Alone, false);
+        assert_eq!(
+            prompt("fix my esp not attaching to players"),
+            format!("{plain}\n\n{stages}")
+        );
+        assert_eq!(prompt("Flash the ESP32 board"), plain);
+    }
+
+    #[test]
+    fn a_visual_goal_or_follow_up_never_stages_an_executor() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        // In a process of its own an executor may have no planner to ask, only its mark.
+        for asks_planner in [true, false] {
+            for goal in ["say hello", "fix the esp and chams"] {
+                let mut setup = Setup::new(&dir);
+                setup.goal = goal.into();
+                setup.asks_planner = asks_planner;
+                setup.settings.executor_of = Some(ExecutorOf {
+                    run: "planner".into(),
+                    number: 1,
+                    planner: None,
+                });
+                setup.with(&mut h, |sup| {
+                    let before = sup.system.text();
+                    assert!(!before.contains(delegate::VISUAL_STAGES_HEADING));
+                    sup.state.person_messages.push("fix the esp too".into());
+                    sup.stage_follow_up();
+                    assert_eq!(sup.system.text(), before);
+                    assert!(sup.pending_notes.is_empty());
+                    assert_eq!(sup.state.visual_follow_up, None);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn follow_ups_add_stages_once_and_fit_a_change_of_executor() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let mut setup = Setup::new(&dir);
+        setup.planner = true;
+        setup.guarded = true;
+        setup.with(&mut h, |sup| {
+            let guarded = guarded_section();
+            let plain = sup
+                .system
+                .text()
+                .strip_suffix(&guarded)
+                .unwrap()
+                .to_string();
+            let stages = |v| delegate::visual_stages_prompt(delegate::StagesFor::Planner, v);
+            let say = |sup: &mut Supervisor, text: &str| {
+                sup.state.person_messages.push(text.into());
+                sup.stage_follow_up();
+            };
+            say(sup, "use tabs, not spaces");
+            assert_eq!(sup.system.text(), format!("{plain}{guarded}"));
+            assert!(sup.pending_notes.is_empty());
+
+            say(sup, "now fix the esp");
+            assert_eq!(
+                sup.system.text(),
+                format!("{plain}\n\n{}{guarded}", stages(false))
+            );
+            // Read with the ESP before it, this asks for visibility. Alone it would not.
+            let more = "draw it only when visible";
+            assert_eq!(delegate::visual_stages_of(more), None);
+            say(sup, more);
+            let full = format!("{plain}\n\n{}", stages(true));
+            assert_eq!(sup.system.text(), format!("{full}{guarded}"));
+            assert_eq!(sup.pending_notes.len(), 2);
+            assert!(sup.pending_notes[1].contains("takes the place of the stages"));
+
+            // Nothing later takes them away, not even once those messages are gone.
+            sup.state.person_messages.clear();
+            say(sup, "update the README");
+            assert_eq!(sup.system.text(), format!("{full}{guarded}"));
+            assert_eq!(sup.pending_notes.len(), 2);
+            sup.brief_for_executor(false);
+            assert_eq!(sup.system.text(), full);
+            sup.brief_for_executor(true);
+            assert_eq!(sup.system.text(), format!("{full}{guarded}"));
+        });
+    }
+
+    /// The system prompt a request was sent with.
+    fn system_text(model: &FakeModel, request: usize) -> String {
+        model.requests()[request].messages[0].text()
+    }
+
+    #[test]
+    fn an_esp_follow_up_stages_the_run_from_then_on_and_after_a_resume() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            person_says("0001", "also fix my esp, the boxes are off"),
+            call("write_file", json!({"path": "a.txt", "content": "x"})),
+        ]));
+        let s = in_run_dir(&h);
+        h.start(&mut model, GoalContract::new("tidy", 2, 600), s.clone());
+        let stages = delegate::visual_stages_prompt(delegate::StagesFor::Alone, false);
+        let plain = system_text(&model, 0);
+        assert!(!plain.contains(delegate::VISUAL_STAGES_HEADING));
+        assert!(!user_texts(&model, 0).iter().any(|t| t.contains(&stages)));
+        // The note brings them. The prompt the conversation started with is left alone.
+        assert_eq!(system_text(&model, 1), plain);
+        let told = user_texts(&model, 1);
+        assert_eq!(told.iter().filter(|t| t.contains(&stages)).count(), 1);
+
+        // A resume starts from the saved state, with the stages in its system prompt.
+        let mut model = script(json!([call("finish", json!({"summary": "done"}))]));
+        let events = h.log.events().to_vec();
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        resume_run(services, "run-1", &events, s, Some(5), None).unwrap();
+        assert_eq!(system_text(&model, 0), format!("{plain}\n\n{stages}"));
+    }
+
+    #[test]
+    fn a_follow_up_about_something_else_keeps_a_visual_goals_stages() {
+        let mut h = Harness::new();
+        let mut model = script(json!([
+            person_says("0001", "update the README as well"),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        let s = in_run_dir(&h);
+        h.start(&mut model, GoalContract::new("fix my esp", 10, 600), s);
+        let stages = delegate::visual_stages_prompt(delegate::StagesFor::Alone, false);
+        assert!(system_text(&model, 0).contains(&stages));
+        assert_eq!(system_text(&model, 1), system_text(&model, 0));
+        // It has them already, so it is not told them again.
+        assert!(!user_texts(&model, 1).iter().any(|t| t.contains(&stages)));
+        let state = h.tasks.run("run-1").unwrap().unwrap().state;
+        assert!(state["visual_follow_up"].is_null());
     }
 
     #[test]
@@ -12782,6 +13069,11 @@ mod tests {
             "mem modules --pid 42 --cap 16K",
             "static disasm --binary \"C:\\Games\\My Driver\\client.dll\" --rva 0x10 --len 16",
             "payload verify-all",
+            "goal visual-status",
+            "goal visual-status --binary game.exe",
+            "goal visual-status --binary game.exe --feature overlay",
+            "goal visual-status --feature=chams --binary=\"C:\\Games\\My Game\\game.exe\"",
+            "goal visual-status --binary abc123 --feature aim",
         ] {
             assert!(
                 planner_workbench_read_only(&json!({"command": command})),
@@ -12803,6 +13095,22 @@ mod tests {
             "mem read --root=driver --pid 42 --addr 0x1234",
             "mem read --root \"Driver\" --pid 42 --addr 0x1234",
             "static sig find --name health --root 'driver'",
+            "goal visual-status --binary game.exe --root driver",
+            // Binding the recipe, or any other goal command, changes the store.
+            "goal visual-bind --batch []",
+            "goal visual-bind --binary game.exe --batch-file roles.json",
+            "goal bind --class Player --field health --addr 0x10",
+            "goal plan --goal esp",
+            "goal",
+            // Only the status's own arguments, each once and with a value.
+            "goal visual-status --feature radar",
+            "goal visual-status --feature",
+            "goal visual-status --binary",
+            "goal visual-status --binary --feature aim",
+            "goal visual-status --binary= --feature aim",
+            "goal visual-status --feature aim --feature chams",
+            "goal visual-status --binary a.exe --batch []",
+            "goal visual-status extra",
             // Quoting does not hide the command that runs.
             "\"mem\" \"write\" --pid 42 --addr 0x1234 --value 1",
             "mem \"read",
@@ -13756,6 +14064,169 @@ mod tests {
     }
 
     #[test]
+    fn a_tracking_requirement_shows_the_audit_the_recording_itself() {
+        const ESP: &str = "This is a previous cheat for my game that needs to be fixed, im having esp issues not attaching to players";
+        for (goal, pictured) in [(ESP, true), ("create done.txt", false)] {
+            let requirements = makingrest_goal::derive_requirements(goal);
+            assert_eq!(
+                requirements
+                    .iter()
+                    .any(|r| r.proof == Proof::VisualTracking),
+                pictured,
+                "{requirements:?}"
+            );
+            assert!(!requirements.iter().any(|r| r.proof == Proof::Screenshot));
+            let mut h = Harness::new();
+            let (mut desktop, fake) = fake_session(h.dir.path());
+            let mut judge = FieldJudge { fake, want: "x" };
+            let mut model = script(json!([
+                call("record_screen", json!({})),
+                call("screenshot", json!({})),
+                call(
+                    "finish",
+                    json!({"summary": "the boxes keep to the players"})
+                ),
+                audit_passes(),
+            ]));
+            h.start_on_desktop(
+                &mut model,
+                GoalContract::new(goal, 20, 600),
+                &mut desktop,
+                &mut judge,
+            );
+            let recording = h
+                .log
+                .events()
+                .iter()
+                .find(|e| e.kind == EventKind::ToolResult && e.data["name"] == "record_screen")
+                .unwrap()
+                .clone();
+            assert_eq!(recording.data["ok"], true, "{:?}", recording.data);
+            assert_eq!(recording.data["frames_at_ms"].as_array().unwrap().len(), 4);
+            let file = recording.data["screenshot"].as_str().unwrap();
+            let url = png_data_url(&std::fs::read(file).unwrap());
+
+            let audit = model
+                .requests()
+                .iter()
+                .find(|r| r.messages[0].text().starts_with(finish_audit::AUDIT_MARK))
+                .unwrap_or_else(|| panic!("{goal}: no audit"));
+            let parts = &audit.messages[0].content;
+            let images: Vec<&String> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::ImageUrl(u) => Some(u),
+                    _ => None,
+                })
+                .collect();
+            if !pictured {
+                // Nothing the goal asks for is judged from a picture.
+                assert!(images.is_empty(), "{goal}");
+                continue;
+            }
+            // The recording's own picture, under its label, not only its listing.
+            let label = format!("The picture of [E{}]:", recording.seq);
+            let at = parts
+                .iter()
+                .position(|p| matches!(p, ContentPart::Text(t) if *t == label))
+                .unwrap_or_else(|| panic!("{label} in {parts:?}"));
+            assert!(
+                matches!(&parts[at + 1], ContentPart::ImageUrl(u) if *u == url),
+                "the recording's picture follows its label"
+            );
+            assert!(images.len() <= AUDIT_PICTURES, "{}", images.len());
+        }
+    }
+
+    #[test]
+    fn only_the_dma_overlay_recording_reaches_the_audit_as_tracking_proof() {
+        use makingrest_control::{FakeDesktop, FakeWindow};
+        use makingrest_perception::Rect;
+        const ESP: &str = "This is a previous cheat for my game that needs to be fixed, im having esp issues not attaching to players";
+        for (args, tracking) in [(json!({}), true), (json!({"screen": "game"}), false)] {
+            let mut h = Harness::new();
+            let game = FakeDesktop::new(vec![FakeWindow::new(
+                1,
+                "MakingRest Helper",
+                Rect::new(100, 100, 400, 300),
+            )])
+            .paired();
+            let here = FakeDesktop::new(vec![FakeWindow::new(
+                5,
+                "Helper overlay",
+                Rect::new(100, 100, 400, 300),
+            )]);
+            let mut desktop = DesktopSession::new(
+                Box::new(game.clone()),
+                desktop_settings(),
+                StopSignal::new(),
+                h.dir.path().join("screens"),
+                h.dir.path(),
+                true,
+            )
+            .with_overlay_screen(Box::new(here.clone()));
+            let mut judge = FieldJudge {
+                fake: game.clone(),
+                want: "x",
+            };
+            let mut model = script(json!([
+                call("record_screen", args.clone()),
+                call(
+                    "finish",
+                    json!({"summary": "the boxes keep to the players"})
+                ),
+                audit_passes(),
+            ]));
+            h.start_on_desktop(
+                &mut model,
+                GoalContract::new(ESP, 20, 600),
+                &mut desktop,
+                &mut judge,
+            );
+            let recording = h
+                .log
+                .events()
+                .iter()
+                .find(|e| e.kind == EventKind::ToolResult && e.data["name"] == "record_screen")
+                .unwrap()
+                .clone();
+            assert_eq!(recording.data["ok"], true, "{:?}", recording.data);
+            // Each was made on the machine it was asked of.
+            let (machine, local, remote) = if tracking {
+                (crate::desktop::LOCAL, 4, 0)
+            } else {
+                (crate::desktop::PAIRED, 0, 4)
+            };
+            assert_eq!(recording.data["machine"], machine, "{args}");
+            assert_eq!(
+                (here.captures(), game.captures()),
+                (local, remote),
+                "{args}"
+            );
+            assert_eq!(game.recordings(), u32::from(!tracking), "{args}");
+
+            let audit = model
+                .requests()
+                .iter()
+                .find(|r| r.messages[0].text().starts_with(finish_audit::AUDIT_MARK))
+                .unwrap_or_else(|| panic!("{args}: no audit"));
+            let text = audit.messages[0].text();
+            let label = format!("[E{}] ", recording.seq);
+            if tracking {
+                assert!(
+                    text.contains(&format!("{label}timed screen recording:")),
+                    "{text}"
+                );
+            } else {
+                // The game machine shows no overlay drawn on this one: a plain look at
+                // the screen, never timed tracking evidence.
+                assert!(text.contains(&format!("{label}screen:")), "{text}");
+                assert!(!text.contains("] timed screen recording:"), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn a_desktop_run_types_into_the_window_and_a_visual_check_confirms_it() {
         let mut h = Harness::new();
         let (mut desktop, fake) = fake_session(h.dir.path());
@@ -14380,68 +14851,286 @@ mod tests {
     }
 
     #[test]
-    fn executors_share_the_failed_visual_probes_until_the_plan_changes() {
+    fn executors_share_the_failed_visual_probes_until_a_step_names_another_way() {
         let mut h = Harness::new();
-        let plan = |title: &str| call("update_plan", json!({"steps": [{"title": title}]}));
+        let plan = |titles: &[&str]| {
+            let steps: Vec<Value> = titles.iter().map(|t| json!({"title": t})).collect();
+            call("update_plan", json!({"steps": steps}))
+        };
         let hand_out = |task: &str| call("delegate", json!({"task": task, "step": 1}));
+        const HEAP: &str = "Find the camera on the heap";
+        const ENGINE: &str = "Resolve the camera through il2cpp";
         let mut planner = script(json!([
-            plan("Find the camera on the heap"),
+            plan(&[HEAP]),
             hand_out("Find the camera by its offsets."),
-            // The same plan again is no new plan.
-            plan("Find the camera on the heap"),
+            // Neither a trivial step nor one for another area opens the camera.
+            plan(&[HEAP, "Update the README"]),
+            plan(&[HEAP, "Resolve the transforms through il2cpp"]),
             hand_out("Look for the view matrix once more."),
-            plan("Resolve the camera through the engine"),
+            plan(&[ENGINE]),
             hand_out("Resolve the main camera from metadata."),
-            finish("DATA_MISSING"),
-            audit_passes(),
         ]));
         let mut steps: Vec<Value> = (0x10..0x15).map(|a| heap_probe("camera", a)).collect();
         steps.push(finish("DATA_MISSING"));
         // A new executor starts with what the first one found.
         steps.push(heap_probe("camera", 0x20));
         steps.push(finish("DATA_MISSING"));
-        // The new plan gives three more guesses, and no more than that.
+        // The new way gives three more guesses, and no more than that.
         steps.extend((0x30..0x35).map(|a| heap_probe("camera", a)));
         steps.push(finish("DATA_MISSING"));
         let mut executor = script(Value::Array(steps));
+        // The planner's model gives out after the third handoff.
         h.start_planning(
             &mut planner,
             &mut executor,
             GoalContract::new("draw an ESP over the enemies", 40, 600),
         );
 
-        let count = |n: u32| {
+        let count = |h: &Harness, n: u32| {
             let (ran, refused) = h.visual_probes(Some(n));
             (ran, refused.len())
         };
-        assert_eq!(count(1), (4, 1));
-        assert_eq!(count(2), (0, 1));
-        assert_eq!(count(3), (3, 2));
+        assert_eq!(count(&h, 1), (4, 1));
+        assert_eq!(count(&h, 2), (0, 1));
+        assert_eq!(count(&h, 3), (3, 2));
         // The planner's own record has all of it, for the next executor and a resume.
         let saved = h.tasks.run("run-1").unwrap().unwrap().state;
         let camera = &saved["stuck"]["visual"]["areas"]["camera"];
         assert_eq!(camera["failures"], 7, "{saved}");
         assert_eq!(camera["distinct"], 3);
+
+        // Resumed, the same way in other words opens nothing, and another way does.
+        let mut planner = script(json!([
+            plan(&["Resolve the main camera from il2cpp metadata"]),
+            hand_out("Read the camera from its static fields."),
+            plan(&["Capture the view matrix from the constant buffer"]),
+            hand_out("Capture what the renderer is given."),
+            finish("DATA_MISSING"),
+            audit_passes(),
+        ]));
+        let mut executor = script(json!([
+            heap_probe("camera", 0x40),
+            finish("DATA_MISSING"),
+            heap_probe("camera", 0x50),
+            finish("DATA_MISSING"),
+        ]));
+        let events = h.log.events().to_vec();
+        let services = Services {
+            model: &mut planner,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: None,
+            judge: None,
+            reflector: None,
+            stop: None,
+            executor: Some(&mut executor),
+            planner: None,
+            launcher: None,
+        };
+        let mut s = settings();
+        s.model_spec = Some("fake:planner.json".into());
+        s.executor_spec = Some("fake:executor.json".into());
+        resume_run(services, "run-1", &events, s, None, None).unwrap();
+        assert_eq!(count(&h, 4), (0, 1));
+        assert_eq!(count(&h, 5), (1, 0));
     }
 
     #[test]
-    fn only_new_work_makes_a_new_plan() {
+    fn only_a_step_not_there_before_is_added() {
         let plan = |steps: Value| delegate::parse_plan(&json!({"steps": steps})).unwrap();
         let old = plan(json!([{"title": "Find it"}, {"title": "Draw it"}]));
-        assert!(!brings_new_work(&old, &old));
+        let added = |steps: Value| -> Vec<String> {
+            let new = plan(steps);
+            added_steps(&old, &new).map(|s| s.title.clone()).collect()
+        };
         for same in [
+            json!([{"title": "Find it"}, {"title": "Draw it"}]),
             json!([{"title": "Draw it"}, {"title": "Find it"}]),
             json!([{"title": "Find it", "status": "done"}, {"title": "Draw it"}]),
-            json!([{"title": "Draw it"}]),
+            json!([{"title": "Draw it", "owns": ["draw.rs"]}]),
+            json!([{"title": "Resolve it", "status": "skipped"}]),
         ] {
-            assert!(!brings_new_work(&old, &plan(same.clone())), "{same}");
+            assert!(added(same.clone()).is_empty(), "{same}");
         }
-        for new in [
-            json!([{"title": "Find it", "detail": "from metadata"}, {"title": "Draw it"}]),
-            json!([{"title": "Find it"}, {"title": "Resolve it"}, {"title": "Draw it"}]),
-        ] {
-            assert!(brings_new_work(&old, &plan(new.clone())), "{new}");
+        assert_eq!(
+            added(json!([{"title": "Find it", "detail": "from metadata"}, {"title": "Draw it"}])),
+            ["Find it"]
+        );
+        assert_eq!(
+            added(json!([{"title": "Find it"}, {"title": "Resolve it"}])),
+            ["Resolve it"]
+        );
+    }
+
+    /// A stored game whose current target is `hash`. Returns its id.
+    fn game_on(h: &mut Harness, name: &str, hash: &str) -> String {
+        h.memory
+            .re_upsert_target_linked(
+                &ReTarget {
+                    hash: hash.into(),
+                    path: format!("C:\\Games\\{name}\\{name}.exe"),
+                    kind: "pe".into(),
+                    arch: Some("x86_64".into()),
+                    size: 10,
+                },
+                None,
+            )
+            .unwrap()
+            .game_id
+            .unwrap()
+    }
+
+    /// A heap read of `what` at `addr`, as the guard sees it.
+    fn visual_read(what: &str, addr: u32) -> crate::stuck::VisualProbe {
+        let command = format!("echo 'ReadProcessMemory {what} {addr:#x}'");
+        crate::stuck::VisualProbe::of("shell", &json!({ "command": command }), "").unwrap()
+    }
+
+    /// Fails reads of `what` at `addrs` in `guard`.
+    fn fail_reads(guard: &mut crate::stuck::VisualGuard, what: &str, addrs: std::ops::Range<u32>) {
+        for addr in addrs {
+            guard.note(
+                addr,
+                &visual_read(what, addr),
+                false,
+                r#"{"code": "ReadFailed"}"#,
+            );
         }
+    }
+
+    #[test]
+    fn failed_visual_probes_keep_to_their_binary_across_resumes() {
+        let mut h = Harness::new();
+        let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+        let game_a = game_on(&mut h, "Alpha", &a);
+        let game_b = game_on(&mut h, "Beta", &b);
+        let goal = GoalContract::new("draw an ESP over the enemies", 40, 600);
+        let mut steps: Vec<Value> = (0x10..0x14).map(|x| heap_probe("camera", x)).collect();
+        steps.push(finish("DATA_MISSING"));
+        let mut s = settings();
+        s.game_id = Some(game_a.clone());
+        h.start(&mut script(Value::Array(steps)), goal, s);
+        let visual =
+            |h: &Harness| h.tasks.run("run-1").unwrap().unwrap().state["stuck"]["visual"].clone();
+        assert_eq!(visual(&h)["target"], a.as_str());
+        assert_eq!(visual(&h)["areas"]["camera"]["distinct"], 4);
+
+        // Each resume tries one more camera guess with a game selected.
+        let resume = |h: &mut Harness, game: &str| {
+            let mut model = script(json!([heap_probe("camera", 0x50), finish("DATA_MISSING")]));
+            let events = h.log.events().to_vec();
+            let services = Services {
+                model: &mut model,
+                tools: &h.tools,
+                ctx: &h.ctx,
+                log: &mut h.log,
+                tasks: &mut h.tasks,
+                memory: &mut h.memory,
+                desktop: None,
+                judge: None,
+                reflector: None,
+                stop: None,
+                executor: None,
+                planner: None,
+                launcher: None,
+            };
+            let mut s = settings();
+            s.game_id = Some(game.to_string());
+            resume_run(services, "run-1", &events, s, None, None).unwrap();
+            let (ran, refused) = h.visual_probes(None);
+            (ran, refused.len())
+        };
+        // The same binary keeps what was rejected for it.
+        assert_eq!(resume(&mut h, &game_a), (4, 1));
+        assert_eq!(visual(&h)["target"], a.as_str());
+        // Another one starts over, and the guess runs.
+        assert_eq!(resume(&mut h, &game_b), (5, 1));
+        assert_eq!(visual(&h)["target"], b.as_str());
+        assert_eq!(visual(&h)["areas"]["camera"]["distinct"], 1);
+        // What was rejected for A did not wait aside to come back with it.
+        assert_eq!(resume(&mut h, &game_a), (6, 1));
+        assert_eq!(visual(&h)["target"], a.as_str());
+        assert_eq!(visual(&h)["areas"]["camera"]["distinct"], 1);
+    }
+
+    #[test]
+    fn an_executor_keeps_its_planners_rejected_probes_only_for_the_same_binary() {
+        let mut h = Harness::new();
+        let dir = h.dir.path().to_path_buf();
+        let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+        let game_a = game_on(&mut h, "Alpha", &a);
+        let game_b = game_on(&mut h, "Beta", &b);
+        const GOAL: &str = "draw an ESP over the enemies";
+        // The planner's record, with the camera used up on A.
+        let mut planner_guard = crate::stuck::VisualGuard::default();
+        fail_reads(&mut planner_guard, "camera", 0x10..0x14);
+        planner_guard.bind_target(Some(&a));
+        let camera = visual_read("camera", 0x99);
+        assert!(planner_guard.refusal(&camera).is_some());
+
+        // An executor starts from it, as `start_run` seeds it, and runs on `game`.
+        let executor = |h: &mut Harness, game: &str| {
+            let mut setup = Setup::new(&dir);
+            setup.goal = GOAL.into();
+            setup.settings.game_id = Some(game.to_string());
+            setup.settings.executor_of = Some(ExecutorOf {
+                run: "planner".into(),
+                number: 1,
+                planner: None,
+            });
+            setup.state.stuck.visual = planner_guard.clone();
+            setup.state.visual_seed = Some(planner_guard.clone());
+            setup.with(h, |sup| sup.state.clone())
+        };
+        let same = executor(&mut h, &game_a);
+        assert_eq!(same.stuck.visual, planner_guard);
+        assert_eq!(same.visual_seed.as_ref(), Some(&planner_guard));
+        let mut other = executor(&mut h, &game_b);
+        assert_eq!(other.stuck.visual.target(), Some(b.as_str()));
+        assert_eq!(other.stuck.visual.refusal(&camera), None);
+        assert_eq!(other.visual_seed.as_ref(), Some(&other.stuck.visual));
+
+        // What each found is taken in by the planner, on A, when its handoff ends.
+        let contract = GoalContract::new(GOAL, 5, 60);
+        for run in ["run-1", "child"] {
+            h.tasks
+                .create_run(run, &contract, &dir, "", "fake", &json!({}))
+                .unwrap();
+        }
+        let absorbed = |h: &mut Harness, child: &RunState| {
+            h.tasks
+                .save_state("child", &serde_json::to_value(child).unwrap())
+                .unwrap();
+            let mut setup = Setup::new(&dir);
+            setup.goal = GOAL.into();
+            setup.planner = true;
+            setup.settings.game_id = Some(game_a.clone());
+            setup.state.stuck.visual = planner_guard.clone();
+            setup.state.delegations = vec![Delegation {
+                number: 1,
+                run_id: "child".into(),
+                ..Delegation::default()
+            }];
+            setup.with(h, |sup| {
+                sup.finish_delegation(1, "DATA_MISSING", 3, TokenTotals::default())
+                    .unwrap();
+                sup.state.stuck.visual.clone()
+            })
+        };
+        // On B, the entity list it gave up on stays out of A's record.
+        fail_reads(&mut other.stuck.visual, "entity list", 0x40..0x43);
+        let entities = visual_read("entity list", 0x99);
+        assert_eq!(absorbed(&mut h, &other), planner_guard);
+        // On A, it is added.
+        let mut same = same;
+        fail_reads(&mut same.stuck.visual, "entity list", 0x40..0x43);
+        let merged = absorbed(&mut h, &same);
+        assert_eq!(merged.target(), Some(a.as_str()));
+        assert!(merged.refusal(&camera).is_some());
+        assert!(merged.refusal(&entities).is_some());
     }
 
     #[test]

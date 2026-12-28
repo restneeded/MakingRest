@@ -1127,7 +1127,8 @@ fn drawing_goal(goal: &str, text: &str) -> bool {
 }
 
 /// Whether `goal` asks for drawing on top of the game's view, or is a `visibility_goal`.
-/// Such a goal gets `visual_stages_prompt` in its planner's prompt; any other goal does not.
+/// Such a goal gets `visual_stages_prompt` in the prompt of its planner, or of the one model
+/// that does all of the run; any other goal does not.
 pub fn visual_goal(goal: &str) -> bool {
     visibility_goal(goal) || drawing_goal(goal, &spaced_words(goal))
 }
@@ -1148,39 +1149,97 @@ pub fn visibility_goal(goal: &str) -> bool {
     drawing_goal(goal, &text) && (has_phrase(&text, DRAWN_VISIBILITY_PHRASES) || aims())
 }
 
-/// Added to the planner's prompt when its goal is a `visual_goal`, so the work is staged
+/// Who works through the visual stages. An executor never does: it gets one stage from its
+/// planner's handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagesFor {
+    /// A planner, which hands each stage to an executor.
+    Planner,
+    /// The only model of the run, which has no one to hand a stage to.
+    Alone,
+}
+
+/// The stages `goal` calls for: None when it is no `visual_goal`, else whether they include
+/// visibility. A later value asks for more than an earlier one, so `max` joins two.
+pub fn visual_stages_of(goal: &str) -> Option<bool> {
+    visual_goal(goal).then(|| visibility_goal(goal))
+}
+
+/// Told to the model when a message from the person brings in the stages `text`, which its
+/// system prompt did not have when the conversation started. `replaces` is whether it had
+/// others.
+pub fn visual_follow_up_note(text: &str, replaces: bool) -> String {
+    let how = if replaces {
+        "It takes the place of the stages you were given before; a stage that has already passed stays passed."
+    } else {
+        "It is for that part of the work only."
+    };
+    format!(
+        "With what the person has now asked for, the work draws on the game's view or depends on what it shows. From here on, follow this too. {how}\n\n{text}"
+    )
+}
+
+/// The render self-test stage. Each way of drawing has its own proof, and one passing
+/// clears only its own renderer.
+const RENDER_SELF_TEST: &str = "Render self-test. Before you debug any input, prove the renderer the project actually draws through with that renderer's own deterministic self-test (fixed shapes at fixed screen positions, with no game data), and see it draw. First name which renderer it is, then run its proof: for the generated external overlay, the workbench command `build --self-test` and then `launch --self-test`, with `--remote` added to launch only when the overlay runs on the paired machine (in a DMA run it draws on this machine, so it is launched here); for an internal DLL, a fixed scene drawn from its own present or frame hook inside the game; for a third-party ImGui host, a fixed scene drawn from that host's own frame callback; for the project's existing renderer, a fixed scene drawn through that renderer's own frame callback or draw path. The standalone external self-test proves only the generated external overlay and does not exonerate an internal DLL, a third-party ImGui host, or an existing renderer. If the matching proof does not draw, the render host is at fault, not the data: RENDER_HOST_FAILED. If no matching proof exists or it has not been run, classify RENDER_HOST_UNVERIFIED: do not claim the host is at fault or that it works, and do not skip the live check because of it.";
+
+/// Added to the prompt of `reader` when its goal is a `visual_goal`, so the work is staged
 /// and a failure is found in its stage rather than by rebuilding everything. `visibility`
 /// is whether it is a `visibility_goal`, which adds the visibility stage, its self-test
 /// cases, and its failures. Executors never see it; each gets one stage from the planner's
 /// handoff.
-pub fn visual_stages_prompt(visibility: bool) -> String {
-    let (intro, inputs) = if visibility {
+pub fn visual_stages_prompt(reader: StagesFor, visibility: bool) -> String {
+    let alone = reader == StagesFor::Alone;
+    // The planner hands work out; a model on its own does it.
+    let hand_out = if alone { "Do" } else { "Hand out" };
+    let (intro, inputs, feature) = if visibility {
         (
             "This goal draws on the game's view (boxes, skeletons, chams, or off-screen indicators), or checks visibility to draw, aim at, or lock onto targets.",
             "positions, bones, and per-bone visibility where the goal uses them",
+            "`--feature chams` for chams or `--feature aim` for aim targeting or locks (`overlay` only for drawing that ignores visibility)",
         )
     } else {
         (
             "This goal projects world positions to the screen, or draws entity boxes, skeletons, or off-screen indicators.",
             "positions, and bones where the goal uses them",
+            "`--feature overlay`",
         )
     };
+    let (query, bind) = if alone {
+        (
+            "Query the binary's visual recipe first",
+            "bind them yourself",
+        )
+    } else {
+        (
+            "Query the binary's visual recipe yourself first",
+            "hand out the research of exactly those roles, and have the executor bind them",
+        )
+    };
+    let done = if visibility {
+        "the stage is done only when it reports READY, or VISIBILITY_MISSING, which means only the visibility roles are left: those are bound in the visibility stage"
+    } else {
+        "the stage is done only when it reports READY"
+    };
     let mut stages = vec![
-        "Attach and preflight. Before any research into inputs, confirm that the program runs against the live game: the driver, device, or memory source it reads through is present and opens; the game's process and window are found and attached to; one known value, such as the header at the main module's base, reads back right; and the frame counter, log, or snapshot keeps advancing. Hand out no work on offsets, matrices, bones, or drawing before this stage passes.".to_string(),
-        format!("Inputs. Complete the semantic inputs first: every value the drawing needs (the view or view-projection matrix, the screen size, the entity list, {inputs}), each resolved, named, and stored where the drawing code reads it. Hand out no drawing work before this stage is done."),
+        format!("Attach and preflight. Before any research into inputs, confirm that the program runs against the live game: the driver, device, or memory source it reads through is present and opens; the game's process and window are found and attached to; one known value, such as the header at the main module's base, reads back right; and the frame counter, log, or snapshot keeps advancing. {hand_out} no work on offsets, matrices, bones, or drawing before this stage passes."),
+        format!("Inputs. Complete the semantic inputs first: every value the drawing needs (the view or view-projection matrix, the screen size, the entity list, {inputs}), each resolved, named, and stored where the drawing code reads it. {query}: run the workbench command `goal visual-status --binary <id>` with {feature}. READY means the recipe is complete; otherwise it names the roles that are missing or invalid. For those roles only, {bind} with one `goal visual-bind --binary <id> --batch <JSON>` (or `--batch-file`), which binds every role in it with its evidence or none of them, never as separate facts, notes, or hardcoded offsets beside the recipe. Then query the status again; {done}. {hand_out} no drawing work before this stage is done."),
         "Samples. Validate live samples of the matrix and the entities: read the matrix and a few entities and check that they make sense (finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene). Report a sample that fails; do not draw around it.".to_string(),
     ];
     if visibility {
-        stages.push("Visibility validation (VISIBILITY_VALIDATION). Required after the samples pass and before any rendering or targeting. For each bone or target the goal draws, aims at, or locks onto, collect known visible samples and known occluded samples (the same bone in clear view and behind a wall) and check that the visibility read tells every one of them apart. Require fresh, explicit visibility read per bone for the current frame: never infer visibility from health, team, distance, or whether the point projects onto the screen, and treat visibility that is unknown or stale as not visible. Select targets only after occluded ones are filtered out, and release a lock as soon as its target's visibility becomes unknown, stale, or occluded.".into());
+        stages.push("Visibility validation (VISIBILITY_VALIDATION). Required after the samples pass and before any rendering or targeting. For each bone or target the goal draws, aims at, or locks onto, collect known visible samples and known occluded samples (the same bone in clear view and behind a wall) and check that the visibility read tells every one of them apart. Require fresh, explicit visibility read per bone for the current frame: never infer visibility from health, team, distance, or whether the point projects onto the screen, and treat visibility that is unknown or stale as not visible. Select targets only after occluded ones are filtered out, and release a lock as soon as its target's visibility becomes unknown, stale, or occluded. Bind the visibility roles the recipe status names (visibility, bone_visibility, visibility_generation or visibility_timestamp, and for aim also hitbox_bone, view_angles, and crosshair) with one `goal visual-bind`, as in the inputs stage, and the stage passes only when `goal visual-status` reports READY for the feature.".into());
     }
-    let mut self_test = String::from(
-        "Render self-test. Run the renderer's deterministic self-test (fixed shapes at fixed screen positions, with no game data) and see it draw before you debug any input. If it does not draw, the render host is at fault, not the data.",
-    );
+    let mut self_test = String::from(RENDER_SELF_TEST);
     if visibility {
         self_test.push_str(" For chams, the self-test draws the visible appearance and the occluded appearance as separate fixed cases and tests each independently: one passing never stands in for the other.");
     }
     stages.push(self_test);
-    stages.push("Live check. After launch, and only once the game window has had time to draw, have an executor that takes images use record_screen, whose timed frames show whether what is drawn keeps to its target while the target and the camera move, and compare the frames with what the goal asks to see. One still screenshot does not show tracking. Without record_screen, live tracking is unchecked: say so when you finish, and do not claim that it works.".into());
+    let record = if alone {
+        "use record_screen"
+    } else {
+        "have an executor that takes images use record_screen"
+    };
+    stages.push(format!("Live check. After launch, and only once the game window has had time to draw, {record}, whose timed frames show whether what is drawn keeps to its target while the target and the camera move, and compare the frames with what the goal asks to see. One still screenshot does not show tracking. A render self-test classified RENDER_HOST_UNVERIFIED does not excuse this check. Without record_screen, live tracking is unchecked: say so when you finish, and do not claim that it works."));
 
     let mut failures = vec![
         "DATA_SOURCE_UNAVAILABLE (the driver, device, or memory source it reads through is absent or does not open)",
@@ -1188,11 +1247,12 @@ pub fn visual_stages_prompt(visibility: bool) -> String {
         "FRAME_STALLED (it attached, but the frame, log, or snapshot stopped updating)",
         "DATA_MISSING (an input is absent or unresolved)",
         "PROJECTION_INVALID (the inputs are present but projected points are off screen, not finite, or in the wrong place)",
-        "RENDER_HOST_FAILED (the self-test does not draw, or the overlay or its window does not show)",
+        "RENDER_HOST_FAILED (the self-test that matches the renderer the project draws through does not draw, or the overlay or its window does not show)",
+        "RENDER_HOST_UNVERIFIED (no deterministic self-test that matches that renderer exists or has been run, so the render host is neither cleared nor blamed)",
         "NO_VISIBLE_TARGET (everything works but nothing to draw is in view)",
     ];
     let mut fixes = String::from(
-        "for DATA_SOURCE_UNAVAILABLE, only getting the source the project already uses present and open, or telling the person what they need to start or connect; for ATTACH_FAILED, only finding and attaching to the process or window; for FRAME_STALLED, only the loop, thread, or snapshot handoff that stopped",
+        "for DATA_SOURCE_UNAVAILABLE, only getting the source the project already uses present and open, or telling the person what they need to start or connect; for ATTACH_FAILED, only finding and attaching to the process or window; for FRAME_STALLED, only the loop, thread, or snapshot handoff that stopped; for RENDER_HOST_UNVERIFIED, only adding and running the fixed-scene proof that matches the renderer",
     );
     if visibility {
         failures.extend([
@@ -1203,14 +1263,24 @@ pub fn visual_stages_prompt(visibility: bool) -> String {
     }
     let last = failures.pop().unwrap_or_default();
 
+    let one_at_a_time = if alone {
+        "Work through these stages yourself, in order and one at a time: finish a stage and check it before you start the next."
+    } else {
+        "Work through these stages in order, and hand each executor exactly one stage: never put two stages in one handoff."
+    };
+    let (classify, then_fix) = if alone {
+        ("classify", "make")
+    } else {
+        ("have the executor classify", "hand out")
+    };
     let mut text = format!(
-        "{VISUAL_STAGES_HEADING}\n{intro} Such work can fail in several separate places, and rebuilding all of it does not tell you which. Work through these stages in order, and hand each executor exactly one stage: never put two stages in one handoff.\n"
+        "{VISUAL_STAGES_HEADING}\n{intro} Such work can fail in several separate places, and rebuilding all of it does not tell you which. {one_at_a_time}\n"
     );
     for (i, stage) in stages.iter().enumerate() {
         text.push_str(&format!("{}. {stage}\n", i + 1));
     }
     text.push_str(&format!(
-        "When a stage fails, have the executor classify the failure as exactly one of these, with its evidence: {}, or {last}. Rule out the first three, in that order, before any research into geometry (matrices, offsets, bones, or projection): an absent source or a frozen frame makes correct geometry look wrong. Then hand out a narrow fix for that one stage: {fixes}. Do not rebuild the inputs, the projection, and the renderer together, and do not redo a stage that has already passed.",
+        "When a stage fails, {classify} the failure as exactly one of these, with its evidence: {}, or {last}. Rule out the first three, in that order, before any research into geometry (matrices, offsets, bones, or projection): an absent source or a frozen frame makes correct geometry look wrong. Then {then_fix} a narrow fix for that one stage: {fixes}. Do not rebuild the inputs, the projection, and the renderer together, and do not redo a stage that has already passed.",
         failures.join(", ")
     ));
     text
@@ -2794,15 +2864,14 @@ mod tests {
 
     #[test]
     fn visual_stages_are_ordered_one_per_handoff_and_classify_failures() {
-        let text = visual_stages_prompt(true);
+        let text = visual_stages_prompt(StagesFor::Planner, true);
         assert!(text.starts_with(VISUAL_STAGES_HEADING), "{text}");
         let order = [
             "1. Attach and preflight. Before any research into inputs",
             "2. Inputs. Complete the semantic inputs first",
             "3. Samples. Validate live samples of the matrix and the entities",
             "4. Visibility validation (VISIBILITY_VALIDATION).",
-            "5. Render self-test. Run the renderer's deterministic self-test",
-            "before you debug any input",
+            "5. Render self-test. Before you debug any input, prove the renderer the project actually draws through",
             "6. Live check. After launch",
             "DATA_SOURCE_UNAVAILABLE",
             "ATTACH_FAILED",
@@ -2810,6 +2879,7 @@ mod tests {
             "DATA_MISSING",
             "PROJECTION_INVALID",
             "RENDER_HOST_FAILED",
+            "RENDER_HOST_UNVERIFIED",
             "NO_VISIBLE_TARGET",
             "VISIBILITY_MISSING",
             "OCCLUDED_TARGET",
@@ -2844,6 +2914,85 @@ mod tests {
                 assert!(!planner.contains(VISUAL_STAGES_HEADING));
                 assert!(!planner.contains("RENDER_HOST_FAILED"));
             }
+        }
+    }
+
+    #[test]
+    fn the_render_self_test_proves_each_renderer_by_its_own_means() {
+        let stage = |text: &str| {
+            text.lines()
+                .find_map(|l| {
+                    l.split_once(". ")
+                        .filter(|(_, l)| l.starts_with("Render self-test."))
+                })
+                .map(|(_, l)| l.to_string())
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        let prompts = [
+            visual_stages_prompt(StagesFor::Planner, false),
+            visual_stages_prompt(StagesFor::Planner, true),
+            visual_stages_prompt(StagesFor::Alone, false),
+            visual_stages_prompt(StagesFor::Alone, true),
+        ];
+        for text in &prompts {
+            let render = stage(text);
+            // The renderer is named before it is tested, and each has its own proof.
+            let modes = [
+                "First name which renderer it is, then run its proof",
+                // The generated external overlay: two exact workbench commands, in order,
+                // on the paired machine only when the overlay runs there.
+                "for the generated external overlay, the workbench command `build --self-test` and then `launch --self-test`, with `--remote` added to launch only when the overlay runs on the paired machine (in a DMA run it draws on this machine, so it is launched here)",
+                "for an internal DLL, a fixed scene drawn from its own present or frame hook inside the game",
+                "for a third-party ImGui host, a fixed scene drawn from that host's own frame callback",
+                "for the project's existing renderer, a fixed scene drawn through that renderer's own frame callback or draw path",
+            ];
+            let mut from = 0;
+            for part in modes {
+                let at = render[from..]
+                    .find(part)
+                    .unwrap_or_else(|| panic!("{part} after byte {from}: {render}"));
+                from += at + part.len();
+            }
+            // The standalone test clears only the overlay it builds.
+            assert!(
+                render.contains("The standalone external self-test proves only the generated external overlay and does not exonerate an internal DLL, a third-party ImGui host, or an existing renderer"),
+                "{render}"
+            );
+            assert!(!render.contains("--self-test` for an internal"));
+            // A failed matching proof blames the host; a missing one blames nothing, and
+            // keeps the live check.
+            assert!(render.contains(
+                "If the matching proof does not draw, the render host is at fault, not the data: RENDER_HOST_FAILED"
+            ));
+            assert!(render.contains(
+                "If no matching proof exists or it has not been run, classify RENDER_HOST_UNVERIFIED: do not claim the host is at fault or that it works, and do not skip the live check because of it"
+            ));
+            let live = text.lines().find(|l| l.contains(". Live check.")).unwrap();
+            assert!(
+                live.contains("A render self-test classified RENDER_HOST_UNVERIFIED does not excuse this check"),
+                "{live}"
+            );
+            // It is one of the failures, with a narrow fix of its own.
+            assert!(text.contains(
+                "RENDER_HOST_UNVERIFIED (no deterministic self-test that matches that renderer exists or has been run, so the render host is neither cleared nor blamed)"
+            ));
+            assert!(text.contains(
+                "for RENDER_HOST_UNVERIFIED, only adding and running the fixed-scene proof that matches the renderer"
+            ));
+            assert!(text.contains(
+                "RENDER_HOST_FAILED (the self-test that matches the renderer the project draws through does not draw"
+            ));
+        }
+        // Every reader is told the same stage; chams only add their two cases.
+        assert_eq!(stage(&prompts[0]), stage(&prompts[2]));
+        assert_eq!(stage(&prompts[1]), stage(&prompts[3]));
+        assert!(stage(&prompts[1]).starts_with(&stage(&prompts[0])));
+        // No prompt still says any self-test clears the host.
+        for text in &prompts {
+            assert!(
+                !text.contains("Run the renderer's deterministic self-test"),
+                "{text}"
+            );
         }
     }
 
@@ -2934,7 +3083,7 @@ mod tests {
 
     #[test]
     fn visibility_is_validated_per_bone_before_rendering_or_targeting() {
-        let text = visual_stages_prompt(true);
+        let text = visual_stages_prompt(StagesFor::Planner, true);
         // The stage sits after the samples and before the render self-test, and the
         // other stages keep their order.
         let samples = text.find("3. Samples.").unwrap();
@@ -3019,13 +3168,13 @@ mod tests {
         }
     }
 
-    /// A person's own words, as given to a run that then got no stages.
-    const ROB_RUN_GOAL: &str = "This is a previous cheat for rob run that needs to be fixed, im having esp issues not attaching to players";
+    /// Names the ESP only by the bare word, in a sentence about something else.
+    const BARE_ESP_GOAL: &str = "This is a previous cheat for my game that needs to be fixed, im having esp issues not attaching to players";
 
     #[test]
     fn an_esp_and_its_attach_complaints_are_ordinary_visual_goals() {
         for goal in [
-            ROB_RUN_GOAL,
+            BARE_ESP_GOAL,
             // The word on its own.
             "fix esp",
             "ESP",
@@ -3109,8 +3258,8 @@ mod tests {
 
     #[test]
     fn an_ordinary_esp_keeps_every_stage_but_visibility() {
-        let ordinary = visual_stages_prompt(false);
-        let full = visual_stages_prompt(true);
+        let ordinary = visual_stages_prompt(StagesFor::Planner, false);
+        let full = visual_stages_prompt(StagesFor::Planner, true);
         for part in [
             "VISIBILITY",
             "Visibility",
@@ -3137,6 +3286,7 @@ mod tests {
             "DATA_MISSING (",
             "PROJECTION_INVALID (",
             "RENDER_HOST_FAILED (",
+            "RENDER_HOST_UNVERIFIED (",
             "or NO_VISIBLE_TARGET (",
         ] {
             let at = ordinary[from..]
@@ -3158,8 +3308,117 @@ mod tests {
     }
 
     #[test]
+    fn a_model_on_its_own_does_the_same_stages_without_handing_any_out() {
+        for visibility in [false, true] {
+            let alone = visual_stages_prompt(StagesFor::Alone, visibility);
+            for word in ["executor", "hand out", "Hand out", "hand each", "delegate"] {
+                assert!(!alone.contains(word), "{word}");
+            }
+            // Only who does the work differs from what a planner is told.
+            let mut planner = visual_stages_prompt(StagesFor::Planner, visibility);
+            for (told, own) in [
+                (
+                    "Work through these stages in order, and hand each executor exactly one stage: never put two stages in one handoff.",
+                    "Work through these stages yourself, in order and one at a time: finish a stage and check it before you start the next.",
+                ),
+                ("Hand out no work on offsets", "Do no work on offsets"),
+                ("Hand out no drawing work", "Do no drawing work"),
+                (
+                    "Query the binary's visual recipe yourself first",
+                    "Query the binary's visual recipe first",
+                ),
+                (
+                    "hand out the research of exactly those roles, and have the executor bind them",
+                    "bind them yourself",
+                ),
+                (
+                    "have an executor that takes images use record_screen",
+                    "use record_screen",
+                ),
+                (
+                    "When a stage fails, have the executor classify",
+                    "When a stage fails, classify",
+                ),
+                ("Then hand out a narrow fix", "Then make a narrow fix"),
+            ] {
+                assert_eq!(planner.matches(told).count(), 1, "{told}");
+                planner = planner.replace(told, own);
+            }
+            assert_eq!(alone, planner);
+        }
+    }
+
+    #[test]
+    fn the_inputs_stage_starts_from_the_recipe_status_and_binds_missing_roles_atomically() {
+        let stage = |reader, visibility| {
+            let text = visual_stages_prompt(reader, visibility);
+            text.lines()
+                .find(|l| l.starts_with("2. Inputs."))
+                .unwrap_or_else(|| panic!("{text}"))
+                .to_string()
+        };
+        for reader in [StagesFor::Planner, StagesFor::Alone] {
+            for visibility in [false, true] {
+                let inputs = stage(reader, visibility);
+                let mut from = 0;
+                for part in [
+                    "Query the binary's visual recipe",
+                    "run the workbench command `goal visual-status --binary <id>` with ",
+                    "READY means the recipe is complete; otherwise it names the roles that are missing or invalid.",
+                    "For those roles only, ",
+                    "with one `goal visual-bind --binary <id> --batch <JSON>` (or `--batch-file`), which binds every role in it with its evidence or none of them, never as separate facts, notes, or hardcoded offsets beside the recipe.",
+                    "Then query the status again; the stage is done only when it reports READY",
+                    "no drawing work before this stage is done.",
+                ] {
+                    let at = inputs[from..]
+                        .find(part)
+                        .unwrap_or_else(|| panic!("{part} after byte {from}: {inputs}"));
+                    from += at + part.len();
+                }
+                // The feature of the recipe the goal needs.
+                let features = [
+                    "`--feature overlay`",
+                    "`--feature chams`",
+                    "`--feature aim`",
+                ];
+                let named: Vec<bool> = features.iter().map(|f| inputs.contains(f)).collect();
+                if visibility {
+                    assert_eq!(named, [false, true, true], "{inputs}");
+                    assert!(inputs.contains("or VISIBILITY_MISSING, which means only the visibility roles are left: those are bound in the visibility stage"));
+                } else {
+                    assert_eq!(named, [true, false, false], "{inputs}");
+                    assert!(!inputs.contains("VISIBILITY_MISSING"));
+                }
+            }
+        }
+        // The planner queries the status itself, and an executor binds; alone, it does both.
+        let planner = stage(StagesFor::Planner, false);
+        assert!(planner.contains("Query the binary's visual recipe yourself first"));
+        assert!(planner.contains("hand out the research of exactly those roles, and have the executor bind them with one `goal visual-bind"));
+        let alone = stage(StagesFor::Alone, false);
+        assert!(alone.contains("bind them yourself with one `goal visual-bind"));
+        assert!(!alone.contains("executor"));
+        // The visibility roles are bound into the same recipe, in their own stage.
+        let full = visual_stages_prompt(StagesFor::Planner, true);
+        let visibility = full
+            .lines()
+            .find(|l| l.starts_with("4. Visibility validation"))
+            .unwrap();
+        assert!(visibility.contains("with one `goal visual-bind`, as in the inputs stage, and the stage passes only when `goal visual-status` reports READY for the feature."));
+    }
+
+    #[test]
+    fn stages_are_ranked_so_a_follow_up_only_adds_to_them() {
+        let none = visual_stages_of("say hello");
+        let esp = visual_stages_of("fix the esp");
+        let visibility = visual_stages_of("fix the esp and chams");
+        assert_eq!((none, esp, visibility), (None, Some(false), Some(true)));
+        assert!(none < esp && esp < visibility);
+    }
+
+    #[test]
     fn source_attach_and_frame_failures_are_fixed_before_geometry() {
-        for text in [visual_stages_prompt(false), visual_stages_prompt(true)] {
+        for text in [false, true].map(|v| visual_stages_prompt(StagesFor::Planner, v)) {
             for part in [
                 "Before any research into inputs, confirm that the program runs against the live game",
                 "Hand out no work on offsets, matrices, bones, or drawing before this stage passes",

@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +330,193 @@ fn stable_hash(text: &str) -> u64 {
     })
 }
 
+/// A way to a visual input that is not another heap offset guess. Wordings of one way are
+/// one strategy, so a plan that says it again in other words brings nothing new.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Strategy {
+    /// The live object, through what the engine itself keeps: Unity's metadata and static
+    /// fields, Unreal's globals, Source's interfaces. A game has one engine, so these are
+    /// one strategy.
+    Engine,
+    /// What the renderer is given.
+    Graphics,
+    /// The game's code that uses the value.
+    Code,
+    /// What a debugger sees touch the value.
+    Debugger,
+    /// How memory differs between known states.
+    Snapshots,
+}
+
+impl Strategy {
+    const ALL: [Strategy; 5] = [
+        Strategy::Engine,
+        Strategy::Graphics,
+        Strategy::Code,
+        Strategy::Debugger,
+        Strategy::Snapshots,
+    ];
+
+    /// Phrases that name the strategy in text made by `words`.
+    fn phrases(self) -> &'static [&'static str] {
+        match self {
+            Strategy::Engine => &[
+                " il2cpp",
+                " mono ",
+                " metadata",
+                " static field",
+                " find object of type",
+                " find objects of type",
+                " find first object by type",
+                " get main ",
+                " camera main ",
+                " gworld",
+                " uworld",
+                " gobjects",
+                " guobject",
+                " create interface",
+                " schema system",
+                " through the engine",
+                " via the engine",
+                " engine s own",
+                " engine interface",
+            ],
+            Strategy::Graphics => &[
+                " constant buffer",
+                " cbuffer",
+                " shader constant",
+                " vertex shader",
+                " draw call",
+                " present hook",
+                " hook present",
+                " render hook",
+                " renderdoc",
+            ],
+            Strategy::Code => &[
+                " signature scan",
+                " pattern scan",
+                " aob ",
+                " xref",
+                " cross reference",
+                " disassembl",
+                " decompil",
+            ],
+            Strategy::Debugger => &[
+                " breakpoint",
+                " watchpoint",
+                " access trace",
+                " what writes",
+                " what accesses",
+            ],
+            Strategy::Snapshots => &[
+                " differential scan",
+                " snapshot diff",
+                " diff snapshots",
+                " compare snapshots",
+            ],
+        }
+    }
+
+    /// Whether `text`, made by `words`, names the strategy and does not rule it out.
+    fn named_in(self, text: &str) -> bool {
+        const RULED_OUT: &[&str] = &[
+            " not ",
+            " don t ",
+            " never ",
+            " without ",
+            " avoid ",
+            " instead of ",
+            " rather than ",
+            " no ",
+        ];
+        self.phrases().iter().any(|phrase| {
+            text.find(phrase).is_some_and(|at| {
+                // The space before the phrase also ends the word before it.
+                let before = &text[..=at];
+                !RULED_OUT.iter().any(|r| before.contains(r))
+            })
+        })
+    }
+}
+
+/// The areas a plan step proposes to reach, each with the way it names. Both must be in
+/// the step's words. A way belongs to the areas named closest to it: in the same phrase,
+/// else the same sentence, else the title.
+fn proposals(title: &str, body: &str) -> Vec<(VisualArea, Strategy)> {
+    // Work about the input, not work to reach it.
+    const PAPERWORK: &[&str] = &[
+        "comment",
+        "describe",
+        "document",
+        "format",
+        "log",
+        "note",
+        "rename",
+        "report",
+        "summarize",
+    ];
+    const REACHES: &[&str] = &[
+        " resolve",
+        " find",
+        " locate",
+        " read ",
+        " get ",
+        " walk ",
+        " enumerate",
+        " follow ",
+        " trace ",
+        " capture ",
+        " hook ",
+        " scan ",
+        " watch ",
+        " use ",
+        " using ",
+        " through ",
+        " via ",
+    ];
+    let paperwork = |text: &str| {
+        let first = words(text);
+        let first = first.split_whitespace().next().unwrap_or_default();
+        PAPERWORK.contains(&first)
+    };
+    let mut found = Vec::new();
+    if paperwork(title) {
+        return found;
+    }
+    let sentences = [title, body]
+        .into_iter()
+        .flat_map(|text| text.split(['\n', ';']))
+        .flat_map(|text| text.split(". "))
+        .flat_map(|text| text.split(" then "));
+    for sentence in sentences.filter(|s| !paperwork(s)) {
+        let phrases = sentence
+            .split([',', ':', '('])
+            .flat_map(|text| text.split(" but "))
+            .flat_map(|text| text.split(" so "));
+        for phrase in phrases {
+            let around = [phrase, sentence, title];
+            let text = words(phrase);
+            let reaches = around.iter().any(|text| {
+                let text = words(text);
+                REACHES.iter().any(|r| text.contains(r))
+            });
+            if !reaches {
+                continue;
+            }
+            let areas = around
+                .iter()
+                .map(|text| VisualArea::named_in(text))
+                .find(|areas| !areas.is_empty())
+                .unwrap_or_default();
+            for strategy in Strategy::ALL.into_iter().filter(|s| s.named_in(&text)) {
+                found.extend(areas.iter().map(|area| (*area, strategy)));
+            }
+        }
+    }
+    found
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeKind {
     /// Reads addresses its own command line gives, so the command identifies the guess.
@@ -593,16 +780,51 @@ struct AreaRecord {
     /// Distinct failed probes since the area was last opened by a new plan.
     distinct: u32,
     rejected: Vec<RejectedProbe>,
+    /// The ways plans have proposed so far. Each opens the area once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    proposed: BTreeSet<Strategy>,
 }
 
 /// Failed heap guesses by area. Part of `StuckState`, so it is saved with the run and
 /// outlives a compaction, a fresh context, and a resume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualGuard {
+    /// The binary the guesses were made against: the run's target hash. An offset rejected
+    /// for one build says nothing about another, so a guard keeps to one binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     areas: BTreeMap<VisualArea, AreaRecord>,
 }
 
 impl VisualGuard {
+    /// The binary the guesses are kept for, if known.
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    /// Keys the guard to `target`, the run's current target hash. The same binary keeps
+    /// everything. Another binary, or none after one was known, starts the guard over, so
+    /// guesses rejected for one build never refuse probes of another. Guesses made before
+    /// any binary was known, as in a guard saved before guards had one, are taken to be for
+    /// the first binary that becomes known. Returns whether anything was dropped.
+    pub fn bind_target(&mut self, target: Option<&str>) -> bool {
+        match (self.target.as_deref(), target) {
+            (now, next) if now == next => false,
+            (None, Some(next)) => {
+                self.target = Some(next.to_string());
+                false
+            }
+            (_, next) => {
+                let dropped = !self.areas.is_empty();
+                *self = VisualGuard {
+                    target: next.map(str::to_string),
+                    ..VisualGuard::default()
+                };
+                dropped
+            }
+        }
+    }
+
     /// Why `probe` must not run, or `None` when it may. It is refused only when every area
     /// it names is used up, so a probe that also looks somewhere new still runs.
     pub fn refusal(&self, probe: &VisualProbe) -> Option<String> {
@@ -620,7 +842,7 @@ impl VisualGuard {
         }
         let names: Vec<&str> = records.iter().map(|(name, _)| *name).collect();
         let mut text = format!(
-            "refused: DATA_MISSING for {}. Different heap probes for it keep failing, so another offset guess will not run. Resolve the live object through the engine instead: in Unity, through il2cpp or mono metadata and its static fields (`Camera.get_main`, `FindObjectsOfType`, the component's own `Transform`); in another engine, through its global object or interface (`GWorld`, `CreateInterface`). If that is not possible, report DATA_MISSING with this evidence so the planner can plan again. A sample that passes validation, reported as `\"validated\": true`, opens this area again.\nAlready rejected:",
+            "refused: DATA_MISSING for {}. Different heap probes for it keep failing, so another offset guess will not run. Resolve the live object through the engine instead: in Unity, through il2cpp or mono metadata and its static fields (`Camera.get_main`, `FindObjectsOfType`, the component's own `Transform`); in another engine, through its global object or interface (`GWorld`, `CreateInterface`). If that is not possible, report DATA_MISSING with this evidence so the planner can add a step that names another way to reach it. A sample that passes validation, reported as `\"validated\": true`, opens this area again.\nAlready rejected:",
             names.join(" and ")
         );
         for (_, record) in &records {
@@ -668,27 +890,46 @@ impl VisualGuard {
         result
     }
 
-    /// The planner changed the plan: every area gets a few new guesses. What was rejected
-    /// stays on record.
-    pub fn replanned(&mut self) {
-        for record in self.areas.values_mut() {
-            record.distinct = 0;
+    /// The planner added a step to its plan. An area gets a few new guesses when the step
+    /// names it and a way to reach it that no step has named for it before. Every other area
+    /// keeps its count, and what was rejected stays on record.
+    pub fn replanned(&mut self, title: &str, body: &str) {
+        for (area, strategy) in proposals(title, body) {
+            // Kept also when nothing has failed yet: guesses made under a plan are no reason
+            // to open the area for the same plan again.
+            let record = self.areas.entry(area).or_default();
+            if record.proposed.insert(strategy) {
+                record.distinct = 0;
+            }
         }
     }
 
     /// Takes in what an executor's run found. It started from `seed`, a copy of this guard
     /// at the handoff, and ended with `child`. Only what it added counts, so executors that
     /// ran side by side add up, and a plan changed meanwhile keeps its new guesses.
+    /// What an executor found for another binary than this guard's is left out. The
+    /// executor keeps its seed keyed with its own guard, so a seed for another binary than
+    /// the child's means the record was begun again and is no baseline.
     pub fn absorb(&mut self, seed: &Self, child: &Self) {
+        if self.target.is_none() {
+            self.bind_target(child.target());
+        }
+        if child.target != self.target || seed.target != child.target {
+            return;
+        }
         let holds = |record: &AreaRecord, fingerprint: u64| {
             record.rejected.iter().any(|r| r.fingerprint == fingerprint)
         };
         for area in VisualArea::ALL {
             let mut before = seed.areas.get(&area);
             let after = child.areas.get(&area);
-            // Only a validated sample removes an area's record.
-            let last = before.and_then(|b| b.rejected.last());
-            if last.is_some_and(|l| !after.is_some_and(|a| holds(a, l.fingerprint))) {
+            // Only a validated sample removes an area's record. An executor has no planner's
+            // steps to add, so a record begun again lacks the ways proposed before it.
+            let kept = |b: &AreaRecord, a: &AreaRecord| {
+                b.proposed.is_subset(&a.proposed)
+                    && b.rejected.last().is_none_or(|l| holds(a, l.fingerprint))
+            };
+            if before.is_some_and(|b| !after.is_some_and(|a| kept(b, a))) {
                 self.areas.remove(&area);
                 before = None;
             }
@@ -1047,15 +1288,33 @@ mod tests {
         let next = mem_read("camera", 0x50);
         assert!(resumed.visual.refusal(&next).unwrap().contains("0x13"));
 
-        // A new plan opens the area, but not for guesses already rejected.
-        resumed.visual.replanned();
+        // A new way opens the area, but not for guesses already rejected.
+        resumed.visual.replanned(UNITY_CAMERA, "");
         assert_eq!(resumed.visual.refusal(&next), None);
         resumed
             .visual
             .note(30, &mem_read("camera", 0x10), false, READ_FAILED);
         assert_eq!(resumed.visual.areas[&VisualArea::Camera].distinct, 0);
         fail(&mut resumed.visual, "camera", 0x50..0x53);
-        assert!(resumed.visual.refusal(&mem_read("camera", 0x60)).is_some());
+        let next = mem_read("camera", 0x60);
+        assert!(resumed.visual.refusal(&next).is_some());
+
+        // What was proposed is saved too, so the same way does not open it after a resume.
+        let saved = serde_json::to_string(&resumed).unwrap();
+        let mut resumed: StuckState = serde_json::from_str(&saved).unwrap();
+        resumed
+            .visual
+            .replanned("Find the main camera from il2cpp metadata", "");
+        assert!(resumed.visual.refusal(&next).is_some());
+
+        // A guard saved before it kept that still loads, and has its ways to go.
+        let mut old = serde_json::to_value(&resumed).unwrap();
+        let camera = &mut old["visual"]["areas"]["camera"];
+        assert!(camera.as_object_mut().unwrap().remove("proposed").is_some());
+        let mut old: StuckState = serde_json::from_value(old).unwrap();
+        assert!(old.visual.refusal(&next).is_some());
+        old.visual.replanned(UNITY_CAMERA, "");
+        assert_eq!(old.visual.refusal(&next), None);
 
         // A run saved before there was a guard still loads.
         let mut old = serde_json::to_value(StuckState::default()).unwrap();
@@ -1087,10 +1346,13 @@ mod tests {
         assert_eq!(planner, before);
 
         // A plan changed while one works keeps its new guesses, less those that one used.
-        planner.replanned();
+        planner.replanned(UNITY_CAMERA, "");
         fail(&mut three, "camera", 0x30..0x31);
         planner.absorb(&seed, &three);
-        assert_eq!(planner.areas[&VisualArea::Camera].distinct, 1);
+        let camera = &planner.areas[&VisualArea::Camera];
+        assert_eq!(camera.distinct, 1);
+        // Nor does what an executor brings back forget the way that was proposed.
+        assert_eq!(camera.proposed, BTreeSet::from([Strategy::Engine]));
 
         // A sample an executor validated opens the area for the whole goal.
         let seed = planner.clone();
@@ -1098,6 +1360,285 @@ mod tests {
         child.note(50, &mem_read("camera", 1), true, r#"{"validated": true}"#);
         planner.absorb(&seed, &child);
         assert_eq!(planner, VisualGuard::default());
+
+        // Also when nothing had failed yet and the executor went on to fail after it.
+        planner.replanned(UNITY_CAMERA, "");
+        let seed = planner.clone();
+        let mut child = seed.clone();
+        child.note(60, &mem_read("camera", 1), true, r#"{"validated": true}"#);
+        fail(&mut child, "camera", 0x40..0x41);
+        planner.absorb(&seed, &child);
+        assert_eq!(planner, child);
+    }
+
+    const UNITY_CAMERA: &str = "Resolve the camera through il2cpp Camera.get_main";
+
+    /// A guard with the camera, the transform, and the rig used up.
+    fn used_up() -> VisualGuard {
+        let mut guard = VisualGuard::default();
+        fail(&mut guard, "camera", 0x10..0x13);
+        fail(&mut guard, "transform", 0x20..0x23);
+        fail(&mut guard, "skeleton", 0x30..0x33);
+        guard
+    }
+
+    /// The areas a step opens in a guard with all of them used up.
+    fn opened(title: &str, body: &str) -> Vec<VisualArea> {
+        let mut guard = used_up();
+        fail(&mut guard, "entity list", 0x40..0x43);
+        guard.replanned(title, body);
+        VisualArea::ALL
+            .into_iter()
+            .filter(|area| guard.areas[area].distinct == 0)
+            .collect()
+    }
+
+    #[test]
+    fn trivial_steps_open_no_area() {
+        for (title, body) in [
+            ("Update the README", ""),
+            ("Build and run the tests", "cargo test"),
+            // An area with no way to it, or only more of the same.
+            ("Find the camera", ""),
+            ("Fix the camera menu", "Move the slider."),
+            (
+                "Try more camera offsets on the heap",
+                "Read 0x100 to 0x400.",
+            ),
+            // A way that is for no visual input.
+            ("Read the health through il2cpp", ""),
+            // Paperwork about both.
+            ("Document the camera", "Say it is read through il2cpp."),
+            (
+                "Tidy up",
+                "Rename the il2cpp camera file to use snake case.",
+            ),
+            ("Clean the il2cpp camera file", ""),
+            // A way that is ruled out.
+            ("Find the camera without il2cpp", ""),
+            ("Find the camera", "Do not use metadata, guess offsets."),
+            ("Read the camera from the heap instead of GWorld", ""),
+        ] {
+            assert_eq!(opened(title, body), [], "{title} / {body}");
+        }
+    }
+
+    #[test]
+    fn a_step_opens_only_the_area_it_names_a_new_way_to() {
+        use VisualArea::*;
+        for (title, body, areas) in [
+            (UNITY_CAMERA, "", vec![Camera]),
+            // Unity, Unreal, Source.
+            (
+                "Resolve player transforms with FindObjectsOfType",
+                "",
+                vec![Transform],
+            ),
+            ("Walk GWorld to the entity list", "", vec![EntityList]),
+            (
+                "Get the entity list from CreateInterface",
+                "",
+                vec![EntityList],
+            ),
+            // The way is in the detail, the area in the title.
+            (
+                "Find the bones",
+                "The heap did not work. Use mono metadata.",
+                vec![Rig],
+            ),
+            // Not the engine, but not offsets either.
+            (
+                "Capture the view matrix from the constant buffer",
+                "",
+                vec![Camera],
+            ),
+            (
+                "Find the camera",
+                "Trace it with a hardware breakpoint.",
+                vec![Camera],
+            ),
+            // Areas that are only mentioned stay as they are.
+            (
+                "Resolve the camera through il2cpp, keep the transforms",
+                "Then draw the skeleton; check the entity list.",
+                vec![Camera],
+            ),
+            (
+                "Fix the camera and the bones",
+                "Do not guess offsets, resolve the camera through static fields.",
+                vec![Camera],
+            ),
+            (
+                "Resolve the camera and transforms through il2cpp",
+                "",
+                vec![Camera, Transform],
+            ),
+        ] {
+            assert_eq!(opened(title, body), areas, "{title} / {body}");
+        }
+    }
+
+    #[test]
+    fn a_way_opens_an_area_once() {
+        let mut guard = used_up();
+        let refused = |guard: &VisualGuard, what: &str| {
+            let probe = mem_read(what, 0x999);
+            guard.refusal(&probe).is_some()
+        };
+        guard.replanned(UNITY_CAMERA, "");
+        assert!(!refused(&guard, "camera"));
+        assert!(refused(&guard, "transform") && refused(&guard, "bones"));
+        fail(&mut guard, "camera", 0x50..0x53);
+        for again in [
+            UNITY_CAMERA,
+            "Resolve the main camera from IL2CPP metadata",
+            "Use FindObjectsOfType for the camera",
+            "Read the camera through its static fields",
+        ] {
+            guard.replanned(again, "");
+            assert!(refused(&guard, "camera"), "{again}");
+        }
+        // Nor does it give back guesses while some are left.
+        guard.replanned("Find the camera by xrefs in the decompiled code", "");
+        fail(&mut guard, "camera", 0x60..0x62);
+        guard.replanned("Find the camera with a signature scan", "");
+        assert_eq!(guard.areas[&VisualArea::Camera].distinct, 2);
+
+        // The guesses made under a plan are no reason to open the area for it again.
+        let mut guard = VisualGuard::default();
+        guard.replanned(UNITY_CAMERA, "");
+        fail(&mut guard, "camera", 0x10..0x14);
+        guard.replanned("Resolve the camera through il2cpp once more", "");
+        assert!(refused(&guard, "camera"));
+        // A validated sample starts it over, ways included.
+        guard.note(50, &mem_read("camera", 1), true, r#"{"validated": true}"#);
+        assert_eq!(guard, VisualGuard::default());
+    }
+
+    const BINARY_A: &str = "aa";
+    const BINARY_B: &str = "bb";
+
+    #[test]
+    fn rejected_guesses_keep_to_the_binary_they_were_made_against() {
+        let refused = |guard: &VisualGuard| guard.refusal(&mem_read("camera", 0x999)).is_some();
+        // Guesses made before the binary was known are taken to be for the first one known.
+        let mut guard = used_up();
+        assert_eq!(guard.target(), None);
+        assert!(!guard.bind_target(Some(BINARY_A)));
+        assert_eq!(guard.target(), Some(BINARY_A));
+        assert!(refused(&guard));
+
+        // The same binary keeps them, also through a save and a resume.
+        assert!(!guard.bind_target(Some(BINARY_A)));
+        let saved = serde_json::to_string(&StuckState {
+            visual: guard.clone(),
+            ..StuckState::default()
+        })
+        .unwrap();
+        assert!(saved.contains(BINARY_A), "{saved}");
+        let mut resumed: StuckState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(resumed.visual, guard);
+        assert!(!resumed.visual.bind_target(Some(BINARY_A)));
+        assert!(refused(&resumed.visual));
+
+        // Another binary starts over, and is the guard's binary from then on.
+        let mut other = guard.clone();
+        assert!(other.bind_target(Some(BINARY_B)));
+        assert_eq!(other.target(), Some(BINARY_B));
+        assert!(!refused(&other));
+        assert!(other.areas.is_empty());
+        fail(&mut other, "camera", 0x10..0x14);
+        assert!(refused(&other));
+        // Going back is another change: what was rejected for B does not follow to A.
+        assert!(other.bind_target(Some(BINARY_A)));
+        assert!(!refused(&other));
+
+        // Losing the binary, as when a resume switches to a game with none known, also
+        // starts over, and a later binary is not handed the old guesses.
+        let mut lost = guard.clone();
+        assert!(lost.bind_target(None));
+        assert_eq!(lost, VisualGuard::default());
+        assert!(!lost.bind_target(Some(BINARY_B)));
+        assert!(!refused(&lost));
+
+        // A guard saved before guards had a binary loads, and goes to the first one known.
+        let mut old = serde_json::to_value(&guard).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("target").is_some());
+        let mut old: VisualGuard = serde_json::from_value(old).unwrap();
+        assert_eq!(old.target(), None);
+        assert!(!old.bind_target(Some(BINARY_B)));
+        assert!(refused(&old));
+    }
+
+    #[test]
+    fn an_executor_on_another_binary_adds_nothing_to_its_planner() {
+        let mut planner = used_up();
+        planner.bind_target(Some(BINARY_A));
+        let before = planner.clone();
+
+        // The executor moved to B, and keys its seed to B with its guard, as the
+        // supervisor does. What it found there stays out of A's record.
+        let mut seed = planner.clone();
+        let mut child = seed.clone();
+        child.bind_target(Some(BINARY_B));
+        seed.bind_target(Some(BINARY_B));
+        fail(&mut child, "transform", 0x70..0x74);
+        planner.absorb(&seed, &child);
+        assert_eq!(planner, before);
+        // Nor does its record begun again read as a validated sample that clears A.
+        let mut unkeyed = planner.clone();
+        unkeyed.absorb(&before, &child);
+        assert_eq!(unkeyed, before);
+
+        // The planner moved to B while the executor stayed on A.
+        let mut moved = planner.clone();
+        moved.bind_target(Some(BINARY_B));
+        let seed = before.clone();
+        let mut child = seed.clone();
+        fail(&mut child, "entity list", 0x40..0x43);
+        moved.absorb(&seed, &child);
+        assert_eq!(moved.target(), Some(BINARY_B));
+        assert!(moved.areas.is_empty());
+
+        // An executor that went to B and back to A brings back only what it found on A
+        // since, and the planner's record for A stays.
+        let mut seed = before.clone();
+        let mut child = seed.clone();
+        for target in [BINARY_B, BINARY_A] {
+            child.bind_target(Some(target));
+            seed.bind_target(Some(target));
+        }
+        assert!(seed.areas.is_empty());
+        fail(&mut child, "entity list", 0x40..0x43);
+        planner.absorb(&seed, &child);
+        assert_eq!(planner.target(), Some(BINARY_A));
+        for area in [
+            VisualArea::Camera,
+            VisualArea::Transform,
+            VisualArea::EntityList,
+        ] {
+            assert_eq!(planner.areas[&area].distinct, 3, "{area:?}");
+        }
+
+        // The same binary on both sides adds up as before.
+        let seed = before.clone();
+        let mut child = seed.clone();
+        fail(&mut child, "entity list", 0x40..0x42);
+        let mut same = before.clone();
+        same.absorb(&seed, &child);
+        assert_eq!(same.areas[&VisualArea::EntityList].distinct, 2);
+        assert_eq!(same.target(), Some(BINARY_A));
+
+        // A planner that knew no binary takes the executor's, with what it found there.
+        let mut unknown = VisualGuard::default();
+        let mut seed = unknown.clone();
+        let mut child = seed.clone();
+        child.bind_target(Some(BINARY_B));
+        seed.bind_target(Some(BINARY_B));
+        fail(&mut child, "camera", 0x10..0x12);
+        unknown.absorb(&seed, &child);
+        assert_eq!(unknown.target(), Some(BINARY_B));
+        assert_eq!(unknown.areas[&VisualArea::Camera].distinct, 2);
     }
 
     #[test]

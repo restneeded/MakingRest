@@ -7,6 +7,8 @@
 #include "entity_snapshot.hpp"
 #include "entity_snapshot.hpp"
 
+#include "../../../../payload/templates/overlay-d3d11/visibility.hpp"
+
 #include <array>
 #include <cstdio>
 #include <functional>
@@ -848,6 +850,63 @@ void check_visibility() {
     rejected("max_age not finite", [](Layout& l) { l.visibility.max_age = kNan; });
 }
 
+// Snapshot flags cast to visibility.hpp's states, through its gate, selection and appearance.
+void check_visibility_casts() {
+    namespace vis = makingrest::visibility;
+    VisibleWorld world;
+    // The unknown and occluded bones are nearer the middle than the visible one.
+    world.put_flags(world.at(0) + kBoneFlags, 7, 0, 1);
+    world.memory.put<std::uint32_t>(world.at(1) + kGeneration, 97);  // Stale, so all unknown
+    Collector collector;
+    collector.update(world.memory.reader(64), world.layout);
+    const auto snapshot = collector.current();
+    expect_flags("flags to cast", *snapshot, 0, "V?OV", "1001");
+    expect_flags("stale flags to cast", *snapshot, 1, "????", "0000");
+
+    vis::SelectionParams params;
+    params.fov_radius_px = 100.0f;
+    params.freshness.current_generation = snapshot->frame;
+    const auto candidates_for = [&](const Entity& entity) {
+        std::vector<vis::TargetCandidate> result;
+        for (std::size_t b = 0; b < entity.bone_count; ++b) {
+            vis::TargetCandidate candidate;
+            candidate.screen_x = static_cast<float>(b);
+            candidate.bone_id = static_cast<std::uint32_t>(b);
+            candidate.entity_id = entity.address;
+            candidate.visibility.state =
+                static_cast<vis::Visibility>(snapshot->bone_visibility_of(entity)[b]);
+            candidate.visibility.generation = snapshot->frame;
+            result.push_back(candidate);
+        }
+        return result;
+    };
+
+    const auto mixed = candidates_for(snapshot->entities[0]);
+    report("cast flags keep their gates",
+           mixed.size() == 3 &&
+               vis::gate_candidate(mixed[0], params) == vis::Gate::Unknown &&
+               vis::gate_candidate(mixed[1], params) == vis::Gate::Occluded &&
+               vis::gate_candidate(mixed[2], params) == vis::Gate::Eligible);
+    report("cast flags keep their appearance",
+           mixed.size() == 3 &&
+               vis::select_appearance(mixed[0].visibility, params.freshness) ==
+                   vis::Appearance::None &&
+               vis::select_appearance(mixed[1].visibility, params.freshness) ==
+                   vis::Appearance::Occluded &&
+               vis::select_appearance(mixed[2].visibility, params.freshness) ==
+                   vis::Appearance::Visible);
+    vis::TargetLock lock;
+    const auto chosen = vis::select_target(mixed.data(), mixed.size(), params, lock);
+    report("only the visible bone is selected after a cast",
+           chosen.target != nullptr && chosen.target->bone_id == 2 && chosen.stats.eligible == 1);
+
+    const auto stale = candidates_for(snapshot->entities[1]);
+    vis::TargetLock stale_lock;
+    const auto none = vis::select_target(stale.data(), stale.size(), params, stale_lock);
+    report("cast unknown flags select nothing", none.target == nullptr && !stale_lock.active &&
+                                                    none.stats.rejected_unknown == 3);
+}
+
 constexpr std::uint64_t kFrame = 0x51000000;
 constexpr std::uint64_t kActiveCamera = 0x52000000;  // A pointer to one of the cameras
 constexpr std::uint64_t kCameras = 0x53000000;
@@ -1350,6 +1409,7 @@ int main() {
     check_bounds();
     check_order();
     check_visibility();
+    check_visibility_casts();
     check_semantic_values();
     check_semantic_partial();
     check_semantic_stale();

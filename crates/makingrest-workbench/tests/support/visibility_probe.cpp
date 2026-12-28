@@ -1,11 +1,33 @@
 // visibility_probe.cpp - standalone checks for overlay-d3d11/visibility.hpp.
 // Build: cl /nologo /EHsc /std:c++17 /W4 /WX visibility_probe.cpp
 #include "../../../../payload/templates/overlay-d3d11/visibility.hpp"
+// Second, so that visibility.hpp can't lean on it.
+#include "../../../../payload/templates/external/entity_snapshot.hpp"
 
 #include <cstdio>
 #include <limits>
+#include <type_traits>
 
 using namespace makingrest::visibility;
+
+// A plain cast between the two headers' states must keep its meaning, in both directions.
+using SnapshotVisibility = makingrest_snapshot::Visibility;
+static_assert(static_cast<int>(Visibility::Unknown) == 0, "Unknown is 0");
+static_assert(static_cast<int>(Visibility::Occluded) == 1, "Occluded is 1");
+static_assert(static_cast<int>(Visibility::Visible) == 2, "Visible is 2");
+static_assert(Visibility{} == Visibility::Unknown, "a zeroed state is Unknown");
+static_assert(std::is_same<std::underlying_type_t<Visibility>,
+                           std::underlying_type_t<SnapshotVisibility>>::value,
+              "both states have the same size");
+static_assert(static_cast<Visibility>(SnapshotVisibility::Unknown) == Visibility::Unknown &&
+                  static_cast<Visibility>(SnapshotVisibility::Occluded) == Visibility::Occluded &&
+                  static_cast<Visibility>(SnapshotVisibility::Visible) == Visibility::Visible,
+              "snapshot states cast to selection states");
+static_assert(
+    static_cast<SnapshotVisibility>(Visibility::Unknown) == SnapshotVisibility::Unknown &&
+        static_cast<SnapshotVisibility>(Visibility::Occluded) == SnapshotVisibility::Occluded &&
+        static_cast<SnapshotVisibility>(Visibility::Visible) == SnapshotVisibility::Visible,
+    "selection states cast to snapshot states");
 
 static int g_failures = 0;
 static int g_checks = 0;

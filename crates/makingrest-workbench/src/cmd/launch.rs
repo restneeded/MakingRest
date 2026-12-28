@@ -1,8 +1,12 @@
 //! `makingrest-wb launch`
 //!
-//! The output names the exact binary that was started: its path, SHA-256, and pid. A build that
-//! is already running is reported instead of started again, so a screenshot or a log can only
-//! belong to one instance.
+//! The output names the exact binary that was started: its path, SHA-256, and pid. On this machine
+//! a build that is already running is reported instead of started again, so a screenshot or a log
+//! can only belong to one instance.
+//!
+//! The paired agent cannot list processes, so none of that holds with `--remote`. The output then
+//! names the file that was staged and the pid the agent got for it, and says that which copies are
+//! running there is unknown.
 
 use super::instances::{self, Instance};
 use crate::build::{
@@ -114,6 +118,11 @@ pub fn run(args: LaunchArgs) -> Result<ExitCode, TypedFailure> {
             "sha256": sha256,
             "build_sha256": built.as_ref().map(|artifact| &artifact.sha256),
             "matches_build": matches_build(built.as_ref(), &sha256),
+            // `sha256` is the staged file. Nothing on the agent says what is running: it has no
+            // process list, and its window list shows neither hidden copies nor image paths.
+            "running_sha256": null,
+            "remote_instance_state": "unknown",
+            "duplicate_check": "unavailable",
         }))?;
         return Ok(ExitCode::SUCCESS);
     }

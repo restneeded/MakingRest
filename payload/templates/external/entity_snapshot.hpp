@@ -2,7 +2,8 @@
 
 // Collects the fields a frame needs in a few large reads, checks them, and publishes them together
 // as an immutable snapshot. It never touches a process itself: memory is read through a callback.
-// A matrix or positions that have to be computed come from Layout::semantic.
+// It doesn't find the active camera or walk transforms either. When the matrix or positions have to
+// be computed, the application does that in the callbacks it sets in Layout::semantic.
 //
 //   makingrest_snapshot::Collector collector;
 //   collector.update(reader, layout);          // Once per frame, or on a thread of its own
@@ -281,10 +282,11 @@ struct SemanticPosition {
     std::optional<std::uint64_t> generation;
 };
 
-// Works out the matrix and positions where no fixed address or offset holds them, such as the matrix
-// of whichever camera is active, or a position that is the product of a transform hierarchy. Set all
-// three callbacks or none. They replace Layout::view_matrix and Layout::position, which must then
-// stay 0: there is no falling back from one kind of source to the other.
+// Callbacks supplied by the application, for a matrix and positions that no fixed address or offset
+// holds, such as the matrix of whichever camera is active, or a position that is the product of a
+// transform hierarchy. The callbacks find and compute these. This header only calls them and checks
+// what they return. Set all three or none. They replace Layout::view_matrix and Layout::position,
+// which must then stay 0: there is no falling back from one kind of source to the other.
 //
 // Each is called on every update, so a change of camera shows in the next snapshot. Return false
 // when the operation itself failed, which abandons the update.

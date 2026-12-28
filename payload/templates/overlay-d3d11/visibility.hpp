@@ -23,10 +23,12 @@
 namespace makingrest {
 namespace visibility {
 
+// The values match makingrest_snapshot::Visibility in entity_snapshot.hpp, so a cast between the
+// two keeps its meaning. Unknown is 0, so zeroed memory is never visible.
 enum class Visibility : std::uint8_t {
-    Visible,
-    Occluded,
-    Unknown,
+    Unknown = 0,
+    Occluded = 1,
+    Visible = 2,
 };
 
 struct VisibilitySample {

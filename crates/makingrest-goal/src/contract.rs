@@ -1,7 +1,9 @@
 //! The goal contract: what the run is for, the checks that decide when it is done, and
 //! its budget in steps and wall clock time. There is no money budget.
 
-use crate::requirements::{Proof, Requirement, RequirementKind, derive_requirements};
+use crate::requirements::{
+    Proof, Requirement, RequirementKind, derive_requirements, upgrade_tracking,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -174,11 +176,12 @@ impl GoalContract {
         id
     }
 
-    /// Fills in the requirements from the goal's words when it has none yet. Returns
-    /// whether it did.
+    /// Fills in the requirements from the goal's words when it has none yet, and brings
+    /// those an older version stored up to the proof live tracking needs now. Returns
+    /// whether anything changed, so the caller knows to store and log it.
     pub fn ensure_requirements(&mut self) -> bool {
         if !self.requirements.is_empty() {
-            return false;
+            return upgrade_tracking(&self.goal, &mut self.requirements);
         }
         self.requirements = derive_requirements(&self.goal);
         !self.requirements.is_empty()
@@ -395,6 +398,143 @@ mod tests {
         let old = r#"{"goal": "g", "criteria": [], "max_steps": 5, "max_wall_secs": 60}"#;
         let old: GoalContract = serde_json::from_str(old).unwrap();
         assert!(old.requirements.is_empty());
+    }
+
+    /// A contract as an older version stored it, with these texts and proofs.
+    fn stored(goal: &str, items: &[(&str, &str)]) -> GoalContract {
+        let requirements: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(at, (text, proof))| {
+                serde_json::json!({"id": at + 1, "text": text, "kind": "deliverable", "proof": proof})
+            })
+            .collect();
+        let json = serde_json::json!({
+            "goal": goal, "criteria": [], "requirements": requirements,
+            "max_steps": 5, "max_wall_secs": 60,
+        });
+        serde_json::from_str(&json.to_string()).unwrap()
+    }
+
+    /// Checks that a stored contract comes out with `want` and nothing else changed.
+    fn upgrades(goal: &str, items: &[(&str, &str)], want: &[Proof]) {
+        let old = stored(goal, items);
+        let mut now = old.clone();
+        let changed = now.ensure_requirements();
+        let proofs: Vec<Proof> = now.requirements.iter().map(|r| r.proof).collect();
+        assert_eq!(proofs, want, "{goal}");
+        assert_eq!(changed, now != old, "{goal}");
+        // Once is enough.
+        assert!(!now.ensure_requirements(), "{goal}");
+        for (item, before) in now.requirements.iter_mut().zip(&old.requirements) {
+            item.proof = before.proof;
+        }
+        assert_eq!(now, old, "only proofs may change: {goal}");
+    }
+
+    const BARE: &str = "This is a previous cheat for rob run that needs to be fixed, im having esp issues not attaching to players";
+    const BARE_PART: &str = "im having esp issues not attaching to players";
+
+    #[test]
+    fn a_stored_esp_complaint_is_brought_up_to_visual_tracking() {
+        use Proof::VisualTracking;
+        // As release 2.0.6 stored it, and as the builds after it did.
+        upgrades(BARE, &[(BARE, "command")], &[VisualTracking]);
+        upgrades(
+            BARE,
+            &[(BARE, "screenshot"), (BARE_PART, "screenshot")],
+            &[VisualTracking; 2],
+        );
+        for goal in [
+            "ESP still is not sticking",
+            "the esp boxes are frozen",
+            "ESP won't track enemies",
+            "Make the ESP follow players",
+        ] {
+            upgrades(goal, &[(goal, "command")], &[VisualTracking]);
+            upgrades(goal, &[(goal, "screenshot")], &[VisualTracking]);
+        }
+        // "It" is the ESP the goal named, also when the item is read alone.
+        upgrades(
+            "Fix the ESP. It is still not sticking.",
+            &[
+                ("Fix the ESP", "screenshot"),
+                ("It is still not sticking", "screenshot"),
+            ],
+            &[VisualTracking; 2],
+        );
+    }
+
+    #[test]
+    fn a_stored_spoofer_and_esp_goal_changes_only_for_the_esp() {
+        let goal = "Fix the spoofer so it changes the serial. The ESP is not attaching to players.";
+        let spoofer = "Fix the spoofer so it changes the serial";
+        let esp = "The ESP is not attaching to players";
+        for proof in ["command", "screenshot"] {
+            upgrades(
+                goal,
+                &[(spoofer, "command"), (esp, proof)],
+                &[Proof::Command, Proof::VisualTracking],
+            );
+        }
+        // One sentence for both.
+        let joined = "Fix the spoofer and the ESP not attaching to players";
+        upgrades(joined, &[(joined, "command")], &[Proof::VisualTracking]);
+        upgrades(
+            joined,
+            &[
+                (joined, "screenshot"),
+                ("the ESP not attaching to players", "screenshot"),
+            ],
+            &[Proof::VisualTracking; 2],
+        );
+    }
+
+    #[test]
+    fn stored_requirements_that_track_nothing_keep_their_proofs() {
+        for goal in [
+            "The menu matches the mockup",
+            "Take a screenshot of the settings page",
+            "Add an ESP toggle to the menu",
+            "Change the ESP color to red",
+            "Show the ESP32 readings on the page",
+        ] {
+            upgrades(goal, &[(goal, "screenshot")], &[Proof::Screenshot]);
+        }
+        // What a goal file asks for, next to an ESP complaint.
+        upgrades(
+            BARE,
+            &[
+                ("the menu matches the mockup", "screenshot"),
+                ("the spoofer changes the serial", "command"),
+                ("it runs on the real server", "live_test"),
+                ("the log names every hook", "log"),
+                ("I like it", "user_confirmation"),
+                // Its own words for a command, not the goal's.
+                ("the esp follow math passes its unit tests", "command"),
+            ],
+            &[
+                Proof::Screenshot,
+                Proof::Command,
+                Proof::LiveTest,
+                Proof::Log,
+                Proof::UserConfirmation,
+                Proof::Command,
+            ],
+        );
+    }
+
+    #[test]
+    fn visual_tracking_is_stored_and_read_back() {
+        // What the store keeps of a new run.
+        let mut new = GoalContract::new("ESP still is not sticking", 5, 60);
+        new.ensure_requirements();
+        let stored = serde_json::to_string(&new).unwrap();
+        assert!(stored.contains(r#""proof":"visual_tracking""#), "{stored}");
+        assert_eq!(serde_json::from_str::<GoalContract>(&stored).unwrap(), new);
+        let file = r#"{"goal": "g", "requirements": [{"text": "boxes stay on", "proof": "visual_tracking"}]}"#;
+        let file = GoalContract::from_json(file, 1, 1).unwrap();
+        assert_eq!(file.requirements[0].proof, Proof::VisualTracking);
     }
 
     #[test]

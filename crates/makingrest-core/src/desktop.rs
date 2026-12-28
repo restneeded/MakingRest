@@ -109,6 +109,8 @@ const LOOK_AFTER: [&str; 9] = [
 pub const NO_SCREEN_PROMPT: &str = "Desktop: you have no desktop tools here, because no windows were approved for this run, or because you work side by side with other executors, who get no screen. Never write or run a script or a shell command that moves the mouse, presses keys, finds, focuses, or resizes windows, or captures the screen (pyautogui, pynput, pywinauto, SendKeys, user32 calls such as SetCursorPos or SendInput, AutoHotkey, and the like): the runtime refuses it before it runs. If the work needs the screen, do the rest, and say in your report, or when you finish, which part needs it.";
 /// What the system prompt says of `record_screen`, for a model that takes images.
 const RECORD_PROMPT: &str = " For changes that a still image misses, record_screen shows four timed frames of the window in one picture.";
+/// What a paired session whose overlay is drawn on this machine adds of `record_screen`.
+const OVERLAY_HERE_PROMPT: &str = " This is a DMA run: the overlay is drawn on this machine, not on the paired game machine. record_screen records the overlay here by default, and only that recording is evidence of live visual tracking; record_screen {\"screen\": \"game\"} records the paired game machine, for the game alone. Screenshots, clicks, and ui_tree stay on the paired game machine.";
 /// How long `open_app` waits for the program's first window.
 const APP_WINDOW_WAIT: Duration = Duration::from_secs(30);
 
@@ -119,6 +121,28 @@ pub const DEFAULT_MAX_IMAGE: (u32, u32) = (1280, 800);
 /// is due.
 const RECORD_FRAMES: u32 = 4;
 const RECORD_EVERY: Duration = Duration::from_millis(250);
+/// Which machine a recording was made on, as its result says under `machine`, and, in a
+/// DMA run whose overlay is drawn on this machine, under `overlay_machine`.
+pub const LOCAL: &str = "local";
+pub const PAIRED: &str = "paired";
+
+/// Keeps a recording of the wrong machine from proving timed visual tracking: in a
+/// session whose overlay is drawn on another machine than the one recorded, such as the
+/// paired game machine in a DMA run, its frame times are dropped, so the finish audit
+/// takes it for a plain look at the screen. `data` is a `record_screen` result. Says
+/// whether it dropped them.
+pub fn drop_off_machine_timing(data: &mut Value) -> bool {
+    let (Some(machine), Some(overlay)) =
+        (data["machine"].as_str(), data["overlay_machine"].as_str())
+    else {
+        return false;
+    };
+    if machine == overlay {
+        return false;
+    }
+    data.as_object_mut()
+        .is_some_and(|d| d.remove("frames_at_ms").is_some())
+}
 /// Longest an action waits for the screen to stop changing before it gives up waiting.
 const SETTLE_MAX: Duration = Duration::from_millis(700);
 /// The same for a window that was already moving before the action, such as a game or a
@@ -677,6 +701,9 @@ pub struct DesktopSession {
     /// Process ids of programs `open_app` started on a paired desktop's machine, ended
     /// there when the session shuts down.
     remote_apps: Vec<u32>,
+    /// This machine's screen, where a DMA run's overlay draws, when the session's own
+    /// screen is the paired game machine's. `record_screen` records the overlay here.
+    overlay: Option<Guard>,
     last_hash: Option<String>,
     last_file: Option<PathBuf>,
     probe: Option<Probe>,
@@ -808,6 +835,7 @@ impl DesktopSession {
             browsers: Vec::new(),
             apps: Vec::new(),
             remote_apps: Vec::new(),
+            overlay: None,
             last_hash: None,
             last_file: None,
             probe: None,
@@ -844,6 +872,29 @@ impl DesktopSession {
     /// starts programs.
     pub fn paired(&self) -> bool {
         self.backend() == "remote"
+    }
+
+    /// Gives a paired session this machine's screen too, where a DMA run's overlay draws,
+    /// under the same scope. `record_screen` then records the overlay here, and the game
+    /// machine only when asked for `"screen": "game"`. A session whose screen is this
+    /// machine's already keeps it as it is.
+    pub fn with_overlay_screen(mut self, desktop: Box<dyn Desktop>) -> Self {
+        if self.paired() {
+            let stop = self.guard.stop_signal().clone();
+            self.overlay = Some(Guard::new(desktop, self.settings.scope.clone(), stop));
+        }
+        self
+    }
+
+    /// Whether the overlay is drawn on this machine while the screen is the paired game
+    /// machine's, so the two are recorded apart.
+    pub fn overlay_here(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Which machine the screen is, as recordings name it: `paired` or `local`.
+    fn machine(&self) -> &'static str {
+        if self.paired() { PAIRED } else { LOCAL }
     }
 
     /// The most recent screen hash the session saw, from a screenshot, a check, or a probe.
@@ -910,6 +961,9 @@ impl DesktopSession {
                 self.images,
                 installed.as_ref(),
             ));
+            if self.overlay.is_some() && self.images {
+                text.push_str(OVERLAY_HERE_PROMPT);
+            }
         }
         text
     }
@@ -963,7 +1017,14 @@ impl DesktopSession {
             spec(
                 RECORD_TOOL,
                 "Show four timed frames of an approved window, 250 ms apart, for changes that a still image misses. They come in one picture, in order from left to right and then top to bottom. Click coordinates keep referring to the last full screenshot, not to this picture.",
-                json!({"window": window, "window_id": window_id}),
+                if self.overlay.is_some() {
+                    json!({
+                        "window": window, "window_id": window_id,
+                        "screen": {"type": "string", "enum": ["overlay", "game"], "description": "Which machine to record. Default overlay: this machine, where the overlay is drawn, the only evidence of live visual tracking. game: the paired game machine, for the game alone, without the overlay."}
+                    })
+                } else {
+                    json!({"window": window, "window_id": window_id})
+                },
                 &[],
             ),
             spec(
@@ -1306,12 +1367,29 @@ impl DesktopSession {
     /// screenshot stays the one that clicks, zooms, and waits for a region refer to.
     fn record_tool(&mut self, args: &Value) -> Result<DesktopReply, ControlError> {
         let which = Which::of(args)?;
-        // A paired desktop keeps to the times on its own machine, in one exchange. One
-        // that cannot is captured frame by frame, like this machine's own desktop.
-        let recorded = match self.paired().then(|| self.record_there(&which)) {
-            Some(Err(ControlError::Unsupported(_))) | None => self.record_here(which)?,
-            Some(recorded) => recorded?,
+        // In a DMA run the overlay is drawn on this machine and the game on the paired
+        // one, so the overlay is recorded here unless the game is asked for.
+        let game = match str_arg(args, "screen") {
+            None | Some("overlay") => false,
+            Some("game") => true,
+            Some(other) => {
+                return Err(ControlError::Failed(format!(
+                    "screen has to be \"overlay\" or \"game\", not \"{other}\""
+                )));
+            }
         };
+        let on_overlay = self.overlay.is_some() && !game;
+        let recorded = if on_overlay {
+            self.record_overlay(&which)?
+        } else {
+            // A paired desktop keeps to the times on its own machine, in one exchange.
+            // One that cannot is captured frame by frame, like this machine's own desktop.
+            match self.paired().then(|| self.record_there(&which)) {
+                Some(Err(ControlError::Unsupported(_))) | None => self.record_here(which)?,
+                Some(recorded) => recorded?,
+            }
+        };
+        let machine = if on_overlay { LOCAL } else { self.machine() };
         let Recorded {
             frames,
             times,
@@ -1339,12 +1417,32 @@ impl DesktopSession {
             sheet.height,
             path.display()
         );
+        if self.overlay.is_some() {
+            content.push_str(if on_overlay {
+                " It is of this machine, where the overlay is drawn."
+            } else {
+                " It is of the paired game machine, which does not show the overlay drawn on this machine, so it is no evidence of live visual tracking; record the overlay without screen: \"game\" for that."
+            });
+        }
         if !self.images {
             content.push_str(
                 " This model does not take images, so the picture is not shown. Use ui_tree to read the window.",
             );
         }
         let screenshot = path.display().to_string();
+        let mut extra = json!({
+            "screenshot": screenshot,
+            "screen_hash": hash,
+            "method": capture.method,
+            "area": capture.area,
+            "frames_at_ms": times,
+            "machine": machine,
+        });
+        if self.overlay.is_some() {
+            extra["overlay_machine"] = json!(LOCAL);
+        }
+        // A recording of the game machine shows no overlay drawn here.
+        drop_off_machine_timing(&mut extra);
         Ok(DesktopReply {
             ok: true,
             content,
@@ -1353,13 +1451,63 @@ impl DesktopSession {
                 hash: hash.clone(),
                 bytes,
             }),
-            extra: json!({
-                "screenshot": screenshot,
-                "screen_hash": hash,
-                "method": capture.method,
-                "area": capture.area,
-                "frames_at_ms": times,
-            }),
+            extra,
+        })
+    }
+
+    /// Takes the frames of `record_screen` one by one on this machine's screen, where a
+    /// DMA run's overlay is drawn, of the window picked before the first. With no window
+    /// named that is the front most approved one, a click-through overlay included.
+    fn record_overlay(&mut self, which: &Which) -> Result<Recorded, ControlError> {
+        let (cell_w, cell_h) = self.record_cell();
+        let overlay = self
+            .overlay
+            .as_mut()
+            .ok_or_else(|| ControlError::Failed("this machine's screen is not open".into()))?;
+        let picked = match which {
+            Which::Front if overlay.scope().full_desktop() => None,
+            Which::Front => Some(
+                overlay
+                    .approved_windows()?
+                    .into_iter()
+                    .find(|w| !w.minimized)
+                    .ok_or_else(|| {
+                        ControlError::NotFound(format!(
+                            "no approved window is open on this machine, where the overlay is drawn. Approved: {}",
+                            overlay.scope().describe()
+                        ))
+                    })?,
+            ),
+            Which::Title(t) => Some(overlay.pick_window(Some(t))?),
+            Which::Id(id) => Some(overlay.window_by_id(*id)?),
+        };
+        let target = picked
+            .as_ref()
+            .map_or(CaptureTarget::Desktop, |w| CaptureTarget::Window(w.id));
+        let started = Instant::now();
+        let mut frames = Vec::new();
+        let mut times = Vec::new();
+        let mut last = None;
+        for number in 0..RECORD_FRAMES {
+            std::thread::sleep((RECORD_EVERY * number).saturating_sub(started.elapsed()));
+            times.push(started.elapsed().as_millis() as u64);
+            let mut capture = overlay.capture_fresh(&target)?;
+            let frame = std::mem::take(&mut capture.frame);
+            if number + 1 == RECORD_FRAMES {
+                last = Some((frame.screen_hash(), capture));
+            }
+            frames.push(frame.fit_into(cell_w, cell_h).0);
+        }
+        self.spent.captures += RECORD_FRAMES;
+        self.spent.capturing += started.elapsed();
+        let (hash, capture) =
+            last.ok_or_else(|| ControlError::Failed("no frame was captured".into()))?;
+        Ok(Recorded {
+            frames,
+            times,
+            hash,
+            capture,
+            window: picked,
         })
     }
 
@@ -4248,6 +4396,150 @@ mod tests {
         assert!(!recording.ok && recording.image.is_none());
         assert_eq!(recording.content, shot.content);
         assert_eq!((fake.recordings(), fake.captures()), (0, 0));
+    }
+
+    /// A paired session of a DMA run, whose overlay is drawn on this machine: the game
+    /// machine has the helper open, and this one the overlay over it.
+    fn dma_session() -> (DesktopSession, FakeDesktop, FakeDesktop, tempfile::TempDir) {
+        let (s, paired, dir) = paired_session(false);
+        let here = FakeDesktop::new(vec![
+            FakeWindow::new(9, "Notes", Rect::new(0, 0, 300, 200)),
+            FakeWindow::new(5, "Helper overlay", Rect::new(100, 100, 400, 300)),
+        ]);
+        let s = s.with_overlay_screen(Box::new(here.clone()));
+        (s, paired, here, dir)
+    }
+
+    #[test]
+    fn a_dma_overlay_is_recorded_on_this_machine() {
+        let (mut s, paired, here, _dir) = dma_session();
+        assert!(s.overlay_here());
+        here.draw_over(numbered);
+        for args in [
+            json!({}),
+            json!({"screen": "overlay"}),
+            json!({"window": "overlay"}),
+        ] {
+            let before = here.captures();
+            let reply = s.call("record_screen", &args);
+            assert!(reply.ok, "{}", reply.content);
+            assert_eq!(here.captures() - before, 4, "{args}");
+            assert!(reply.content.contains("window_id 5"), "{}", reply.content);
+            assert!(
+                reply
+                    .content
+                    .contains("of this machine, where the overlay is drawn")
+            );
+            assert_eq!(reply.extra["machine"], LOCAL);
+            assert_eq!(reply.extra["overlay_machine"], LOCAL);
+            let times: Vec<u64> =
+                serde_json::from_value(reply.extra["frames_at_ms"].clone()).unwrap();
+            assert_eq!(times.len(), 4);
+            for (i, at) in times.iter().enumerate() {
+                assert!(*at >= 250 * i as u64, "{times:?}");
+            }
+        }
+        // The game machine was not asked for anything.
+        assert_eq!((paired.recordings(), paired.captures()), (0, 0));
+        // This machine's windows keep to the run's scope too.
+        let other = s.call("record_screen", &json!({"window_id": 9}));
+        assert!(other.refused(), "{}", other.content);
+        let wrong = s.call("record_screen", &json!({"screen": "both"}));
+        assert!(!wrong.ok && wrong.content.contains("\"overlay\" or \"game\""));
+    }
+
+    #[test]
+    fn game_recordings_stay_on_the_paired_machine_and_prove_no_tracking() {
+        // The game alone, in a DMA run: one recording made there, or frame by frame there
+        // by an agent that cannot record.
+        for can_record in [true, false] {
+            let (mut s, paired, here, _dir) = dma_session();
+            if !can_record {
+                paired.refuse_recordings();
+            }
+            let reply = s.call("record_screen", &json!({"screen": "game"}));
+            assert!(reply.ok, "{}", reply.content);
+            assert_eq!(paired.recordings(), u32::from(can_record));
+            assert_eq!(paired.captures(), 4);
+            assert_eq!(here.captures(), 0);
+            assert!(reply.content.contains("window_id 1"), "{}", reply.content);
+            assert!(
+                reply
+                    .content
+                    .contains("no evidence of live visual tracking"),
+                "{}",
+                reply.content
+            );
+            assert_eq!(reply.extra["machine"], PAIRED);
+            assert_eq!(reply.extra["overlay_machine"], LOCAL);
+            assert!(reply.extra.get("frames_at_ms").is_none(), "{}", reply.extra);
+            assert!(reply.image.is_some());
+        }
+        // Without an overlay on this machine the paired recording is as it was: one
+        // exchange there, with its times.
+        let (mut s, paired, _dir) = paired_session(false);
+        assert!(!s.overlay_here());
+        let reply = s.call("record_screen", &json!({"screen": "game"}));
+        assert!(reply.ok, "{}", reply.content);
+        assert_eq!(paired.recordings(), 1);
+        assert_eq!(reply.extra["machine"], PAIRED);
+        assert!(reply.extra.get("overlay_machine").is_none());
+        assert_eq!(reply.extra["frames_at_ms"].as_array().unwrap().len(), 4);
+        assert!(!reply.content.contains("overlay"));
+        // A session on this machine has its overlay here already and takes no second
+        // screen.
+        let (s, _, _dir) = session(false);
+        let s = s.with_overlay_screen(Box::new(FakeDesktop::new(Vec::new())));
+        assert!(!s.overlay_here());
+    }
+
+    #[test]
+    fn a_recording_of_the_wrong_machine_loses_its_frame_times() {
+        let frames = json!([0, 250, 500, 750]);
+        for (machine, overlay, kept) in [
+            (Some(LOCAL), Some(LOCAL), true),
+            (Some(PAIRED), Some(LOCAL), false),
+            (Some(PAIRED), None, true),
+            (Some(LOCAL), None, true),
+            (None, None, true),
+        ] {
+            let mut data = json!({"name": "record_screen", "ok": true, "frames_at_ms": frames});
+            if let Some(m) = machine {
+                data["machine"] = json!(m);
+            }
+            if let Some(o) = overlay {
+                data["overlay_machine"] = json!(o);
+            }
+            assert_eq!(drop_off_machine_timing(&mut data), !kept, "{data}");
+            assert_eq!(data.get("frames_at_ms").is_some(), kept, "{data}");
+        }
+    }
+
+    #[test]
+    fn a_dma_session_says_where_the_overlay_is_recorded() {
+        let (mut s, _, _, _dir) = dma_session();
+        let says = "record_screen records the overlay here by default";
+        assert!(s.prompt().contains(says), "{}", s.prompt());
+        let record = s
+            .specs()
+            .into_iter()
+            .find(|t| t.name == RECORD_TOOL)
+            .unwrap();
+        assert_eq!(
+            record.parameters["properties"]["screen"]["enum"],
+            json!(["overlay", "game"])
+        );
+        // A model without images is not sent to recordings it cannot see.
+        s.set_images(false);
+        assert!(!s.prompt().contains(says));
+        let (plain, _, _dir) = paired_session(false);
+        assert!(!plain.prompt().contains(says));
+        let record = plain
+            .specs()
+            .into_iter()
+            .find(|t| t.name == RECORD_TOOL)
+            .unwrap();
+        assert!(record.parameters["properties"].get("screen").is_none());
     }
 
     #[test]

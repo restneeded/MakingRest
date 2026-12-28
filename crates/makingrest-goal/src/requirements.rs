@@ -34,6 +34,9 @@ pub enum Proof {
     Log,
     /// A picture of the screen, or a visual check.
     Screenshot,
+    /// Timed frames of the running program, which show that what it draws keeps to its
+    /// live targets. One still picture cannot.
+    VisualTracking,
     /// Only the person can say.
     UserConfirmation,
 }
@@ -45,6 +48,7 @@ impl Proof {
             Proof::LiveTest => "live_test",
             Proof::Log => "log",
             Proof::Screenshot => "screenshot",
+            Proof::VisualTracking => "visual_tracking",
             Proof::UserConfirmation => "user_confirmation",
         }
     }
@@ -56,8 +60,14 @@ impl Proof {
             Proof::LiveTest => "a live test",
             Proof::Log => "log output",
             Proof::Screenshot => "a screenshot",
+            Proof::VisualTracking => "timed visual tracking evidence",
             Proof::UserConfirmation => "the person's confirmation",
         }
+    }
+
+    /// Whether a reader has to be given the pictures to judge it.
+    pub fn shown_in_pictures(self) -> bool {
+        matches!(self, Proof::Screenshot | Proof::VisualTracking)
     }
 }
 
@@ -112,8 +122,41 @@ pub struct LedgerItem {
 
 /// The requirements the words of `goal` state. Never empty for a goal with any text.
 pub fn derive_requirements(goal: &str) -> Vec<Requirement> {
-    let mut found: Vec<(String, RequirementKind, Proof)> = Vec::new();
+    derive_in(goal, Topic::of(goal))
+}
+
+/// Moves the requirements of a run stored before `VisualTracking` existed up to it, where
+/// the words ask for a drawing that keeps to live targets. Only the proof changes. Returns
+/// whether any did.
+///
+/// What needed a screenshot is read again by its own words. Release 2.0.6 gave the same
+/// words `Command`, which a goal file can also ask for, so that is raised only on an item
+/// that came from the words of `goal`.
+pub(crate) fn upgrade_tracking(goal: &str, requirements: &mut [Requirement]) -> bool {
     let topic = Topic::of(goal);
+    let derived = derive_in(goal, topic);
+    let mut upgraded = false;
+    for item in requirements {
+        let tracks = match item.proof {
+            Proof::Screenshot => derive_in(&item.text, topic)
+                .iter()
+                .any(|now| now.proof == Proof::VisualTracking),
+            Proof::Command => derived
+                .iter()
+                .any(|now| now.proof == Proof::VisualTracking && now.text == item.text),
+            _ => false,
+        };
+        if tracks {
+            item.proof = Proof::VisualTracking;
+            upgraded = true;
+        }
+    }
+    upgraded
+}
+
+/// The requirements `goal` states, when "ESP" and "it" mean what `topic` says.
+fn derive_in(goal: &str, topic: Topic) -> Vec<Requirement> {
+    let mut found: Vec<(String, RequirementKind, Proof)> = Vec::new();
     for line in goal.lines() {
         let line = strip_bullet(line.trim());
         if line.starts_with("```") || is_heading(line) {
@@ -142,7 +185,16 @@ pub fn derive_requirements(goal: &str) -> Vec<Requirement> {
             let proof = if opening != Proof::UserConfirmation
                 && is_mainly_visual(sentence, &parts, &listed, topic)
             {
-                Proof::Screenshot
+                // The sentence needs the most that any of its visual parts does.
+                if parts
+                    .iter()
+                    .chain([&sentence])
+                    .any(|part| needs_tracking(part, topic))
+                {
+                    Proof::VisualTracking
+                } else {
+                    Proof::Screenshot
+                }
             } else {
                 opening
             };
@@ -301,7 +353,7 @@ fn states_condition(part: &str, topic: Topic) -> bool {
     }
     matches!(
         proof_of(part, topic),
-        Proof::LiveTest | Proof::Log | Proof::Screenshot
+        Proof::LiveTest | Proof::Log | Proof::Screenshot | Proof::VisualTracking
     ) || words.has_any(&["/w3", "/w4", "/wx", "/wall", "warning", "warnings"])
         || words.starts_any(&["without", "no", "never", "do not", "don't", "must not"])
 }
@@ -396,24 +448,122 @@ fn names_esp(words: &Words, other: bool) -> bool {
     ]) {
         return false;
     }
-    // Work around an ESP that a command or a log does show, or that leaves it alone.
-    has_visual_fault(words)
-        || !(words.starts_any(&["do not", "dont", "never", "not", "no", "without", "leave"])
-            || words.has_any(&[
-                "unit test",
-                "unit tests",
-                "readme",
-                "docs",
-                "documentation",
-                "changelog",
-                "rename",
-                "compile error",
-                "compile errors",
-                "build error",
-                "build errors",
-                "logs",
-                "log file",
-            ]))
+    has_visual_fault(words) || !shows_off_screen(words)
+}
+
+/// Whether `words` ask for work around a drawing that a command or a log does show, or
+/// that leaves it alone.
+fn shows_off_screen(words: &Words) -> bool {
+    words.starts_any(&["do not", "dont", "never", "not", "no", "without", "leave"])
+        || words.has_any(&[
+            "unit test",
+            "unit tests",
+            "readme",
+            "docs",
+            "documentation",
+            "changelog",
+            "rename",
+            "compile error",
+            "compile errors",
+            "build error",
+            "build errors",
+            "logs",
+            "log file",
+        ])
+}
+
+/// What an overlay is drawn on.
+const TARGETS: [&str; 8] = [
+    "player", "players", "enemy", "enemies", "entity", "entities", "npc", "npcs",
+];
+
+/// Whether `words` ask for something drawn on live targets without calling it an ESP, such
+/// as "draw boxes around players".
+fn projects_onto_targets(words: &Words) -> bool {
+    words.has_any(&TARGETS)
+        && words.has_any(&[
+            "box", "boxes", "tracer", "tracers", "chams", "nametag", "nametags", "name tags",
+            "skeletons",
+        ])
+        && words.has_any(&[
+            "draw", "draws", "drawing", "project", "projected", "around", "over", "above", "on",
+            "onto", "attach", "attached", "stick", "stuck", "follow", "track",
+        ])
+        // Boxes of a form or a page, not of a scene.
+        && !words.has_any(&[
+            "page", "form", "dialog", "text box", "search box", "list", "website",
+        ])
+        && !shows_off_screen(words)
+}
+
+/// Whether `text` asks for a drawing that keeps to live targets, in what it says or as a
+/// bare "ESP" in a list of features.
+fn needs_tracking(text: &str, topic: Topic) -> bool {
+    tracks_live_targets(&Words::plain(text), topic)
+        || (!topic.other
+            && text.split([',', ';']).skip(1).any(|item| {
+                let item = item.trim().trim_end_matches('.').to_ascii_lowercase();
+                item.strip_prefix("and ").unwrap_or(&item).trim() == "esp"
+            }))
+}
+
+/// Whether what `words` ask for holds only when a drawing keeps to live targets as they
+/// and the camera move. The rest of what is visual, such as a menu, a toggle, or a color,
+/// shows in one picture.
+fn tracks_live_targets(words: &Words, topic: Topic) -> bool {
+    let complains = is_visual_complaint(words, topic);
+    if projects_onto_targets(words) {
+        return true;
+    }
+    if !complains && !names_esp(words, topic.other) {
+        return false;
+    }
+    let keeps_to = words.has_any(&[
+        "attach",
+        "attaches",
+        "attached",
+        "attaching",
+        "follow",
+        "follows",
+        "followed",
+        "following",
+        "stick",
+        "sticks",
+        "sticking",
+        "track",
+        "tracks",
+        "tracked",
+        "tracking",
+    ]);
+    if complains && (keeps_to || words.has_any(&TARGETS)) {
+        return true;
+    }
+    let interface = words.has_any(&[
+        "menu",
+        "toggle",
+        "checkbox",
+        "slider",
+        "button",
+        "dropdown",
+        "dialog",
+        "text box",
+        "keybind",
+        "hotkey",
+        "tab",
+        "page",
+        "settings",
+        "icon",
+        "font",
+        "color",
+        "colors",
+        "colour",
+        "colours",
+        "mockup",
+        "screenshot",
+        "screenshots",
+    ]);
+    // A color that changes with what can be seen is about the targets again.
+    !interface || words.has_any(&["visible", "visibility"])
 }
 
 /// Whether `words` say that something stopped keeping up: frozen, stuck, or not attaching,
@@ -519,7 +669,9 @@ fn is_visual_complaint(words: &Words, topic: Topic) -> bool {
 
 fn is_visual(text: &str, topic: Topic) -> bool {
     let words = Words::plain(text);
-    names_esp(&words, topic.other) || is_visual_complaint(&words, topic)
+    names_esp(&words, topic.other)
+        || is_visual_complaint(&words, topic)
+        || projects_onto_targets(&words)
 }
 
 /// Whether a sentence that joins several things is mainly about what an ESP shows, even
@@ -569,7 +721,11 @@ fn proof_of(text: &str, topic: Topic) -> Proof {
     // Before the live test, which a command can show: source that reads right does not
     // show that a box is on a player.
     if visual {
-        return Proof::Screenshot;
+        return if needs_tracking(text, topic) {
+            Proof::VisualTracking
+        } else {
+            Proof::Screenshot
+        };
     }
     if words.has_cvar()
         || words.has_any(&[
@@ -759,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn an_esp_complaint_needs_a_screenshot() {
+    fn an_esp_complaint_needs_visual_tracking() {
         for goal in [
             "im having esp issues not attaching to players",
             "ESP still is not sticking",
@@ -777,25 +933,81 @@ mod tests {
         ] {
             let all = derive_requirements(goal);
             assert_eq!(all[0].text, goal.trim_end_matches('.'));
-            assert_eq!(all[0].proof, Proof::Screenshot, "{all:#?}");
+            assert_eq!(all[0].proof, Proof::VisualTracking, "{all:#?}");
         }
+        // The complaint as it was made, after a clause about something else.
+        let bare = "This is a previous cheat for my game that needs to be fixed, im having esp issues not attaching to players";
+        let all = derive_requirements(bare);
+        assert_eq!(all[0].text, bare);
+        assert!(
+            all.iter().all(|r| r.proof == Proof::VisualTracking),
+            "{all:#?}"
+        );
         let all = derive_requirements("im having esp issues not attaching to players");
         assert_eq!(all.len(), 1, "{all:#?}");
         assert_eq!(all[0].kind, RequirementKind::Deliverable);
     }
 
     #[test]
-    fn making_an_esp_needs_a_screenshot() {
+    fn drawing_on_live_targets_needs_visual_tracking() {
         for goal in [
             "Create an ESP",
             "add player ESP boxes",
             "Build an ESP overlay in game",
             "Register the ESP draw callback",
             "Build a menu with radar, ESP",
+            "Color the ESP boxes by visibility",
+            "Draw boxes around players",
+            "Make the tracers stick to enemies, clean /W4",
+        ] {
+            let all = derive_requirements(goal);
+            assert_eq!(all[0].proof, Proof::VisualTracking, "{all:#?}");
+        }
+    }
+
+    #[test]
+    fn what_one_picture_shows_still_needs_only_a_screenshot() {
+        for goal in [
+            "The menu matches the mockup",
+            "Take a screenshot of the settings page",
+            "Add an ESP toggle to the menu",
+            "Change the ESP color to red",
+            "The dialog box is stuck",
         ] {
             let all = derive_requirements(goal);
             assert_eq!(all[0].proof, Proof::Screenshot, "{all:#?}");
         }
+        for goal in [
+            "Add a text box for the player name on the form",
+            "Write unit tests for the boxes drawn around players",
+            "Do not draw boxes around players",
+        ] {
+            let all = derive_requirements(goal);
+            assert_eq!(all[0].proof, Proof::Command, "{all:#?}");
+        }
+    }
+
+    #[test]
+    fn proofs_are_stored_by_name() {
+        for proof in [
+            Proof::Command,
+            Proof::LiveTest,
+            Proof::Log,
+            Proof::Screenshot,
+            Proof::VisualTracking,
+            Proof::UserConfirmation,
+        ] {
+            let stored = serde_json::to_value(proof).unwrap();
+            assert_eq!(stored, proof.as_str());
+            assert_eq!(serde_json::from_value::<Proof>(stored).unwrap(), proof);
+        }
+        assert!(Proof::Screenshot.shown_in_pictures());
+        assert!(Proof::VisualTracking.shown_in_pictures());
+        assert!(!Proof::LiveTest.shown_in_pictures());
+        assert_eq!(
+            Proof::VisualTracking.describe(),
+            "timed visual tracking evidence"
+        );
     }
 
     #[test]
@@ -807,15 +1019,15 @@ mod tests {
         assert_eq!(
             proofs,
             [
-                Proof::Screenshot,
-                Proof::Screenshot,
+                Proof::VisualTracking,
+                Proof::VisualTracking,
                 Proof::Command,
                 Proof::LiveTest,
             ],
             "{all:#?}"
         );
         let all = derive_requirements("im on the new build and having esp issues");
-        assert_eq!(all[0].proof, Proof::Screenshot, "{all:#?}");
+        assert_eq!(all[0].proof, Proof::VisualTracking, "{all:#?}");
 
         // A later sentence leans on the one that named it, and only when it does.
         let all =
@@ -823,7 +1035,7 @@ mod tests {
         let proofs: Vec<Proof> = all.iter().map(|r| r.proof).collect();
         assert_eq!(
             proofs,
-            [Proof::Screenshot, Proof::Screenshot, Proof::Command],
+            [Proof::VisualTracking, Proof::VisualTracking, Proof::Command],
             "{all:#?}"
         );
 

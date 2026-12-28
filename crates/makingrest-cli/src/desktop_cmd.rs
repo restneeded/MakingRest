@@ -160,7 +160,17 @@ pub fn open_desktop(
         || native_desktop().map_err(|e| e.to_string()),
         connect_paired,
     )?;
-    open_with(desktop, settings, run_dir, workdir, images)
+    let mut run = open_with(desktop, settings, run_dir, workdir, images)?;
+    // A DMA run draws its overlay on this machine, so its recordings are made here.
+    if run.session.paired() {
+        match native_desktop() {
+            Ok(here) => run.session = run.session.with_overlay_screen(here),
+            Err(e) => eprintln!(
+                "note: this machine's screen is not available ({e}), so the overlay drawn here cannot be recorded"
+            ),
+        }
+    }
+    Ok(run)
 }
 
 /// Whether a run with these settings uses the paired machine's screen: its workbench

@@ -5,9 +5,9 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
-#include "entity_snapshot.hpp"
 
 #ifdef MAKINGREST_OVERLAY
+#include "entity_snapshot.hpp"
 #include "overlay.hpp"
 
 static HANDLE g_process = nullptr;
