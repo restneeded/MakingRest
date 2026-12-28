@@ -919,6 +919,27 @@ fn a_scene_has_the_camera_and_every_entity() {
 }
 
 #[test]
+fn a_scene_is_serialized_with_its_points_and_errors() {
+    let mut root = scene_root(&[(SHOWN, [0.0, 0.0, -1.0]), (SHOWN, SHOWN)]);
+    put(&mut root, SCENE_LIST + 8, &0x9000u64.to_le_bytes());
+    let frame = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap();
+    let value = serde_json::to_value(&frame).unwrap();
+    assert_eq!(value["camera"]["role"], "view_matrix");
+    assert_eq!(value["camera"]["address"], CAMERA);
+    let found = &value["entities"][0];
+    assert_eq!(found["entity"], entity(0));
+    assert_eq!(found["world"]["ty"], "f32[3]");
+    assert_eq!(
+        found["world_screen"],
+        serde_json::json!({"x": 600.0, "y": 100.0})
+    );
+    assert_eq!(found["head"]["role"], "head_position");
+    assert!(found["head_screen"].is_null(), "{value}");
+    assert_eq!(value["errors"][0]["entity"], 0x9000);
+    assert_eq!(value["errors"][0]["error"]["code"], "ReadFailed");
+}
+
+#[test]
 fn a_scene_without_entities_is_only_the_camera() {
     let frame = evaluate_scene(&scene_root(&[]), &visual(), 800, 400, 10).unwrap();
     assert_eq!(frame.camera.address, CAMERA);

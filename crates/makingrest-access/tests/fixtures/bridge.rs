@@ -20,6 +20,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
     let mut memory: Vec<u8> = match mode {
         "blank" => vec![0; 64],
         "image" => image(),
+        "scene" => scene(),
         "large" | "large-gap" => (0..LARGE).map(|i| (i % 251) as u8).collect(),
         _ => (0..64).collect(),
     };
@@ -64,6 +65,23 @@ fn image() -> Vec<u8> {
     image[64..68].copy_from_slice(b"PE\0\0");
     image[68..88].fill(7);
     image
+}
+
+/// A perspective camera at 0x140, a pointer at 0x40 to an entity list, and two entities. The first
+/// has its position at 0x30, and the second is not in memory.
+fn scene() -> Vec<u8> {
+    let mut memory = vec![0; 0x200];
+    let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
+    for element in [0, 5, 10, 14] {
+        put(0x140 + element * 4, &1f32.to_le_bytes());
+    }
+    put(0x40, &(BASE + 0x80).to_le_bytes());
+    put(0x80, &(BASE + 0x100).to_le_bytes());
+    put(0x88, &0x9000u64.to_le_bytes());
+    for (axis, value) in [1f32, 1.0, 2.0].into_iter().enumerate() {
+        put(0x130 + axis * 4, &value.to_le_bytes());
+    }
+    memory
 }
 
 /// Long enough to fail a test, short enough not to stay behind for good.
@@ -127,7 +145,11 @@ fn list(mode: &str, op: &str) -> Value {
         _ => true,
     };
     assert!(offered, "asked for {op}");
-    let size = if mode.starts_with("large") { LARGE } else { 64 };
+    let size = match mode {
+        "large" | "large-gap" => LARGE,
+        "scene" => 0x200,
+        _ => 64,
+    };
     let mut item = if op == "modules" {
         json!({"name": "game.exe", "base": BASE, "size": size, "path": "C:\\game\\game.exe"})
     } else {

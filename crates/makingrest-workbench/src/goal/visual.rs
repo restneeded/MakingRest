@@ -168,3 +168,30 @@ pub fn status(
     common::print_json(&out)?;
     Ok(ExitCode::SUCCESS)
 }
+
+/// Reads the scene of the session's process once. The target is opened only for a recipe that
+/// is ready, and through the provider selected for it.
+pub fn check_scene(
+    binary: Option<&str>,
+    width: u32,
+    height: u32,
+    maximum: usize,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<ExitCode> {
+    let binary_id = target_binary(binary, session)?;
+    let visual = common::open_db()?.visual_status(&binary_id, Feature::Overlay)?;
+    if !visual.ready() {
+        return Err(TypedFailure::invalid_argument(
+            format!(
+                "the visual data is {} for {}",
+                visual.status, visual.feature
+            ),
+            "run `makingrest-wb goal visual-status` and bind the roles that are missing or invalid",
+        ));
+    }
+    let pid = common::resolve_pid(None, true)?;
+    let root = common::open_root("auto", pid, None)?;
+    let frame = makingrest_access::evaluate_scene(root.as_ref(), &visual, width, height, maximum)?;
+    common::print_json(&frame)?;
+    Ok(ExitCode::SUCCESS)
+}

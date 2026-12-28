@@ -9,7 +9,7 @@ pub mod trace;
 pub mod value;
 
 pub use driver::{DriverConfig, DriverRoot};
-pub use evaluate::{EvaluatedRole, evaluate_role};
+pub use evaluate::{EvaluatedRole, evaluate_role, evaluate_scene};
 pub use roots::ce::{CeClient, CePipeTransport, CeRoot, CeTransport};
 pub use roots::process::ProcessRoot;
 pub use roots::{

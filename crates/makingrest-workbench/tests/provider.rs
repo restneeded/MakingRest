@@ -6,8 +6,12 @@
 mod envelope_check;
 
 use envelope_check::{assert_error, assert_only_envelopes};
+use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::provider::BRIDGE_ENV;
-use makingrest_wbcore::{BinaryId, Mode, ProviderId, WorkbenchSession};
+use makingrest_wbcore::source::Provenance;
+use makingrest_wbcore::{
+    BinaryId, Confidence, FactStatus, Mode, ProviderId, Source, WorkbenchSession,
+};
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -1000,4 +1004,104 @@ fn a_check_of_one_bridge_says_nothing_about_another() {
     assert_eq!(env.status()["providers"][1]["status"], "unprobed");
     env.bridge = used;
     assert_eq!(env.status()["providers"][1]["status"], "validated");
+}
+
+impl Env {
+    /// Binds the roles of the fake bridge's `scene` memory to the session's binary.
+    fn bind_scene(&self) {
+        let session = WorkbenchSession::load(&self.session_path())
+            .unwrap()
+            .unwrap();
+        let mut db = BinaryDb::open(&self.dir.path().join("binary.db")).unwrap();
+        for (name, offset) in [("position", 0x30), ("health", 0x50)] {
+            db.record_fact(&FactWrite {
+                binary_id: session.binary.as_ref().unwrap().sha256.clone(),
+                kind: "field".into(),
+                key: format!("Entity::{name}"),
+                value: json!({"offset": offset, "ty": "f32"}),
+                status: FactStatus::Observed,
+                confidence: Confidence::Medium,
+                source: Source::new("test", "1", Provenance::Derived),
+                evidence: None,
+                carried_from: None,
+            })
+            .unwrap();
+        }
+        drop(db);
+        let places = json!([
+            {"struct": "Camera", "field": "matrix", "address": "game.exe+0x140", "evidence": "a"},
+            {"struct": "World", "field": "entities", "address": "game.exe+0x40", "evidence": "a"},
+            {"struct": "World", "field": "local", "address": "game.exe+0x48", "evidence": "a"},
+        ]);
+        let mut roles = vec![
+            json!({"role": "view_matrix", "kind": "binding", "key": "Camera::matrix", "ty": "f32[16]", "evidence": "a"}),
+            json!({"role": "entity_list", "kind": "binding", "key": "World::entities", "ty": "ptr", "evidence": "a"}),
+            json!({"role": "list_stride", "stride": 8, "evidence": "a"}),
+            json!({"role": "local_player", "kind": "binding", "key": "World::local", "ty": "ptr", "evidence": "a"}),
+            json!({"role": "feet", "kind": "field", "key": "Entity::position", "ty": "f32[3]", "evidence": "a"}),
+            json!({"role": "health", "kind": "field", "key": "Entity::health", "min": 0, "max": 100, "evidence": "a"}),
+        ];
+        for role in ["head_position", "armor", "team", "name", "skeleton_root"] {
+            roles.push(json!({"role": role, "absent": true, "evidence": "a"}));
+        }
+        let (exit, value) = self.wb(&["goal", "bind", "--batch", &places.to_string()]);
+        assert_eq!(exit, 0, "{value}");
+        let (exit, value) = self.wb(&["goal", "visual-bind", "--batch", &json!(roles).to_string()]);
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(value["visual"]["status"], "READY", "{value}");
+    }
+
+    fn check_scene(&self) -> (i32, Value) {
+        self.wb(&["goal", "visual-check", "--width", "800", "--height", "400"])
+    }
+}
+
+#[test]
+fn a_scene_is_read_through_the_selected_bridge() {
+    let env = Env::with_bridge("scene");
+    env.select_bridge();
+    env.bind_scene();
+    let (exit, value) = env.check_scene();
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["camera"]["role"], "view_matrix", "{value}");
+    assert_eq!(value["camera"]["address"], 0x1140);
+    let entities = value["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), 1, "{value}");
+    assert_eq!(entities[0]["entity"], 0x1100);
+    assert_eq!(entities[0]["world"]["address"], 0x1130);
+    assert_eq!(entities[0]["world_screen"], json!({"x": 600.0, "y": 100.0}));
+    assert_eq!(entities[0]["head"], Value::Null);
+    assert_eq!(value["errors"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["errors"][0]["entity"], 0x9000);
+    assert!(!env.requests().contains("write"));
+}
+
+#[test]
+fn an_incomplete_recipe_does_not_open_the_target() {
+    let env = Env::with_bridge("scene");
+    env.select_bridge();
+    let (exit, value) = env.check_scene();
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "InvalidArgument", "{value}");
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn a_scene_never_falls_back_from_a_failed_bridge_to_the_process() {
+    let env = Env::with_bridge("refuse");
+    env.select_bridge();
+    env.bind_scene();
+    let (exit, value) = env.check_scene();
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "BridgeFailed", "{value}");
+    assert_eq!(
+        value["attempts"],
+        json!([
+            attempt(BRIDGE, "configure", "succeeded"),
+            attempt(BRIDGE, "open", "succeeded"),
+            attempt(BRIDGE, "handshake", "failed"),
+        ])
+    );
 }

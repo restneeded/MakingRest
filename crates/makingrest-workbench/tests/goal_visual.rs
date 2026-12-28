@@ -1,4 +1,4 @@
-//! `goal visual-bind` and `goal visual-status`.
+//! `goal visual-bind`, `goal visual-status`, and `goal visual-check`.
 
 #[path = "support/envelope_check.rs"]
 mod envelope_check;
@@ -155,6 +155,23 @@ fn a_batch_makes_the_recipe_ready() {
     // A role is not a field to look for.
     let plan = env.ok(&["goal", "plan", "--goal", "health"]);
     assert!(!plan.to_string().contains("visual"), "{plan}");
+}
+
+#[test]
+fn a_check_needs_a_ready_recipe_before_a_target() {
+    let env = Env::new();
+    let check = ["goal", "visual-check", "--width", "800", "--height", "400"];
+    let fails = |code: &str, part: &str| {
+        let (exit, text) = env.run(&check);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_error(&value);
+        assert_eq!((exit, &value["code"]), (1, &json!(code)), "{value}");
+        assert!(value["message"].as_str().unwrap().contains(part), "{value}");
+    };
+    fails("InvalidArgument", "INCOMPLETE for overlay");
+    env.ok(&["goal", "visual-bind", "--batch", &recipe().to_string()]);
+    // Only now is the session's process looked for, and there is no session.
+    fails("SessionMissing", "no session");
 }
 
 #[test]

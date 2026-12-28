@@ -22,7 +22,7 @@ pub struct EvaluatedRole {
 }
 
 /// The camera and the entities of one pass over an entity list.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneFrame {
     pub camera: EvaluatedRole,
     /// The entities that could be read, in the order of the list.
@@ -33,7 +33,7 @@ pub struct SceneFrame {
 
 /// The positions of one entity. A screen point is `None` when the position is behind the
 /// camera or off the screen.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneEntity {
     pub entity: u64,
     pub world: EvaluatedRole,
@@ -44,7 +44,7 @@ pub struct SceneEntity {
 }
 
 /// Why an entity of the list is not in the scene.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneError {
     pub entity: u64,
     pub error: TypedFailure,
