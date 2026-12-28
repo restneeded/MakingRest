@@ -285,6 +285,7 @@ pub fn resume_run(
     state
         .passed_at_start
         .retain(|id| !late_updates.contains(id));
+    let (game, target) = (state.game_id.clone(), state.target_hash.clone());
     if settings.game_id.is_some() && settings.game_id != state.game_id {
         state.game_id = if settings.game_id.as_deref() == Some("none") {
             None
@@ -308,7 +309,7 @@ pub fn resume_run(
         state.early_audits = 0;
     }
     let mut sup = Supervisor::new(services, run_id, contract, settings, state, true);
-    sup.update_active_target()?;
+    sup.update_active_target_since(game, target)?;
     let replayed = replay(events, &sup.system);
     sup.messages = replayed.messages;
     sup.runtime_messages = replayed.runtime;

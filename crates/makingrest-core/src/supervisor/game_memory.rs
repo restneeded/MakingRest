@@ -54,6 +54,16 @@ impl<'a> Supervisor<'a> {
     /// Establishes the active game and target from what this run probed or its workbench
     /// session recorded. Never guesses from the working folder.
     pub(super) fn update_active_target(&mut self) -> Result<(), SupervisorError> {
+        self.update_active_target_since(self.state.game_id.clone(), self.state.target_hash.clone())
+    }
+
+    /// `update_active_target` for a profile that was made for `game` and `target`. A resume
+    /// may have chosen another game since.
+    pub(super) fn update_active_target_since(
+        &mut self,
+        game: Option<String>,
+        target: Option<String>,
+    ) -> Result<(), SupervisorError> {
         let mut targets = Vec::new();
         if let Some(target) = self.memory.re_latest_target_for_run(&self.run_id)? {
             targets.push(target);
@@ -95,14 +105,21 @@ impl<'a> Supervisor<'a> {
             }
         }
         self.state.bind_visual_target();
-        self.refresh_profile()?;
-        Ok(())
+        // Finding the first game or target of a run is not a change of it.
+        let moved = (game.is_some() && self.state.game_id != game)
+            || (target.is_some()
+                && self.state.target_hash.is_some()
+                && self.state.target_hash != target);
+        self.refresh_profile(!moved)
     }
 
     /// Recomputes the tool profile from the game profile, workbench session, and probed
-    /// target. When it changes, injects a short deterministic note and logs a profile
-    /// event; the system message is not rewritten, keeping the prompt cache stable.
-    fn refresh_profile(&mut self) -> Result<(), SupervisorError> {
+    /// target. When none of them knows the engine or target and `keep_engine` is set, the
+    /// engine the profile already has stays, such as one the goal declared. When the
+    /// profile changes, injects a short deterministic note and logs a profile event; the
+    /// system message is not rewritten, keeping the prompt cache stable.
+    fn refresh_profile(&mut self, keep_engine: bool) -> Result<(), SupervisorError> {
+        use makingrest_wbcore::{EngineFamily, TargetKindHint};
         let Some(wb) = self.settings.workbench.as_ref() else {
             return Ok(());
         };
@@ -125,13 +142,13 @@ impl<'a> Supervisor<'a> {
                 .as_ref()
                 .is_some_and(|d| d.scope.allow_control),
         );
+        // A game marked as unknown says no more than one without an engine.
+        inputs.engine = inputs.engine.filter(|e| *e != EngineFamily::Unknown);
         if let Some(dir) = wb.workbench_dir.as_deref()
             && let Ok(Some(session)) =
                 makingrest_wbcore::WorkbenchSession::load(&dir.join("session.json"))
         {
-            if inputs.engine.is_none()
-                && session.engine.value != makingrest_wbcore::EngineFamily::Unknown
-            {
+            if inputs.engine.is_none() && session.engine.value != EngineFamily::Unknown {
                 inputs.engine = Some(session.engine.value.clone());
             }
             if inputs.anti_cheat.is_none()
@@ -141,7 +158,13 @@ impl<'a> Supervisor<'a> {
             }
         }
         if let Ok(Some(target)) = self.memory.re_latest_target_for_run(&self.run_id) {
-            inputs.target_kind = makingrest_wbcore::TargetKindHint::parse(&target.kind);
+            inputs.target_kind = TargetKindHint::parse(&target.kind);
+        }
+        if keep_engine
+            && inputs.engine.is_none()
+            && inputs.target_kind.unwrap_or_default() == TargetKindHint::Unknown
+        {
+            inputs.engine = self.state.tool_profile.as_ref().map(|p| p.engine.clone());
         }
         let profile = makingrest_wbcore::resolve(&inputs);
         let key = profile_key(&profile);

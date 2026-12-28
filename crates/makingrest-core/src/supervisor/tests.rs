@@ -662,6 +662,277 @@ fn resuming_a_run_does_not_read_its_goal_for_an_engine() {
     assert!(!system.contains("Unreal target."), "{system}");
 }
 
+/// A run whose goal may declare an engine, on a workbench that keeps its session in `wb`.
+fn hinted(h: &Harness, goal: &str) -> Setup {
+    let mut setup = Setup::new(h.dir.path());
+    setup.goal = goal.into();
+    setup.settings.workbench = Some(session_workbench(h));
+    setup
+}
+
+fn session_workbench(h: &Harness) -> makingrest_wbcore::WorkbenchSettings {
+    makingrest_wbcore::WorkbenchSettings {
+        workbench_dir: Some(h.path("wb")),
+        ..Default::default()
+    }
+}
+
+/// A target of its own game that says nothing about the engine.
+fn plain_target(name: &str, byte: &str) -> ReTarget {
+    ReTarget {
+        hash: byte.repeat(32),
+        path: format!("C:\\Games\\{name}\\{name}.exe"),
+        kind: "elf".into(),
+        arch: None,
+        size: 10,
+    }
+}
+
+fn engine_of(sup: &Supervisor) -> String {
+    let profile = sup.state.tool_profile.as_ref().unwrap();
+    assert_eq!(sup.state.tool_profile_key, Some(profile_key(profile)));
+    profile.engine.to_string()
+}
+
+#[test]
+fn a_declared_engine_survives_refreshes_that_find_no_evidence() {
+    for (goal, engine) in [
+        ("Update this Unity IL2CPP game.", "unity_il2cpp"),
+        ("Update this Unreal Engine game.", "unreal"),
+    ] {
+        for planner in [false, true] {
+            let mut h = Harness::new();
+            let mut setup = hinted(&h, goal);
+            setup.planner = planner;
+            setup.with(&mut h, |sup| {
+                let start = sup.state.tool_profile.clone();
+                assert_eq!(engine_of(sup), engine);
+                sup.follow_target().unwrap();
+                sup.follow_target().unwrap();
+                assert_eq!(sup.state.tool_profile, start);
+                // A session and a first target that do not know the engine either.
+                makingrest_wbcore::WorkbenchSession::new(makingrest_wbcore::Mode::External)
+                    .save(&sup.ctx.workdir.join("wb/session.json"))
+                    .unwrap();
+                sup.memory
+                    .re_upsert_target_linked(&plain_target("demo", "a1"), Some("run-1"))
+                    .unwrap();
+                sup.follow_target().unwrap();
+                sup.follow_target().unwrap();
+                assert_eq!(sup.state.tool_profile, start);
+                assert_eq!(sup.state.profile_note, None);
+                assert!(sup.state.game_id.is_some());
+                let notes = sup.pending_notes.join("\n");
+                assert!(!notes.contains("Tool profile update"), "{notes}");
+            });
+            let game = h.memory.find_game("demo").unwrap().unwrap();
+            assert_eq!(game.engine, None, "the hint is not saved as a fact");
+        }
+    }
+}
+
+#[test]
+fn discovered_evidence_replaces_a_declared_engine_once() {
+    let dotnet_session = |sup: &mut Supervisor| {
+        let mut session =
+            makingrest_wbcore::WorkbenchSession::new(makingrest_wbcore::Mode::External);
+        session.engine = makingrest_wbcore::Fact::inferred(makingrest_wbcore::EngineFamily::DotNet);
+        session
+            .save(&sup.ctx.workdir.join("wb/session.json"))
+            .unwrap();
+    };
+    let game_engine = |sup: &mut Supervisor, engine: &str| {
+        let game = sup.state.game_id.clone().unwrap();
+        let patch = makingrest_memory::GamePatch {
+            engine: Some(engine.into()),
+            ..Default::default()
+        };
+        sup.memory.game_update(&game, &patch).unwrap();
+    };
+    let target_kind = |sup: &mut Supervisor, kind: &str| {
+        let target = ReTarget {
+            kind: kind.into(),
+            ..plain_target("demo", "a1")
+        };
+        sup.memory
+            .re_upsert_target_linked(&target, Some("run-1"))
+            .unwrap();
+    };
+    type Find<'f> = Box<dyn Fn(&mut Supervisor) + 'f>;
+    let found: Vec<(&str, Find, &str, &str)> = vec![
+        (
+            "the game",
+            Box::new(|s| game_engine(s, "dotnet")),
+            "dotnet",
+            "dotnet",
+        ),
+        ("the session", Box::new(dotnet_session), "dotnet", "dotnet"),
+        (
+            "the session of a game marked unknown",
+            Box::new(|s| {
+                game_engine(s, "unknown");
+                dotnet_session(s);
+            }),
+            "dotnet",
+            "dotnet",
+        ),
+        (
+            "a managed target",
+            Box::new(|s| target_kind(s, "dotnet_assembly")),
+            "unknown",
+            "dotnet",
+        ),
+        (
+            "a native target",
+            Box::new(|s| target_kind(s, "pe")),
+            "unknown",
+            "native_pe",
+        ),
+    ];
+    for goal in ["engine: unity_il2cpp", "engine: unreal"] {
+        for (name, find, engine, kind) in &found {
+            let mut h = Harness::new();
+            let first = plain_target("demo", "a1");
+            let link = h.memory.re_upsert_target_linked(&first, None).unwrap();
+            let mut setup = hinted(&h, goal);
+            setup.settings.game_id = link.game_id;
+            setup.with(&mut h, |sup| {
+                sup.follow_target().unwrap();
+                assert_ne!(engine_of(sup), "unknown", "{name}");
+                find(sup);
+                for _ in 0..3 {
+                    sup.follow_target().unwrap();
+                    assert_eq!(engine_of(sup), *engine, "{name}");
+                    let profile = sup.state.tool_profile.as_ref().unwrap();
+                    assert_eq!(profile.target_kind.as_str(), *kind, "{name}");
+                }
+                let notes = sup.pending_notes.join("\n");
+                assert_eq!(notes.matches("Tool profile update").count(), 1, "{name}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_declared_engine_is_not_carried_to_another_game_or_target() {
+    // Another game, and another build of the same one.
+    for next in [plain_target("other", "b2"), plain_target("demo", "b2")] {
+        let mut h = Harness::new();
+        hinted(&h, "engine: unreal").with(&mut h, |sup| {
+            let first = plain_target("demo", "a1");
+            sup.memory
+                .re_upsert_target_linked(&first, Some("run-1"))
+                .unwrap();
+            sup.follow_target().unwrap();
+            assert_eq!(engine_of(sup), "unreal");
+            // The latest target is the one probed last, to the millisecond.
+            std::thread::sleep(Duration::from_millis(5));
+            sup.memory
+                .re_upsert_target_linked(&next, Some("run-1"))
+                .unwrap();
+            for _ in 0..3 {
+                sup.follow_target().unwrap();
+                assert_eq!(sup.state.target_hash.as_ref(), Some(&next.hash));
+                assert_eq!(engine_of(sup), "unknown", "{}", next.path);
+            }
+            let notes = sup.pending_notes.join("\n");
+            assert_eq!(notes.matches("Tool profile update").count(), 1, "{notes}");
+        });
+    }
+}
+
+#[test]
+fn a_resume_keeps_a_declared_engine_only_for_the_same_game() {
+    for other in [None, Some("other"), Some("none")] {
+        let mut h = Harness::new();
+        let game = |name: &str, byte: &str| {
+            let target = plain_target(name, byte);
+            let link = h.memory.re_upsert_target_linked(&target, None).unwrap();
+            link.game_id.unwrap()
+        };
+        let (demo, another) = (game("demo", "a1"), game("other", "b2"));
+        let mut s = settings();
+        s.workbench = Some(session_workbench(&h));
+        s.game_id = Some(demo);
+        let mut model = script(writes(1));
+        let goal = GoalContract::new("engine: unreal", 1, 600);
+        h.start(&mut model, goal, s.clone());
+        let engine = |h: &Harness| {
+            let state = h.tasks.run("run-1").unwrap().unwrap().state;
+            state["tool_profile"]["engine"].clone()
+        };
+        assert_eq!(engine(&h), "unreal");
+        if let Some(name) = other {
+            s.game_id = Some(if name == "none" { name.into() } else { another });
+        }
+        h.try_resume(&mut script(writes(1)), s).unwrap();
+        let kept = if other.is_none() { "unreal" } else { "unknown" };
+        assert_eq!(engine(&h), kept, "{other:?}");
+    }
+}
+
+#[test]
+fn a_hinted_run_keeps_its_prompt_and_tools_through_steps_and_compaction() {
+    let run = |goal: &str, compact: bool| {
+        let mut h = Harness::new();
+        h.tools = h
+            .tools
+            .with_workbench(&makingrest_wbcore::resolve(&Default::default()));
+        let mut s = in_run_dir(&h);
+        s.workbench = Some(session_workbench(&h));
+        let second = if compact {
+            call(
+                "write_file",
+                json!({"path": "rd/compact.request", "content": "1"}),
+            )
+        } else {
+            write("b.txt")
+        };
+        let mut model = script(json!([
+            write("a.txt"),
+            second,
+            write("c.txt"),
+            write("d.txt"),
+            call("finish", json!({"summary": "done"})),
+        ]));
+        h.start(&mut model, GoalContract::new(goal, 8, 600), s);
+        assert_eq!(h.events(EventKind::Compaction).len(), usize::from(compact));
+        let updates = h.events(EventKind::Memory);
+        assert!(updates.iter().all(|e| e["action"] != "profile"));
+        let requests = model.requests();
+        assert_eq!(requests.len(), 5);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.messages[0], requests[0].messages[0]);
+            assert_eq!(request.tools, requests[0].tools);
+            let said = user_texts(&model, i).join("\n");
+            assert!(!said.contains("Tool profile update"), "{said}");
+        }
+        let state = h.tasks.run("run-1").unwrap().unwrap().state;
+        (
+            requests[0].messages[0].text(),
+            requests[0].tools.clone(),
+            state["tool_profile"]["engine"].clone(),
+        )
+    };
+    for compact in [false, true] {
+        let (_, tools, engine) = run("update the cheat", compact);
+        assert_eq!(engine, "unknown");
+        for (goal, engine, recipe) in [
+            (
+                "engine: unity_il2cpp",
+                "unity_il2cpp",
+                "Unity IL2CPP target.",
+            ),
+            ("engine: unreal", "unreal", "Unreal target."),
+        ] {
+            let (system, hinted_tools, kept) = run(goal, compact);
+            assert!(system.contains(recipe), "{system}");
+            assert_eq!(hinted_tools, tools);
+            assert_eq!(kept, engine);
+        }
+    }
+}
+
 #[test]
 fn every_choice_a_run_is_constructed_with_changes_its_prompt() {
     use makingrest_wbcore::{Mode, WorkbenchSettings};
