@@ -369,6 +369,8 @@ impl<'a> Supervisor<'a> {
         call: &ToolCall,
     ) -> Result<Option<Outcome>, SupervisorError> {
         let mut args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        // Before anything reads `tasks`: some models send the list as a string of JSON.
+        parallel::decode_tasks(&mut args);
         self.fill_from_refused(PARALLEL_TOOL, &mut args);
         // A handoff split over several entries is put back together, rather than sent
         // back: a model that split it once tends to send the same split again.

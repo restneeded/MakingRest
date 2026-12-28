@@ -7154,6 +7154,120 @@ fn a_batch_cannot_hold_the_one_retry_twice() {
     assert_eq!(launched.len(), 4, "{launched:#?}");
 }
 
+/// What each call was answered, and the goal, owns, and checks of each executor started.
+type SentTasks = (Vec<(bool, String)>, Vec<(String, Vec<String>, Vec<String>)>);
+
+/// Runs a planner that sends `lists` as the `tasks` of one `delegate_parallel` call each,
+/// with executors that write a.txt and b.txt. `None` without git.
+fn send_tasks(lists: &[Value]) -> Option<SentTasks> {
+    let mut h = Harness::new();
+    if !git_repo(&h, &[("start.txt", "start\n")]) {
+        eprintln!("git is not available, skipping");
+        return None;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher {
+        writes: vec![("a.txt", "A\n"), ("b.txt", "B\n")],
+        logs: state.path().to_path_buf(),
+        launched: Default::default(),
+    };
+    let mut replies = vec![briefed(&["Fixtures"])];
+    replies.extend(
+        lists
+            .iter()
+            .map(|tasks| call("delegate_parallel", json!({ "tasks": tasks }))),
+    );
+    replies.push(call("finish", json!({"summary": "both done"})));
+    let mut planner = script(Value::Array(replies));
+    run_parallel(&mut h, &launcher, &mut planner, &state.path().join("run"));
+    let launched = launcher
+        .launched
+        .take()
+        .into_iter()
+        .map(|l| (l.goal, l.owns, l.checks))
+        .collect();
+    Some((results_of(&h, "delegate_parallel"), launched))
+}
+
+/// The same task lists, each as a string of JSON.
+fn as_strings(lists: &[Value]) -> Vec<Value> {
+    lists.iter().map(|l| json!(l.to_string())).collect()
+}
+
+#[test]
+fn tasks_sent_as_a_string_go_out_like_a_list() {
+    let mut nameless = xtask("", "a.txt");
+    nameless.as_object_mut().unwrap().remove("task");
+    let many: Vec<Value> = (0..=crate::parallel::MAX_PARALLEL)
+        .map(|i| xtask(&format!("Write file {i}."), &format!("{i}.txt")))
+        .collect();
+    let lists = [
+        json!([]),
+        json!(many),
+        json!([nameless, xtask("Write b.", "b.txt")]),
+        // Only what was missing: the rest comes from the call refused just before.
+        json!([{"task": "Write a."}, {}]),
+    ];
+    let Some(native) = send_tasks(&lists) else {
+        return;
+    };
+    let encoded = send_tasks(&as_strings(&lists)).unwrap();
+    assert_eq!(encoded, native);
+
+    let (said, launched) = encoded;
+    assert_eq!(said.len(), 4, "{said:#?}");
+    for (i, why) in [
+        (0, "takes 2 to 10 tasks"),
+        (1, "at most 10 tasks"),
+        (2, "`task` is missing"),
+    ] {
+        assert!(!said[i].0 && said[i].1.contains(why), "{}", said[i].1);
+    }
+    assert!(said[3].0, "{}", said[3].1);
+    assert_eq!(launched.len(), 2, "{launched:#?}");
+    assert_eq!(bare_task(&launched[0].0), "Write a.");
+    assert_eq!(launched[0].1, ["a.txt"]);
+    assert_eq!(launched[1].1, ["b.txt"]);
+}
+
+#[test]
+fn split_tasks_sent_as_a_string_are_put_back_together() {
+    let whole = xtask("Write a.", "a.txt");
+    let lists = [json!([
+        {"task": "Write a."},
+        {"task": "Write a.", "owns": whole["owns"], "detail": whole["detail"]},
+        {"actions": whole["actions"], "checks": whole["checks"]},
+        xtask("Write b.", "b.txt"),
+    ])];
+    let Some(native) = send_tasks(&lists) else {
+        return;
+    };
+    let encoded = send_tasks(&as_strings(&lists)).unwrap();
+    assert_eq!(encoded, native);
+    let (said, launched) = encoded;
+    assert!(said[0].0, "{}", said[0].1);
+    assert_eq!(launched.len(), 2, "{launched:#?}");
+    assert_eq!(launched[0].1, ["a.txt"]);
+    assert_eq!(launched[0].2, ["exit 1"]);
+    assert!(launched[0].0.contains("In a.txt, write the change"));
+}
+
+#[test]
+fn a_string_that_holds_no_task_list_is_refused_as_before() {
+    let list = json!([xtask("Write a.", "a.txt"), xtask("Write b.", "b.txt")]).to_string();
+    let lists = [
+        json!(list[..list.len() - 1]),
+        json!(xtask("Write a.", "a.txt").to_string()),
+        json!(json!(list).to_string()),
+    ];
+    let Some((said, launched)) = send_tasks(&lists) else {
+        return;
+    };
+    let refused = "delegate_parallel needs `tasks`: a list of 2 to 10 tasks";
+    assert_eq!(said, vec![(false, refused.to_string()); 3]);
+    assert!(launched.is_empty(), "{launched:#?}");
+}
+
 #[test]
 fn two_executors_work_side_by_side_and_both_changes_land() {
     let mut h = Harness::new();

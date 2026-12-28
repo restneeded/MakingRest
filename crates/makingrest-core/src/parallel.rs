@@ -594,6 +594,18 @@ pub fn area_text(owns: &[String]) -> String {
     )
 }
 
+/// Puts a `tasks` list that a model sent as a string of JSON back into a list. It is read
+/// once, and only a string that holds a list is changed: anything else stays as it was
+/// sent, for `parse_parallel` to refuse.
+pub fn decode_tasks(args: &mut Value) {
+    if let Some(tasks) = args.get_mut("tasks")
+        && let Some(text) = tasks.as_str()
+        && let Ok(items) = serde_json::from_str::<Vec<Value>>(text)
+    {
+        *tasks = Value::Array(items);
+    }
+}
+
 /// Reads a `delegate_parallel` call.
 pub fn parse_parallel(args: &Value, plan_len: usize) -> Result<Vec<DelegateArgs>, String> {
     let Some(items) = args.get("tasks").and_then(Value::as_array) else {
@@ -799,6 +811,42 @@ mod tests {
         let same = json!({"tasks": [{"task": "a", "step": 1, "owns": ["a"]}, {"task": "b", "step": 1, "owns": ["b"]}]});
         assert_eq!(parse_parallel(&same, 1).unwrap().len(), 2);
         assert!(parse_parallel(&json!({}), 0).is_err());
+    }
+
+    #[test]
+    fn a_task_list_sent_as_a_string_is_decoded_once() {
+        let list = json!([{"task": "a", "owns": ["a"]}, {"task": "b", "owns": ["b"]}]);
+        let native = json!({"tasks": list, "background": true});
+        let mut args = json!({"tasks": list.to_string(), "background": true});
+        decode_tasks(&mut args);
+        assert_eq!(args, native);
+        decode_tasks(&mut args);
+        assert_eq!(args, native);
+
+        // Anything but a string that holds a list is left alone and refused as before.
+        let missing = parse_parallel(&json!({}), 0).unwrap_err();
+        let twice = Value::String(list.to_string()).to_string();
+        for other in [
+            json!("[{\"task\": \"a\""),
+            json!("write a and b"),
+            json!(""),
+            json!("{\"task\": \"a\", \"owns\": [\"a\"]}"),
+            json!(twice),
+            json!({"task": "a"}),
+            json!(null),
+            json!(2),
+        ] {
+            let sent = json!({ "tasks": other });
+            let mut args = sent.clone();
+            decode_tasks(&mut args);
+            assert_eq!(args, sent);
+            assert_eq!(parse_parallel(&args, 0).unwrap_err(), missing);
+        }
+        for mut args in [json!({}), json!(null), json!("[]")] {
+            let sent = args.clone();
+            decode_tasks(&mut args);
+            assert_eq!(args, sent);
+        }
     }
 
     #[test]
