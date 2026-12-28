@@ -115,6 +115,9 @@ fn a_zircon_import_names_only_functions_with_their_own_address() {
 
     let named = ask(&unique, "pseudocode");
     assert_eq!(named["function"], "Actor::SetOwner");
+    // It comes from the metadata, which RestDecomp read with the function, and not from the list.
+    let note = named["note"].as_str().unwrap();
+    assert!(note.starts_with("names of script functions"), "{note}");
     let signature = named["signature"].as_str().unwrap();
     assert!(signature.contains(" Actor::SetOwner("), "{signature}");
     let unnamed = ask(&shared, "pseudocode");

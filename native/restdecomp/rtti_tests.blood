@@ -1,0 +1,234 @@
+/// Tests of where a vtable with RTTI ends, on the images that `restdecomp_tests.blood` and `functions_x64_tests.blood` build.
+namespace restdecomp
+
+/// The vtable that has the method at `rva` in `image`, and its entries with it.
+priv fn slots_in(image: Vec<u8>, rva: u64) -> Option<(u64, Vec<u64>)> fails { BadImage } {
+    let pe = open_code(image)?
+    method_slots(image, pe, rva)
+}
+
+/// The names of the entries at `slots` in `image`, each `-` without one.
+priv fn entries_in(image: Vec<u8>, slots: [u64]) -> Vec<str> fails { BadImage } {
+    let pe = open_code(image)?
+    let out: Vec<str> = []
+    for slot in slots { out.push(method_name(image, pe, slot) ?? "-") }
+    out
+}
+
+/// Four methods from 0x2688. When something starts at the third, only the first two are of `game::Player`.
+priv const FOUR: [u32; 4] = [0x10C0, 0x10E0, 0x1060, 0x1040]
+priv const FOUR_SLOTS: [u64; 4] = [0x2688, 0x2690, 0x2698, 0x26A0]
+
+/// Whether the vtable in `image`, which has `FOUR`, has all of them. If not, it has to end after the second.
+priv fn goes_on(image: Vec<u8>) -> bool fails { BadImage } {
+    let names: Vec<str> = entries_in(image, FOUR_SLOTS)?
+    let whole: bool = names[2] != "-"
+    assert names[0] == "game::Player::vftable[0]" && names[1] == "game::Player::vftable[1]"
+    assert names[2] == (if whole { "game::Player::vftable[2]" } else { "-" }) && names[3] == (if whole { "game::Player::vftable[3]" } else { "-" })
+    for k in 0..4 {
+        let found = slots_in(image, FOUR[k].to_u64())?
+        if whole || k < 2 { assert found == .Some((0x2688, [FOUR_SLOTS[k]])) } else { assert found is .None }
+    }
+    whole
+}
+
+test "an x64 vtable has all methods in a row when nothing has the address of a later one" {
+    let cases: [str; 5] = [
+        "c3",
+        // The address of the vtable itself: lea rax, [rip + 0x1561] (0x2688); ret
+        "488d0561150000 c3",
+        // The middle of an entry: lea rax, [rip + 0x1575] (0x269c); ret
+        "488d0575150000 c3",
+        // Numbers that are no addresses. The first would be one if it were relative: mov eax, 0x1573; ret. Then mov eax, 0x2698; ret
+        "b873150000 c3", "b898260000 c3",
+    ]
+    for code in cases { assert goes_on(tabled_x64(code, FOUR))? }
+}
+
+test "an x64 vtable ends before an entry that the code has the address of" {
+    let cases: [str; 7] = [
+        // lea rax, [rip + 0x1571] (0x2698); ret. Then mov rax, [rip + 0x1571]; ret
+        "488d0571150000 c3", "488b0571150000 c3",
+        // With a constant after the address: cmp dword ptr [rip + 0x1571], 5; ret. Then cmp dword ptr [rip + 0x156e], 0x100; ret
+        "833d7115000005 c3", "813d6e15000000010000 c3",
+        // Whole: mov rax, 0x180002698; ret
+        "48b89826008001000000 c3",
+        // Through the image base: mov rcx, [rdx + rax*8 + 0x2698]; ret
+        "488b8cc298260000 c3",
+        // Not the first one: lea rax, [rip + 0x1561] (0x2688); lea rcx, [rip + 0x156a] (0x2698); ret
+        "488d0561150000 488d0d6a150000 c3",
+    ]
+    for code in cases { assert !goes_on(tabled_x64(code, FOUR))? }
+    // In a function in the exception table: lea rax, [rip + 0x1611] (0x2698); ret
+    let inside = tabled_x64("c3", FOUR)
+    put(mut inside, 0x1080, bytes_of("488d0511160000 c3"))
+    assert !goes_on(inside)?
+}
+
+test "an x64 vtable ends before an entry that the data has the address of" {
+    let image = tabled_x64("c3", FOUR)
+    put_pointer(mut image, 0x2700, 0x2698)
+    assert !goes_on(image)?
+    // Not when only a half of a pointer is that, or it is one to another place.
+    let half = tabled_x64("c3", FOUR)
+    put_words(mut half, 0x2700, [0x8000_2698, 2])
+    put_pointer(mut half, 0x2708, 0x26A8)
+    assert goes_on(half)?
+}
+
+test "an x64 vtable ends at the RTTI of the next one, and each has its own methods" {
+    // The second vtable is at 0x2698, right after the pointer to its locator.
+    let image = tabled_x64("c3", [0x10C0, 0x2700, 0x10E0, 0x1060])
+    put_words(mut image, 0x2700, [1, 0, 0, 0x2740, 0, 0x2700])
+    put(mut image, 0x2750, ".?AVEnemy@game@@")
+    assert entries_in(image, FOUR_SLOTS)? == ["game::Player::vftable[0]", "-", "game::Enemy::vftable[0]", "game::Enemy::vftable[1]"]
+    assert slots_in(image, 0x10C0)? == .Some((0x2688, [0x2688]))
+    assert slots_in(image, 0x10E0)? == .Some((0x2698, [0x2698]))
+    assert slots_in(image, 0x1060)? == .Some((0x2698, [0x26A0]))
+    // The addresses of both change nothing: lea rax, [rip + 0x1561] (0x2688); lea rcx, [rip + 0x156a] (0x2698); ret
+    put(mut image, 0x1120, bytes_of("488d0561150000 488d0d6a150000 c3"))
+    assert slots_in(image, 0x10C0)? == .Some((0x2688, [0x2688]))
+    assert slots_in(image, 0x1060)? == .Some((0x2698, [0x26A0]))
+}
+
+test "an x64 vtable in a section that can be written to has the same methods and the same end" {
+    for (code, whole) in [("c3", true), ("488d0571150000 c3", false)] {
+        let image = tabled_x64(code, FOUR)
+        section(mut image, 1, ".data", 0x2000, 0x800, 0x800, 0xC000_0040)
+        assert goes_on(image)? == whole
+    }
+}
+
+test "a method that is in an x64 vtable twice, in two of them or also after the end of one" {
+    let twice = tabled_x64("c3", [0x10C0, 0x10E0, 0x10C0])
+    assert slots_in(twice, 0x10C0)? == .Some((0x2688, [0x2688, 0x2698]))
+    // Another class inherits it. Each entry has its name, but there is no one vtable.
+    let shared = tabled_x64("c3", [0x10C0, 0x10E0])
+    put_class_x64(mut shared, 0x2700, ".?AVEnemy@game@@")
+    put_pointer(mut shared, 0x2788, 0x1060)
+    put_pointer(mut shared, 0x2790, 0x10E0)
+    assert slots_in(shared, 0x10E0)? is .None
+    assert entries_in(shared, [0x2690, 0x2790])? == ["game::Player::vftable[1]", "game::Enemy::vftable[1]"]
+    assert slots_in(shared, 0x10C0)? == .Some((0x2688, [0x2688]))
+    // What follows is another vtable that shares it: lea rax, [rip + 0x1571] (0x2698); ret
+    let after = tabled_x64("488d0571150000 c3", [0x10C0, 0x10E0, 0x10E0])
+    assert slots_in(after, 0x10E0)? is .None
+    assert entries_in(after, [0x2688, 0x2690, 0x2698])? == ["game::Player::vftable[0]", "game::Player::vftable[1]", "-"]
+    assert slots_in(after, 0x10C0)? == .Some((0x2688, [0x2688]))
+}
+
+test "methods in an x64 vtable without RTTI have no name" {
+    // The signature of the locator, its own RVA and the pointer to it.
+    let cases: [(u64, u32); 3] = [(0x2600, 0), (0x2614, 0x2604), (0x2680, 0)]
+    for (at, word) in cases {
+        for code in ["c3", "488d0571150000 c3"] {
+            let image = tabled_x64(code, FOUR)
+            put_words(mut image, at, [word])
+            assert entries_in(image, FOUR_SLOTS)? == ["-", "-", "-", "-"]
+            for rva in FOUR { assert slots_in(image, rva.to_u64())? is .None }
+        }
+    }
+}
+
+test "a virtual call past the end of an x64 vtable has a target but no name of an entry" {
+    let image = with_player(VIRTUAL_CALL)
+    assert analyzed(image, 0x1160)?.pseudo_c.contains("/* game::Player::vftable[1] */ sub_1140(param_1, param_2)")
+    // The code calls what is there in any case, but that is no method of the class.
+    put_pointer(mut image, 0x2700, 0x2690)
+    let f = analyzed(image, 0x1160)?
+    assert f.pseudo_c.contains("&game::Player::vftable;") && f.pseudo_c.contains("return (i32)sub_1140(param_1, param_2) + 1;")
+    // Only virtual calls of a method with a name are in the list of calls.
+    assert !f.pseudo_c.contains("vftable[1]") && f.disassembly[5].note is .None && f.calls.len() == 0
+}
+
+/// `virtual_x86` with `code` at 0x1000 and four methods from 0x26A0.
+priv fn four_x86(code: str) -> Vec<u8> {
+    let image: Vec<u8> = virtual_x86(code, HIT_X86)
+    for at in [0x1080u64, 0x10A0] { put(mut image, at, bytes_of("33c0 c3")) }
+    put_words(mut image, 0x26A8, [0x1000_1080, 0x1000_10A0])
+    image
+}
+
+/// `goes_on` for `four_x86`.
+priv fn goes_on_x86(image: Vec<u8>) -> bool fails { BadImage } {
+    let slots: [u64; 4] = [0x26A0, 0x26A4, 0x26A8, 0x26AC]
+    let methods: [u64; 4] = [0x1040, 0x1060, 0x1080, 0x10A0]
+    let pe = open_code(image)?
+    let names: Vec<str> = entries_in(image, slots)?
+    let whole: bool = names[2] != "-"
+    for k in 0..4 {
+        let known: bool = whole || k < 2
+        assert names[k] == (if known { "game::Player::vftable[$k]" } else { "-" })
+        assert is_method_x86(image, pe, methods[k]) == known
+        let found = slots_in(image, methods[k])?
+        if known { assert found == .Some((0x26A0, [slots[k]])) } else { assert found is .None }
+    }
+    whole
+}
+
+test "a 32-bit x86 vtable ends before an entry that the code or the data has the address of" {
+    let cases: [(str, bool); 6] = [
+        // ret. Then mov eax, 0x100026a0; ret, which is the vtable itself, and mov eax, 0x100026aa; ret, the middle of an entry
+        ("c3", true), ("b8a0260010 c3", true), ("b8aa260010 c3", true),
+        // mov eax, 0x100026a8; ret. Then mov eax, [0x100026a8]; ret, and mov dword ptr [ecx], 0x100026a8; ret
+        ("b8a8260010 c3", false), ("a1a8260010 c3", false), ("c701a8260010 c3", false),
+    ]
+    for (code, whole) in cases {
+        let image = four_x86(code)
+        assert goes_on_x86(image)? == whole
+        // Linkers put vtables in sections that can be written to as well.
+        section(mut image, 1, ".data", 0x2000, 0x800, 0xC00, 0xC000_0040)
+        assert goes_on_x86(image)? == whole
+    }
+    let image = four_x86("c3")
+    put_words(mut image, 0x2700, [0x1000_26A8])
+    assert !goes_on_x86(image)?
+}
+
+test "a method in a 32-bit x86 file that two classes share is one when either has it before its end" {
+    let image = four_x86("c3")
+    put_class_x86(mut image, 0x2700, 0, ".?AVEnemy@game@@")
+    put_words(mut image, 0x27A4, [0x1000_1080])
+    let pe = open_code(image)?
+    assert entries_in(image, [0x26A8, 0x27A4])? == ["game::Player::vftable[2]", "game::Enemy::vftable[1]"]
+    assert is_method_x86(image, pe, 0x1080) && slots_in(image, 0x1080)? is .None
+    // The first vtable ends before it, and then the other does too.
+    put_words(mut image, 0x2790, [0x1000_26A4])
+    assert entries_in(image, [0x26A8, 0x27A4])? == ["-", "game::Enemy::vftable[1]"]
+    assert is_method_x86(image, pe, 0x1080)
+    put_words(mut image, 0x2794, [0x1000_27A4])
+    assert entries_in(image, [0x26A8, 0x27A4])? == ["-", "-"]
+    assert !is_method_x86(image, open_code(image)?, 0x1080)
+}
+
+test "methods in a 32-bit x86 vtable without RTTI have no name" {
+    // The class hierarchy that the locator has, and the pointer to the locator.
+    for at in [0x2610u64, 0x269C] {
+        let image = four_x86("c3")
+        put_words(mut image, at, [0])
+        assert entries_in(image, [0x26A0, 0x26A4, 0x26A8])? == ["-", "-", "-"]
+        assert slots_in(image, 0x1040)? is .None && !is_method_x86(image, open_code(image)?, 0x1060)
+    }
+}
+
+test "a method overrides another only when both are before the end of their vtables" {
+    // The second entries of the vtables of `game::Actor` and `game::Player`, and then what has the address of one of these.
+    let cases: [(u32, bool); 4] = [(0, true), (0x26C8, true), (0x26C0, false), (0x27C0, false)]
+    for (at, known) in cases {
+        let image = with_override("8b4118 c3", "8b4118 c3")
+        put_words(mut image, 0x26B8, [0x8000_1040, 1, 0x8000_1160, 1])
+        put_words(mut image, 0x27B8, [0x8000_1060, 1, 0x8000_1200, 1])
+        put_pointer(mut image, 0x27F0, at)
+        let found = overridden(image, open_image(image)?, 0x1200)
+        if known { assert found == .Some(("game::Player", 0x1160)) } else { assert found is .None }
+    }
+    let narrow: [(u32, bool); 4] = [(0, true), (0x1000_26A8, true), (0x1000_26A4, false), (0x1000_27A4, false)]
+    for (address, known) in narrow {
+        let image = override_x86("33c0 c3", "33c0 c3")
+        put_words(mut image, 0x26A0, [0x1000_1000, 0x1000_1040])
+        put_words(mut image, 0x27A0, [0x1000_1020, 0x1000_1060])
+        put_words(mut image, 0x2900, [address])
+        let found = overridden(image, open_code(image)?, 0x1060)
+        if known { assert found == .Some(("game::Player", 0x1040)) } else { assert found is .None }
+    }
+}

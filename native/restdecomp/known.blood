@@ -45,20 +45,21 @@ priv fn is_system(dll: str) -> bool {
     std.text.contains(SYSTEM_DLLS, " $dll ")
 }
 
-/// The prototype of `full`, which is `dll!function` or `dll!#number`.
-pub fn prototype_of(full: str) -> Option<Prototype> {
+/// The name of `full`, which is `dll!function` or `dll!#number`, when its DLL belongs to Windows or the C runtime. `None` for a number
+/// that is not known to be a function of that DLL.
+pub fn system_name(full: str) -> Option<str> {
     let at: u64 = std.text.find(full, "!") ?? return .None
     let dot: u64 = std.text.find(full, ".") ?? at
-    let dll: str = lowered(full[..std.num.min(dot, at)])
-    if !is_system(dll) { return .None }
+    if !is_system(lowered(full[..std.num.min(dot, at)])) { return .None }
+    if full[at + 1..].starts_with("#") { return entry(BY_NUMBER, lowered(short_name(full))) }
+    .Some(full[at + 1..].clone())
+}
+
+/// The prototype of `full`, which is `dll!function` or `dll!#number`.
+pub fn prototype_of(full: str) -> Option<Prototype> {
+    let name: str = system_name(full)?
     let called: str = short_name(full)
-    let name: str = called.clone()
-    let by_number: bool = full[at + 1..].starts_with("#")
-    if by_number {
-        let key: str = lowered(called)
-        let .Some(found) = entry(BY_NUMBER, key) else { return .None }
-        name = found
-    }
+    let by_number: bool = std.text.contains(full, "!#")
     let .Some(line) = entry(PROTOTYPES, name) else { return .None }
     let space: u64 = std.text.find(line, " ") ?? return .None
     let open: u64 = std.text.find(line, "(") ?? return .None

@@ -1,0 +1,198 @@
+/// Where functions start in x64 code. The exception table has every function that calls another or keeps
+/// something on the stack. What it lacks are leaf functions, which are known here when they are exported, when
+/// a function in the table calls them, or when they are methods in the vtable of a class with RTTI.
+namespace restdecomp
+
+/// Adds the addresses in the operands of `i` that are in the image, as RVAs. Code has them relative to itself, or whole in a register. An array is
+/// reached through the image base in one register and an index in another, and then its RVA is the displacement.
+priv fn note_addresses_x64(i: Insn, pe: view binfmt.PeFile, mut out: Addressed) {
+    let base: u64 = pe.header.image_base
+    let size: u64 = pe.header.size_of_image.to_u64()
+    let first: bool = true
+    for o in [i.a, i.b, i.c] {
+        match o {
+            .Imm { value, .. } => {
+                let to: u64 = value.to_u64()
+                if to > base && to - base < size { out.named.push(to - base) }
+            },
+            .Mem(m) => {
+                let to: u64 = 0
+                if i.address(m) is .Some(address) { to = address }
+                else if m.base != NO_REG && m.index != NO_REG && m.disp > 0 { to = m.disp.to_u64() }
+                if to != 0 && to < size && m.segment == 0 {
+                    out.named.push(to)
+                    if first && i.flow is .Next && writes_memory(i.name) {
+                        // Each entry of 8 bytes that the write reaches.
+                        let at: u64 = to - to % 8
+                        while at < to + std.num.max(m.size.to_u64(), 1) { out.written.push(at); at += 8 }
+                    }
+                }
+            },
+            _ => {},
+        }
+        first = false
+    }
+}
+
+/// `vtable_methods` for x64, by the same rules: one vtable with RTTI has to be the only place in the data with the address, it ends where the code
+/// or the data has the address of what comes next, and one that an instruction writes to does not count.
+priv fn vtable_methods_x64(image: view Image, mut used: Addressed) -> Vec<u64> {
+    let pe = image.pe
+    let base: u64 = pe.header.image_base
+    let end: u64 = base + pe.header.size_of_image.to_u64()
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 8 {
+            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+            if value > base && value < end { used.named.push(value - base) }
+        }
+    }
+    used.named.sort()
+    used.written.sort()
+    let found: Vec<CodePointer> = []
+    let changed: Vec<u64> = []
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let table: u64 = 0
+        // The last place in the section that was added.
+        let last: u64 = 0
+        for k in 0..data.len() / 8 {
+            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+            if value <= base || value >= end || !is_code(pe, value - base) { table = 0; continue }
+            let rva: u64 = s.virtual_address.to_u64() + k * 8
+            if vtable_name(image.bytes, pe, rva) is .Some(_) {
+                // The pointer before it is to its RTTI, which can be in the section of the code.
+                if k > 0 && last == rva - 8 { let _ = found.try_pop() }
+                table = rva
+                if holds(used.written, rva) { changed.push(table) }
+            } else if table != 0 {
+                if holds(used.written, rva) { changed.push(table) }
+                if rva - table >= METHOD_CAP * 8 || holds(used.named, rva) { table = 0 }
+            }
+            found.push(CodePointer { target: value - base, table })
+            last = rva
+        }
+    }
+    changed.sort()
+    found.sort_by { a, b => a.target.cmp(b.target) }
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < found.len() {
+        let one: CodePointer = found[at]
+        let only: bool = one.table != 0 && !holds(changed, one.table)
+        while at < found.len() {
+            if found[at].target != one.target { break }
+            if found[at].table != one.table { only = false }
+            at += 1
+        }
+        if only { out.push(one.target) }
+    }
+    out
+}
+
+/// The pieces of functions in the exception table, in address order, and which of them are a function's first.
+priv fn table_pieces(image: view Image) -> Vec<(Span, bool)> {
+    let out: Vec<(Span, bool)> = []
+    let table = function_table(image.bytes, image.pe)
+    let last: u64 = 0
+    for k in 0..table.count {
+        let .Some((piece, unwind)) = table_entry(image.bytes, image.pe, table, k) else { continue }
+        // The table is sorted, and its pieces do not overlap.
+        if piece.start < last { continue }
+        last = piece.end
+        out.push((piece, chain_root(image.bytes, image.pe, piece, unwind) == piece.start))
+    }
+    out
+}
+
+/// Decodes a section, with a new beginning at each edge of a piece, and adds the addresses that the code has and the targets of the direct calls in
+/// `pieces`. A function without an entry there makes no calls, and data between the functions can look like one. Only what is outside of the
+/// pieces gets a bit in the result, as a function that starts inside one is in the table.
+priv fn sweep_x64(pe: view binfmt.PeFile, code: [u8], base: u64, pieces: [(Span, bool)], mut targets: Vec<u64>, mut used: Addressed) -> Swept {
+    let begins: Vec<u64> = Vec.filled(code.len() / 64 + 1, 0)
+    let fresh: Vec<u64> = Vec.filled(code.len() / 64 + 1, 0)
+    let k: u64 = 0
+    let at: u64 = 0
+    while at < code.len() {
+        while k < pieces.len() {
+            if pieces[k].0.end > base + at { break }
+            k += 1
+        }
+        let inside: bool = false
+        let stop: u64 = code.len()
+        if k < pieces.len() {
+            let piece: Span = pieces[k].0
+            inside = piece.start <= base + at
+            stop = std.num.min(stop, (if inside { piece.end } else { piece.start }) - base)
+        }
+        let ended: bool = true
+        while at < stop {
+            // Zeros can fill the space between functions too.
+            if !inside && ended && code[at] == 0 { at += 1; continue }
+            let i = decode(code[..stop], at, base + at)
+            if !inside {
+                begins[at >> 6] = begins[at >> 6] | (1u64 << (at & 63))
+                if ended && i.known { fresh[at >> 6] = fresh[at >> 6] | (1u64 << (at & 63)) }
+            } else if i.flow is .Call { target } {
+                if target != i.next() { targets.push(target) }
+            }
+            note_addresses_x64(i, pe, mut used)
+            ended = ends_code(i, ended)
+            at += i.len
+        }
+        at = stop
+    }
+    Swept { base, size: code.len(), begins, fresh }
+}
+
+/// The known function starts of an x64 image, in address order. The source is `export`, `table` for the exception table, `call` or `vtable`, and
+/// the first of these that applies.
+pub fn function_starts_x64(image: view Image) -> Vec<FunctionStart> { known_x64(image).0 }
+
+/// The known starts of functions that are not in the exception table, in address order. One that the code before it goes on to is left out, as
+/// it can be a second way into the function there.
+pub fn leaf_starts_x64(image: view Image) -> Vec<u64> {
+    let (starts, swept) = known_x64(image)
+    let out: Vec<u64> = []
+    // What is in the table has no bit in `swept`.
+    for f in starts { if begins_at(swept, f.rva, true) { out.push(f.rva) } }
+    out
+}
+
+priv fn known_x64(image: view Image) -> (Vec<FunctionStart>, Vec<Swept>) {
+    let pieces: Vec<(Span, bool)> = table_pieces(image)
+    let targets: Vec<u64> = []
+    let used: Addressed = Addressed { named: [], written: [] }
+    let swept: Vec<Swept> = []
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        swept.push(sweep_x64(image.pe, code, s.virtual_address.to_u64(), pieces, mut targets, mut used))
+    }
+    targets.sort()
+    targets.dedup()
+    let out: Vec<FunctionStart> = []
+    let listed: Set<u64> = Set.new()
+    for e in exports(image.bytes, image.pe) {
+        // Exports can be data, and one function can have several names.
+        if e.forwarder is .Some(_) || !is_code(image.pe, e.rva) || listed.contains(e.rva) { continue }
+        let _ = listed.insert(e.rva)
+        out.push(FunctionStart { rva: e.rva, name: e.name.clone(), source: "export" })
+    }
+    for (piece, first) in pieces {
+        if !first || listed.contains(piece.start) || !is_code(image.pe, piece.start) { continue }
+        out.push(FunctionStart { rva: piece.start, name: "sub_${std.text.fmt_hex_u64(piece.start, 1)}", source: "table" })
+    }
+    for rva in targets {
+        if listed.contains(rva) || !begins_at(swept, rva, false) { continue }
+        out.push(FunctionStart { rva, name: "sub_${std.text.fmt_hex_u64(rva, 1)}", source: "call" })
+    }
+    for rva in vtable_methods_x64(image, mut used) {
+        if listed.contains(rva) || holds(targets, rva) || !begins_at(swept, rva, true) { continue }
+        out.push(FunctionStart { rva, name: "sub_${std.text.fmt_hex_u64(rva, 1)}", source: "vtable" })
+    }
+    out.sort_by { a, b => a.rva.cmp(b.rva) }
+    (out, swept)
+}

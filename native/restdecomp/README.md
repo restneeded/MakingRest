@@ -3,7 +3,7 @@
 Reads Windows x64 binaries without a project or an analysis pass: tables, strings, assembly,
 references, call graphs and pseudocode with structured control flow. MakingRest's `re_*` tools use Ghidra
 by default. When `MAKINGREST_RESTDECOMP` names this program, they use it first for x64
-code, and for what it reads of x86. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references, the functions that are exported or called directly, and the direct calls they make. It makes pseudocode of the simplest ones. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
+code, and for what it reads of x86. Of 32-bit x86 files it reads the tables and strings, lists instructions, and finds references, the functions that are exported, called directly or in the vtable of a class with RTTI, or that an adjustor thunk there leads to, and the direct calls they make. It makes pseudocode of the simplest ones. It is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language, so the
 toolchain is pinned to 0.0.23.
 
 Ghidra still makes the pseudocode of other files, and finds names in C++ and game engines. [PLAN.md](PLAN.md) lists what has to land before Ghidra
@@ -16,7 +16,8 @@ restdecomp exports FILE                exported functions
 restdecomp imports FILE                imported functions and their slots, with delay-loaded ones
 restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
 restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
-restdecomp functions FILE              known function starts, of 32-bit x86 files only
+restdecomp functions FILE              known function starts in x64 and 32-bit x86 files: exports, targets of
+                                       direct calls, methods in vtables with RTTI, and in x64 the exception table
 restdecomp function FILE AT            one function: listing, calls and pseudocode
 restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
 restdecomp locate FILE AT...           the function or data each address is in
@@ -117,9 +118,26 @@ only has a prototype if its DLL belongs to Windows or the C runtime.
 
 `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`,
 `strnlen`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `_stricmp`, `_strnicmp`, `atoi`, `atoll`, `atof`, `strtol`, `strtoul`, `strtoull`, `strtod`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`, `wcsncpy`, `wcsnlen`, `_wcsicmp`, `_wcsnicmp`, `_wtoi`, `_wtoll`, `_wtof`, `wcstol`, `wcstoul`, `wcstoull`, `wcstod`, `wcscat`, `wcsncat`, `wcschr`, `wcsrchr`, `wcsstr`, `wcsspn`, `wcscspn`, `wcspbrk`, `isalpha`, `isdigit`, `isalnum`, `isspace`, `islower`, `isupper`, `tolower`, `toupper`, `iswalpha`, `iswdigit`, `iswalnum`, `iswspace`, `iswlower`, `iswupper`, `towlower`, `towupper`, `abs`, `llabs`, `fabs`, `floor`, `ceil`, `round`, `trunc`, `sqrt`, `pow`, `fmod`, `hypot`, `sin`, `cos`, `tan`, `atan2`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `exp`, `log`, `log10`, `log2`, `exp2`, `ldexp`, `frexp`, `modf`, `copysign`, `nextafter`, `fdim`, `fmax`, `fmin`, `fma`, `sqrtf`, `powf`, `fmodf`, `hypotf`, `sinf`, `cosf`, `tanf`, `atan2f`, `asinf`, `acosf`, `atanf`, `sinhf`, `coshf`, `tanhf`, `expf`, `logf`, `log10f`, `log2f`, `exp2f`, `ldexpf`, `frexpf`, `modff`, `copysignf`, `nextafterf`, `fdimf`, `fmaxf`, `fminf`, `fmaf`, `floorf`, `ceilf`, `roundf`, `truncf`, `remainder`, `remainderf`, `remquo`, `remquof`, `cbrt`, `cbrtf`, `erf`, `erff`, `erfc`, `erfcf`, `tgamma`, `tgammaf`, `lgamma`, `lgammaf`, `log1p`, `log1pf`, `expm1`, `expm1f`, `nearbyint`, `nearbyintf`, `rint`, `rintf`, `lrint`, `lrintf`, `lround`, `lroundf`, `llround`, `llroundf`, `llrint`, `llrintf`, `scalbn`, `scalbnf`, `printf`, `fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`, `sscanf`, `fgets`, `fopen`, `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `rewind`, `fflush`, `remove`, `rename`, `tmpfile`, `tmpnam`, `getenv`, `system`, `exit`, `abort`, `time`, `clock`, `difftime`, `mktime`, `rand`, `srand`, `qsort`, `bsearch`, `malloc`, `calloc`, `realloc` and `free` also have their names and prototypes if they are linked into the file. They are known by their first bytes, and `strspn` and `strcspn` of 14.44 also by one later byte, in
-Visual C++ 2010, 2013 and 14.44. These have one routine for `memcpy` and `memmove`, and a call of either is `memmove` here. `memcpy` is only a copy made with `__movsb`. `atol` is the same code as `atoi`, and a call of either is `atoi` here. `_atoi64` is `atoll`, `_strtoui64` is `strtoull`, and `strtold` of 14.44 is `strtod`. In the same way `_wtol` is `_wtoi` here, `_wtoi64` is `_wtoll`, `_wcstoui64` is `wcstoull`, and `wcstold` of 14.44 is `wcstod`. `_iswalpha_l` is `iswalpha`, and so with the other five `isw` routines. `labs` is the same code as `abs`, and a call of either is `abs` here. `_abs64` and `imaxabs` are `llabs`. `fabs` of 14.44 is also known by the mask it reads. `floor`, `ceil` and `trunc` of 14.44 are also known by the function they go to for SSE4.1, and `truncl` is `trunc` there. 2010 has no `round` or `trunc`. `sqrt` is also known by its `sqrtsd`, and `pow` of 14.44 by the function it goes to without FMA3. `_hypot` is `hypot` here, and in 14.44 `powl`, `fmodl` and `hypotl` only jump to `pow`, `fmod` and `hypot`. `atan2` of 14.44 is known in the same way as `pow`, and `sinl`, `cosl`, `tanl` and `atan2l` there only jump to `sin`, `cos`, `tan` and `atan2`. `asin`, `acos`, `atan` and `sinh` of 14.44 are also known in the same way as `pow`, and `sinhl` there only jumps to `sinh`. `cosh` and `tanh` of 14.44 are known in the same way too, and `expl` and `logl` there only jump to `exp` and `log`. `exp2` of 14.44 is known in the same way as `pow`, and `exp2l` and `ldexpl` there only jump to `exp2` and `ldexp`. 2010 has no `log2` or `exp2`. `_copysign` is `copysign` here and `_nextafter` is `nextafter`, and 2010 only has them by those names. `nextafter` of 2013 and 14.44 is known by the function it jumps to, `nexttoward`, which keeps its number if it is called itself. `fdiml`, `fmaxl`, `fminl` and `fmal` are the same code as `fdim`, `fmax`, `fmin` and `fma`, and have those names here. `fma` of 14.44 is also known by the function it goes to without FMA3. 2010 has none of these four. `sqrtf` is also known by its `sqrtss`, and `_hypotf` is `hypotf` here. `atan2f`, `asinf`, `acosf`, `atanf`, `sinhf`, `coshf`, `tanhf`, `log2f` and `exp2f` of 14.44 are known in the same way as `pow`. 2010 has no `log2f` or `exp2f`. `ldexpf` is only in the header, and is known as 14.44 compiles it, by its call of `ldexp`. `frexpf` is known in the same way, by its call of `frexp`. `_copysignf` is `copysignf` here and `_nextafterf` is `nextafterf`, and 2010 only has them by those names. `nextafterf` of 2013 and 14.44 is known by the function it jumps to, `nexttowardf`. `fmaf` of 14.44 is also known by the function it goes to without FMA3, and 2010 has no `fdimf`, `fmaxf`, `fminf` or `fmaf`. `floorf`, `ceilf` and `truncf` of 14.44 are also known by the function they go to for SSE4.1, and 2010 has no `roundf` or `truncf`. `remquol` is the same code as `remquo`, and a call of either is `remquo` here. 2010 has no `remainder`, `remainderf`, `remquo` or `remquof`. `erf` and `erff` of 14.44 are known in the same way as `pow`. `cbrtl` and `erfl` are the same code as `cbrt` and `erf`, and have those names here. 2010 has no `cbrt`, `cbrtf`, `erf` or `erff`. `erfc`, `erfcf`, `tgamma` and `tgammaf` of 14.44 are known in the same way as `pow`. `erfcl` and `tgammal` are the same code as `erfc` and `tgamma`, and have those names here. 2010 has no `erfc`, `erfcf`, `tgamma` or `tgammaf`. `lgamma` and `lgammaf` of 14.44 are known in the same way as `pow`. `lgammal` and `log1pl` are the same code as `lgamma` and `log1p`, and have those names here. 2010 has no `lgamma`, `lgammaf`, `log1p` or `log1pf`. `nearbyint` and `nearbyintf` of 14.44 are known by the function they go to for SSE4.1. `expm1l` and `nearbyintl` are the same code as `expm1` and `nearbyint`, and have those names here. 2010 has no `expm1`, `expm1f`, `nearbyint` or `nearbyintf`. `rint` and `rintf` of 14.44 are known in the same way as `nearbyint`, and `lrint` and `lrintf` there also by their call of `rint` and `rintf`, which is all that tells them from `lround` and `lroundf`. `rintl` and `lrintl` are the same code as `rint` and `lrint`, and have those names here. 2010 has no `rint`, `rintf`, `lrint` or `lrintf`. `lround`, `lroundf`, `llround` and `llroundf` of 14.44 are also known by their call of `round` and `roundf`. `lroundl` and `llroundl` of 2013 are the same code as `lround` and `llround`, and have those names here. 2010 has no `lround`, `lroundf`, `llround` or `llroundf`. `llrint` and `llrintf` of 14.44 are known in the same way as `lrint` and `lrintf`. `llrintl` is the same code as `llrint`, `scalbln` and `scalbnl` are the same code as `scalbn`, and `scalblnf` is the same code as `scalbnf`, and a call of any has those names here. 2010 has no `llrint`, `llrintf`, `scalbn` or `scalbnf`. `printf`, `fprintf`, `sprintf` and `snprintf` of 14.44 are only in the header, and are known as `/O2` and `/O1` compile them. `printf` and `fprintf` there are also known by the functions they go through, which is all that tells them from `printf_s` and `fprintf_s`, and `sprintf` by the function it calls. `printf` of 2010 and 2013 is also known by the function that writes the text, which tells it from `wprintf`. 2010 and 2013 have no `snprintf`, and `_snprintf` keeps its number. `scanf`, `fscanf` and `sscanf` of 14.44 are only in the header too, and are known in the same way as `printf`, by the functions they go through. Those of 2010 and 2013 are also known by the function that reads the format. That tells them from `scanf_s`, `wscanf` and the like, which keep their numbers. `fgets` of 14.44 only jumps to the routine it is known by. `fopen` and `fread` are also known by the function they go to, and so are `fclose` and `fwrite` of 14.44. That tells them from `_wfopen`, `_fclose_nolock` and `_fwrite_nolock`, which keep their numbers. `ftell` is also known by the function it calls, and so are `fseek` and `rewind` of 14.44. That tells `fseek` from `_fseek_nolock`, which keeps its number, as `_fseeki64` and `_ftelli64` do. `remove` and `rename` are also known by the name of what they import, which tells them from `_rmdir`, `_wremove` and `_wrename`, and `tmpfile` and `tmpnam` by the function they call, which tells `tmpnam` from `_wtmpnam`. All of those keep their numbers. `_unlink` only jumps to `remove`, and a call of either is `remove` here. `getenv` is also known by the `strnlen` it calls, `system` by the `COMSPEC` it reads, and `exit` by the function it jumps to. That tells them from `_wgetenv`, `_wsystem` and `_exit`, which keep their numbers. `time`, `difftime` and `mktime` are `_time64`, `_difftime64` and `_mktime64`, and `mktime` is also known by the function it jumps to. `_mkgmtime64`, `_time32` and the others for a 32-bit time keep their numbers. `srand` is also known by the function it calls. `rand_s`, `qsort_s` and `bsearch_s` keep their numbers.
+Visual C++ 2010, 2013 and 14.44. These have one routine for `memcpy` and `memmove`, and a call of either is `memmove` here. `memcpy` is only a copy made with `__movsb`. `atol` is the same code as `atoi`, and a call of either is `atoi` here. `_atoi64` is `atoll`, `_strtoui64` is `strtoull`, and `strtold` of 14.44 is `strtod`. In the same way `_wtol` is `_wtoi` here, `_wtoi64` is `_wtoll`, `_wcstoui64` is `wcstoull`, and `wcstold` of 14.44 is `wcstod`. `_iswalpha_l` is `iswalpha`, and so with the other five `isw` routines. `labs` is the same code as `abs`, and a call of either is `abs` here. `_abs64` and `imaxabs` are `llabs`. `fabs` of 14.44 is also known by the mask it reads. `floor`, `ceil` and `trunc` of 14.44 are also known by the function they go to for SSE4.1, and `truncl` is `trunc` there. 2010 has no `round` or `trunc`. `sqrt` is also known by its `sqrtsd`, and `pow` of 14.44 by the function it goes to without FMA3. `_hypot` is `hypot` here, and in 14.44 `powl`, `fmodl` and `hypotl` only jump to `pow`, `fmod` and `hypot`. `atan2` of 14.44 is known in the same way as `pow`, and `sinl`, `cosl`, `tanl` and `atan2l` there only jump to `sin`, `cos`, `tan` and `atan2`. `asin`, `acos`, `atan` and `sinh` of 14.44 are also known in the same way as `pow`, and `sinhl` there only jumps to `sinh`. `cosh` and `tanh` of 14.44 are known in the same way too, and `expl` and `logl` there only jump to `exp` and `log`. `exp2` of 14.44 is known in the same way as `pow`, and `exp2l` and `ldexpl` there only jump to `exp2` and `ldexp`. 2010 has no `log2` or `exp2`. `_copysign` is `copysign` here and `_nextafter` is `nextafter`, and 2010 only has them by those names. `nextafter` of 2013 and 14.44 is known by the function it jumps to, `nexttoward`, which keeps its number if it is called itself. `fdiml`, `fmaxl`, `fminl` and `fmal` are the same code as `fdim`, `fmax`, `fmin` and `fma`, and have those names here. `fma` of 14.44 is also known by the function it goes to without FMA3. 2010 has none of these four. `sqrtf` is also known by its `sqrtss`, and `_hypotf` is `hypotf` here. `atan2f`, `asinf`, `acosf`, `atanf`, `sinhf`, `coshf`, `tanhf`, `log2f` and `exp2f` of 14.44 are known in the same way as `pow`. 2010 has no `log2f` or `exp2f`. `ldexpf` is only in the header, and is known as 14.44 compiles it, by its call of `ldexp`. `frexpf` is known in the same way, by its call of `frexp`. `_copysignf` is `copysignf` here and `_nextafterf` is `nextafterf`, and 2010 only has them by those names. `nextafterf` of 2013 and 14.44 is known by the function it jumps to, `nexttowardf`. `fmaf` of 14.44 is also known by the function it goes to without FMA3, and 2010 has no `fdimf`, `fmaxf`, `fminf` or `fmaf`. `floorf`, `ceilf` and `truncf` of 14.44 are also known by the function they go to for SSE4.1, and 2010 has no `roundf` or `truncf`. `remquol` is the same code as `remquo`, and a call of either is `remquo` here. 2010 has no `remainder`, `remainderf`, `remquo` or `remquof`. `erf` and `erff` of 14.44 are known in the same way as `pow`. `cbrtl` and `erfl` are the same code as `cbrt` and `erf`, and have those names here. 2010 has no `cbrt`, `cbrtf`, `erf` or `erff`. `erfc`, `erfcf`, `tgamma` and `tgammaf` of 14.44 are known in the same way as `pow`. `erfcl` and `tgammal` are the same code as `erfc` and `tgamma`, and have those names here. 2010 has no `erfc`, `erfcf`, `tgamma` or `tgammaf`. `lgamma` and `lgammaf` of 14.44 are known in the same way as `pow`. `lgammal` and `log1pl` are the same code as `lgamma` and `log1p`, and have those names here. 2010 has no `lgamma`, `lgammaf`, `log1p` or `log1pf`. `nearbyint` and `nearbyintf` of 14.44 are known by the function they go to for SSE4.1. `expm1l` and `nearbyintl` are the same code as `expm1` and `nearbyint`, and have those names here. 2010 has no `expm1`, `expm1f`, `nearbyint` or `nearbyintf`. `rint` and `rintf` of 14.44 are known in the same way as `nearbyint`, and `lrint` and `lrintf` there also by their call of `rint` and `rintf`, which is all that tells them from `lround` and `lroundf`. `rintl` and `lrintl` are the same code as `rint` and `lrint`, and have those names here. 2010 has no `rint`, `rintf`, `lrint` or `lrintf`. `lround`, `lroundf`, `llround` and `llroundf` of 14.44 are also known by their call of `round` and `roundf`. `lroundl` and `llroundl` of 2013 are the same code as `lround` and `llround`, and have those names here. 2010 has no `lround`, `lroundf`, `llround` or `llroundf`. `llrint` and `llrintf` of 14.44 are known in the same way as `lrint` and `lrintf`. `llrintl` is the same code as `llrint`, `scalbln` and `scalbnl` are the same code as `scalbn`, and `scalblnf` is the same code as `scalbnf`, and a call of any has those names here. 2010 has no `llrint`, `llrintf`, `scalbn` or `scalbnf`. `printf`, `fprintf`, `sprintf` and `snprintf` of 14.44 are only in the header, and are known as `/O2` and `/O1` compile them. `printf` and `fprintf` there are also known by the functions they go through, which is all that tells them from `printf_s` and `fprintf_s`, and `sprintf` by the function it calls. `printf` of 2010 and 2013 is also known by the function that writes the text, which tells it from `wprintf`. 2010 and 2013 have no `snprintf`, and their `_snprintf` keeps its number. `scanf`, `fscanf` and `sscanf` of 14.44 are only in the header too, and are known in the same way as `printf`, by the functions they go through. Those of 2010 and 2013 are also known by the function that reads the format. That tells them from `scanf_s`, `wscanf` and the like, which keep their numbers there. `fgets` of 14.44 only jumps to the routine it is known by. `fopen` and `fread` are also known by the function they go to, and so are `fclose` and `fwrite` of 14.44. That tells them from `_wfopen`, `_fclose_nolock` and `_fwrite_nolock`, which keep their numbers. `ftell` is also known by the function it calls, and so are `fseek` and `rewind` of 14.44. That tells `fseek` from `_fseek_nolock`, which keeps its number, as `_fseeki64` and `_ftelli64` do. `remove` and `rename` are also known by the name of what they import, which tells them from `_rmdir`, `_wremove` and `_wrename`, and `tmpfile` and `tmpnam` by the function they call, which tells `tmpnam` from `_wtmpnam`. All of those keep their numbers. `_unlink` only jumps to `remove`, and a call of either is `remove` here. `getenv` is also known by the `strnlen` it calls, `system` by the `COMSPEC` it reads, and `exit` by the function it jumps to. That tells them from `_wgetenv`, `_wsystem` and `_exit`, which keep their numbers. `time`, `difftime` and `mktime` are `_time64`, `_difftime64` and `_mktime64`, and `mktime` is also known by the function it jumps to. `_mkgmtime64`, `_time32` and the others for a 32-bit time keep their numbers. `srand` is also known by the function it calls. `rand_s`, `qsort_s` and `bsearch_s` keep their numbers.
 In 14.44 `malloc` only jumps to `_malloc_base`, and both are `malloc` here, as with the other three. Any
-function that only jumps to one of these routines has its name. No other function of the runtime is known this way.
+function that only jumps to one of these routines has its name.
+
+Three more groups are known the same way. In x64 files, 434 names are known in all, each with a prototype:
+
+- The `printf` and `scanf` families as the headers of Visual C++ make them for the UCRT: with `f`, `s`, `sn` and `_c`
+  before the name, the wide ones, those that take a `va_list`, and the `_s`, `_p` and `_l` forms, such as `_snprintf_s`,
+  `vswprintf` and `_vfwprintf_s_l`. Each only passes its arguments on to `__stdio_common_vfprintf` or one like it. It has a
+  name when all of its code does just that. One that changes an argument or does something else keeps its number.
+- `__acrt_iob_func` and the `__stdio_common_` and `__conio_common_` routines those go to, both as imports and linked in from the UCRT of Windows
+  SDK 10.0.26100. Another version of the UCRT can be other code, which then has no name.
+- The number functions, `strnlen`, `wcsnlen` and the `printf` and `scanf` families of MinGW-w64, as MSYS2, mingw-builds and Rust
+  1.45, 1.76 and 1.92 have them.
+
+32-bit x86 files have a table of their own, with 475 names from Visual C++ 14.44, that UCRT and MinGW-w64. It also has routines that the one for
+x64 lacks, such as `memchr`, `strcpy_s`, `_beginthreadex`, `_initterm` and `_CxxThrowException`, and lacks some of it, such as
+`bsearch`, `round` and `wcsstr`. The compiler's own number helpers there, `_CIsin`, `_libm_sse2_sin_precise`, `__libm_sse2_sin` and
+the like, only have a name. They take their numbers in `xmm0` or on the x87 stack, which C cannot declare.
+Any other function of the runtime keeps its number.
 
 A parameter that the function itself reads or writes through is a pointer: `i32*` if all it uses is an
 `i32` right there, and `u8*` if it uses offsets, which are in bytes, or several types. As a number
@@ -152,6 +170,22 @@ path before, and so has the object of the method itself. Virtual calls through t
 replaces the pointer or vtable. The object can be of a derived class that overrides the method, which this does not show. If the address of the
 method is anywhere else in the data, or methods of two classes get the object, there is no class. Other virtual calls there are calls through a loaded pointer.
 
+A method there in the vtable of a base at an offset gets a pointer to that base. Virtual calls through this pointer, and through one that such a method got before, have
+the target in that vtable: `/* N::C::vftable_8[1] */ sub_1180((void*)param_1, param_2)`. The pointer is not to the start of the object, so it has no class or fields.
+A method that the function calls with it only counts for this if no method of a class at the start of its object got it too, and two such vtables give no target.
+
+A method there with its object on the stack, as COM methods have it, can be in the vtable of a base at an offset as an adjustor thunk: one `add` or `sub` of a constant
+to `[esp + 4]`, and a direct jump to the real method. Its C calls that method with the moved pointer:
+```
+/* N::C::vftable_8[1]: adjustor thunk of sub_1160, whose object is 8 bytes before the one here. */
+int __stdcall sub_1120(void* param_1, int param_2) {
+    return sub_1160((int*)((char*)param_1 - 8), param_2);
+}
+```
+If nothing tells what the real method takes and returns, not even its machine code as below, or its first argument on the stack is no pointer or integer of 4 bytes, the C is a `__declspec(naked)` function
+with only these two instructions. The real method is the callee of the thunk either way, also in `graph`. The same code outside of a vtable with RTTI, any other
+instruction before, between or instead of the two, and a thunk that moves `ecx` are not read like this.
+
 Such a method there that overrides one of a base class, in the same entry of its vtable, has the types of that one for parameters that it does not read, and
 an object of its own class even when it does not use that. A result of only 0.0 or 1.0 is a `float` if that one gives a `float`, one that is always 0 can be its pointer, and
 bytes and 16-bit fields that are only written have its sign. What the code of the method itself tells stays as it is. This needs both methods in one entry of one vtable only,
@@ -177,6 +211,67 @@ unknown imports and calls through a pointer, it can still appear as several. Aft
 belong to have that name in its slot. A branch is out if it lacks an interface whose name is in the module. If that
 leaves none, all of them count. Modules of Source 2 get no names, as its headers are not public. The slots
 are in `source_methods.blood`, which `python tools\source_methods.py` makes from the table of the Ghidra scripts.
+
+## Source interfaces in globals
+
+In x64 modules, `function` and `report` name a global that holds an interface, as in `g_VEngineClient015`. When several
+hold the same one, each has its address after the name. All of this has to be so:
+
+- A function stores in it the result of a call that got the name of the interface as its first argument. The call is
+  through a function pointer that was given, returned or kept in a variable, not through a vtable.
+- Every other store in the module is of null, of the same interface, or of a global that holds it. A store of another
+  size, one that only overlaps it, or one in a function that can be entered at an unknown place leaves it without a name.
+- Neither code nor data has its address. A write through an address that is worked out from another object is not seen.
+- The module asks for an interface that `source_methods.blood` has, and is not of Source 2.
+
+A call through the first vtable of such an interface, with the interface as its first argument, has the method before it,
+as in `/* IVEngineClient::GetScreenSize */`. The branches of the engine have to agree on it, as above. The search of the
+whole module adds about 0.4 s to these commands for the `client.dll` of Counter-Strike: Source or Garry's Mod.
+
+## Source console variables and commands
+
+In x64 modules, `function` and `report` name the objects of console variables and commands, as in `cl_drawhud` and
+`plus_attack_command`. An object needs a call of a constructor of a class with the RTTI base `ConCommandBase`, with its
+address and its name as constants. Two names or classes for one object leave it without a name. `m_pParent`,
+`m_bRegistered` and `m_fnCommandCallback` are named if the constructor stores what belongs there. Objects whose
+constructor was inlined, and code without optimization, get no names.
+
+## Source 2 schema fields
+
+In x64 modules of Source 2, `function` and `report` name the fields of an object after the schema that the module carries, as in
+`param_1->m_iHealth`, with `// i32 C_BaseEntity::m_iHealth; // 0x8` above the function. The layout of the schema's records differs
+between versions of the engine. It is worked out from the records of the classes that RTTI knows, and at least 3 classes have to
+agree on one layout. Otherwise there are no names. Also:
+
+- The object is a parameter whose class is known. A method that nothing else tells the class of gets it from its vtables, if all of
+  them are at the start of an object, and one of their classes is a base of all others.
+- Fields of base classes are named too, at their place in the object, except those of classes with a virtual base.
+- Two fields at one offset or with one name stay `field_10`, and so does a value inside of a field or one that goes on into the next.
+  A class with two records gets no names.
+- The type is that of the use in the function, as the file does not have the types of the schema.
+
+Interfaces, console variables and commands of Source 2 get no names yet.
+
+## IL2CPP and Unreal metadata
+
+In x64 files, `--il2cpp TSV` and `--unreal TSV` apply names from a file that `makingrest-dump` wrote. MakingRest passes it
+by itself after a dump of the binary was imported. A name the binary exports stays.
+
+- Metadata is refused if more than one in 8 of its addresses is not the start of a function. Outside of the exception table,
+  the code before such an address has to end right there. That also leaves out a real function after a jump table, as this
+  cannot be told there: 1 of 89,368 in the `GameAssembly.dll` of Golf With Your Friends.
+- If RestDecomp refuses the metadata, MakingRest asks again without it, and the result has a note about that.
+- A function whose code uses parameters that the metadata does not list keeps the types its own code shows.
+
+For Unreal, the metadata needs a dump with the addresses of functions, as Zircon makes. Dumps of Dumper-7 and UE4SS have none.
+
+- The address is that of the code that scripts call. `Actor::SetOwner` here is what Ghidra calls `AActor::execSetOwner`,
+  and not the C++ method that it calls, which gets no name.
+- Its parameters are `Context`, `Stack` and `Result`. `Context` has the class as its type only if the dump has the flags of the
+  function, and they do not say that it is static. Without flags, the function only gets its name.
+- Code that several functions share gets no name.
+- Fields are named in the object of a parameter, also those of base classes, but not in an object that a field points to.
+  Bitfields and fields that overlap get no names.
 
 ## Benchmark
 
@@ -214,8 +309,12 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   Capstone. They were 18 of 288,000 instructions in the five binaries checked.
 - Only `exports`, `imports`, `strings`, `functions`, `function`, `find`, `xrefs`, `locate`, `disasm` and `graph` with
   `callees` read 32-bit x86 binaries. Every other command refuses them. A graph there has only direct
-  calls: none through a register, a vtable or an import's slot, and no tail calls. Functions there start at exports and at the
-  targets of direct calls. One that is only reached through a pointer or a jump is not known, and
+  calls: none through a register, a vtable or an import's slot, and no tail calls but the jump of an adjustor thunk. Functions there start at exports, at the
+  targets of direct calls, and at the methods in vtables with RTTI (`"source":"vtable"`). Such a method has to be in one vtable
+  and nowhere else in the data, and come right after the end of other code or its filler. One that several vtables have, as derived classes
+  inherit it, is left out, and so are those of a vtable that an instruction writes to directly. A vtable ends where code or data has the
+  address of what comes next, before the pointer to the RTTI of the next vtable, and at the second address in a row where no instruction starts. The method that an adjustor thunk in such a vtable jumps to is one too (`"source":"thunk"`), if it comes
+  right after other code in the same way. A function that is only reached through another pointer or jump is not known, and
   `xrefs` and `locate` give no function for an address in it. If the function before it jumps
   past it, it can count as part of that one. An
   x87 or MMX instruction without a name that uses an address has the kind `address`. In a file without a relocation
@@ -226,7 +325,7 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   `movsx` and `movzx` give a parameter its size and sign. Other ones are `int`, as nothing there tells
   `unsigned` apart, and one that is never read is only known when a later one is. The C has the result,
   not the steps. A direct call is a statement before it, when its arguments are such numbers and it returns
-  an `int`: either of a known function that can be read the same way, or, through a jump to its slot, of a C
+  an `int`: either of a known function that can be read the same way or whose machine code tells how it is called, as below, or, through a jump to its slot, of a C
   runtime import whose prototype is known, which can also return 1 or 2 bytes. `call [slot]`, right through the slot of an import, reads the same as
   a call of such a jump, for the same imports. A call either way of a function of any other DLL of Windows, such as
   `kernel32` or `ws2_32`, whose prototype is known is `stdcall`: the function removes its arguments itself, and code
@@ -333,7 +432,15 @@ text search with references 290 ms, and a call graph four callers deep 310 ms.
   it: code that uses it is refused, and a function that returns right then returns nothing either. An address of a
   string is a number there, as anywhere else. The few `cdecl` functions of these DLLs, as those of
   the C runtime in `ntdll`, are refused. So are imports of unknown DLLs or by number, with more arguments after a `...`,
-  with a `long double`, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `size_t` or `time_t`.
+  with a `long double`, a struct, or a type of 8 bytes on x64 that is not known to have the size of a pointer or 8 bytes here too, such as `time_t`. The functions of the
+  C runtime can take and return pointers and `size_t` and return nothing, as in `memset((void*)param_1, 0, (size_t)param_2)`. All of them are cdecl but `_CxxThrowException`, which is `stdcall`.
+  A routine of the C runtime that is linked into the file is known by its code, as in x64 files, and is called by its name and prototype in the same way. An export with that code keeps its own name
+  and signature, and `functions` lists such a routine by its address.
+  A function of the file that has no C here can still be called when its machine code tells how: every path through it is followed to its returns, for the parameters it reads, whether it
+  takes something in `ecx` and `edx`, the bytes its `ret` removes, and whether it leaves a result in `eax`. A parameter is an `int`, a `float`, a `double` or a `long long` then, and the result an `int` or nothing. It is
+  refused when any of these is not certain: when it uses the address of a parameter, as one with a `...` does, removes or skips one that it does not read, reads one in two ways, has returns that do not agree, does not
+  put `ebx`, `esi`, `edi` or `ebp` back, takes something in another register than `ecx` and `edx`, or in `edx` alone, calls something that could take what is in those, returns less than 4 bytes, perhaps 8, or something in `ST(0)`, or
+  is cdecl and sets up an exception handler. One that takes parameters in `ecx` or `edx` only also needs a call in the file that puts them there. A register is only a parameter when the function itself reads it. When it does not, but calls something that could take what is in the register, its own direct calls decide: it takes nothing there when at least one of them certainly has nothing in that register, as after another call, and none puts something there that nothing else reads. Calls that do not agree, or that all leave it open, are no answer. The compiler helpers `_EH_prolog3` and `_SEH_prolog4`, their `_GS` and `_catch` variants and their epilogues, which change the stack of their caller, are followed when all of their code is the known one and the size of the frame is a constant. The variant that also aligns the stack is not. A function that calls such a helper itself still has no pseudocode, as C would leave out its handler, and says `a frame with a handler for exceptions`.
   A branch right
   on a `cmp`, or on a `test` of a register with itself, is an `if`, with a `var_1` for what its sides leave
   different. So is a `je`, `jne`, `js` or `jns` right on the result of `add`, `sub`, `inc`, `dec`,

@@ -13,6 +13,8 @@ pub struct Names {
     pub exports: Map<u64, str>
     /// `dll!function`, by slot.
     pub slots: Map<u64, str>
+    /// Where x64 functions without a table entry are known to start, from `leaf_starts_x64`, in address order.
+    pub leaves: Vec<u64> = []
 }
 
 @derive(Eq, Show, std.Json)

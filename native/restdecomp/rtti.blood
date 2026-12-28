@@ -79,17 +79,131 @@ pub fn vtable_class(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str
     .Some("${name[..name.len() - end.len()]}")
 }
 
-/// The entry of a vtable that `slot` is, as `N::C::vftable[2]`. All before it have to be methods too.
+/// The entry of a vtable that `slot` is, as `N::C::vftable[2]`. All before it have to be methods too, and neither the code nor the data can have the
+/// address of one after the first, or of `slot`: what is there is something else then, such as a vtable without RTTI.
 pub fn method_name(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<str> {
-    let (_, name): (u64, str) = method_entry(bytes, pe, slot)?
+    let (table, name): (u64, str) = nearest_entry(bytes, pe, slot)?
+    if ends_by(bytes, pe, table, slot) { return .None }
     .Some(name)
 }
 
-/// `method_name`, after the RVA of the vtable.
-priv fn method_entry(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<(u64, str)> {
+/// The addresses of the entries after the first in the vtable at `table`, up to `slot`.
+priv fn later_entries(pe: view binfmt.PeFile, table: u64, slot: u64, mut out: Vec<u64>) {
+    let size: u64 = if is_x86(pe) { 4 } else { 8 }
+    let at: u64 = table + size
+    while at <= slot { out.push(at); at += size }
+}
+
+/// Whether the vtable at `table` ends at `slot` or before it, as the code or the data has the address of something there.
+priv fn ends_by(bytes: [u8], pe: view binfmt.PeFile, table: u64, slot: u64) -> bool {
+    let later: Vec<u64> = []
+    later_entries(pe, table, slot, mut later)
+    addressed_of(bytes, pe, later).len() != 0
+}
+
+/// Those of `targets`, which are sorted, that the code or the data has the address of. `note_addresses` tells what an instruction has, as for the
+/// function starts, but only the code around a value that can be one of them is decoded.
+priv fn addressed_of(bytes: [u8], pe: view binfmt.PeFile, targets: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if targets.len() == 0 { return out }
     let base: u64 = pe.header.image_base
     let x86: bool = is_x86(pe)
     let size: u64 = if x86 { 4 } else { 8 }
+    for s in pe.sections {
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        if s.executable() {
+            let used: Addressed = Addressed { named: [], written: [] }
+            let sites: Vec<u64> = address_sites(data, s.virtual_address.to_u64(), base, x86, targets)
+            if x86 { decode_sites_x86(pe, data, s.virtual_address.to_u64(), sites, mut used) } else { decode_sites_x64(bytes, pe, data, s.virtual_address.to_u64(), sites, mut used) }
+            for to in used.named { if holds(targets, to) { out.push(to) } }
+            continue
+        }
+        for k in 0..data.len() / size {
+            let value: u64 = if x86 { (binfmt.u32_le(data, k * 4) ?? break).to_u64() } else { binfmt.u64_le(data, k * 8) ?? break }
+            if value > base && holds(targets, value - base) { out.push(value - base) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Where 4 bytes in `code`, which is loaded at `at`, can be the address of one of `targets`: whole, or in x64 code also as an RVA or relative to the
+/// end of an instruction, which can have a constant after it.
+@overflow(wrap)
+priv fn address_sites(code: [u8], at: u64, base: u64, x86: bool, targets: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let low: u64 = targets[0]
+    let width: u64 = targets[targets.len() - 1] - low
+    let value: u64 = 0
+    let end: u64 = at
+    for b in code {
+        value = (value >> 8) | (b.to_u64() << 24)
+        end += 1
+        let whole: u64 = (value - base) & 0xFFFF_FFFF
+        let hit: bool = whole - low <= width && holds(targets, whole)
+        if !x86 {
+            if value - low <= width { if holds(targets, value) { hit = true } }
+            let to: u64 = (end + value) & 0xFFFF_FFFF
+            if to + 4 - low <= width + 4 {
+                for tail in [0u64, 1, 2, 4] { if holds(targets, to + tail) { hit = true } }
+            }
+        }
+        if hit && end - at >= 4 { out.push(end - at - 4) }
+    }
+    out
+}
+
+/// Adds the addresses that the instructions around each of `sites` in `code` have, which is loaded at `at`.
+priv fn decode_sites_x86(pe: view binfmt.PeFile, code: [u8], at: u64, sites: [u64], mut used: Addressed) {
+    let base: u64 = pe.header.image_base
+    let from: u64 = 0
+    for site in sites {
+        if site > from + SYNC { from = site - SYNC }
+        while from <= site {
+            let i = decode_x86(code, from, at + from)
+            if from + i.len > site {
+                note_addresses(i, base, base + pe.header.size_of_image.to_u64(), mut used)
+                break
+            }
+            from += i.len
+        }
+    }
+}
+
+/// `decode_sites_x86` for x64, where the exception table tells what to decode from: the piece of a function that has the site, or the end of the one before.
+priv fn decode_sites_x64(bytes: [u8], pe: view binfmt.PeFile, code: [u8], at: u64, sites: [u64], mut used: Addressed) {
+    let from: u64 = 0
+    let stop: u64 = 0
+    let inside: bool = false
+    let ended: bool = true
+    for site in sites {
+        if site >= stop {
+            let piece: Span = piece_before(bytes, pe, at + site) ?? Span { start: 0, end: 0 }
+            inside = at + site < piece.end
+            if !inside { piece = gap_at(bytes, pe, at + site) ?? continue }
+            from = std.num.max(piece.start, at) - at
+            stop = std.num.min(piece.end - at, code.len())
+            ended = true
+        }
+        while from <= site {
+            // Zeros can fill the space between functions too.
+            if !inside && ended && code[from] == 0 { from += 1; continue }
+            let i = decode(code[..stop], from, at + from)
+            if from + i.len > site { note_addresses_x64(i, pe, mut used); break }
+            ended = ends_code(i, ended)
+            from += i.len
+        }
+    }
+}
+
+/// The entry that `slot` is when the last vtable before it goes on up to there, after the RVA of that vtable.
+priv fn nearest_entry(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<(u64, str)> {
+    let base: u64 = pe.header.image_base
+    let x86: bool = is_x86(pe)
+    let size: u64 = if x86 { 4 } else { 8 }
+    // The pointer to the RTTI of the next vtable, which can be in the section of the code.
+    if vtable_name(bytes, pe, slot + size) is .Some(_) { return .None }
     for n in 0..METHOD_CAP {
         if slot < n * size { return .None }
         let at: u64 = slot - n * size
@@ -103,19 +217,35 @@ priv fn method_entry(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<(
 /// Whether the code at `rva` in a 32-bit x86 file is a method in a vtable that `vtable_name` knows.
 priv fn is_method_x86(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> bool {
     let address: u64 = pe.header.image_base + rva
+    // Each entry that has it, with its vtable, and all that would end one of these before that.
+    let found: Vec<(u64, u64)> = []
+    let later: Vec<u64> = []
     for s in pe.sections {
         if s.executable() { continue }
         let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
         for k in 0..data.len() / 4 {
             if (binfmt.u32_le(data, k * 4) ?? break).to_u64() != address { continue }
-            if method_name(bytes, pe, s.virtual_address.to_u64() + k * 4) is .Some(_) { return true }
+            let slot: u64 = s.virtual_address.to_u64() + k * 4
+            let .Some((table, _)) = nearest_entry(bytes, pe, slot) else { continue }
+            if table == slot { return true }
+            found.push((table, slot))
+            later_entries(pe, table, slot, mut later)
         }
+    }
+    later.sort()
+    later.dedup()
+    let ends: Vec<u64> = addressed_of(bytes, pe, later)
+    for (table, slot) in found {
+        // The first end after the start of the vtable.
+        let n: u64 = first_after(ends, table)
+        if n == ends.len() || ends[n] > slot { return true }
     }
     false
 }
 
 /// The RVA of the one vtable that has the method at `rva` in a file of either kind, also of one for a base at an offset, and of each entry there that has it.
-/// None when the address is also anywhere else in the data: a class that shares or inherits the method can have it there.
+/// None when the address is also anywhere else in the data: a class that shares or inherits the method can have it there. What follows a vtable that has
+/// ended, as for `method_name`, is somewhere else too.
 priv fn method_slots(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(u64, Vec<u64>)> {
     let address: u64 = pe.header.image_base + rva
     let x86: bool = is_x86(pe)
@@ -129,13 +259,14 @@ priv fn method_slots(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(u
             let value: u64 = if x86 { (binfmt.u32_le(data, k * 4) ?? break).to_u64() } else { binfmt.u64_le(data, k * 8) ?? break }
             if value != address { continue }
             let slot: u64 = s.virtual_address.to_u64() + k * size
-            let (table, _): (u64, str) = method_entry(bytes, pe, slot)?
+            let (table, _): (u64, str) = nearest_entry(bytes, pe, slot)?
             if found != 0 && found != table { return .None }
             found = table
             slots.push(slot)
         }
     }
-    if found == 0 { return .None }
+    // They are in address order, as they are in one section.
+    if found == 0 || ends_by(bytes, pe, found, slots[slots.len() - 1]) { return .None }
     .Some((found, slots))
 }
 
@@ -208,9 +339,8 @@ priv fn overridden(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<(str
     }
     if table == 0 { return .None }
     let slot: u64 = table + (slots[0] - own)
-    let (home, _): (u64, str) = method_entry(bytes, pe, slot)?
-    if home != table { return .None }
     let target: u64 = pointed(bytes, pe, slot)?
+    // This has `slot` too, so it also tells whether the vtable goes on up to there.
     let (only, all): (u64, Vec<u64>) = method_slots(bytes, pe, target)?
     if only != table || all.len() != 1 { return .None }
     .Some((class, target))

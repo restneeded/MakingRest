@@ -1,0 +1,22 @@
+/// Names of classes, script functions and fields in an Unreal game. `makingrest-dump` takes them from an imported dump of the game and writes them
+/// to a file with the lines of `il2cpp.blood` under a first line of its own, which `crates/makingrest-dump/src/unreal_metadata.rs` describes.
+///
+/// The address that a dump has for a function is that of the code which scripts call. It gets the object, the frame of the script and the place
+/// for the result, and calls the C++ method or has it inlined. The name is on that code, as the dump says nothing of the method itself.
+namespace restdecomp
+
+priv const UNREAL_HEADER: str = "MakingRest-unreal 1 "
+
+/// Reads the Unreal metadata in `text`.
+priv fn unreal_of(text: view [u8]) -> Managed fails { BadImage } {
+    if !has_header(text, UNREAL_HEADER) {
+        fail BadImage { reason: "the metadata file is not one that this version of MakingRest wrote for Unreal" }
+    }
+    let index: ManagedIndex = index_of(text)
+    Managed { text, index, engine: "Unreal" }
+}
+
+/// The metadata in `text` for the option that it was given with. That of the other engine is refused.
+priv fn metadata_of(text: view [u8], asked: Request) -> Managed fails { BadImage } {
+    if asked.unreal { unreal_of(text)? } else { managed_of(text)? }
+}

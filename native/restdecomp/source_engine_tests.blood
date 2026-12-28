@@ -1,0 +1,388 @@
+/// Tests of the names of console variables, commands and the globals that hold interfaces, on the image that `restdecomp_tests.blood` builds with the classes and
+/// constructors of `crates/makingrest-re/tests/fixtures/source_engine.cpp` in it.
+namespace restdecomp
+
+/// Puts `code` at `at`: bytes as hex, and `@` with an RVA for the distance to it from the end of these four bytes.
+priv fn put_code(mut image: Vec<u8>, at: u64, code: str) {
+    let next: u64 = at
+    for part in std.text.split(code, " ") {
+        if part.len() == 0 { continue }
+        if part.starts_with("@") {
+            next += 4
+            let to: i64 = 0
+            for c in std.bytes.of_str(part[1..]) { to = to * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_i64() }
+            put_words(mut image, next - 4, [((to - next.to_i64()) & 0xFFFF_FFFF).to_u32()])
+        } else {
+            let bytes: Vec<u8> = bytes_of(part)
+            put(mut image, next, bytes)
+            next += bytes.len()
+        }
+    }
+}
+
+/// The RTTI of the class `name` at `at`, and its vtable at `at + 0xE8`. Each of `bases` is where the RTTI of the class
+/// is, how many classes after it are its bases, and its place in the object. The first is the class itself.
+priv fn put_derived(mut image: Vec<u8>, at: u32, name: str, bases: [(u32, u32, u32)]) {
+    let rva: u64 = at.to_u64()
+    put_words(mut image, rva, [1, 0, 0, at + 0xA0, at + 0x20, at])
+    put_words(mut image, rva + 0x20, [0, 0, bases.len().to_u32(), at + 0x30])
+    for k in 0..bases.len() {
+        let one: u64 = rva + 0x40 + k * 0x20
+        put_words(mut image, rva + 0x30 + k * 4, [one.to_u32()])
+        put_words(mut image, one, [bases[k].0 + 0xA0, bases[k].1, bases[k].2, 0xFFFF_FFFF, 0, 0, bases[k].0 + 0x20])
+    }
+    put(mut image, rva + 0xB0, std.bytes.of_str(name))
+    put_pointer(mut image, rva + 0xE0, at)
+    put_pointer(mut image, rva + 0xE8, 0x1040)
+}
+
+/// Constructors: of the base at 0x1180, a variable at 0x11C0, and a command at 0x1200.
+priv const VARIABLE: str = "11c0"
+priv const COMMAND: str = "1200"
+
+/// An image with the console classes, some names from 0x2000, and `code` at 0x1300. Its last section can be written from
+/// 0x3000 to 0x4000, and has nothing from 0x3800.
+priv fn console_module(code: str) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    while image.len() < 0x2000 { image.push(0u8) }
+    section(mut image, 2, ".data", 0x3000, 0x1000, 0x1000, 0xC000_0040)
+    put_derived(mut image, 0x3200, ".?AVConCommandBase@@", [(0x3200, 0, 0)])
+    put_derived(mut image, 0x3600, ".?AVIConVar@@", [(0x3600, 0, 0)])
+    put_derived(mut image, 0x3300, ".?AVConVar@@", [(0x3300, 2, 0), (0x3200, 0, 0), (0x3600, 0, 0x30)])
+    put_derived(mut image, 0x3400, ".?AVConCommand@@", [(0x3400, 1, 0), (0x3200, 0, 0)])
+    // The vtable of a variable for its second base is at 0x3528.
+    put_words(mut image, 0x3500, [1, 0x30, 0, 0x33A0, 0x3320, 0x3500])
+    put_pointer(mut image, 0x3520, 0x3500)
+    put_pointer(mut image, 0x3528, 0x1040)
+    let names: [(u64, str); 8] = [
+        (0x2000, "cl_drawhud"), (0x2010, "cl_scale"), (0x2020, "sv_twin"), (0x2030, "+attack"), (0x2040, "reload"),
+        (0x2050, "two words"), (0x2060, "cl_one"), (0x2070, "cl_other"),
+    ]
+    for n in names { put(mut image, n.0, std.bytes.of_str(n.1)) }
+    // mov byte ptr [rcx + 0x10], 0; mov [rcx + 0x18], rdx; ret
+    put_code(mut image, 0x1180, "c6411000 48895118 c3")
+    // push rbx; sub rsp, 0x20; mov rbx, rcx; call 0x1180; lea rax, [0x33e8]; mov [rbx], rax; lea rax, [0x3528]
+    // mov [rbx + 0x30], rax; mov [rbx + 0x38], rbx; add rsp, 0x20; pop rbx; ret
+    put_code(mut image, 0x11C0, "53 4883ec20 4889cb e8 @1180 488d05 @33e8 488903 488d05 @3528 48894330 48895b38 4883c420 5b c3")
+    // push rbx; sub rsp, 0x20; mov rbx, rcx; mov [rcx + 0x30], r8; call 0x1180; lea rax, [0x34e8]; mov [rbx], rax
+    // add rsp, 0x20; pop rbx; ret
+    put_code(mut image, 0x1200, "53 4883ec20 4889cb 4c894130 e8 @1180 488d05 @34e8 488903 4883c420 5b c3")
+    put_code(mut image, 0x1300, code)
+    image
+}
+
+/// lea rcx, [object]; lea rdx, [name]; call constructor
+priv fn makes(object: str, name: str, constructor: str) -> str { "488d0d @$object 488d15 @$name e8 @$constructor " }
+
+/// The names that `image` gives, each after its address.
+priv fn console_in(image: Vec<u8>) -> Vec<str> fails { BadImage } {
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let out: Vec<str> = []
+    for (rva, name) in console_names(whole) { out.push("${std.text.fmt_hex_u64(rva, 1)} $name") }
+    out.sort()
+    out
+}
+
+test "console variables and commands have the names that their constructors get" {
+    let code: str = "${makes("3800", "2000", VARIABLE)}${makes("3880", "2030", COMMAND)}${makes("38c0", "2040", COMMAND)}c3"
+    assert console_in(console_module(code))? == [
+        "3800 cl_drawhud", "3810 cl_drawhud.m_bRegistered", "3838 cl_drawhud.m_pParent",
+        "3880 plus_attack_command", "3890 plus_attack_command.m_bRegistered", "38b0 plus_attack_command.m_fnCommandCallback",
+        "38c0 reload_command", "38d0 reload_command.m_bRegistered", "38f0 reload_command.m_fnCommandCallback",
+    ]
+}
+
+test "variables with one name have their addresses in theirs" {
+    // lea rsi, [0x2020]; then twice lea rcx, [object]; mov rdx, rsi; call 0x11c0. Calls keep rsi.
+    let code: str = "488d35 @2020 488d0d @3800 4889f2 e8 @11c0 488d0d @3880 4889f2 e8 @11c0 c3"
+    let found: Vec<str> = console_in(console_module(code))?
+    assert found.len() == 6 && found[0] == "3800 sv_twin_3800" && found[2] == "3838 sv_twin_3800.m_pParent" && found[3] == "3880 sv_twin_3880"
+}
+
+test "a constructor is also found through a jump, and at the end of a function" {
+    // jmp 0x11c0
+    let image: Vec<u8> = console_module("${makes("3800", "2000", "1240")}488d0d @3880 488d15 @2010 e9 @11c0")
+    put_code(mut image, 0x1240, "e9 @11c0")
+    let found: Vec<str> = console_in(image)?
+    assert found.len() == 6 && found[0] == "3800 cl_drawhud" && found[3] == "3880 cl_scale"
+}
+
+test "an object whose calls do not agree or do not say enough has no name" {
+    let cases: [str; 9] = [
+        // Two names, and two classes.
+        "${makes("3800", "2060", VARIABLE)}${makes("3800", "2070", VARIABLE)}c3",
+        "${makes("3800", "2060", VARIABLE)}${makes("3800", "2060", COMMAND)}c3",
+        // Text that is no name, before and after one that is, and no text.
+        "${makes("3800", "2050", VARIABLE)}${makes("3800", "2060", VARIABLE)}c3",
+        "${makes("3800", "2060", VARIABLE)}${makes("3800", "2050", VARIABLE)}c3",
+        "${makes("3800", "2090", VARIABLE)}c3",
+        // An address that is passed in: lea rdx, [0x2060]; call 0x11c0; ret
+        "488d15 @2060 e8 @11c0 c3",
+        // In data that cannot be written, and in code.
+        "${makes("2700", "2060", VARIABLE)}c3",
+        "${makes("1280", "2060", VARIABLE)}c3",
+        // The address changes: lea rcx, [0x3800]; lea rdx, [0x2060]; add rcx, rax; call 0x11c0; ret
+        "488d0d @3800 488d15 @2060 4801c1 e8 @11c0 c3",
+    ]
+    for code in cases { assert console_in(console_module(code))?.len() == 0 }
+}
+
+test "what a register has is not known after a call that can change it, or where a jump leads" {
+    // The name is only set before the first call: lea rcx, [0x3800]; lea rdx, [0x2060]; call 0x11c0; lea rcx, [0x3880]; call 0x11c0; ret
+    let kept: Vec<str> = console_in(console_module("${makes("3800", "2060", VARIABLE)}488d0d @3880 e8 @11c0 c3"))?
+    assert kept.len() == 3 && kept[0] == "3800 cl_one"
+    // lea rcx, [0x3800]; lea rdx, [0x2060]; test eax, eax; je to the call; lea rdx, [0x2070]; call 0x11c0; ret
+    assert console_in(console_module("488d0d @3800 488d15 @2060 85c0 7407 488d15 @2070 e8 @11c0 c3"))?.len() == 0
+}
+
+test "other classes and other functions of these classes give no names" {
+    let code: str = "${makes("3800", "2060", VARIABLE)}c3"
+    assert console_in(console_module(code))?.len() == 3
+    // No RTTI for the base class, so not Source, or built without it.
+    let other: Vec<u8> = console_module(code)
+    put(mut other, 0x32B0, ".?AVConCommandBasf@@")
+    assert console_in(other)?.len() == 0
+    // The base class is not at the start.
+    let moved: Vec<u8> = console_module(code)
+    put_derived(mut moved, 0x3300, ".?AVConVar@@", [(0x3300, 2, 0), (0x3200, 0, 8), (0x3600, 0, 0x30)])
+    assert console_in(moved)?.len() == 0
+    // A class of that name with another base.
+    let alone: Vec<u8> = console_module(code)
+    put_derived(mut alone, 0x3300, ".?AVConVar@@", [(0x3300, 1, 0), (0x3600, 0, 0)])
+    assert console_in(alone)?.len() == 0
+    // The function keeps the text at another place, as `SetValue` does: mov [rcx + 0x40], rdx; ret
+    let sets: Vec<u8> = console_module(code)
+    put_code(mut sets, 0x1180, "c6411000 48895140 c3")
+    assert console_in(sets)?.len() == 0
+    // The name is there, but the vtable at the end is that of the base class.
+    let base: Vec<u8> = console_module(code)
+    put_code(mut base, 0x11C0, "53 4883ec20 4889cb e8 @1180 488d05 @32e8 488903 4883c420 5b c3")
+    assert console_in(base)?.len() == 0
+}
+
+test "a member has a name only when the constructor shows its place" {
+    let code: str = "${makes("3800", "2060", VARIABLE)}${makes("3880", "2040", COMMAND)}c3"
+    // No byte before the name, no own address in the variable, and no third argument in the command.
+    let image: Vec<u8> = console_module(code)
+    put_code(mut image, 0x1180, "90909090 48895118 c3")
+    put_code(mut image, 0x11C0, "53 4883ec20 4889cb e8 @1180 488d05 @33e8 488903 488d05 @3528 48894330 90909090 4883c420 5b c3")
+    put_code(mut image, 0x1200, "53 4883ec20 4889cb 90909090 e8 @1180 488d05 @34e8 488903 4883c420 5b c3")
+    assert console_in(image)? == ["3800 cl_one", "3880 reload_command"]
+}
+
+test "names of variables and commands are names in C" {
+    assert console_label("cl_drawhud", true) == "cl_drawhud" && console_label("r_a.b-c", true) == "r_a_b_c"
+    assert console_label("+attack", false) == "plus_attack_command" && console_label("-attack", false) == "minus_attack_command"
+    assert console_label("reload", false) == "reload_command"
+}
+
+test "pseudocode has the names of variables, and an address with a name keeps it" {
+    let image: Vec<u8> = console_module("${makes("3800", "2000", VARIABLE)}c3")
+    // mov rax, [0x3838]; mov eax, [rax + 0x58]; ret
+    put_code(mut image, 0x1280, "488b05 @3838 8b4058 c3")
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    know_console(mut whole)
+    let text: str = analyze(whole.bytes, whole.pe, whole.names, 0x1280, 0)?.pseudo_c
+    assert text.contains("return *(i32*)(*(u64*)&cl_drawhud.m_pParent + 0x58);")
+    assert analyzed(image, 0x1280)?.pseudo_c.contains("data_3838")
+
+    whole.names.exports.insert(0x3800, "g_draw")
+    let _ = whole.names.exports.remove(0x3838)
+    know_console(mut whole)
+    assert whole.names.exports.get_cloned(0x3800) == .Some("g_draw") && whole.names.exports.get_cloned(0x3838) == .Some("g_draw.m_pParent")
+}
+
+// ---- Interfaces ----
+
+/// Names of interfaces: the engine and its overlay for debugging, and one that no engine has.
+priv const ENGINE: str = "2700"
+priv const OVERLAY: str = "2720"
+priv const MADE_UP: str = "2740"
+
+/// An image with `code` at 0x1300, which gets a function that makes interfaces in `rbx`, `other` at 0x1280 and `third` at
+/// 0x1380. Those are all of its functions.
+priv fn held_module(code: str, other: str, third: str) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    while image.len() < 0x2000 { image.push(0u8) }
+    section(mut image, 2, ".data", 0x3000, 0x1000, 0x1000, 0xC000_0040)
+    let clear: Vec<u8> = Vec.filled(0x1000, 0u8)
+    put(mut image, 0x3000, clear)
+    let traps: Vec<u8> = Vec.filled(0x400, 0xCCu8)
+    put(mut image, 0x1000, traps)
+    let names: [(u64, str); 3] = [(0x2700, "VEngineClient015"), (0x2720, "VDebugOverlay003"), (0x2740, "VMadeUp003")]
+    for n in names { put(mut image, n.0, std.bytes.of_str(n.1)) }
+    // One unwind record without codes for all.
+    put_words(mut image, 0x2600, [1])
+    put_words(mut image, 0x2500, [0x1280, 0x1300, 0x2600, 0x1300, 0x1380, 0x2600, 0x1380, 0x1400, 0x2600])
+    put_words(mut image, 0x2524, [0, 0, 0, 0, 0, 0, 0])
+    image.put_u32_le(0x98 + 112 + 3 * 8, 0x2500)
+    image.put_u32_le(0x98 + 112 + 3 * 8 + 4, 36)
+    // push rbx; sub rsp, 0x20; mov rbx, rcx; ...; add rsp, 0x20; pop rbx; ret
+    put_code(mut image, 0x1300, "53 4883ec20 4889cb $code 4883c420 5b c3")
+    put_code(mut image, 0x1280, other)
+    put_code(mut image, 0x1380, third)
+    image
+}
+
+/// lea rcx, [name]; xor edx, edx; call rbx; mov [global], rax
+priv fn gets(name: str, global: str) -> str { "488d0d @$name 31d2 ffd3 488905 @$global " }
+
+/// The globals of `image` that have the name of an interface, each after its address.
+priv fn held_in(image: Vec<u8>) -> Vec<str> fails { BadImage } {
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let out: Vec<str> = []
+    for (rva, name) in interface_names(whole) { out.push("${std.text.fmt_hex_u64(rva, 1)} $name") }
+    out
+}
+
+test "a global that only gets one interface has its name" {
+    let code: str = "${gets(ENGINE, "3800")}${gets(OVERLAY, "3808")}${gets(MADE_UP, "3810")}"
+    assert held_in(held_module(code, "c3", "c3"))? == ["3800 g_VEngineClient015", "3808 g_VDebugOverlay003", "3810 g_VMadeUp003"]
+    // Nothing shows that this is Source when no engine has the interface.
+    assert held_in(held_module(gets(MADE_UP, "3810"), "c3", "c3"))?.len() == 0
+}
+
+test "globals with one interface have their addresses in their names, and can get it from each other" {
+    // mov rax, [0x3800]; mov [0x3808], rax; ret
+    let found: Vec<str> = held_in(held_module("${gets(ENGINE, "3800")}${gets(ENGINE, "3808")}", "488b05 @3800 488905 @3808 c3", "c3"))?
+    assert found == ["3800 g_VEngineClient015_3800", "3808 g_VEngineClient015_3808"]
+}
+
+test "null, reads and other globals do not hide what a global holds" {
+    let others: [str; 5] = [
+        // xor eax, eax; mov [0x3800], rax; ret
+        "31c0 488905 @3800 c3",
+        // mov qword ptr [0x3800], 0; ret
+        "48c705 @37fc 00000000 c3",
+        // mov rax, [0x3800]; ret
+        "488b05 @3800 c3",
+        // cmp qword ptr [0x3800], rcx; ret
+        "48390d @3800 c3",
+        // The globals next to it: mov [0x37f8], rcx; mov [0x3808], rcx; ret
+        "48890d @37f8 48890d @3808 c3",
+    ]
+    for other in others { assert held_in(held_module(gets(ENGINE, "3800"), other, "c3"))? == ["3800 g_VEngineClient015"] }
+}
+
+test "an interface is also found behind a branch, with the function that makes it on the stack, and before a last call" {
+    // xor eax, eax; test rbx, rbx; je to the store; lea rcx, [0x2700]; xor edx, edx; call rbx; mov [0x3800], rax
+    let branch: str = "31c0 4885db 740b 488d0d @2700 31d2 ffd3 488905 @3800"
+    assert held_in(held_module(branch, "c3", "c3"))? == ["3800 g_VEngineClient015"]
+    // sub rsp, 0x38; mov [rsp + 0x28], rcx; lea rcx, [0x2700]; xor edx, edx; call [rsp + 0x28]; mov [0x3800], rax; add rsp, 0x38; ret
+    let kept: str = "4883ec38 48894c2428 488d0d @2700 31d2 ff542428 488905 @3800 4883c438 c3"
+    assert held_in(held_module("", kept, "c3"))? == ["3800 g_VEngineClient015"]
+    // sub rsp, 0x28; mov rax, rcx; lea rcx, [0x2700]; xor edx, edx; call rax; mov [0x3800], rax; add rsp, 0x28; jmp 0x1380
+    let last: str = "4883ec28 4889c8 488d0d @2700 31d2 ffd0 488905 @3800 4883c428 e9 @1380"
+    assert held_in(held_module("", last, "31c0 c3"))? == ["3800 g_VEngineClient015"]
+    // The function at 0x1380 goes back into this one: jmp 0x1287
+    assert held_in(held_module("", last, "e9 @1287"))?.len() == 0
+}
+
+test "a global with a store that does not agree or is not known has no name" {
+    let engine: str = gets(ENGINE, "3800")
+    let codes: [str; 5] = [
+        // Two interfaces.
+        "$engine${gets(OVERLAY, "3800")}",
+        // The name is not passed to the second call: call rbx; mov [0x3800], rax
+        "$engine ffd3 488905 @3800",
+        // Another value at the end of a branch: mov rax, rbx; test rbx, rbx; je to the store; ...
+        "4889d8 4885db 740b 488d0d @2700 31d2 ffd3 488905 @3800",
+        // The address of the result: add rax, 8; mov [0x3800], rax
+        "488d0d @2700 31d2 ffd3 4883c008 488905 @3800",
+        // A virtual method: mov rax, [rbx]; lea rcx, [0x2700]; call [rax]; mov [0x3800], rax
+        "488b03 488d0d @2700 ff10 488905 @3800",
+    ]
+    for code in codes { assert held_in(held_module(code, "c3", "c3"))?.len() == 0 }
+    let others: [str; 10] = [
+        // mov [0x3800], rcx; ret
+        "48890d @3800 c3",
+        // Half of it: mov [0x3800], ecx; ret, and mov [0x3804], ecx; ret
+        "890d @3800 c3",
+        "890d @3804 c3",
+        // Over its start and its end: mov [0x37fc], rcx; ret, and mov [0x3804], rcx; ret
+        "48890d @37fc c3",
+        "48890d @3804 c3",
+        // movups [0x37f8], xmm0; ret
+        "0f1105 @37f8 c3",
+        // xchg [0x3800], rcx; ret
+        "48870d @3800 c3",
+        // lea rax, [0x3800]; ret
+        "488d05 @3800 c3",
+        // What a global holds that is not known: mov rax, [0x3900]; mov [0x3800], rax; ret
+        "488b05 @3900 488905 @3800 c3",
+        // Null, and a jump to a place that is not known: xor eax, eax; mov [0x3800], rax; jmp rcx
+        "31c0 488905 @3800 ffe1",
+    ]
+    for other in others { assert held_in(held_module(engine, other, "c3"))?.len() == 0 }
+    // Data has its address.
+    let pointed: Vec<u8> = held_module(engine, "c3", "c3")
+    put_pointer(mut pointed, 0x3900, 0x3800)
+    assert held_in(pointed)?.len() == 0
+}
+
+test "Source 2 and x86 modules have no globals with names of interfaces" {
+    let image: Vec<u8> = held_module(gets(ENGINE, "3800"), "c3", "c3")
+    put(mut image, 0x2760, "Source2EngineToClient001")
+    assert held_in(image)?.len() == 0
+    // mov eax, [esp + 4]; push 0; push 0x10002300; call eax; add esp, 8; mov [0x10002380], eax; ret
+    let old: Vec<u8> = pair_x86("8b442404 6a00 6800230010 ffd0 83c408 a380230010 c3", "c3")
+    put(mut old, 0x2300, "VEngineClient015")
+    let pe = open_code(old)?
+    assert interface_names(Image { bytes: old.view_of(), pe, names: names_of([], []) }).len() == 0
+}
+
+/// The C of `other`, which is at 0x1280 of a module that gets `code`.
+priv fn held_c(code: str, other: str, own: bool) -> str fails { BadImage, NoFunction } {
+    let image: Vec<u8> = held_module(code, other, "c3")
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    if own { whole.names.exports.insert(0x3800, "g_engine") }
+    know_held(mut whole)
+    analyze(whole.bytes, whole.pe, whole.names, 0x1280, 0)?.pseudo_c
+}
+
+test "a call through a global with an interface has the name of the method" {
+    let both: str = "${gets(ENGINE, "3800")}${gets(OVERLAY, "3808")}"
+    // mov rcx, [0x3800]; mov rax, [rcx]; jmp [rax + 0x28]
+    let size: str = "488b0d @3800 488b01 48ff6028"
+    let c: str = held_c(both, size, false)?
+    assert c.contains("g_VEngineClient015") && c.contains("/* IVEngineClient::GetScreenSize */ (*")
+    // A name that was there before says nothing about the interface.
+    let own: str = held_c(both, size, true)?
+    assert own.contains("g_engine") && !own.contains("IVEngineClient")
+    let cases: [str; 5] = [
+        // Another object is passed: mov rax, [0x3800]; mov rax, [rax]; jmp [rax + 0x28]
+        "488b05 @3800 488b00 48ff6028",
+        // The second vtable: mov rcx, [0x3800]; mov rax, [rcx + 8]; jmp [rax + 0x28]
+        "488b0d @3800 488b4108 48ff6028",
+        // Between two entries, before the first, and past the last.
+        "488b0d @3800 488b01 48ff602c",
+        "488b0d @3800 488b01 48ff60f8",
+        "488b0d @3800 488b01 48ffa0f80f0000",
+    ]
+    for other in cases { assert !held_c(both, other, false)?.contains("IVEngineClient") }
+}
+
+test "a method has no name when the branches of the engine do not agree on it" {
+    // mov rcx, [0x3800]; mov rax, [rcx]; jmp [rax], or jmp [rax + 0x38]
+    let first: str = "488b0d @3800 488b01 48ff20"
+    let later: str = "488b0d @3800 488b01 48ff6038"
+    let alone: str = gets(OVERLAY, "3800")
+    assert overlay_c(alone, first)?.contains("/* IVDebugOverlay::AddEntityTextOverlay */")
+    assert !overlay_c(alone, later)?.contains("IVDebugOverlay")
+    // The name of the other interface leaves one branch.
+    assert held_c(alone, later, false)?.contains("/* IVDebugOverlay::AddSweptBoxOverlay */")
+}
+
+/// `held_c` where the module has no other name of an interface.
+priv fn overlay_c(code: str, other: str) -> str fails { BadImage, NoFunction } {
+    let image: Vec<u8> = held_module(code, other, "c3")
+    put(mut image, 0x2700, "----------------")
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    know_held(mut whole)
+    analyze(whole.bytes, whole.pe, whole.names, 0x1280, 0)?.pseudo_c
+}

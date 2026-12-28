@@ -1,0 +1,226 @@
+/// Tests of the names from IL2CPP metadata, on the image that `restdecomp_tests.blood` builds with methods in it, and metadata written here.
+namespace restdecomp
+
+/// `sample` with the methods that `METADATA` has.
+priv fn managed_game() -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    // Player.Hit: movss xmm0, [rcx+0x14]; subss xmm0, xmm1; movss [rcx+0x14], xmm0; mov dword [rcx+0x20], 2; ret
+    put(mut image, 0x1100, bytes_of("f30f104114 f30f5cc1 f30f114114 c7412002000000 c3"))
+    // Pool<T>.Return: mov rax, [rcx+0x10]; inc dword [rcx+0x18]; mov [rax+0x20], rdx; ret
+    put(mut image, 0x1120, bytes_of("488b4110 ff4118 48895020 c3"))
+    // Player.Update: sub rsp, 0x28; call 0x1100; add rsp, 0x28; ret
+    put(mut image, 0x1140, bytes_of("4883ec28 e8b7ffffff 4883c428 c3"))
+    // Player.Height: movss xmm0, [rcx+0x34]; ret
+    put(mut image, 0x1160, bytes_of("f30f104134 c3"))
+    // Player.Third: mov eax, [rcx+0x48]; ret
+    put(mut image, 0x1170, bytes_of("8b4148 c3"))
+    // Two methods with the same code: mov eax, 7; ret
+    put(mut image, 0x1180, bytes_of("b807000000 c3"))
+    // Player.Between, where no field is: mov eax, [rcx+0x28]; ret
+    put(mut image, 0x1190, bytes_of("8b4128 c3"))
+    // Player.Far: mov eax, [rcx+0x100]; ret
+    put(mut image, 0x11E0, bytes_of("8b8100010000 c3"))
+    // Player.First: mov eax, [rcx]; sub eax, 1; ret
+    put(mut image, 0x11A0, bytes_of("8b01 83e801 c3"))
+    // Player.Partly, whose parameters are not all known: mov eax, [rcx+0x10]; ret
+    put(mut image, 0x11B0, bytes_of("8b4110 c3"))
+    // Player.Bits, a float read as a number: mov eax, [rcx+0x14]; ret
+    put(mut image, 0x11C0, bytes_of("8b4114 c3"))
+    // Player.Count, which takes nothing and is said to: mov eax, [rcx+0x24]; add eax, [rdx+4]; add eax, r8d; ret
+    put(mut image, 0x11D0, bytes_of("8b4124 034204 4401c0 c3"))
+    image
+}
+
+/// The metadata of `managed_game`, with `|` for tabs and `~` between the parts of a scope.
+priv const METADATA: str = "MakingRest-il2cpp 1 c9cb48d7661cb40e
+D|1100|Game.Player.Hit(float amount)
+M|1100|Game~Player|Hit|v|&=4|this|f4|amount|p|method
+D|1120|Game.Pool<T>.Return(T item)
+M|1120|Game~Pool<T>|Return|v|&=2|this|&=1|item|p|method
+M|1140|Game~Player|Update|v|&=4|this|f4|amount|p|method
+M|1160|Game~Player|Height|f4|&=4|this|p|method
+M|1170|Game~Player|Third|i4|&=4|this|p|method
+D|1180|Game.Player.OnEnable()
+D|1180|Game.Pool<T>.OnDisable()
+X|1180|2
+M|1190|Game~Player|Between|i4|&=4|this|p|method
+M|11e0|Game~Player|Far|i4|&=4|this|p|method
+M|11a0|Game~Player|First|i4|&=4|this|p|method
+N|11b0|Game~Player|Partly
+M|11c0|Game~Player|Bits|i4|&=4|this|p|method
+M|11d0|Game~Player|Count|i4|&=4|this
+G|2700|&=4|Game.Player_TypeInfo|
+S|1|Object|16
+F|0|p|klass
+F|8|p|monitor
+S|2|Pool<object>|28
+F|0|p|klass
+F|8|p|monitor
+F|10|&=9|items__inferred
+F|18|i4|count__inferred
+S|3|Vector3|12
+F|0|f4|x
+F|4|f4|y
+F|8|f4|z
+E|10|Player.State|4
+V|Idle|0
+V|Dead|2
+S|4|Player|80
+F|0|i4|kind
+F|8|p|monitor
+F|10|i4|id
+F|14|f4|health
+F|20|=10|state
+F|24|i4|lives
+F|30|=3|position
+F|40|@i4|slots
+"
+
+priv fn metadata(text: str) -> str { std.text.replace(std.text.replace(text, "|", "\t"), "~", "\u{1f}") }
+
+/// What a command prints for `image` with the metadata `text`, or why it refuses it.
+priv fn ran_managed(image: [u8], text: str, words: [str]) -> str {
+    let asked = parse_args(words) catch { Usage { .. } => return "usage" }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try { return read_managed(asked.words[0], image, bytes, asked.words[1..], asked)? } catch {
+        BadImage { reason } => reason,
+        NoFunction { .. } => "no code",
+        NoName { name } => "no $name",
+        Usage { .. } => "usage",
+    }
+}
+
+/// What `function` prints for the method at `at` in `managed_game`.
+priv fn managed_function(at: str) -> str { ran_managed(managed_game(), metadata(METADATA), ["function", at.clone()]) }
+
+test "a method has its name and class, and its object the names of the fields" {
+    let c: str = managed_function("0x1100")
+    assert c.contains("\"name\":\"Game::Player::Hit\"")
+    assert c.contains("// f32 Player::health;\\n// i32 Player::state; // Player.State\\n")
+    assert c.contains(" Game::Player::Hit(Player* param_1, f32 param_2) {\\n")
+    assert c.contains("param_1->health = param_1->health - param_2;\\n")
+    assert c.contains("param_1->state = 2;\\n")
+    assert !c.contains("param_1 + ")
+}
+
+test "a call of a method has its name, and a method is found by it" {
+    let c: str = managed_function("Game::Player::Update")
+    assert c.contains("\"entry_rva\":4416,")
+    assert c.contains("\"callee_names\":[\"Game::Player::Hit\"]")
+    assert c.contains("Game::Player::Hit(param_1, param_2)")
+    assert managed_function("Game::Player::Nothing") == "no Game::Player::Nothing"
+}
+
+test "a generic method has the name of its definition, and fields with worked out offsets say so" {
+    let c: str = managed_function("Game::Pool<T>::Return")
+    assert c.contains("\"name\":\"Game::Pool<T>::Return\"")
+    assert c.contains("(Pool<object>* param_1, ")
+    assert c.contains("param_1->items__inferred")
+    assert c.contains("param_1->count__inferred = param_1->count__inferred + 1;")
+}
+
+test "a field in a structure and an element of an array have their whole name" {
+    assert managed_function("0x1160").contains("return param_1->position.y;")
+    assert managed_function("0x1170").contains("return param_1->slots[2];")
+    // The metadata only has the first element of an array, so any after it can be one.
+    assert managed_function("0x11e0").contains("return param_1->slots[48];")
+}
+
+test "a field at the start of an object has its name when a number is added to it" {
+    assert managed_function("0x11a0").contains("return param_1->kind - 1;")
+}
+
+test "a number read from the bytes of a float is not called a float" {
+    let c: str = managed_function("0x11c0")
+    assert c.contains("*(u32*)&param_1->health") || c.contains("*(i32*)&param_1->health")
+    assert c.contains("// f32 Player::health;")
+}
+
+test "memory without a field in the metadata keeps its offset in bytes" {
+    let c: str = managed_function("0x1190")
+    assert c.contains("(Player* param_1)")
+    assert c.contains("*)((u8*)param_1 + 0x28)")
+    assert !c.contains("param_1->")
+}
+
+test "several methods with one function give it no name, and it is a function start" {
+    let c: str = managed_function("0x1180")
+    assert c.contains("\"name\":\"sub_1180\"") && !c.contains("OnEnable") && !c.contains("OnDisable")
+    assert ran_managed(managed_game(), metadata(METADATA), ["functions"]).contains("{\"rva\":4480,\"name\":\"sub_1180\",\"source\":\"metadata\"}")
+}
+
+test "parameters that the metadata does not have, or not all of them, get no types" {
+    let partly: str = managed_function("0x11b0")
+    assert partly.contains("\"name\":\"Game::Player::Partly\"") && partly.contains("(param_1 + 0x10)")
+    // It reads three registers and the metadata has one parameter, so nothing says that the first one is the object.
+    let count: str = managed_function("0x11d0")
+    assert count.contains("\"name\":\"Game::Player::Count\"") && count.contains("(param_1 + 0x24)") && !count.contains("Player*")
+}
+
+test "the names are in lists, searches, places and graphs" {
+    let image = managed_game()
+    let text: str = metadata(METADATA)
+    let list: str = ran_managed(image, text, ["functions"])
+    assert list.contains("{\"rva\":4416,\"name\":\"Game::Player::Update\",\"source\":\"metadata\"}")
+    // Exports are still there, with their names.
+    assert list.contains("\"name\":\"Open\",\"source\":\"export\"")
+    let found: str = ran_managed(image, text, ["find", "player::hit"])
+    assert found.contains("{\"kind\":\"method\",\"rva\":4352,\"text\":\"Game::Player::Hit\"}")
+    assert found.contains("\"function\":\"Game::Player::Update\"")
+    assert ran_managed(image, text, ["find", "Player_TypeInfo"]).contains("{\"kind\":\"variable\",\"rva\":9984,")
+    assert ran_managed(image, text, ["locate", "0x1105"]).contains("\"function\":\"Game::Player::Hit\",\"function_rva\":4352")
+    assert ran_managed(image, text, ["xrefs", "Game::Player::Hit"]).contains("\"function\":\"Game::Player::Update\"")
+    assert ran_managed(image, text, ["graph", "Game::Player::Update", "callees"]).contains("{\"from_rva\":4416,\"to_rva\":4352}")
+}
+
+test "without metadata a game reads as before" {
+    let c: str = ran(managed_game(), ["function", "0x1100"])
+    assert c.contains("\"name\":\"sub_1100\"") && c.contains("param_1 + 0x14") && !c.contains("Player")
+}
+
+test "a file that is no metadata, or that another version wrote, is refused" {
+    let image = managed_game()
+    let refused: str = "the metadata file is not one that this version of MakingRest wrote for IL2CPP"
+    let cases: [str; 5] = ["", "\n", "MakingRest-il2cpp 2 c9cb48d7661cb40e\n", "MakingRest-il2cpp 1 c9cb\n", "{\"methods\":[]}"]
+    for text in cases { assert ran_managed(image, text, ["function", "0x1100"]) == refused }
+}
+
+test "metadata without methods, and lines that are cut off, change nothing" {
+    let image = managed_game()
+    let plain: str = ran(image, ["function", "0x1100"])
+    let head: str = "MakingRest-il2cpp 1 c9cb48d7661cb40e"
+    for text in [head, "$head\n", "$head\nM\nM|\nS|4\nF|14\nG|zz|p|a|\nM|zz|Game|Hit|v\n"] {
+        assert ran_managed(image, metadata(text), ["function", "0x1100"]) == plain
+    }
+}
+
+test "metadata of another file is refused, also for a file that is not of a game" {
+    // Of these methods one is at the start of a function of `sample`, and the others are inside of one.
+    let text: str = metadata("MakingRest-il2cpp 1 c9cb48d7661cb40e\nN|1000|Game|A\nN|1004|Game|B\nN|1082|Game|C\n")
+    let refused: str = "the IL2CPP metadata is not of this file: 2 of its 3 methods are not at the start of a function here"
+    for words in [["function", "0x1000"], ["find", "Open"], ["xrefs", "0x1000"], ["locate", "0x1000"]] {
+        assert ran_managed(sample(), text, words) == refused
+    }
+    assert ran_managed(sample(), text, ["functions"]) == refused
+    // 32-bit files have no use for it.
+    assert !ran_managed(sample_x86(), metadata(METADATA), ["function", "0x1000"]).contains("Game::")
+}
+
+test "metadata of another file is refused by functions outside of the exception table too" {
+    // xor eax, eax; ret; int3; int3, before xor eax, eax; ret
+    let bytes = read_x64([])
+    put(mut bytes, 0x10F0, bytes_of("31c0 c3 cc cc 31c0 c3"))
+    let head: str = "MakingRest-il2cpp 1 c9cb48d7661cb40e\nN|1000|Game|A\n"
+    let good: str = ran_managed(bytes, metadata("${head}N|10f0|Game|B\nN|10f5|Game|C\n"), ["functions"])
+    assert good.contains("Game::B") && good.contains("Game::C")
+    // Inside of an instruction, and after one that goes on.
+    let refused: str = "the IL2CPP metadata is not of this file: 2 of its 3 methods are not at the start of a function here"
+    assert ran_managed(bytes, metadata("${head}N|10f1|Game|B\nN|10f2|Game|C\n"), ["functions"]) == refused
+    assert ran_managed(bytes, metadata("${head}N|10f6|Game|B\nN|10f7|Game|C\n"), ["function", "0x1000"]) == refused
+}
+
+test "the option for metadata takes a path" {
+    let asked = parse_args(["function", "a.dll", "0x10", "--il2cpp", "7", "--limit", "3"])?
+    assert asked.words == ["function", "a.dll", "0x10"] && asked.metadata == .Some("7") && asked.limit == .Some(3)
+    assert (try parse_args(["function", "a.dll", "0x10", "--il2cpp"])).ok() is .None
+}

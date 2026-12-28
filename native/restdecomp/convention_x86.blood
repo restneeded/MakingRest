@@ -1,0 +1,1391 @@
+/// How a function of a 32-bit x86 image is called, from its machine code alone, for functions that have no C here. Every path to a return is followed with what is in
+/// each register and on the stack. That shows which 4 bytes of its arguments it reads and as what, whether it takes something in `ecx` and `edx`, how many bytes it removes,
+/// and whether it leaves a result. Whatever is not certain gives no answer: the address of a parameter that is passed on, as in a variadic function, a register that only code
+/// which was optimized as a whole passes something in, a stack that does not add up, or a result that is not certain. What some path leaves in `eax` as it was is no result.
+/// The helpers of the C++ compiler that make and remove the frame of a function with a handler for exceptions are known by their whole code.
+namespace restdecomp
+
+/// How many functions are followed for one question, and how deep.
+priv const MOST_TRAITS: u64 = 600
+priv const TRAIT_LEVELS: u64 = 24
+
+/// What a value can be, as bits. The first eight are what a register had when the function started, by its number.
+priv const V_STACK: u32 = 0x100
+priv const V_SET: u32 = 0x200
+/// Left by a call that is not known well enough.
+priv const V_LOST: u32 = 0x400
+/// Left by a call that returns nothing.
+priv const V_NOTHING: u32 = 0x800
+/// A stack address, but not always the same one. `at` is then the highest.
+priv const V_WILD: u32 = 0x1000
+/// The handler for exceptions before that of the function, and the stack cookie, where a `FrameHelper` put them.
+priv const V_CHAIN: u32 = 0x2000
+priv const V_COOKIE: u32 = 0x4000
+/// In `edx` after a call that may have left the high half of a result there.
+priv const V_HIGH: u32 = 0x8000
+
+/// What reads 4 bytes of the arguments, as bits: an integer, a `float`, the halves of a `double` and of an integer of 8 bytes, or something else.
+priv const K_INT: u32 = 1
+priv const K_FLOAT: u32 = 2
+priv const K_REAL: u32 = 4
+priv const K_REAL_END: u32 = 8
+priv const K_LONG: u32 = 16
+priv const K_LONG_END: u32 = 32
+priv const K_OTHER: u32 = 64
+
+/// Whether something is taken in a register: `USE_MAYBE` when a call that is not known could take it.
+priv const USE_NO: u8 = 0
+priv const USE_MAYBE: u8 = 1
+priv const USE_YES: u8 = 2
+
+/// What a call can leave in `ecx` and `edx`, as bits: what was in `ecx`, what was in `edx`, and the high half of a result in `edx`.
+priv const LEFT_ECX: u8 = 2
+priv const LEFT_EDX: u8 = 4
+priv const LEFT_HIGH: u8 = 8
+priv const LEFT_ALL: u8 = 14
+
+/// How many calls of a function are looked at, and through how many callers, to show that it takes nothing in a register.
+priv const MOST_SITES: u64 = 12
+priv const SITE_LEVELS: u64 = 6
+
+@derive(Copy, Eq)
+priv struct Trace {
+    bits: u32
+    /// How many of its low bytes were written.
+    low: u8 = 0
+    /// It was written, and nothing has read it since.
+    unread: bool = false
+    /// The stack address, from the return address on.
+    at: i64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct Kept {
+    at: i64
+    held: Trace
+}
+
+/// What is known before an instruction.
+priv struct Trail {
+    regs: Vec<Trace>
+    /// What is on the stack, where that is not just some number. What is missing from 4 on is an argument as it came.
+    slots: Vec<Kept>
+    /// The XMM registers that were written.
+    xmm: u32
+    /// How many values are on the x87 stack, and whether a call could have left one more.
+    top: i64
+    loose: bool
+    /// The handler for exceptions that a `FrameHelper` put first is still there.
+    linked: bool
+}
+
+/// What the code of a function tells about how it is called.
+priv struct Traits {
+    /// Every path was followed, so that the rest is all there is.
+    whole: bool
+    /// Why not, or why this is no signature.
+    why: str
+    /// The bytes that each return removes, or -1.
+    removes: i64
+    /// By 4 bytes of the arguments, what reads them.
+    words: Vec<u32>
+    ecx: u8
+    edx: u8
+    /// It passes the address of its arguments on, or reads them at an index.
+    open: bool
+    /// It takes something that no convention has.
+    custom: bool
+    /// It has a handler for exceptions, whose code is not followed.
+    guarded: bool
+    /// How many returns it has. With none it does not return.
+    ends: u64
+    eax: Trace
+    /// It can have left the high half of a result in `edx`.
+    wide: bool
+    /// What its returns can leave in `ecx` and `edx`.
+    left: u8
+    /// How many values it leaves on the x87 stack, and whether that is not certain.
+    top: i64
+    loose: bool
+}
+
+/// What a call does to the function that makes it.
+priv struct Effect {
+    removes: i64
+    /// The arguments, as in `Traits.words`, when `counted`.
+    words: Vec<u32>
+    counted: bool
+    ecx: u8
+    edx: u8
+    eax: Trace
+    wide: bool
+    left: u8
+    top: i64
+    loose: bool
+    stops: bool
+    /// Leaves `eax` as it was.
+    keeps: bool
+}
+
+/// The answers so far while a function is read.
+priv struct Seen {
+    callees: Map<u64, Option<Callee>>
+    traits: Map<u64, Traits>
+    helpers: Map<u64, Option<FrameHelper>>
+    /// What `fixed_effect` found for the target of a call, and what the import in a slot does.
+    fixed: Map<u64, Option<Effect>>
+    /// Where a direct call or a long jump to a function can be, with its target, once `searched`.
+    calls: Vec<(u64, u64)>
+    searched: bool
+    /// The direct calls that a function makes, with their targets, once one of these was asked for.
+    made: Map<u64, Vec<(u64, CallSite)>>
+    /// The direct calls of each function that was asked for, and what `sites_tell` found for a function and a register.
+    sites: Map<u64, Vec<CallSite>>
+    told: Map<u64, Told>
+    /// Whether the calls of a function are asked what its code leaves open. `traits` has the answers with and without that apart, and `asked` counts those with it.
+    asks: bool
+    asked: u64
+}
+
+/// What a register has right before a direct call.
+@derive(Copy, Eq)
+priv enum Before {
+    /// Something that nothing has read since it was put there, so that it can be an argument.
+    Set
+    /// What the function at `start`, which makes the call, got in it.
+    Came { start: u64 }
+    /// What the direct call of `target` left.
+    After { target: u64 }
+    /// Nothing, as another call lost it.
+    Gone
+    Unclear
+}
+
+/// What `ecx` and `edx` have at a direct call or jump to a function.
+@derive(Copy, Eq)
+priv struct CallSite {
+    ecx: Before
+    edx: Before
+}
+
+/// What the calls of a function show about a register: whether one of them puts something there for it, and whether one certainly has nothing there.
+@derive(Copy, Eq)
+priv struct Told {
+    sets: bool
+    lacks: bool
+}
+
+priv fn nothing_seen() -> Seen {
+    Seen { callees: Map.new(), traits: Map.new(), helpers: Map.new(), fixed: Map.new(), calls: [], searched: false, made: Map.new(), sites: Map.new(), told: Map.new(), asks: false, asked: 0 }
+}
+
+priv fn written() -> Trace { Trace { bits: V_SET, low: 4, unread: true } }
+priv fn incoming(r: u64) -> Trace { Trace { bits: 1u32 << r.to_u32() } }
+priv fn stack_at(at: i64) -> Trace { Trace { bits: V_STACK, low: 4, at } }
+
+priv fn no_traits(why: str) -> Traits {
+    Traits { whole: false, why: why.clone(), removes: -1, words: [], ecx: USE_MAYBE, edx: USE_MAYBE, open: true, custom: false, guarded: false, ends: 0, eax: Trace { bits: V_LOST }, wide: true, left: LEFT_ALL, top: 0, loose: true }
+}
+
+/// What a value is that is `a` on one path and `b` on another.
+priv fn either(a: Trace, b: Trace) -> Trace {
+    let out: Trace = Trace { bits: a.bits | b.bits, low: std.num.min(a.low, b.low), unread: a.unread || b.unread, at: 0 }
+    let (one, two): (bool, bool) = ((a.bits & V_STACK) != 0, (b.bits & V_STACK) != 0)
+    if one && two {
+        out.at = std.num.max(a.at, b.at)
+        if a.at != b.at { out.bits |= V_WILD }
+    } else if one { out.at = a.at } else if two { out.at = b.at }
+    out
+}
+
+/// What is on the stack at `at`, and whether that is an argument as it came.
+priv fn Trail.slot(s: Trail, at: i64) -> (Trace, bool) {
+    for k in s.slots { if k.at == at { return (k.held, false) } }
+    (Trace { bits: V_SET, low: 4 }, at >= 4)
+}
+
+priv fn Trail.store(mut s: Trail, at: i64, held: Trace) {
+    for k in 0..s.slots.len() { if s.slots[k].at == at { s.slots[k].held = held; return } }
+    s.slots.push(Kept { at, held })
+}
+
+/// Makes `s` what is known when a path with `other` leads there too, and says whether that is less than before. None when the stacks differ.
+priv fn Trail.join(mut s: Trail, other: view Trail) -> Option<bool> {
+    let changed: bool = false
+    if s.regs[ESP] != other.regs[ESP] || s.top != other.top || s.linked != other.linked { return .None }
+    for r in 0..8u64 {
+        let both: Trace = either(s.regs[r], other.regs[r])
+        if both != s.regs[r] { s.regs[r] = both; changed = true }
+    }
+    let kept: Vec<Kept> = []
+    for k in s.slots {
+        let (there, argument): (Trace, bool) = other.slot(k.at)
+        // It is an argument again when it is one on any path.
+        if argument { changed = true; continue }
+        let both: Trace = either(k.held, there)
+        if both != k.held { changed = true }
+        kept.push(Kept { at: k.at, held: both })
+    }
+    for k in other.slots {
+        if k.at >= 4 { continue }
+        let known: bool = false
+        for old in s.slots { if old.at == k.at { known = true } }
+        if known { continue }
+        kept.push(Kept { at: k.at, held: either(k.held, Trace { bits: V_SET, low: 4 }) })
+        changed = true
+    }
+    s.slots = move kept
+    if (s.xmm & other.xmm) != s.xmm { s.xmm &= other.xmm; changed = true }
+    if other.loose && !s.loose { s.loose = true; changed = true }
+    .Some(changed)
+}
+
+/// The function needs what `held` is.
+priv fn Traits.use(mut t: Traits, held: Trace) {
+    if (held.bits & V_STACK) != 0 && held.at >= 0 { t.open = true }
+    for r in 0..8u64 {
+        if (held.bits & (1u32 << r.to_u32())) == 0 { continue }
+        if r == 1 { t.ecx = USE_YES } else if r == EDX { t.edx = USE_YES } else { t.custom = true }
+    }
+}
+
+/// A call that is not known gets `held`, which it could take or not.
+priv fn Traits.offer(mut t: Traits, held: Trace) {
+    if (held.bits & 2) != 0 && t.ecx == USE_NO { t.ecx = USE_MAYBE }
+    if (held.bits & 4) != 0 && t.edx == USE_NO { t.edx = USE_MAYBE }
+}
+
+priv fn Traits.reads_word(mut t: Traits, at: i64, kind: u32) {
+    let k: u64 = ((at - 4) / 4).to_u64()
+    while t.words.len() <= k { t.words.push(0) }
+    t.words[k] |= kind
+}
+
+/// What is in a register, for an instruction that only moves it.
+priv fn Trail.take(mut s: Trail, num: u64) -> Trace {
+    let held: Trace = s.regs[num]
+    s.regs[num].unread = false
+    held.unread = true
+    held
+}
+
+/// An instruction reads `size` bytes of a register.
+priv fn Traits.reads(mut t: Traits, mut s: Trail, num: u8, size: u8, high: bool) {
+    let r: u64 = num.to_u64()
+    if size >= XMM {
+        if (s.xmm & (1u32 << num.to_u32())) == 0 { t.custom = true }
+        return
+    }
+    if size == ST || r >= 8 { return }
+    let held: Trace = s.regs[r]
+    s.regs[r].unread = false
+    if (if high { 2u8 } else { size }) <= held.low { held.bits &= ~0xFF }
+    t.use(held)
+}
+
+/// An instruction writes `size` bytes of a register.
+priv fn Trail.writes(mut s: Trail, num: u8, size: u8, high: bool) {
+    let r: u64 = num.to_u64()
+    if size >= XMM { s.xmm |= 1u32 << num.to_u32(); return }
+    if size == ST || r >= 8 { return }
+    if size >= 4 { s.regs[r] = written(); return }
+    // The rest stays as it was.
+    let held: Trace = s.regs[r]
+    held.bits |= V_SET
+    if !high { held.low = std.num.max(held.low, size) }
+    held.unread = true
+    s.regs[r] = held
+}
+
+/// Where on the stack a memory operand is, with whether that is only where an array starts. None when it is elsewhere. What its registers have is read.
+priv fn Traits.place(mut t: Traits, mut s: Trail, m: Mem) -> Option<(i64, bool)> {
+    let at: Option<(i64, bool)> = .None
+    let disp: i64 = fit(m.disp, 4)
+    let (base, index): (u64, u64) = (m.base.to_u64(), m.index.to_u64())
+    let on_base: bool = m.base != NO_REG && (s.regs[base].bits & V_STACK) != 0
+    let on_index: bool = m.index != NO_REG && m.index_size < XMM && m.scale == 1 && !on_base && (s.regs[index].bits & V_STACK) != 0
+    if on_base { at = .Some((s.regs[base].at + disp, m.index != NO_REG || (s.regs[base].bits & V_WILD) != 0)) }
+    else if m.base != NO_REG { t.reads(mut s, m.base, 4, false) }
+    if on_index { at = .Some((s.regs[index].at + disp, true)) }
+    else if m.index != NO_REG { t.reads(mut s, m.index, if m.index_size >= XMM { m.index_size } else { 4 }, false) }
+    if on_base { s.regs[base].unread = false }
+    at
+}
+
+/// What the instruction `name` reads its memory as, for the first 4 bytes and for those after them.
+priv fn word_kind(i: view Insn, size: u8) -> (u32, u32) {
+    let name: str = if i.name.starts_with("v") { i.name[1..].clone() } else { i.name.clone() }
+    let vector: bool = (i.a is .Reg { size: 16 | 32, .. }) || (i.b is .Reg { size: 16 | 32, .. }) || (i.c is .Reg { size: 16 | 32, .. })
+    if name.starts_with("f") {
+        if name.starts_with("fi") || name == "fldcw" { return if size == 8 { (K_LONG, K_LONG_END) } else { (K_INT, K_INT) } }
+        return if size == 4 { (K_FLOAT, K_OTHER) } else if size == 8 { (K_REAL, K_REAL_END) } else { (K_OTHER, K_OTHER) }
+    }
+    if vector || name.starts_with("cvt") {
+        if name.starts_with("cvtsi2") || name == "movd" { return (K_INT, K_OTHER) }
+        if size == 4 && (name.starts_with("cvtss") || name.starts_with("cvttss") || name.ends_with("ss")) { return (K_FLOAT, K_OTHER) }
+        if size == 8 && (name.starts_with("cvtsd") || name.starts_with("cvttsd") || name.ends_with("sd")) { return (K_REAL, K_REAL_END) }
+        return (K_OTHER, K_OTHER)
+    }
+    if size <= 4 { (K_INT, K_INT) } else { (K_OTHER, K_OTHER) }
+}
+
+/// An instruction reads memory.
+priv fn Traits.loads(mut t: Traits, mut s: Trail, i: view Insn, m: Mem) -> Trace {
+    if m.segment == 'f' && m.base == NO_REG && m.index == NO_REG && m.disp == 0 { t.guarded = true }
+    let some: Trace = written()
+    let .Some((at, spread)) = t.place(mut s, m) else { return some }
+    if spread {
+        if at >= 0 { t.open = true }
+        return some
+    }
+    let (first, rest): (u32, u32) = word_kind(i, m.size)
+    let from: i64 = at - ((at % 4) + 4) % 4
+    let held: Trace = some
+    let k: i64 = from
+    while k < at + std.num.max(m.size, 1).to_i64() {
+        let (there, argument): (Trace, bool) = s.slot(k)
+        if argument { t.reads_word(k, if k == from { first } else { rest }) }
+        else if from == at && m.size == 4 { held = there } else { t.use(there) }
+        k += 4
+    }
+    held.unread = true
+    held
+}
+
+/// An instruction writes `held` to memory.
+priv fn Traits.saves(mut t: Traits, mut s: Trail, m: Mem, held: Trace) {
+    if m.segment == 'f' && m.base == NO_REG && m.index == NO_REG && m.disp == 0 {
+        t.guarded = true
+        if held.bits == V_CHAIN { s.linked = false }
+    }
+    // It could be read from there.
+    if (held.bits & V_STACK) != 0 && held.at >= 0 { t.open = true }
+    let .Some((at, spread)) = t.place(mut s, m) else { t.use(held); return }
+    if spread {
+        if at >= 0 { t.open = true }
+        t.use(held)
+        return
+    }
+    if at >= 0 && at < 4 { t.custom = true }
+    if at % 4 == 0 && m.size == 4 { s.store(at, held); return }
+    t.use(held)
+    let k: i64 = at - ((at % 4) + 4) % 4
+    while k < at + m.size.to_i64() {
+        // A part of an argument leaves the rest of it.
+        let covers: bool = k >= at && k + 4 <= at + m.size.to_i64()
+        if covers || k < 4 { s.store(k, Trace { bits: V_SET, low: 4 }) }
+        k += 4
+    }
+}
+
+priv fn Traits.reads_operand(mut t: Traits, mut s: Trail, i: view Insn, o: Operand) {
+    match o {
+        .Reg { num, size, high } => t.reads(mut s, num, size, high),
+        .Mem(m) => { if m.size == 0 { let _ = t.place(mut s, m) } else { let held: Trace = t.loads(mut s, i, m); t.use(held) } },
+        _ => {},
+    }
+}
+
+/// What the instruction `i`, which is no call, jump or return, does. Gives why when that is not known.
+priv fn Traits.step(mut t: Traits, mut s: Trail, i: view Insn) -> str {
+    let name: str = if i.name.starts_with("lock ") { i.name[5..].clone() } else { i.name.clone() }
+    if !i.known { return "an instruction without a name" }
+    let top: Trace = s.regs[ESP]
+    let on_top: bool = i.a is .Reg { num: 4, size: 4, .. }
+    if name == "push" {
+        let held: Trace = written()
+        match i.a {
+            .Reg { num, size, .. } => { if size != 4 { return "a push that is not 4 bytes" }; held = s.take(num.to_u64()) },
+            .Mem(m) => { if m.size != 4 { return "a push that is not 4 bytes" }; held = t.loads(mut s, i, m) },
+            _ => {},
+        }
+        if (held.bits & V_STACK) != 0 && held.at >= 0 { t.open = true }
+        s.regs[ESP].at = top.at - 4
+        s.store(top.at - 4, held)
+        return ""
+    }
+    if name == "pop" {
+        let (held, _): (Trace, bool) = s.slot(top.at)
+        s.regs[ESP].at = top.at + 4
+        if top.at >= 0 { return "a pop of an argument" }
+        match i.a {
+            .Reg { num, size: 4, .. } => { held.unread = true; s.regs[num.to_u64()] = held },
+            .Mem(m) => t.saves(mut s, m, held),
+            _ => return "a pop that is not 4 bytes",
+        }
+        return if num_is_esp(i.a) { "a pop into esp" } else { "" }
+    }
+    if name == "leave" {
+        let frame: Trace = s.regs[5]
+        if frame.bits != V_STACK { return "a `leave` without a frame" }
+        let (held, argument): (Trace, bool) = s.slot(frame.at)
+        if argument { return "a `leave` without a frame" }
+        s.regs[ESP] = stack_at(frame.at + 4)
+        s.regs[5] = held
+        return ""
+    }
+    if name == "mov" {
+        if i.a is .Reg { num, size: 4, .. } {
+            let held: Trace = match i.b {
+                .Reg { num: from, size: 4, .. } => s.take(from.to_u64()),
+                .Mem(m) => t.loads(mut s, i, m),
+                .Imm { .. } => written(),
+                _ => return "a `mov` of a register that is not general",
+            }
+            if num == 4 && held.bits != V_STACK { return "an unknown stack pointer" }
+            s.regs[num.to_u64()] = held
+            return ""
+        }
+        if i.a is .Mem(m) {
+            if i.b is .Reg { num, size: 4, .. } { let held: Trace = s.take(num.to_u64()); t.saves(mut s, m, held); return "" }
+        }
+    }
+    if name == "lea" {
+        let .Reg { num, size: 4, .. } = i.a else { return "a `lea` that is not 4 bytes" }
+        let .Mem(m) = i.b else { return "a `lea` that is not 4 bytes" }
+        let held: Trace = written()
+        if t.place(mut s, m) is .Some((at, spread)) {
+            held = stack_at(at)
+            if spread { held.bits |= V_WILD; if at >= 0 { t.open = true } }
+        }
+        if num == 4 && held.bits != V_STACK { return "an unknown stack pointer" }
+        s.regs[num.to_u64()] = held
+        return ""
+    }
+    if i.a is .Reg { num, size: 4, .. } {
+        let r: u64 = num.to_u64()
+        let on_stack: bool = (s.regs[r].bits & V_STACK) != 0
+        // These do not depend on what was there.
+        if i.a == i.b && name is "xor" | "sub" | "sbb" { if on_top { return "an unknown stack pointer" }; s.regs[r] = written(); return "" }
+        if i.b is .Imm { value, .. } {
+            if (name == "or" && fit(value, 4) == -1) || (name == "and" && value == 0) { if on_top { return "an unknown stack pointer" }; s.regs[r] = written(); return "" }
+            if on_stack && name is "add" | "sub" {
+                s.regs[r].at += if name == "add" { fit(value, 4) } else { 0 - fit(value, 4) }
+                return if on_top && s.regs[r].at > 0 { "an unknown stack pointer" } else { "" }
+            }
+            if on_top && name == "and" {
+                // Aligned, so what it was is only known again from a copy. Nothing reaches from here to what is above.
+                s.regs[ESP] = stack_at(((top.at / 16) - 0x1_0000) * 16)
+                return ""
+            }
+        }
+        if on_top && !(name is "cmp" | "test") { return "an unknown stack pointer" }
+        if on_stack && name is "add" | "sub" {
+            let there: Trace = s.regs[r]
+            t.reads_operand(mut s, i, i.b)
+            if there.at >= 0 { t.open = true }
+            there.bits |= V_WILD
+            s.regs[r] = there
+            return ""
+        }
+    }
+    if name == "xchg" || name == "xadd" {
+        t.reads_operand(mut s, i, i.a)
+        t.reads_operand(mut s, i, i.b)
+        if on_top || num_is_esp(i.b) { return "an unknown stack pointer" }
+        for o in [i.a, i.b] {
+            match o {
+                .Reg { num, size, high } => s.writes(num, size, high),
+                .Mem(m) => t.saves(mut s, m, Trace { bits: V_SET, low: 4 }),
+                _ => {},
+            }
+        }
+        return ""
+    }
+    if i.a is .None { return t.alone(mut s, name) }
+    if name.starts_with("f") { return t.x87(mut s, i, name) }
+    if name is "int" | "aam" | "aad" | "bound" | "arpl" | "les" | "lds" || name.starts_with("cmpxchg8") { return "`$name`" }
+    // What is read besides the first operand.
+    t.reads_operand(mut s, i, i.b)
+    t.reads_operand(mut s, i, i.c)
+    t.reads_operand(mut s, i, i.d)
+    if name is "mul" | "div" | "idiv" || (name == "imul" && i.b is .None) {
+        t.reads_operand(mut s, i, i.a)
+        let small: bool = (i.a is .Reg { size: 1, .. }) || (i.a is .Mem(Mem { size: 1, .. }))
+        t.reads(mut s, 0, if small && name is "mul" | "imul" { 1 } else if small { 2 } else { 4 }, false)
+        if small { s.writes(0, 2, false); return "" }
+        if name is "div" | "idiv" { t.reads(mut s, 2, 4, false) }
+        s.writes(0, 4, false)
+        s.writes(2, 4, false)
+        // A remainder is mostly not what the function was for.
+        if name is "div" | "idiv" { s.regs[EDX].unread = false }
+        return ""
+    }
+    if name is "cmp" | "test" | "bt" | "nop" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ptest" | "vucomiss" | "vucomisd" | "vcomiss" | "vcomisd" | "vptest" || name.starts_with("prefetch") {
+        if !(name == "nop" || name.starts_with("prefetch")) { t.reads_operand(mut s, i, i.a) }
+        return ""
+    }
+    if name == "cmpxchg" { t.reads(mut s, 0, 4, false); s.writes(0, 4, false) }
+    if name is "stmxcsr" | "ldmxcsr" | "clflush" | "fxsave" | "fxrstor" { return "`$name`" }
+    let same: bool = i.a == i.b && name is "xorps" | "xorpd" | "pxor" | "pcmpeqd"
+    let pure: bool = overwrites(i) || name.starts_with("mov") || name.starts_with("set") || name.starts_with("vmov") || name is "bsf" | "bsr"
+    if !pure && !same { t.reads_operand(mut s, i, i.a) }
+    match i.a {
+        .Reg { num, size, high } => {
+            let step: bool = name is "inc" | "dec" || (name is "add" | "sub" && i.b is .Imm { .. })
+            if same { s.xmm |= 1u32 << num.to_u32() }
+            if size == 4 && num == 4 { return "an unknown stack pointer" }
+            s.writes(num, size, high)
+            // The last step of a loop is not read, and no result.
+            if step && num < 8 && size == 4 { s.regs[num.to_u64()].unread = false }
+        },
+        .Mem(m) => { if m.size != 0 { t.saves(mut s, m, Trace { bits: V_SET, low: 4 }) } },
+        _ => {},
+    }
+    ""
+}
+
+priv fn num_is_esp(o: Operand) -> bool { o is .Reg { num: 4, size: 4, .. } }
+
+/// `step` for an instruction whose operands are not listed.
+priv fn Traits.alone(mut t: Traits, mut s: Trail, name: str) -> str {
+    if name is "nop" | "pause" | "lfence" | "mfence" | "sfence" | "endbr32" | "endbr64" | "vzeroupper" | "vzeroall" | "emms" | "cld" | "clc" | "stc" | "cmc" | "fnop" { return "" }
+    if name.starts_with("f") { return t.x87(mut s, Insn { rva: 0, len: 0, name: name.clone(), a: .None, b: .None, c: .None, d: .None, flow: .Next, known: true }, name) }
+    if name is "cdq" | "cwd" {
+        t.reads(mut s, 0, if name == "cdq" { 4 } else { 2 }, false)
+        s.writes(2, if name == "cdq" { 4 } else { 2 }, false)
+        return ""
+    }
+    if name is "cwde" | "cbw" {
+        t.reads(mut s, 0, if name == "cwde" { 2 } else { 1 }, false)
+        s.writes(0, if name == "cwde" { 4 } else { 2 }, false)
+        return ""
+    }
+    if name == "sahf" { t.reads(mut s, 0, 2, true); return "" }
+    if name == "rdtsc" { s.writes(0, 4, false); s.writes(2, 4, false); return "" }
+    if name is "cpuid" | "xgetbv" {
+        if name == "cpuid" { t.reads(mut s, 0, 4, false); s.writes(1, 4, false); s.writes(3, 4, false) } else { t.reads(mut s, 1, 4, false) }
+        s.writes(0, 4, false)
+        s.writes(2, 4, false)
+        return ""
+    }
+    // String instructions.
+    let space: u64 = std.text.find(name, " ") ?? NONE
+    let what: str = if space == NONE { name.clone() } else { name[space + 1..].clone() }
+    if what.len() != 5 || !(what[..4] is "movs" | "cmps" | "stos" | "lods" | "scas") || !(space == NONE || name.starts_with("rep")) { return "`$name`" }
+    let size: u8 = if what.ends_with("b") { 1 } else if what.ends_with("w") { 2 } else { 4 }
+    if what[..4] is "stos" | "scas" { t.reads(mut s, 0, size, false) }
+    let used: Vec<u8> = []
+    if space != NONE { used.push(1) }
+    if !(what[..4] is "stos" | "scas") { used.push(6) }
+    if what[..4] != "lods" { used.push(7) }
+    for r in used {
+        // Going over the arguments reads them all.
+        t.reads(mut s, r, 4, false)
+        s.writes(r, 4, false)
+        s.regs[r.to_u64()].unread = false
+    }
+    if what[..4] == "lods" { s.writes(0, size, false) }
+    ""
+}
+
+/// `step` for an x87 instruction, whose effect on the number of values there is all that matters besides its memory.
+priv fn Traits.x87(mut t: Traits, mut s: Trail, i: view Insn, name: str) -> str {
+    let far: i64 = if i.a is .Reg { num, size: 10, .. } { num.to_i64() } else { -1 }
+    if name == "fnstsw" { s.writes(0, 2, false); s.regs[0].unread = false; return "" }
+    if i.a is .Mem(m) {
+        if name is "fstp" | "fistp" | "fisttp" | "fnstcw" | "fst" | "fist" { t.saves(mut s, m, Trace { bits: V_SET, low: 4 }) } else { let _ = t.loads(mut s, i, m) }
+    }
+    if name is "fldcw" | "fnstcw" | "fnop" { return "" }
+    if name is "fincstp" | "fdecstp" | "ffree" | "ffreep" { return "`$name`" }
+    let pushes: bool = name is "fld" | "fild" | "fld1" | "fldz" | "fldpi" | "fldl2e" | "fldl2t" | "fldlg2" | "fldln2"
+    let needs: i64 = if far >= 0 { far + 1 } else if pushes { 0 } else if name is "fcompp" | "fucompp" | "fpatan" | "fyl2x" | "fyl2xp1" | "fscale" | "fprem" | "fprem1" { 2 } else { 1 }
+    if needs > s.top {
+        // Then the last call left a value there.
+        if !s.loose || needs != s.top + 1 { return "an x87 value that nothing put there" }
+        s.loose = false
+        s.top += 1
+    }
+    if pushes || name is "fsincos" | "fptan" | "fxtract" { s.top += 1 }
+    else if name is "fcompp" | "fucompp" { s.top -= 2 }
+    else if name is "fstp" | "fistp" | "fisttp" | "faddp" | "fsubp" | "fmulp" | "fdivp" | "fsubrp" | "fdivrp" | "fcomp" | "fucomp" | "ficomp" | "fcompi" | "fucompi" | "fpatan" | "fyl2x" | "fyl2xp1" { s.top -= 1 }
+    if s.top > 8 { "more x87 values than there is room for" } else { "" }
+}
+
+/// What a call of a function that is called as `callee` says does.
+priv fn effect_of(callee: view Callee, stops: bool) -> Effect {
+    let words: Vec<u32> = []
+    for k in callee.in_registers..callee.casts.len() {
+        let kind: str = callee.casts[k].clone()
+        if kind == "double" { words.push(K_REAL); words.push(K_REAL_END) }
+        else if is_long(kind) { words.push(K_LONG); words.push(K_LONG_END) }
+        else if kind == "long double" { words.push(K_OTHER); words.push(K_OTHER); words.push(K_OTHER) }
+        else { words.push(if kind == "float" { K_FLOAT } else { K_INT }) }
+    }
+    let x87: bool = callee.real || callee.single || callee.tword
+    let eax: Trace = if !callee.returns { Trace { bits: V_NOTHING } } else if x87 { Trace { bits: V_LOST } } else { written() }
+    if callee.narrow != 0 { eax = Trace { bits: V_SET | V_LOST, low: callee.narrow, unread: true } }
+    Effect {
+        removes: if callee.cleans { words.len().to_i64() * 4 } else { 0 }, words, counted: true
+        ecx: if callee.in_registers > 0 { USE_YES } else { USE_NO }, edx: if callee.in_registers > 1 { USE_YES } else { USE_NO }
+        eax, wide: callee.wide, left: if callee.wide { LEFT_HIGH } else { 0 }, top: if x87 { 1 } else { 0 }, loose: false, stops, keeps: false
+    }
+}
+
+/// A call of something that is not known.
+priv fn unknown_effect() -> Effect {
+    Effect { removes: -1, words: [], counted: false, ecx: USE_MAYBE, edx: USE_MAYBE, eax: Trace { bits: V_LOST }, wide: true, left: LEFT_ALL, top: 0, loose: true, stops: false, keeps: false }
+}
+
+/// A call of the import `full`.
+priv fn import_effect(full: str) -> Effect {
+    let name: str = short_name(full)
+    if import_callee(full) is .Some(callee) { return effect_of(callee, name is "_CxxThrowException" | "ExitProcess" | "abort" | "exit" | "_exit" | "terminate" | "_invalid_parameter_noinfo_noreturn") }
+    let out: Effect = unknown_effect()
+    // Code of another file is not optimized together with this one.
+    out.left = LEFT_HIGH
+    // Only a method of C++ gets something in a register from outside of its DLL.
+    if !name.starts_with("?") && !std.text.contains(full, "!#") { out.ecx = USE_NO; out.edx = USE_NO }
+    out
+}
+
+/// Whether the code at `target` compares `ecx` with the stack cookie and returns when they are the same, which leaves everything else alone.
+priv fn checks_cookie_x86(image: view Image, target: u64) -> bool {
+    let .Some(code) = code_at(image.bytes, image.pe, target, 32) else { return false }
+    let first = decode_x86(image.bytes[..code.end], code.start, target)
+    if first.name != "cmp" || !(first.a is .Reg { num: 1, size: 4, .. }) { return false }
+    let .Mem(m) = first.b else { return false }
+    if m.base != NO_REG || m.index != NO_REG { return false }
+    let second = decode_x86(image.bytes[..code.end], code.start + first.len, first.next())
+    if !(second.flow is .Branch { .. }) || !(second.name is "jne" | "jnz") { return false }
+    let third = decode_x86(image.bytes[..code.end], code.start + first.len + second.len, second.next())
+    third.flow is .Return && third.a is .None
+}
+
+/// A helper of the C++ compiler that makes the frame of the function that calls it, as `_EH_prolog3` and `_SEH_prolog4` do with a handler for exceptions in it, or that removes
+/// such a frame again. The places are from `ebp` on in that frame.
+@derive(Copy, Eq)
+priv struct FrameHelper {
+    enters: bool
+    /// The bytes that it gets on the stack, of which the highest 4 are the size of the locals.
+    given: i64 = 0
+    /// Where the handler before this one is.
+    link: i64
+    /// Where the stack cookie is that is checked at the end, and where `esp` is for the code of a `catch` or `__except`, or 0 for none.
+    cookie: i64 = 0
+    saved: i64 = 0
+}
+
+/// An operand as `helper_code` writes it, or nothing when no helper has one like it. All of an address in the image is `[*]`.
+priv fn helper_operand(image: view Image, o: Operand) -> str {
+    match o {
+        .Reg { num, size: 4, .. } => reg_name(num, 4, false),
+        .Imm { value, size: 4 } => "${fit(value, 4)}",
+        .Mem(m) => {
+            if m.index != NO_REG || !(m.size is 0 | 4) { return "" }
+            if m.base == NO_REG {
+                if m.segment == 'f' && m.disp == 0 { return "fs:[0]" }
+                let .Some(slot) = slot_x86(image, m) else { return "" }
+                return if slot < image.pe.header.size_of_image.to_u64() { "[*]" } else { "" }
+            }
+            if m.segment != 0 || m.base_size != 4 { return "" }
+            let disp: i64 = fit(m.disp, 4)
+            let base: str = reg_name(m.base, 4, false)
+            if disp == 0 { "[$base]" } else if disp < 0 { "[$base$disp]" } else { "[$base+$disp]" }
+        },
+        _ => "",
+    }
+}
+
+/// The code from `rva` to its return, also past a jump, when all of it can be that of a `FrameHelper`. The number that a `push` has is left out, and `check` stands for a call that
+/// checks the stack cookie.
+priv fn helper_code(image: view Image, rva: u64) -> str {
+    let out: Vec<str> = []
+    let at: u64 = rva
+    for _ in 0..40u64 {
+        let .Some(code) = code_at(image.bytes, image.pe, at, 16) else { return "" }
+        let i = decode_x86(image.bytes[..code.end], code.start, at)
+        if !i.known { return "" }
+        at = i.next()
+        match i.flow {
+            .Return => {
+                if !(i.a is .None) { return "" }
+                out.push("ret")
+                return std.text.join(out, "; ")
+            },
+            .Jump { target } => {
+                out.push("jmp")
+                at = target
+                continue
+            },
+            .Call { target } => {
+                if !checks_cookie_x86(image, target) { return "" }
+                out.push("check")
+                continue
+            },
+            .Next => {},
+            _ => return "",
+        }
+        if i.a is .None || !(i.c is .None) || !(i.name is "push" | "pop" | "mov" | "lea" | "sub" | "xor") { return "" }
+        let a: str = if i.name == "push" && i.a is .Imm { size: 4, .. } { "*" } else { helper_operand(image, i.a) }
+        if a == "" { return "" }
+        if i.b is .None { out.push("${i.name} $a"); continue }
+        let b: str = helper_operand(image, i.b)
+        if b == "" { return "" }
+        out.push("${i.name} $a, $b")
+    }
+    ""
+}
+
+/// What the function at `rva` is when it is one of these helpers. All of its code has to be as the compiler comes with it, since anything else in it could leave another frame.
+/// The one that also aligns the stack, with a second frame in `ebx`, is none of them.
+priv fn frame_helper(image: view Image, rva: u64) -> Option<FrameHelper> {
+    let code: str = helper_code(image, rva)
+    if code == "" { return .None }
+    // `_EH_prolog3`, and with `_GS`, `_catch` and `_catch_GS`.
+    let first: str = "push eax; push fs:[0]; lea eax, [esp+12]; sub esp, [esp+12]; push ebx; push esi; push edi; mov [eax], ebp; mov ebp, eax; mov eax, [*]; xor eax, ebp; push eax; "
+    let last: str = "push [ebp-4]; mov [ebp-4], -1; lea eax, [ebp-12]; mov fs:[0], eax; ret"
+    for (between, cookie, saved) in [("", 0i64, 0i64), ("mov [ebp-16], eax; ", -16, 0), ("mov [ebp-16], esp; ", 0, -16), ("mov [ebp-20], eax; mov [ebp-16], esp; ", -20, -16)] {
+        if code == "$first$between$last" { return .Some(FrameHelper { enters: true, given: 4, link: -12, cookie, saved }) }
+    }
+    // `_SEH_prolog4`, and with `_GS`.
+    first = "push *; push fs:[0]; mov eax, [esp+16]; mov [esp+16], ebp; lea ebp, [esp+16]; sub esp, eax; push ebx; push esi; push edi; mov eax, [*]; xor [ebp-4], eax; xor eax, ebp; "
+    last = "push eax; mov [ebp-24], esp; push [ebp-8]; mov eax, [ebp-4]; mov [ebp-4], -2; mov [ebp-8], eax; lea eax, [ebp-16]; mov fs:[0], eax; ret"
+    for (between, cookie) in [("", 0i64), ("mov [ebp-28], eax; ", -28)] {
+        if code == "$first$between$last" { return .Some(FrameHelper { enters: true, given: 8, link: -16, cookie, saved: -24 }) }
+    }
+    // `_EH_epilog3` and `_SEH_epilog4`, and what comes before them with `_GS` and `_catch_GS`.
+    for link in [-12i64, -16] {
+        let leaves: str = "mov ecx, [ebp$link]; mov fs:[0], ecx; pop ecx; pop edi; pop edi; pop esi; pop ebx; mov esp, ebp; pop ebp; push ecx; ret"
+        if code == leaves { return .Some(FrameHelper { enters: false, link }) }
+        for cookie in [-16i64, -20, -28] {
+            if code == "mov ecx, [ebp$cookie]; xor ecx, ebp; check; jmp; $leaves" { return .Some(FrameHelper { enters: false, link, cookie }) }
+        }
+    }
+    .None
+}
+
+/// The size of the locals that the call at `k` of the helper `h` asks for. All that it gets has to be put there right before the call, in the same block.
+priv fn frame_size(insns: [Insn], first: u64, k: u64, h: FrameHelper) -> Option<i64> {
+    if k < first + 2 { return .None }
+    let (size, handler): (view Insn, view Insn) = (insns[k - 2], insns[k - 1])
+    if size.name != "push" { return .None }
+    let .Imm { value, size: 4 } = size.a else { return .None }
+    if h.given == 8 { if handler.name != "push" || !(handler.a is .Imm { size: 4, .. }) { return .None } }
+    else if handler.name != "mov" || !(handler.a is .Reg { num: 0, size: 4, .. }) || !(handler.b is .Imm { .. }) { return .None }
+    let bytes: i64 = fit(value, 4)
+    // What the helper keeps among the locals has to have room there.
+    let least: i64 = h.link - std.num.min(h.link, std.num.min(h.cookie, h.saved))
+    if bytes < least || bytes > LARGEST_FRAME || bytes % 4 != 0 { return .None }
+    .Some(bytes)
+}
+
+/// What the call at `k` of the helper `h` does to the function that makes it. Everything that it saves is where it is in the frame, so that a frame which something changed, or an end
+/// that is not for this start, leaves another stack or register at the return. Gives why when it is not known.
+priv fn Traits.frames(mut t: Traits, mut s: Trail, h: FrameHelper, insns: [Insn], first: u64, k: u64) -> str {
+    let top: i64 = s.regs[ESP].at
+    if h.enters {
+        if s.linked { return "a second frame of a helper" }
+        let .Some(size) = frame_size(insns, first, k, h) else { return "a frame of an unknown size" }
+        let frame: i64 = top + h.given - 4
+        let low: i64 = frame + h.link - size - 16
+        let kept: Vec<Kept> = []
+        for old in s.slots { if old.at > frame { kept.push(old) } }
+        s.slots = move kept
+        for (r, at) in [(5u64, frame), (3, low + 12), (6, low + 8), (7, low + 4)] {
+            let held: Trace = s.take(r)
+            s.store(at, held)
+        }
+        s.store(frame + h.link, Trace { bits: V_CHAIN, low: 4 })
+        if h.cookie != 0 { s.store(frame + h.cookie, Trace { bits: V_COOKIE, low: 4 }) }
+        if h.saved != 0 { s.store(frame + h.saved, stack_at(low)) }
+        s.regs[5] = stack_at(frame)
+        s.regs[ESP] = stack_at(low)
+        // Where the new handler is, which is no result.
+        s.regs[EAX] = Trace { bits: V_NOTHING }
+        t.guarded = true
+        s.linked = true
+        return ""
+    }
+    let frame: Trace = s.regs[5]
+    if !s.linked || frame.bits != V_STACK || frame.at >= 0 { return "the end of a frame that no helper made" }
+    let (link, _): (Trace, bool) = s.slot(frame.at + h.link)
+    if link.bits != V_CHAIN { return "the end of a frame that no helper made" }
+    if h.cookie != 0 {
+        let (cookie, _): (Trace, bool) = s.slot(frame.at + h.cookie)
+        if cookie.bits != V_COOKIE { return "a stack cookie that is not there" }
+    }
+    // The lowest 4 bytes are the cookie again.
+    if top + 16 > frame.at + h.link { return "the end of a frame that no helper made" }
+    for (r, at) in [(7u64, top + 4), (6, top + 8), (3, top + 12), (5, frame.at)] {
+        let (held, _): (Trace, bool) = s.slot(at)
+        s.regs[r] = held
+    }
+    s.regs[ESP] = stack_at(frame.at + 4)
+    s.regs[1] = Trace { bits: V_SET, low: 4 }
+    s.linked = false
+    ""
+}
+
+/// What a call of `target` does when that is an import, a known function of the C runtime or the check of the stack cookie.
+priv fn fixed_effect(image: view Image, target: u64) -> Option<Effect> {
+    if import_behind_x86(image, target) is .Some(full) { return .Some(import_effect(full)) }
+    if runtime_behind(image.bytes, image.pe, image.names, target) is .Some(full) { if import_callee(full) is .Some(_) { return .Some(import_effect(full)) } }
+    if checks_cookie_x86(image, target) {
+        return .Some(Effect { removes: 0, words: [], counted: true, ecx: USE_YES, edx: USE_NO, eax: Trace { bits: 1 }, wide: false, left: LEFT_ECX | LEFT_EDX, top: 0, loose: false, stops: false, keeps: true })
+    }
+    .None
+}
+
+/// What a call through the import slot at `slot` does.
+priv fn slot_effect(image: view Image, slot: u64) -> Option<Effect> {
+    let full: str = image.names.slots.get_cloned(slot) ?? ""
+    if full == "" { .None } else { .Some(import_effect(full)) }
+}
+
+/// What a direct call or jump to `target` does.
+priv fn target_effect(image: view Image, starts: [FunctionStart], target: u64, mut seen: Seen, level: u64) -> Effect {
+    // The search for a function of the runtime takes long.
+    if !seen.fixed.contains(target) { seen.fixed.insert(target, fixed_effect(image, target)) }
+    if (seen.fixed.get_cloned(target) ?? .None) is .Some(effect) { return effect }
+    if !is_start(starts, target) { return unknown_effect() }
+    let t: Traits = traits_of(image, starts, target, mut seen, level + 1)
+    if !t.whole {
+        let out: Effect = unknown_effect()
+        out.removes = t.removes
+        out.ecx = t.ecx
+        out.edx = t.edx
+        return out
+    }
+    let (kind, _): (str, str) = t.result()
+    let eax: Trace = Trace { bits: V_LOST }
+    if kind == "int" { eax = written() } else if kind == "void" { eax.bits = V_NOTHING } else if kind == "self" { eax = Trace { bits: 0, low: 4 } }
+    else if kind == "narrow" { eax = Trace { bits: V_SET | V_LOST, low: t.eax.low, unread: true } }
+    Effect {
+        removes: t.removes, words: t.words.clone(), counted: !t.open, ecx: t.ecx, edx: t.edx
+        eax, wide: t.wide, left: t.left, top: t.top, loose: t.loose, stops: t.ends == 0, keeps: t.eax.bits == 1 && t.top == 0
+    }
+}
+
+/// What the returns have in `eax`: `int`, `void`, `narrow` for only its low bytes, `float` for something on the x87 stack, `self` for only what a call of the function
+/// itself gives, or nothing with why that is not certain.
+priv fn Traits.result(t: Traits) -> (str, str) {
+    if t.top == 1 && !t.loose { return ("float", "") }
+    if t.top != 0 { return ("", "more than one x87 value at a return") }
+    let e: Trace = t.eax
+    if e.low == 4 {
+        if (e.bits & V_STACK) != 0 { return ("", "a stack address in eax at a return") }
+        return if e.bits == 0 { ("self", "") } else { ("int", "") }
+    }
+    if e.low != 0 { return ("narrow", "") }
+    // A function with a result has one on every path, so one that comes back with what was in `eax` has none.
+    if (e.bits & 1) != 0 && !t.loose { return ("void", "") }
+    if (e.bits & V_LOST) != 0 { return ("", "a call that may leave a result in eax at a return") }
+    if (e.bits & V_NOTHING) != 0 && (e.bits & V_SET) == 0 { return ("void", "") }
+    ("", "a result in eax on only some paths")
+}
+
+/// A call or a jump out of the function with the effect `e`, whose arguments start at `from` on the stack. `area` is where they end when it is not known how many there are.
+priv fn Traits.passes(mut t: Traits, mut s: Trail, e: view Effect, from: i64, area: i64) {
+    for (r, takes) in [(1u64, e.ecx), (EDX, e.edx)] {
+        if takes == USE_YES { t.use(s.regs[r]) } else if takes == USE_MAYBE { t.offer(s.regs[r]) }
+    }
+    if e.counted {
+        for k in 0..e.words.len() {
+            if e.words[k] == 0 { continue }
+            let at: i64 = from + k.to_i64() * 4
+            let (held, argument): (Trace, bool) = s.slot(at)
+            if argument { t.reads_word(at, e.words[k]) } else { t.use(held) }
+        }
+        return
+    }
+    for k in s.slots { if k.at >= from && k.at < area { t.offer(k.held) } }
+    // They can be those of the function itself.
+    if area > 4 { t.open = true }
+}
+
+/// What a call with the effect `e` makes of `ecx` and `edx`. What came in them can still be there when the called function may leave them.
+priv fn Trail.loses(mut s: Trail, e: view Effect) {
+    let (one, two): (u32, u32) = (if (e.left & LEFT_ECX) != 0 { s.regs[1].bits & 0xFF } else { 0 }, if (e.left & LEFT_EDX) != 0 { s.regs[EDX].bits & 0xFF } else { 0 })
+    s.regs[1] = Trace { bits: one | V_LOST }
+    s.regs[EDX] = if e.wide && e.eax.low == 4 { written() } else { Trace { bits: two | V_LOST | (if (e.left & LEFT_HIGH) != 0 { V_HIGH } else { 0 }) } }
+}
+
+/// The function returns, and leaves `removes` bytes less on the stack.
+priv fn Traits.ends_with(mut t: Traits, s: view Trail, removes: i64) -> str {
+    if s.regs[ESP].at != 0 { return "a return with an unbalanced stack" }
+    if s.linked { return "a return with the handler for exceptions still there" }
+    if t.removes != -1 && t.removes != removes { return "returns that remove different numbers of bytes" }
+    t.removes = removes
+    for r in [3u64, 5, 6, 7] { if s.regs[r].bits != 1u32 << r.to_u32() { return "a return with a changed ${reg_name(r.to_u8(), 4, false)}" } }
+    let eax: Trace = s.regs[EAX]
+    // Such as the object that a constructor gives back.
+    let passed: Trace = eax
+    passed.bits &= 0xFE
+    if eax.low == 0 || (eax.bits & V_SET) == 0 { t.use(passed) }
+    if (passed.bits & 0xFE) != 0 && (eax.bits & (V_LOST | V_NOTHING | 1)) == 0 { eax = written() }
+    let first: bool = t.ends == 0
+    t.ends += 1
+    t.eax = if first { eax } else { either(t.eax, eax) }
+    if s.regs[EDX].unread && s.regs[EDX].low == 4 { t.wide = true; t.left |= LEFT_HIGH }
+    if (s.regs[EDX].bits & V_HIGH) != 0 { t.left |= LEFT_HIGH }
+    if (s.regs[EDX].bits & 4) != 0 { t.left |= LEFT_EDX }
+    if (s.regs[1].bits & 2) != 0 { t.left |= LEFT_ECX }
+    if !first && t.top != s.top { return "returns with different numbers of x87 values" }
+    t.top = s.top
+    if s.loose && eax.low == 0 { t.loose = true }
+    ""
+}
+
+/// How many bytes the calls before `k` in its block, back to the last call, push.
+priv fn pushed_before(insns: [Insn], first: u64, k: u64) -> i64 {
+    let n: u64 = k
+    let bytes: i64 = 0
+    while n > first {
+        n -= 1
+        if !(insns[n].flow is .Next) { break }
+        if insns[n].name == "push" { bytes += 4 }
+    }
+    bytes
+}
+
+/// What the code of the function that starts at `rva` tells. `seen` has the answers so far. While a function is followed, what it has there is only what its returns remove, so that
+/// one that calls itself does not need to know more.
+priv fn traits_of(image: view Image, starts: [FunctionStart], rva: u64, mut seen: Seen, level: u64) -> Traits {
+    let asks: bool = seen.asks
+    let key: u64 = if asks { rva * 2 + 1 } else { rva * 2 }
+    if seen.traits.get_cloned(key) is .Some(answer) { return answer }
+    if level >= TRAIT_LEVELS || (if asks { seen.asked } else { seen.traits.len() - seen.asked }) >= MOST_TRAITS { return no_traits("too many functions to follow") }
+    let .Some((_, span)) = holder_x86(image, starts, rva) else { return no_traits("no code") }
+    let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { return no_traits("no code") }
+    let insns: Vec<Insn> = []
+    let at: u64 = code.start
+    let removes: i64 = -1
+    while at < code.end {
+        let i = decode_x86(image.bytes[..code.end], at, span.start + (at - code.start))
+        at += i.len
+        if i.flow is .Return {
+            let size: i64 = if i.a is .Imm { value, .. } { value } else { 0 }
+            removes = if removes == -1 || removes == size { size } else { -2 }
+        }
+        insns.push(i)
+    }
+    let first: Traits = no_traits("a function that calls itself")
+    if removes >= 0 { first.removes = removes }
+    seen.traits.insert(key, first)
+    if asks { seen.asked += 1 }
+    let out: Traits = follow(image, starts, insns, span, mut seen, level)
+    // What its code leaves open its calls can still rule out.
+    if out.custom && out.ecx == USE_NO { out.ecx = USE_MAYBE }
+    if out.custom && out.edx == USE_NO { out.edx = USE_MAYBE }
+    if asks && out.ecx == USE_MAYBE && never_given(image, starts, rva, 1, mut seen) { out.ecx = USE_NO }
+    if asks && out.edx == USE_MAYBE && never_given(image, starts, rva, 2, mut seen) { out.edx = USE_NO }
+    seen.traits.insert(key, out.clone())
+    out
+}
+
+/// `traits_of` for the instructions of the function.
+priv fn follow(image: view Image, starts: [FunctionStart], insns: [Insn], span: Span, mut seen: Seen, level: u64) -> Traits {
+    if insns.len() == 0 { return no_traits("no code") }
+    let g: Cfg = graph_x86(image.bytes, image.pe, image.names, insns, span)
+    let t: Traits = Traits { whole: true, why: "", removes: -1, words: [], ecx: USE_NO, edx: USE_NO, open: false, custom: false, guarded: false, ends: 0, eax: Trace { bits: 0, low: 4 }, wide: false, left: 0, top: 0, loose: false }
+    let start: Trail = Trail { regs: [], slots: [], xmm: 0, top: 0, loose: false, linked: false }
+    for r in 0..8u64 { start.regs.push(if r == ESP { stack_at(0) } else { incoming(r) }) }
+    let before: Vec<Option<Trail>> = Vec.filled(g.blocks.len(), .None)
+    before[0] = .Some(start)
+    let work: Vec<u64> = [0]
+    let left: u64 = g.blocks.len() * 24 + 64
+    // How much a call that is not known removes is only supposed from what was pushed, and that has to add up at every return.
+    let supposed: bool = false
+    let above: bool = false
+    let resets: bool = resets_stack(insns)
+    while work.try_pop() is .Some(b) {
+        if left == 0 { return no_traits("too many rounds") }
+        left -= 1
+        let s: Trail = before[b].clone() ?? continue
+        let block: Block = g.blocks[b]
+        let stopped: bool = false
+        for k in block.first..block.last {
+            let i: view Insn = insns[k]
+            let e: Effect = unknown_effect()
+            let name: str = ""
+            match i.flow {
+                .Next => {
+                    if !(i.name is "push" | "pop") {
+                        for o in [i.a, i.b] { if o is .Mem(m) { if m.base == 4 && s.regs[ESP].at + fit(m.disp, 4) >= 0 { above = true } } }
+                    }
+                    let why: str = t.step(mut s, i)
+                    if why != "" { return failed(t, why, i.rva) }
+                    continue
+                },
+                .Branch { .. } | .Jump { .. } => continue,
+                .Trap => { stopped = true; break },
+                .Return => {
+                    let why: str = t.ends_with(s, if i.a is .Imm { value, .. } { value } else { 0 })
+                    if why != "" { return failed(t, why, i.rva) }
+                    stopped = true
+                    break
+                },
+                .JumpIndirect => {
+                    if block.tail == NONE && !(block.end is .Return) { t.reads_operand(mut s, i, i.a); continue }
+                    let full: str = ""
+                    if i.a is .Mem(m) { if slot_x86(image, m) is .Some(slot) { full = image.names.slots.get_cloned(slot) ?? "" } }
+                    if full == "" { return failed(t, "a jump to an unknown place", i.rva) }
+                    let why: str = t.jumps_out(mut s, import_effect(full))
+                    if why != "" { return failed(t, why, i.rva) }
+                    stopped = true
+                    break
+                },
+                .Call { target } => {
+                    if target == i.next() {
+                        // It only reads its own address.
+                        let at: i64 = s.regs[ESP].at - 4
+                        s.regs[ESP].at = at
+                        s.store(at, Trace { bits: V_SET, low: 4 })
+                        continue
+                    }
+                    if !seen.helpers.contains(target) { seen.helpers.insert(target, frame_helper(image, target)) }
+                    if (seen.helpers.get_cloned(target) ?? .None) is .Some(helper) {
+                        let why: str = t.frames(mut s, helper, insns, block.first, k)
+                        if why != "" { return failed(t, why, i.rva) }
+                        continue
+                    }
+                    e = target_effect(image, starts, target, mut seen, level)
+                },
+                .CallIndirect => {
+                    if i.a is .Mem(m) { if slot_x86(image, m) is .Some(slot) { name = image.names.slots.get_cloned(slot) ?? "" } }
+                    if name != "" { e = import_effect(name) } else {
+                        t.reads_operand(mut s, i, i.a)
+                        if through_object(i) { e.left = LEFT_HIGH }
+                    }
+                },
+            }
+            let top: i64 = s.regs[ESP].at
+            let removed: Option<u64> = if k + 1 < block.last { removed_arguments(insns[k + 1]) } else { .None }
+            let pushed: i64 = pushed_before(insns, block.first, k)
+            let area: i64 = top + pushed
+            if e.removes > 0 { area = top + e.removes }
+            if e.removes == -1 {
+                supposed = true
+                e.removes = if removed is .Some(n) { if n > 0 { 0 } else { pushed } } else if k + 1 < block.last && insns[k + 1].name == "pop" && insns[k + 1].a is .Reg { num: 1, .. } { 0 } else { pushed }
+            }
+            t.passes(mut s, e, top, area)
+            if e.stops { stopped = true; break }
+            let to: i64 = top + e.removes
+            if to > 0 { return failed(t, "a call that removes more than there is", i.rva) }
+            // The arguments belong to the function that was called.
+            if e.counted { for n in 0..e.words.len() { s.store(top + n.to_i64() * 4, Trace { bits: V_SET, low: 4 }) } }
+            s.regs[ESP].at = to
+            if !e.keeps { s.regs[EAX] = e.eax }
+            s.loses(e)
+            s.xmm = 0
+            s.top += e.top
+            s.loose = e.loose
+        }
+        if stopped { continue }
+        if block.end is .Return {
+            let at: u64 = if block.last > block.first { insns[block.last - 1].rva } else { span.start }
+            if block.tail == NONE { return failed(t, "a jump to an unknown place", at) }
+            let e: Effect = target_effect(image, starts, block.tail, mut seen, level)
+            let why: str = t.jumps_out(mut s, e)
+            if why != "" { return failed(t, why, at) }
+            continue
+        }
+        if block.end is .Stop && g.succs[b].len() == 0 {
+            // The code goes on in what is another function.
+            return failed(t, "code that does not return", if block.last > block.first { insns[block.last - 1].rva } else { span.start })
+        }
+        for to in g.succs[b] {
+            if before[to].clone() is .Some(old) {
+                let .Some(changed) = old.join(s) else { return failed(t, "paths with different stacks", insns[g.blocks[to].first].rva) }
+                if !changed { continue }
+                before[to] = .Some(old)
+            } else { before[to] = .Some(s.clone()) }
+            if !work.contains(to) { work.push(to) }
+        }
+    }
+    if supposed && above && resets { return failed(t, "a stack that a call may have changed", span.start) }
+    t
+}
+
+/// A jump to another function in place of a call and a return.
+priv fn Traits.jumps_out(mut t: Traits, mut s: Trail, e: Effect) -> str {
+    if e.stops { t.passes(mut s, e, 4, 4); return "" }
+    if s.regs[ESP].at != 0 { return "a jump out of the function with an unbalanced stack" }
+    if e.removes == -1 { return "a jump to a function that is not known" }
+    t.passes(mut s, e, 4, 8)
+    if !e.keeps { s.regs[EAX] = e.eax }
+    s.loses(e)
+    s.top += e.top
+    s.loose = e.loose
+    t.ends_with(s, e.removes)
+}
+
+/// Whether an indirect call goes through a table that a register points to, as that of a virtual method. Such a function keeps to a convention, in which `ecx` and `edx`
+/// are lost. What a register or a variable has can also be the check of Control Flow Guard, which leaves them alone.
+priv fn through_object(i: view Insn) -> bool {
+    if i.a is .Mem(m) { m.base < 8 && m.base != 4 && m.base != 5 && m.index == NO_REG } else { false }
+}
+
+/// What is certain where another way joins the one with `b`.
+priv fn Before.joined(b: Before) -> Before { if b == .Set { b } else { .Unclear } }
+
+/// What register `r`, `ecx` or `edx`, has after an instruction that is no call or jump, when it had `old`.
+priv fn given_after(i: view Insn, r: u8, old: Before) -> Before {
+    if !i.known { return .Unclear }
+    let name: str = i.name.clone()
+    if i.a is .None {
+        if name is "nop" | "leave" | "cwde" | "cbw" | "sahf" | "cld" | "clc" | "stc" | "emms" || name.starts_with("f") { return old }
+        return if name == "cdq" && r == 1 { old } else { .Unclear }
+    }
+    // These use `edx` without an operand for it.
+    if r == 2 && (name is "mul" | "div" | "idiv" || (name == "imul" && i.b is .None)) { return .Unclear }
+    if name.starts_with("cmpxchg") || name.starts_with("lock ") || name.starts_with("rep") { return .Unclear }
+    let changes: bool = !(name is "push" | "cmp" | "test" | "nop" | "bt")
+    if changes {
+        if i.a is .Reg { num, size, .. } { if num == r && size <= 4 { return if name == "pop" { .Unclear } else { .Set } } }
+        if name is "xchg" | "xadd" { if i.b is .Reg { num, size, .. } { if num == r && size <= 4 { return .Set } } }
+    }
+    let read: bool = false
+    for o in [i.a, i.b, i.c, i.d] {
+        if o is .Reg { num, size, .. } { if num == r && size <= 4 { read = true } }
+        if o is .Mem(at) { if at.base == r || (at.index == r && at.index_size < XMM) { read = true } }
+    }
+    if !read || name == "nop" { return old }
+    // A push of `ecx` can be only for the room. What a call left in `edx` is part of its result when something reads it.
+    if old is .Came { .. } || (r == 1 && name == "push" && old != .Set) { old } else { .Unclear }
+}
+
+/// Finds the bytes that can be a direct call or a long jump to a function in `starts`. Only decoding tells whether they are one.
+priv fn find_calls(image: view Image, starts: [FunctionStart], mut seen: Seen) {
+    seen.searched = true
+    if starts.len() == 0 { return }
+    let first: u64 = starts[0].rva
+    let last: u64 = starts[starts.len() - 1].rva
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let base: u64 = s.virtual_address.to_u64()
+        let at: u64 = 0
+        while at + 5 <= code.len() {
+            let b: u8 = code[at]
+            at += 1
+            // The offset is after `call`, `jmp` or the second byte of a long branch.
+            if b != 0xE8 && b != 0xE9 && ((b & 0xF0) != 0x80 || at < 2 || code[at - 2] != 0x0F) { continue }
+            let by: u64 = code[at].to_u64() | (code[at + 1].to_u64() << 8) | (code[at + 2].to_u64() << 16) | (code[at + 3].to_u64() << 24)
+            let target: u64 = (base + at + 4 + by) & 0xFFFF_FFFF
+            if target >= first && target <= last && is_start(starts, target) { seen.calls.push((target, base + at - 1)) }
+        }
+    }
+}
+
+/// The functions in `starts` that can have a direct call or jump to the one at `rva`, by their place in `starts`.
+priv fn call_holders(starts: [FunctionStart], rva: u64, seen: view Seen) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for call in seen.calls.view_of() {
+        if call.0 == rva { all.push(starts_to(starts, call.1)) }
+    }
+    // A short jump reaches 128 bytes, and so only the functions around it.
+    let n: u64 = starts_to(starts, less(rva, 130))
+    while n <= starts.len() {
+        if n > 0 {
+            if starts[n - 1].rva > rva + 130 { break }
+            all.push(n)
+        }
+        n += 1
+    }
+    all.sort()
+    let out: Vec<u64> = []
+    for n in all {
+        if n > 0 && (out.len() == 0 || out[out.len() - 1] != n) { out.push(n) }
+    }
+    out.map { n => n - 1 }
+}
+
+/// Finds what `ecx` and `edx` have at each direct call and jump to the function at `rva`, from the instructions right before it.
+priv fn find_sites(image: view Image, starts: [FunctionStart], rva: u64, mut seen: Seen) -> Vec<CallSite> {
+    if !seen.searched { find_calls(image, starts, mut seen) }
+    let out: Vec<CallSite> = []
+    for n in call_holders(starts, rva, seen) {
+        let start: u64 = starts[n].rva
+        if !seen.made.contains(start) { seen.made.insert(start, calls_made(image, starts, n, mut seen)) }
+        for call in seen.made.get_cloned(start) ?? [] {
+            // Of those in a row that are the same one is enough.
+            if call.0 == rva && (out.len() == 0 || out[out.len() - 1] != call.1) { out.push(call.1) }
+        }
+    }
+    out
+}
+
+/// The direct calls and jumps to functions that `starts[n]` makes, with their targets.
+priv fn calls_made(image: view Image, starts: [FunctionStart], n: u64, mut seen: Seen) -> Vec<(u64, CallSite)> {
+    let out: Vec<(u64, CallSite)> = []
+    let start: u64 = starts[n].rva
+    let insns: Vec<Insn> = []
+    let joins: Map<u64, bool> = Map.new()
+    for s in image.pe.sections {
+        if !s.executable() { continue }
+        let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        let base: u64 = s.virtual_address.to_u64()
+        if start < base || start >= base + code.len() { continue }
+        let end: u64 = if n + 1 < starts.len() { std.num.min(starts[n + 1].rva - base, code.len()) } else { code.len() }
+        let at: u64 = start - base
+        while at < end {
+            let i = decode_x86(code[..end], at, base + at)
+            at += i.len
+            match i.flow {
+                .Branch { target } | .Jump { target } => { joins.insert(target, true) },
+                _ => {},
+            }
+            insns.push(i)
+        }
+        break
+    }
+    let now: CallSite = CallSite { ecx: .Came { start }, edx: .Came { start } }
+    // Whether something was pushed since the last call, which a `pop` can take back.
+    let pushed: bool = false
+    for i in insns.view_of() {
+        // Another way to here can have something else there.
+        if joins.contains(i.rva) { now = CallSite { ecx: now.ecx.joined(), edx: now.edx.joined() } }
+        if i.name == "push" { pushed = true }
+        if i.flow is .Call { .. } | .CallIndirect { pushed = false }
+        if i.name == "pop" && pushed {
+            if i.a is .Reg { num: 1, .. } { now.ecx = .Set; continue }
+            if i.a is .Reg { num: 2, .. } { now.edx = .Set; continue }
+        }
+        match i.flow {
+            .Next => { now = CallSite { ecx: given_after(i, 1, now.ecx), edx: given_after(i, 2, now.edx) } },
+            .Branch { target } => { if is_start(starts, target) { out.push((target, now)) } },
+            .Jump { target } => {
+                if is_start(starts, target) { out.push((target, now)) }
+                now = CallSite { ecx: .Unclear, edx: .Unclear }
+            },
+            .Call { target } => {
+                if target == i.next() { continue }
+                if is_start(starts, target) { out.push((target, now)) }
+                if !seen.helpers.contains(target) { seen.helpers.insert(target, frame_helper(image, target)) }
+                // What makes the frame of a function leaves both alone.
+                if (seen.helpers.get_cloned(target) ?? .None) is .Some(helper) { if helper.enters { continue } }
+                now = CallSite { ecx: .After { target }, edx: .After { target } }
+            },
+            .CallIndirect => {
+                let left: u8 = if through_object(i) { LEFT_HIGH } else { LEFT_ALL }
+                if i.a is .Mem(m) { if slot_x86(image, m) is .Some(slot) {
+                    // The search for its prototype takes long.
+                    if !seen.fixed.contains(slot) { seen.fixed.insert(slot, slot_effect(image, slot)) }
+                    if (seen.fixed.get_cloned(slot) ?? .None) is .Some(e) { left = if e.stops { LEFT_ALL } else { e.left } }
+                } }
+                now = CallSite { ecx: if (left & LEFT_ECX) == 0 { .Gone } else { .Unclear }, edx: if (left & (LEFT_EDX | LEFT_HIGH)) == 0 { .Gone } else { .Unclear } }
+            },
+            _ => { now = CallSite { ecx: .Unclear, edx: .Unclear } },
+        }
+    }
+    out
+}
+
+/// What the direct calls of the function at `rva` show about register `r`, `ecx` or `edx`. One where an earlier call lost what was there shows that the function takes nothing in it,
+/// and so does one of a caller that has there what it got itself, when the calls of that show the same.
+priv fn sites_tell(image: view Image, starts: [FunctionStart], rva: u64, r: u8, mut seen: Seen, callers: u64) -> Told {
+    let key: u64 = rva * 4 + r.to_u64()
+    if seen.told.get_cloned(key) is .Some(told) { return told }
+    if !seen.sites.contains(rva) { seen.sites.insert(rva, find_sites(image, starts, rva, mut seen)) }
+    let all: Vec<Before> = []
+    let told: Told = Told { sets: false, lacks: false }
+    for site in seen.sites.get_cloned(rva) ?? [] {
+        let given: Before = if r == 1 { site.ecx } else { site.edx }
+        if given == .Set { told.sets = true }
+        if given == .Gone { told.lacks = true }
+        // The first of them are enough, as only so many are followed.
+        if all.len() < MOST_SITES + 4 && !all.contains(given) { all.push(given) }
+    }
+    // Until this is done it shows nothing, also to a caller that it calls itself.
+    seen.told.insert(key, told)
+    let left: u64 = MOST_SITES
+    for given in all {
+        if told.lacks || left == 0 { break }
+        match given {
+            .After { target } => {
+                left -= 1
+                // What its code alone tells is enough here, and does not depend on other calls.
+                let asks: bool = seen.asks
+                seen.asks = false
+                let e: Effect = target_effect(image, starts, target, mut seen, 0)
+                seen.asks = asks
+                // What follows a call that does not come back is only reached from elsewhere.
+                told.lacks = !e.stops && (e.left & (if r == 1 { LEFT_ECX } else { LEFT_EDX | LEFT_HIGH })) == 0
+            },
+            .Came { start } => {
+                if callers >= SITE_LEVELS || start == rva { continue }
+                left -= 1
+                let of: Told = sites_tell(image, starts, start, r, mut seen, callers + 1)
+                told.lacks = of.lacks && !of.sets
+            },
+            _ => {},
+        }
+    }
+    seen.told.insert(key, told)
+    told
+}
+
+/// Whether the calls of the function at `rva` show that it takes nothing in register `r`: one certainly has nothing there, and none puts something there.
+priv fn never_given(image: view Image, starts: [FunctionStart], rva: u64, r: u8, mut seen: Seen) -> bool {
+    let told: Told = sites_tell(image, starts, rva, r, mut seen, 0)
+    told.lacks && !told.sets
+}
+
+/// What is known when the code at `rva` cannot be followed because of `why`.
+priv fn failed(t: Traits, why: str, rva: u64) -> Traits {
+    let out: Traits = no_traits("$why at rva 0x${std.text.fmt_hex_u64(rva, 1)}")
+    if t.removes >= 0 && t.ends != 0 { out.removes = t.removes }
+    out
+}
+
+/// How the function that `t` is about is called from C, or why that is not certain. Each argument on the stack has to be read, so that what it removes is only that. `alone`
+/// says whether its calls show that all it takes is in `ecx`, or also `edx`, which only matters when it has none on the stack.
+priv fn Traits.callee(t: Traits) -> (Option<Callee>, str) {
+    if !t.whole { return (.None, t.why.clone()) }
+    if t.ends == 0 { return (.None, "a function that does not return") }
+    if t.custom { return (.None, "a register that no convention passes something in") }
+    if t.open { return (.None, "the address of an argument") }
+    if t.ecx == USE_MAYBE || t.edx == USE_MAYBE { return (.None, "a register that a call may take something in") }
+    if t.edx == USE_YES && t.ecx != USE_YES { return (.None, "an argument in edx without one in ecx") }
+    let in_registers: u64 = if t.edx == USE_YES { 2 } else if t.ecx == USE_YES { 1 } else { 0 }
+    let casts: Vec<str> = Vec.filled(in_registers, "")
+    let k: u64 = 0
+    while k < t.words.len() {
+        let word: u32 = t.words[k]
+        let next: u32 = if k + 1 < t.words.len() { t.words[k + 1] } else { 0 }
+        if word == 0 { return (.None, "an argument that is not read") }
+        if (word & K_OTHER) != 0 { return (.None, "an argument of another type") }
+        // An integer instruction can also only copy it.
+        let kind: u32 = if word == K_INT { K_INT } else { word & ~K_INT }
+        if kind == K_INT { casts.push("") } else if kind == K_FLOAT { casts.push("float") }
+        else if kind == K_REAL && (next & ~K_INT) == K_REAL_END { casts.push("double"); k += 1 }
+        else if kind == K_LONG && (next & ~K_INT) == K_LONG_END { casts.push(wide_type(true)); k += 1 }
+        else { return (.None, "an argument of two types") }
+        k += 1
+    }
+    let size: i64 = t.words.len().to_i64() * 4
+    if t.removes != 0 && t.removes != size { return (.None, "a return that removes an argument that is not read") }
+    if t.removes == 0 && size != 0 {
+        if in_registers != 0 { return (.None, "an argument in a register and one on the stack that stays there") }
+        if t.guarded { return (.None, "a handler that may read more arguments") }
+    }
+    let (kind, why): (str, str) = t.result()
+    if kind == "float" { return (.None, "a result on the x87 stack") }
+    if kind == "narrow" { return (.None, "a result of less than 4 bytes") }
+    if !(kind is "int" | "void") { return (.None, if why == "" { "no result but its own" } else { why }) }
+    if kind == "int" && t.wide { return (.None, "a result that may have 8 bytes") }
+    (.Some(Callee { casts, returns: kind == "int", pointer: false, cleans: t.removes != 0, in_registers, declared: "" }), "")
+}
+
+/// How the function at `rva` is called, when its code and its calls prove that.
+priv fn recovered_x86(image: view Image, starts: [FunctionStart], rva: u64, mut seen: Seen) -> Option<Callee> {
+    let (found, _) = traits_of(image, starts, rva, mut seen, 0).callee()
+    if found is .None {
+        // Its calls are only asked when its code is not enough.
+        seen.asks = true
+        let (answer, _) = traits_of(image, starts, rva, mut seen, 0).callee()
+        seen.asks = false
+        found = answer
+    }
+    let callee: Callee = found?
+    // A call without what its code reads there does not go with it.
+    for r in 0..callee.in_registers { if sites_tell(image, starts, rva, r.to_u8() + 1, mut seen, 0).lacks { return .None } }
+    if callee.in_registers != 0 && callee.in_registers == callee.casts.len() {
+        // Its return is as that of a cdecl function, so only its calls tell.
+        let looked: Map<u64, bool> = Map.new()
+        if !calls_with_registers(image, starts, rva, callee.in_registers, mut looked) { return .None }
+    }
+    .Some(callee)
+}

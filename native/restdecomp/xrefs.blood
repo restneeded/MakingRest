@@ -90,6 +90,26 @@ pub struct Image {
     pub names: Names
 }
 
+/// The lookups of one query in one image. Finding where leaf functions start reads all of the code, so that waits until an address
+/// outside of the exception table needs it, and is then kept for the rest of the query. It borrows its image, which
+/// cannot change or go away meanwhile, so what it keeps is never of another file.
+pub struct Lookup {
+    pub image: view Image
+    pub leaves: Leaves = Leaves {}
+}
+
+/// Where the leaf functions of the image in a `Lookup` start. Only its methods may pair the two.
+pub struct Leaves {
+    /// From `leaf_starts_x64`, once that is known.
+    priv starts: Option<Vec<u64>> = .None
+    /// Only those in the names of the image count, and no code is read for more.
+    priv given: bool = false
+    /// Those in the names of the image are only some of them, and count together with the ones that the code has.
+    priv some: bool = false
+    /// How often all of the code was read for them.
+    pub scans: u64 = 0
+}
+
 /// A place in the code whose value could be a reference: `at` is where the value starts, and
 /// `tail` counts the immediate bytes after it.
 @derive(Copy)
@@ -119,24 +139,76 @@ priv fn gap_at(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<Span> {
 }
 
 /// The function that holds `rva`, and how that is known. Any address inside works, also in a
-/// leaf function, which has no table entry: the code before it is followed one function at a time.
+/// leaf function, which has no table entry: the code before it is followed one function at a time, from
+/// the last start in `names.leaves`, and none goes on past the next one there.
 pub fn function_holding(bytes: [u8], pe: view binfmt.PeFile, names: view Names, rva: u64) -> Option<(Span, str)> {
     if function_at(bytes, pe, rva) is .Some(span) { return .Some((span, "pdata")) }
+    leaf_holding(bytes, pe, names, names.leaves, rva)
+}
+
+/// `function_holding` for an address outside of the exception table, with the starts in `leaves`.
+priv fn leaf_holding(bytes: [u8], pe: view binfmt.PeFile, names: view Names, leaves: [u64], rva: u64) -> Option<(Span, str)> {
     let gap = gap_at(bytes, pe, rva)?
     let at: u64 = gap.start
-    if !names.exports.contains(rva) && rva - gap.start <= GAP_CAP {
+    let next: Option<u64> = next_function(bytes, pe, rva)
+    let after: u64 = first_after(leaves, rva)
+    if after > 0 { at = std.num.max(at, leaves[after - 1]) }
+    if after < leaves.len() { if leaves[after] < gap.end { next = .Some(leaves[after]) } }
+    if !names.exports.contains(rva) && rva - at <= GAP_CAP {
         while at < rva {
             let offset: u64 = offset_of(pe, at) ?? break
             if offset >= bytes.len() { break }
             if is_filler(bytes[offset]) { at += 1; continue }
-            let span = scan_bounds(bytes, pe, at) ?? break
+            let span = scan_to(bytes, pe, at, next) ?? break
             if span.end <= at { break }
             if rva < span.end { return .Some((span, "scan")) }
             at = span.end
         }
     }
-    let span = scan_bounds(bytes, pe, rva)?
+    let span = scan_to(bytes, pe, rva, next)?
     .Some((span, "scan"))
+}
+
+/// The lookups of a query in `image`.
+pub fn lookup_of(image: view Image) -> Lookup { Lookup { image } }
+
+/// A lookup with no other leaf functions than those in `image.names`.
+priv fn given_lookup(image: view Image) -> Lookup { Lookup { image, leaves: Leaves { given: true } } }
+
+/// The lookups of a query in `image`, whose names have the leaf functions that metadata tells of. The code can have others.
+pub fn lookup_with_some(image: view Image) -> Lookup { Lookup { image, leaves: Leaves { some: true } } }
+
+/// `function_holding` with every leaf function that is known. If `image.names` has some already, only those are used, except in a
+/// `lookup_with_some`.
+pub fn Lookup.holding(mut l: Lookup, rva: u64) -> Option<(Span, str)> { holding(l.image, mut l.leaves, rva) }
+
+priv fn holding(image: view Image, mut leaves: Leaves, rva: u64) -> Option<(Span, str)> {
+    if function_at(image.bytes, image.pe, rva) is .Some(span) { return .Some((span, "pdata")) }
+    if !is_code(image.pe, rva) { return .None }
+    if leaves.given || (!leaves.some && image.names.leaves.len() > 0) { return leaf_holding(image.bytes, image.pe, image.names, image.names.leaves, rva) }
+    if leaves.starts is .None {
+        let found: Vec<u64> = leaf_starts_x64(image)
+        if leaves.some {
+            for start in image.names.leaves { found.push(start) }
+            found.sort()
+            found.dedup()
+        }
+        leaves.starts = .Some(move found)
+        leaves.scans += 1
+    }
+    let .Some(starts) = leaves.starts else { return .None }
+    leaf_holding(image.bytes, image.pe, image.names, starts, rva)
+}
+
+/// The index of the first value in `sorted` that is larger than `value`.
+priv fn first_after(sorted: [u64], value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sorted[mid] <= value { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
 
 /// One bit for each value of the low 16 bits that a reference to a target can have.
@@ -214,10 +286,10 @@ priv fn kind_of(i: Insn, target: u64) -> Option<str> {
 }
 
 /// A reference with the function it is in.
-priv fn ref_from(image: view Image, from: u64, to: u64, kind: str, text: str) -> Ref {
+priv fn ref_from(image: view Image, mut leaves: Leaves, from: u64, to: u64, kind: str, text: str) -> Ref {
     let entry: Option<u64> = .None
     let name: Option<str> = .None
-    if function_holding(image.bytes, image.pe, image.names, from) is .Some((span, _)) {
+    if holding(image, mut leaves, from) is .Some((span, _)) {
         entry = .Some(span.start)
         name = .Some(target_name(image.bytes, image.pe, image.names, span.start))
     }
@@ -227,7 +299,7 @@ priv fn ref_from(image: view Image, from: u64, to: u64, kind: str, text: str) ->
 /// Confirms candidates by stepping from the start of the piece each is in, so a value inside
 /// another instruction does not count. Code without a table entry has no certain start, and there
 /// the bytes before the value decide when stepping fails.
-priv fn confirm(image: view Image, code: [u8], base: u64, found: [Candidate], limit: u64, mut out: Vec<Ref>) -> bool {
+priv fn confirm(image: view Image, mut leaves: Leaves, code: [u8], base: u64, found: [Candidate], limit: u64, mut out: Vec<Ref>) -> bool {
     let at: u64 = 0
     let piece: Span = Span { start: 0, end: 0 }
     let known: bool = false
@@ -264,30 +336,52 @@ priv fn confirm(image: view Image, code: [u8], base: u64, found: [Candidate], li
         }
         if hit is .Some(kind) {
             if out.len() >= limit { return true }
-            out.push(ref_from(image, i.rva, c.target, kind, i.text(0)))
+            out.push(ref_from(image, mut leaves, i.rva, c.target, kind, i.text(0)))
         }
+    }
+    false
+}
+
+/// Whether the function that holds `target`, which is not in the exception table, can have a reference for `local_refs`. It is somewhere in the
+/// gap around `target`, so without the bytes of a short branch to there, or of a jump through a register, it has none wherever it starts.
+priv fn may_have_local(bytes: [u8], pe: view binfmt.PeFile, target: u64) -> bool {
+    let .Some(gap) = gap_at(bytes, pe, target) else { return false }
+    let .Some(offset) = offset_of(pe, gap.start) else { return true }
+    let .Some(code) = binfmt.span(bytes, offset, gap.end - gap.start) else { return true }
+    if code.len() < 2 { return false }
+    let to: u64 = target - gap.start
+    for at in 0..code.len() - 1 {
+        let op: u8 = code[at]
+        let next: u8 = code[at + 1]
+        // jmp through a register
+        if op == 0xFF && (next & 0xF8) == 0xE0 { return true }
+        if (op & 0xF0) != 0x70 && (op & 0xFC) != 0xE0 && op != 0xEB { continue }
+        // The distance is signed.
+        let end: u64 = at + 2 + next.to_u64()
+        if end == (if next >= 0x80 { to + 256 } else { to }) { return true }
     }
     false
 }
 
 /// References to a code address from its own function that the scan does not see: short branches,
 /// and the cases of a switch.
-priv fn local_refs(image: view Image, target: u64, mut out: Vec<Ref>) {
-    let .Some((span, _)) = function_holding(image.bytes, image.pe, image.names, target) else { return }
+priv fn local_refs(image: view Image, mut leaves: Leaves, target: u64, mut out: Vec<Ref>) {
+    if function_at(image.bytes, image.pe, target) is .None && !may_have_local(image.bytes, image.pe, target) { return }
+    let .Some((span, _)) = holding(image, mut leaves, target) else { return }
     let .Some(body) = read_body(image.bytes, image.pe, span) else { return }
     for i in body.insns {
         if i.len == 2 {
-            if kind_of(i, target) is .Some(kind) { out.push(ref_from(image, i.rva, target, kind, i.text(0))) }
+            if kind_of(i, target) is .Some(kind) { out.push(ref_from(image, mut leaves, i.rva, target, kind, i.text(0))) }
         }
         if i.flow is .JumpIndirect && i.a is .Reg { .. } && body.cases.contains(target) {
-            out.push(ref_from(image, i.rva, target, "switch", i.text(0)))
+            out.push(ref_from(image, mut leaves, i.rva, target, "switch", i.text(0)))
         }
     }
 }
 
 /// Pointers to the targets, from the relocation table: the loader must know every absolute
 /// address, so none is missed. An image that cannot move has no table, and its data is searched.
-priv fn pointers(image: view Image, targets: [u64], limit: u64, mut out: Vec<Ref>) -> bool {
+priv fn pointers(image: view Image, mut leaves: Leaves, targets: [u64], limit: u64, mut out: Vec<Ref>) -> bool {
     let bytes = image.bytes
     let base: u64 = image.pe.header.image_base
     if directory(bytes, image.pe, DIR_RELOCATIONS) is .Some(dir) {
@@ -305,7 +399,7 @@ priv fn pointers(image: view Image, targets: [u64], limit: u64, mut out: Vec<Ref
                 let .Some(value) = u64_at(bytes, image.pe, from) else { continue }
                 if value < base || !holds(targets, value - base) { continue }
                 if out.len() >= limit { return true }
-                out.push(pointer_ref(image, from, value - base))
+                out.push(pointer_ref(image, mut leaves, from, value - base))
             }
             block += size
         }
@@ -318,19 +412,28 @@ priv fn pointers(image: view Image, targets: [u64], limit: u64, mut out: Vec<Ref
             let value: u64 = binfmt.u64_le(data, k * 8) ?? break
             if value < base || !holds(targets, value - base) { continue }
             if out.len() >= limit { return true }
-            out.push(pointer_ref(image, s.virtual_address.to_u64() + k * 8, value - base))
+            out.push(pointer_ref(image, mut leaves, s.virtual_address.to_u64() + k * 8, value - base))
         }
     }
     false
 }
 
-priv fn pointer_ref(image: view Image, from: u64, to: u64) -> Ref {
-    if is_code(image.pe, from) { return ref_from(image, from, to, "address", "") }
+priv fn pointer_ref(image: view Image, mut leaves: Leaves, from: u64, to: u64) -> Ref {
+    if is_code(image.pe, from) { return ref_from(image, mut leaves, from, to, "address", "") }
     Ref { from_rva: from, to_rva: to, kind: "pointer", function_rva: .None, function: .None, text: "" }
 }
 
-/// The references to any of `wanted`, in address order.
+/// The references to any of `wanted`, in address order. This and the other functions that take an `Image` know the leaf functions in its names,
+/// and those of a `Lookup` find them all when they need them.
 pub fn references(image: view Image, wanted: [u64], limit: u64) -> RefList {
+    let l: Lookup = given_lookup(image)
+    l.references(wanted, limit)
+}
+
+/// `references` with every leaf function, found once for all that `l` is asked.
+pub fn Lookup.references(mut l: Lookup, wanted: [u64], limit: u64) -> RefList { references_of(l.image, mut l.leaves, wanted, limit) }
+
+priv fn references_of(image: view Image, mut leaves: Leaves, wanted: [u64], limit: u64) -> RefList {
     let targets: Vec<u64> = wanted.to_vec()
     targets.sort()
     targets.dedup()
@@ -343,23 +446,31 @@ pub fn references(image: view Image, wanted: [u64], limit: u64) -> RefList {
         let .Some(code) = binfmt.span(image.bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
         let base: u64 = s.virtual_address.to_u64()
         let found: Vec<Candidate> = candidates(code, base, filter, targets)
-        more = confirm(image, code, base, found, limit, mut refs)
+        more = confirm(image, mut leaves, code, base, found, limit, mut refs)
     }
-    for target in targets { if is_code(image.pe, target) { local_refs(image, target, mut refs) } }
-    if pointers(image, targets, limit + targets.len(), mut refs) { more = true }
+    for target in targets { if is_code(image.pe, target) { local_refs(image, mut leaves, target, mut refs) } }
+    if pointers(image, mut leaves, targets, limit + targets.len(), mut refs) { more = true }
     refs.sort_by { a, b => a.from_rva.cmp(b.from_rva) }
     if refs.len() > limit { refs.truncate(limit); more = true }
     RefList { refs, more }
 }
 
 pub fn locate(image: view Image, rva: u64) -> Place {
+    let l: Lookup = given_lookup(image)
+    l.locate(rva)
+}
+
+/// `locate` with every leaf function.
+pub fn Lookup.locate(mut l: Lookup, rva: u64) -> Place { place_of(l.image, mut l.leaves, rva) }
+
+priv fn place_of(image: view Image, mut leaves: Leaves, rva: u64) -> Place {
     let out: Place = Place {
         rva, section: .None, function: .None, function_rva: .None, function_end_rva: .None, bounds: .None
         import: image.names.slots.get_cloned(rva), vtable: .None, text: .None
     }
     if rva > 0xFFFF_FFFF { return out }
     if binfmt.section_for_rva(image.pe, rva.to_u32()) is .Some(s) { out.section = .Some(s.name()) }
-    if function_holding(image.bytes, image.pe, image.names, rva) is .Some((span, bounds)) {
+    if holding(image, mut leaves, rva) is .Some((span, bounds)) {
         out.function = .Some(target_name(image.bytes, image.pe, image.names, span.start))
         out.function_rva = .Some(span.start)
         out.function_end_rva = .Some(span.end)
@@ -372,9 +483,9 @@ pub fn locate(image: view Image, rva: u64) -> Place {
 }
 
 /// What a function calls, or leaves to: other functions, and the slots of imports.
-priv fn callees_of(image: view Image, rva: u64) -> Vec<u64> {
+priv fn callees_of(image: view Image, mut leaves: Leaves, rva: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    let .Some((span, _)) = function_holding(image.bytes, image.pe, image.names, rva) else { return out }
+    let .Some((span, _)) = holding(image, mut leaves, rva) else { return out }
     let .Some(body) = read_body(image.bytes, image.pe, span) else { return out }
     for i in body.insns {
         match i.flow {
@@ -393,9 +504,9 @@ priv fn callees_of(image: view Image, rva: u64) -> Vec<u64> {
 }
 
 /// The functions that call any of `level`, as `(caller, callee)`.
-priv fn callers_of(image: view Image, level: [u64], mut more: bool) -> Vec<(u64, u64)> {
+priv fn callers_of(image: view Image, mut leaves: Leaves, level: [u64], mut more: bool) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    let found = references(image, level, GRAPH_REFS)
+    let found = references_of(image, mut leaves, level, GRAPH_REFS)
     if found.more { more = true }
     for r in found.refs {
         if r.kind != "call" && r.kind != "jump" { continue }
@@ -410,6 +521,18 @@ priv fn callers_of(image: view Image, level: [u64], mut more: bool) -> Vec<(u64,
 /// however many functions are in it. Stops at `goal`, if one is given. Of 32-bit x86 images, only direct
 /// calls from `start` are followed.
 pub fn call_graph(image: view Image, start: u64, callers: bool, depth: u64, limit: u64, goal: Option<u64>) -> Graph {
+    let l: Lookup = given_lookup(image)
+    calls_around(image, mut l.leaves, start, callers, depth, limit, goal)
+}
+
+/// `call_graph` with every leaf function. 32-bit x86 images have none to find. Their graphs take the other path, as the
+/// compiler makes all x86 commands slower when this is the only one in use.
+pub fn Lookup.call_graph(mut l: Lookup, start: u64, callers: bool, depth: u64, limit: u64, goal: Option<u64>) -> Graph {
+    if is_x86(l.image.pe) { return call_graph(l.image, start, callers, depth, limit, goal) }
+    calls_around(l.image, mut l.leaves, start, callers, depth, limit, goal)
+}
+
+priv fn calls_around(image: view Image, mut leaves: Leaves, start: u64, callers: bool, depth: u64, limit: u64, goal: Option<u64>) -> Graph {
     let nodes: Vec<Node> = []
     let edges: Vec<Edge> = []
     let seen: Set<u64> = Set.new()
@@ -424,9 +547,9 @@ pub fn call_graph(image: view Image, start: u64, callers: bool, depth: u64, limi
     for d in 1..depth + 1 {
         if found || truncated || level.len() == 0 { break }
         let steps: Vec<(u64, u64)> = []
-        if callers { steps = callers_of(image, level, mut truncated) } else {
+        if callers { steps = callers_of(image, mut leaves, level, mut truncated) } else {
             for from in level {
-                let called: Vec<u64> = if x86 { callees_x86(image, starts, from) } else { callees_of(image, from) }
+                let called: Vec<u64> = if x86 { callees_x86(image, starts, from) } else { callees_of(image, mut leaves, from) }
                 for to in called { if to != from { steps.push((from, to)) } }
             }
         }
@@ -451,7 +574,7 @@ priv fn node_of(image: view Image, rva: u64, depth: u64, parent: Option<u64>) ->
     if image.names.slots.get_cloned(rva) is .Some(name) { return Node { rva, name, depth, parent, is_import: true } }
     // `target_name` decodes x64 code.
     let name: str = if is_x86(image.pe) {
-        image.names.exports.get_cloned(rva) ?? "sub_${std.text.fmt_hex_u64(rva, 1)}"
+        image.names.exports.get_cloned(rva) ?? runtime_name(image.bytes, image.pe, rva) ?? "sub_${std.text.fmt_hex_u64(rva, 1)}"
     } else {
         target_name(image.bytes, image.pe, image.names, rva)
     }

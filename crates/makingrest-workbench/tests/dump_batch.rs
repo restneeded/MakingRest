@@ -156,6 +156,17 @@ fn fixture(name: &str) -> PathBuf {
     path
 }
 
+/// The list of function names of one binary, and its metadata for RestDecomp.
+#[track_caller]
+fn assert_unreal_files<'a>(files: impl Iterator<Item = &'a String>) {
+    let files: Vec<&str> = files.filter_map(|f| f.strip_prefix("unreal/")).collect();
+    let [metadata, names] = files[..] else {
+        panic!("{files:?}");
+    };
+    let binary = names.strip_suffix(".tsv").unwrap();
+    assert_eq!(metadata, format!("{binary}.meta.tsv"));
+}
+
 #[test]
 fn a_batch_stores_what_the_same_single_imports_store() {
     let (one_by_one, together) = (Env::new(), Env::new());
@@ -198,7 +209,8 @@ fn a_batch_stores_what_the_same_single_imports_store() {
     let cache = together.cache();
     assert_eq!(cache, one_by_one.cache());
     let kinds: Vec<&str> = cache.keys().map(|k| k.split('/').next().unwrap()).collect();
-    assert_eq!(kinds, ["il2cpp", "unreal"]);
+    assert_eq!(kinds, ["il2cpp", "unreal", "unreal"]);
+    assert_unreal_files(cache.keys());
 
     // Each result has the counts that the single import printed.
     assert_eq!(batch["count"], files.len());
@@ -305,7 +317,9 @@ fn a_write_that_fails_midway_rolls_the_batch_back() {
     let (exit, value) = env.batch(&batch.to_string());
     assert_eq!(exit, 0, "{value}");
     assert_eq!(env.engine().as_deref(), Some("unreal"));
-    assert_eq!(env.cache().len(), 1);
+    let cache = env.cache();
+    assert_eq!(cache.len(), 2);
+    assert_unreal_files(cache.keys());
 }
 
 #[test]

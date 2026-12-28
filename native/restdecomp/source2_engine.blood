@@ -1,0 +1,374 @@
+/// The names of fields that modules of Source 2 carry in their schema: for each class a record with its size and a list of its own fields, each with
+/// its name and its offset.
+///
+/// The engine changed these records between versions and no module says which it has, so no layout is written down here. It is found in each module:
+/// only one makes sense of the records of the classes that RTTI knows, with as many named fields as a record says and offsets that grow inside the
+/// object. Nothing here comes from Source 1. A module without a name of an interface that only Source 2 has is not read at all.
+///
+/// The schema does not have the types of the fields in the file, only what is filled in at load. So a name says where a value starts, and its type is
+/// that of its use. A value inside of a field, or one that goes on into the next, has no name.
+namespace restdecomp
+
+/// With fewer classes to go by, the layout could be a coincidence.
+priv const SCHEMA_CLASSES: u64 = 3
+/// Most fields read of a class, and the largest object.
+priv const SCHEMA_FIELDS: u64 = 5000
+priv const SCHEMA_OBJECT: u64 = 0x10_0000
+/// How far behind the name of a class the rest of its record is looked for.
+priv const SCHEMA_RECORD: u64 = 0x60
+/// The largest record of a field.
+priv const SCHEMA_STRIDE: u64 = 0x40
+priv const SCHEMA_NAME_CAP: u64 = 200
+
+/// Where things are: in the record of a class from the pointer to its name on, and in that of a field.
+@derive(Copy, Eq, Show)
+priv struct SchemaLayout {
+    fields: u64
+    stride: u64
+    offset: u64
+    count: u64
+    size: u64
+}
+
+/// The classes that have a record in one layout, and the sum of what it says are their sizes.
+priv struct SchemaVote {
+    layout: SchemaLayout
+    classes: u64 = 0
+    /// The last class that was counted.
+    last: str = ""
+    sizes: u64 = 0
+}
+
+/// A class that RTTI tells of: its type descriptor, or 0 if two have its name, and its vtable at the start of an object, or 0.
+@derive(Copy)
+priv struct SchemaClass {
+    described: u64
+    table: u64
+}
+
+/// A field of an object, up to the next one. The name is empty when more than one has a claim to the place.
+@derive(Eq, Show)
+priv struct SchemaMember {
+    at: u64
+    end: u64
+    name: str
+}
+
+/// Whether the module has the name of an interface that only Source 2 has.
+priv fn has_source_2(bytes: [u8], pe: view binfmt.PeFile) -> bool {
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() {
+            if data[k] != 'S' || k + 8 > data.len() { continue }
+            if k > 0 && data[k - 1] != 0 { continue }
+            if data[k + 1] != 'c' && data[k + 1] != 'o' { continue }
+            let .Some(name) = binfmt.cstr(data, k, INTERFACE_NAME_CAP) else { continue }
+            if is_source_2(name) { return true }
+        }
+    }
+    false
+}
+
+/// The RVA that the pointer at `rva` leads to, or 0.
+priv fn schema_pointer(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> u64 {
+    let to: u64 = u64_at(bytes, pe, rva) ?? return 0
+    let base: u64 = pe.header.image_base
+    if to <= base || to - base >= pe.header.size_of_image.to_u64() { return 0 }
+    to - base
+}
+
+/// The text without spaces at `rva` in the data.
+priv fn schema_text(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    if rva == 0 || is_code(pe, rva) { return .None }
+    let from: u64 = offset_of(pe, rva)?
+    let end: u64 = from
+    while end < bytes.len() && end - from < SCHEMA_NAME_CAP && bytes[end] > 0x20 && bytes[end] < 0x7F { end += 1 }
+    if end == from || end >= bytes.len() || bytes[end] != 0 { return .None }
+    .Some(std.text.from_utf8_lossy(bytes[from..end]))
+}
+
+/// The name of a field at `rva`, which has to be one in C.
+priv fn schema_name(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    let name: str = schema_text(bytes, pe, rva)?
+    let text: [u8] = std.bytes.of_str(name)
+    if text[0] >= '0' && text[0] <= '9' { return .None }
+    for c in text { if !is_word(c) { return .None } }
+    .Some(name.clone())
+}
+
+/// The names in a row of the fields at `at`, at most `limit`. A list that has a name twice ends there.
+priv fn schema_names(bytes: [u8], pe: view binfmt.PeFile, at: u64, stride: u64, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    while out.len() < limit {
+        let .Some(name) = schema_name(bytes, pe, schema_pointer(bytes, pe, at + out.len() * stride)) else { break }
+        if !seen.insert(name.clone()) { break }
+        out.push(name)
+    }
+    out
+}
+
+/// The classes of the module by name, from all of its vtables.
+priv fn schema_classes(bytes: [u8], pe: view binfmt.PeFile) -> Map<str, SchemaClass> {
+    let out: Map<str, SchemaClass> = Map.new()
+    let base: u64 = pe.header.image_base
+    let end: u64 = base + pe.header.size_of_image.to_u64()
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 8 {
+            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+            if value <= base || value >= end { continue }
+            let locator: u64 = value - base
+            if (u32_at(bytes, pe, locator) ?? continue) != LOCATOR_SIGNATURE || (u32_at(bytes, pe, locator + 20) ?? continue) != locator { continue }
+            let described: u64 = u32_at(bytes, pe, locator + 12) ?? continue
+            let table: u64 = s.virtual_address.to_u64() + (k + 1) * 8
+            let whole: str = vtable_name(bytes, pe, table) ?? continue
+            let class: str = class_name(name_at(bytes, pe, described + 16) ?? continue) ?? continue
+            let one: SchemaClass = out.get_cloned(class) ?? SchemaClass { described, table: 0 }
+            if one.described != described { one.described = 0 }
+            if one.table == 0 && whole.ends_with("::vftable") { one.table = table }
+            out.insert(class, one)
+        }
+    }
+    out
+}
+
+/// Every pointer in the data to the name of one of `classes`, by name and then by address.
+priv fn schema_records(bytes: [u8], pe: view binfmt.PeFile, classes: view Map<str, SchemaClass>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let base: u64 = pe.header.image_base
+    let end: u64 = base + pe.header.size_of_image.to_u64()
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 8 {
+            let value: u64 = binfmt.u64_le(data, k * 8) ?? break
+            if value <= base || value >= end { continue }
+            let .Some(name) = schema_text(bytes, pe, value - base) else { continue }
+            if classes.contains(name) { out.push((name, s.virtual_address.to_u64() + k * 8)) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The largest of the offsets of `count` fields at `at`, if they never get smaller and are not all the same.
+priv fn schema_last(bytes: [u8], pe: view binfmt.PeFile, at: u64, stride: u64, offset: u64, count: u64) -> Option<u64> {
+    let first: u64 = u32_at(bytes, pe, at + offset)?
+    let before: u64 = first
+    for k in 1..count {
+        let next: u64 = u32_at(bytes, pe, at + k * stride + offset)?
+        if next < before { return .None }
+        before = next
+    }
+    if before == first || before >= SCHEMA_OBJECT { return .None }
+    .Some(before)
+}
+
+/// Counts the layouts in which the fields of the record at `at`, which is of `class`, can be a list at `fields` with this stride.
+priv fn vote_schema(bytes: [u8], pe: view binfmt.PeFile, class: str, at: u64, fields: u64, stride: u64, mut index: Map<u64, u64>, mut votes: Vec<SchemaVote>) {
+    let list: u64 = schema_pointer(bytes, pe, at + fields)
+    let named: u64 = schema_names(bytes, pe, list, stride, SCHEMA_FIELDS).len()
+    // One field alone cannot show that offsets grow.
+    if named < 2 { return }
+    for c in 4..SCHEMA_RECORD / 2 - 1 {
+        let count: u64 = c * 2
+        let many: u64 = u16_at(bytes, pe, at + count) ?? continue
+        if many < 2 || many > named { continue }
+        for o in 2..stride / 4 {
+            let .Some(last) = schema_last(bytes, pe, list, stride, o * 4, many) else { continue }
+            for z in 2..SCHEMA_RECORD / 4 - 1 {
+                let bytes_of_one: u64 = u32_at(bytes, pe, at + z * 4) ?? continue
+                if bytes_of_one <= last || bytes_of_one > SCHEMA_OBJECT { continue }
+                let layout: SchemaLayout = SchemaLayout { fields, stride, offset: o * 4, count, size: z * 4 }
+                let key: u64 = fields | (stride << 8) | (layout.offset << 16) | (count << 24) | (layout.size << 32)
+                let n: u64 = index.get_cloned(key) ?? votes.len()
+                if n == votes.len() { index.insert(key, n); votes.push(SchemaVote { layout }) }
+                if votes[n].classes != 0 && votes[n].last == class { continue }
+                votes[n].classes += 1
+                votes[n].last = class.clone()
+                votes[n].sizes += bytes_of_one
+            }
+        }
+    }
+}
+
+/// The layout that fits the records of the most classes. None if there are too few, or another one fits as many.
+priv fn schema_layout(bytes: [u8], pe: view binfmt.PeFile, records: [(str, u64)]) -> Option<SchemaLayout> {
+    let index: Map<u64, u64> = Map.new()
+    let votes: Vec<SchemaVote> = []
+    for (class, at) in records {
+        for f in 1..SCHEMA_RECORD / 8 {
+            let list: u64 = schema_pointer(bytes, pe, at + f * 8)
+            if list == 0 || is_code(pe, list) { continue }
+            if schema_name(bytes, pe, schema_pointer(bytes, pe, list)) is .None { continue }
+            for stride in 2..SCHEMA_STRIDE / 8 + 1 { vote_schema(bytes, pe, class, at, f * 8, stride * 8, mut index, mut votes) }
+        }
+    }
+    let best: u64 = NONE
+    for n in 0..votes.len() {
+        if best == NONE { best = n; continue }
+        // Several numbers can be larger than every offset. The size is the closest one.
+        if votes[n].classes > votes[best].classes || (votes[n].classes == votes[best].classes && votes[n].sizes < votes[best].sizes) { best = n }
+    }
+    if best == NONE { return .None }
+    let won: SchemaLayout = votes[best].layout
+    if votes[best].classes < SCHEMA_CLASSES { return .None }
+    for v in votes {
+        if v.classes != votes[best].classes || v.layout == won { continue }
+        // The size is only an upper limit, so another place for it does not matter unless it is as close.
+        if v.sizes == votes[best].sizes || v.layout.fields != won.fields || v.layout.stride != won.stride || v.layout.offset != won.offset || v.layout.count != won.count { return .None }
+    }
+    .Some(won)
+}
+
+/// The fields in the record at `record` by offset, or none if it is no record of a class.
+priv fn schema_fields(bytes: [u8], pe: view binfmt.PeFile, record: u64, l: SchemaLayout) -> Option<Vec<SchemaMember>> {
+    let count: u64 = u16_at(bytes, pe, record + l.count)?
+    let size: u64 = u32_at(bytes, pe, record + l.size)?
+    if count == 0 || count > SCHEMA_FIELDS || size == 0 || size > SCHEMA_OBJECT { return .None }
+    let list: u64 = schema_pointer(bytes, pe, record + l.fields)
+    let names: Vec<str> = schema_names(bytes, pe, list, l.stride, count)
+    if names.len() < count { return .None }
+    let out: Vec<SchemaMember> = []
+    for k in 0..count {
+        let at: u64 = u32_at(bytes, pe, list + k * l.stride + l.offset)?
+        if at >= size { return .None }
+        out.push(SchemaMember { at, end: size, name: names[k].clone() })
+    }
+    .Some(out)
+}
+
+/// The fields of the one record of `class`, or none.
+priv fn schema_record(bytes: [u8], pe: view binfmt.PeFile, class: str, records: [(str, u64)], l: SchemaLayout) -> Vec<SchemaMember> {
+    let out: Vec<SchemaMember> = []
+    for (name, at) in records {
+        if name != class { continue }
+        let .Some(fields) = schema_fields(bytes, pe, at, l) else { continue }
+        // Two classes can share a name in one module, in namespaces that the schema leaves out.
+        if out.len() != 0 { return [] }
+        out = fields
+    }
+    out
+}
+
+/// Orders the fields of an object and ends each at the next. Those at one place, such as the members of a union, lose their names, and so do those with
+/// one name.
+priv fn settle_members(mut all: Vec<SchemaMember>) {
+    all.sort_by { a, b => a.at.cmp(b.at) }
+    let often: Map<str, u64> = Map.new()
+    for m in all { often.insert(m.name.clone(), (often.get_cloned(m.name) ?? 0) + 1) }
+    let clash: Vec<bool> = Vec.filled(all.len(), false)
+    for k in 0..all.len() {
+        if (often.get_cloned(all[k].name) ?? 0) > 1 { clash[k] = true }
+        if k + 1 == all.len() { continue }
+        if all[k + 1].at == all[k].at { clash[k] = true; clash[k + 1] = true }
+        else { all[k].end = std.num.min(all[k].end, all[k + 1].at) }
+    }
+    for k in 0..all.len() { if clash[k] { all[k].name = "" } }
+}
+
+/// The fields of an object of `class`: its own, and those of its base classes at the places that RTTI has for them. A class with a virtual base only
+/// has its own, as `lineage` tells nothing of it.
+priv fn schema_members(bytes: [u8], pe: view binfmt.PeFile, class: str, classes: view Map<str, SchemaClass>, records: [(str, u64)], l: SchemaLayout) -> Vec<SchemaMember> {
+    let known: SchemaClass = classes.get_cloned(class) ?? return []
+    if known.described == 0 { return [] }
+    let out: Vec<SchemaMember> = schema_record(bytes, pe, class, records, l)
+    let bases: Vec<BaseClass> = if known.table == 0 { [] } else { lineage(bytes, pe, known.table) ?? [] }
+    for k in 1..bases.len() {
+        let name: str = class_name(name_at(bytes, pe, bases[k].described + 16) ?? continue) ?? continue
+        if classes.get_cloned(name) is .Some(other) { if other.described != bases[k].described { continue } }
+        for m in schema_record(bytes, pe, name, records, l) {
+            out.push(SchemaMember { at: m.at + bases[k].at, end: m.end + bases[k].at, name: m.name.clone() })
+        }
+    }
+    settle_members(mut out)
+    out
+}
+
+/// The class of the method at `rva`, if every vtable that has it is for the start of an object, and one of them is of a class that all of the others derive
+/// from, also at their start. A class that inherits a method, or whose own one has the same code, still has an object of that class there. None when the
+/// address is anywhere else in the data.
+priv fn method_class(bytes: [u8], pe: view binfmt.PeFile, rva: u64) -> Option<str> {
+    let address: u64 = pe.header.image_base + rva
+    // Each vtable with the last entry that has it, in address order.
+    let tables: Vec<(u64, u64)> = []
+    for s in pe.sections {
+        if s.executable() { continue }
+        let .Some(data) = binfmt.span(bytes, s.pointer_to_raw_data.to_u64(), s.size_of_raw_data.to_u64()) else { continue }
+        for k in 0..data.len() / 8 {
+            if (binfmt.u64_le(data, k * 8) ?? break) != address { continue }
+            let slot: u64 = s.virtual_address.to_u64() + k * 8
+            let (table, _): (u64, str) = nearest_entry(bytes, pe, slot)?
+            if tables.len() != 0 && tables[tables.len() - 1].0 == table { let _ = tables.try_pop() }
+            tables.push((table, slot))
+        }
+    }
+    if tables.len() == 0 { return .None }
+    let top: u64 = 0
+    if tables.len() > 1 {
+        // The classes at the start of the objects of all vtables so far, and at last only those that have the method too.
+        let common: Vec<u64> = []
+        let own: Vec<u64> = []
+        for n in 0..tables.len() {
+            let all: Vec<BaseClass> = lineage(bytes, pe, tables[n].0)?
+            own.push(all[0].described)
+            let here: Vec<u64> = []
+            for one in all { if one.at == 0 && (n == 0 || common.contains(one.described)) { here.push(one.described) } }
+            common = here
+        }
+        let found: u64 = 0
+        for n in 0..own.len() { if common.contains(own[n]) { top = n; found += 1 } }
+        if found != 1 { return .None }
+    }
+    for (table, _) in tables { let _ = vtable_class(bytes, pe, table)? }
+    if ends_by(bytes, pe, tables[top].0, tables[top].1) { return .None }
+    vtable_class(bytes, pe, tables[top].0)
+}
+
+/// Gives the fields of the classes in `w`, which is the function at `rva`, the names that the schema has for them. A method whose class nothing told so far
+/// gets an object of the class that `method_class` finds, but only if the schema knows that class. Anything but an x64 module of Source 2 stays as
+/// it is.
+pub fn Speech.take_schema(mut w: Speech, rva: u64) {
+    if is_x86(w.p.l.src.pe) { return }
+    let own: u64 = w.object()
+    let method: bool = own != NONE
+    if method { method = !w.objects[own] && w.is_plain_method() }
+    let asked: bool = method
+    for f in w.fields { if f.clear { asked = true } }
+    if !asked || !has_source_2(w.p.l.src.bytes, w.p.l.src.pe) { return }
+    let mine: str = if method { method_class(w.p.l.src.bytes, w.p.l.src.pe, rva) ?? "" } else { "" }
+    let wanted: Vec<str> = []
+    if mine != "" { wanted.push(mine.clone()) }
+    for f in w.fields {
+        let class: str = "${f.class[..f.class.len() - 1]}"
+        if f.clear && !wanted.contains(class) { wanted.push(class) }
+    }
+    if wanted.len() == 0 { return }
+
+    let classes: Map<str, SchemaClass> = schema_classes(w.p.l.src.bytes, w.p.l.src.pe)
+    let records: Vec<(str, u64)> = schema_records(w.p.l.src.bytes, w.p.l.src.pe, classes)
+    let .Some(layout) = schema_layout(w.p.l.src.bytes, w.p.l.src.pe, records) else { return }
+    let found: Vec<Vec<SchemaMember>> = []
+    for class in wanted { found.push(schema_members(w.p.l.src.bytes, w.p.l.src.pe, class, classes, records, layout)) }
+    for k in 0..wanted.len() {
+        if found[k].len() == 0 { continue }
+        // `mine` is the first, as this finds all fields again.
+        if wanted[k] == mine { w.take_class(wanted[k]) }
+        w.name_fields(wanted[k], found[k])
+    }
+}
+
+/// Gives the fields of `class` that start where one of `members` does, and end before the next, its name.
+priv fn Speech.name_fields(mut w: Speech, class: str, members: [SchemaMember]) {
+    let object: str = "$class*"
+    for n in 0..w.fields.len() {
+        if !w.fields[n].clear || w.fields[n].class != object { continue }
+        let at: u64 = w.fields[n].at.to_u64()
+        for m in members {
+            if m.at == at && at + w.fields[n].size.to_u64() <= m.end { w.fields[n].name = m.name.clone() }
+        }
+    }
+}

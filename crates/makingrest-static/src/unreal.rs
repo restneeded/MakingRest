@@ -9,6 +9,12 @@ fn names_path(cache_dir: &Path, sha: &str) -> PathBuf {
     cache_dir.join("unreal").join(format!("{sha}.tsv"))
 }
 
+/// Where what RestDecomp reads is kept for the binary with this hash: these names, and the layouts
+/// of classes and structures. An import without addresses writes none.
+pub fn unreal_metadata_path(cache_dir: &Path, sha: &str) -> PathBuf {
+    cache_dir.join("unreal").join(format!("{sha}.meta.tsv"))
+}
+
 fn is_name(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }

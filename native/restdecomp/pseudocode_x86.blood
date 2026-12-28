@@ -1,7 +1,7 @@
 /// Pseudocode for the simplest 32-bit x86 functions: code that works on numbers in registers and in its
 /// own stack slots, and on cdecl integer parameters, and returns. What it computes is known here, so the
 /// C is its result, after the direct calls it makes to cdecl functions of the C runtime on integers, `double` and `float`, and to
-/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`, and those of the file also on `long double`. One of the file that uses `ecx` as a parameter, and removes exactly the others that it reads from the stack, is a thiscall one, with the same types of these and of its result as a stdcall one. One that uses `edx` too is a fastcall one, with the same types on the stack and as its result. The result of an import can have 1 or 2 bytes, and is such a number
+/// cdecl or stdcall ones of the file and stdcall ones of Windows on integers, pointers, `double` and `float`, and those of the file also on `long double`. One of the file that uses `ecx` as a parameter, and removes exactly the others that it reads from the stack, is a thiscall one, with the same types of these and of its result as a stdcall one. One that uses `edx` too is a fastcall one, with the same types on the stack and as its result. One without C here is called as `recovered_x86` finds in its machine code, and one that is a routine of the C runtime as that. The result of an import can have 1 or 2 bytes, and is such a number
 /// once `movsx` or `movzx` extends it. One of 8 bytes is in `edx` and `eax`, each of which is a number made
 /// from it, and an argument of 8 bytes is made from the two numbers on the stack. `add` and `adc`, or `sub` and `sbb`, of both halves are one sum or difference of 8 bytes, and `shld` and `shl`, or `shrd` and `shr` or `sar`, one shift. `mul` of two numbers of 4 bytes is one unsigned product of 8, and `imul` with one operand a signed one. `div` of a number of 4 bytes with 0 in `edx` above it gives an unsigned quotient and remainder, and `idiv` of one that `cdq` extended signed ones. Either also divides a number of 8 bytes in `edx` and `eax` by one of 4. Two stores in a row of both halves of such a number through a pointer are one store of 8 bytes, unless something else uses only a part of these. `and`, `or` or `xor` of both halves, in any order, are one on 8 bytes where they are used as one number. So is a low half that `and` with a constant masked under a high one that `xor` of a register with itself cleared. Branches on `cmp` of both halves are one on a comparison of 8 bytes. Two paths or a loop that leave different numbers of 8 bytes from parameters or results of calls in the same places give them one variable of 8 bytes. A `double` of an import
 /// is a parameter of two slots, or a result in `ST(0)`. It is passed on, returned, or read or stored through a
@@ -1915,20 +1915,29 @@ priv fn Machine.method_home(mut m: Machine, image: view Image, rva: u64) -> u64 
     table
 }
 
-/// The vtable of the class of `object`, when all the methods in `known` that tell one agree. The function itself counts more than those that it calls,
-/// which can be of a base class.
+/// The vtable that `object` starts with, when all the methods in `known` that tell one agree. The function itself counts more than those that it calls,
+/// which can be of a base class. What a method of a base at an offset gets is a pointer to that base, which starts with the vtable for it. Such methods
+/// that are called only count when no other tells a vtable.
 priv fn Machine.object_table(mut m: Machine, image: view Image, object: str) -> Option<u64> {
     let found: u64 = 0
+    let inner: u64 = 0
+    // Whether two of the vtables for a base at an offset are not the same.
+    let mixed: bool = false
     for (one, rva) in m.known.clone() {
         if one != object { continue }
         let table: u64 = m.method_home(image, rva)
-        // What a method of a base at an offset gets is not the start of the object.
-        if table == 0 || vtable_class(image.bytes, image.pe, table) is .None { continue }
+        if table == 0 { continue }
         if rva == m.own { return .Some(table) }
+        if vtable_class(image.bytes, image.pe, table) is .None {
+            if inner != 0 && inner != table { mixed = true }
+            inner = table
+            continue
+        }
         if found != 0 && found != table { return .None }
         found = table
     }
-    if found == 0 { .None } else { .Some(found) }
+    if found != 0 { return .Some(found) }
+    if inner == 0 || mixed { .None } else { .Some(inner) }
 }
 
 /// The address in `tabled` that an indirect call through `o` loads its target from, and the offset from it.
@@ -1951,7 +1960,7 @@ priv fn Machine.table_entry(m: Machine, at: Mem) -> Option<(u64, u64)> {
 
 /// The method that a virtual call through `o` calls, and its entry as `N::C::vftable[1]`, when the function gave the object that vtable on every path to
 /// the call, or when `object_table` knows it. None when it cannot be read, so that the call stays one of a loaded pointer.
-priv fn Machine.virtual_target(mut m: Machine, image: view Image, starts: [FunctionStart], o: Operand, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<(u64, str)> {
+priv fn Machine.virtual_target(mut m: Machine, image: view Image, starts: [FunctionStart], o: Operand, mut seen: Seen, depth: u64) -> Option<(u64, str)> {
     let base: u64 = image.pe.header.image_base
     let address: u64 = 0
     let offset: u64 = 0
@@ -1978,9 +1987,9 @@ priv fn Machine.virtual_target(mut m: Machine, image: view Image, starts: [Funct
 }
 
 /// `callee_of` for the method at `target`, which `starts` can lack.
-priv fn method_callee(image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<Callee> {
+priv fn method_callee(image: view Image, starts: [FunctionStart], target: u64, mut seen: Seen, depth: u64) -> Option<Callee> {
     if is_start(starts, target) { return callee_of(image, starts, starts_to(starts, target) - 1, mut seen, depth) }
-    if !seen.contains(target) && !enters_x86(image, starts, target) { return .None }
+    if !seen.callees.contains(target) && !enters_x86(image, starts, target) { return .None }
     let more: Vec<FunctionStart> = with_start(starts, target)
     callee_of(image, more, starts_to(more, target) - 1, mut seen, depth)
 }
@@ -1994,7 +2003,10 @@ priv fn Machine.shift(mut m: Machine, by: i64) -> i64 fails { BadImage } {
 
 priv fn Machine.pop(mut m: Machine, to: Operand) fails { BadImage } {
     if !(to is .Reg { .. }) { fail m.refuse("a pop into memory") }
-    let held: Held = m.read(.Mem(Mem { base: 4, base_size: 4, size: 4 }))?
+    let top: Mem = Mem { base: 4, base_size: 4, size: 4 }
+    // `pop ecx` also removes an argument of a cdecl function, which can have written there. What it gets is only a problem when something uses it.
+    let held: Held = .Lost
+    if m.regs[ESP] is .Stack(at) { if at >= 0 || m.slots.contains(at) { held = m.read(.Mem(top))? } } else { held = m.read(.Mem(top))? }
     let _ = m.shift(4)?
     m.write(to, held)?
 }
@@ -3780,7 +3792,14 @@ priv fn is_cdecl(dll: str, name: str) -> bool {
 
 /// Types that have 8 bytes in the table and 4 in 32-bit code, besides those with a `*`. The table does not
 /// tell them from what always has 8 bytes, such as `ULONGLONG`, `REGHANDLE` or a `POINT` that is no pointer.
-priv const POINTER_TYPES: str = r" SIZE_T SSIZE_T INT_PTR UINT_PTR LONG_PTR ULONG_PTR DWORD_PTR WPARAM LPARAM LRESULT SOCKET HANDLE HWND HMODULE HINSTANCE HDC HKEY HMENU HICON HCURSOR HBRUSH HBITMAP HFONT HPEN HPALETTE HRGN HGDIOBJ HGLOBAL HLOCAL HRSRC HHOOK HKL HACCEL HDESK HWINSTA HMONITOR SC_HANDLE FARPROC PVOID LPVOID LPCVOID LPSTR LPCSTR LPWSTR LPCWSTR PSTR PCSTR PWSTR PCWSTR LPBYTE PBYTE LPWORD LPDWORD PDWORD LPINT LPBOOL PBOOL PULONG PULONG_PTR PSIZE_T LPHANDLE PHANDLE PHKEY PSID LPRECT LPPOINT LPMSG LPFILETIME LPSYSTEMTIME LPOVERLAPPED LPSECURITY_ATTRIBUTES LPCRITICAL_SECTION "
+priv const POINTER_TYPES: str = r" SIZE_T SSIZE_T INT_PTR UINT_PTR LONG_PTR ULONG_PTR DWORD_PTR WPARAM LPARAM LRESULT SOCKET HANDLE HWND HMODULE HINSTANCE HDC HKEY HMENU HICON HCURSOR HBRUSH HBITMAP HFONT HPEN HPALETTE HRGN HGDIOBJ HGLOBAL HLOCAL HRSRC HHOOK HKL HACCEL HDESK HWINSTA HMONITOR SC_HANDLE FARPROC PVOID LPVOID LPCVOID LPSTR LPCSTR LPWSTR LPCWSTR PSTR PCSTR PWSTR PCWSTR LPBYTE PBYTE LPWORD LPDWORD PDWORD LPINT LPBOOL PBOOL PULONG PULONG_PTR PSIZE_T LPHANDLE PHANDLE PHKEY PSID LPRECT LPPOINT LPMSG LPFILETIME LPSYSTEMTIME LPOVERLAPPED LPSECURITY_ATTRIBUTES LPCRITICAL_SECTION HSTRING BSTR PSRWLOCK PCONDITION_VARIABLE PINIT_ONCE LPINIT_ONCE PINIT_ONCE_FN PSLIST_HEADER PSLIST_ENTRY LPTOP_LEVEL_EXCEPTION_FILTER LPSTARTUPINFOA LPSTARTUPINFOW LPCH LPWCH LPCCH LPCWCH PCNZCH PCNZWCH "
+
+/// The same for the functions of the C runtime. `time_t` is not here, as its size depends on how the DLL was built.
+priv const RUNTIME_TYPES: str = r" size_t rsize_t intptr_t uintptr_t va_list _locale_t _onexit_t _PVFV _PNH _purecall_handler _invalid_parameter_handler _crt_signal_t _beginthread_proc_type _beginthreadex_proc_type _CoreCrtNonSecureSearchSortCompareFunction _CoreCrtSecureSearchSortCompareFunction "
+
+/// The functions of the C runtime that 32-bit code does not call as the table has them: `ecx` has the argument of the first, the second has none there, the
+/// frame handlers also get `eax`, and `setjmp` returns twice.
+priv const OTHER_RUNTIME: str = " __security_check_cookie __report_gsfailure __CxxFrameHandler3 __CxxFrameHandler4 __C_specific_handler _setjmp setjmp _setjmpex "
 
 /// Structs of 4 bytes, which the table has as integers. C cannot make one from an `int`.
 priv const SMALL_STRUCTS: str = " COORD BLENDFUNCTION in_addr "
@@ -3791,7 +3810,7 @@ priv const SIGNED_TYPES: str = " CHAR char GLbyte SHORT short GLshort VARIANT_BO
 priv const UNSIGNED_TYPES: str = r" BYTE UCHAR BOOLEAN unsigned_char GLubyte GLboolean WORD USHORT u_short unsigned_short UINT16 GLushort WCHAR wchar_t char16_t wint_t wctype_t wctrans_t ATOM LANGID VARTYPE CLIPFORMAT USAGE ADDRESS_FAMILY INTERNET_PORT SECURITY_DESCRIPTOR_CONTROL "
 
 /// The integers of 8 bytes, by their sign. The table has many more types of 8 bytes, and any that is not here is
-/// refused: `size_t` or `time_t` can have 4 bytes in 32-bit code, and `CY` or `LARGE_INTEGER` is no integer in C.
+/// refused: `time_t` can have 4 bytes in 32-bit code, and `CY` or `LARGE_INTEGER` is no integer in C.
 priv const SIGNED_WIDE: str = " long_long LONGLONG LONG64 INT64 intmax_t __time64_t "
 priv const UNSIGNED_WIDE: str = " unsigned_long_long ULONGLONG ULONG64 UINT64 DWORD64 DWORDLONG QWORD uintmax_t "
 
@@ -3834,45 +3853,46 @@ priv fn stack_type(kind: u8, text: str) -> Option<str> {
     // The table has a `long double` as the same kind.
     if kind == 'd' && std.text.contains(DOUBLE_TYPES, " $name ") { return .Some("double") }
     if kind == 'f' && std.text.contains(FLOAT_TYPES, " $name ") { return .Some("float") }
-    if kind != 'q' || !(name.ends_with("*") || is_long(name) || std.text.contains(POINTER_TYPES, " $name ")) { return .None }
+    if kind != 'q' || !(name.ends_with("*") || is_long(name) || std.text.contains("$POINTER_TYPES$RUNTIME_TYPES", " $name ")) { return .None }
     .Some(name)
 }
 
 /// How the import `full` is called, when its prototype is known, its arguments are integers of up to 8
 /// bytes, pointers, `double` or `float`, and it returns one of these or nothing. The table is of x64, where nothing tells the calling
-/// convention. In 32-bit code the functions of the C runtime are cdecl, and those of Windows are stdcall.
+/// convention. In 32-bit code the functions of the C runtime are cdecl, besides `_CxxThrowException`, and those of Windows are stdcall.
 priv fn import_callee(full: str) -> Option<Callee> {
     let known: Prototype = prototype_of(full)?
     if known.more { return .None }
     let name: str = short_name(full)
-    let cleans: bool = !is_runtime(lowered(full))
-    if cleans {
+    let windows: bool = !is_runtime(lowered(full))
+    let cleans: bool = windows || name == "_CxxThrowException"
+    if windows {
         // The numbers in the table are those of the x64 DLLs.
         if std.text.contains(full, "!#") || is_cdecl(lowered(full[..std.text.find(full, ".") ?? return .None]), name) { return .None }
-    } else {
-        // Of the C runtime, only functions that return a number are read.
-        if known.result == 'v' { return .None }
-    }
+    } else if std.text.contains(OTHER_RUNTIME, " $name ") { return .None }
     let open: u64 = std.text.find(known.text, " $name(") ?? return .None
     let returns: bool = known.result != 'v'
     let result: str = if returns { stack_type(known.result, known.text[..open].clone())? } else { "" }
     let wide: bool = is_long(result)
     let real: bool = result == "double"
     let single: bool = result == "float"
-    if !cleans && known.result == 'q' && !wide { return .None }
     let narrow: u8 = match known.result { 'b' => 1, 'h' => 2, _ => 0 }
     let rest: str = known.text[open + name.len() + 2..].clone()
     let casts: Vec<str> = []
     for k in 0..known.args.len() {
         let end: u64 = std.text.find(rest, if k + 1 < known.args.len() { ", " } else { ");" }) ?? return .None
         let kind: str = stack_type(known.args[k], rest[..end].clone())?
-        if !cleans && known.args[k] == 'q' && !is_long(kind) { return .None }
         casts.push(kind)
         rest = rest[end + 2..].clone()
     }
     let declared: str = if cleans { "${known.text[..open]} __stdcall${known.text[open..]}" } else { known.text.clone() }
     let signed: bool = std.text.contains("$SIGNED_TYPES$SIGNED_WIDE", " ${std.text.replace(result, " ", "_")} ")
     .Some(Callee { casts, returns, pointer: result != "" && narrow == 0 && !wide && !real && !single, narrow, signed, wide, real, single, cleans, declared })
+}
+
+/// `import_callee` for the routine of the C runtime at `rva`, when the code there is one. None for an export, which can be a function of the file with that code.
+priv fn runtime_callee(image: view Image, rva: u64) -> Option<Callee> {
+    import_callee(runtime_behind(image.bytes, image.pe, image.names, rva)?)
 }
 
 /// How the function that was read into `m` is called: with integers, pointers, `double` and `float`, as far as it reads its
@@ -3917,7 +3937,7 @@ priv fn Machine.shared(m: Machine) -> Option<Shared> {
 
 /// Finds what the method at `rva` that this function is overrides, and gives its result the type of that one where its own code fits both. Such a method that does not use
 /// its object looks like a function without it, so it is then refused to be read again with it. One that removes other parameters overrides nothing here.
-priv fn Machine.inherit(mut m: Machine, image: view Image, starts: [FunctionStart], rva: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+priv fn Machine.inherit(mut m: Machine, image: view Image, starts: [FunctionStart], rva: u64, mut seen: Seen, depth: u64) fails { BadImage } {
     let alone: bool = m.in_registers == 0
     if m.in_registers > 1 { return }
     if alone {
@@ -4022,23 +4042,28 @@ priv fn Machine.is_register_call(m: Machine, numbers: [bool]) -> bool {
     true
 }
 
-/// How the known function at `starts[index]` is called, if it can be read and has a signature for that.
+/// How the known function at `starts[index]` is called: as the table says for a routine of the C runtime, and otherwise if it can be read and has a signature for that.
 /// `seen` has the answers so far, and none for a function that is still being read.
-priv fn callee_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Option<Callee> {
+priv fn callee_of(image: view Image, starts: [FunctionStart], index: u64, mut seen: Seen, depth: u64) -> Option<Callee> {
     let rva: u64 = starts[index].rva
-    if seen.get_cloned(rva) is .Some(answer) { return answer }
+    if seen.callees.get_cloned(rva) is .Some(answer) { return answer }
+    if runtime_callee(image, rva) is .Some(callee) {
+        seen.callees.insert(rva, .Some(callee.clone()))
+        return .Some(callee)
+    }
     if depth >= CALL_LEVELS { return .None }
-    seen.insert(rva, .None)
+    seen.callees.insert(rva, .None)
     let (_, span) = holder_x86(image, starts, rva)?
     let reading: Option<Reading> = try read_x86(image, starts, index, span, mut seen, depth + 1)
     let answer: Option<Callee> = .None
     if reading is .Some(r) { answer = r.callee.clone() }
-    seen.insert(rva, answer.clone())
+    if answer is .None { answer = recovered_x86(image, starts, rva, mut seen) }
+    seen.callees.insert(rva, answer.clone())
     answer
 }
 
 /// A direct call, or an indirect one of a target that `known_target` knows.
-priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart], target: u64, mut seen: Seen, depth: u64) fails { BadImage } {
     let name: str = ""
     let found: Option<Callee> = .None
     if import_behind_x86(image, target) is .Some(full) {
@@ -4047,9 +4072,11 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
     } else {
         let n: u64 = starts_to(starts, target)
         if n > 0 && starts[n - 1].rva == target {
-            name = starts[n - 1].name.clone()
+            name = start_name(image, starts[n - 1])
             found = callee_of(image, starts, n - 1, mut seen, depth)
         }
+        // C has nothing for what such a frame does when an exception passes.
+        if found is .None && frame_helper(image, target) is .Some(_) { fail m.refuse("a frame with a handler for exceptions") }
     }
     m.apply(Call { from_rva: m.rva, to_rva: target, name, is_import: false }, found)?
 }
@@ -4057,7 +4084,7 @@ priv fn Machine.call(mut m: Machine, image: view Image, starts: [FunctionStart],
 /// The known function of the file that an indirect call through `o` calls: a register, or a stack slot of the function itself, that
 /// holds the address of its start as a constant on every path. It can also be one that `starts` lacks, when a function can start there.
 /// None for anything else, also a jump to an import.
-priv fn Machine.known_target(m: Machine, image: view Image, starts: [FunctionStart], o: Operand, seen: Map<u64, Option<Callee>>) -> Option<u64> {
+priv fn Machine.known_target(m: Machine, image: view Image, starts: [FunctionStart], o: Operand, seen: Seen) -> Option<u64> {
     let held: Held = .Lost
     match o {
         .Reg { num, size, .. } => { if size == 4 { held = m.regs[num.to_u64()] } },
@@ -4078,7 +4105,7 @@ priv fn Machine.known_target(m: Machine, image: view Image, starts: [FunctionSta
     let target: u64 = address - base
     if import_behind_x86(image, target) is .Some(_) { return .None }
     // One that was read before passed this then.
-    if is_start(starts, target) || seen.contains(target) || enters_x86(image, starts, target) { .Some(target) } else { .None }
+    if is_start(starts, target) || seen.callees.contains(target) || enters_x86(image, starts, target) { .Some(target) } else { .None }
 }
 
 /// The parameter that an indirect call through `o` calls, a register or a stack slot that holds it as it is, or `NONE`.
@@ -5388,7 +5415,7 @@ priv fn Machine.wide_flags(mut m: Machine, low: (Held, Held), high: (Held, Held)
 }
 
 /// Reads the rest of a comparison of 8 bytes, after the block `at` compared the first halves.
-priv fn Machine.finish_pair(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, pair: Pair, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+priv fn Machine.finish_pair(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, pair: Pair, mut seen: Seen, depth: u64) fails { BadImage } {
     let first: Option<(Held, Held)> = m.compared()
     let before: Vec<Held> = m.regs.clone()
     let _ = m.block(image, starts, p, pair.second, mut seen, depth)?
@@ -5410,7 +5437,7 @@ priv fn Machine.finish_pair(mut m: Machine, image: view Image, starts: [Function
 
 /// Reads the comparisons that `&&` or `||` joins with the one that the block `at` made. C has no place for a statement
 /// between them, so a read through a pointer there is refused.
-priv fn Machine.finish_short(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, short: Short, mut seen: Map<u64, Option<Callee>>, depth: u64) fails { BadImage } {
+priv fn Machine.finish_short(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, short: Short, mut seen: Seen, depth: u64) fails { BadImage } {
     let first: Flags = m.flags
     let flags: Vec<Flags> = [first]
     let (top, below): (u64, Vec<u64>) = (m.top, m.below.clone())
@@ -5997,7 +6024,7 @@ priv fn Machine.settled_flags(mut m: Machine, flags: Flags, todo: Vec<(u64, str)
 
 /// Reads the loop that starts with the block `head`, and gives the block after it. What it changes is only
 /// known once it was read, so it is read again with variables for that until nothing else changes.
-priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, head: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
+priv fn Machine.repeat(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, head: u64, mut seen: Seen, depth: u64) -> u64 fails { BadImage } {
     if m.nest >= NESTED || m.loops >= LOOPS { fail m.refuse("code nested this deeply") }
     let latch: u64 = p.latch[head]
     let left: u64 = p.left[head]
@@ -6456,7 +6483,7 @@ priv fn carries_on(insns: [Insn], first: u64, last: u64) -> bool {
 }
 
 /// Reads the instructions of one block, without the jump at its end. Says whether it returned.
-priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> bool fails { BadImage } {
+priv fn Machine.block(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, mut seen: Seen, depth: u64) -> bool fails { BadImage } {
     let b = p.g.blocks[at]
     let returned: bool = false
     // Another path can have compared something else.
@@ -6809,7 +6836,7 @@ priv fn Machine.same_added(m: Machine, x: Held, y: Held) -> bool {
 /// Gives the block after it, or `NONE` when every case returns. A `break` in it is its own, also when a case of another `switch` has it. When both end at the same block, the
 /// code after the inner one is empty, and the case around it goes on from there.
 /// Several cases, and code outside of it, can share a block that returns, which each then has a copy of.
-priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Map<u64, Option<Callee>>, depth: u64) -> u64 fails { BadImage } {
+priv fn Machine.switch_on(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, at: u64, jump: u64, follow: u64, mut seen: Seen, depth: u64) -> u64 fails { BadImage } {
     let k: u64 = p.g.blocks[jump].last - 1
     let table: u64 = p.g.blocks[jump].table
     let index: u64 = p.g.tables[table].register.to_u64()
@@ -7096,7 +7123,7 @@ priv fn Machine.not_nested(m: Machine) -> BadImage { m.refuse(if m.cased { NOT_N
 
 /// Reads the block `start` and what follows, up to the block `follow`. Says whether every path returned
 /// before that, or left the `switch` whose case this is. `inside` is for the first block of a loop that is already being read.
-priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, inside: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> bool fails { BadImage } {
+priv fn Machine.walk(mut m: Machine, image: view Image, starts: [FunctionStart], p: view Paths, start: u64, follow: u64, inside: bool, mut seen: Seen, depth: u64) -> bool fails { BadImage } {
     if m.nest >= NESTED { fail m.refuse("code nested this deeply") }
     let at: u64 = start
     while at != follow {
@@ -8119,10 +8146,68 @@ priv fn machine_at(rva: u64, depth: u64) -> Machine {
     m
 }
 
+/// The adjustor thunk `thunk`, which is the function at `starts[index]`. When it is known how the method that it leads to is called, the C calls that with the
+/// moved object pointer. If not, nothing tells what else it takes and returns, so the C has only its two instructions, which hold for any method.
+priv fn read_thunk(image: view Image, starts: [FunctionStart], index: u64, thunk: Thunk, mut seen: Seen, depth: u64) -> Reading {
+    let rva: u64 = starts[index].rva
+    let name: str = start_name(image, starts[index])
+    let target: str = ""
+    let found: Option<Callee> = .None
+    if import_behind_x86(image, thunk.target) is .Some(full) {
+        target = short_name(full)
+    } else {
+        target = start_name(image, starts[starts_to(starts, thunk.target) - 1])
+        found = method_callee(image, starts, thunk.target, mut seen, depth)
+    }
+    let entry: str = ""
+    if method_slots(image.bytes, image.pe, rva) is .Some((_, slots)) {
+        if method_name(image.bytes, image.pe, slots[0]) is .Some(one) { entry = "$one: " }
+    }
+    let far: i64 = if thunk.by < 0 { 0 - thunk.by } else { thunk.by }
+    let before: str = "/* ${entry}adjustor thunk of $target, whose object is $far bytes ${if thunk.by < 0 { "before" } else { "after" }} the one here. */\n"
+    let calls: Vec<Call> = [Call { from_rva: thunk.jump, to_rva: thunk.target, name: target.clone(), is_import: false }]
+    if found is .Some(callee) {
+        if adjusted_call(callee, name, target, "${if thunk.by < 0 { "-" } else { "+" }} $far") is .Some(text) {
+            let own: Callee = callee.clone()
+            own.casts[0] = "void*"
+            own.shares = .None
+            return Reading { pseudo_c: "$before$text", callee: .Some(own), calls }
+        }
+    }
+    let change: str = if thunk.by < 0 { "sub" } else { "add" }
+    Reading { pseudo_c: "${before}__declspec(naked) void $name(void) {\n    __asm $change dword ptr [esp + 4], $far\n    __asm jmp $target\n}\n", callee: .None, calls }
+}
+
+/// The C of the function `name` that calls `target`, which is called as `callee` says, with its own arguments and `moved` after the first one. None when the first is no
+/// pointer or integer of 4 bytes on the stack.
+priv fn adjusted_call(callee: view Callee, name: str, target: str, moved: str) -> Option<str> {
+    if callee.in_registers != 0 || callee.narrow != 0 || callee.casts.len() == 0 { return .None }
+    let first: str = callee.casts[0].clone()
+    if first != "" && !first.ends_with("*") { return .None }
+    let takes: str = "void* param_1"
+    let gives: str = if first == "void*" { "(char*)param_1 $moved" } else { "(${if first == "" { "int" } else { first }})((char*)param_1 $moved)" }
+    for k in 1..callee.casts.len() {
+        let kind: str = callee.casts[k].clone()
+        if std.text.contains(kind, "@") { return .None }
+        // The name of a pointer to a function is inside its type.
+        let at: u64 = std.text.find(kind, "*)") ?? NONE
+        if at != NONE {
+            takes.push(", ${kind[..at + 1]}param_${k + 1}${kind[at + 1..]}")
+        } else {
+            takes.push(", ${if kind == "" { "int" } else { kind }} param_${k + 1}")
+        }
+        gives.push(", param_${k + 1}")
+    }
+    let result: str = if !callee.returns { "void" } else if callee.points.clone() is .Some(to) { pointer_type(to) } else if callee.wide { wide_type(callee.signed) }
+        else if callee.real { "double" } else if callee.single { "float" } else if callee.tword { "long double" } else { "int" }
+    .Some("$result ${if callee.cleans { "__stdcall " } else { "" }}$name($takes) {\n    ${if callee.returns { "return " } else { "" }}$target($gives);\n}\n")
+}
+
 /// Reads the function at `starts[index]`, whose range is `span`. Three comparisons in a row are only joined when it cannot be read otherwise, and
 /// when that does not work either, the first reason stays. So it is with a `break`, a `continue` or a `return` in a loop, which `&&` or `||` in the test of the loop can look like,
 /// and with a `break` in an `if` of a `switch` case, which these can look like too.
-priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
+priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: Span, mut seen: Seen, depth: u64) -> Reading fails { BadImage, NoFunction } {
+    if thunk_x86(image, starts, span.start) is .Some(thunk) { return read_thunk(image, starts, index, thunk, mut seen, depth) }
     read_joined(image, starts, index, span, false, false, mut seen, depth) catch {
         BadImage { reason: why } => {
             if !is_tangled(why) { fail BadImage { reason: why } }
@@ -8149,7 +8234,7 @@ priv fn read_x86(image: view Image, starts: [FunctionStart], index: u64, span: S
 
 /// `read_x86`, where `chains` says whether `&&` and `||` join any number of comparisons and not only two, and `breaks` whether a loop can have any `break`, `continue` and `return`, and a
 /// `switch` case a `break` in an `if`.
-priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span: Span, chains: bool, breaks: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> Reading fails { BadImage, NoFunction } {
+priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span: Span, chains: bool, breaks: bool, mut seen: Seen, depth: u64) -> Reading fails { BadImage, NoFunction } {
     let .Some(code) = code_at(image.bytes, image.pe, span.start, span.end - span.start) else { fail NoFunction { rva: span.start } }
     let insns: Vec<Insn> = []
     let at: u64 = code.start
@@ -8159,6 +8244,7 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
         insns.push(i)
     }
     if insns.len() == 0 { fail machine_at(span.start, depth).refuse("code that does not return") }
+    let name: str = start_name(image, starts[index])
     // Two comparisons of 4 bytes can look like one of 8. Only reading them tells, and then it starts again without that one.
     let skip: Vec<u64> = []
     let reason: str = ""
@@ -8215,7 +8301,7 @@ priv fn read_joined(image: view Image, starts: [FunctionStart], index: u64, span
         for k in 0..pairs.len() { if pairs[k] is .Some(_) { paired = true } }
         let ordered: Vec<bool> = []
         for k in 0..pairs.len() { ordered.push(if pairs[k].clone() is .Some(pair) { !(pair.jump is "je" | "jne") } else { false }) }
-        let pseudo_c: str = m.all_c(image, starts, starts[index].name, insns.clone(), g, pairs, shorts, rounds, breaks, mut seen, depth) catch {
+        let pseudo_c: str = m.all_c(image, starts, name, insns.clone(), g, pairs, shorts, rounds, breaks, mut seen, depth) catch {
             BadImage { reason: why } => {
                 if m.skips || (skips && !stays && in_registers == 2) {
                     stays = skips
@@ -8327,7 +8413,7 @@ priv fn skip_entry(o: view Order, mut entries: Vec<u64>, mut kids: Vec<Vec<u64>>
 }
 
 /// The C of the function `name`, whose graph is `g` with the comparisons `pairs` and `shorts`. `breaks` says whether a loop can have any `break`, `continue` and `return`.
-priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart], name: str, move insns: Vec<Insn>, move g: Cfg, move pairs: Vec<Option<Pair>>, move shorts: Vec<Option<Short>>, move rounds: Rounds, breaks: bool, mut seen: Map<u64, Option<Callee>>, depth: u64) -> str fails { BadImage } {
+priv fn Machine.all_c(mut m: Machine, image: view Image, starts: [FunctionStart], name: str, move insns: Vec<Insn>, move g: Cfg, move pairs: Vec<Option<Pair>>, move shorts: Vec<Option<Short>>, move rounds: Rounds, breaks: bool, mut seen: Seen, depth: u64) -> str fails { BadImage } {
     let o = order_of(g.succs)
     let kids: Vec<Vec<u64>> = Vec.filled(g.blocks.len(), [])
     let entries: Vec<u64> = Vec.filled(g.blocks.len(), 0)
@@ -8513,10 +8599,10 @@ pub fn analyze_x86(image: view Image, rva: u64, base: u64) -> Function fails { B
     let .Some((index, span)) = holder_x86(image, starts, rva) else {
         fail BadImage { reason: "no known function at rva 0x${std.text.fmt_hex_u64(rva, 1)}" }
     }
-    let name: str = starts[index].name.clone()
-    let seen: Map<u64, Option<Callee>> = Map.new()
+    let name: str = start_name(image, starts[index])
+    let seen: Seen = nothing_seen()
     // What a function that calls itself takes is not known while it is read.
-    seen.insert(span.start, .None)
+    seen.callees.insert(span.start, .None)
     let Reading { pseudo_c, calls, .. } = read_x86(image, starts, index, span, mut seen, 0)?
     let callees: Vec<u64> = []
     let callee_names: Vec<str> = []

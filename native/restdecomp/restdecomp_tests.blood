@@ -2601,7 +2601,7 @@ test "functions of a 32-bit x86 file start at exports and at the targets of call
     // The caller and the callee are named. The function that nothing calls is not known.
     assert refs_to(image, 0x1040)? == "1003 call Max\n"
     assert refs_to(image, 0x2100)? == "1040 read sub_1040\n1086 read -\n"
-    assert ran(sample(), ["functions"]).starts_with("an x64 image")
+    assert ran(sample(), ["functions"]).starts_with("{\"functions\":[")
 }
 
 test "an address in a 32-bit x86 file finds its function" {
@@ -5319,6 +5319,313 @@ test "a method in a 32-bit x86 file takes no types from another when the base cl
     assert method_c_x86(second_x86(MIXED_X86, "c701a0270010 8b4104 c21000")).starts_with("no pseudocode for this 32-bit x86 function: ")
 }
 
+/// `known_x86` with the vtable of `game::Player` as the one for its base at 8.
+priv fn inner_x86(code: str, hit: str) -> Vec<u8> {
+    let image: Vec<u8> = known_x86(code, hit)
+    put_words(mut image, 0x2604, [8])
+    image
+}
+
+test "a virtual call in a 32-bit x86 file through a pointer to a base at an offset has the target of the vtable for that" {
+    // mov ecx, [esp + 4]; call 0x1040; mov ecx, [esp + 4]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; ret
+    let image = inner_x86("8b4c2404 e837000000 8b4c2404 8b01 ff742408 ff5004 c3", HIT_X86)
+    let whole = Image { bytes: image.view_of(), pe: open_code(image)?, names: names_of(exports(image, open_code(image)?), []) }
+    let f = analyze_x86(whole, 0x1000, 0)?
+    // The pointer is not to the start of a `game::Player`, so it has no class.
+    let want: str = """
+        int Max(int* param_1, int param_2) {
+            int call_1 = sub_1040((void*)param_1);
+            int call_2 = /* game::Player::vftable_8[1] */ sub_1060((void*)param_1, param_2);
+            return call_2;
+        }
+        """
+    assert f.pseudo_c.trim() == want.trim()
+    assert f.callees == [0x1040, 0x1060]
+    // mov eax, [esp + 4]; mov ecx, [eax + 8]; call 0x1040; mov eax, [esp + 4]; mov ecx, [eax + 8]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; ret
+    let field: str = image_c_x86(inner_x86("8b442404 8b4808 e834000000 8b442404 8b4808 8b01 ff742408 ff5004 c3", HIT_X86))?
+    assert field.contains(" = /* game::Player::vftable_8[1] */ sub_1060((void*)var_2, param_2);")
+    assert !field.contains("(__thiscall *)") && !field.contains("game::Player*")
+}
+
+test "a method in a 32-bit x86 file of a base at an offset has the targets of its own virtual calls" {
+    // mov eax, [ecx]; push 1; call [eax + 4]; ret 16. The method it calls is at 0x1180: mov eax, [ecx + 4]; add eax, [esp + 4]; ret 4
+    let image = second_x86(MIXED_X86, "8b01 6a01 ff5004 c21000")
+    put(mut image, 0x1180, bytes_of(HIT_X86))
+    put_words(mut image, 0x27A4, [0x1000_1180])
+    let c: str = method_c_x86(image)
+    assert c.contains("/* game::Player::vftable_8[1] */ sub_1180((void*)param_1, 1)")
+    assert c.contains("int __thiscall sub_1060(int* param_1, double param_2, int* param_3, float param_4) {") && !c.contains("game::Player*") && !c.contains("field_")
+    // It counts more than a method of the base class that gets the object: push ecx; push [esp + 8]; call 0x11a0; pop ecx; mov eax, [ecx]; push [esp + 4]; call [eax + 4]; ret 4
+    let both = second_x86(MIXED_X86, "51 ff742408 e836010000 59 8b01 ff742404 ff5004 c20400")
+    put(mut both, 0x1180, bytes_of(HIT_X86))
+    put(mut both, 0x11A0, bytes_of(HIT_X86))
+    put_words(mut both, 0x27A4, [0x1000_1180])
+    put_words(mut both, 0x26A4, [0x1000_11A0])
+    let own: str = method_c_x86(both)
+    assert own.contains(" = sub_11a0(") && own.contains("/* game::Player::vftable_8[1] */ sub_1180(")
+}
+
+test "a virtual call in a 32-bit x86 file through a pointer to a base at an offset has no target when the vtable is not certain" {
+    // mov ecx, [esp + 4]; call 0x1040; then `path`; mov ecx, [esp + 4]; mov eax, [ecx]; push [esp + 8]; call [eax + 4]; inc eax; ret
+    let start = "8b4c2404 e837000000"
+    let end = "8b4c2404 8b01 ff742408 ff5004 40 c3"
+    // The path, the offset of the base that the other vtable is for, a word in the data, and the vtable of the call.
+    let cases: [(str, u32, u64, u32, str); 7] = [
+        // The other vtable has another method, which says nothing about this one.
+        ("", 16, 0x27A0, 0x1000_1080, "game::Player::vftable_8"),
+        // mov ecx, [esp + 4]; call 0x1080, a method in the vtable for a base at another offset
+        ("8b4c2404 e86e000000", 16, 0x27A0, 0x1000_1080, ""),
+        // The same, of a class at the start of its object, which counts more. Its second method is the same one.
+        ("8b4c2404 e86e000000", 0, 0x27A4, 0x1000_10A0, "game::Enemy::vftable"),
+        // The other vtable has the method too, or something without a name has its address.
+        ("", 16, 0x27A0, 0x1000_1040, ""), ("", 16, 0x2690, 0x1000_1040, ""),
+        // mov ecx, [esp + 4]; mov dword ptr [ecx], 5
+        ("8b4c2404 c70105000000", 16, 0x27A0, 0x1000_1080, ""),
+        // The vtable ends before the entry.
+        ("", 16, 0x26A4, 0, ""),
+    ]
+    for (path, offset, at, word, table) in cases {
+        let image = inner_x86("$start $path $end", HIT_X86)
+        put(mut image, 0x1080, bytes_of("8b410c c3"))
+        put(mut image, 0x10A0, bytes_of(HIT_X86))
+        put_class_x86(mut image, 0x2700, offset, ".?AVEnemy@game@@")
+        put_words(mut image, 0x27A0, [0x1000_1080])
+        put_words(mut image, at, [word])
+        let c: str = image_c_x86(image)?
+        assert c.contains("(__thiscall *)") == (table == "")
+        assert c.contains("::vftable") == (table != "")
+        if table != "" { assert c.contains("/* $table[1] */ sub_") }
+    }
+}
+
+/// `called_x86` with two methods at 0x10C0 and 0x10E0 that no code calls, `code` at 0x1120, and `words` in the vtable of `game::Player` at 0x26A0.
+priv fn tabled_x86(code: str, words: [u32]) -> Vec<u8> {
+    let image: Vec<u8> = called_x86()
+    // mov eax, [ecx + 4]; ret
+    put(mut image, 0x10C0, bytes_of("8b4104 c3"))
+    // mov eax, [ecx + 8]; ret
+    put(mut image, 0x10E0, bytes_of("8b4108 c3"))
+    put(mut image, 0x1120, bytes_of(code))
+    put_class_x86(mut image, 0x2600, 0, ".?AVPlayer@game@@")
+    put_words(mut image, 0x26A0, words)
+    image
+}
+
+/// The functions in `image` that are only known from a vtable.
+priv fn tabled_starts(image: Vec<u8>) -> Vec<u64> fails { BadImage } {
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let out: Vec<u64> = []
+    for f in function_starts(whole) { if f.source == "vtable" { out.push(f.rva) } }
+    out
+}
+
+test "functions of a 32-bit x86 file also start at the methods in a vtable with RTTI" {
+    // The vtable has the export and a function that is called too, which are known already.
+    let image = tabled_x86("c3", [0x1000_10C0, 0x1000_1000, 0x1000_1040, 0x1000_10E0])
+    assert ran(image, ["functions"]) == "{\"functions\":[{\"rva\":4096,\"name\":\"Max\",\"source\":\"export\"},{\"rva\":4160,\"name\":\"sub_1040\",\"source\":\"call\"},{\"rva\":4288,\"name\":\"sub_10c0\",\"source\":\"vtable\"},{\"rva\":4320,\"name\":\"sub_10e0\",\"source\":\"vtable\"}]}"
+    // An address in the method finds it, and it has pseudocode.
+    assert ran(image, ["locate", "0x10e3"]).contains("\"function\":\"sub_10e0\"")
+    assert ran(image, ["function", "0x10c3"]).contains("int __thiscall sub_10c0(game::Player* param_1) {")
+    assert ran(image, ["graph", "0x10c0", "callees"]).contains("sub_10c0")
+    // One entry more with the same method, and a vtable for a base at an offset.
+    assert tabled_starts(tabled_x86("c3", [0x1000_10C0, 0x1000_10C0]))? == [0x10C0]
+    let inner = tabled_x86("c3", [0x1000_10C0, 0x1000_10E0])
+    put_words(mut inner, 0x2604, [8])
+    assert tabled_starts(inner)? == [0x10C0, 0x10E0]
+    // Linkers put vtables in sections that can be written to as well.
+    let loose = tabled_x86("c3", [0x1000_10C0, 0x1000_10E0])
+    section(mut loose, 1, ".data", 0x2000, 0x800, 0xC00, 0xC000_0040)
+    assert tabled_starts(loose)? == [0x10C0, 0x10E0]
+}
+
+test "a pointer to code in a 32-bit x86 file that is not in a vtable with RTTI is no function start" {
+    // The locator, its type descriptor or its list of base classes is not one, or the pointer to it is missing.
+    let cases: [(u64, u32); 5] = [(0x2600, 1), (0x2648, 0x4141_4141), (0x2668, 0), (0x2674, 0x1000_2648), (0x269C, 0)]
+    for (at, word) in cases {
+        let image = tabled_x86("c3", [0x1000_10C0, 0x1000_10E0])
+        put_words(mut image, at, [word])
+        assert tabled_starts(image)?.len() == 0
+        assert ran(image, ["function", "0x10c0"]) == "no known function at rva 0x10c0"
+    }
+    // Pointers elsewhere in the data and in the code: mov eax, 0x100010e0; ret
+    let other = tabled_x86("b8e0100010 c3", [0x1000_10C0])
+    put_words(mut other, 0x2700, [0x1000_1080])
+    assert tabled_starts(other)? == [0x10C0]
+}
+
+test "an entry of a vtable in a 32-bit x86 file that is not certain is no function start" {
+    let cases: [(str, [u32], [u64]); 9] = [
+        // What is after the end of the vtable: a 0, or an address outside of the code.
+        ("c3", [0x1000_10C0, 0, 0x1000_10E0], [0x10C0]), ("c3", [0x1000_10C0, 0x1000_2300, 0x1000_10E0], [0x10C0]),
+        // The middle of an instruction, and of the function at 0x1040.
+        ("c3", [0x1000_10C1, 0x1000_10E0], [0x10E0]), ("c3", [0x1000_1045, 0x1000_10E0], [0x10E0]),
+        // The code has the address of what comes next: mov eax, 0x100026a4; ret. Then mov eax, [ecx*4 + 0x100026a4]; ret
+        ("b8a4260010 c3", [0x1000_10C0, 0x1000_10E0], [0x10C0]), ("8b048da4260010 c3", [0x1000_10C0, 0x1000_10E0], [0x10C0]),
+        // It has that of the vtable itself: mov dword ptr [ecx], 0x100026a0; ret
+        ("c701a0260010 c3", [0x1000_10C0, 0x1000_10E0], [0x10C0, 0x10E0]),
+        // It writes to an entry: mov [0x100026a4], eax; ret. Then mov dword ptr [0x100026a0], 0x100010e0; ret
+        ("a3a4260010 c3", [0x1000_10C0, 0x1000_10E0], []), ("c705a0260010e0100010 c3", [0x1000_10C0, 0x1000_10E0], []),
+    ]
+    for (code, words, want) in cases { assert tabled_starts(tabled_x86(code, words))? == want }
+    // The data has the address of what comes next.
+    let next = tabled_x86("c3", [0x1000_10C0, 0x1000_10E0])
+    put_words(mut next, 0x2700, [0x1000_26A4])
+    assert tabled_starts(next)? == [0x10C0]
+    // Another vtable follows, and the pointer to its RTTI, which is in the section of the code, is between the two.
+    let pair = tabled_x86("c3", [0x1000_10C0, 0x1000_1140, 0x1000_10E0])
+    put_words(mut pair, 0x1140, [0, 8, 0, 0x1000_2640, 0x1000_2660])
+    assert tabled_starts(pair)? == [0x10C0, 0x10E0]
+}
+
+test "a vtable in a 32-bit x86 file ends at the second address in a row where no instruction starts" {
+    // The middle of an instruction, as where data in the code hides the start of a method. The next entry is one again.
+    assert tabled_starts(tabled_x86("c3", [0x1000_10C0, 0x1000_1042, 0x1000_10E0]))? == [0x10C0, 0x10E0]
+    // Two such addresses are a list of strings or GUIDs in the section of the code, so nothing after them is a method.
+    assert tabled_starts(tabled_x86("c3", [0x1000_10C0, 0x1000_1042, 0x1000_1043, 0x1000_10E0]))? == [0x10C0]
+    // They only count in a row.
+    assert tabled_starts(tabled_x86("c3", [0x1000_1042, 0x1000_10C0, 0x1000_1043, 0x1000_10E0]))? == [0x10C0, 0x10E0]
+}
+
+test "the pointers to RTTI between adjacent vtables of a 32-bit x86 file are no methods when it is in the section of the code" {
+    // The locators of two more classes are at 0x1140 and 0x1160. Their first field is 0, which is code as well: add [eax], al.
+    let image = tabled_x86("c3", [0x1000_10C0, 0x1000_1140, 0x1000_10E0, 0x1000_1160, 0x1000_1120])
+    put_words(mut image, 0x1140, [0, 0, 0, 0x1000_2640, 0x1000_2660])
+    put_words(mut image, 0x1160, [0, 8, 0, 0x1000_2640, 0x1000_2660])
+    assert tabled_starts(image)? == [0x10C0, 0x10E0, 0x1120]
+    // Where the pointer is to no locator, it is an entry like the others.
+    put_words(mut image, 0x1140, [1])
+    assert tabled_starts(image)?.contains(0x1140)
+}
+
+test "a method in a 32-bit x86 file that is not in one vtable only is no function start" {
+    // Another class has it too, and then something without a name does.
+    let shared = tabled_x86("c3", [0x1000_10C0, 0x1000_10E0])
+    put_class_x86(mut shared, 0x2700, 0, ".?AVEnemy@game@@")
+    put_words(mut shared, 0x27A0, [0x1000_10E0])
+    assert tabled_starts(shared)? == [0x10C0]
+    let loose = tabled_x86("c3", [0x1000_10C0, 0x1000_10E0])
+    put_words(mut loose, 0x2700, [0x1000_10E0])
+    assert tabled_starts(loose)? == [0x10C0]
+}
+
+/// `tabled_x86` with the thunk `code` at 0x1120 in the vtable of the base at 8 of `game::Player`, and a method with the code `real` at 0x1160 that nothing else names.
+priv fn thunk_image(code: str, real: str) -> Vec<u8> {
+    let image: Vec<u8> = tabled_x86(code, [0x1000_10C0, 0x1000_1120])
+    put_words(mut image, 0x2604, [8])
+    put(mut image, 0x1160, bytes_of(real))
+    image
+}
+
+/// What `function` gives for the code at 0x1120 in `image`, or why it refuses it.
+priv fn thunk_c(image: Vec<u8>) -> str fails { BadImage, NoFunction } {
+    let pe = open_code(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let f = analyze_x86(whole, 0x1120, 0) catch { BadImage { reason } => return reason, NoFunction { rva } => fail NoFunction { rva } }
+    if f.callees != [0x1160] || f.callee_names != ["sub_1160"] || f.calls.len() != 1 { return "other callees" }
+    f.pseudo_c.clone()
+}
+
+/// mov eax, [esp + 4]; mov ecx, [esp + 8]; mov [eax + 4], ecx; mov eax, [eax]; ret 8
+priv const MOVED_X86: str = "8b442404 8b4c2408 894804 8b00 c20800"
+
+test "an adjustor thunk in a 32-bit x86 file calls the real method with the moved object pointer" {
+    // The change of [esp + 4], the C of the new pointer, and where the object of the real method is.
+    let cases: [(str, str, str); 7] = [
+        // sub with 1 and 4 bytes, and add of a negative number
+        ("836c240408 e936000000", "- 8", "8 bytes before"), ("816c240408000000 e933000000", "- 8", "8 bytes before"), ("83442404f8 e936000000", "- 8", "8 bytes before"),
+        // add, and sub of a negative number
+        ("8344240410 e936000000", "+ 16", "16 bytes after"), ("836c2404f0 e936000000", "+ 16", "16 bytes after"),
+        // the offset in 4 bytes, and a jump of 2 bytes
+        ("83ac240400000008 e933000000", "- 8", "8 bytes before"), ("836c240408 eb39", "- 8", "8 bytes before"),
+    ]
+    for (code, moved, place) in cases {
+        let c: str = thunk_c(thunk_image(code, MOVED_X86))?
+        assert c == "/* game::Player::vftable_8[1]: adjustor thunk of sub_1160, whose object is $place the one here. */\nint __stdcall sub_1120(void* param_1, int param_2) {\n    return sub_1160((int*)((char*)param_1 $moved), param_2);\n}\n"
+    }
+}
+
+test "the C of an adjustor thunk in a 32-bit x86 file has the types of the real method" {
+    let cases: [(str, str); 4] = [
+        // mov ecx, [esp + 4]; mov dword ptr [ecx + 4], 5; ret 4
+        ("8b4c2404 c7410405000000 c20400", "void __stdcall sub_1120(void* param_1) {\n    sub_1160((char*)param_1 - 8);\n}\n"),
+        // mov eax, [esp + 4]; add eax, [esp + 8]; ret
+        ("8b442404 03442408 c3", "int sub_1120(void* param_1, int param_2) {\n    return sub_1160((int)((char*)param_1 - 8), param_2);\n}\n"),
+        // mov ecx, [esp + 4]; fld qword ptr [esp + 8]; fstp qword ptr [ecx + 8]; fld qword ptr [ecx + 16]; ret 12
+        ("8b4c2404 dd442408 dd5908 dd4110 c20c00", "double __stdcall sub_1120(void* param_1, double param_2) {\n    return sub_1160((char*)param_1 - 8, param_2);\n}\n"),
+        // mov eax, [esp + 4]; push [eax + 4]; call [esp + 12]; xor eax, eax; ret 8
+        ("8b442404 ff7004 ff54240c 33c0 c20800", "int __stdcall sub_1120(void* param_1, void (__stdcall *param_2)(int)) {\n    return sub_1160((char*)param_1 - 8, param_2);\n}\n"),
+    ]
+    for (real, want) in cases { let c = thunk_c(thunk_image("836c240408 e936000000", real))?; assert c == "/* game::Player::vftable_8[1]: adjustor thunk of sub_1160, whose object is 8 bytes before the one here. */\n$want" }
+}
+
+test "an adjustor thunk in a 32-bit x86 file of a method that cannot be read has only its own two instructions" {
+    // mov eax, [esp + 4]; cpuid; ret 8. Then mov eax, 1; ret, which takes no object, and two whose first argument on the stack is no pointer:
+    // mov eax, [ecx + 4]; add eax, [esp + 4]; ret 4, with its object in ecx, and fld dword ptr [esp + 4]; ret 4.
+    for real in ["8b442404 0fa2 c20800", "b801000000 c3", "8b4104 03442404 c20400", "d9442404 c20400"] {
+        assert thunk_c(thunk_image("836c240408 e936000000", real))? == "/* game::Player::vftable_8[1]: adjustor thunk of sub_1160, whose object is 8 bytes before the one here. */\n__declspec(naked) void sub_1120(void) {\n    __asm sub dword ptr [esp + 4], 8\n    __asm jmp sub_1160\n}\n"
+    }
+    // jmp [lstrlenA]
+    assert ran(thunk_image("836c240408 e936000000", "ff2510220010"), ["function", "0x1120"]).contains("__asm jmp lstrlenA\\n")
+    assert thunk_c(thunk_image("8344240410 e936000000", "0fa2 c3"))?.contains("16 bytes after the one here. */\n__declspec(naked) void sub_1120(void) {\n    __asm add dword ptr [esp + 4], 16\n")
+}
+
+test "the real method behind an adjustor thunk in a 32-bit x86 file is a function start" {
+    let image = thunk_image("836c240408 e936000000", MOVED_X86)
+    assert ran(image, ["functions"]).contains("{\"rva\":4384,\"name\":\"sub_1120\",\"source\":\"vtable\"},{\"rva\":4448,\"name\":\"sub_1160\",\"source\":\"thunk\"}")
+    assert ran(image, ["locate", "0x1164"]).contains("\"function\":\"sub_1160\"")
+    assert ran(image, ["graph", "0x1120", "callees"]).contains("sub_1160")
+    // Not in the middle of other code: the jump goes to 0x1164.
+    let inside = thunk_image("836c240408 e93a000000", MOVED_X86)
+    assert !ran(inside, ["functions"]).contains("\"thunk\"")
+    assert thunk_c(inside)?.contains("is not supported")
+    // Without a vtable, the same code says nothing about an object: call 0x1120; ret
+    let loose = thunk_image("836c240408 e936000000", MOVED_X86)
+    put_words(mut loose, 0x26A4, [0])
+    put(mut loose, 0x1140, bytes_of("e8dbffffff c3"))
+    assert ran(loose, ["functions"]).contains("\"name\":\"sub_1120\",\"source\":\"call\"") && !ran(loose, ["functions"]).contains("\"thunk\"")
+    assert thunk_c(loose)?.contains("a write to a parameter")
+    // Also when something else calls the method: call 0x1120; call 0x1160; ret
+    put(mut loose, 0x1140, bytes_of("e8dbffffff e816000000 c3"))
+    assert ran(loose, ["functions"]).contains("\"name\":\"sub_1160\",\"source\":\"call\"")
+    assert thunk_c(loose)?.contains("a write to a parameter")
+}
+
+test "a virtual call in a 32-bit x86 file through the vtable of a base at an offset goes through an adjustor thunk" {
+    // push 7; push ecx; mov eax, [ecx]; call [eax + 4]; ret. The object of this method is the base at 8, and so is the one that it passes.
+    let caller: str = "6a07 51 8b01 ff5004 c3"
+    let image = thunk_image("836c240408 e936000000", MOVED_X86)
+    put(mut image, 0x10C0, bytes_of(caller))
+    let c: str = ran(image, ["function", "0x10C0"])
+    assert c.contains("/* game::Player::vftable_8[1] */ sub_1120((void*)param_1, 7)")
+    assert c.contains("\"callee_names\":[\"sub_1120\"]")
+    // A thunk of a method that cannot be read does not tell what the call passes: mov eax, [esp + 4]; cpuid; ret 8
+    let closed = thunk_image("836c240408 e936000000", "8b442404 0fa2 c20800")
+    put(mut closed, 0x10C0, bytes_of(caller))
+    assert !ran(closed, ["function", "0x10C0"]).contains("vftable_8[1] */")
+}
+
+test "code in a 32-bit x86 file that only looks like an adjustor thunk is refused" {
+    let cases: [str; 20] = [
+        // A call and a return, also with `ret 8`, a branch, a jump through memory or a register, and no jump.
+        "836c240408 e836000000 c3", "836c240408 e836000000 c20800", "836c240408 0f8435000000", "836c240408 ff2500230010", "836c240408 ffe0", "836c240408 c20800",
+        // Another stack slot: [esp], [esp + 8] and [ebp + 4]. Then [esp + eax + 4], fs:[esp + 4] and a number of 2 bytes.
+        "832c2408 e937000000", "836c240808 e936000000", "836d0408 e937000000", "836c040408 e936000000", "64836c240408 e935000000", "66836c240408 e935000000",
+        // Another operation: and, xor, and a sub with a carry. Then what is not constant: sub [esp + 4], eax. And 0, which changes nothing.
+        "8364240408 e936000000", "8374240408 e936000000", "835c240408 e936000000", "29442404 e937000000", "836c240400 e936000000",
+        // Something in between or before: inc ecx, a second sub, and push eax.
+        "836c240408 41 e935000000", "836c240408 836c240408 e931000000", "50 836c240408 e935000000",
+    ]
+    for code in cases {
+        let image = thunk_image(code, MOVED_X86)
+        assert !ran(image, ["functions"]).contains("\"thunk\"")
+        assert !ran(image, ["function", "0x1120"]).contains("adjustor thunk")
+    }
+    // A lock, a jump to the thunk itself, into it, and out of the code.
+    for code in ["f0836c240408 e935000000", "836c240408 e9f6ffffff", "836c240408 e9fbffffff", "836c240408 e936000100"] {
+        assert !ran(thunk_image(code, MOVED_X86), ["function", "0x1120"]).contains("adjustor thunk")
+    }
+}
 /// `Max`, which calls a function at 0x1040 that stores two vtables of `game::Player` in an object, and their RTTI.
 priv fn with_player_x86() -> Vec<u8> {
     // call 0x1040; ret
@@ -7699,8 +8006,8 @@ test "code in a 32-bit x86 file that uses one half of a 64-bit result has that h
 }
 
 test "an import in a 32-bit x86 file with 8 bytes in the table that are no 64-bit integer is refused" {
-    // push 1; push 1; push 1; call 0x1060; ret. The first has a size_t, and the other a CY.
-    for i in [("msvcrt.dll", "_callnewh"), ("OLEAUT32.dll", "VarBoolFromCy")] {
+    // push 1; push 1; push 1; call 0x1060; ret. The first returns a time_t, which can have 4 bytes, the second a div_t, and the last takes a CY.
+    for i in [("msvcrt.dll", "time"), ("msvcrt.dll", "div"), ("OLEAUT32.dll", "VarBoolFromCy")] {
         assert ran(import_x86("6a01 6a01 6a01 e855000000 c3", i.0, i.1), ["function", "Max"])
             == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1006 is not supported"
     }
@@ -10714,7 +11021,7 @@ test "a pointer parameter or loaded pointer that a function of a 32-bit x86 file
         // The same where it loads one and only returns it
         ("8b00", "8b442404 8b4004 c3", "a value used as a pointer at rva 0x1010"),
         // 0x1040: mov eax, [esp + 4]; mov ecx, [eax]; test ecx, ecx; jne over the ret; mov eax, [esp + 8]; mov byte ptr [eax], 0; ret
-        ("8b00", "8b442404 8b08 85c9 7501 c3 8b442408 c60000 c3", "a call of a function without a known cdecl integer prototype at rva 0x1008"),
+        ("8b00", "8b442404 8b08 85c9 7501 c3 8b442408 c60000 c3", "a value used as a pointer at rva 0x1010"),
     ]
     for r in refused {
         assert ran(pair_x86("$call ${r.0} c3", r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: ${r.2} is not supported"
@@ -11396,12 +11703,77 @@ test "a call in a 32-bit x86 file of an import of an unknown DLL or without a pr
     }
 }
 
-test "a cdecl function with a pointer or no result in a 32-bit x86 file is not taken for a stdcall one" {
+test "a cdecl function of a DLL of Windows in a 32-bit x86 file is not taken for a stdcall one" {
     // push ebp; mov ebp, esp; push [ebp + 12]; push [ebp + 8]; call [0x10002210]; mov esp, ebp; pop ebp; ret
-    for i in [("ntdll.dll", "_wcsicmp"), ("msvcrt.dll", "_wcsicmp"), ("ucrtbase.dll", "srand"), ("MSVFW32.dll", "MCIWndRegisterClass")] {
+    for i in [("ntdll.dll", "_wcsicmp"), ("MSVFW32.dll", "MCIWndRegisterClass")] {
         assert ran(import_x86("55 8bec ff750c ff7508 ff1510220010 8be5 5d c3", i.0, i.1), ["function", "Max"])
             == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1009 is not supported"
     }
+}
+
+test "calls of the C runtime in a 32-bit x86 file with pointers, a size_t or no result are cdecl, by a jump or through its slot" {
+    // push ebp; mov ebp, esp; push each argument; call 0x1060 or call [0x10002210]; add esp, 4 for each; pop ebp; ret
+    let cases: [(str, str, u64, str, str); 9] = [
+        ("msvcrt.dll", "strlen", 1, "size_t strlen(const char* _Str);", "int Max(int param_1) {\n    int call_1 = (int)strlen((const char*)param_1);\n    return call_1;"),
+        ("vcruntime140.dll", "memset", 3, "void* memset(void* _Dst, int _Val, size_t _Size);", "int Max(int param_1, int param_2, int param_3) {\n    int call_1 = (int)memset((void*)param_1, param_2, (size_t)param_3);\n    return call_1;"),
+        ("ucrtbase.dll", "free", 1, "void free(void* _Block);", "void Max(int param_1) {\n    free((void*)param_1);"),
+        ("api-ms-win-crt-private-l1-1-0.dll", "memmove", 3, "void* memmove(void* _Dst, const void* _Src, size_t _Size);", "int Max(int param_1, int param_2, int param_3) {\n    int call_1 = (int)memmove((void*)param_1, (const void*)param_2, (size_t)param_3);\n    return call_1;"),
+        ("MSVCR120.dll", "malloc", 1, "void* malloc(size_t _Size);", "int Max(int param_1) {\n    int call_1 = (int)malloc((size_t)param_1);\n    return call_1;"),
+        ("msvcrt.dll", "_callnewh", 1, "int _callnewh(size_t _Size);", "int Max(int param_1) {\n    int call_1 = _callnewh((size_t)param_1);\n    return call_1;"),
+        ("msvcrt.dll", "_wcsicmp", 2, "int _wcsicmp(const wchar_t* _String1, const wchar_t* _String2);", "int Max(int param_1, int param_2) {\n    int call_1 = _wcsicmp((const wchar_t*)param_1, (const wchar_t*)param_2);\n    return call_1;"),
+        ("ucrtbase.dll", "srand", 1, "void srand(unsigned int _Seed);", "void Max(int param_1) {\n    srand(param_1);"),
+        ("msvcrt.dll", "_get_osfhandle", 1, "intptr_t _get_osfhandle(int _FileHandle);", "int Max(int param_1) {\n    int call_1 = (int)_get_osfhandle(param_1);\n    return call_1;"),
+    ]
+    for i in cases {
+        let (pushes, call): (str, str) = match i.2 { 1 => ("ff7508", "e855000000"), 2 => ("ff750c ff7508", "e852000000"), _ => ("ff7510 ff750c ff7508", "e84f000000") }
+        for way in [call, "ff1510220010"] {
+            assert import_c_x86("55 8bec $pushes $way 83c40${std.text.fmt_hex_u64(i.2 * 4, 1)} 5d c3", i.0, i.1)? == "${i.3}\n\n${i.4}\n}\n"
+        }
+    }
+}
+
+test "a call of the C runtime in a 32-bit x86 file with a wrong cleanup is refused" {
+    let refused: [(str, str, str); 4] = [
+        // push 1; push 1; push 1; call [0x10002210]; add esp, 8; ret
+        ("6a01 6a01 6a01 ff1510220010 83c408 c3", "memset", "0x100f"),
+        // The same without the add. A stdcall function would have removed them.
+        ("6a01 6a01 6a01 ff1510220010 c3", "memmove", "0x100c"),
+        ("6a01 ff1510220010 c3", "free", "0x1008"),
+        ("6a01 ff1510220010 83c408 c3", "strlen", "0x100b"),
+    ]
+    for r in refused {
+        assert ran(import_x86(r.0, "msvcrt.dll", r.1), ["function", "Max"]) == "no pseudocode for this 32-bit x86 function: a return with an unbalanced stack at rva ${r.2} is not supported"
+    }
+}
+
+test "_CxxThrowException is the stdcall function of the C runtime in a 32-bit x86 file" {
+    // push ebp; mov ebp, esp; push [ebp + 12]; push [ebp + 8]; call 0x1060 or call [0x10002210]; pop ebp; ret
+    for call in ["e852000000", "ff1510220010"] {
+        for dll in ["msvcrt.dll", "VCRUNTIME140.dll"] {
+            assert import_c_x86("55 8bec ff750c ff7508 $call 5d c3", dll, "_CxxThrowException")?
+                == "void __stdcall _CxxThrowException(void* pExceptionObject, void* pThrowInfo);\n\nvoid Max(int param_1, int param_2) {\n    _CxxThrowException((void*)param_1, (void*)param_2);\n}\n"
+        }
+    }
+    // push 1; push 1; call [0x10002210]; add esp, 8; ret
+    assert ran(import_x86("6a01 6a01 ff1510220010 83c408 c3", "msvcrt.dll", "_CxxThrowException"), ["function", "Max"])
+        == "no pseudocode for this 32-bit x86 function: a return with an unbalanced stack at rva 0x100d is not supported"
+}
+
+test "a function of the C runtime that 32-bit x86 code calls in another way than the table has it is refused" {
+    // push 1; call [0x10002210]; add esp, 4; ret. The first ones can take more, and the others get registers, other arguments, or return twice. One is not in the table.
+    for name in ["printf", "sprintf_s", "__security_check_cookie", "__report_gsfailure", "__CxxFrameHandler3", "_setjmp", "NoSuchRoutine"] {
+        assert ran(import_x86("6a01 ff1510220010 83c404 c3", "msvcrt.dll", name), ["function", "Max"])
+            == "no pseudocode for this 32-bit x86 function: a call of a function without a known cdecl integer prototype at rva 0x1002 is not supported"
+    }
+}
+
+test "pointer types of Windows that are no plain names of pointers have 4 bytes in a 32-bit x86 file" {
+    // push ebp; mov ebp, esp; push [ebp + 8]; call [0x10002210]; pop ebp; ret
+    let cases: [(str, str, str); 2] = [
+        ("AcquireSRWLockExclusive", "void __stdcall AcquireSRWLockExclusive(PSRWLOCK SRWLock);", "void Max(int param_1) {\n    AcquireSRWLockExclusive((PSRWLOCK)param_1);"),
+        ("InterlockedFlushSList", "PSLIST_ENTRY __stdcall InterlockedFlushSList(PSLIST_HEADER ListHead);", "int Max(int param_1) {\n    int call_1 = (int)InterlockedFlushSList((PSLIST_HEADER)param_1);\n    return call_1;"),
+    ]
+    for i in cases { assert import_c_x86("55 8bec ff7508 ff1510220010 5d c3", "KERNEL32.dll", i.0)? == "${i.1}\n\n${i.2}\n}\n" }
 }
 
 test "branches on integer comparisons in a 32-bit x86 file are ? : and if" {

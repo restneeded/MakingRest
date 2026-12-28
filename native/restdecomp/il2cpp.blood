@@ -1,0 +1,604 @@
+/// Names of classes, methods and fields in a Unity game that IL2CPP compiled. `makingrest-dump` reads them from the metadata of the game and
+/// writes them to a file, which `crates/makingrest-dump/src/il2cpp/plan.rs` describes. Here they are only looked up in that file.
+///
+/// Methods get their names wherever functions have one. The parameters of the function that is shown get their types, so that what it reads and
+/// writes in their objects has the name of the field. A function that several different methods share keeps its number, as nothing says which
+/// one runs. Only x64 files.
+namespace restdecomp
+
+priv const MANAGED_HEADER: str = "MakingRest-il2cpp 1 "
+/// How many structures inside each other are looked into for a field.
+priv const NESTED_CAP: u64 = 32
+/// How many addresses an ambiguous name is answered with.
+priv const SAME_NAME_CAP: u64 = 8
+/// Metadata of the file itself has every method at the start of a function. In that of another file, many are inside one.
+priv const WRONG_PART: u64 = 8
+
+/// A structure or an enum of the metadata.
+priv struct Layout {
+    name: str
+    size: u64
+    is_enum: bool
+    /// Where the lines of its fields start in the text.
+    at: u64
+}
+
+/// The metadata of one module. Fields and parameters are read from `text` when they are asked for.
+priv struct Managed {
+    text: view [u8]
+    index: ManagedIndex
+    /// What the metadata is of, for messages.
+    engine: str
+}
+
+/// Where things are in the text of the metadata.
+priv struct ManagedIndex {
+    /// By RVA, for functions that one method has for itself.
+    methods: Map<u64, str>
+    /// Where the line of a method starts whose parameters are known, by RVA.
+    typed: Map<u64, u64>
+    globals: Map<u64, str>
+    layouts: Map<u64, Layout>
+    /// Every address with code of a method, also of those that share it.
+    starts: Vec<u64>
+}
+
+/// A parameter as the compiled function gets it.
+priv struct ManagedParam {
+    /// Its type, or nothing when the metadata does not tell it.
+    kind: str
+    /// The number of the structure it points to.
+    layout: Option<u64>
+    /// Whether it comes in a vector register, if it is one of the first four.
+    vector: bool
+}
+
+priv fn line_end(text: [u8], at: u64) -> u64 {
+    let end: u64 = at
+    while end < text.len() && text[end] != '\n' { end += 1 }
+    end
+}
+
+/// The values of the line at `at`, `most` of them at most.
+priv fn cells(text: [u8], at: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = at
+    let i: u64 = at
+    while out.len() < most {
+        if i >= text.len() || text[i] == '\n' || text[i] == '\r' { out.push(std.text.from_utf8_lossy(text[from..i])); break }
+        if text[i] == '\t' { out.push(std.text.from_utf8_lossy(text[from..i])); from = i + 1 }
+        i += 1
+    }
+    out
+}
+
+priv fn hex_number(text: str) -> Option<u64> {
+    let digits: Vec<u8> = std.bytes.of_str(text)
+    if digits.len() == 0 || digits.len() > 15 { return .None }
+    let v: u64 = 0
+    for c in digits {
+        let .Some(d) = std.enc.hex_nibble(c) else { return .None }
+        v = (v << 4) | d.to_u64()
+    }
+    .Some(v)
+}
+
+priv fn decimal(text: str) -> Option<u64> { (try std.num.parse_u64(text)).ok() }
+
+/// `Game::Player::Hit`. A `!` is after the assembly in the names of classes that several have. In the names here it is after a DLL.
+priv fn managed_name(scope: str, name: str) -> str {
+    let parts: Vec<u8> = []
+    for c in std.bytes.of_str(scope) { if c == 0x1F { parts.push(':'); parts.push(':') } else { parts.push(c) } }
+    let whole: str = std.text.from_utf8_lossy(parts)
+    std.text.replace(if whole == "" { name.clone() } else { "$whole::$name" }, "!", "::")
+}
+
+/// Puts the line at `at` into `out`. The next one is at `next`.
+priv fn index_line(mut out: ManagedIndex, text: [u8], at: u64, next: u64) {
+    let letter: u8 = text[at]
+    if letter == 'F' || letter == 'D' || letter == 'V' { return }
+    let c: Vec<str> = cells(text, at, 4)
+    if c.len() < 3 { return }
+    if letter == 'S' || letter == 'E' {
+        let .Some(id) = decimal(c[1]) else { return }
+        if c.len() == 4 { out.layouts.insert(id, Layout { name: c[2].clone(), size: decimal(c[3]) ?? 0, is_enum: letter == 'E', at: next }) }
+        return
+    }
+    let .Some(rva) = hex_number(c[1]) else { return }
+    if letter == 'X' { out.starts.push(rva); return }
+    if c.len() < 4 { return }
+    if letter == 'G' { out.globals.insert(rva, c[3].clone()); return }
+    if letter != 'M' && letter != 'N' { return }
+    out.starts.push(rva)
+    out.methods.insert(rva, managed_name(c[2], c[3]))
+    if letter == 'M' { out.typed.insert(rva, at) }
+}
+
+/// The lines of `text` after the first.
+priv fn index_of(text: [u8]) -> ManagedIndex {
+    let out: ManagedIndex = ManagedIndex { methods: Map.new(), typed: Map.new(), globals: Map.new(), layouts: Map.new(), starts: [] }
+    let at: u64 = line_end(text, 0) + 1
+    while at < text.len() {
+        let next: u64 = line_end(text, at) + 1
+        index_line(mut out, text, at, next)
+        at = next
+    }
+    out.starts.sort()
+    out.starts.dedup()
+    out
+}
+
+/// Whether the first line of `text` is `header` and an id.
+priv fn has_header(text: [u8], header: str) -> bool {
+    let head: str = cells(text, 0, 1)[0].clone()
+    head.starts_with(header) && head.len() == header.len() + 16 && !(hex_number(head[header.len() + 1..].clone()) is .None)
+}
+
+/// Reads the metadata in `text`.
+priv fn managed_of(text: view [u8]) -> Managed fails { BadImage } {
+    if !has_header(text, MANAGED_HEADER) {
+        fail BadImage { reason: "the metadata file is not one that this version of MakingRest wrote for IL2CPP" }
+    }
+    let index: ManagedIndex = index_of(text)
+    Managed { text, index, engine: "IL2CPP" }
+}
+
+/// How far the code between two functions of the exception table was read, from `start`, and whether code had ended there.
+priv struct GapRead { start: u64, at: u64, ended: bool }
+
+/// Whether a function outside of the exception table can start at `rva`: the code before it, from the last function there on, has an instruction that
+/// ends right before `rva` and does not go on to it. Asked in address order, this reads nothing twice.
+priv fn starts_in_gap(image: view Image, mut read: GapRead, rva: u64) -> bool {
+    if !is_code(image.pe, rva) { return false }
+    let .Some(gap) = gap_at(image.bytes, image.pe, rva) else { return false }
+    if read.start != gap.start { read.start = gap.start; read.at = gap.start; read.ended = true }
+    let .Some(from) = offset_of(image.pe, gap.start) else { return false }
+    let size: u64 = gap.end - gap.start
+    let .Some(code) = binfmt.span(image.bytes, from, size) else { return false }
+    while read.at < rva {
+        let at: u64 = read.at - gap.start
+        if at >= code.len() { return false }
+        // Zeros can fill the space between functions too.
+        if read.ended && code[at] == 0 { read.at += 1; continue }
+        let i = decode(code, at, read.at)
+        read.ended = ends_code(i, read.ended)
+        read.at += i.len
+    }
+    read.at == rva && read.ended
+}
+
+/// Puts the names in `m` into those of `image`, and the functions that are not in the exception table where leaves are. An exported name stays.
+/// A method whose address is not the start of a function has no name. If that is so for more than one in `WRONG_PART`, the metadata is of another file.
+priv fn know_managed(mut image: Image, m: view Managed) fails { BadImage } {
+    let wrong: u64 = 0
+    let read: GapRead = GapRead { start: NONE, at: 0, ended: true }
+    let leaves: Vec<u64> = image.names.leaves.clone()
+    for rva in m.index.starts {
+        let leaf: bool = false
+        let good: bool = match function_at(image.bytes, image.pe, rva) {
+            .Some(span) => span.start == rva,
+            .None => { leaf = starts_in_gap(image, mut read, rva); leaf },
+        }
+        if !good { wrong += 1; continue }
+        if leaf { leaves.push(rva) }
+        if image.names.exports.contains(rva) { continue }
+        if m.index.methods.get_cloned(rva) is .Some(name) { image.names.exports.insert(rva, name) }
+    }
+    if wrong * WRONG_PART > m.index.starts.len() {
+        fail BadImage { reason: "the ${m.engine} metadata is not of this file: $wrong of its ${m.index.starts.len()} methods are not at the start of a function here" }
+    }
+    leaves.sort()
+    leaves.dedup()
+    image.names.leaves = move leaves
+    for rva in m.index.globals.keys_view() {
+        if is_code(image.pe, rva) || image.names.exports.contains(rva) { continue }
+        if m.index.globals.get_cloned(rva) is .Some(name) { image.names.exports.insert(rva, name) }
+    }
+}
+
+/// The number of bytes of a value of `kind`, or 0 when that is not known.
+priv fn Managed.size_of(m: view Managed, kind: str) -> u64 {
+    if kind.len() == 0 { return 0 }
+    if kind.starts_with("p") || kind.starts_with("&") { return 8 }
+    if kind.starts_with("v") || kind.starts_with("@") { return 0 }
+    let n: u64 = decimal(kind[1..].clone()) ?? 0
+    if !kind.starts_with("=") { return n }
+    match m.index.layouts.get_view(n) { .Some(l) => l.size, .None => 0 }
+}
+
+/// The last of the fields in the lines from `first` that does not start after `at`: its offset, kind and name.
+priv fn last_field(text: [u8], first: u64, at: u64) -> Option<(u64, str, str)> {
+    let line: u64 = first
+    let last: u64 = NONE
+    while line < text.len() && text[line] == 'F' {
+        if (hex_number(cells(text, line, 2)[1]) ?? NONE) > at { break }
+        last = line
+        line = line_end(text, line) + 1
+    }
+    if last == NONE { return .None }
+    let c: Vec<str> = cells(text, last, 4)
+    if c.len() < 4 { return .None }
+    .Some((hex_number(c[1])?, c[2].clone(), c[3].clone()))
+}
+
+/// The field that starts at `at` in the structure `id` and has at least `size` bytes, and its kind. A part of a structure in it is `position.x`.
+/// A field without a name is what the class derives from, and those in it are fields of the class.
+priv fn Managed.field(m: view Managed, id: u64, at: u64, size: u64, depth: u64) -> Option<(str, str)> {
+    if depth >= NESTED_CAP { return .None }
+    let line: u64 = NONE
+    if m.index.layouts.get_view(id) is .Some(l) { if !l.is_enum { line = l.at } }
+    if line == NONE { return .None }
+    let found: Option<(u64, str, str)> = last_field(m.text, line, at)
+    let .Some((offset, held, called)) = found else { return .None }
+    let kind: str = held.clone()
+    let name: str = called.clone()
+    let inside: u64 = at - offset
+    if kind.starts_with("@") {
+        kind = kind[1..].clone()
+        let each: u64 = m.size_of(kind)
+        if each == 0 { return .None }
+        name = "$name[${inside / each}]"
+        inside = inside % each
+    }
+    let inner: u64 = if kind.starts_with("=") { decimal(kind[1..].clone()) ?? NONE } else { NONE }
+    let deeper: Option<(str, str)> = m.field(inner, inside, size, depth + 1)
+    if deeper is .Some(part) { return .Some((if called == "" { part.0.clone() } else { "$name.${part.0}" }, part.1.clone())) }
+    if called != "" && inside == 0 && size <= m.size_of(kind) { return .Some((name.clone(), kind.clone())) }
+    .None
+}
+
+/// The type that a value of `kind` has in C, and what the metadata calls it if that says more.
+priv fn Managed.type_text(m: view Managed, kind: str) -> (str, str) {
+    if kind.starts_with("p") { return ("u64", "") }
+    let to: str = if kind.starts_with("&") { kind[1..].clone() } else { kind.clone() }
+    let name: str = ""
+    let is_enum: bool = false
+    if to.starts_with("=") {
+        if m.index.layouts.get_view(decimal(to[1..].clone()) ?? NONE) is .Some(l) { name = l.name.clone(); is_enum = l.is_enum }
+    }
+    if kind.starts_with("&") { return ("u64", if name == "" { "" } else { "$name*" }) }
+    if name != "" && !is_enum { return (name, "") }
+    let size: u64 = m.size_of(kind)
+    if !in_register(size) { return ("u8[$size]", name) }
+    (type_name(size.to_u8(), kind.starts_with("f"), kind.starts_with("i") || is_enum), name)
+}
+
+/// Whether x64 code passes and returns a structure of `size` bytes in a register, and not by address.
+priv fn in_register(size: u64) -> bool { size == 1 || size == 2 || size == 4 || size == 8 }
+
+/// How the compiled function gets a parameter of `kind`.
+priv fn Managed.passed(m: view Managed, kind: str) -> ManagedParam {
+    let out: ManagedParam = ManagedParam { kind: "", layout: .None, vector: false }
+    let to: str = kind.clone()
+    if kind.starts_with("&") { to = kind[1..].clone() } else {
+        let size: u64 = m.size_of(kind)
+        if kind.starts_with("f") { out.vector = true; out.kind = if size == 4 { "f32" } else { "f64" }; return out }
+        if kind.starts_with("p") || kind.starts_with("v") { return out }
+        if in_register(size) { out.kind = type_name(size.to_u8(), false, kind.starts_with("i")); return out }
+    }
+    // The address of an object or of a structure.
+    if !to.starts_with("=") { return out }
+    let .Some(id) = decimal(to[1..].clone()) else { return out }
+    let .Some(l) = m.index.layouts.get_view(id) else { return out }
+    if l.is_enum { return out }
+    out.kind = "${l.name}*"
+    out.layout = .Some(id)
+    out
+}
+
+/// The parameters of the method at `rva` in the order of the registers. One that returns a larger structure gets the address for it first.
+priv fn Managed.parameters(m: view Managed, rva: u64) -> Option<Vec<ManagedParam>> {
+    let c: Vec<str> = cells(m.text, m.index.typed.get_cloned(rva)?, 0xFFFF)
+    if c.len() < 5 { return .None }
+    let out: Vec<ManagedParam> = []
+    if c[4].starts_with("=") || c[4].starts_with("?") {
+        let size: u64 = m.size_of(c[4])
+        if size == 0 { return .None }
+        if !in_register(size) { out.push(m.passed("&${c[4]}")) }
+    }
+    let k: u64 = 5
+    while k + 1 < c.len() { out.push(m.passed(c[k])); k += 2 }
+    .Some(out)
+}
+
+/// The number of a parameter from its register or its place on the stack, from 1.
+priv fn managed_slot(w: view Speech, slot: u64) -> Option<u64> {
+    match slot {
+        1 | 16 => .Some(1), 2 | 17 => .Some(2), 8 | 18 => .Some(3), 9 | 19 => .Some(4),
+        _ => {
+            if slot < FIRST_SLOT { return .None }
+            let at: i64 = w.p.l.slots[slot - FIRST_SLOT].at
+            if at < 0x28 || at % 8 != 0 { return .None }
+            .Some(((at - 0x28) / 8 + 5).to_u64())
+        },
+    }
+}
+
+/// Gives the parameters the types in `given`, and returns the structures that they point to, by name. A parameter that the function moves,
+/// or only counts with, keeps its type. Nothing changes when the function reads parameters that the method does not have, or takes them from
+/// other registers: then one of the two was not understood.
+priv fn take_managed(mut w: Speech, given: [ManagedParam]) -> Map<str, u64> {
+    let known: Map<str, u64> = Map.new()
+    let entries: Vec<(u64, u64)> = []
+    for id in 0..w.p.l.ir.vals.len() {
+        let v = w.p.l.ir.vals[id]
+        if !(v.op is .Entry) || !(w.p.how[id] is .Var) { continue }
+        let .Some(k) = managed_slot(w, v.imm.to_u64()) else { continue }
+        if k > given.len() { return known }
+        if v.imm < FIRST_SLOT.to_i64() && given[k - 1].vector != (v.imm >= 16) { return known }
+        entries.push((id, k - 1))
+    }
+    w.given = []
+    for g in given { w.given.push(g.kind.clone()) }
+    // Of those that are not read, only the ones whose type is known say something at the end.
+    while w.given.len() > 0 && w.given[w.given.len() - 1] == "" { let _ = w.given.try_pop() }
+    for (id, k) in entries {
+        let own: u64 = w.p.var_of(id)
+        let .Some(layout) = given[k].layout else { continue }
+        if w.pointers[own] == "" || w.objects[own] { continue }
+        let moves: bool = false
+        for other in 0..w.p.l.ir.vals.len() {
+            if other != id && !(w.p.how[other] is .Gone) && w.p.var_of(other) == own { moves = true }
+        }
+        if moves { continue }
+        w.pointers[own] = given[k].kind.clone()
+        known.insert(w.names[own].clone(), layout)
+    }
+    known
+}
+
+/// A place where the C uses the address of a parameter, or one at a fixed distance from it.
+priv struct Reach {
+    param: str
+    layout: u64
+    /// All that is replaced: from the `*` or the type before it, if there is one.
+    start: u64
+    end: u64
+    at: u64
+    back: bool
+    /// The type that the memory there is used with, or nothing.
+    kind: str
+    /// Whether this is the memory, and not its address.
+    memory: bool
+}
+
+/// How many bytes a value of the type `kind` has, or 0.
+priv fn bytes_in(kind: str) -> u64 {
+    match kind { "f32" | "i32" | "u32" => 4, "f64" | "i64" | "u64" => 8, "i16" | "u16" => 2, "i8" | "u8" => 1, "v128" => 16, "v256" => 32, _ => 0 }
+}
+
+/// The number at `at`, as the C has it, and where it ends.
+priv fn number_at(text: str, at: u64) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    let end: u64 = at
+    while end < b.len() && is_word(b[end]) { end += 1 }
+    let word: str = text[at..end].clone()
+    let v: u64 = if word.starts_with("0x") { hex_number(word[2..].clone())? } else { decimal(word)? }
+    .Some((v, end))
+}
+
+/// Where `text` uses the parameters in `known`. Text in quotes is left out.
+priv fn managed_uses(text: str, known: view Map<str, u64>) -> Vec<Reach> {
+    let b: [u8] = text
+    let out: Vec<Reach> = []
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < b.len() {
+        if quoted && b[i] == '\\' { i += 2; continue }
+        if b[i] == '"' { quoted = !quoted }
+        if quoted || !is_word(b[i]) { i += 1; continue }
+        let start: u64 = i
+        while i < b.len() && is_word(b[i]) { i += 1 }
+        let param: str = text[start..i].clone()
+        let .Some(layout) = known.get_cloned(param) else { continue }
+        let one: Reach = Reach { param, layout, start, end: i, at: 0, back: false, kind: "", memory: false }
+        let far: bool = false
+        // In `*(i32*)param_1 - 1` the number is not for the address.
+        let cast: bool = start >= 2 && b[start - 1] == ')' && b[start - 2] == '*'
+        if !cast && i + 3 < b.len() && b[i] == ' ' && (b[i + 1] == '+' || b[i + 1] == '-') && b[i + 2] == ' ' {
+            if number_at(text, i + 3) is .Some((at, end)) { one.at = at; one.back = b[i + 1] == '-'; one.end = end; far = true }
+        }
+        // `(f32*)(param_1 + 0x14)`, or `(f32*)param_1`.
+        let from: u64 = start
+        let to: u64 = one.end
+        let closed: bool = !far
+        if far && from > 0 && b[from - 1] == '(' && to < b.len() && b[to] == ')' { from -= 1; to += 1; closed = true }
+        if closed && from >= 3 && b[from - 1] == ')' && b[from - 2] == '*' {
+            let open: u64 = from - 2
+            while open > 0 && is_word(b[open - 1]) { open -= 1 }
+            if open > 0 && b[open - 1] == '(' {
+                one.kind = text[open..from - 2].clone()
+                one.start = open - 1
+                one.end = to
+                if one.start > 0 && b[one.start - 1] == '*' { one.start -= 1; one.memory = true }
+            }
+        }
+        // `(u64)param_1 + 8` is a sum of numbers.
+        if far && one.kind == "" && start > 0 && b[start - 1] == ')' { continue }
+        if far || one.kind != "" { i = one.end; out.push(one) }
+    }
+    out
+}
+
+/// `text`, which is the C of the function that `w` is, with the types and fields that the metadata has for its parameters. A use of a field as
+/// another type than it has is `*(u32*)&param_1->health`.
+priv fn with_managed(text: str, mut w: Speech, name: str, m: view Managed, given: [ManagedParam]) -> str {
+    let old: str = w.header(name)
+    let known: Map<str, u64> = take_managed(mut w, given)
+    let .Some(head) = (try text.find("$old {\n")).ok() else { return text.clone() }
+    let body: str = text[head + old.len()..].clone()
+    let uses: Vec<Reach> = managed_uses(body, known)
+    // By structure and place: the field, the type of its uses as long as they agree, and the one that it has.
+    let fields: Map<(u64, u64), (str, str, str, str)> = Map.new()
+    for u in uses {
+        if u.back { continue }
+        let .Some((field, kind)) = m.field(u.layout, u.at, std.num.max(bytes_in(u.kind), 1), 0) else { continue }
+        let (real, note) = m.type_text(kind)
+        let used: str = u.kind.clone()
+        if fields.get_cloned((u.layout, u.at)) is .Some((_, before, _, _)) {
+            if used == "" { used = before.clone() } else if before != "" && before != used { used = real.clone() }
+        }
+        if used != "" && (bytes_in(used) != bytes_in(real) || used.starts_with("f") != real.starts_with("f")) { used = real.clone() }
+        fields.insert((u.layout, u.at), (field, used, real, note))
+    }
+    let out: str = ""
+    let done: u64 = 0
+    for u in uses {
+        out.push(body[done..u.start])
+        done = u.end
+        let whole: Option<(str, str, str, str)> = if u.back { .None } else { fields.get_cloned((u.layout, u.at)) }
+        // The field there can be shorter than what is used.
+        if whole is .Some(_) { if m.field(u.layout, u.at, std.num.max(bytes_in(u.kind), 1), 0) is .None { whole = .None } }
+        let cast: str = if u.kind == "" { "" } else { "${if u.memory { "*" } else { "" }}(${u.kind}*)" }
+        if whole is .Some((field, used, _, _)) {
+            if u.memory && u.kind == used { out.push("${u.param}->$field") } else { out.push("$cast&${u.param}->$field") }
+        } else if u.at == 0 { out.push("$cast${u.param}") }
+        else {
+            let sum: str = "(u8*)${u.param} ${if u.back { "-" } else { "+" }} ${hex(u.at)}"
+            out.push(if cast == "" { sum } else { "$cast($sum)" })
+        }
+    }
+    out.push(body[done..])
+    let order: Vec<(str, u64, str)> = []
+    for key in fields.keys_view() {
+        let .Some((field, used, real, note)) = fields.get_cloned(key) else { continue }
+        let .Some(l) = m.index.layouts.get_view(key.0) else { continue }
+        let kind: str = if used == "" { real } else { used }
+        order.push((l.name.clone(), key.1, "// $kind ${l.name}::$field;${if note == "" { "" } else { " // $note" }}\n"))
+    }
+    order.sort()
+    let list: str = ""
+    for (_, _, line) in order { if !list.contains(line) { list.push(line) } }
+    "${text[..head]}$list${w.header(name)}$out"
+}
+
+/// `analyze` with the metadata.
+priv fn analyze_managed(bytes: [u8], image: view Image, m: view Managed, rva: u64, base: u64) -> Function fails { NoFunction } {
+    let f: Function = analyze(bytes, image.pe, image.names, rva, base)?
+    let .Some(given) = m.parameters(f.entry_rva) else { return f }
+    let span: Span = Span { start: f.entry_rva, end: f.end_rva }
+    let .Some(body) = read_body(bytes, image.pe, span) else { return f }
+    if body.insns.len() == 0 { return f }
+    let src: Source = Source { bytes, pe: image.pe, names: image.names }
+    let w: Speech = spoken(src, body.insns, span, 0)
+    f.pseudo_c = with_managed(f.pseudo_c, mut w, f.name, m, given)
+    f
+}
+
+/// The RVA of `text`, which can also be the name of a method: `Game::Player::Hit`.
+priv fn resolve_managed(text: str, exported: [Export], imported: [ImportDll], m: view Managed) -> u64 fails { BadImage, NoName } {
+    if (try resolve(text, exported, imported)).ok() is .Some(rva) { return rva }
+    let found: Vec<u64> = []
+    for rva in m.index.methods.keys_view() { if m.index.methods.get_view(rva) is .Some(name) { if name == text { found.push(rva) } } }
+    if found.len() == 0 { fail NoName { name: text.clone() } }
+    if found.len() == 1 { return found[0] }
+    found.sort()
+    let all: str = ""
+    for k in 0..std.num.min(found.len(), SAME_NAME_CAP) { all.push("${if k > 0 { ", " } else { "" }}0x${std.text.fmt_hex_u64(found[k], 1)}") }
+    if found.len() > SAME_NAME_CAP { all.push(" and more") }
+    fail BadImage { reason: "${found.len()} methods are called $text: $all" }
+}
+
+/// Puts the names with `want` in them into `out`, in address order, until there are `limit`.
+priv fn managed_matches(names: view Map<u64, str>, kind: str, want: str, limit: u64, mut out: Vec<Match>) {
+    let at: Vec<u64> = []
+    for rva in names.keys_view() { if names.get_cloned(rva) is .Some(name) { if std.text.ascii_lower_str(name).contains(want) { at.push(rva) } } }
+    at.sort()
+    for rva in at { if out.len() < limit { out.push(Match { kind: kind.clone(), rva, text: names.get_cloned(rva) ?? "" }) } }
+}
+
+/// The start of the function that holds `rva`, or `rva` when it is not code.
+priv fn start_of(mut l: Lookup, rva: u64) -> u64 {
+    if l.holding(rva) is .Some((span, _)) { return span.start }
+    rva
+}
+
+/// `read_file` with the metadata of the game in `text`.
+priv fn read_managed(command: str, bytes: [u8], text: [u8], rest: [str], asked: Request) -> str fails { BadImage, NoFunction, NoName, Usage } {
+    let pe = open_image(bytes)?
+    let m: Managed = metadata_of(text, asked)?
+    let exported = exports(bytes, pe)
+    let imported = imports(bytes, pe)
+    let image: Image = Image { bytes, pe, names: names_of(exported, imported) }
+    if command == "functions" {
+        let functions: Vec<FunctionStart> = function_starts_x64(image)
+        know_managed(mut image, m)?
+        let listed: Set<u64> = Set.new()
+        for n in 0..functions.len() {
+            let rva: u64 = functions[n].rva
+            let _ = listed.insert(rva)
+            if image.names.exports.get_cloned(rva) is .Some(name) { functions[n].name = name }
+        }
+        for rva in m.index.starts {
+            if listed.contains(rva) || !is_code(image.pe, rva) { continue }
+            let name: str = image.names.exports.get_cloned(rva) ?? "sub_${std.text.fmt_hex_u64(rva, 1)}"
+            functions.push(FunctionStart { rva, name, source: "metadata" })
+        }
+        functions.sort_by { a, b => a.rva.cmp(b.rva) }
+        return std.json.encode(StartList { functions })
+    }
+    let named: u64 = match command { "xrefs" | "locate" => rest.len(), "function" | "report" | "disasm" => 1, "graph" => 1, _ => 0 }
+    if named > rest.len() { fail Usage {} }
+    let at: Vec<u64> = []
+    for word in rest[..named] { at.push(resolve_managed(word, exported, imported, m)?) }
+    if command == "disasm" {
+        let words: Vec<str> = ["${at[0]}"]
+        for word in rest[1..] { words.push(word.clone()) }
+        return read_file(command, bytes, words, asked)?
+    }
+    // The other commands find them when an address needs them, once for all of the query.
+    if (command == "function" || command == "report") && needs_leaves(image, command, at) { know_leaves(mut image) }
+    let limit: u64 = asked.limit ?? REF_LIMIT
+    let base: u64 = if asked.va { image.pe.header.image_base } else { 0 }
+    match command {
+        "find" => {
+            if rest.len() == 0 { fail Usage {} }
+            know_managed(mut image, m)?
+            let found: Vec<Match> = []
+            let want: str = std.text.ascii_lower_str(rest[0])
+            managed_matches(m.index.methods, "method", want, limit, mut found)
+            managed_matches(m.index.globals, "variable", want, limit, mut found)
+            for one in matches(image, exported, imported, rest[0], limit - found.len()) { found.push(one.clone()) }
+            let targets: Vec<u64> = []
+            for one in found { if targets.len() < FIND_TARGETS { targets.push(one.rva) } }
+            let l: Lookup = lookup_with_some(image)
+            let RefList { refs, more } = l.references(targets, limit * 4)
+            std.json.encode(Findings { matches: found, refs, more })
+        },
+        "xrefs" => {
+            know_managed(mut image, m)?
+            let l: Lookup = lookup_with_some(image)
+            std.json.encode(l.references(at, limit))
+        },
+        "locate" => {
+            know_managed(mut image, m)?
+            let l: Lookup = lookup_with_some(image)
+            let places: Vec<Place> = []
+            for rva in at { places.push(l.locate(rva)) }
+            std.json.encode(PlaceList { places })
+        },
+        "graph" => {
+            if rest.len() < 2 || (rest[1] != "callers" && rest[1] != "callees") { fail Usage {} }
+            know_managed(mut image, m)?
+            let l: Lookup = lookup_with_some(image)
+            let start: u64 = start_of(mut l, at[0])
+            let goal: Option<u64> = .None
+            if rest.len() > 2 { goal = .Some(start_of(mut l, resolve_managed(rest[2], exported, imported, m)?)) }
+            graph_text(mut l, start, rest[1] == "callers", asked, goal)
+        },
+        "function" | "report" => {
+            know_managed(mut image, m)?
+            let functions: Vec<Function> = [analyze_managed(bytes, image, m, at[0], base)?]
+            if command == "function" { return std.json.encode(FunctionList { functions }) }
+            std.json.encode(Report {
+                info: info_of(bytes, image.pe)
+                exports: exported
+                imports: imported
+                strings: strings(bytes, image.pe, asked.min, "", 0xFFFF_FFFF)
+                functions
+            })
+        },
+        // The others say nothing of functions.
+        _ => read_file(command, bytes, rest, asked)?,
+    }
+}

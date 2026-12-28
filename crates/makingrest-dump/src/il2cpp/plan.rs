@@ -77,7 +77,7 @@ pub fn ghidra_plan(model: &EngineModel) -> Option<String> {
 }
 
 /// Tells one content from another (FNV-1a), to see when a project has an older one.
-fn fingerprint(text: &str) -> u64 {
+pub(crate) fn fingerprint(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })

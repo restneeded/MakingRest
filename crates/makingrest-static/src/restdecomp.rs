@@ -11,6 +11,11 @@ use std::time::Duration;
 
 /// How the program starts its message when an address is not code.
 const NO_CODE: &str = "restdecomp: no code at rva";
+/// How it starts when the methods of the metadata are not where this file has functions.
+const OTHER_METADATA: [&str; 2] = [
+    "restdecomp: the IL2CPP metadata is not of this file",
+    "restdecomp: the Unreal metadata is not of this file",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestDecompError {
@@ -27,6 +32,18 @@ impl std::fmt::Display for RestDecompError {
             Self::NoCode => f.write_str("there is no code at that address"),
             Self::Failed(message) => f.write_str(message),
         }
+    }
+}
+
+impl RestDecompError {
+    /// Whether the metadata was refused as that of another file.
+    pub fn is_other_metadata(&self) -> bool {
+        let Self::Failed(message) = self else {
+            return false;
+        };
+        OTHER_METADATA
+            .iter()
+            .any(|start| message.starts_with(start))
     }
 }
 
@@ -172,7 +189,7 @@ pub struct NativeGraph {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NativeMatch {
-    /// `export`, `import`, `vtable` or `string`.
+    /// `export`, `import`, `vtable` or `string`. With IL2CPP metadata also `method` or `variable`.
     pub kind: String,
     pub rva: u64,
     pub text: String,
@@ -203,18 +220,41 @@ pub struct GraphQuery {
 pub struct RestDecomp {
     exe: PathBuf,
     timeout: Duration,
+    /// The option for the names of the file asked about, and where `makingrest-dump` wrote them.
+    metadata: Option<(&'static str, PathBuf)>,
 }
 
 impl RestDecomp {
     pub fn new(exe: PathBuf, timeout: Duration) -> Self {
-        Self { exe, timeout }
+        Self {
+            exe,
+            timeout,
+            metadata: None,
+        }
+    }
+
+    /// The same program, which also gets the IL2CPP metadata at `metadata` with each question. It
+    /// fails when that is not of the file asked about, or when the file is not x64.
+    pub fn with_il2cpp(&self, metadata: PathBuf) -> Self {
+        Self {
+            metadata: Some(("--il2cpp", metadata)),
+            ..self.clone()
+        }
+    }
+
+    /// The same for the metadata of an Unreal game.
+    pub fn with_unreal(&self, metadata: PathBuf) -> Self {
+        Self {
+            metadata: Some(("--unreal", metadata)),
+            ..self.clone()
+        }
     }
 
     pub fn exe(&self) -> &Path {
         &self.exe
     }
 
-    /// Runs `command [options] -- binary [words]` and reads the JSON it prints.
+    /// Runs `command [--il2cpp|--unreal file] [options] -- binary [words]` and reads the JSON it prints.
     fn run<T: DeserializeOwned>(
         &self,
         command: &str,
@@ -224,7 +264,11 @@ impl RestDecomp {
         cancel: &dyn Fn() -> bool,
     ) -> RestDecompResult<T> {
         let mut run = Command::new(&self.exe);
-        run.arg(command).args(options);
+        run.arg(command);
+        if let Some((option, metadata)) = &self.metadata {
+            run.arg(option).arg(plain_path(metadata));
+        }
+        run.args(options);
         // Text to search for can start with a dash.
         run.arg("--").arg(plain_path(binary)).args(words);
         let output = run_captured(&mut run, self.timeout, cancel, "RestDecomp").map_err(|e| {

@@ -659,6 +659,7 @@ priv fn spoken(src: view Source, insns: [Insn], span: Span, depth: u64) -> Speec
 pub fn pseudocode(src: view Source, insns: [Insn], span: Span, name: str) -> str {
     if insns.len() == 0 { return "" }
     let w = spoken(src, insns, span, 0)
+    w.take_schema(span.start)
     let n: u64 = w.p.l.g.blocks.len()
     let t: Tree = Tree {
         w, insns, nodes: [], merge: Vec.filled(n, false), after: Vec.filled(n, NONE), exits: Vec.filled(n, []), kids: Vec.filled(n, []),

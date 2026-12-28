@@ -80,9 +80,9 @@ struct Record {
     const Base *bases;
 #endif
 };
-#define RECORD(type, base)                                                                         \
-    EXPORT Record type##_record;                                                                   \
-    Record type##_record = {                                                                       \
+#define RECORD(record, type, base)                                                                 \
+    EXPORT Record record;                                                                          \
+    Record record = {                                                                              \
         RECORD_START #type, 0, RECORD_SIZE(type) sizeof(type##_fields) / sizeof(Field),             \
         RECORD_REST type##_fields, RECORD_END base};
 #ifdef OTHER_LAYOUT
@@ -149,12 +149,12 @@ static Field C_BasePlayer_fields[] = {FIELD(C_BasePlayer, m_iTeam), FIELD(C_Base
                                       FIELD(C_BasePlayer, m_steamID)};
 static Field C_Weapon_fields[] = {FIELD(C_Weapon, m_iClip), FIELD(C_Weapon, m_flNextAttack)};
 static Field C_Twin_fields[] = {FIELD(C_Twin, m_first), FIELD(C_Twin, m_second)};
-RECORD(C_BaseEntity, 0)
-RECORD(C_BasePlayer, 0)
-RECORD(C_Weapon, 0)
-RECORD(C_Twin, 0)
-EXPORT Record other_record;
-Record other_record = C_Twin_record;
+RECORD(C_BaseEntity_record, C_BaseEntity, 0)
+RECORD(C_BasePlayer_record, C_BasePlayer, 0)
+RECORD(C_Weapon_record, C_Weapon, 0)
+RECORD(C_Twin_record, C_Twin, 0)
+// In the file, and not a copy that is only made at load.
+RECORD(other_record, C_Twin, 0)
 
 int C_BaseEntity::Damage(int amount) {
     if (!m_bAlive) return unlisted;

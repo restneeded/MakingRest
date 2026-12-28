@@ -1,0 +1,333 @@
+/// Tests of how often the lookups in x64 code read all of it, on the images of `functions_x64_tests.blood`.
+namespace restdecomp
+
+/// `hidden_x64` with a text at 0x2740 that only the method at 0x10D0 reads.
+priv fn read_x64(methods: [u32]) -> Vec<u8> {
+    let image: Vec<u8> = hidden_x64(methods)
+    // mov eax, [rip + 0x166a] (0x2740); ret
+    put(mut image, 0x10D0, bytes_of("8b056a160000 c3"))
+    put(mut image, 0x2740, std.bytes.of_str("leafdata"))
+    put(mut image, 0x2748, [0])
+    image
+}
+
+/// The RVA of the function that `l` has at `rva`, or 0.
+priv fn start_at(mut l: Lookup, rva: u64) -> u64 {
+    if l.holding(rva) is .Some((span, _)) { span.start } else { 0 }
+}
+
+/// The functions in `found`, with 0 where one is not known.
+priv fn holders(found: RefList) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in found.refs { out.push(r.function_rva ?? 0) }
+    out
+}
+
+test "references, graphs, finds and places in an x64 image share one scan for its leaf functions" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    let pe = open_image(bytes)?
+    let exported = exports(bytes, pe)
+    let imported = imports(bytes, pe)
+    let image = Image { bytes: bytes.view_of(), pe, names: names_of(exported, imported) }
+    let l: Lookup = lookup_of(image)
+    assert l.leaves.scans == 0
+    for _ in 0..3u64 {
+        // xrefs
+        assert holders(l.references([0x2740], 10)) == [0x10D0]
+        assert l.leaves.scans == 1
+        // graph, both ways
+        assert l.call_graph(0x10D0, false, 2, 10, .None).nodes[0].name == "sub_10d0"
+        assert l.call_graph(0x10D0, true, 2, 10, .None).nodes[0].name == "sub_10d0"
+        // find
+        let targets: Vec<u64> = []
+        for m in matches(image, exported, imported, "leafdata", 10) { targets.push(m.rva) }
+        assert targets == [0x2740]
+        assert holders(l.references(targets, 10)) == [0x10D0]
+        // locate
+        assert l.locate(0x10D6).function_rva == .Some(0x10D0)
+        assert l.leaves.scans == 1
+    }
+}
+
+test "a lookup that stays in the exception table of an x64 image does not read all of the code" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    // The function at 0x1080 calls the one at 0x1000: call 0x1000; ret
+    put(mut bytes, 0x1080, bytes_of("e87bffffff c3"))
+    let pe = open_image(bytes)?
+    let image = Image { bytes: bytes.view_of(), pe, names: names_of(exports(bytes, pe), imports(bytes, pe)) }
+    let l: Lookup = lookup_of(image)
+    assert start_at(mut l, 0x1000) == 0x1000
+    assert holders(l.references([0x1000], 10)).contains(0x1080)
+    assert l.locate(0x1080).bounds == .Some("pdata")
+    // Data, and what is after the image.
+    assert start_at(mut l, 0x2740) == 0
+    assert start_at(mut l, 0x90000) == 0
+    assert l.leaves.scans == 0
+}
+
+test "x64 images do not share what a scan found, also when they are of one size and used in turn" {
+    let with = read_x64([0x10D0, 0x10E0])
+    let without = read_x64([])
+    let pe = open_image(with)?
+    let first = Image { bytes: with.view_of(), pe, names: names_of([], []) }
+    let other = open_image(without)?
+    let second = Image { bytes: without.view_of(), pe: other, names: names_of([], []) }
+    let a: Lookup = lookup_of(first)
+    let b: Lookup = lookup_of(second)
+    for _ in 0..3u64 {
+        assert start_at(mut a, 0x10D0) == 0x10D0
+        // Without the vtable, the function at 0x10C0 goes on past it.
+        assert start_at(mut b, 0x10D0) == 0x10C0
+        assert holders(a.references([0x2740], 10)) == [0x10D0]
+        assert holders(b.references([0x2740], 10)) == [0x10C0]
+    }
+    assert a.leaves.scans == 1
+    // Nothing was found here, and that is kept as well.
+    assert b.leaves.scans == 1
+    // A new lookup starts without anything.
+    let again: Lookup = lookup_of(second)
+    assert again.leaves.scans == 0
+    assert start_at(mut again, 0x10D0) == 0x10C0
+}
+
+test "an x64 lookup finds the same functions as with the leaf functions in the names" {
+    for methods in [[0x10D0u32, 0x10E0], [0x10E0u32, 0x10C0]] {
+        let bytes = read_x64(methods)
+        let pe = open_image(bytes)?
+        let known = open_image(bytes)?
+        let image = Image { bytes: bytes.view_of(), pe, names: names_of(exports(bytes, pe), imports(bytes, pe)) }
+        let full = Image { bytes: bytes.view_of(), pe: known, names: names_of(exports(bytes, known), imports(bytes, known)) }
+        let leaves: Vec<u64> = leaf_starts_x64(full)
+        assert leaves.len() > 0
+        full.names.leaves = move leaves
+        let l: Lookup = lookup_of(image)
+        for rva in 0x1000..0x1200u64 { assert l.holding(rva) == function_holding(full.bytes, full.pe, full.names, rva) }
+        assert l.leaves.scans == 1
+        // Those that are known already are used, without a scan.
+        let given: Lookup = lookup_of(full)
+        for rva in 0x1000..0x1200u64 { assert given.holding(rva) == l.holding(rva) }
+        assert given.leaves.scans == 0
+    }
+}
+
+test "functions that take an x64 image know only the leaf functions in its names" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    let pe = open_image(bytes)?
+    let image = Image { bytes: bytes.view_of(), pe, names: names_of([], []) }
+    assert holders(references(image, [0x2740], 10)) == [0x10C0]
+    assert locate(image, 0x10D0).function_rva == .Some(0x10C0)
+    let leaves: Vec<u64> = leaf_starts_x64(image)
+    image.names.leaves = move leaves
+    assert holders(references(image, [0x2740], 10)) == [0x10D0]
+    assert locate(image, 0x10D0).function_rva == .Some(0x10D0)
+}
+
+test "a graph of an x64 image waits with the scan until its start or goal is not in the exception table" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    // The function at 0x1080 calls the one at 0x1000: call 0x1000; ret
+    put(mut bytes, 0x1080, bytes_of("e87bffffff c3"))
+    let pe = open_image(bytes)?
+    let image = Image { bytes: bytes.view_of(), pe, names: names_of(exports(bytes, pe), imports(bytes, pe)) }
+    let l: Lookup = lookup_of(image)
+    let start: u64 = graph_entry(mut l, 0x1082)?
+    assert start == 0x1080
+    assert l.call_graph(start, false, 1, 10, .None).nodes.len() > 1
+    assert l.leaves.scans == 0
+    // The goal is inside of a leaf function, and what comes after it uses the same scan.
+    let goal: u64 = graph_entry(mut l, 0x10D6)?
+    assert goal == 0x10D0
+    assert l.leaves.scans == 1
+    assert !l.call_graph(start, false, 2, 10, .Some(goal)).found
+    assert l.call_graph(goal, true, 2, 10, .None).nodes[0].rva == 0x10D0
+    assert graph_entry(mut l, 0x10E0)? == 0x10E0
+    // Data is no function.
+    assert graph_entry(mut l, 0x2740)? == 0x2740
+    assert l.leaves.scans == 1
+}
+
+test "the commands for an x64 file answer as one lookup does" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    let pe = open_image(bytes)?
+    let image = Image { bytes: bytes.view_of(), pe, names: names_of(exports(bytes, pe), imports(bytes, pe)) }
+    let l: Lookup = lookup_of(image)
+    let refs: str = std.json.encode(l.references([0x2740], 100))
+    assert refs.contains("\"function\":\"sub_10d0\"")
+    assert ran(bytes, ["xrefs", "0x2740"]) == refs
+    let found: str = ran(bytes, ["find", "leafdata"])
+    assert found.contains("\"function\":\"sub_10d0\"")
+    // Several places in one command, in and out of the exception table.
+    let places: str = ran(bytes, ["locate", "0x1080", "0x10d6", "0x10e0"])
+    for rva in [0x1080u64, 0x10D6, 0x10E0] { assert places.contains(std.json.encode(l.locate(rva))) }
+    assert ran(bytes, ["graph", "0x10d6", "callees"]).contains("\"rva\":4304,\"name\":\"sub_10d0\"")
+    assert l.leaves.scans == 1
+}
+
+test "references to an x64 leaf function need no scan unless code outside of the exception table can have one" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    // The function at 0x1080 calls the leaf function at 0x10D0: call 0x10d0; ret
+    put(mut bytes, 0x1080, bytes_of("e84b000000 c3"))
+    // The one at 0x10E0 has a loop: test ecx, ecx; jne 0x10e0; ret
+    put(mut bytes, 0x10E0, bytes_of("85c9 75fc c3"))
+    let pe = open_image(bytes)?
+    let known = open_image(bytes)?
+    let image = Image { bytes: bytes.view_of(), pe, names: names_of([], []) }
+    let full = Image { bytes: bytes.view_of(), pe: known, names: names_of([], []) }
+    let leaves: Vec<u64> = leaf_starts_x64(full)
+    full.names.leaves = move leaves
+    let l: Lookup = lookup_of(image)
+    assert holders(l.references([0x10D0], 10)).contains(0x1080)
+    assert l.leaves.scans == 0
+    let looped: RefList = l.references([0x10E0], 10)
+    assert holders(looped).contains(0x10E0)
+    assert l.leaves.scans == 1
+    // The same for every address, each asked for as the first of a query.
+    for rva in 0x1000..0x1200u64 {
+        let one: Lookup = lookup_of(image)
+        assert one.references([rva], 100) == references(full, [rva], 100)
+    }
+}
+
+test "a short branch in x64 code outside of the exception table is seen at every distance" {
+    // jo, jg, loopne, jrcxz and jmp
+    for op in [0x70u8, 0x7F, 0xE0, 0xE3, 0xEB] {
+        for distance in [0u8, 1, 6, 0x7F, 0x80, 0xF0, 0xFE, 0xFF] {
+            let bytes = read_x64([0x10D0, 0x10E0])
+            put(mut bytes, 0x10E0, [op, distance])
+            let pe = open_image(bytes)?
+            let to: u64 = 0x10E2 + distance.to_u64() - (if distance >= 0x80 { 256u64 } else { 0u64 })
+            if gap_at(bytes, pe, to) != gap_at(bytes, pe, 0x10E0) { continue }
+            assert may_have_local(bytes, pe, to)
+        }
+    }
+    let bytes = read_x64([0x10D0, 0x10E0])
+    let plain = open_image(bytes)?
+    assert !may_have_local(bytes, plain, 0x10D0)
+    // jmp r9, as a switch can have its cases anywhere.
+    put(mut bytes, 0x10E0, bytes_of("41ffe1"))
+    let pe = open_image(bytes)?
+    assert may_have_local(bytes, pe, 0x10D0)
+}
+
+/// Metadata for `read_x64`. Of its methods one is in the exception table, and nothing else tells that the one at 0x10F0 starts a function. It does not
+/// have the one at 0x10D0, which only its vtable tells of.
+priv const SOME_METHODS: str = "MakingRest-il2cpp 1 c9cb48d7661cb40e
+N|1080|Game|Caller
+N|10f0|Game|Leaf
+G|2740|&=4|Game.Text_TypeInfo|
+"
+
+test "a lookup with metadata finds the same functions as with all leaf functions in the names, with one scan" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    // The function at 0x1080 calls the method at 0x10F0: call 0x10f0; ret
+    put(mut bytes, 0x1080, bytes_of("e86b000000 c3"))
+    let names: Vec<u8> = std.bytes.of_str(metadata(SOME_METHODS))
+    let m: Managed = managed_of(names.view_of())?
+    let some_pe = open_image(bytes)?
+    let some = Image { bytes: bytes.view_of(), pe: some_pe, names: names_of([], []) }
+    know_managed(mut some, m)?
+    let full_pe = open_image(bytes)?
+    let full = Image { bytes: bytes.view_of(), pe: full_pe, names: names_of([], []) }
+    know_leaves(mut full)
+    know_managed(mut full, m)?
+    // The metadata has one that the code does not tell of, and the other way around.
+    assert some.names.leaves == [0x10F0]
+    assert full.names.leaves.contains(0x10D0) && full.names.leaves.contains(0x10F0)
+    let l: Lookup = lookup_with_some(some)
+    for rva in 0x1000..0x1200u64 { assert l.holding(rva) == function_holding(full.bytes, full.pe, full.names, rva) }
+    assert l.leaves.scans == 1
+    assert start_at(mut l, 0x10D6) == 0x10D0 && start_at(mut l, 0x10F1) == 0x10F0
+    assert l.locate(0x10F1).function == .Some("Game::Leaf")
+    // Each address as the first of its query, with and without the need for a scan.
+    let scanned: u64 = 0
+    for rva in 0x1000..0x1200u64 {
+        let one: Lookup = lookup_with_some(some)
+        assert one.references([rva], 100) == references(full, [rva], 100)
+        assert one.locate(rva) == locate(full, rva)
+        for callers in [true, false] { assert one.call_graph(rva, callers, 3, 50, .None) == call_graph(full, rva, callers, 3, 50, .None) }
+        assert one.leaves.scans <= 1
+        scanned += one.leaves.scans
+    }
+    assert scanned > 0 && scanned < 0x200
+}
+
+test "a lookup with metadata does not read all of the code while it stays in the exception table" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    put(mut bytes, 0x1080, bytes_of("e86b000000 c3"))
+    // No branch to 0x10F0, as its function would have to be known then: xor eax, eax; ret
+    put(mut bytes, 0x10C0, bytes_of("31c0 c3 cccc"))
+    let names: Vec<u8> = std.bytes.of_str(metadata(SOME_METHODS))
+    let m: Managed = managed_of(names.view_of())?
+    let image_pe = open_image(bytes)?
+    let image = Image { bytes: bytes.view_of(), pe: image_pe, names: names_of([], []) }
+    know_managed(mut image, m)?
+    let l: Lookup = lookup_with_some(image)
+    // References to a method outside of the table, from a function in it.
+    let calls: RefList = l.references([0x10F0], 10)
+    assert calls.refs.len() == 1 && calls.refs[0].function == .Some("Game::Caller")
+    assert l.locate(0x1082).function == .Some("Game::Caller")
+    let start: u64 = graph_entry(mut l, 0x1082)?
+    assert start == 0x1080
+    assert l.call_graph(start, false, 1, 10, .None).nodes[1].name == "Game::Leaf"
+    // No address of a function at all.
+    assert l.references([], 10).refs.len() == 0
+    assert l.locate(0x2740).function is .None
+    assert l.leaves.scans == 0
+    // What the metadata lacks still needs it, and all that follows shares it.
+    for _ in 0..3u64 {
+        assert holders(l.references([0x2740], 10)) == [0x10D0]
+        assert graph_entry(mut l, 0x10D6)? == 0x10D0
+        assert l.locate(0x10F1).function == .Some("Game::Leaf")
+        assert l.leaves.scans == 1
+    }
+}
+
+test "images with metadata do not share what a scan found" {
+    let with = read_x64([0x10D0, 0x10E0])
+    let without = read_x64([])
+    // The function at 0x10C0 goes on to 0x10E0, unless one is known to start before that: test ecx, ecx; je 0x10e0; ret
+    put(mut with, 0x10C0, bytes_of("85c9 741c c3"))
+    put(mut without, 0x10C0, bytes_of("85c9 741c c3"))
+    let names: Vec<u8> = std.bytes.of_str(metadata(SOME_METHODS))
+    let m: Managed = managed_of(names.view_of())?
+    let first_pe = open_image(with)?
+    let first = Image { bytes: with.view_of(), pe: first_pe, names: names_of([], []) }
+    know_managed(mut first, m)?
+    let second_pe = open_image(without)?
+    let second = Image { bytes: without.view_of(), pe: second_pe, names: names_of([], []) }
+    know_managed(mut second, m)?
+    let a: Lookup = lookup_with_some(first)
+    let b: Lookup = lookup_with_some(second)
+    for _ in 0..3u64 {
+        assert holders(a.references([0x2740], 10)) == [0x10D0]
+        assert holders(b.references([0x2740], 10)) == [0x10C0]
+        assert start_at(mut a, 0x10F0) == 0x10F0 && start_at(mut b, 0x10F0) == 0x10F0
+    }
+    assert a.leaves.scans == 1 && b.leaves.scans == 1
+}
+
+test "the commands with metadata answer as with all leaf functions in the names" {
+    let bytes = read_x64([0x10D0, 0x10E0])
+    put(mut bytes, 0x1080, bytes_of("e86b000000 c3"))
+    let text: str = metadata(SOME_METHODS)
+    let names: Vec<u8> = std.bytes.of_str(metadata(SOME_METHODS))
+    let m: Managed = managed_of(names.view_of())?
+    let full_pe = open_image(bytes)?
+    let full = Image { bytes: bytes.view_of(), pe: full_pe, names: names_of([], []) }
+    know_leaves(mut full)
+    know_managed(mut full, m)?
+    for at in [0x1080u64, 0x10D0, 0x10D6, 0x10F0, 0x10F1, 0x2740] {
+        let word: str = "$at"
+        assert ran_managed(bytes, text, ["xrefs", word.clone()]) == std.json.encode(references(full, [at], REF_LIMIT))
+        assert ran_managed(bytes, text, ["locate", word.clone(), "0x10d6"]) == std.json.encode(PlaceList { places: [locate(full, at), locate(full, 0x10D6)] })
+        let start: u64 = if function_holding(full.bytes, full.pe, full.names, at) is .Some((span, _)) { span.start } else { at }
+        for way in ["callers", "callees"] {
+            let graph: str = std.json.encode(call_graph(full, start, way == "callers", 1, NODE_LIMIT, .Some(0x10D0)))
+            assert ran_managed(bytes, text, ["graph", word.clone(), way.clone(), "0x10d6"]) == graph
+        }
+    }
+    // By name, for a variable, and for a text that only a leaf function reads.
+    assert ran_managed(bytes, text, ["xrefs", "Game::Leaf"]).contains("\"function\":\"Game::Caller\"")
+    for word in ["text_typeinfo", "leafdata"] { assert ran_managed(bytes, text, ["find", word.clone()]).contains("\"function\":\"sub_10d0\"") }
+    assert ran_managed(bytes, text, ["graph", "Game::Caller", "callees", "Game::Nothing"]) == "no Game::Nothing"
+    assert ran_managed(bytes, text, ["find"]) == "usage" && ran_managed(bytes, text, ["graph", "0x1080"]) == "usage"
+}

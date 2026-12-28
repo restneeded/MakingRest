@@ -393,7 +393,8 @@ fn save_il2cpp_metadata(
     }))
 }
 
-/// Keeps the names of an Unreal game's native functions, which its pseudocode then has.
+/// Keeps the names of an Unreal game's native functions and the layouts of its classes, which its
+/// pseudocode then has.
 fn save_unreal_names(
     model: &makingrest_dump::EngineModel,
     binary_id: &str,
@@ -406,7 +407,15 @@ fn save_unreal_names(
         methods.filter_map(|method| Some((method.rva?, class.name.as_str(), method.name.as_str())))
     });
     let cache = makingrest_wbcore::state_dir().join("cache");
-    makingrest_static::unreal::save_unreal_names(&cache, binary_id, functions).map_err(|e| {
+    let metadata = || match makingrest_dump::unreal_metadata::unreal_metadata(model) {
+        Some(text) => {
+            let path = makingrest_static::unreal::unreal_metadata_path(&cache, binary_id);
+            std::fs::write(path, text)
+        }
+        None => Ok(()),
+    };
+    let names = makingrest_static::unreal::save_unreal_names(&cache, binary_id, functions);
+    names.and_then(|()| metadata()).map_err(|e| {
         TypedFailure::new(
             "DumpWriteFailed",
             format!("could not write Unreal function names: {e}"),

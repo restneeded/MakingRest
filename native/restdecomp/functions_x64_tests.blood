@@ -1,0 +1,186 @@
+/// Tests of where functions start in x64 code, on the image that `restdecomp_tests.blood` builds.
+namespace restdecomp
+
+/// `sample` with two methods at 0x10C0 and 0x10E0 that no code calls, `code` at 0x1120, and `methods` in the vtable of `game::Player` at 0x2688.
+priv fn tabled_x64(code: str, methods: [u32]) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    // mov eax, [rcx + 8]; ret
+    put(mut image, 0x10C0, bytes_of("8b4108 c3"))
+    // mov eax, [rcx + 12]; ret
+    put(mut image, 0x10E0, bytes_of("8b410c c3"))
+    put(mut image, 0x1120, bytes_of(code))
+    put_class_x64(mut image, 0x2600, ".?AVPlayer@game@@")
+    for k in 0..methods.len() { put_pointer(mut image, 0x2688 + k * 8, methods[k]) }
+    image
+}
+
+/// The address of `rva` at `at`, or 0 for an `rva` of 0.
+priv fn put_pointer(mut image: Vec<u8>, at: u64, rva: u32) {
+    if rva == 0 { put_words(mut image, at, [0, 0]) } else { put_words(mut image, at, [0x8000_0000 + rva, 1]) }
+}
+
+/// The locator of the class `name` at `at`, its type descriptor at `at + 0x40`, and the pointer to the locator at `at + 0x80`, for a vtable right after it.
+priv fn put_class_x64(mut image: Vec<u8>, at: u32, name: str) {
+    let rva: u64 = at.to_u64()
+    put_words(mut image, rva, [1, 0, 0, at + 0x40, 0, at])
+    put(mut image, rva + 0x50, std.bytes.of_str(name))
+    put_pointer(mut image, rva + 0x80, at)
+}
+
+/// The functions in `image` that are known from `source`.
+priv fn starts_from(image: Vec<u8>, source: str) -> Vec<u64> fails { BadImage } {
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let out: Vec<u64> = []
+    for f in function_starts_x64(whole) {
+        if f.source == source { out.push(f.rva) }
+    }
+    out
+}
+
+test "functions of an x64 file are the exports, those in the exception table, what they call, and methods in a vtable with RTTI" {
+    let image = tabled_x64("c3", [0x10C0, 0x1000, 0x1040, 0x1080, 0x1060, 0x10E0])
+    // The function at 0x1080 calls the one at 0x1060: call 0x1060; ret
+    put(mut image, 0x1080, bytes_of("e8dbffffff c3"))
+    let pe = open_image(image)?
+    let whole = Image { bytes: image.view_of(), pe, names: names_of(exports(image, pe), imports(image, pe)) }
+    let out: Vec<str> = []
+    for f in function_starts_x64(whole) { out.push("${std.text.fmt_hex_u64(f.rva, 1)} ${f.name} ${f.source}") }
+    assert out == ["1000 Open export", "1040 #6 export", "1060 sub_1060 call", "1080 sub_1080 table", "10c0 sub_10c0 vtable", "10e0 sub_10e0 vtable"]
+    // What is found can be read.
+    assert analyzed(image, 0x10C0)?.pseudo_c.contains("return ")
+}
+
+test "a method in an x64 vtable is a function start, also twice in it and for a base at an offset" {
+    assert starts_from(tabled_x64("c3", [0x10C0, 0x10E0]), "vtable")? == [0x10C0, 0x10E0]
+    assert starts_from(tabled_x64("c3", [0x10C0, 0x10C0]), "vtable")? == [0x10C0]
+    let inner = tabled_x64("c3", [0x10C0, 0x10E0])
+    put_words(mut inner, 0x2604, [0x18])
+    assert starts_from(inner, "vtable")? == [0x10C0, 0x10E0]
+    // Linkers put vtables in sections that can be written to as well.
+    let loose = tabled_x64("c3", [0x10C0, 0x10E0])
+    section(mut loose, 1, ".data", 0x2000, 0x800, 0x800, 0xC000_0040)
+    assert starts_from(loose, "vtable")? == [0x10C0, 0x10E0]
+}
+
+test "a pointer to code in an x64 file that is not in a vtable with RTTI is no function start" {
+    // The signature of the locator, its own RVA, the type descriptor it has and the name there are wrong, and then the pointer to it is missing.
+    let cases: [(u64, u32); 5] = [(0x2600, 0), (0x2614, 0x2604), (0x260C, 0x2700), (0x2650, 0x4141_4141), (0x2680, 0)]
+    for (at, word) in cases {
+        let image = tabled_x64("c3", [0x10C0, 0x10E0])
+        put_words(mut image, at, [word])
+        assert starts_from(image, "vtable")?.len() == 0
+    }
+    // Pointers elsewhere in the data and in the code: lea rax, [rip - 0x47] (0x10e0); ret
+    let other = tabled_x64("488d05b9ffffff c3", [0x10C0])
+    put_pointer(mut other, 0x2700, 0x1060)
+    assert starts_from(other, "vtable")? == [0x10C0]
+}
+
+test "an entry of an x64 vtable that is out of range or in the middle of code is no function start" {
+    let cases: [([u32], [u64]); 7] = [
+        // The end of the vtable: a 0, data, and addresses after the code and after the image.
+        ([0x10C0, 0, 0x10E0], [0x10C0]), ([0x10C0, 0x2300, 0x10E0], [0x10C0]), ([0x10C0, 0x1800, 0x10E0], [0x10C0]), ([0x10C0, 0x9000, 0x10E0], [0x10C0]),
+        // The middle of an instruction, and one that others go on to.
+        ([0x10C1, 0x10E0], [0x10E0]), ([0x10C0, 0x1042], [0x10C0]),
+        // In functions in the exception table: the second piece of one, and right after a return.
+        ([0x101C, 0x1094, 0x10E0], [0x10E0]),
+    ]
+    for (methods, want) in cases { assert starts_from(tabled_x64("c3", methods), "vtable")? == want }
+    // Code that cannot be decoded.
+    let broken = tabled_x64("c3", [0x10C0, 0x10E0])
+    put(mut broken, 0x10C0, [0x06, 0xC3, 0xCC, 0xCC])
+    assert starts_from(broken, "vtable")? == [0x10E0]
+}
+
+test "an x64 vtable ends where the code or the data has the address of what comes next" {
+    let cases: [(str, [u64]); 4] = [
+        // lea rax, [rip + 0x1569] (0x2690); ret. Then mov rax, [rip + 0x1569]; ret, and mov rax, 0x180002690; ret
+        ("488d0569150000 c3", [0x10C0]), ("488b0569150000 c3", [0x10C0]), ("48b89026008001000000 c3", [0x10C0]),
+        // The address of the vtable itself: lea rax, [rip + 0x1561] (0x2688); mov [rcx], rax; ret
+        ("488d0561150000 488901 c3", [0x10C0, 0x10E0]),
+    ]
+    for (code, want) in cases { assert starts_from(tabled_x64(code, [0x10C0, 0x10E0]), "vtable")? == want }
+    let next = tabled_x64("c3", [0x10C0, 0x10E0])
+    put_pointer(mut next, 0x2700, 0x2690)
+    assert starts_from(next, "vtable")? == [0x10C0]
+    // Another vtable follows, with the pointer to its RTTI between the two.
+    let pair = tabled_x64("c3", [0x10C0, 0x2620, 0x10E0])
+    put_words(mut pair, 0x2620, [1, 8, 0, 0x2640, 0, 0x2620])
+    assert starts_from(pair, "vtable")? == [0x10C0, 0x10E0]
+}
+
+test "an x64 vtable that an instruction writes to has no function starts" {
+    let cases: [str; 5] = [
+        // mov [rip + 0x1561], rax (0x2688); ret. Then mov [rip + 0x1569], rax (0x2690); ret
+        "48890561150000 c3", "48890569150000 c3",
+        // movups [rip + 0x1559], xmm0 (0x2680); ret, which reaches the first entry. Then mov dword ptr [rip + 0x1566], 0 (0x2694); ret, which is half of one
+        "0f110559150000 c3", "c7056a15000000000000 c3",
+        // Through the image base: mov [rdx + rax*8 + 0x2688], rcx; ret
+        "48898cc288260000 c3",
+    ]
+    for code in cases { assert starts_from(tabled_x64(code, [0x10C0, 0x10E0]), "vtable")?.len() == 0 }
+    // A read is no write: cmp [rip + 0x1561], rax (0x2688); ret
+    assert starts_from(tabled_x64("48390561150000 c3", [0x10C0, 0x10E0]), "vtable")? == [0x10C0, 0x10E0]
+}
+
+test "a method in an x64 file that is not in one vtable only is no function start" {
+    // Another class has it too, and then something without a name does.
+    let shared = tabled_x64("c3", [0x10C0, 0x10E0])
+    put_class_x64(mut shared, 0x2700, ".?AVEnemy@game@@")
+    put_pointer(mut shared, 0x2788, 0x10E0)
+    assert starts_from(shared, "vtable")? == [0x10C0]
+    let loose = tabled_x64("c3", [0x10C0, 0x10E0])
+    put_pointer(mut loose, 0x2700, 0x10E0)
+    assert starts_from(loose, "vtable")? == [0x10C0]
+}
+
+test "functions lists those of an x64 file" {
+    let image = tabled_x64("c3", [0x10C0, 0x10E0])
+    let listed: str = ran(image, ["functions"])
+    assert listed.starts_with("{\"functions\":[{\"rva\":4096,\"name\":\"Open\",\"source\":\"export\"},")
+    assert listed.contains("{\"rva\":4224,\"name\":\"sub_1080\",\"source\":\"table\"}")
+    assert listed.contains("{\"rva\":4288,\"name\":\"sub_10c0\",\"source\":\"vtable\"},{\"rva\":4320,\"name\":\"sub_10e0\",\"source\":\"vtable\"}")
+}
+
+/// `tabled_x64` with a leaf function at 0x10C0 that seems to go on past the methods at 0x10D0 and 0x10E0: its jump to 0x10F0 is a tail call.
+/// The method at 0x10D0 reads the data at 0x2100, and `methods` are in the vtable.
+priv fn hidden_x64(methods: [u32]) -> Vec<u8> {
+    let image: Vec<u8> = tabled_x64("c3", methods)
+    // test ecx, ecx; je 0x10f0; ret
+    put(mut image, 0x10C0, bytes_of("85c9 742c c3"))
+    // mov eax, [rip + 0x102a] (0x2100); ret
+    put(mut image, 0x10D0, bytes_of("8b052a100000 c3"))
+    // xor eax, eax; ret
+    put(mut image, 0x10F0, bytes_of("31c0 c3"))
+    image
+}
+
+test "an x64 method in a vtable is its own function for each command, not a part of the one before it" {
+    let image = hidden_x64([0x10D0, 0x10E0])
+    // At its start and inside.
+    for at in ["0x10d0", "0x10d6"] {
+        assert ran(image, ["locate", at.clone()]).contains("\"function\":\"sub_10d0\",\"function_rva\":4304,\"function_end_rva\":4311,\"bounds\":\"scan\"")
+        assert ran(image, ["function", at.clone()]).contains("\"entry_rva\":4304,\"end_rva\":4311")
+        assert ran(image, ["graph", at.clone(), "callees"]).contains("\"name\":\"sub_10d0\"")
+    }
+    let refs: str = ran(image, ["xrefs", "0x2100"])
+    assert refs.contains("\"from_rva\":4304") && refs.contains("\"function_rva\":4304,\"function\":\"sub_10d0\"")
+    // The function before it ends at its return.
+    let before: str = ran(image, ["locate", "0x10c0"])
+    assert before.contains("\"function_rva\":4288,\"function_end_rva\":4293")
+    // Without the vtable nothing says that a function starts there.
+    let unknown = hidden_x64([])
+    assert ran(unknown, ["locate", "0x10d0"]).contains("\"function_rva\":4288")
+    assert ran(unknown, ["xrefs", "0x2100"]).contains("\"function\":\"sub_10c0\"")
+}
+
+test "a call to the middle of an x64 leaf function does not split it" {
+    let image = tabled_x64("c3", [0x10E0])
+    // The function at 0x1080 calls 0x10c3, which the code at 0x10c0 goes on to: call 0x10c3; ret
+    put(mut image, 0x1080, bytes_of("e83e000000 c3"))
+    // mov eax, [rcx + 8]; add eax, 1; ret
+    put(mut image, 0x10C0, bytes_of("8b4108 83c001 c3"))
+    assert ran(image, ["functions"]).contains("{\"rva\":4291,\"name\":\"sub_10c3\",\"source\":\"call\"}")
+    for at in ["0x10c0", "0x10c3"] { assert ran(image, ["locate", at.clone()]).contains("\"function_rva\":4288,\"function_end_rva\":4295") }
+}

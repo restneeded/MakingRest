@@ -10,7 +10,7 @@ priv const USAGE: str = """
       restdecomp imports FILE                imported functions and their slots
       restdecomp interfaces FILE             Source engine interfaces, their create functions and methods
       restdecomp strings FILE [TEXT]         strings in the data sections, or those with TEXT
-      restdecomp functions FILE              known function starts, of 32-bit x86 files only
+      restdecomp functions FILE              known function starts
       restdecomp function FILE AT            one function: listing, calls and pseudocode
       restdecomp disasm FILE AT LENGTH       instructions, without regard to functions
       restdecomp locate FILE AT...           the function or data each address is in
@@ -23,8 +23,8 @@ priv const USAGE: str = """
     AT is an RVA, in decimal or in hexadecimal after 0x, an exported name, or an imported one.
     It can be anywhere in a function. Output is JSON.
     Of 32-bit x86 files, only exports, imports, strings, functions, function, find, xrefs, locate, disasm and
-    graph with callees read. There only functions that are exported or called directly are known, and
-    a graph has only direct calls. function reads the simplest of them: numbers in registers and on
+    graph with callees read. There only functions that are exported, called directly or in one vtable with
+    RTTI, or behind an adjustor thunk there, are known, and a graph has only direct calls. function reads the simplest of them: numbers in registers and on
     the stack, cdecl integer parameters, branches and simple loops on them and direct cdecl calls
     on integers, pointers, double and float, and stdcall and simple thiscall and fastcall ones.
 
@@ -32,6 +32,8 @@ priv const USAGE: str = """
       --depth N     levels of a graph, 1 when not given
       --min N       shortest string, 5 when not given
       --va          write branch targets in a listing as addresses, not RVAs
+      --il2cpp TSV  names from the IL2CPP metadata that makingrest-dump wrote for FILE, x64 only
+      --unreal TSV  the same for the metadata of an Unreal game
       --            what follows is not an option
     """
 
@@ -137,10 +139,14 @@ priv struct Request {
     depth: u64
     min: u64
     va: bool
+    /// The file with the names of an IL2CPP or Unreal game, if there is one.
+    metadata: Option<str>
+    /// Whether that is of an Unreal game.
+    unreal: bool
 }
 
 priv fn parse_args(args: [str]) -> Request fails { Usage } {
-    let out: Request = Request { words: [], limit: .None, depth: 1, min: MIN_STRING, va: false }
+    let out: Request = Request { words: [], limit: .None, depth: 1, min: MIN_STRING, va: false, metadata: .None, unreal: false }
     let i: u64 = 0
     let plain: bool = false
     while i < args.len() {
@@ -150,6 +156,7 @@ priv fn parse_args(args: [str]) -> Request fails { Usage } {
         if word == "--" { plain = true; continue }
         if word == "--va" { out.va = true; continue }
         if i >= args.len() { fail Usage {} }
+        if word == "--il2cpp" || word == "--unreal" { out.metadata = .Some(args[i].clone()); out.unreal = word == "--unreal"; i += 1; continue }
         let .Some(n) = (try std.num.parse_u64(args[i])).ok() else { fail Usage {} }
         i += 1
         match word { "--limit" => out.limit = .Some(n), "--depth" => out.depth = n, "--min" => out.min = std.num.max(n, 1), _ => fail Usage {} }
@@ -208,9 +215,8 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
         _ => {},
     }
     if command == "functions" {
-        if !is_x86(pe) { fail BadImage { reason: "an x64 image, and functions lists only those of 32-bit x86 ones" } }
-        let names: Names = names_of(exports(bytes, pe), imports(bytes, pe))
-        return std.json.encode(StartList { functions: function_starts(Image { bytes, pe, names }) })
+        let whole: Image = Image { bytes, pe, names: names_of(exports(bytes, pe), imports(bytes, pe)) }
+        return std.json.encode(StartList { functions: if is_x86(whole.pe) { function_starts(whole) } else { function_starts_x64(whole) } })
     }
     if rest.len() == 0 { fail Usage {} }
     let exported = exports(bytes, pe)
@@ -222,30 +228,35 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
         let matches: Vec<Match> = matches(image, exported, imported, rest[0], limit)
         let targets: Vec<u64> = []
         for m in matches { if targets.len() < FIND_TARGETS { targets.push(m.rva) } }
-        let RefList { refs, more } = references(image, targets, limit * 4)
+        let l: Lookup = lookup_of(image)
+        let RefList { refs, more } = l.references(targets, limit * 4)
         return std.json.encode(Findings { matches, refs, more })
     }
     let at: Vec<u64> = []
     let numbers: u64 = match command { "xrefs" | "locate" => rest.len(), _ => 1 }
     for text in rest[..numbers] { at.push(resolve(text, exported, imported)?) }
+    if command == "function" || command == "report" { know_console(mut image); know_held(mut image) }
+    if (command == "function" || command == "report") && !is_x86(image.pe) && needs_leaves(image, command, at) { know_leaves(mut image) }
+    // The other commands find them when an address needs them, once for all of the query.
+    let l: Lookup = lookup_of(image)
     match command {
-        "xrefs" => std.json.encode(references(image, at, limit)),
+        "xrefs" => std.json.encode(l.references(at, limit)),
         "locate" => {
             let places: Vec<Place> = []
             if is_x86(image.pe) {
                 let starts: Vec<FunctionStart> = function_starts(image)
                 for rva in at { places.push(locate_x86(image, starts, rva)) }
             } else {
-                for rva in at { places.push(locate(image, rva)) }
+                for rva in at { places.push(l.locate(rva)) }
             }
             std.json.encode(PlaceList { places })
         },
         "graph" => {
             if rest.len() < 2 || (rest[1] != "callers" && rest[1] != "callees") { fail Usage {} }
-            let start: u64 = graph_entry(image, at[0])?
+            let start: u64 = graph_entry(mut l, at[0])?
             let goal: Option<u64> = .None
-            if rest.len() > 2 { goal = .Some(graph_entry(image, resolve(rest[2], exported, imported)?)?) }
-            std.json.encode(call_graph(image, start, rest[1] == "callers", asked.depth, asked.limit ?? NODE_LIMIT, goal))
+            if rest.len() > 2 { goal = .Some(graph_entry(mut l, resolve(rest[2], exported, imported)?)?) }
+            graph_text(mut l, start, rest[1] == "callers", asked, goal)
         },
         "function" | "report" => {
             let functions: Vec<Function> = []
@@ -263,21 +274,43 @@ priv fn read_file(command: str, bytes: [u8], rest: [str], asked: Request) -> str
     }
 }
 
+/// Finds the functions of an x64 image that are not in the exception table. This reads all of its code.
+priv fn know_leaves(mut image: Image) {
+    let leaves: Vec<u64> = leaf_starts_x64(image)
+    image.names.leaves = move leaves
+}
+
+/// Whether those can change what `command` says of the places in `at`. They cannot for a function in the table, unless other functions are
+/// named with it, or it is a method that takes types from the one that it overrides.
+priv fn needs_leaves(image: view Image, command: str, at: [u64]) -> bool {
+    if command == "xrefs" || command == "graph" { return true }
+    for rva in at {
+        match function_at(image.bytes, image.pe, rva) {
+            .Some(span) => if command != "locate" && overridden(image.bytes, image.pe, span.start) is .Some(_) { return true },
+            .None => if is_code(image.pe, rva) { return true },
+        }
+    }
+    false
+}
+
+/// What `graph` prints for the calls around `start`. Commands with and without metadata share it, as a
+/// second caller of `Lookup.call_graph` made the compiler's code for 32-bit x86 files slower.
+priv fn graph_text(mut l: Lookup, start: u64, callers: bool, asked: Request, goal: Option<u64>) -> str {
+    std.json.encode(l.call_graph(start, callers, asked.depth, asked.limit ?? NODE_LIMIT, goal))
+}
+
 /// Where a graph starts or ends for `rva`. In 32-bit x86 code it has to be in a known function, as a
 /// graph without calls would say that it makes none.
-priv fn graph_entry(image: view Image, rva: u64) -> u64 fails { BadImage } {
-    if !is_x86(image.pe) { return entry_of(image, rva) }
-    let starts: Vec<FunctionStart> = function_starts(image)
-    let .Some(entry) = entry_x86(image, starts, rva) else {
+priv fn graph_entry(mut l: Lookup, rva: u64) -> u64 fails { BadImage } {
+    if !is_x86(l.image.pe) {
+        if l.holding(rva) is .Some((span, _)) { return span.start }
+        return rva
+    }
+    let starts: Vec<FunctionStart> = function_starts(l.image)
+    let .Some(entry) = entry_x86(l.image, starts, rva) else {
         fail BadImage { reason: "no known function at rva 0x${std.text.fmt_hex_u64(rva, 1)}" }
     }
     entry
-}
-
-/// The start of the function that holds `rva`, or `rva` when it is not code.
-priv fn entry_of(image: view Image, rva: u64) -> u64 {
-    if function_holding(image.bytes, image.pe, image.names, rva) is .Some((span, _)) { return span.start }
-    rva
 }
 
 /// The x64 modules under `root`. Files that are not x64 images are listed with the reason.
@@ -336,6 +369,11 @@ priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { BadImage, NoFunctio
     if asked.words[0] == "modules" { return std.json.encode(modules(asked.words[1])?) }
     let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(asked.words[1]))?
     defer close(move map)
+    if asked.metadata is .Some(path) {
+        let names: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer close(move names)
+        return read_managed(asked.words[0], map.view_of(), names.view_of(), asked.words[2..], asked)?
+    }
     read_file(asked.words[0], map.view_of(), asked.words[2..], asked)?
 }
 

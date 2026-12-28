@@ -1,0 +1,238 @@
+/// Tests of the names of fields from the schema of Source 2, on the image that `restdecomp_tests.blood` builds with classes and records of the shapes
+/// that `crates/makingrest-re/tests/fixtures/source2.cpp` has.
+namespace restdecomp
+
+/// The layout in Counter-Strike 2, and another one.
+priv fn cs2_layout() -> SchemaLayout { SchemaLayout { fields: 0x28, stride: 0x20, offset: 0x10, count: 0x1C, size: 0x18 } }
+priv fn other_layout() -> SchemaLayout { SchemaLayout { fields: 0x20, stride: 0x28, offset: 8, count: 0x18, size: 0x10 } }
+
+/// Writes texts and lists one after the other from `next` on.
+priv struct SchemaWriter {
+    image: Vec<u8>
+    next: u64
+    layout: SchemaLayout
+}
+
+/// Puts `text` at the next place, and gives that.
+priv fn SchemaWriter.text(mut s: SchemaWriter, text: str) -> u32 {
+    let at: u64 = s.next
+    put(mut s.image, at, std.bytes.of_str(text))
+    s.next += (text.len() / 8 + 1) * 8
+    at.to_u32()
+}
+
+/// Puts a record of a class of `size` bytes with `fields`, and gives its address.
+priv fn SchemaWriter.record(mut s: SchemaWriter, class: str, size: u32, fields: [(str, u32)]) -> u64 {
+    let named: u32 = s.text(class)
+    let names: Vec<u32> = []
+    for f in fields { names.push(s.text(f.0)) }
+    let list: u64 = s.next
+    for k in 0..fields.len() {
+        put_pointer(mut s.image, list + k * s.layout.stride, names[k])
+        put_words(mut s.image, list + k * s.layout.stride + s.layout.offset, [fields[k].1])
+    }
+    // An empty one ends the list.
+    let at: u64 = list + (fields.len() + 1) * s.layout.stride
+    put_pointer(mut s.image, at, named)
+    put_words(mut s.image, at + s.layout.size, [size])
+    put_words(mut s.image, at + s.layout.count, [fields.len().to_u32()])
+    put_pointer(mut s.image, at + s.layout.fields, list.to_u32())
+    s.next = at + 0x60
+    at
+}
+
+/// The methods, which are in the vtables from the second entry on.
+priv const M_BASE: u64 = 0x1180
+priv const M_SHARED: u64 = 0x11C0
+priv const M_PLAYER: u64 = 0x1200
+priv const M_WEAPON: u64 = 0x1240
+priv const M_TWIN: u64 = 0x1280
+priv const M_HIDDEN: u64 = 0x12C0
+priv const M_FOLDED: u64 = 0x1300
+
+/// A module with six classes. `C_Player` derives from `C_Base`, `C_Twin` has two records and `C_Hidden` none.
+priv fn schema_module(layout: SchemaLayout) -> Vec<u8> {
+    let image: Vec<u8> = sample()
+    while image.len() < 0x3000 { image.push(0u8) }
+    section(mut image, 2, ".data", 0x3000, 0x1000, 0x2000, 0xC000_0040)
+    image.put_u32_le(0x98 + 56, 0x5000)
+    // The table of functions was there.
+    let clear: Vec<u8> = Vec.filled(0x200, 0u8)
+    put(mut image, 0x3000, clear)
+    image.put_u32_le(0x98 + 112 + 3 * 8, 0)
+    image.put_u32_le(0x98 + 112 + 3 * 8 + 4, 0)
+    // And the functions, with some that do nothing where exports and first entries of vtables are.
+    let traps: Vec<u8> = Vec.filled(0x400, 0xCCu8)
+    put(mut image, 0x1000, traps)
+    for at in [0x1000u64, 0x1040] { put(mut image, at, [0xC3]) }
+    put_derived(mut image, 0x3000, ".?AVC_Base@@", [(0x3000, 0, 0)])
+    put_derived(mut image, 0x3200, ".?AVC_Player@@", [(0x3200, 1, 0), (0x3000, 0, 0)])
+    put_derived(mut image, 0x3400, ".?AVC_Weapon@@", [(0x3400, 0, 0)])
+    put_derived(mut image, 0x3600, ".?AVC_Twin@@", [(0x3600, 0, 0)])
+    put_derived(mut image, 0x3800, ".?AVC_Hidden@@", [(0x3800, 0, 0)])
+    put_derived(mut image, 0x3A00, ".?AVC_Door@@", [(0x3A00, 0, 0)])
+    let tables: [(u64, [u64; 3]); 6] = [
+        (0x30F0, [M_BASE, M_SHARED, 0]), (0x32F0, [M_PLAYER, M_SHARED, 0]), (0x34F0, [M_WEAPON, M_FOLDED, 0]),
+        (0x36F0, [M_TWIN, M_FOLDED, 0]), (0x38F0, [M_HIDDEN, 0, 0]), (0x3AF0, [0, 0, 0]),
+    ]
+    for (at, methods) in tables { for k in 0..3u64 { put_pointer(mut image, at + k * 8, methods[k].to_u32()) } }
+    let codes: [(u64, str); 7] = [
+        // mov eax, [rcx + 0xc]; ret
+        (M_BASE, "8b410c c3"),
+        // mov eax, [rcx + 8]; ret
+        (M_SHARED, "8b4108 c3"),
+        // mov eax, [rcx + 8]; add eax, [rcx + 0x18]; ret
+        (M_PLAYER, "8b4108 034118 c3"),
+        // mov [rcx + 8], edx; mov eax, [rcx + 0x10]; ret
+        (M_WEAPON, "895108 8b4110 c3"),
+        // mov eax, [rcx + 8]; add eax, edx; ret, and the same with sub and xor
+        (M_TWIN, "8b4108 01d0 c3"),
+        (M_HIDDEN, "8b4108 29d0 c3"),
+        (M_FOLDED, "8b4108 31d0 c3"),
+    ]
+    for (at, code) in codes { put_code(mut image, at, code) }
+    let s: SchemaWriter = SchemaWriter { image, next: 0x4000, layout }
+    let _ = s.text("Source2Client002")
+    let _ = s.record("C_Base", 0x18, [("m_iHealth", 8), ("m_iMaxHealth", 0xC), ("m_vecOrigin", 0x10)])
+    let _ = s.record("C_Player", 0x28, [("m_iTeam", 0x18), ("m_iAmmo", 0x1C), ("m_steamID", 0x20)])
+    let _ = s.record("C_Weapon", 0x18, [("m_iClip", 8), ("m_flNextAttack", 0xC)])
+    let _ = s.record("C_Door", 0x20, [("m_bOpen", 8), ("m_flSpeed", 0xC)])
+    let _ = s.record("C_Twin", 0x18, [("m_first", 8), ("m_second", 0xC)])
+    let _ = s.record("C_Twin", 0x18, [("m_other", 8), ("m_more", 0xC)])
+    s.image
+}
+
+priv fn schema_c(image: [u8], rva: u64) -> str fails { BadImage, NoFunction } { analyzed(image, rva)?.pseudo_c }
+
+/// The layout that `image` shows.
+priv fn layout_in(image: Vec<u8>) -> Option<SchemaLayout> fails { BadImage } {
+    let pe = open_image(image)?
+    let classes: Map<str, SchemaClass> = schema_classes(image, pe)
+    let records: Vec<(str, u64)> = schema_records(image, pe, classes)
+    schema_layout(image, pe, records)
+}
+
+/// Writes `to` over every `from` in `image`, which is as long.
+priv fn replaced(mut image: Vec<u8>, from: str, to: str) {
+    let (old, new): ([u8], [u8]) = (std.bytes.of_str(from), std.bytes.of_str(to))
+    for k in 0..image.len() - old.len() {
+        if image[k..k + old.len()] == old { for n in 0..new.len() { image[k + n] = new[n] } }
+    }
+}
+
+test "fields have the names of the schema in either layout" {
+    for layout in [cs2_layout(), other_layout()] {
+        let image: Vec<u8> = schema_module(layout)
+        assert layout_in(image.clone())? == .Some(layout)
+        let base: str = schema_c(image, M_BASE)?
+        assert base.contains("C_Base* param_1") && base.contains("param_1->m_iMaxHealth") && base.contains("C_Base::m_iMaxHealth; // 0xc")
+        // The first is one of its base class.
+        let player: str = schema_c(image, M_PLAYER)?
+        assert player.contains("C_Player* param_1") && player.contains("param_1->m_iHealth") && player.contains("param_1->m_iTeam")
+    }
+}
+
+test "a field that the schema does not have keeps its offset" {
+    // It is behind the start of the last one, which goes on up to the end of the object.
+    let c: str = schema_c(schema_module(cs2_layout()), M_WEAPON)?
+    assert c.contains("param_1->m_iClip = ") && c.contains("param_1->field_10") && c.contains("C_Weapon::field_10;\n")
+    assert !c.contains("m_flNextAttack")
+}
+
+test "a value that goes on into the next field has no name" {
+    let image: Vec<u8> = schema_module(cs2_layout())
+    // mov rax, [rcx + 8]; ret
+    put_code(mut image, M_BASE, "488b4108 c3")
+    let c: str = schema_c(image, M_BASE)?
+    assert c.contains("param_1->field_8") && !c.contains("m_iHealth")
+}
+
+test "a method that a derived class inherits is one of the base class, and one that others share is of none" {
+    let image: Vec<u8> = schema_module(cs2_layout())
+    let shared: str = schema_c(image, M_SHARED)?
+    assert shared.contains("C_Base* param_1") && shared.contains("param_1->m_iHealth")
+    let folded: str = schema_c(image, M_FOLDED)?
+    assert !folded.contains("->") && !folded.contains("C_Weapon") && !folded.contains("C_Twin")
+    // The address is also somewhere in the data where no vtable is.
+    put_pointer(mut image, 0x3F00, M_SHARED.to_u32())
+    assert !schema_c(image, M_SHARED)?.contains("->")
+}
+
+test "a class with two records or none stays as it was" {
+    let image: Vec<u8> = schema_module(cs2_layout())
+    for rva in [M_TWIN, M_HIDDEN] { assert !schema_c(image, rva)?.contains("->") }
+}
+
+test "a constructor or destructor gets no class from the schema" {
+    let image: Vec<u8> = schema_module(cs2_layout())
+    // lea rax, [the vtable of C_Weapon]; mov [rcx], rax; mov eax, [rcx + 8]; ret
+    put_code(mut image, M_BASE, "488d05 @34e8 488901 8b4108 c3")
+    assert !schema_c(image, M_BASE)?.contains("C_Base*")
+}
+
+test "no layout is taken from fewer than three classes" {
+    let image: Vec<u8> = schema_module(cs2_layout())
+    // The names of the records are not those of the classes any more. RTTI has a dot and more before its names.
+    for name in ["C_Weapon", "C_Door", "C_Twin"] {
+        for at in 0x4000..0x5000 - name.len() {
+            if image[raw(at)..raw(at) + name.len()] == std.bytes.of_str(name) { image[raw(at)] = 'X' }
+        }
+    }
+    assert layout_in(image.clone())? is .None
+    assert !schema_c(image, M_BASE)?.contains("->")
+}
+
+test "no layout is taken when two fit as many classes" {
+    let image: Vec<u8> = schema_module(cs2_layout())
+    // A second number for the count in every record: the word after the pointer to the fields.
+    let pe = open_image(image)?
+    let classes: Map<str, SchemaClass> = schema_classes(image, pe)
+    let records: Vec<(str, u64)> = schema_records(image, pe, classes)
+    for (_, at) in records { put_words(mut image, at + 0x38, [2]) }
+    assert layout_in(image.clone())? is .None
+    assert !schema_c(image, M_BASE)?.contains("->")
+}
+
+test "damaged records give no names" {
+    let whole: Vec<u8> = schema_module(cs2_layout())
+    let pe = open_image(whole)?
+    let classes: Map<str, SchemaClass> = schema_classes(whole, pe)
+    let records: Vec<(str, u64)> = schema_records(whole, pe, classes)
+    for (name, at) in records {
+        if name != "C_Base" { continue }
+        // Too many fields, none, a list outside of the module, and an object that ends before its fields.
+        let cases: [(u64, u32); 4] = [(0x1C, 9), (0x1C, 0), (0x28, 0x7000_0000), (0x18, 0xC)]
+        for (word, value) in cases {
+            let image: Vec<u8> = whole.clone()
+            put_words(mut image, at + word, [value])
+            assert !schema_c(image, M_BASE)?.contains("->")
+        }
+    }
+}
+
+test "only a module of Source 2 is asked for a schema" {
+    for name in ["VEngineClient015", "Source2Client_02", "Source_Client002"] {
+        let image: Vec<u8> = schema_module(cs2_layout())
+        replaced(mut image, "Source2Client002", name)
+        assert !has_source_2(image, open_image(image)?)
+        assert !schema_c(image, M_BASE)?.contains("->")
+    }
+    for name in ["Source2Client002", "SchemaSystem_001"] {
+        let image: Vec<u8> = schema_module(cs2_layout())
+        replaced(mut image, "Source2Client002", name)
+        assert has_source_2(image, open_image(image)?)
+        assert schema_c(image, M_BASE)?.contains("param_1->m_iMaxHealth")
+    }
+}
+
+test "names at one place and names that come twice are left out" {
+    let all: Vec<SchemaMember> = [
+        SchemaMember { at: 0x10, end: 0x40, name: "m_b" }, SchemaMember { at: 8, end: 0x40, name: "m_a" }, SchemaMember { at: 0x10, end: 0x40, name: "m_c" },
+        SchemaMember { at: 0x18, end: 0x40, name: "m_twice" }, SchemaMember { at: 0x20, end: 0x40, name: "m_twice" }, SchemaMember { at: 0x28, end: 0x40, name: "m_last" },
+    ]
+    settle_members(mut all)
+    let names: Vec<str> = []
+    for m in all { names.push(m.name.clone()) }
+    assert names == ["m_a", "", "", "", "", "m_last"]
+    assert all[0].end == 0x10 && all[5].end == 0x40
+}

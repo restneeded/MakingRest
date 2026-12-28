@@ -174,23 +174,68 @@ pub fn exports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<Export> {
     out
 }
 
-/// The names in one thunk table, paired with the slots of the address table beside it. Names are at
-/// RVAs, or at addresses when `base` is that of the image. Entries of a PE32 image have 4 bytes.
-priv fn thunks(bytes: [u8], pe: view binfmt.PeFile, lookup: u64, slots: u64, base: u64, mut budget: u64) -> Vec<ImportSlot> {
+/// Where what is imported from one DLL is listed.
+@derive(Copy)
+priv struct ImportTable {
+    /// The RVA of the DLL's name.
+    dll: u64
+    /// The RVA of the names, or numbers, of the functions.
+    lookup: u64
+    /// The RVA of the slots their addresses are loaded into, in the same order.
+    slots: u64
+    /// What to take off the entries of `lookup` to have RVAs.
+    base: u64
+    delayed: bool
+}
+
+/// The table of each imported DLL, then those of the delay-loaded ones.
+priv fn import_tables(bytes: [u8], pe: view binfmt.PeFile) -> Vec<ImportTable> {
+    let out: Vec<ImportTable> = []
+    if directory(bytes, pe, binfmt.PE_DIR_IMPORT) is .Some(dir) {
+        for i in 0..DLL_CAP {
+            let at: u64 = dir.start + i * 20
+            let dll: u64 = u32_at(bytes, pe, at + 12) ?? 0
+            let slots: u64 = u32_at(bytes, pe, at + 16) ?? 0
+            if dll == 0 || slots == 0 { break }
+            let lookup: u64 = u32_at(bytes, pe, at) ?? 0
+            out.push(ImportTable { dll, lookup: if lookup != 0 { lookup } else { slots }, slots, base: 0, delayed: false })
+        }
+    }
+    if directory(bytes, pe, DIR_DELAY_IMPORT) is .Some(dir) {
+        for i in 0..DLL_CAP {
+            let at: u64 = dir.start + i * 32
+            // Before Visual C++ 7 these fields were addresses, not RVAs. No x64 linker writes that.
+            let old: bool = ((u32_at(bytes, pe, at) ?? 0) & 1) == 0
+            if old && !is_x86(pe) { break }
+            let base: u64 = if old { pe.header.image_base } else { 0 }
+            let dll: u64 = less(u32_at(bytes, pe, at + 4) ?? 0, base)
+            let slots: u64 = less(u32_at(bytes, pe, at + 12) ?? 0, base)
+            let lookup: u64 = less(u32_at(bytes, pe, at + 16) ?? 0, base)
+            if dll == 0 || slots == 0 || lookup == 0 { break }
+            out.push(ImportTable { dll, lookup, slots, base, delayed: true })
+        }
+    }
+    out
+}
+
+/// The name in an entry of a lookup table, or `#` and the number of a function that is imported by that. Names are at RVAs, or at
+/// addresses when `base` is that of the image.
+priv fn import_name(bytes: [u8], pe: view binfmt.PeFile, entry: u64, base: u64) -> Option<str> {
+    if (entry >> (if is_x86(pe) { 31 } else { 63 })) != 0 { return .Some("#${entry & 0xFFFF}") }
+    name_at(bytes, pe, less(entry & 0x7FFF_FFFF, base) + 2)
+}
+
+/// The functions in one table. Entries of a PE32 image have 4 bytes.
+priv fn thunks(bytes: [u8], pe: view binfmt.PeFile, table: ImportTable, mut budget: u64) -> Vec<ImportSlot> {
     let out: Vec<ImportSlot> = []
     let x86: bool = is_x86(pe)
     let width: u64 = if x86 { 4 } else { 8 }
     let i: u64 = 0
     while budget > 0 {
-        let at: u64 = lookup + i * width
+        let at: u64 = table.lookup + i * width
         let entry: u64 = (if x86 { u32_at(bytes, pe, at) } else { u64_at(bytes, pe, at) }) ?? 0
         if entry == 0 { break }
-        let name: str = if (entry >> (width * 8 - 1)) != 0 {
-            "#${entry & 0xFFFF}"
-        } else {
-            name_at(bytes, pe, less(entry & 0x7FFF_FFFF, base) + 2) ?? "?"
-        }
-        out.push(ImportSlot { name, slot_rva: slots + i * width })
+        out.push(ImportSlot { name: import_name(bytes, pe, entry, table.base) ?? "?", slot_rva: table.slots + i * width })
         budget -= 1
         i += 1
     }
@@ -204,39 +249,43 @@ priv fn less(address: u64, base: u64) -> u64 { if address < base { 0 } else { ad
 pub fn imports(bytes: [u8], pe: view binfmt.PeFile) -> Vec<ImportDll> {
     let out: Vec<ImportDll> = []
     let budget: u64 = TABLE_CAP
-    if directory(bytes, pe, binfmt.PE_DIR_IMPORT) is .Some(dir) {
-        for i in 0..DLL_CAP {
-            let at: u64 = dir.start + i * 20
-            let name_rva: u64 = u32_at(bytes, pe, at + 12) ?? 0
-            let slots: u64 = u32_at(bytes, pe, at + 16) ?? 0
-            if name_rva == 0 || slots == 0 { break }
-            let lookup: u64 = u32_at(bytes, pe, at) ?? 0
-            out.push(ImportDll {
-                dll: name_at(bytes, pe, name_rva) ?? "?"
-                delayed: false
-                functions: thunks(bytes, pe, if lookup != 0 { lookup } else { slots }, slots, 0, mut budget)
-            })
-        }
-    }
-    if directory(bytes, pe, DIR_DELAY_IMPORT) is .Some(dir) {
-        for i in 0..DLL_CAP {
-            let at: u64 = dir.start + i * 32
-            // Before Visual C++ 7 these fields were addresses, not RVAs. No x64 linker writes that.
-            let old: bool = ((u32_at(bytes, pe, at) ?? 0) & 1) == 0
-            if old && !is_x86(pe) { break }
-            let base: u64 = if old { pe.header.image_base } else { 0 }
-            let name_rva: u64 = less(u32_at(bytes, pe, at + 4) ?? 0, base)
-            let slots: u64 = less(u32_at(bytes, pe, at + 12) ?? 0, base)
-            let lookup: u64 = less(u32_at(bytes, pe, at + 16) ?? 0, base)
-            if name_rva == 0 || slots == 0 || lookup == 0 { break }
-            out.push(ImportDll {
-                dll: name_at(bytes, pe, name_rva) ?? "?"
-                delayed: true
-                functions: thunks(bytes, pe, lookup, slots, base, mut budget)
-            })
-        }
+    for table in import_tables(bytes, pe) {
+        out.push(ImportDll {
+            dll: name_at(bytes, pe, table.dll) ?? "?"
+            delayed: table.delayed
+            functions: thunks(bytes, pe, table, mut budget)
+        })
     }
     out
+}
+
+/// `dll!function` for the import that is loaded into `slot`, or `dll!#number`. What the slot itself has in the file does not count:
+/// for a delay-loaded function that is the address of the code that loads it. `None` when no table has this slot, or when two say
+/// that different functions go there.
+pub fn import_at(bytes: [u8], pe: view binfmt.PeFile, slot: u64) -> Option<str> {
+    let x86: bool = is_x86(pe)
+    let width: u64 = if x86 { 4 } else { 8 }
+    let found: str = ""
+    for table in import_tables(bytes, pe) {
+        if slot < table.slots { continue }
+        let far: u64 = slot - table.slots
+        if far % width != 0 || far / width >= TABLE_CAP { continue }
+        let .Some(start) = offset_of(pe, table.lookup) else { continue }
+        let .Some(last) = offset_of(pe, table.lookup + far) else { continue }
+        if last != start + far { continue }
+        // An entry of 0 ends the table, so there can be none up to this one.
+        let entry: u64 = 1
+        let at: u64 = start
+        while at <= last && entry != 0 {
+            entry = if x86 { (binfmt.u32_le(bytes, at) ?? 0).to_u64() } else { binfmt.u64_le(bytes, at) ?? 0 }
+            at += width
+        }
+        if entry == 0 { continue }
+        let full: str = "${name_at(bytes, pe, table.dll)?}!${import_name(bytes, pe, entry, table.base)?}"
+        if found != "" && found != full { return .None }
+        found = full
+    }
+    if found == "" { .None } else { .Some(found) }
 }
 
 /// Whether text can hold `b`. `binfmt.find_strings` ends text at a tab or line break, which
