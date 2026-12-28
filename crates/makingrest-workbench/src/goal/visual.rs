@@ -4,16 +4,17 @@ use super::bind::{batch_entries, batch_text, evidence_items, target_binary};
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Args;
+use makingrest_access::{FrameStamp, SceneFailure, SceneFrame, classify_scene, evaluate_scene_at};
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::source::Provenance;
-use makingrest_wbcore::{Source, TypedFailure, WbResult};
+use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Args)]
 pub struct VisualBindArgs {
@@ -184,7 +185,8 @@ pub struct VisualCheckArgs {
     #[arg(long, default_value_t = 3000)]
     maximum: usize,
     /// How many times to read them, up to 120. With more than 1, a frame must differ from
-    /// the others, except with --stream.
+    /// the others, except with --stream. The result has the frames and a `classification`, such
+    /// as StaleTransform or WrongCamera, also when no frame differs.
     #[arg(long, default_value_t = 1)]
     frames: u32,
     /// The milliseconds to wait between frames, up to 1000.
@@ -257,20 +259,27 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     crate::cmd::backend::require_ready()?;
     let pid = common::resolve_pid(None, true)?;
     let root = common::open_root("auto", pid, None)?;
-    let evaluate =
-        || makingrest_access::evaluate_scene(root.as_ref(), &visual, width, height, maximum);
+    // The system clock can be set back during the check, so it is read only once.
+    let (started_ms, started) = (now_ms(), Instant::now());
+    let evaluate = |sequence: u32| {
+        let stamp = FrameStamp {
+            sequence: sequence.into(),
+            timestamp_ms: started_ms + started.elapsed().as_millis() as u64,
+        };
+        evaluate_scene_at(root.as_ref(), &visual, width, height, maximum, stamp)
+    };
     if frames == 1 {
-        common::print_json(&evaluate()?)?;
+        common::print_json(&evaluate(0)?)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let mut captured: Vec<Value> = Vec::new();
+    let mut captured: Vec<SceneFrame> = Vec::new();
     for at in 0..frames {
         if at > 0 {
             std::thread::sleep(Duration::from_millis(interval_ms));
         }
-        let frame = json!(evaluate()?);
+        let frame = evaluate(at)?;
         if stream {
-            print_line(&frame)?;
+            print_line(&json!(frame))?;
         } else {
             captured.push(frame);
         }
@@ -279,19 +288,45 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     if stream {
         return Ok(ExitCode::SUCCESS);
     }
-    if captured.iter().all(|frame| *frame == captured[0]) {
-        return Err(TypedFailure::new(
-            "FrameNotAdvancing",
-            format!("all {frames} frames of the scene are the same"),
-            "check that the game is running and its camera or an entity moves, or pass more --frames or a longer --interval-ms",
-        ));
-    }
-    common::print_json(&json!({
-        "ok": true,
+    let failure = classify_scene(&captured);
+    let result = json!({
+        "classification": failure.code(),
         "frame_count": captured.len(),
         "frames": captured,
-    }))?;
+    });
+    if captured.iter().all(|frame| frame.same_scene(&captured[0])) {
+        let error = ErrorEnvelope::from(TypedFailure::new(
+            "FrameNotAdvancing",
+            format!("all {frames} frames of the scene are the same"),
+            not_advancing_fix(failure),
+        ));
+        common::print_json(&error.with_result(result))?;
+        return Ok(ExitCode::from(1));
+    }
+    let mut out = json!({"ok": true});
+    if let (Value::Object(out), Value::Object(result)) = (&mut out, result) {
+        out.extend(result);
+    }
+    common::print_json(&out)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What to do about frames that are all the same.
+fn not_advancing_fix(failure: SceneFailure) -> &'static str {
+    match failure {
+        SceneFailure::EmptyTargets => {
+            "check that the game has entities right now, and the entity_list role"
+        }
+        SceneFailure::WrongCamera => {
+            "check the view_matrix role: its values are zero or not finite"
+        }
+        SceneFailure::PooledEntity => {
+            "no entity of the list can be read: check the entity_list, list_stride and position roles"
+        }
+        _ => {
+            "check that the game is running and its camera or an entity moves, or pass more --frames or a longer --interval-ms"
+        }
+    }
 }
 
 /// Prints `value` on one line that a reader gets at once. A reader that has gone is an error,

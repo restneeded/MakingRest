@@ -29,6 +29,21 @@ pub struct ScreenPoint {
     pub y: f32,
 }
 
+/// Where a position is for the camera, or that it could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionStatus {
+    OnScreen,
+    /// In front of the camera, but outside the screen.
+    OffScreen,
+    /// Not in front of the camera (`w <= 0`).
+    BehindCamera,
+    /// The position, the matrix, or a value computed from them is not finite, or the screen has
+    /// no size.
+    InvalidPosition,
+    ReadFailed,
+}
+
 /// Project `position` onto a `width` by `height` screen.
 ///
 /// Returns `None` when a dimension is zero, any input or intermediate value is not
@@ -40,13 +55,24 @@ pub fn project(
     width: u32,
     height: u32,
 ) -> Option<ScreenPoint> {
+    project_with_status(matrix, position, width, height).ok()
+}
+
+/// Like [`project`], with the reason when there is no point. The reason is never `OnScreen` or
+/// `ReadFailed`.
+pub fn project_with_status(
+    matrix: &Matrix4,
+    position: Vector3,
+    width: u32,
+    height: u32,
+) -> Result<ScreenPoint, ProjectionStatus> {
     if width == 0 || height == 0 {
-        return None;
+        return Err(ProjectionStatus::InvalidPosition);
     }
     let m = &matrix.0;
     let Vector3 { x, y, z } = position;
     if !m.iter().chain(&[x, y, z]).all(|value| value.is_finite()) {
-        return None;
+        return Err(ProjectionStatus::InvalidPosition);
     }
 
     let row = |i: usize| finite(m[i] * x + m[i + 1] * y + m[i + 2] * z + m[i + 3]);
@@ -54,23 +80,27 @@ pub fn project(
     let clip_y = row(4)?;
     let clip_w = row(12)?;
     if clip_w <= 0.0 {
-        return None;
+        return Err(ProjectionStatus::BehindCamera);
     }
 
     let ndc_x = finite(clip_x / clip_w)?;
     let ndc_y = finite(clip_y / clip_w)?;
     if ndc_x.abs() > 1.0 || ndc_y.abs() > 1.0 {
-        return None;
+        return Err(ProjectionStatus::OffScreen);
     }
 
-    Some(ScreenPoint {
+    Ok(ScreenPoint {
         x: ((ndc_x + 1.0) * f64::from(width) / 2.0) as f32,
         y: ((1.0 - ndc_y) * f64::from(height) / 2.0) as f32,
     })
 }
 
-fn finite(value: f64) -> Option<f64> {
-    value.is_finite().then_some(value)
+fn finite(value: f64) -> Result<f64, ProjectionStatus> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(ProjectionStatus::InvalidPosition)
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +224,26 @@ mod tests {
         // x / w overflows.
         let matrix = with(IDENTITY, &[(15, f64::MIN_POSITIVE)]);
         assert_eq!(at(&matrix, 1e10, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_position_without_a_point_has_a_reason() {
+        use ProjectionStatus::{BehindCamera, InvalidPosition, OffScreen};
+        let overflow = with(IDENTITY, &[(12, f64::MAX)]);
+        let bad = with(IDENTITY, &[(0, f64::NAN)]);
+        for (matrix, x, z, width, wanted) in [
+            (&PERSPECTIVE, 3.0, 2.0, 800, OffScreen),
+            (&PERSPECTIVE, 0.0, 0.0, 800, BehindCamera),
+            (&PERSPECTIVE, 3.0, -2.0, 800, BehindCamera),
+            (&PERSPECTIVE, f64::NAN, 2.0, 800, InvalidPosition),
+            (&PERSPECTIVE, 0.0, 2.0, 0, InvalidPosition),
+            (&overflow, 2.0, 0.0, 800, InvalidPosition),
+            (&bad, 0.0, 0.0, 800, InvalidPosition),
+        ] {
+            let position = Vector3 { x, y: 0.0, z };
+            let found = project_with_status(matrix, position, width, 600);
+            assert_eq!(found, Err(wanted), "{x}, {z}");
+        }
     }
 
     #[test]

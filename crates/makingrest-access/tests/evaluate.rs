@@ -1,10 +1,17 @@
 //! Fixed-size visual roles read from made-up memory.
 
+use makingrest_access::classify::{SceneFailure, classify_scene};
 use makingrest_access::evaluate::{
     EvaluatedRole, evaluate_entity_list, evaluate_entity_role, evaluate_scene, project_world,
 };
+use makingrest_access::scene::ProjectionStatus::{
+    BehindCamera, InvalidPosition, OffScreen, OnScreen, ReadFailed,
+};
 use makingrest_access::scene::{self, Matrix4, Vector3};
-use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo, evaluate_role};
+use makingrest_access::{
+    FrameStamp, MemoryAccess, ModuleInfo, Region, RootInfo, SceneFrame, evaluate_role,
+    evaluate_scene_at,
+};
 use makingrest_bindb::visual::{Feature, InvalidRole, Location, ReadyRole, VisualStatus};
 use makingrest_wbcore::{AddressRef, FactStatus, PointerPath, TypedFailure, WbResult};
 use std::sync::Mutex;
@@ -814,6 +821,9 @@ const SCENE_LIST: u64 = BASE + 0x180;
 const SHOWN: [f64; 3] = [1.0, 1.0, 2.0];
 /// Another one, at (500, 150).
 const FARTHER: [f64; 3] = [1.0, 1.0, 4.0];
+const OFF: [f64; 3] = [3.0, 0.0, 2.0];
+const BEHIND: [f64; 3] = [0.0, 0.0, -2.0];
+const INVALID: [f64; 3] = [f64::NAN, 0.0, 2.0];
 
 /// The address of an entity in `scene_root`. Its component is 0x40 after it.
 fn entity(index: u64) -> u64 {
@@ -935,7 +945,12 @@ fn a_scene_is_serialized_with_its_points_and_errors() {
     );
     assert_eq!(found["head"]["role"], "head_position");
     assert!(found["head_screen"].is_null(), "{value}");
+    assert_eq!(found["world_status"], "on_screen");
+    assert_eq!(found["head_status"], "behind_camera");
+    assert_eq!(value["sequence"], 0);
+    assert!(value["timestamp_ms"].as_u64().unwrap() > 0);
     assert_eq!(value["errors"][0]["entity"], 0x9000);
+    assert_eq!(value["errors"][0]["status"], "read_failed");
     assert_eq!(value["errors"][0]["error"]["code"], "ReadFailed");
 }
 
@@ -978,11 +993,23 @@ fn a_stale_entity_is_one_error_and_the_others_are_kept() {
 
 #[test]
 fn a_position_that_is_not_on_the_screen_keeps_its_bytes() {
-    let off = [3.0, 0.0, 2.0];
-    let behind = [0.0, 0.0, -2.0];
+    let (off, behind) = (OFF, BEHIND);
     let root = scene_root(&[(SHOWN, off), (behind, SHOWN), (off, behind)]);
     let frame = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap();
     assert_eq!(frame.errors, []);
+    let statuses: Vec<_> = frame
+        .entities
+        .iter()
+        .map(|found| (found.world_status, found.head_status.unwrap()))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (OnScreen, OffScreen),
+            (BehindCamera, OnScreen),
+            (OffScreen, BehindCamera),
+        ]
+    );
     let shown: Vec<_> = frame
         .entities
         .iter()
@@ -1104,6 +1131,168 @@ fn a_scene_can_do_without_head_positions() {
         assert_eq!(pixels(found.world_screen), Some((600.0, 100.0)));
         assert_eq!(found.head, None);
         assert_eq!(found.head_screen, None);
+        assert_eq!(found.head_status, None);
         assert_eq!(root.reads().last(), Some(&(entity(0) + 0x50, 12)));
     }
+}
+
+/// The scenes of `roots` as the frames of one check.
+fn frames(roots: &[FakeRoot]) -> Vec<SceneFrame> {
+    (0..)
+        .zip(roots)
+        .map(|(sequence, root)| {
+            let stamp = FrameStamp {
+                sequence,
+                timestamp_ms: 1000 + sequence * 16,
+            };
+            evaluate_scene_at(root, &visual(), 800, 400, 10, stamp).unwrap()
+        })
+        .collect()
+}
+
+/// Two entities, of which those in `stale` have no component. The first is at `world`.
+fn partial(world: [f64; 3], stale: &[u64]) -> FakeRoot {
+    let mut root = scene_root(&[(world, SHOWN), (SHOWN, SHOWN)]);
+    for index in stale {
+        put(&mut root, entity(*index) + 0x8, &[0; 8]);
+    }
+    root
+}
+
+fn with_camera(values: &[f64; 16], world: [f64; 3]) -> FakeRoot {
+    let mut root = scene_root(&[(world, SHOWN)]);
+    let camera = floats("view_matrix", "f32", values);
+    put(&mut root, CAMERA, &camera.bytes);
+    root
+}
+
+#[test]
+fn a_frame_has_the_stamp_of_its_caller() {
+    let found = frames(&[partial(SHOWN, &[1]), partial(SHOWN, &[1])]);
+    let stamps: Vec<_> = found
+        .iter()
+        .map(|frame| (frame.sequence, frame.timestamp_ms))
+        .collect();
+    assert_eq!(stamps, [(0, 1000), (1, 1016)]);
+    // The stamp is not part of the scene.
+    assert_ne!(found[0], found[1]);
+    assert!(found[0].same_scene(&found[1]));
+    assert_eq!(found[0].errors[0].status, ReadFailed);
+}
+
+#[test]
+fn a_position_that_is_not_finite_is_invalid() {
+    let found = frames(&[scene_root(&[(INVALID, SHOWN)])]);
+    let entity = &found[0].entities[0];
+    assert_eq!(entity.world_status, InvalidPosition);
+    assert_eq!(entity.world_screen, None);
+    assert_eq!(entity.world.bytes, floats("", "f32", &INVALID).bytes);
+    assert_eq!(entity.head_status, Some(OnScreen));
+}
+
+#[test]
+fn frames_are_classified_by_their_values() {
+    let shown = |world| scene_root(&[(world, SHOWN)]);
+    let hidden = |world| scene_root(&[(world, BEHIND)]);
+    let mut broken = PERSPECTIVE;
+    broken[5] = f64::NAN;
+    // No position gets a `w` other than 0.
+    let mut flat = PERSPECTIVE;
+    flat[12..].fill(0.0);
+    let cases = [
+        ("advancing", vec![shown(SHOWN), shown(FARTHER)], "NoFailure"),
+        (
+            "empty",
+            vec![scene_root(&[]), scene_root(&[])],
+            "EmptyTargets",
+        ),
+        (
+            "filled later",
+            vec![scene_root(&[]), shown(SHOWN)],
+            "NoFailure",
+        ),
+        (
+            "zero camera",
+            vec![
+                with_camera(&[0.0; 16], SHOWN),
+                with_camera(&[0.0; 16], SHOWN),
+            ],
+            "WrongCamera",
+        ),
+        (
+            "one bad camera",
+            vec![shown(SHOWN), with_camera(&broken, FARTHER)],
+            "WrongCamera",
+        ),
+        (
+            "flat camera",
+            vec![with_camera(&flat, SHOWN), with_camera(&flat, FARTHER)],
+            "WrongCamera",
+        ),
+        ("stale", vec![shown(SHOWN), shown(SHOWN)], "StaleTransform"),
+        (
+            "stale with an error",
+            vec![partial(SHOWN, &[1]), partial(SHOWN, &[1])],
+            "StaleTransform",
+        ),
+        (
+            "stops later",
+            vec![shown(SHOWN), shown(FARTHER), shown(FARTHER)],
+            "NoFailure",
+        ),
+        (
+            "pooled",
+            vec![partial(SHOWN, &[1]), partial(FARTHER, &[1])],
+            "PooledEntity",
+        ),
+        (
+            "only pooled",
+            vec![partial(SHOWN, &[0, 1]), partial(SHOWN, &[0, 1])],
+            "PooledEntity",
+        ),
+        (
+            "tearing",
+            vec![partial(SHOWN, &[0]), partial(SHOWN, &[1])],
+            "Tearing",
+        ),
+        (
+            "read once",
+            vec![partial(SHOWN, &[1]), partial(SHOWN, &[])],
+            "Tearing",
+        ),
+        (
+            "hidden",
+            vec![hidden(OFF), hidden(BEHIND), hidden(INVALID)],
+            "NoProjectedTargets",
+        ),
+    ];
+    for (name, roots, wanted) in cases {
+        assert_eq!(classify_scene(&frames(&roots)).code(), wanted, "{name}");
+    }
+}
+
+#[test]
+fn an_entity_that_fails_in_different_ways_is_tearing() {
+    let mut other = partial(FARTHER, &[]);
+    put(&mut other, entity(1) + 0x8, &0x9000u64.to_le_bytes());
+    let found = frames(&[partial(SHOWN, &[1]), other]);
+    assert_ne!(found[0].errors[0].error.code, found[1].errors[0].error.code);
+    assert_eq!(classify_scene(&found), SceneFailure::Tearing);
+}
+
+#[test]
+fn one_frame_shows_no_failure_that_takes_time() {
+    for (root, wanted) in [
+        (partial(SHOWN, &[]), SceneFailure::NoFailure),
+        (partial(SHOWN, &[1]), SceneFailure::NoFailure),
+        (scene_root(&[]), SceneFailure::EmptyTargets),
+        (with_camera(&[0.0; 16], SHOWN), SceneFailure::WrongCamera),
+        (
+            scene_root(&[(OFF, BEHIND)]),
+            SceneFailure::NoProjectedTargets,
+        ),
+    ] {
+        assert_eq!(classify_scene(&frames(&[root])), wanted);
+    }
+    assert_eq!(classify_scene(&[]), SceneFailure::EmptyTargets);
 }

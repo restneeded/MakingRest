@@ -1,9 +1,9 @@
 //! Reads the bytes of a visual role that is at one address and has a fixed size.
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
-use crate::scene::{self, Matrix4, ScreenPoint, Vector3};
+use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
 use makingrest_bindb::visual::{Location, ReadyRole, VisualStatus};
-use makingrest_wbcore::{TypedFailure, WbResult};
+use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 
 const POINTER_SIZE: usize = 8;
@@ -21,9 +21,21 @@ pub struct EvaluatedRole {
     pub bytes: Vec<u8>,
 }
 
+/// When a frame was read. The caller must raise `sequence` with every frame of one check, and
+/// must not lower `timestamp_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameStamp {
+    pub sequence: u64,
+    /// Milliseconds since the Unix epoch.
+    pub timestamp_ms: u64,
+}
+
 /// The camera and the entities of one pass over an entity list.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneFrame {
+    /// The place of the frame in its check, from its [`FrameStamp`].
+    pub sequence: u64,
+    pub timestamp_ms: u64,
     pub camera: EvaluatedRole,
     /// The entities that could be read, in the order of the list.
     pub entities: Vec<SceneEntity>,
@@ -31,34 +43,65 @@ pub struct SceneFrame {
     pub errors: Vec<SceneError>,
 }
 
-/// The positions of one entity. A screen point is `None` when the position is behind the
-/// camera or off the screen.
+impl SceneFrame {
+    /// Whether both frames read the same, whenever that was.
+    pub fn same_scene(&self, other: &Self) -> bool {
+        self.camera == other.camera
+            && self.entities == other.entities
+            && self.errors == other.errors
+    }
+}
+
+/// The positions of one entity. A screen point is `None` unless the status of the position is
+/// `OnScreen`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneEntity {
     pub entity: u64,
     pub world: EvaluatedRole,
     pub world_screen: Option<ScreenPoint>,
+    pub world_status: ProjectionStatus,
     /// `None` when the recipe has no head position.
     pub head: Option<EvaluatedRole>,
     pub head_screen: Option<ScreenPoint>,
+    /// `None` when the recipe has no head position.
+    pub head_status: Option<ProjectionStatus>,
 }
 
 /// Why an entity of the list is not in the scene.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneError {
     pub entity: u64,
+    /// Always `ReadFailed`.
+    pub status: ProjectionStatus,
     pub error: TypedFailure,
 }
 
 /// Reads the camera, the entity list, and the positions of each entity once, and projects the
 /// positions to a `width` by `height` screen. An entity that cannot be read is an entry in
 /// `errors`. A camera, a list, or a role that cannot be evaluated is an error of the scene.
+/// The frame is the first of its check, at the time of the system clock.
 pub fn evaluate_scene(
     root: &dyn MemoryAccess,
     visual: &VisualStatus,
     width: u32,
     height: u32,
     maximum: usize,
+) -> WbResult<SceneFrame> {
+    let stamp = FrameStamp {
+        sequence: 0,
+        timestamp_ms: now_ms(),
+    };
+    evaluate_scene_at(root, visual, width, height, maximum, stamp)
+}
+
+/// Like [`evaluate_scene`], for one of several frames.
+pub fn evaluate_scene_at(
+    root: &dyn MemoryAccess,
+    visual: &VisualStatus,
+    width: u32,
+    height: u32,
+    maximum: usize,
+    stamp: FrameStamp,
 ) -> WbResult<SceneFrame> {
     if !visual.ready() {
         return Err(TypedFailure::invalid_argument(
@@ -93,7 +136,12 @@ pub fn evaluate_scene(
     // Without entities nothing else would refuse a camera of the wrong type.
     decode_matrix(&camera)?;
     let listed = evaluate_entity_list(root, entity_list, list_stride, maximum)?;
-    let project = |role: &EvaluatedRole| project_world(&camera, role, width, height);
+    let project = |role: &EvaluatedRole| {
+        project_role(&camera, role, width, height).map(|projected| match projected {
+            Ok(point) => (Some(point), ProjectionStatus::OnScreen),
+            Err(status) => (None, status),
+        })
+    };
     let mut entities = Vec::new();
     let mut errors = Vec::new();
     for entity in listed {
@@ -101,19 +149,31 @@ pub fn evaluate_scene(
         let positions = read(world_position)
             .and_then(|world| Ok((world, head_position.map(read).transpose()?)));
         match positions {
-            Ok((world, head)) => entities.push(SceneEntity {
-                entity,
-                world_screen: project(&world)?,
-                head_screen: head.as_ref().map(project).transpose()?.flatten(),
-                world,
-                head,
-            }),
+            Ok((world, head)) => {
+                let (world_screen, world_status) = project(&world)?;
+                let projected = head.as_ref().map(project).transpose()?;
+                entities.push(SceneEntity {
+                    entity,
+                    world,
+                    world_screen,
+                    world_status,
+                    head,
+                    head_screen: projected.and_then(|(point, _)| point),
+                    head_status: projected.map(|(_, status)| status),
+                });
+            }
             // The role is at fault, not the entity, so every other one would fail too.
             Err(error) if error.code == "Unsupported" => return Err(error),
-            Err(error) => errors.push(SceneError { entity, error }),
+            Err(error) => errors.push(SceneError {
+                entity,
+                status: ProjectionStatus::ReadFailed,
+                error,
+            }),
         }
     }
     Ok(SceneFrame {
+        sequence: stamp.sequence,
+        timestamp_ms: stamp.timestamp_ms,
         camera,
         entities,
         errors,
@@ -304,6 +364,16 @@ pub fn project_world(
     width: u32,
     height: u32,
 ) -> WbResult<Option<ScreenPoint>> {
+    project_role(matrix_role, position_role, width, height).map(Result::ok)
+}
+
+/// Like [`project_world`], with the reason when there is no point.
+fn project_role(
+    matrix_role: &EvaluatedRole,
+    position_role: &EvaluatedRole,
+    width: u32,
+    height: u32,
+) -> WbResult<Result<ScreenPoint, ProjectionStatus>> {
     if matrix_role.role != "view_matrix" {
         return Err(TypedFailure::invalid_argument(
             format!("role {} is not view_matrix", matrix_role.role),
@@ -321,7 +391,7 @@ pub fn project_world(
     }
     let matrix = decode_matrix(matrix_role)?;
     let position = decode_vector(position_role)?;
-    Ok(scene::project(&matrix, position, width, height))
+    Ok(scene::project_with_status(&matrix, position, width, height))
 }
 
 fn decode_vector(role: &EvaluatedRole) -> WbResult<Vector3> {
@@ -329,7 +399,7 @@ fn decode_vector(role: &EvaluatedRole) -> WbResult<Vector3> {
     Ok(Vector3 { x, y, z })
 }
 
-fn decode_matrix(role: &EvaluatedRole) -> WbResult<Matrix4> {
+pub(crate) fn decode_matrix(role: &EvaluatedRole) -> WbResult<Matrix4> {
     Ok(Matrix4(decode_floats::<16>(role)?))
 }
 

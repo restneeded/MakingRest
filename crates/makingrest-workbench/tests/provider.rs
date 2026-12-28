@@ -5,7 +5,7 @@
 #[path = "support/envelope_check.rs"]
 mod envelope_check;
 
-use envelope_check::{assert_error, assert_only_envelopes};
+use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::provider::BRIDGE_ENV;
 use makingrest_wbcore::source::Provenance;
@@ -1191,30 +1191,73 @@ impl Env {
 #[test]
 fn frames_of_a_scene_must_show_a_change() {
     let env = Env::with_scene("scene");
-    env.frames_fail("3", "1", "FrameNotAdvancing");
+    let (exit, mut value) = env.check_frames("3", "1");
+    assert_eq!(exit, 1, "{value}");
+    assert_eq!(value["code"], "FrameNotAdvancing", "{value}");
+    assert_eq!(value["classification"], "StaleTransform", "{value}");
+    assert_eq!(value["frame_count"], 3, "{value}");
+    // The frames are as they were read, with the errors of their entities inside.
+    let frames = value.as_object_mut().unwrap().remove("frames").unwrap();
+    assert_failed_result(&value);
+    assert_eq!(frames.as_array().unwrap().len(), 3);
+    assert_stamps(frames.as_array().unwrap());
+    let witness = &frames[2];
+    assert_eq!(witness["entities"][0]["entity"], 0x1100, "{witness}");
+    assert_eq!(witness["entities"][0]["world_status"], "on_screen");
+    assert!(witness["entities"][0]["world"]["bytes"].is_array());
+    assert_eq!(witness["entities"][0]["head_status"], Value::Null);
+    assert_eq!(witness["errors"][0]["status"], "read_failed", "{witness}");
 
     let env = Env::with_scene("scene-moves");
     let (exit, value) = env.check_frames("3", "1");
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["ok"], true, "{value}");
+    // The list always has an entity that cannot be read.
+    assert_eq!(value["classification"], "PooledEntity", "{value}");
     assert_eq!(value["frame_count"], 3, "{value}");
     let frames = value["frames"].as_array().unwrap();
     assert_eq!(frames.len(), 3, "{value}");
     let screen = |at: usize| &frames[at]["entities"][0]["world_screen"];
     assert_eq!(screen(0), &json!({"x": 600.0, "y": 100.0}));
     assert_eq!(screen(1), &json!({"x": 400.0, "y": 100.0}));
-    assert_eq!(frames[1], frames[2]);
+    assert_stamps(frames);
+    assert_eq!(unstamped(&frames[1]), unstamped(&frames[2]));
+}
+
+/// The frame without when it was read.
+fn unstamped(frame: &Value) -> Value {
+    let mut frame = frame.clone();
+    let fields = frame.as_object_mut().unwrap();
+    assert!(fields.remove("sequence").unwrap().is_u64());
+    assert!(fields.remove("timestamp_ms").unwrap().is_u64());
+    frame
+}
+
+/// The frames of one check count up from 0, and their times never go back.
+#[track_caller]
+fn assert_stamps(frames: &[Value]) {
+    for (at, frame) in frames.iter().enumerate() {
+        assert_eq!(frame["sequence"], at, "{frame}");
+    }
+    let times = frames.iter().map(|frame| frame["timestamp_ms"].as_u64());
+    assert!(times.is_sorted());
 }
 
 #[test]
-fn one_frame_of_a_scene_is_printed_as_before() {
+fn one_frame_of_a_scene_is_printed_alone() {
     let env = Env::with_scene("scene");
     let (exit, value) = env.check_scene();
     assert_eq!(exit, 0, "{value}");
     let mut keys: Vec<_> = value.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["camera", "entities", "errors"]);
-    assert_eq!(env.check_frames("1", "0"), (0, value));
+    assert_eq!(
+        keys,
+        ["camera", "entities", "errors", "sequence", "timestamp_ms"]
+    );
+    assert_eq!(value["sequence"], 0);
+    let (exit, again) = env.check_frames("1", "0");
+    assert_eq!(exit, 0, "{again}");
+    assert_eq!(unstamped(&again), unstamped(&value));
 }
 
 #[test]
@@ -1320,7 +1363,10 @@ fn a_stream_has_the_frames_of_the_whole_result_and_nothing_else() {
     let (exit, frames, errors) = env.stream("3", "1");
     assert_eq!((exit, errors.as_str()), (0, ""));
     let (_, whole) = env.check_frames("3", "1");
-    assert_eq!(json!(frames), whole["frames"]);
+    assert_stamps(&frames);
+    let whole = whole["frames"].as_array().unwrap();
+    let plain = |frames: &[Value]| frames.iter().map(unstamped).collect::<Vec<_>>();
+    assert_eq!(plain(&frames), plain(whole));
 }
 
 #[test]
@@ -1329,7 +1375,9 @@ fn a_stream_without_a_change_prints_all_its_frames() {
     let (exit, frames, errors) = env.stream("3", "1");
     assert_eq!((exit, errors.as_str()), (0, ""));
     assert_eq!(frames.len(), 3);
-    assert!(frames.iter().all(|frame| *frame == frames[0]));
+    assert_stamps(&frames);
+    let first = unstamped(&frames[0]);
+    assert!(frames.iter().all(|frame| unstamped(frame) == first));
 }
 
 #[test]
