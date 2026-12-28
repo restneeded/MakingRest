@@ -285,6 +285,35 @@ fn a_normalized_dump_keeps_its_roots() {
 }
 
 #[test]
+fn a_normalized_dump_keeps_the_module_of_a_static_path() {
+    let import = |module: Value| {
+        let path = json!({"module": module, "base_rva": 0x5000, "offsets": [0x30]});
+        let field = json!({"name": "world", "static": true, "static_path": path});
+        let dump = json!({"engine": "unreal", "classes": [{"name": "Globals", "fields": [field]}]});
+        import_json(&dump.to_string()).unwrap()
+    };
+    let mut stored = Stored::new(&import(json!("Game.exe")));
+    let kept = json!({"module": "Game.exe", "base_rva": "0x5000", "offsets": ["0x30"]});
+    assert_eq!(stored.field("Globals::world")["static_path"], kept);
+    // An export has it too.
+    let lines = stored.db.export_jsonl().unwrap();
+    stored.db = BinaryDb::open_in_memory().unwrap();
+    stored.db.import_jsonl(&lines).unwrap();
+    assert_eq!(stored.field("Globals::world")["static_path"], kept);
+
+    for module in [json!(null), json!(5), json!(""), json!("../Game.exe")] {
+        let model = import(module.clone());
+        assert_eq!(
+            model.discarded.get("unreadable_static_paths"),
+            Some(&1),
+            "{module}"
+        );
+        let field = Stored::new(&model).field("Globals::world");
+        assert!(field.get("static_path").is_none(), "{module}");
+    }
+}
+
+#[test]
 fn a_normalized_dump_keeps_what_components_derive_from() {
     let stored = Stored::new(&normalized());
     for (class, parent, size) in [

@@ -1,6 +1,6 @@
 //! An Unreal SDK header from its import to a projected scene: the offsets of the dump become
 //! the stored recipe, and the recipe is read from made-up memory of a module that is not
-//! `GameAssembly.dll`.
+//! `GameAssembly.dll`. A normalized dump also has the way from the module to the world.
 
 use makingrest_access::classify::{SceneFailure, classify_scene};
 use makingrest_access::scene::ProjectionStatus::{BehindCamera, OnScreen};
@@ -101,12 +101,12 @@ fn component(index: u64) -> [u64; 2] {
 
 /// The memory of the game. It has the offsets of `SDK` as numbers of its own, so one that the
 /// import loses is read from the wrong place.
-struct Game(Vec<u8>);
+struct Game(Vec<u8>, &'static str);
 
 impl Game {
     /// Up to 4 actors with the locations of their root and head components.
     fn new(actors: &[[[f32; 3]; 2]]) -> Self {
-        let mut game = Self(vec![0; 0x3000]);
+        let mut game = Self(vec![0; 0x3000], MODULE);
         game.pointer(BASE + GWORLD, WORLD);
         game.pointer(WORLD + 0x30, LEVEL);
         game.pointer(WORLD + 0x38, CAMERA);
@@ -164,10 +164,10 @@ impl MemoryAccess for Game {
 
     fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
         Ok(vec![ModuleInfo {
-            name: MODULE.into(),
+            name: self.1.into(),
             base: BASE,
             size: self.0.len() as u64,
-            path: MODULE.into(),
+            path: self.1.into(),
         }])
     }
 
@@ -235,13 +235,26 @@ fn recipe() -> VisualStatus {
         })
         .unwrap();
     }
+    let globals = ["camera", "actors", "player"].map(|key| json!({"kind": "finding", "key": key}));
+    bind(&mut db, &binary, globals, root, head)
+}
+
+/// Binds the camera, the actors, and the player of `globals`, and the fields of an actor.
+fn bind(
+    db: &mut BinaryDb,
+    binary: &str,
+    [camera, actors, player]: [Value; 3],
+    root: [u64; 2],
+    head: [u64; 2],
+) -> VisualStatus {
+    let source = Source::new("test", "1", Provenance::Derived);
     let from = |kind: &str, key: &str| json!({"kind": kind, "key": key});
     let place = from("field", "USceneComponent::RelativeLocation");
     let mut roles = vec![
-        json!({"role": "view_matrix", "source": from("finding", "camera"), "ty": "f32[16]"}),
-        json!({"role": "entity_list", "source": from("finding", "actors"), "ty": "ptr"}),
+        json!({"role": "view_matrix", "source": camera, "ty": "f32[16]"}),
+        json!({"role": "entity_list", "source": actors, "ty": "ptr"}),
         json!({"role": "list_stride", "stride": 8}),
-        json!({"role": "local_player", "source": from("finding", "player"), "ty": "ptr"}),
+        json!({"role": "local_player", "source": player, "ty": "ptr"}),
         json!({"role": "world_position", "source": place, "ty": "f32[3]", "path": root}),
         json!({"role": "head_position", "source": place, "ty": "f32[3]", "path": head}),
         json!({"role": "health", "source": from("field", "AActor::Health")}),
@@ -253,9 +266,44 @@ fn recipe() -> VisualStatus {
         role["evidence"] = json!(["test"]);
         (serde_json::from_value(role).unwrap(), false)
     });
-    db.bind_visual_roles(&binary, roles.collect(), &source)
+    db.bind_visual_roles(binary, roles.collect(), &source)
         .unwrap();
-    db.visual_status(&binary, Feature::Overlay).unwrap()
+    db.visual_status(binary, Feature::Overlay).unwrap()
+}
+
+/// The same game as a normalized dump, which has its roots in `Game.exe`.
+fn dumped_recipe() -> VisualStatus {
+    let root = |name: &str, ty: &str, offsets: [u64; 2]| {
+        let offsets = offsets.map(|offset| format!("0x{offset:x}"));
+        json!({"name": name, "ty": ty, "static": true, "static_path":
+            {"module": "Game.exe", "base_rva": format!("0x{GWORLD:x}"), "offsets": offsets}})
+    };
+    let mut player = root("player", "AActor*", [0x40, 0]);
+    player["static_path"]["offsets"] = json!(["0x40"]);
+    let dump = json!({"engine": "unreal", "classes": [
+        {"name": "Globals", "fields": [
+            root("camera", "FMatrix", [0x38, 0x240]),
+            root("actors", "AActor**", [0x30, 0x98]),
+            player,
+        ]},
+        {"name": "AActor", "size": 0x148, "fields": [
+            {"name": "Health", "offset": 0x140, "ty": "float", "size": 4},
+        ]},
+        {"name": "USceneComponent", "size": 0x200, "fields": [
+            {"name": "RelativeLocation", "offset": 0x11C, "ty": "FVector", "size": 12},
+        ]},
+    ]});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.json");
+    std::fs::write(&path, dump.to_string()).unwrap();
+    let model = import_file(&path).unwrap();
+    assert_eq!(model.engine, EngineFamily::Unreal);
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "a".repeat(64);
+    apply_to_db(&mut db, &binary, &model, None).unwrap();
+    let globals = ["camera", "actors", "player"]
+        .map(|name| json!({"kind": "field", "key": format!("Globals::{name}")}));
+    bind(&mut db, &binary, globals, [0x130, 0x11C], [0x138, 0x11C])
 }
 
 fn scene(game: &Game, recipe: &VisualStatus, maximum: usize) -> WbResult<SceneFrame> {
@@ -323,6 +371,38 @@ fn an_unreal_sdk_leads_to_the_scene_of_its_world() {
     assert_eq!(found.errors.len(), 1);
     assert_eq!(found.errors[0].entity, actor(1));
     assert_eq!(found.errors[0].error.code, "PointerUnreadable");
+}
+
+#[test]
+fn a_static_path_leads_from_the_module_it_names_to_the_scene() {
+    let recipe = dumped_recipe();
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let list = recipe.roles.iter().find(|role| role.role == "entity_list");
+    let base = AddressRef::module_rva("Game.exe", GWORLD);
+    let path = PointerPath::new(base, vec![0x30, 0x98]);
+    assert_eq!(list.unwrap().location, Location::PointerPath { path });
+
+    let mut game = Game::new(&[[NEAR, FAR], [FAR, NEAR]]);
+    game.1 = "Game.exe";
+    let found = scene(&game, &recipe, 10).unwrap();
+    assert_eq!(found.camera.address, CAMERA + 0x240);
+    assert_eq!(found.errors, []);
+    let seen: Vec<_> = found
+        .entities
+        .iter()
+        .map(|entity| (entity.entity, pixels(entity.world_screen)))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (actor(0), Some((600.0, 100.0))),
+            (actor(1), Some((500.0, 150.0)))
+        ]
+    );
+
+    // The same memory in another module is not the root.
+    game.1 = "GameAssembly.dll";
+    assert!(scene(&game, &recipe, 10).is_err());
 }
 
 #[test]

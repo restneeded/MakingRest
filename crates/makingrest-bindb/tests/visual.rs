@@ -350,8 +350,22 @@ fn an_imported_static_path_locates_a_global_role() {
         "[GameAssembly.dll+0x5000] -> +0xb8 -> +0x10"
     );
 
+    // The game of another engine names its module.
+    let (bound, status) =
+        import(json!({"module": "Game.exe", "base_rva": "0x5000", "offsets": ["0x40"]}));
+    assert_eq!(bound.unwrap(), status);
+    let path = PointerPath::new(AddressRef::module_rva("Game.exe", 0x5000), vec![0x40]);
+    assert_eq!(status.roles[0].location, Location::PointerPath { path });
+
     // The role is stored, so each of these also makes the stored one invalid.
+    let module = |module: Value| json!({"module": module, "base_rva": "0x5000", "offsets": []});
     for (path, part) in [
+        (module(json!(null)), "null is not the file name"),
+        (module(json!(5)), "5 is not the file name"),
+        (module(json!("")), "\"\" is not the file name"),
+        (module(json!("../Game.exe")), "is not the file name"),
+        (module(json!("C:\\Game.exe")), "is not the file name"),
+        (module(json!("Game.exe+0x10")), "is not the file name"),
         (json!(null), "it has no base_rva"),
         (json!({"offsets": ["0xb8"]}), "it has no base_rva"),
         (

@@ -1,6 +1,7 @@
 //! Generic JSON and text dump adapters.
 
 use crate::model::{Class, EngineModel, EnumDef, Field, Method};
+use makingrest_wbcore::address::static_path_module;
 use makingrest_wbcore::taxonomy::EngineFamily;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
 use serde_json::{Value, json};
@@ -252,13 +253,19 @@ fn address_text(value: &Value) -> Option<String> {
     }
 }
 
-/// `{"base_rva": "0x5000", "offsets": ["0xb8", "0x8"]}`, with the numbers written like that.
+/// `{"base_rva": "0x5000", "offsets": ["0xb8", "0x8"]}`, with the numbers written like that,
+/// and the `module` when the dump names one.
 fn static_path(value: &Value) -> Option<Value> {
     let hex = |value: &Value| as_u64(value).map(|number| format!("0x{number:x}"));
     let base = hex(value.get("base_rva")?)?;
     let offsets = value.get("offsets")?.as_array()?;
     let offsets = offsets.iter().map(hex).collect::<Option<Vec<_>>>()?;
-    Some(json!({ "base_rva": base, "offsets": offsets }))
+    let mut path = json!({ "base_rva": base, "offsets": offsets });
+    let module = static_path_module(value).ok()?;
+    if value.get("module").is_some() {
+        path["module"] = module.into();
+    }
+    Some(path)
 }
 
 fn as_u64(v: &Value) -> Option<u64> {

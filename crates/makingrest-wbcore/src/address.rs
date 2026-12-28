@@ -3,6 +3,7 @@
 
 use crate::ids::parse_u64_any;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fmt;
 use std::str::FromStr;
 
@@ -93,6 +94,25 @@ impl PointerPath {
     }
 }
 
+/// The module of a stored `static_path`. One that names none is of an IL2CPP game.
+pub fn static_path_module(path: &Value) -> Result<&str, String> {
+    let Some(module) = path.get("module") else {
+        return Ok("GameAssembly.dll");
+    };
+    module
+        .as_str()
+        .filter(|name| is_module_name(name))
+        .ok_or_else(|| format!("{module} is not the file name of a module"))
+}
+
+/// A file name with no folder. A `+` would be read as the start of the RVA.
+fn is_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name.ends_with('.')
+        && !name.contains(|c: char| c.is_control() || r#"\/:*?"<>|+"#.contains(c))
+}
+
 /// Parses a number written with or without `0x`.
 pub fn parse_hex(text: &str) -> Result<u64, String> {
     parse_u64_any(text)
@@ -109,6 +129,37 @@ mod tests {
         assert_eq!(r.to_string(), "game.dll+0x1a2b");
         assert_eq!(r.module(), Some("game.dll"));
         assert_eq!(r.rva(), Some(0x1a2b));
+    }
+
+    #[test]
+    fn the_module_of_a_static_path_is_a_file_name() {
+        use serde_json::json;
+        assert_eq!(static_path_module(&json!({})).unwrap(), "GameAssembly.dll");
+        for name in ["Game.exe", "My Game-Win64-Shipping.exe", "game"] {
+            let path = json!({ "module": name });
+            assert_eq!(static_path_module(&path).unwrap(), name);
+            let text = AddressRef::module_rva(name, 0x10).to_string();
+            let read = AddressRef::parse_loose(&text, None).unwrap();
+            assert_eq!(read.module(), Some(name));
+        }
+        for module in [
+            json!(null),
+            json!(5),
+            json!(["Game.exe"]),
+            json!(""),
+            json!(" "),
+            json!(" Game.exe"),
+            json!("."),
+            json!(".."),
+            json!("../Game.exe"),
+            json!("bin\\Game.exe"),
+            json!("C:Game.exe"),
+            json!("Game.exe+0x10"),
+            json!("Game\n.exe"),
+        ] {
+            let error = static_path_module(&json!({ "module": module })).unwrap_err();
+            assert!(error.contains("is not the file name"), "{error}");
+        }
     }
 
     #[test]

@@ -52,8 +52,8 @@ pub struct Field {
     pub access: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_address: Option<String>,
-    /// The way to a static field: `base_rva` in the module, then the offset to add after each
-    /// pointer that is read.
+    /// The way to a static field: `base_rva` in `module`, then the offset to add after each
+    /// pointer that is read. Without a `module` it is in `GameAssembly.dll`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_path: Option<Value>,
     /// The offset is into the class's static storage, not into an instance.

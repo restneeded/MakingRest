@@ -99,6 +99,11 @@ public class hzq // TypeDefIndex: 11
 
 /// The types as an import stored them, so no dump is at hand when they are asked.
 fn stored(dump: &str) -> Types {
+    stored_with(dump, |_| {})
+}
+
+/// The same, after `change` was made to the value of each field.
+fn stored_with(dump: &str, change: impl Fn(&mut Value)) -> Types {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("dump.cs");
     std::fs::write(&file, dump).unwrap();
@@ -106,7 +111,8 @@ fn stored(dump: &str) -> Types {
     let binary = "a".repeat(64);
     apply_to_db(&mut db, &binary, &import_file(&file).unwrap(), None).unwrap();
     let classes = db.facts_of_kind(&binary, "class").unwrap();
-    let fields = db.facts_of_kind(&binary, "field").unwrap();
+    let mut fields = db.facts_of_kind(&binary, "field").unwrap();
+    fields.iter_mut().for_each(|fact| change(&mut fact.value));
     Types::of_facts(
         classes.iter().map(|fact| (fact.key.as_str(), &fact.value)),
         fields
@@ -348,4 +354,19 @@ fn a_large_dump_gives_a_small_answer() {
     assert!(report.truncated);
     let size = serde_json::to_string_pretty(&report).unwrap().len();
     assert!(size < 32 * 1024, "{size}");
+}
+
+#[test]
+fn a_reference_keeps_the_module_of_its_static_path() {
+    let path = json!({"module": "Game.exe", "base_rva": "0x5000", "offsets": ["0xb8", "0x0"]});
+    let types = stored_with(GAME, |field| {
+        if field["field"] == "bfka" {
+            field["static_path"] = path.clone();
+        }
+    });
+    let report = ask(&types, "hzj", &query());
+    let [held] = report.references.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(held.static_path, Some(path));
 }

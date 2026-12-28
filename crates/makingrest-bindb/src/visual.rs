@@ -5,7 +5,7 @@
 //! its data and copies no address, so it is checked against the current facts every time.
 
 use crate::facts::{FactRecord, FactWrite, facts_for, find_fact, record_facts};
-use makingrest_wbcore::address::{AddressRef, PointerPath};
+use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::unhex;
 use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure, ValueType};
 use rusqlite::Connection;
@@ -907,8 +907,9 @@ fn locate(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<Locat
     }
 }
 
-/// The path to an IL2CPP static field, stored as
-/// `{"base_rva": "0x5000", "offsets": ["0xb8", "0x8"]}`.
+/// The path to a static field, stored as
+/// `{"module": "Game.exe", "base_rva": "0x5000", "offsets": ["0xb8", "0x8"]}`. An IL2CPP one
+/// has no module.
 fn static_path(value: &Value) -> Result<PointerPath, String> {
     let hex = |value: &Value| {
         value
@@ -927,7 +928,7 @@ fn static_path(value: &Value) -> Result<PointerPath, String> {
         .map(hex)
         .collect::<Result<_, _>>()?;
     Ok(PointerPath::new(
-        AddressRef::module_rva("GameAssembly.dll", base),
+        AddressRef::module_rva(static_path_module(value)?, base),
         offsets,
     ))
 }

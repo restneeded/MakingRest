@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_static::signature::find_all;
-use makingrest_wbcore::address::{AddressRef, PointerPath};
+use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde_json::{Value, json};
@@ -856,11 +856,12 @@ fn stored_class(
         let key = format!("{}::{field}", out.name);
         if let Some(fact) = stored.get(key.as_str())
             && let Some(path) = fact.value.get("static_path")
+            && let Ok(module) = static_path_module(path)
         {
             out.static_paths.push(json!({
                 "name": field,
                 "type": fact.value["ty"],
-                "base": format!("GameAssembly.dll+{}", path["base_rva"].as_str().unwrap_or("0x0")),
+                "base": format!("{module}+{}", path["base_rva"].as_str().unwrap_or("0x0")),
                 "offsets": path["offsets"],
             }));
         }
@@ -1298,6 +1299,38 @@ mod tests {
     use crate::envelope_check::assert_failed_result;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_stored_static_is_in_the_module_of_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dump.cs");
+        let dump = "// Image 0: Assembly-CSharp.dll - 0\n\n// Namespace: \n\
+            public class World // TypeDefIndex: 0\n{\n\t// Fields\n\
+            \tprivate static World current; // 0x0\n}\n";
+        std::fs::write(&file, dump).unwrap();
+        let mut db = makingrest_bindb::BinaryDb::open_in_memory().unwrap();
+        let binary = "a".repeat(64);
+        let model = makingrest_dump::import_file(&file).unwrap();
+        makingrest_dump::apply_to_db(&mut db, &binary, &model, None).unwrap();
+        let mut facts = db.facts_of_kind(&binary, "field").unwrap();
+        for (module, base) in [
+            (None, Some("GameAssembly.dll+0x5000")),
+            (Some("Game.exe"), Some("Game.exe+0x5000")),
+            (Some("../Game.exe"), None),
+        ] {
+            let mut path = json!({"base_rva": "0x5000", "offsets": ["0xb8", "0x0"]});
+            if let Some(module) = module {
+                path["module"] = module.into();
+            }
+            facts[0].value["static_path"] = path;
+            let Ok(Some(class)) = stored_class(&db, &binary, &facts, "World") else {
+                panic!("no class");
+            };
+            assert_eq!(class.statics, ["current"]);
+            let found = class.static_paths.first();
+            assert_eq!(found.and_then(|path| path["base"].as_str()), base);
+        }
+    }
 
     #[derive(Default)]
     struct Calls {
