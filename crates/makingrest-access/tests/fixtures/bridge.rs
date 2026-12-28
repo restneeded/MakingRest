@@ -20,7 +20,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
     let mut memory: Vec<u8> = match mode {
         "blank" => vec![0; 64],
         "image" => image(),
-        "scene" | "scene-moves" | "scene-ends" => scene(),
+        _ if mode.starts_with("scene") => scene(mode),
         "large" | "large-gap" => (0..LARGE).map(|i| (i % 251) as u8).collect(),
         _ => (0..64).collect(),
     };
@@ -47,8 +47,15 @@ pub fn run(mode: &str, lock: Option<&str>) {
                 // After the first read of the entity's position, it moves or all memory is gone.
                 if op == "read" && request["address"] == BASE + 0x130 {
                     match mode {
-                        "scene-moves" => memory[0x130..0x134].copy_from_slice(&0f32.to_le_bytes()),
+                        "scene" => {}
                         "scene-ends" => memory.clear(),
+                        _ if mode.starts_with("scene") => {
+                            memory[0x130..0x134].copy_from_slice(&0f32.to_le_bytes());
+                            // The entity that is not in memory leaves the list.
+                            if mode == "scene-tears" {
+                                memory[0x88..0x90].fill(0);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -76,8 +83,9 @@ fn image() -> Vec<u8> {
 }
 
 /// The image with a perspective camera at 0x140, a pointer at 0x60 to an entity list, and two
-/// entities. The first has its position at 0x30, and the second is not in memory.
-fn scene() -> Vec<u8> {
+/// entities. The first has its position at 0x30, and the second is not in memory. The `healthy`
+/// and `hidden` scenes have only the first, which is behind the camera when it is hidden.
+fn scene(mode: &str) -> Vec<u8> {
     let mut memory = image();
     memory.resize(0x200, 0);
     let mut put = |at: usize, bytes: &[u8]| memory[at..at + bytes.len()].copy_from_slice(bytes);
@@ -86,8 +94,11 @@ fn scene() -> Vec<u8> {
     }
     put(0x60, &(BASE + 0x80).to_le_bytes());
     put(0x80, &(BASE + 0x100).to_le_bytes());
-    put(0x88, &0x9000u64.to_le_bytes());
-    for (axis, value) in [1f32, 1.0, 2.0].into_iter().enumerate() {
+    if !matches!(mode, "scene-healthy" | "scene-hidden") {
+        put(0x88, &0x9000u64.to_le_bytes());
+    }
+    let depth = if mode == "scene-hidden" { -2.0 } else { 2.0 };
+    for (axis, value) in [1f32, 1.0, depth].into_iter().enumerate() {
         put(0x130 + axis * 4, &value.to_le_bytes());
     }
     memory
@@ -156,7 +167,7 @@ fn list(mode: &str, op: &str) -> Value {
     assert!(offered, "asked for {op}");
     let size = match mode {
         "large" | "large-gap" => LARGE,
-        "scene" | "scene-moves" | "scene-ends" => 0x200,
+        _ if mode.starts_with("scene") => 0x200,
         _ => 64,
     };
     let mut item = if op == "modules" {

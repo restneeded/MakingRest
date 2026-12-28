@@ -185,8 +185,8 @@ pub struct VisualCheckArgs {
     #[arg(long, default_value_t = 3000)]
     maximum: usize,
     /// How many times to read them, up to 120. With more than 1, a frame must differ from
-    /// the others, except with --stream. The result has the frames and a `classification`, such
-    /// as StaleTransform or WrongCamera, also when no frame differs.
+    /// the others and the `classification` must be NoFailure, except with --stream. A failed
+    /// check also has the frames and the classification, such as StaleTransform or PooledEntity.
     #[arg(long, default_value_t = 1)]
     frames: u32,
     /// The milliseconds to wait between frames, up to 1000.
@@ -200,8 +200,8 @@ pub struct VisualCheckArgs {
 }
 
 /// Reads the scene of the session's process `frames` times, `interval_ms` apart. More than one
-/// frame must show a change, unless they are streamed. The target is opened once, only for a
-/// recipe that is ready, and through the provider selected for it.
+/// frame must show a change and no [`SceneFailure`], unless they are streamed. The target is
+/// opened once, only for a recipe that is ready, and through the provider selected for it.
 pub fn check_scene(
     args: VisualCheckArgs,
     session: Option<&WorkbenchSession>,
@@ -294,13 +294,26 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         "frame_count": captured.len(),
         "frames": captured,
     });
-    if captured.iter().all(|frame| frame.same_scene(&captured[0])) {
-        let error = ErrorEnvelope::from(TypedFailure::new(
+    let error = if captured.iter().all(|frame| frame.same_scene(&captured[0])) {
+        Some(TypedFailure::new(
             "FrameNotAdvancing",
             format!("all {frames} frames of the scene are the same"),
             not_advancing_fix(failure),
-        ));
-        common::print_json(&error.with_result(result))?;
+        ))
+    } else if failure != SceneFailure::NoFailure {
+        Some(TypedFailure::new(
+            "SceneValidationFailed",
+            format!(
+                "the {frames} frames of the scene change, but show {}",
+                failure.code()
+            ),
+            validation_fix(failure),
+        ))
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        common::print_json(&ErrorEnvelope::from(error).with_result(result))?;
         return Ok(ExitCode::from(1));
     }
     let mut out = json!({"ok": true});
@@ -326,6 +339,23 @@ fn not_advancing_fix(failure: SceneFailure) -> &'static str {
         _ => {
             "check that the game is running and its camera or an entity moves, or pass more --frames or a longer --interval-ms"
         }
+    }
+}
+
+/// What to do about frames that change but show `failure`.
+fn validation_fix(failure: SceneFailure) -> &'static str {
+    match failure {
+        SceneFailure::PooledEntity => {
+            "an entity in `errors` can never be read: check the entity_list, list_stride and position roles, and that the list has only live entities"
+        }
+        SceneFailure::Tearing => {
+            "the entities in `errors` can be read only in some frames: check that the list does not change while it is read, and run the check again"
+        }
+        SceneFailure::NoProjectedTargets => {
+            "no entity is on the screen: look at one in the game, and check the view_matrix and position roles, --width and --height"
+        }
+        // These say the same whether or not the frames change.
+        _ => not_advancing_fix(failure),
     }
 }
 

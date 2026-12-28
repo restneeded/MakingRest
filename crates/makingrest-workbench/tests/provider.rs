@@ -1208,12 +1208,12 @@ fn frames_of_a_scene_must_show_a_change() {
     assert_eq!(witness["entities"][0]["head_status"], Value::Null);
     assert_eq!(witness["errors"][0]["status"], "read_failed", "{witness}");
 
-    let env = Env::with_scene("scene-moves");
+    let env = Env::with_scene("scene-healthy");
     let (exit, value) = env.check_frames("3", "1");
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["ok"], true, "{value}");
-    // The list always has an entity that cannot be read.
-    assert_eq!(value["classification"], "PooledEntity", "{value}");
+    assert!(value.get("code").is_none(), "{value}");
+    assert_eq!(value["classification"], "NoFailure", "{value}");
     assert_eq!(value["frame_count"], 3, "{value}");
     let frames = value["frames"].as_array().unwrap();
     assert_eq!(frames.len(), 3, "{value}");
@@ -1222,6 +1222,44 @@ fn frames_of_a_scene_must_show_a_change() {
     assert_eq!(screen(1), &json!({"x": 400.0, "y": 100.0}));
     assert_stamps(frames);
     assert_eq!(unstamped(&frames[1]), unstamped(&frames[2]));
+}
+
+#[test]
+fn frames_that_change_must_show_no_failure() {
+    // How many entities could not be read in each frame.
+    for (mode, classification, errors) in [
+        ("scene-moves", "PooledEntity", [1, 1, 1]),
+        ("scene-tears", "Tearing", [1, 0, 0]),
+        ("scene-hidden", "NoProjectedTargets", [0, 0, 0]),
+    ] {
+        let env = Env::with_scene(mode);
+        let (exit, mut value) = env.check_frames("3", "1");
+        assert_eq!(exit, 1, "{mode}: {value}");
+        assert_eq!(value["code"], "SceneValidationFailed", "{mode}: {value}");
+        assert_eq!(value["classification"], classification, "{mode}: {value}");
+        assert_eq!(value["frame_count"], 3, "{mode}: {value}");
+        // The errors inside the frames have a shape of their own.
+        let frames = value.as_object_mut().unwrap().remove("frames").unwrap();
+        assert_failed_result(&value);
+        let frames = frames.as_array().unwrap();
+        assert_stamps(frames);
+        let found: Vec<_> = frames
+            .iter()
+            .map(|frame| frame["errors"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(found, errors, "{mode}");
+        // The entity that can be read did move.
+        let bytes = |at: usize| &frames[at]["entities"][0]["world"]["bytes"];
+        assert!(bytes(0).is_array(), "{mode}");
+        assert_ne!(bytes(0), bytes(1), "{mode}");
+
+        // A stream prints the same frames, and does not judge them.
+        let (exit, streamed, errors) = env.stream("3", "1");
+        assert_eq!((exit, errors.as_str()), (0, ""), "{mode}");
+        assert_stamps(&streamed);
+        let plain = |frames: &[Value]| frames.iter().map(unstamped).collect::<Vec<_>>();
+        assert_eq!(plain(&streamed), plain(frames), "{mode}");
+    }
 }
 
 /// The frame without when it was read.
@@ -1262,7 +1300,7 @@ fn one_frame_of_a_scene_is_printed_alone() {
 
 #[test]
 fn frames_and_their_interval_have_bounds() {
-    let env = Env::with_scene("scene-moves");
+    let env = Env::with_scene("scene-healthy");
     for (frames, interval_ms) in [("0", "16"), ("121", "16"), ("1", "1001"), ("2", "1001")] {
         env.frames_fail(frames, interval_ms, "InvalidArgument");
     }
