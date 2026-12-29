@@ -433,8 +433,13 @@ impl ReToolkit {
             out["target"]["main_binary"] = json!(main.display().to_string());
         }
         let binary = probe.main_binary.clone().unwrap_or(path.clone());
-        if matches!(probe.kind, TargetKind::Pe | TargetKind::DotnetAssembly)
-            && let Ok(pe) = PeFile::open(&binary)
+        if matches!(
+            probe.kind,
+            TargetKind::Pe
+                | TargetKind::DotnetAssembly
+                | TargetKind::UnityMono
+                | TargetKind::UnityIl2Cpp
+        ) && let Ok(pe) = PeFile::open(&binary)
         {
             let imports = pe.imports();
             out["pe"] = json!({
@@ -1457,7 +1462,10 @@ fn next_steps(probe: &Probe, tools: &Value) -> Vec<String> {
         TargetKind::Minidump => steps.push(
             "re_crash_analyze {\"path\": ...} for the faulting module, RVA, and stack".into(),
         ),
-        TargetKind::Pe | TargetKind::DotnetAssembly => {
+        TargetKind::Pe
+        | TargetKind::DotnetAssembly
+        | TargetKind::UnityMono
+        | TargetKind::UnityIl2Cpp => {
             steps.push("re_inspect view=summary|sections|imports|exports|strings is local and free".into());
             if probe.kind == TargetKind::DotnetAssembly {
                 steps.push("re_inspect view=types|native uses dnSpyEx C# metadata; re_decompile takes C# pseudocode and IL assembly by Type.Method".into());
@@ -1765,6 +1773,30 @@ mod tests {
         assert!(!ok);
         assert!(out.as_str().unwrap().contains("unknown view"), "{out}");
         assert_eq!(f.kit.stats().analysis_runs, 0);
+    }
+
+    #[test]
+    fn unity_programs_keep_native_pe_metadata_and_steps() {
+        for (sibling, kind) in [
+            ("game_Data/Managed/Assembly-CSharp.dll", "unity_mono"),
+            ("GameAssembly.dll", "unity_il2cpp"),
+        ] {
+            let f = fixture(4096);
+            let (ok, plain) = call(&f, "re_probe", json!({"path": "game.exe"}));
+            assert!(ok, "{plain}");
+            assert_eq!(plain["target"]["kind"], "pe");
+            let sibling = f.dir.path().join(sibling);
+            std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+            std::fs::write(sibling, tiny_pe(false)).unwrap();
+            let (ok, unity) = call(&f, "re_probe", json!({"path": "game.exe"}));
+            assert!(ok, "{unity}");
+            assert_eq!(unity["target"]["kind"], kind);
+            assert_eq!(unity["pe"]["imports"][0], "KERNEL32.dll (1)");
+            // Same metadata and guidance as the plain native program, so no C# steps.
+            assert_eq!(unity["pe"], plain["pe"]);
+            assert_eq!(unity["next"], plain["next"]);
+            assert!(!unity["next"].to_string().contains("dnSpyEx"), "{unity}");
+        }
     }
 
     #[test]

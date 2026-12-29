@@ -18,6 +18,9 @@ const STRINGS_SCAN: u64 = 64 * 1024 * 1024;
 pub enum TargetKind {
     Pe,
     DotnetAssembly,
+    UnityMono,
+    #[serde(rename = "unity_il2cpp")]
+    UnityIl2Cpp,
     Elf,
     MachO,
     Minidump,
@@ -147,12 +150,24 @@ fn sibling_hints(exe: &Path, probe: &mut Probe) {
     let Some(dir) = exe.parent() else { return };
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let data = dir.join(format!("{stem}_Data"));
+    // Only the native program takes a Unity kind: GameAssembly.dll itself, other DLLs
+    // and .NET assemblies in the same folder keep their own.
+    let is_program = probe.kind == TargetKind::Pe
+        && !exe
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
     if data.join("Managed").join("Assembly-CSharp.dll").is_file() {
+        if is_program {
+            probe.kind = TargetKind::UnityMono;
+        }
         probe.notes.push(format!(
             "Unity (Mono): game code is in {}",
             data.join("Managed").join("Assembly-CSharp.dll").display()
         ));
     } else if dir.join("GameAssembly.dll").is_file() {
+        if is_program {
+            probe.kind = TargetKind::UnityIl2Cpp;
+        }
         probe.notes.push(
             "Unity (IL2CPP): game code is native in GameAssembly.dll; use local assembly, direct references, strings, and byte/instruction search. Metadata is in *_Data/il2cpp_data"
                 .into(),
@@ -472,6 +487,65 @@ pub(crate) mod tests {
         assert!(p.notes.iter().any(|n| n.starts_with("Electron")));
         let asm = probe(&managed.join("Assembly-CSharp.dll")).unwrap();
         assert_eq!(asm.kind, TargetKind::DotnetAssembly);
+    }
+
+    /// Writes `Game.exe` with `siblings` beside it and returns the folder and program.
+    fn game_with(siblings: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Game.exe");
+        std::fs::write(&exe, tiny_pe(false)).unwrap();
+        for name in siblings {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, tiny_pe(false)).unwrap();
+        }
+        (dir, exe)
+    }
+
+    #[test]
+    fn unity_managed_layout_is_unity_mono() {
+        let (_dir, exe) = game_with(&["Game_Data/Managed/Assembly-CSharp.dll", "UnityPlayer.dll"]);
+        let p = probe(&exe).unwrap();
+        assert_eq!(p.kind, TargetKind::UnityMono);
+        assert_eq!(serde_json::to_value(p.kind).unwrap(), "unity_mono");
+        assert_eq!(p.path, exe);
+        assert_eq!(p.arch.as_deref(), Some("x86_64"));
+        assert_eq!(p.sha256, hash_file(&exe).unwrap());
+        assert!(p.notes.iter().any(|n| n.starts_with("Unity (Mono)")));
+    }
+
+    #[test]
+    fn unity_game_assembly_layout_is_unity_il2cpp() {
+        let (dir, exe) = game_with(&["GameAssembly.dll", "UnityPlayer.dll"]);
+        let p = probe(&exe).unwrap();
+        assert_eq!(p.kind, TargetKind::UnityIl2Cpp);
+        assert_eq!(serde_json::to_value(p.kind).unwrap(), "unity_il2cpp");
+        assert_eq!(p.path, exe);
+        assert_eq!(p.arch.as_deref(), Some("x86_64"));
+        assert_eq!(p.sha256, hash_file(&exe).unwrap());
+        assert!(p.notes.iter().any(|n| n.starts_with("Unity (IL2CPP)")));
+        // The native library and .NET files beside the program keep their own kind.
+        let library = probe(&dir.path().join("GameAssembly.dll")).unwrap();
+        assert_eq!(library.kind, TargetKind::Pe);
+        let tool = dir.path().join("Tool.exe");
+        std::fs::write(&tool, tiny_pe(true)).unwrap();
+        assert_eq!(probe(&tool).unwrap().kind, TargetKind::DotnetAssembly);
+    }
+
+    #[test]
+    fn unity_player_alone_stays_pe() {
+        let (_dir, exe) = game_with(&["UnityPlayer.dll"]);
+        let p = probe(&exe).unwrap();
+        assert_eq!(p.kind, TargetKind::Pe);
+        assert!(p.notes.iter().any(|n| n == "Unity player"));
+    }
+
+    #[test]
+    fn unrelated_pe_is_not_unity() {
+        let (_dir, exe) = game_with(&["other.dll"]);
+        let p = probe(&exe).unwrap();
+        assert_eq!(p.kind, TargetKind::Pe);
+        assert!(p.notes.is_empty());
     }
 
     #[test]
