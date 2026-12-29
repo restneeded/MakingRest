@@ -116,6 +116,14 @@ pub const PRESETS: &[Preset] = &[
         "OpenRouter",
     ),
     preset(
+        "oneprovider",
+        OpenAiCompat,
+        Some("https://api.oneprovider.dev/v1"),
+        Some("ONEPROVIDER_API_KEY"),
+        true,
+        "OneProvider",
+    ),
+    preset(
         "orcarouter",
         OpenAiCompat,
         Some("https://api.orcarouter.ai/v1"),
@@ -728,6 +736,24 @@ mod tests {
 
         let missing = resolve_with("openrouter:minimax/minimax-m4", "", &[]).unwrap_err();
         assert_eq!(missing, ModelError::MissingKey("OPENROUTER_API_KEY".into()));
+    }
+
+    #[test]
+    fn oneprovider_is_openai_compatible_and_needs_its_key() {
+        let r = resolve_with(
+            "oneprovider:gpt-6.1-sol",
+            "",
+            &[("ONEPROVIDER_API_KEY", "op-test")],
+        )
+        .unwrap();
+        assert_eq!(r.settings.kind, ProviderKind::OpenAiCompat);
+        assert_eq!(r.settings.base_url, "https://api.oneprovider.dev/v1");
+        assert_eq!(r.settings.api_key.as_ref().unwrap().expose(), "op-test");
+        assert_eq!(r.model, "gpt-6.1-sol");
+        let missing = resolve_with("oneprovider:gpt-6.1-sol", "", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("ONEPROVIDER_API_KEY"), "{missing}");
     }
 
     #[test]

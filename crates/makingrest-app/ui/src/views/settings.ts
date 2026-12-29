@@ -354,7 +354,7 @@ function sourceText(p: Provider, store: string): { text: string; cls: string } {
 }
 
 function keysTab(s: Settings, done: (s: Settings) => void): HTMLElement {
-  const order = ["openrouter", "orcarouter", "silkcompute", "venice", "uncensuredai", "refuseless"];
+  const order = ["openrouter", "oneprovider", "orcarouter", "silkcompute", "venice", "uncensuredai", "refuseless"];
   const rank = (p: Provider) => { const i = order.indexOf(p.name); return i < 0 ? order.length + (LOCAL.includes(p.name) ? 1 : 0) : i; };
   const rows = s.providers.filter((p) => p.api_key_env).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   return h("div.stack", { style: "gap:calc(18px * var(--space))" },
