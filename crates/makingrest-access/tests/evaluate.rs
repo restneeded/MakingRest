@@ -1029,6 +1029,8 @@ fn a_scene_is_serialized_with_its_points_and_errors() {
     assert_eq!(found["world_status"], "on_screen");
     assert_eq!(found["head_status"], "behind_camera");
     assert_eq!(found["visibility"], "visible");
+    assert_eq!(found["visibility_bound"], false);
+    assert_eq!(found["bone_visibility_bound"], false);
     assert_eq!(value["sequence"], 0);
     assert!(value["timestamp_ms"].as_u64().unwrap() > 0);
     assert_eq!(value["errors"][0]["entity"], 0x9000);
@@ -1433,6 +1435,14 @@ fn seen(frame: &SceneFrame) -> Vec<Visibility> {
     found.map(|found| found.visibility).collect()
 }
 
+/// Whether the visibility of each entity, and that of its bones, is from the recipe.
+fn bound(frame: &SceneFrame) -> Vec<(bool, bool)> {
+    let found = frame.entities.iter();
+    found
+        .map(|found| (found.visibility_bound, found.bone_visibility_bound))
+        .collect()
+}
+
 #[test]
 fn a_flag_of_any_width_is_visible_unless_it_is_zero() {
     for (ty, len) in [
@@ -1463,6 +1473,7 @@ fn a_flag_of_any_width_is_visible_unless_it_is_zero() {
             put(&mut root, entity(0) + 0x10, &bytes);
             let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
             assert_eq!(seen(&frame), [wanted], "{ty} {bytes:?}");
+            assert_eq!(bound(&frame), [(true, false)], "{ty} {bytes:?}");
             assert_eq!(frame.errors, []);
             assert_eq!(root.reads().last(), Some(&(entity(0) + 0x10, len)));
         }
@@ -1475,6 +1486,7 @@ fn a_recipe_without_visibility_shows_every_entity() {
         let root = scene_root(&[(SHOWN, SHOWN); 2]);
         let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
         assert_eq!(seen(&frame), [Visibility::Visible; 2]);
+        assert_eq!(bound(&frame), [(false, false); 2]);
         assert_eq!(frame.errors, []);
     }
 }
@@ -1516,9 +1528,11 @@ fn an_unreadable_flag_is_unknown_and_changes_no_position() {
     let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
     use Visibility::{Occluded, Unknown, Visible};
     assert_eq!(seen(&frame), [Visible, Occluded, Unknown, Visible]);
+    assert_eq!(bound(&frame), [(true, false); 4]);
     let mut same = frame.entities.clone();
     for found in &mut same {
         found.visibility = Visible;
+        found.visibility_bound = false;
     }
     assert_eq!(same, plain.entities);
     let errors = |frame: &SceneFrame| -> Vec<_> {
@@ -2153,11 +2167,14 @@ fn bones_seen(frame: &SceneFrame, index: usize) -> Vec<(u32, Visibility)> {
     bones.map(|bone| (bone.index, bone.visibility)).collect()
 }
 
-/// The frame with every bone visible, to compare the rest of it.
+/// The frame with every bone visible by default, to compare the rest of it.
 fn all_bones_seen(frame: &SceneFrame) -> Vec<makingrest_access::evaluate::SceneEntity> {
     let mut entities = frame.entities.clone();
     for bone in entities.iter_mut().flat_map(|found| &mut found.bones) {
         bone.visibility = Visibility::Visible;
+    }
+    for found in &mut entities {
+        found.bone_visibility_bound = false;
     }
     entities
 }
@@ -2193,6 +2210,7 @@ fn a_bone_mask_has_a_bit_for_each_bone_up_to_its_width() {
                 (bone, state)
             });
             assert_eq!(bones_seen(&frame, 0), wanted, "{ty} 0x{mask:x}");
+            assert_eq!(bound(&frame), [(false, true)], "{ty} 0x{mask:x}");
             // A bone without a bit is not a failed read.
             assert_eq!(frame.errors, []);
             let size = width as usize / 8;
@@ -2235,6 +2253,7 @@ fn a_bone_array_has_a_byte_for_each_bone() {
         let visual = visual_bones_seen(role, &links);
         let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
         assert_eq!(frame.errors, [], "{at}");
+        assert_eq!(bound(&frame), [(false, true)], "{at}");
         assert_eq!(
             bones_seen(&frame, 0),
             [
@@ -2267,6 +2286,7 @@ fn a_recipe_without_bone_visibility_shows_every_bone() {
         visual.roles.push(named("visibility", flag("u8")));
         let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
         assert_eq!(seen(&frame), [Visibility::Occluded]);
+        assert_eq!(bound(&frame), [(true, false)]);
         let wanted = [0, 1, 64].map(|bone| (bone, Visibility::Visible));
         assert_eq!(bones_seen(&frame, 0), wanted);
         assert!(frame.errors.iter().all(|e| e.role == "skeleton_root"));
@@ -2337,6 +2357,8 @@ fn an_unreadable_bone_visibility_is_unknown_and_changes_no_bone() {
     );
     assert_eq!(all_bones_seen(&frame), without.entities);
     let value = serde_json::to_value(&frame).unwrap();
+    assert_eq!(value["entities"][0]["visibility_bound"], false);
+    assert_eq!(value["entities"][0]["bone_visibility_bound"], true);
     let bones = &value["entities"][0]["bones"];
     assert_eq!(bones[0]["visibility"], "visible");
     assert_eq!(bones[1]["visibility"], "occluded");

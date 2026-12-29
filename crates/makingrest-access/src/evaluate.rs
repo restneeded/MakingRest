@@ -113,17 +113,22 @@ pub struct SceneEntity {
     /// `None` when the recipe has no head position.
     pub head_status: Option<ProjectionStatus>,
     pub visibility: Visibility,
+    /// Whether the recipe has a visibility. Without one, `visibility` is only the default.
+    pub visibility_bound: bool,
     /// `None` when the recipe has no generation, or when it or the visibility could not be read.
     pub visibility_generation: Option<VisibilityGeneration>,
     /// The bones that the links and the hitbox of the recipe name, each one once. Empty when the
     /// recipe has no skeleton, or the entity has none that can be found.
     pub bones: Vec<SceneBone>,
+    /// Whether the recipe has a visibility of bones. Without one, that of each bone is only the
+    /// default.
+    pub bone_visibility_bound: bool,
     /// The pairs of bone indexes to join, from the recipe.
     pub bone_links: Vec<(u32, u32)>,
 }
 
 impl SceneEntity {
-    /// Whether everything but the generation of the visibility is the same.
+    /// Whether everything that was read but the generation of the visibility is the same.
     fn same_entity(&self, other: &Self) -> bool {
         // Without `..`, so that a new field cannot be forgotten here.
         let Self {
@@ -135,8 +140,10 @@ impl SceneEntity {
             head_screen,
             head_status,
             visibility,
+            visibility_bound: _,
             visibility_generation: _,
             bones,
+            bone_visibility_bound: _,
             bone_links,
         } = self;
         *entity == other.entity
@@ -281,6 +288,7 @@ pub fn evaluate_scene_at(
             Ok((world, head)) => {
                 let (world_screen, world_status) = project(&world)?;
                 let projected = head.as_ref().map(project).transpose()?;
+                let visibility_bound = visibility.is_some();
                 let visibility = match visibility.map(read) {
                     None => Visibility::Visible,
                     Some(Ok(flag)) if flag.bytes.iter().all(|byte| *byte == 0) => {
@@ -374,8 +382,10 @@ pub fn evaluate_scene_at(
                     head_screen: projected.and_then(|(point, _)| point),
                     head_status: projected.map(|(_, status)| status),
                     visibility,
+                    visibility_bound,
                     visibility_generation,
                     bones,
+                    bone_visibility_bound: bone_visibility.is_some(),
                     bone_links: skeleton
                         .as_ref()
                         .map(|skeleton| skeleton.links.clone())

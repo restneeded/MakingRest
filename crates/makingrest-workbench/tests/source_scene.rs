@@ -362,6 +362,8 @@ fn a_native_scene_has_the_visibility_of_each_player() {
     let found = scene(&game, &recipe, 4).unwrap();
     let seen: Vec<_> = found.entities.iter().map(|e| e.visibility).collect();
     assert_eq!(seen, [Visible, Occluded, Visible, Occluded]);
+    assert!(found.entities.iter().all(|e| e.visibility_bound));
+    assert!(found.entities.iter().all(|e| !e.bone_visibility_bound));
     assert_eq!(found.errors, []);
 }
 
@@ -445,10 +447,13 @@ fn a_native_scene_has_the_visibility_of_each_bone_in_a_player() {
     for (entity, wanted) in found.entities.iter().zip(wanted) {
         let seen: Vec<_> = entity.bones.iter().map(|b| b.visibility).collect();
         assert_eq!(seen, wanted);
+        assert!(entity.bone_visibility_bound);
     }
 
     // Without the role every bone is visible.
     let found = scene(&game, &recipe_of(false, false, true), 2).unwrap();
+    assert!(found.entities.iter().all(|e| !e.visibility_bound));
+    assert!(found.entities.iter().all(|e| !e.bone_visibility_bound));
     let mut bones = found.entities.iter().flat_map(|entity| &entity.bones);
     assert!(bones.all(|bone| bone.visibility == Visible));
 }

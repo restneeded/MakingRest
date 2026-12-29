@@ -394,6 +394,7 @@ fn an_unreal_sdk_leads_to_the_scene_of_its_world() {
     let found = scene(&game, &recipe, 3).unwrap();
     assert_eq!(found.camera.address, CAMERA + 0x240);
     assert_eq!(found.camera.bytes, bytes(&PERSPECTIVE));
+    assert!(found.entities.iter().all(|e| !e.visibility_bound));
     assert_eq!(found.errors, []);
     assert_eq!(found.entities.len(), 3);
     let (near, far) = (Some((600.0, 100.0)), Some((500.0, 150.0)));
@@ -474,6 +475,8 @@ fn an_unreal_scene_has_the_visibility_of_each_mesh() {
     let found = scene(&game(NEAR), &recipe, 3).unwrap();
     let seen: Vec<_> = found.entities.iter().map(|e| e.visibility).collect();
     assert_eq!(seen, [Visible, Occluded, Unknown]);
+    assert!(found.entities.iter().all(|e| e.visibility_bound));
+    assert!(found.entities.iter().all(|e| !e.bone_visibility_bound));
     assert_eq!(pixels(found.entities[2].world_screen), Some((500.0, 150.0)));
     assert_eq!(found.errors.len(), 1);
     assert_eq!(found.errors[0].entity, actor(2));
@@ -568,6 +571,7 @@ fn an_unreal_scene_has_the_visibility_of_each_bone_in_an_array() {
     ]) {
         let seen: Vec<_> = entity.bones.iter().map(|b| b.visibility).collect();
         assert_eq!(seen, wanted);
+        assert!(entity.bone_visibility_bound);
         // Every bone still has its place.
         assert!(entity.bones.iter().all(|bone| bone.status == OnScreen));
     }

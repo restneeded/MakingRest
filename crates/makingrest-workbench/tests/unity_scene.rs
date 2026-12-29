@@ -319,6 +319,8 @@ fn a_unity_scene_has_the_visibility_of_each_body() {
     assert_eq!(role.unwrap().ty.as_deref(), Some("bool"));
     let found = frame(&game, &with, 0);
     assert_eq!(seen(&found), [Visible, Occluded, Unknown]);
+    assert!(found.entities.iter().all(|e| e.visibility_bound));
+    assert!(found.entities.iter().all(|e| !e.bone_visibility_bound));
     let points: Vec<_> = found
         .entities
         .iter()
@@ -335,6 +337,7 @@ fn a_unity_scene_has_the_visibility_of_each_body() {
     assert_eq!(without.status, "READY", "{without:?}");
     let found = frame(&game, &without, 0);
     assert_eq!(seen(&found), [Visible; 3]);
+    assert!(found.entities.iter().all(|e| !e.visibility_bound));
     assert_eq!(found.errors, []);
 }
 
@@ -413,6 +416,7 @@ fn a_unity_scene_has_the_visibility_of_each_bone_in_a_mask() {
     let wanted = [Occluded, Visible, Occluded, Visible, Occluded, Unknown];
     assert!(bones(1).into_iter().eq(indexes.into_iter().zip(wanted)));
     assert_eq!(seen(&first), [Visible, Occluded]);
+    assert!(first.entities.iter().all(|e| e.bone_visibility_bound));
     assert_eq!(first.errors, []);
 
     let next = frame(&game(FAR), &recipe, 1);
