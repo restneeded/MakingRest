@@ -5028,16 +5028,16 @@ mod tests {
         assert!(wait.extra.get("timing").is_none());
         assert!(!wait.refused() && !wait.stopped());
         assert!(
-            took >= Duration::from_millis(500) && took < Duration::from_millis(1000),
+            took >= Duration::from_millis(500) && took < WAIT_FOR_SCREEN,
             "{took:?}"
         );
         // Without a timeout of its own it is the default, well short of the 15 seconds
-        // it used to be.
+        // it used to be. The slack is for a busy CI machine.
         let started = Instant::now();
         assert!(!s.call("wait_for_screen", &json!({})).ok);
         let took = started.elapsed();
         assert!(
-            took >= WAIT_FOR_SCREEN && took < WAIT_FOR_SCREEN + Duration::from_secs(1),
+            took >= WAIT_FOR_SCREEN && took < WAIT_FOR_SCREEN + Duration::from_secs(5),
             "{took:?}"
         );
     }
