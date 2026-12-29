@@ -4048,6 +4048,7 @@ mod tests {
                 dir.path(),
                 None,
                 None,
+                None,
             )
             .unwrap()
             .unwrap()
