@@ -458,3 +458,106 @@ test("Tab stays in the welcome window and Escape goes back to its button", { ski
   assert.deepEqual(seen, [["Choose model", "solid"], ["New run", "solid"], ["Close", "solid"]]);
   assert.equal(await page.run(() => document.activeElement!.textContent), "Show welcome");
 });
+
+/** Opens the Memory preview from the keyboard, with a brief of this many lines. */
+async function openMemoryPreview(lines = 1) {
+  await page.size(980, 640, 1);
+  await openScreen("Memory games");
+  await page.run((lines) => {
+    const inside = (window as any).__TAURI_INTERNALS__;
+    const invoke = inside.invoke;
+    inside.invoke = async (command: string, args: unknown) => {
+      const value = await invoke(command, args);
+      return command === "memory_game_brief" ? { ...value, text: "a line\n".repeat(lines) } : value;
+    };
+  }, lines);
+  await tabTo("header.head .btn-line:first-child");
+  await page.press("Enter");
+  await page.run(async () => {
+    for (let i = 0; i < 200 && !document.querySelector(".mem-modal-card pre"); i++) await new Promise((r) => setTimeout(r, 25));
+  });
+}
+
+/** The control with the focus, by its place in the preview. */
+const previewFocus = () => page.run(() => {
+  const at = document.activeElement!;
+  if (!at.closest(".mem-modal-card")) return `outside: ${at.tagName} ${at.textContent!.slice(0, 20)}`;
+  return at.getAttribute("placeholder") ?? (at.tagName === "BUTTON" ? at.textContent! : at.tagName);
+});
+
+const previewClosed = () => page.run(() => ({
+  open: !!document.querySelector(".mem-modal-overlay"), inert: document.querySelector("#app")!.hasAttribute("inert"), focus: document.activeElement!.textContent,
+}));
+
+test("the Memory preview is a named modal dialog that takes the focus", { skip }, async () => {
+  await openMemoryPreview();
+  assert.deepEqual(await page.run(() => {
+    const card = document.querySelector(".mem-modal-card")!;
+    return [card.getAttribute("role"), card.getAttribute("aria-modal"), document.getElementById(card.getAttribute("aria-labelledby")!)?.textContent];
+  }), ["dialog", "true", "What a run sees"]);
+  assert.equal(await previewFocus(), "Close");
+});
+
+for (const [name, lines, stops] of [
+  ["Tab", 1, ["Close", "SELECT", "SELECT", "Goal of the run", "Try a memory search"]],
+  ["Tab, with a brief that scrolls,", 80, ["Close", "SELECT", "SELECT", "Goal of the run", "PRE", "Try a memory search"]],
+] as [string, number, string[]][]) {
+  test(`${name} stays in the Memory preview both ways`, { skip }, async () => {
+    await openMemoryPreview(lines);
+    for (const shift of [false, true]) {
+      const seen = [await previewFocus()];
+      for (let i = 0; i < stops.length; i++) {
+        await page.press("Tab", shift);
+        seen.push(await previewFocus());
+      }
+      assert.deepEqual(seen, shift ? ["Close", ...stops.toReversed()] : [...stops, "Close"]);
+    }
+  });
+}
+
+test("Tab stays in the Memory preview when a found text that scrolls comes last", { skip }, async () => {
+  await openMemoryPreview();
+  await page.run(async () => {
+    const inside = (window as any).__TAURI_INTERNALS__;
+    const invoke = inside.invoke;
+    inside.invoke = (command: string, args: unknown) => command === "memory_game_search" ? Promise.resolve(Array(80).fill("a line")) : invoke(command, args);
+    const query = document.querySelector<HTMLInputElement>("[placeholder='Try a memory search']")!;
+    query.value = "line";
+    query.dispatchEvent(new Event("input"));
+    for (let i = 0; i < 200 && document.querySelectorAll(".mem-modal-card pre").length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+  });
+  await page.press("Tab", true);
+  assert.equal(await previewFocus(), "PRE");
+  await page.press("Tab");
+  assert.equal(await previewFocus(), "Close");
+});
+
+test("Tab comes back into the Memory preview after a click on its text", { skip }, async () => {
+  for (const [shift, stop] of [[false, "Close"], [true, "Try a memory search"]] as const) {
+    await openMemoryPreview();
+    await page.run(() => document.querySelector<HTMLElement>(".mem-modal-card")!.focus());
+    await page.press("Tab", shift);
+    assert.equal(await previewFocus(), stop);
+  }
+});
+
+test("Escape, Close and a click beside the Memory preview go back to its button", { skip }, async () => {
+  for (const how of ["Escape", "Enter", "beside"]) {
+    await openMemoryPreview();
+    if (how === "beside") await page.run(() => document.querySelector<HTMLElement>(".mem-modal-overlay")!.click());
+    else await page.press(how);
+    assert.deepEqual(await previewClosed(), { open: false, inert: false, focus: "Preview" }, how);
+  }
+});
+
+test("the page behind the Memory preview cannot be reached", { skip }, async () => {
+  await openMemoryPreview();
+  const reached = await page.run(() => [...document.querySelectorAll<HTMLElement>("#app button, #app input, #app select, #app [tabindex]")]
+    .filter((e) => { e.focus(); return document.activeElement === e; }).length);
+  assert.equal(reached, 0);
+  assert.equal(await previewFocus(), "Close");
+  await page.press("Escape");
+  await page.press("Enter");
+  assert.equal(await previewFocus(), "Close", "it opens again");
+  assert.equal(await page.run(() => document.querySelectorAll(".mem-modal-overlay").length), 1);
+});

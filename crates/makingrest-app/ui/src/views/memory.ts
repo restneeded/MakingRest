@@ -928,19 +928,39 @@ export function memoryView(app: App): HTMLElement {
 
   // ----- what a run sees preview -----
 
-  function openPreviewModal() {
+  function openPreviewModal(opened: Event) {
+    const opener = opened.currentTarget as HTMLElement;
+    const behind = document.getElementById("app");
     const overlay = h("div.mem-modal-overlay", { onclick: (e: Event) => { if (e.target === overlay) close(); } });
-    const card = h("div.mem-modal-card");
+    const card = h("div.mem-modal-card", { role: "dialog", "aria-modal": "true", "aria-labelledby": "mem-preview-title", tabindex: "-1" });
     const content = h("div.stack", { style: "gap:calc(12px * var(--space))" });
-    const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      overlay.remove();
+      behind?.removeAttribute("inert");
+      opener.focus({ preventScroll: true });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); close(); return; }
+      if (e.key !== "Tab") return;
+      // The browser also stops at a text that scrolls.
+      const stops = [...card.querySelectorAll<HTMLElement>("button, select, input, pre")]
+        .filter((el) => el.tagName !== "PRE" || el.scrollHeight > el.clientHeight);
+      const at = stops.indexOf(document.activeElement as HTMLElement);
+      if (at !== -1 && at !== (e.shiftKey ? 0 : stops.length - 1)) return;
+      e.preventDefault();
+      stops[e.shiftKey ? stops.length - 1 : 0].focus();
+    };
+    const closeButton = h("button.btn.btn-quiet", { onclick: close }, "Close");
     document.addEventListener("keydown", onKey);
     clear(card,
-      h("div.card-head", h("div", h("div.label", "Run preview"), h("h3", "What a run sees")),
-        h("button.btn.btn-quiet", { onclick: close }, "Close")),
+      h("div.card-head", h("div", h("div.label", "Run preview"), h("h3", { id: "mem-preview-title" }, "What a run sees")),
+        closeButton),
       h("div.card-pad", content));
     overlay.append(card);
     document.body.append(overlay);
+    behind?.setAttribute("inert", "");
+    closeButton.focus({ preventScroll: true });
     (async () => {
       if (!games.length) {
         clear(content, h("div.empty", h("div.big", "No game profiles yet"),
