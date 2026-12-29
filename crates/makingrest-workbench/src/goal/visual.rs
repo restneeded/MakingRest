@@ -8,7 +8,7 @@ use makingrest_access::{FrameStamp, SceneFailure, SceneFrame, classify_scene, ev
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::source::Provenance;
-use makingrest_wbcore::{Mode, Source, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -263,13 +263,7 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         ));
     }
     crate::cmd::backend::require_ready()?;
-    let (root_kind, pid) = match session {
-        Some(session) if session.mode == Mode::Dma => {
-            ("dma", crate::cmd::backend::dma_pid(session)?)
-        }
-        _ => ("auto", common::resolve_pid(None, true)?),
-    };
-    let root = common::open_root(root_kind, pid, None)?;
+    let (_, root) = common::open_target(None, true, "auto", None)?;
     // The system clock can be set back during the check, so it is read only once.
     let (started_ms, started) = (now_ms(), Instant::now());
     let evaluate = |sequence: u32| {

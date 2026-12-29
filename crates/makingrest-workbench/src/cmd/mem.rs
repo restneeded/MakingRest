@@ -25,19 +25,17 @@ pub struct TargetArgs {
     /// Use the pid from the session file.
     #[arg(long)]
     pub session: bool,
-    /// `auto`, `process`, or `dma`.
+    /// `auto`, `process`, or `dma`. In a DMA session `auto` is `dma`.
     #[arg(long, default_value = "auto")]
     pub root: String,
-    /// MemProcFS mount root for `--root dma`.
+    /// MemProcFS mount root for DMA.
     #[arg(long)]
     pub dma_root: Option<PathBuf>,
 }
 
 impl TargetArgs {
     fn open(&self) -> WbResult<(u32, Box<dyn MemoryAccess>)> {
-        let pid = common::resolve_pid(self.pid, self.session)?;
-        let root = common::open_root(&self.root, pid, self.dma_root.as_deref())?;
-        Ok((pid, root))
+        common::open_target(self.pid, self.session, &self.root, self.dma_root.as_deref())
     }
 }
 
@@ -1157,9 +1155,9 @@ fn scan(args: MemScanArgs) -> Result<ExitCode, TypedFailure> {
 
 fn snap(args: MemSnapArgs) -> Result<ExitCode, TypedFailure> {
     let path = common::snapshot_path(&args.tag)?;
-    let pid = common::resolve_pid(args.target.pid, args.target.session)?;
-    let target =
-        common::open_snapshot_root(&args.target.root, pid, args.target.dma_root.as_deref())?;
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
     let session = common::load_session().ok().flatten();
     let binary_id = session.and_then(|s| s.binary.map(|b| b.sha256));
     let mut snapshot = makingrest_access::snapshot(

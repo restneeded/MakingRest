@@ -1,7 +1,8 @@
 //! `makingrest-wb session init|attach|show`
 
+use crate::cmd::backend;
 use crate::common;
-use crate::remote_target::{LocalCopy, local_copy};
+use crate::remote_target::{LocalCopy, RemoteGame, local_copy};
 use clap::Subcommand;
 use makingrest_bindb::BinaryRow;
 use makingrest_target::{find_target, probe_admin, probe_anti_cheat, probe_process};
@@ -54,13 +55,28 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                 })?;
             }
 
+            // A DMA pid is not one of this machine's, so the file identifies the process and
+            // the DMA root confirms it.
+            let dma_pid = pid.filter(|_| session.mode == Mode::Dma);
+            let mut binary = binary;
+            if session.mode == Mode::Dma {
+                if pid.is_none() && name.is_some() {
+                    return Err(backend::dma_needs_pid());
+                }
+                if pid.is_some() && binary.is_none() {
+                    binary = RemoteGame::declared("")
+                        .map(|game| game.exe().into())
+                        .or_else(|| session.binary.as_ref().map(|b| b.path.clone().into()));
+                }
+            }
+
             if pid.is_none() && name.is_none() && binary.is_some() {
                 // Switching from a live target to a file target must not retain its PID.
                 session.process = None;
                 session.root_kind = "file".into();
             }
 
-            let mut target_proc_pid = pid;
+            let mut target_proc_pid = pid.filter(|_| dma_pid.is_none());
             let mut image_path: Option<String> = None;
             let mut arch: Option<String> = None;
             let mut image_base: Option<u64> = None;
@@ -69,7 +85,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
             let mut binary_id: Option<String> = None;
             let mut copy = None;
 
-            if let Some(pid) = pid {
+            if let Some(pid) = target_proc_pid {
                 let target = probe_process(pid)?;
                 session.set_process(ProcessInfo {
                     pid: target.pid,
@@ -125,11 +141,24 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                     image_base = Some(report.image_base);
                     pe_timestamp = Some(report.timestamp);
                 }
-            } else if session.binary.is_none() {
+            } else if session.binary.is_none() && dma_pid.is_none() {
                 return Err(TypedFailure::invalid_argument(
                     "no target was given",
                     "pass --pid <pid>, --name <exe>, or --binary <path>",
                 ));
+            }
+
+            if let Some(pid) = dma_pid {
+                let binary = binary_id.as_ref().map(|sha| BinaryInfo {
+                    path: image_path.clone().unwrap_or_default(),
+                    sha256: sha.clone(),
+                    size,
+                    arch: arch.clone(),
+                    image_base,
+                    pe_timestamp,
+                });
+                session.set_process(backend::dma_process(pid, binary.as_ref())?);
+                session.root_kind = "dma".into();
             }
 
             if let Some(sha) = binary_id.clone() {
@@ -159,7 +188,9 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                     image_base,
                     pe_timestamp,
                 });
-                session.root_kind = if session.process.is_some() {
+                session.root_kind = if dma_pid.is_some() {
+                    "dma".into()
+                } else if session.process.is_some() {
                     "process".into()
                 } else {
                     "file".into()
@@ -277,6 +308,14 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
         }
         SessionCmd::Attach { pid } => {
             let mut session = common::require_session()?;
+            if session.mode == Mode::Dma {
+                session.set_process(backend::dma_process(pid, session.binary.as_ref())?);
+                session.root_kind = "dma".into();
+                session.touch();
+                common::save_session(&mut session)?;
+                common::print_json(&session)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let target = probe_process(pid)?;
             if let Some(binary) = &session.binary
                 && binary.sha256 != target.binary_id

@@ -14,7 +14,7 @@ use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::provider::{AttemptStage, BRIDGE_ENV};
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{
-    BinaryId, BinaryInfo, BridgeConfig, Confidence, FactStatus, ProcessInfo, ProviderAttempt,
+    BinaryId, BinaryInfo, BridgeConfig, Confidence, FactStatus, Mode, ProcessInfo, ProviderAttempt,
     ProviderId, Source, TypedFailure, WbResult, WorkbenchSession,
 };
 use serde::Serialize;
@@ -117,6 +117,15 @@ pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<
                         "pass --dma-root <mount> (for example M:\\) or set [dma] memprocfs_root",
                     )
                 })?;
+            // A mount that lists processes but not this one is fine: the pid is what is wrong.
+            let processes = root.join("pid");
+            if processes.is_dir() && !processes.join(pid.to_string()).is_dir() {
+                return Err(TypedFailure::new(
+                    "ProcessNotFound",
+                    format!("the DMA target has no process with pid {pid}"),
+                    "start the game if it is not running, find its pid on the DMA target, then run `makingrest-wb session attach --pid <pid>`",
+                ));
+            }
             let config = MemProcFsConfig {
                 root,
                 pid,
@@ -393,14 +402,62 @@ fn match_id_prefix(prefix: &str, known: Vec<String>) -> WbResult<Option<String>>
     }
 }
 
-pub fn resolve_pid(pid: Option<u32>, use_session: bool) -> WbResult<u32> {
+/// Whether pids belong to the DMA target, which can be another machine. The session says so,
+/// or the run when there is no session yet.
+pub fn is_dma_run() -> WbResult<bool> {
+    let mode = match load_session()? {
+        Some(session) => Some(session.mode),
+        None => std::env::var("MAKINGREST_MODE")
+            .ok()
+            .and_then(|mode| mode.parse().ok()),
+    };
+    Ok(mode == Some(Mode::Dma))
+}
+
+/// Opens the process a command is for, and returns its pid too.
+pub fn open_target(
+    pid: Option<u32>,
+    use_session: bool,
+    kind: &str,
+    dma_root: Option<&Path>,
+) -> WbResult<(u32, Box<dyn MemoryAccess>)> {
+    let (pid, kind) = resolve_target(pid, use_session, kind)?;
+    Ok((pid, open_root(kind, pid, dma_root)?))
+}
+
+/// The pid a command is for and the root to open it with. In a DMA run `auto` is DMA, and the
+/// session's pid is never looked up among the processes of this machine.
+pub fn resolve_target(
+    pid: Option<u32>,
+    use_session: bool,
+    kind: &str,
+) -> WbResult<(u32, &'static str)> {
+    let asked = kind;
+    let mut kind = root_kind(kind)?;
+    // A bridge is a local provider too, so asking for it is not leaving the choice open.
+    let open_choice = matches!(asked.trim().to_ascii_lowercase().as_str(), "auto" | "");
     if let Some(pid) = pid {
-        return Ok(pid);
+        if open_choice && is_dma_run()? {
+            kind = "dma";
+        }
+        return Ok((pid, kind));
     }
     if use_session {
         let session = require_session()?;
         if let Some(process) = session.process {
-            return verify_session_process(&process);
+            if session.mode != Mode::Dma {
+                return Ok((verify_session_process(&process)?, kind));
+            }
+            if kind != "dma" && !open_choice {
+                return Err(TypedFailure::invalid_argument(
+                    format!(
+                        "the session's process (pid {}) is on the DMA target, so no local provider can open it",
+                        process.pid
+                    ),
+                    "leave the root or provider out, or use --root dma",
+                ));
+            }
+            return Ok((process.pid, "dma"));
         }
         return Err(TypedFailure::new(
             "SessionNoProcess",

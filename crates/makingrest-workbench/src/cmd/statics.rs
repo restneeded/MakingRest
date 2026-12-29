@@ -672,8 +672,12 @@ fn find_batch(
                 .collect()
         }),
         [module] => {
-            let pid = common::resolve_pid(target.pid, target.session)?;
-            let reader = common::open_root(&target.root, pid, target.dma_root.as_deref())?;
+            let (_, reader) = common::open_target(
+                target.pid,
+                target.session,
+                &target.root,
+                target.dma_root.as_deref(),
+            )?;
             let module = makingrest_access::find_module(&reader.modules()?, module)?;
             let results = find_entries(reader.as_ref(), &module, &entries);
             (Some(module.name), results)
@@ -814,8 +818,7 @@ fn sig_cmd(action: SigCmd) -> Result<ExitCode, TypedFailure> {
             };
             let module_name =
                 target_module(module.as_deref(), hint.as_deref(), session_data.as_ref())?;
-            let pid = common::resolve_pid(pid, session)?;
-            let reader = common::open_root(&root, pid, dma_root.as_deref())?;
+            let (_, reader) = common::open_target(pid, session, &root, dma_root.as_deref())?;
             let rva = makingrest_static::scan_live(reader.as_ref(), &module_name, &sig)?;
             let modules = reader.modules()?;
             let m = makingrest_access::find_module(&modules, &module_name)?;

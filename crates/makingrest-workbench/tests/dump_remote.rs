@@ -822,9 +822,29 @@ fn known_bytes_come_from_a_copy(env: &Env) {
     let name = program.file_name().unwrap().to_str().unwrap();
     let remote = game.dir.join(name);
     std::fs::copy(&program, &remote).unwrap();
-    let pid = std::process::id().to_string();
-    let dma = |args: &[&str]| env.dma(wb, &game.exe, Some(&game.dir), args);
-    let (exit, value) = dma(&["session", "init", "--pid", &pid]);
+    // The header of the program where the DMA target has it loaded.
+    let mount = env.path("mount");
+    let process = mount.join("pid").join("4242");
+    std::fs::create_dir_all(&process).unwrap();
+    let mut memory = vec![0; 0x1000];
+    memory.extend(&std::fs::read(&remote).unwrap()[..0x1000]);
+    std::fs::write(process.join("memory.pmem"), memory).unwrap();
+    std::fs::write(
+        process.join("modules.txt"),
+        format!("{name} 0x1000 0x1000\n"),
+    )
+    .unwrap();
+    let dma = |args: &[&str]| {
+        let mut command = env.command(wb, args);
+        command
+            .env("MAKINGREST_MODE", "dma")
+            .env("MAKINGREST_DMA_ROOT", &mount)
+            .env("MAKINGREST_REMOTE_ENDPOINT", &env.endpoint)
+            .env("MAKINGREST_REMOTE_TARGET_EXE", &remote)
+            .env("MAKINGREST_REMOTE_GAME_DIR", &game.dir);
+        run(&mut command)
+    };
+    let (exit, value) = dma(&["session", "init", "--pid", "4242"]);
     assert_eq!(exit, 0, "{value}");
     // A full path would be a file here, because the agent shares this machine.
     let file = env.path(wb).join("session.json");
@@ -832,19 +852,19 @@ fn known_bytes_come_from_a_copy(env: &Env) {
     session["binary"]["path"] = json!(name);
     std::fs::write(&file, session.to_string()).unwrap();
 
-    let (exit, value) = dma(&["backend", "probe", "process"]);
+    let (exit, value) = dma(&["backend", "probe"]);
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["known_bytes"]["source"], json!(name), "{value}");
     assert_eq!(value["status"], "validated", "{value}");
-    let copies = env.path(wb).join("target-files").join(key(&game.exe));
+    let copies = env.path(wb).join("target-files").join(key(&remote));
     assert!(copies.join(name).is_file());
 
     update(&remote);
-    let (_, value) = dma(&["backend", "probe", "process"]);
-    assert_eq!(value["failure"]["code"], "BinaryChanged", "{value}");
+    let (exit, value) = dma(&["backend", "probe"]);
+    assert_eq!((exit, &value["code"]), (1, &json!("BinaryChanged")));
     std::fs::remove_file(&remote).unwrap();
-    let (_, value) = dma(&["backend", "probe", "process"]);
-    assert_eq!(value["failure"]["code"], "BadTargetPath", "{value}");
+    let (exit, value) = dma(&["session", "attach", "--pid", "4242"]);
+    assert_eq!((exit, &value["code"]), (1, &json!("BadTargetPath")));
 }
 
 /// The only test in this file, because it sets this process's `MAKINGREST_HOME`.

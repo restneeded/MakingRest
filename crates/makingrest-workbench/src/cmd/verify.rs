@@ -399,8 +399,7 @@ fn revert(
             TypedFailure::invalid_argument(e, "pass --type u32/f32/... for the write revert")
         })?;
         let session = common::load_session().ok().flatten();
-        let pid = common::resolve_pid(args.pid, session.is_some())?;
-        let root = common::open_root(&args.root, pid, None)?;
+        let (_, root) = common::open_target(args.pid, session.is_some(), &args.root, None)?;
         let reference = makingrest_wbcore::address::AddressRef::parse_loose(
             addr_text.trim(),
             args.module.as_deref(),
@@ -960,6 +959,40 @@ mod tests {
                 std::fs::read(&memory).unwrap()[0x1000..0x1004],
                 [7, 0, 0, 0]
             );
+            assert_eq!(env.requests(), "");
+        }
+
+        /// The session's pid is one no local process has, and the bridge would serve the write.
+        #[test]
+        fn a_dma_session_reverts_through_dma() {
+            const REMOTE_PID: u32 = 0xdead_beef;
+            let env = Env::new(Some("ok"), Some(ProviderId::ConfiguredBridge));
+            let path = env.dir.path().join("session.json");
+            let mut session = WorkbenchSession::load(&path).unwrap().unwrap();
+            session.mode = makingrest_wbcore::Mode::Dma;
+            session.process.as_mut().unwrap().pid = REMOTE_PID;
+            session.save(&path).unwrap();
+
+            let processes = env.dir.path().join("mount").join("pid");
+            std::fs::create_dir_all(&processes).unwrap();
+            let error = env.revert("0x1000", "auto");
+            assert_eq!(error["code"], "ProcessNotFound", "{error}");
+
+            let process = processes.join(REMOTE_PID.to_string());
+            std::fs::create_dir_all(&process).unwrap();
+            let memory = process.join("memory.pmem");
+            std::fs::write(&memory, vec![0xAB; 0x2000]).unwrap();
+            let report = env.revert("0x1000", "auto");
+            assert_eq!(report["revert"]["after_revert"], REVERTED, "{report}");
+            assert_eq!(
+                std::fs::read(&memory).unwrap()[0x1000..0x1004],
+                [7, 0, 0, 0]
+            );
+
+            session.process = None;
+            session.save(&path).unwrap();
+            let error = env.revert("0x1000", "auto");
+            assert_eq!(error["code"], "SessionNoProcess", "{error}");
             assert_eq!(env.requests(), "");
         }
     }

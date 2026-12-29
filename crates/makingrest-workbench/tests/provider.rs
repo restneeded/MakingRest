@@ -772,11 +772,15 @@ fn dma_is_reported_apart_from_the_local_providers() {
     let env = Env::new();
     env.init_session();
     env.change_session(|s| s.mode = Mode::Dma);
-    for value in [env.status(), env.probe("process")] {
-        assert_eq!(value["dma"]["mode"], true, "{value}");
-        assert_eq!(value["dma"]["root"], Value::Null, "{value}");
-        assert_eq!(value["dma"]["status"], "unprobed", "{value}");
-    }
+    let value = env.status();
+    assert_eq!(value["dma"]["mode"], true, "{value}");
+    assert_eq!(value["dma"]["root"], Value::Null, "{value}");
+    assert_eq!(value["dma"]["status"], "unprobed", "{value}");
+    // The session's pid is not one of this machine's, even when a process here has it.
+    let (exit, value) = env.wb(&["backend", "probe", "--provider", "process"]);
+    assert_eq!((exit, &value["code"]), (1, &json!("InvalidArgument")));
+    assert_error(&value);
+    assert_eq!(env.status()["last_attempt"], Value::Null);
     // It is not a provider that can be probed here.
     let (exit, value) = env.wb(&["backend", "probe", "--provider", "dma"]);
     assert_eq!(exit, 2, "{value}");
@@ -1807,6 +1811,268 @@ fn a_dma_scene_without_a_mount_never_falls_back_to_a_local_provider() {
     env.dma_scene_fails(None, "DmaUnavailable");
     let missing = env.dir.path().join("missing");
     env.dma_scene_fails(Some(&missing), "MountUnavailable");
+}
+
+impl Env {
+    /// A DMA session on `REMOTE_PID` with a mount that has it. The selected bridge would serve
+    /// the reads, so using it would succeed and leave requests.
+    fn with_dma_target() -> (Self, PathBuf) {
+        let env = Self::with_dma_scene();
+        env.change_session(|s| s.process.as_mut().unwrap().pid = REMOTE_PID);
+        let session = WorkbenchSession::load(&env.session_path())
+            .unwrap()
+            .unwrap();
+        let mut db = BinaryDb::open(&env.dir.path().join("binary.db")).unwrap();
+        db.record_fact(&FactWrite {
+            binary_id: session.binary.unwrap().sha256,
+            kind: "signature".into(),
+            key: "scene".into(),
+            value: json!({
+                "bytes": "8010000000000000",
+                "mask": "ffffffffffffffff",
+                "module_hint": "game.exe",
+            }),
+            status: FactStatus::Observed,
+            confidence: Confidence::Medium,
+            source: Source::new("test", "1", Provenance::Derived),
+            evidence: None,
+            carried_from: None,
+        })
+        .unwrap();
+        drop(db);
+        let mount = env.dma_mount(&REMOTE_PID.to_string(), 7);
+        (env, mount)
+    }
+
+    fn wb_dma(&self, mount: &Path, args: &[&str]) -> (i32, Value) {
+        let mut command = self.command(args);
+        let out = command.env("MAKINGREST_DMA_ROOT", mount).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"));
+        (out.status.code().unwrap(), value)
+    }
+
+    #[track_caller]
+    fn dma_ok(&self, mount: &Path, args: &[&str]) -> Value {
+        let (exit, value) = self.wb_dma(mount, args);
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        value
+    }
+
+    #[track_caller]
+    fn dma_fails(&self, mount: &Path, args: &[&str], code: &str) {
+        let (exit, value) = self.wb_dma(mount, args);
+        assert_eq!(exit, 1, "{args:?}: {value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{args:?}: {value}");
+    }
+}
+
+/// Commands that open the session's process, with what to look for in their report.
+const DMA_COMMANDS: [(&[&str], &str, &str); 8] = [
+    (
+        &[
+            "mem",
+            "read",
+            "--session",
+            "--addr",
+            "0x1130",
+            "--type",
+            "f32",
+        ],
+        "/value",
+        "1.0",
+    ),
+    (
+        &[
+            "mem",
+            "write",
+            "--session",
+            "--addr",
+            "0x11f0",
+            "--type",
+            "u32",
+            "--value",
+            "7",
+        ],
+        "/ok",
+        "true",
+    ),
+    (
+        &["mem", "modules", "--session"],
+        "/modules/0/name",
+        "\"game.exe\"",
+    ),
+    (
+        &["mem", "snap", "--session", "--tag", "dma"],
+        "/provider",
+        "\"dma\"",
+    ),
+    (
+        &[
+            "static",
+            "sig",
+            "find",
+            "--session",
+            "--module",
+            "game.exe",
+            "--pattern",
+            "80 10 00 00 00 00 00 00",
+        ],
+        "/rva",
+        "\"0x60\"",
+    ),
+    (
+        &[
+            "static",
+            "sig",
+            "find",
+            "--session",
+            "--batch",
+            r#"["scene"]"#,
+        ],
+        "/found",
+        "1",
+    ),
+    (&["backend", "probe"], "/status", "\"validated\""),
+    (&["backend", "start"], "/ready", "true"),
+];
+
+#[test]
+fn commands_on_a_dma_session_read_its_process_through_dma() {
+    let (env, mount) = Env::with_dma_target();
+    for (args, field, expected) in DMA_COMMANDS {
+        let value = env.dma_ok(&mount, args);
+        let found = value.pointer(field).map(Value::to_string);
+        assert_eq!(found.as_deref(), Some(expected), "{args:?}: {value}");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_stale_or_missing_dma_process_is_a_typed_error_for_every_command() {
+    let (env, mount) = Env::with_dma_target();
+    let process = mount.join("pid").join(REMOTE_PID.to_string());
+    std::fs::remove_dir_all(process).unwrap();
+    // This test's own pid is as stale, though a process here has it.
+    for pid in [REMOTE_PID, std::process::id()] {
+        env.change_session(|s| s.process.as_mut().unwrap().pid = pid);
+        for (args, ..) in DMA_COMMANDS {
+            env.dma_fails(&mount, args, "ProcessNotFound");
+        }
+    }
+    let missing = env.dir.path().join("missing");
+    for (args, ..) in DMA_COMMANDS {
+        env.dma_fails(&missing, args, "MountUnavailable");
+        let (exit, value) = env.wb(args);
+        assert_eq!((exit, &value["code"]), (1, &json!("DmaUnavailable")));
+    }
+    env.change_session(|s| s.process = None);
+    for (args, ..) in DMA_COMMANDS {
+        env.dma_fails(&mount, args, "SessionNoProcess");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_local_root_cannot_open_the_process_of_a_dma_session() {
+    let (env, mount) = Env::with_dma_target();
+    for root in ["process", "configured_bridge"] {
+        let read = [
+            "mem",
+            "read",
+            "--session",
+            "--addr",
+            "0x1130",
+            "--root",
+            root,
+        ];
+        env.dma_fails(&mount, &read, "InvalidArgument");
+        env.dma_fails(&mount, &["backend", "probe", root], "InvalidArgument");
+    }
+    // An explicit pid is one of the DMA target's too.
+    let pid = REMOTE_PID.to_string();
+    let read = [
+        "mem", "read", "--pid", &pid, "--addr", "0x1130", "--type", "f32",
+    ];
+    assert_eq!(env.dma_ok(&mount, &read)["value"], 1.0);
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_dma_session_attaches_to_a_process_of_the_dma_target() {
+    let (env, mount) = Env::with_dma_target();
+    let pid = REMOTE_PID.to_string();
+    env.change_session(|s| s.process = None);
+    let before = std::fs::read(env.session_path()).unwrap();
+
+    env.dma_fails(
+        &mount,
+        &["session", "attach", "--pid", &self::pid()],
+        "ProcessNotFound",
+    );
+    env.dma_mount(&pid, 8);
+    env.dma_fails(
+        &mount,
+        &["session", "attach", "--pid", &pid],
+        "KnownBytesMismatch",
+    );
+    env.dma_fails(
+        &mount,
+        &["session", "init", "--pid", &pid],
+        "KnownBytesMismatch",
+    );
+    env.dma_fails(
+        &mount,
+        &["session", "init", "--name", "game.exe"],
+        "InvalidArgument",
+    );
+    assert!(std::fs::read(env.session_path()).unwrap() == before);
+
+    env.dma_mount(&pid, 7);
+    for command in ["attach", "init"] {
+        let value = env.dma_ok(&mount, &["session", command, "--pid", &pid]);
+        assert_eq!(value["process"]["pid"], REMOTE_PID, "{value}");
+        assert_eq!(value["process"]["name"], "game.exe", "{value}");
+        assert!(value["process"].get("start_time").is_none(), "{value}");
+        assert_eq!(value["root_kind"], "dma", "{value}");
+    }
+    assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn a_target_probe_in_a_dma_session_looks_only_at_the_dma_target() {
+    let (env, mount) = Env::with_dma_target();
+    let pid = REMOTE_PID.to_string();
+    let value = env.dma_ok(&mount, &["target", "probe", "--pid", &pid]);
+    assert_eq!(value["target"]["state"], "ok", "{value}");
+    assert_eq!(value["target"]["value"]["name"], "game.exe", "{value}");
+    assert_eq!(value["anti_cheat"]["state"], "skipped", "{value}");
+    // A process here has this pid.
+    let own = self::pid();
+    for (args, code) in [
+        (["--pid", own.as_str()], "ProcessNotFound"),
+        (["--name", "game.exe"], "InvalidArgument"),
+    ] {
+        let value = env.dma_ok(&mount, &[&["target", "probe"], &args[..]].concat());
+        assert_eq!(value["target"]["failure"]["code"], code, "{value}");
+        assert_eq!(value["anti_cheat"]["state"], "skipped", "{value}");
+    }
+}
+
+#[test]
+fn a_dump_of_a_dma_session_never_opens_a_local_process() {
+    let (env, mount) = Env::with_dma_target();
+    let own = pid();
+    env.change_session(|s| s.process.as_mut().unwrap().pid = std::process::id());
+    for args in [
+        &["dump", "run", "game", "--engine", "unreal"][..],
+        &["dump", "run", &own, "--engine", "unreal"],
+        &["dump", "run", "game", "--pid", &own, "--engine", "unreal"],
+    ] {
+        env.dma_fails(&mount, args, "DumpUnavailable");
+    }
+    env.no_local_provider_was_used();
 }
 
 #[test]

@@ -50,6 +50,11 @@ impl RemoteGame {
         })
     }
 
+    /// The program's path on the paired machine.
+    pub fn exe(&self) -> &str {
+        &self.exe
+    }
+
     pub fn exe_name(&self) -> &str {
         &self.exe_name
     }

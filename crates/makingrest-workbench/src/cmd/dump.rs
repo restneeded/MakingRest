@@ -425,6 +425,15 @@ fn refs(class: &str, binary: Option<&str>, query: &RefQuery) -> WbResult<ExitCod
     Ok(ExitCode::SUCCESS)
 }
 
+/// The dumpers open a process on this machine, where a DMA target's pid means nothing.
+fn dma_game_not_declared() -> TypedFailure {
+    TypedFailure::new(
+        "DumpUnavailable",
+        "the process is on the DMA target, and the run did not declare the game's program there",
+        "set the game's program on the paired machine for this run, or import a dump file",
+    )
+}
+
 fn run_target(
     target: &str,
     pid_override: Option<u32>,
@@ -434,7 +443,11 @@ fn run_target(
     if let Some(game) = RemoteGame::declared(target) {
         return run_remote(&game, engine_override, session.as_ref());
     }
+    let is_dma = common::is_dma_run()?;
     let mut pid = pid_override;
+    if is_dma && (pid.is_some() || target.trim().parse::<u32>().is_ok()) {
+        return Err(dma_game_not_declared());
+    }
     // The session's pid is only checked if the dumper is going to use it.
     let mut saved = None;
     let binary_id: Option<String>;
@@ -471,6 +484,9 @@ fn run_target(
     if pid.is_none()
         && let Some(process) = saved
     {
+        if is_dma {
+            return Err(dma_game_not_declared());
+        }
         pid = Some(common::verify_session_process(process)?);
     }
     let Some(pid) = pid else {

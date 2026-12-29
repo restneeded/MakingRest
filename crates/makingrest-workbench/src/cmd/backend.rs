@@ -4,11 +4,13 @@ use crate::common;
 use crate::envelope::ErrorEnvelope;
 use crate::remote_target::local_copy;
 use clap::{Subcommand, ValueEnum};
-use makingrest_access::roots::{KnownBytes, MemoryAccess, find_module, open_staged, probe_local};
+use makingrest_access::roots::{
+    KnownBytes, MemoryAccess, ModuleInfo, find_module, open_staged, probe_local,
+};
 use makingrest_wbcore::provider::{AttemptStage, ProviderStatus};
 use makingrest_wbcore::{
-    BinaryId, BinaryInfo, BridgeConfig, Mode, ProviderAttempt, ProviderId, TypedFailure, WbResult,
-    WorkbenchSession,
+    BinaryId, BinaryInfo, BridgeConfig, Mode, ProcessInfo, ProviderAttempt, ProviderId,
+    TypedFailure, WbResult, WorkbenchSession,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -24,11 +26,12 @@ pub enum BackendCmd {
     ///
     /// Reads saved state only: it opens no process, starts no bridge, and loads no DMA library.
     Status,
-    /// Check that a local memory provider can read the session's process.
+    /// Check that a memory provider can read the session's process.
     ///
     /// Compares the header of the game's executable in memory with the file on disk, records
     /// the attempt, and leaves the selection alone. `unprobed` with a `failure` means the
-    /// provider opened but there were no known bytes to compare. DMA has its own `dma probe`.
+    /// provider opened but there were no known bytes to compare. A DMA session is checked
+    /// through DMA, and its card has its own `dma probe`.
     Probe {
         /// The provider to check. Defaults to the selected one, or process.
         #[arg(value_enum, value_name = "PROVIDER", conflicts_with = "provider")]
@@ -61,7 +64,8 @@ pub enum BackendCmd {
     ///
     /// Makes the same check as `probe`, but fails unless the known bytes were read. A failure
     /// is recorded and the selection stays. The bridge is started with the configured command
-    /// only and ends with this one; each later memory command starts it again.
+    /// only and ends with this one; each later memory command starts it again. A DMA session is
+    /// checked through DMA instead.
     Start,
 }
 
@@ -155,6 +159,10 @@ fn dma_report(session: &WorkbenchSession) -> Value {
 
 fn probe(provider: Option<ProviderId>) -> WbResult<ExitCode> {
     let session = common::require_session()?;
+    if session.mode == Mode::Dma && provider.is_none() {
+        common::print_json(&dma_checked_report(&session)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let provider = provider.or(session.selected_provider()).unwrap_or_default();
     let checked = check_and_record(&session, provider)?;
     common::print_json(&checked_report(&session, provider, checked))?;
@@ -200,6 +208,12 @@ fn select(provider: ProviderId) -> WbResult<ExitCode> {
 
 fn start() -> WbResult<ExitCode> {
     let session = common::require_session()?;
+    if session.mode == Mode::Dma {
+        let mut report = dma_checked_report(&session)?;
+        report["ready"] = json!(true);
+        common::print_json(&report)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let provider = session.selected_provider().unwrap_or_default();
     let checked = check_and_record(&session, provider)?;
     // Opening alone does not make a provider ready.
@@ -218,14 +232,15 @@ fn start() -> WbResult<ExitCode> {
 pub(crate) fn require_ready() -> WbResult<()> {
     let session = common::require_session()?;
     if session.mode == Mode::Dma {
-        let pid = dma_pid(&session)?;
-        return check_dma(pid, session.binary.as_ref()).map_err(|e| {
+        let (pid, _) = common::resolve_target(None, true, "dma")?;
+        check_dma(pid, session.binary.as_ref()).map_err(|e| {
             TypedFailure::new(
                 "ProviderUnvalidated",
                 format!("the DMA root is not validated: {}: {}", e.code, e.message),
                 e.fix,
             )
-        });
+        })?;
+        return Ok(());
     }
     let provider = session.selected_provider().unwrap_or_default();
     let checked = check_and_record(&session, provider)?;
@@ -243,20 +258,57 @@ pub(crate) fn require_ready() -> WbResult<()> {
     Ok(())
 }
 
-/// The saved pid of a DMA session. It belongs to the DMA target, which can be another machine,
-/// so it is not looked up among the local processes.
-pub(crate) fn dma_pid(session: &WorkbenchSession) -> WbResult<u32> {
-    session.process.as_ref().map(|p| p.pid).ok_or_else(|| {
-        TypedFailure::new(
-            "SessionNoProcess",
-            "the session has no target process",
-            "pass --pid <pid> or run `makingrest-wb session attach --pid <pid>`",
-        )
+/// Checks a DMA session's process as `require_ready` does, and reports it. Nothing is recorded,
+/// because the saved attempts are those of the local providers.
+fn dma_checked_report(session: &WorkbenchSession) -> WbResult<Value> {
+    let (pid, _) = common::resolve_target(None, true, "dma")?;
+    let known = check_dma(pid, session.binary.as_ref())?;
+    let mut dma = dma_report(session);
+    dma["status"] = json!(ProviderStatus::Validated);
+    Ok(json!({
+        "ok": true,
+        "provider": "dma",
+        "status": ProviderStatus::Validated,
+        "selected": session.selected_provider(),
+        "attempts": [],
+        "known_bytes": known_report(session, &known),
+        "dma": dma,
+    }))
+}
+
+/// The process `pid` of the DMA target, once `binary` is known to be loaded in it. Its start
+/// time is not known here.
+pub(crate) fn dma_process(pid: u32, binary: Option<&BinaryInfo>) -> WbResult<ProcessInfo> {
+    let program = dma_program(pid)?;
+    if binary.is_some() {
+        check_dma(pid, binary)?;
+    }
+    Ok(ProcessInfo {
+        pid,
+        name: program.map(|m| m.name).unwrap_or_default(),
+        start_time: None,
+        arch: binary.and_then(|b| b.arch.clone()),
     })
 }
 
+/// A DMA mount is opened by pid only.
+pub(crate) fn dma_needs_pid() -> TypedFailure {
+    TypedFailure::invalid_argument(
+        "a process of the DMA target cannot be found by name",
+        "find the game's pid on the DMA target and pass --pid <pid>",
+    )
+}
+
+/// The module of the program that `pid` runs on the DMA target, if its module list has one.
+pub(crate) fn dma_program(pid: u32) -> WbResult<Option<ModuleInfo>> {
+    let modules = common::open_root("dma", pid, None)?.modules()?;
+    Ok(modules
+        .into_iter()
+        .find(|m| m.name.to_ascii_lowercase().ends_with(".exe")))
+}
+
 /// Compares the known bytes with what the DMA root reads at their address.
-fn check_dma(pid: u32, binary: Option<&BinaryInfo>) -> WbResult<()> {
+fn check_dma(pid: u32, binary: Option<&BinaryInfo>) -> WbResult<KnownBytes> {
     let root = common::open_root("dma", pid, None)?;
     let known = known_bytes(root.as_ref(), binary)?;
     if root.read_exact(known.address, known.bytes.len())? != known.bytes {
@@ -269,13 +321,14 @@ fn check_dma(pid: u32, binary: Option<&BinaryInfo>) -> WbResult<()> {
             "check that the DMA mount is of the machine and process of the session",
         ));
     }
-    Ok(())
+    Ok(known)
 }
 
 /// Checks the provider against the session's process and saves the last attempt. Fails when
 /// the provider did; without known bytes the reason is in `known`.
 fn check_and_record(session: &WorkbenchSession, provider: ProviderId) -> WbResult<Checked> {
-    let pid = common::resolve_pid(None, true)?;
+    // The providers are local, so this refuses the pid of a DMA session.
+    let (pid, _) = common::resolve_target(None, true, "process")?;
     let checked = check(provider, pid, session.binary.as_ref());
     let last = checked.attempts.last().cloned();
     if let Some(last) = &last {
@@ -297,16 +350,18 @@ fn checked_report(session: &WorkbenchSession, provider: ProviderId, checked: Che
         "dma": dma_report(session),
     });
     match checked.known {
-        Ok(known) => {
-            report["known_bytes"] = json!({
-                "address": format!("0x{:x}", known.address),
-                "len": known.bytes.len(),
-                "source": session.binary.as_ref().map(|b| &b.path),
-            });
-        }
+        Ok(known) => report["known_bytes"] = known_report(session, &known),
         Err(e) => report["failure"] = json!(ErrorEnvelope::from(e)),
     }
     report
+}
+
+fn known_report(session: &WorkbenchSession, known: &KnownBytes) -> Value {
+    json!({
+        "address": format!("0x{:x}", known.address),
+        "len": known.bytes.len(),
+        "source": session.binary.as_ref().map(|b| &b.path),
+    })
 }
 
 /// Saves the attempt unless the session moved to another target during the probe. Loads the
