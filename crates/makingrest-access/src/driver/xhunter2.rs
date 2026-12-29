@@ -884,29 +884,31 @@ mod windows_imp {
         }
     }
 
-    fn protection_name(
+    pub(super) fn protection_name(
         protection: windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS,
     ) -> String {
-        let mut name = if protection.contains(PAGE_GUARD) {
-            String::new()
-        } else if protection.contains(PAGE_NOACCESS) {
-            "noaccess".into()
-        } else if protection.contains(PAGE_READONLY) {
+        // Match the process provider: PAGE_GUARD is a modifier, not a base permission.
+        // In particular, a guard-only region is `noaccess+guard`, never bare `+guard`.
+        let guard = protection.contains(PAGE_GUARD);
+        let base = protection.0 & !PAGE_GUARD.0;
+        let mut name = if base == 0 || base == PAGE_NOACCESS.0 {
+            "noaccess".to_string()
+        } else if base == PAGE_READONLY.0 {
             "r".into()
-        } else if protection.contains(PAGE_READWRITE) {
+        } else if base == PAGE_READWRITE.0 {
             "rw".into()
-        } else if protection.contains(PAGE_WRITECOPY) {
+        } else if base == PAGE_WRITECOPY.0 {
             "rwc".into()
-        } else if protection.contains(PAGE_EXECUTE_READ) {
+        } else if base == PAGE_EXECUTE_READ.0 {
             "rx".into()
-        } else if protection.contains(PAGE_EXECUTE_READWRITE) {
+        } else if base == PAGE_EXECUTE_READWRITE.0 {
             "rwx".into()
-        } else if protection.contains(PAGE_EXECUTE_WRITECOPY) {
+        } else if base == PAGE_EXECUTE_WRITECOPY.0 {
             "rwxc".into()
         } else {
-            "x".into()
+            format!("0x{:x}", protection.0)
         };
-        if protection.contains(PAGE_GUARD) {
+        if guard {
             name.push_str("+guard");
         }
         name
@@ -918,6 +920,23 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
+    use windows::Win32::System::Memory::{
+        PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY,
+    };
+    use windows_imp::protection_name;
+
+    #[test]
+    fn guard_regions_have_a_base_permission() {
+        assert_eq!(protection_name(PAGE_GUARD), "noaccess+guard");
+        assert_eq!(
+            protection_name(PAGE_PROTECTION_FLAGS(PAGE_GUARD.0 | PAGE_NOACCESS.0)),
+            "noaccess+guard"
+        );
+        assert_eq!(
+            protection_name(PAGE_PROTECTION_FLAGS(PAGE_GUARD.0 | PAGE_READONLY.0)),
+            "r+guard"
+        );
+    }
 
     struct Fake {
         memory: Vec<u8>,
