@@ -524,11 +524,10 @@ mod tests {
         assert_eq!(failure.code, "RuntimeDriverExists");
         save_user(state, &repaired, true).unwrap();
 
-        for id in ["ironshield"] {
-            let failure = save_user(state, &alias(id, "Name", "ironshield"), true).unwrap_err();
-            assert_eq!(failure.code, "RuntimeDriverInvalid");
-            assert!(failure.message.contains("built-in"), "{}", failure.message);
-        }
+        let failure =
+            save_user(state, &alias("ironshield", "Name", "ironshield"), true).unwrap_err();
+        assert_eq!(failure.code, "RuntimeDriverInvalid");
+        assert!(failure.message.contains("built-in"), "{}", failure.message);
     }
 
     #[test]
