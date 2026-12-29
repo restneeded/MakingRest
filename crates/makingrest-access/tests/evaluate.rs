@@ -1598,3 +1598,306 @@ fn frames_are_classified_by_their_visibility() {
         assert_eq!(classify_scene(&found).code(), wanted, "{name}");
     }
 }
+
+/// The first bone of an entity in `boned`.
+fn skeleton(index: u64) -> u64 {
+    BASE + 0x400 + index * 0x100
+}
+
+/// `scene_root` with room for bones after it. Each entity has a pointer at 0x20 to its `bones`,
+/// and so does its component at 0x30.
+fn boned(world: [f64; 3], entities: &[&[[f64; 3]]]) -> FakeRoot {
+    let mut root = scene_root(&vec![(world, SHOWN); entities.len()]);
+    root.data.resize(0x800, 0);
+    for (index, bones) in (0..).zip(entities) {
+        for offset in [0x20, 0x70] {
+            let at = entity(index) + offset;
+            put(&mut root, at, &skeleton(index).to_le_bytes());
+        }
+        let bones = floats("", "f32", &bones.concat());
+        put(&mut root, skeleton(index), &bones.bytes);
+    }
+    root
+}
+
+/// The recipe of `boned`, with the bones of `links` and `hitbox`.
+fn visual_bones(root: ReadyRole, links: &[(u32, u32)], hitbox: Option<u32>) -> VisualStatus {
+    let mut visual = visual();
+    visual.roles.push(named("skeleton_root", root));
+    let links = links.to_vec();
+    let links = ready(Location::Links { links }, None);
+    visual.roles.push(named("bone_links", links));
+    if let Some(bone) = hitbox {
+        let hitbox = ready(Location::Bone { bone }, None);
+        visual.roles.push(named("hitbox_bone", hitbox));
+    }
+    visual
+}
+
+fn bone_errors(frame: &SceneFrame) -> Vec<(u64, &str, Option<u32>, &str)> {
+    let errors = frame.errors.iter();
+    errors
+        .map(|e| (e.entity, e.role, e.bone, e.error.code.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_scene_has_each_bone_of_the_links_and_the_hitbox_once() {
+    let bones = [SHOWN, OFF, BEHIND, FARTHER, INVALID, SHOWN];
+    let root = boned(SHOWN, &[&bones]);
+    let links = [(0, 2), (2, 1), (1, 0), (4, 4)];
+    let visual = visual_bones(components(&[0x20], "ptr"), &links, Some(3));
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    assert_eq!(frame.errors, []);
+    let found = &frame.entities[0];
+    assert_eq!(found.bone_links, links);
+    let wanted = [
+        (0, OnScreen, Some((600.0, 100.0))),
+        (2, BehindCamera, None),
+        (1, OffScreen, None),
+        (4, InvalidPosition, None),
+        (3, OnScreen, Some((500.0, 150.0))),
+    ];
+    assert_eq!(found.bones.len(), wanted.len());
+    let mut reads = vec![(entity(0) + 0x20, 8)];
+    for (bone, (index, status, point)) in found.bones.iter().zip(wanted) {
+        assert_eq!((bone.index, bone.status), (index, status));
+        assert_eq!(pixels(bone.screen), point, "{index}");
+        let address = skeleton(0) + u64::from(index) * 12;
+        let raw = bone.raw.as_ref().unwrap();
+        assert_eq!((raw.role, raw.ty.as_str()), ("skeleton_root", "f32[3]"));
+        assert_eq!(raw.address, address);
+        assert_eq!(raw.bytes, floats("", "f32", &bones[index as usize]).bytes);
+        reads.push((address, 12));
+    }
+    // The root is read once, and the bone that nothing names is not read.
+    assert!(root.reads().ends_with(&reads), "{:?}", root.reads());
+
+    // A hitbox that is in the links too is not another bone.
+    let visual = visual_bones(components(&[0x20], "ptr"), &[(0, 1)], Some(1));
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    assert_eq!(frame.entities[0].bones.len(), 2);
+    let value = serde_json::to_value(&frame.entities[0]).unwrap();
+    assert_eq!(value["bone_links"], serde_json::json!([[0, 1]]));
+    assert_eq!(value["bones"][0]["raw"]["address"], skeleton(0));
+    assert_eq!(value["bones"][1]["status"], "off_screen");
+}
+
+#[test]
+fn a_skeleton_is_behind_a_pointer_or_in_place_in_an_entity_or_a_component() {
+    let root = boned(SHOWN, &[&[SHOWN, FARTHER], &[FARTHER, SHOWN]]);
+    for (role, inline) in [
+        (ready(Location::Offset { offset: 0x20 }, Some("ptr")), false),
+        (components(&[0x8, 0x30], "ptr"), false),
+        // The positions of the component are the bones.
+        (
+            ready(Location::Offset { offset: 0x50 }, Some("inline")),
+            true,
+        ),
+        (components(&[0x8, 0x10], "inline"), true),
+        // The pointer to the array is the last component.
+        (components(&[0x20, 0], "inline"), false),
+        (components(&[0x8, 0x30, 0], "inline"), false),
+    ] {
+        let at = role.at.clone();
+        let visual = visual_bones(role, &[(0, 1)], None);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.errors, [], "{at}");
+        for (index, found) in (0..).zip(&frame.entities) {
+            let first = if inline {
+                entity(index) + 0x50
+            } else {
+                skeleton(index)
+            };
+            let addresses: Vec<_> = found
+                .bones
+                .iter()
+                .map(|bone| bone.raw.as_ref().unwrap().address)
+                .collect();
+            assert_eq!(addresses, [first, first + 12], "{at}");
+        }
+    }
+}
+
+#[test]
+fn an_entity_without_a_skeleton_has_no_bones() {
+    let mut root = boned(SHOWN, &[&[SHOWN; 2], &[SHOWN; 2]]);
+    put(&mut root, entity(0) + 0x20, &[0; 8]);
+    let visual = visual_bones(components(&[0x20], "ptr"), &[(0, 1)], None);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    assert_eq!(frame.errors, []);
+    let counts: Vec<_> = frame.entities.iter().map(|e| e.bones.len()).collect();
+    assert_eq!(counts, [0, 2]);
+
+    // Nothing is read for a recipe without one.
+    let absent = visual_bones(ready(Location::Absent, None), &[], None);
+    let mut read = Vec::new();
+    for visual in [absent, self::visual()] {
+        let root = boned(SHOWN, &[&[SHOWN; 2]]);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.errors, []);
+        assert_eq!(frame.entities[0].bones, []);
+        assert_eq!(frame.entities[0].bone_links, []);
+        read.push(root.reads());
+    }
+    assert_eq!(read[0], read[1]);
+}
+
+#[test]
+fn a_bone_that_cannot_be_read_is_one_error_and_the_others_are_kept() {
+    let mut root = boned(SHOWN, &[&[SHOWN; 3][..]; 4]);
+    let end = BASE + root.data.len() as u64;
+    // The second bone of the first entity is cut, and its third is past the memory. The array of
+    // the second entity is not in memory.
+    let cut = floats("", "f32", &FARTHER).bytes;
+    put(&mut root, end - 20, &cut);
+    put(&mut root, entity(0) + 0x70, &(end - 20).to_le_bytes());
+    put(&mut root, entity(1) + 0x70, &0x9000u64.to_le_bytes());
+    let visual = visual_bones(components(&[0x8, 0x30], "ptr"), &[(0, 1), (1, 3)], None);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    let role = "skeleton_root";
+    assert_eq!(
+        bone_errors(&frame),
+        [
+            (entity(0), role, Some(1), "PartialRead"),
+            (entity(0), role, Some(3), "ReadFailed"),
+            (entity(1), role, Some(0), "ReadFailed"),
+            (entity(1), role, Some(1), "ReadFailed"),
+            (entity(1), role, Some(3), "ReadFailed"),
+        ]
+    );
+    assert_eq!(frame.entities.len(), 4);
+    let statuses = |index: usize| -> Vec<_> {
+        let bones = frame.entities[index].bones.iter();
+        bones.map(|bone| bone.status).collect()
+    };
+    assert_eq!(statuses(0), [OnScreen, ReadFailed, ReadFailed]);
+    assert_eq!(statuses(1), [ReadFailed; 3]);
+    assert_eq!(statuses(2)[..2], [OnScreen; 2]);
+    let failed = &frame.entities[0].bones[1];
+    assert_eq!((failed.raw.as_ref(), failed.screen), (None, None));
+    assert_eq!(pixels(frame.entities[0].world_screen), Some((600.0, 100.0)));
+
+    // Without a way to the array there is one error for all of its bones.
+    let visual = visual_bones(components(&[0x18, 0x30], "ptr"), &[(0, 1)], None);
+    put(&mut root, entity(0) + 0x18, &entity(0).to_le_bytes());
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    let null = |index| (entity(index), role, None, "PointerUnreadable");
+    assert_eq!(bone_errors(&frame), [null(1), null(2), null(3)]);
+    assert!(frame.entities.iter().all(|found| found.bones.is_empty()));
+    let value = serde_json::to_value(&frame.errors[0]).unwrap();
+    assert_eq!(value.get("bone"), None);
+}
+
+#[test]
+fn a_scene_has_at_most_128_bones_of_an_entity() {
+    let root = boned(SHOWN, &[&[SHOWN]]);
+    let role = || components(&[0x20], "ptr");
+    let chain = |count: u32| -> Vec<_> { (1..count).map(|bone| (bone - 1, bone)).collect() };
+    for (visual, count) in [
+        (visual_bones(role(), &chain(128), None), 128),
+        (visual_bones(role(), &chain(128), Some(127)), 128),
+        (visual_bones(role(), &chain(127), Some(4095)), 128),
+    ] {
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.entities[0].bones.len(), count);
+    }
+    let root = boned(SHOWN, &[&[SHOWN]]);
+    for visual in [
+        visual_bones(role(), &chain(129), None),
+        visual_bones(role(), &chain(128), Some(128)),
+    ] {
+        let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+        assert_eq!(err.code, "InvalidArgument");
+        assert!(err.message.contains("129 bones"), "{}", err.message);
+    }
+    assert_eq!(root.reads(), []);
+}
+
+#[test]
+fn a_bone_past_the_end_of_the_address_space_is_an_error() {
+    let mut root = boned(SHOWN, &[&[SHOWN]]);
+    put(&mut root, entity(0) + 0x20, &(u64::MAX - 11).to_le_bytes());
+    let visual = visual_bones(components(&[0x20], "ptr"), &[(0, 1)], Some(4095));
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    let codes: Vec<_> = bone_errors(&frame)
+        .into_iter()
+        .map(|(_, _, bone, code)| (bone, code))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (Some(0), "ReadFailed"),
+            (Some(1), "InvalidArgument"),
+            (Some(4095), "InvalidArgument"),
+        ]
+    );
+}
+
+#[test]
+fn a_skeleton_that_is_not_an_array_of_an_entity_stops_a_scene() {
+    let root = boned(SHOWN, &[&[SHOWN]]);
+    for ty in ["u64", "f32[3]", "cstr"] {
+        let visual = visual_bones(components(&[0x20], ty), &[(0, 1)], None);
+        let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+        assert_eq!(err.code, "Unsupported", "{ty}");
+        assert!(err.message.contains("skeleton_root"), "{}", err.message);
+    }
+    assert_eq!(root.reads(), []);
+    let visual = visual_bones(global(0x20, "ptr"), &[(0, 1)], None);
+    let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+    assert_eq!(err.code, "Unsupported");
+}
+
+#[test]
+fn frames_are_classified_with_their_bones() {
+    let visual = visual_bones(components(&[0x20], "ptr"), &[(0, 1)], None);
+    let whole = |bone| boned(SHOWN, &[&[SHOWN, bone]]);
+    // The array ends after its first bone.
+    let torn = |world| {
+        let mut root = boned(world, &[&[SHOWN]]);
+        let end = BASE + root.data.len() as u64;
+        put(&mut root, entity(0) + 0x20, &(end - 12).to_le_bytes());
+        root
+    };
+    let gone = |world| {
+        let mut root = torn(world);
+        put(&mut root, entity(0) + 0x8, &[0; 8]);
+        root
+    };
+    for (name, roots, wanted) in [
+        (
+            "nothing changes",
+            vec![whole(SHOWN), whole(SHOWN)],
+            "StaleTransform",
+        ),
+        (
+            "nothing changes and a bone fails",
+            vec![torn(SHOWN), torn(SHOWN)],
+            "StaleTransform",
+        ),
+        (
+            "only a bone moves",
+            vec![whole(SHOWN), whole(FARTHER)],
+            "NoFailure",
+        ),
+        (
+            "a bone fails once",
+            vec![whole(SHOWN), torn(SHOWN), whole(FARTHER)],
+            "Tearing",
+        ),
+        (
+            "a bone fails, then the entity",
+            vec![torn(SHOWN), gone(SHOWN)],
+            "Tearing",
+        ),
+        (
+            "the entity is never read",
+            vec![gone(SHOWN), gone(FARTHER)],
+            "PooledEntity",
+        ),
+    ] {
+        let found = frames_of(&visual, &roots);
+        assert_eq!(classify_scene(&found).code(), wanted, "{name}");
+    }
+}

@@ -9,6 +9,11 @@ use serde::Serialize;
 const POINTER_SIZE: usize = 8;
 /// The most entries an entity list can be asked for.
 const MAX_ENTITIES: usize = 3000;
+/// The most bones that are read of one entity.
+const MAX_BONES: usize = 128;
+/// A bone is three floats, and the next one is right after it.
+const BONE_TYPE: &str = "f32[3]";
+const BONE_SIZE: usize = 12;
 
 /// The bytes a role had when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -39,8 +44,8 @@ pub struct SceneFrame {
     pub camera: EvaluatedRole,
     /// The entities that could be read, in the order of the list.
     pub entities: Vec<SceneEntity>,
-    /// One error for each entity that could not. An entity of which only the visibility could
-    /// not be read is here and in `entities`.
+    /// One error for each entity that could not. An entity of which only the visibility or bones
+    /// could not be read is here and in `entities`, once for each of them.
     pub errors: Vec<SceneError>,
 }
 
@@ -65,8 +70,19 @@ pub enum Visibility {
     Unknown,
 }
 
-/// The positions and the visibility of one entity. A screen point is `None` unless the status of
-/// the position is `OnScreen`.
+/// One bone of an entity. The screen point is `None` unless the status is `OnScreen`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SceneBone {
+    /// The index of the bone in the array of its entity, as in `bone_links`.
+    pub index: u32,
+    /// `None` when the status is `ReadFailed`. The reason is in the errors of the frame.
+    pub raw: Option<EvaluatedRole>,
+    pub screen: Option<ScreenPoint>,
+    pub status: ProjectionStatus,
+}
+
+/// The positions, the visibility, and the bones of one entity. A screen point is `None` unless
+/// the status of the position is `OnScreen`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneEntity {
     pub entity: u64,
@@ -79,24 +95,34 @@ pub struct SceneEntity {
     /// `None` when the recipe has no head position.
     pub head_status: Option<ProjectionStatus>,
     pub visibility: Visibility,
+    /// The bones that the links and the hitbox of the recipe name, each one once. Empty when the
+    /// recipe has no skeleton, or the entity has none that can be found.
+    pub bones: Vec<SceneBone>,
+    /// The pairs of bone indexes to join, from the recipe.
+    pub bone_links: Vec<(u32, u32)>,
 }
 
-/// Why an entity of the list is not in the scene, or why its visibility is unknown.
+/// Why an entity of the list is not in the scene, or why its visibility or a bone is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneError {
     pub entity: u64,
-    /// The role that could not be read. For `visibility` the entity is still in the scene.
+    /// The role that could not be read. For `visibility` and `skeleton_root` the entity is still
+    /// in the scene.
     pub role: &'static str,
+    /// The index of the bone that could not be read. `None` for `skeleton_root` when the array
+    /// of the bones could not be found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bone: Option<u32>,
     /// Always `ReadFailed`.
     pub status: ProjectionStatus,
     pub error: TypedFailure,
 }
 
-/// Reads the camera, the entity list, and the positions and visibility of each entity once, and
-/// projects the positions to a `width` by `height` screen. An entity that cannot be read is an
-/// entry in `errors`, and so is a visibility that cannot. A camera, a list, or a role that cannot
-/// be evaluated is an error of the scene. The frame is the first of its check, at the time of the
-/// system clock.
+/// Reads the camera, the entity list, and the positions, visibility and bones of each entity
+/// once, and projects the positions to a `width` by `height` screen. An entity that cannot be
+/// read is an entry in `errors`, and so is a visibility or a bone that cannot. A camera, a list,
+/// or a role that cannot be evaluated is an error of the scene. The frame is the first of its
+/// check, at the time of the system clock.
 pub fn evaluate_scene(
     root: &dyn MemoryAccess,
     visual: &VisualStatus,
@@ -152,10 +178,13 @@ pub fn evaluate_scene_at(
     if let Some(role) = visibility {
         check_flag(role)?;
     }
+    let skeleton = find("skeleton_root")
+        .map(|role| Skeleton::new(role, find("bone_links"), find("hitbox_bone")))
+        .transpose()?;
 
     let camera = evaluate_role(root, view_matrix)?;
     // Without entities nothing else would refuse a camera of the wrong type.
-    decode_matrix(&camera)?;
+    let matrix = decode_matrix(&camera)?;
     let listed = evaluate_entity_list(root, entity_list, list_stride, maximum)?;
     let project = |role: &EvaluatedRole| {
         project_role(&camera, role, width, height).map(|projected| match projected {
@@ -177,6 +206,7 @@ pub fn evaluate_scene_at(
             Ok(SceneError {
                 entity,
                 role,
+                bone: None,
                 status: ProjectionStatus::ReadFailed,
                 error,
             })
@@ -198,6 +228,43 @@ pub fn evaluate_scene_at(
                         Visibility::Unknown
                     }
                 };
+                let mut bones = Vec::new();
+                if let Some(skeleton) = &skeleton {
+                    let role = skeleton.root.role;
+                    let base = match skeleton.base(root, entity) {
+                        Ok(base) => base,
+                        Err(error) => {
+                            errors.push(failed((role, error))?);
+                            None
+                        }
+                    };
+                    for (base, index) in base
+                        .into_iter()
+                        .flat_map(|base| skeleton.bones.iter().map(move |index| (base, *index)))
+                    {
+                        let (raw, projected) = match skeleton.read(root, base, index) {
+                            Ok(raw) => {
+                                let position = decode_vector(&raw)?;
+                                let projected =
+                                    scene::project_with_status(&matrix, position, width, height);
+                                (Some(raw), projected)
+                            }
+                            Err(error) => {
+                                errors.push(SceneError {
+                                    bone: Some(index),
+                                    ..failed((role, error))?
+                                });
+                                (None, Err(ProjectionStatus::ReadFailed))
+                            }
+                        };
+                        bones.push(SceneBone {
+                            index,
+                            raw,
+                            screen: projected.ok(),
+                            status: projected.err().unwrap_or(ProjectionStatus::OnScreen),
+                        });
+                    }
+                }
                 entities.push(SceneEntity {
                     entity,
                     world,
@@ -207,6 +274,11 @@ pub fn evaluate_scene_at(
                     head_screen: projected.and_then(|(point, _)| point),
                     head_status: projected.map(|(_, status)| status),
                     visibility,
+                    bones,
+                    bone_links: skeleton
+                        .as_ref()
+                        .map(|skeleton| skeleton.links.clone())
+                        .unwrap_or_default(),
                 });
             }
             Err(error) => errors.push(failed(error)?),
@@ -219,6 +291,94 @@ pub fn evaluate_scene_at(
         entities,
         errors,
     })
+}
+
+/// The bones that a recipe reads of every entity.
+struct Skeleton<'a> {
+    root: &'a ReadyRole,
+    /// The role is a pointer to the array, and not the array itself.
+    pointed: bool,
+    links: Vec<(u32, u32)>,
+    /// The distinct bones of the links and the hitbox, in the order they are named.
+    bones: Vec<u32>,
+}
+
+impl<'a> Skeleton<'a> {
+    /// Refuses a root that is not an array, and more than `MAX_BONES` bones.
+    fn new(
+        root: &'a ReadyRole,
+        links: Option<&ReadyRole>,
+        hitbox: Option<&ReadyRole>,
+    ) -> WbResult<Self> {
+        let pointed = is_pointed(root)?;
+        let links = match links.map(|role| &role.location) {
+            Some(Location::Links { links }) => links.clone(),
+            _ => Vec::new(),
+        };
+        let hitbox = match hitbox.map(|role| &role.location) {
+            Some(Location::Bone { bone }) => Some(*bone),
+            _ => None,
+        };
+        let mut bones = Vec::new();
+        for bone in links.iter().flat_map(|(a, b)| [*a, *b]).chain(hitbox) {
+            if !bones.contains(&bone) {
+                bones.push(bone);
+            }
+        }
+        if bones.len() > MAX_BONES {
+            return Err(TypedFailure::invalid_argument(
+                format!(
+                    "the recipe names {} bones, but at most {MAX_BONES} are read of an entity",
+                    bones.len()
+                ),
+                "store bone_links with fewer bones",
+            ));
+        }
+        Ok(Self {
+            root,
+            pointed,
+            links,
+            bones,
+        })
+    }
+
+    /// The address of the first bone of an entity, or `None` if the pointer to it is null.
+    fn base(&self, root: &dyn MemoryAccess, entity: u64) -> WbResult<Option<u64>> {
+        let (first, rest) = entity_place(entity, self.root)?;
+        let address = follow(root, self.root, first, rest)?;
+        let base = if self.pointed {
+            read_u64(root, address)?
+        } else {
+            address
+        };
+        Ok((base != 0).then_some(base))
+    }
+
+    fn read(&self, root: &dyn MemoryAccess, base: u64, bone: u32) -> WbResult<EvaluatedRole> {
+        let address = add_offset(self.root, base, u64::from(bone) * BONE_SIZE as u64)?;
+        Ok(EvaluatedRole {
+            role: self.root.role,
+            address,
+            ty: BONE_TYPE.into(),
+            bytes: root.read_exact(address, BONE_SIZE)?,
+        })
+    }
+}
+
+/// Whether an array role is a pointer to the array, and not the array itself.
+fn is_pointed(role: &ReadyRole) -> WbResult<bool> {
+    match role.ty.as_deref() {
+        Some("ptr") => Ok(true),
+        Some("inline") => Ok(false),
+        ty => Err(TypedFailure::unsupported(
+            format!(
+                "{} cannot have the type {}",
+                role.role,
+                ty.unwrap_or("none")
+            ),
+            "use ptr for a pointer to the array, or inline for the array itself",
+        )),
+    }
 }
 
 /// Refuses a visibility that is not a bool or an integer.
@@ -259,6 +419,15 @@ pub fn evaluate_entity_role(
     entity_base: u64,
     role: &ReadyRole,
 ) -> WbResult<EvaluatedRole> {
+    let (first, rest) = entity_place(entity_base, role)?;
+    read_fixed(root, role, !rest.is_empty(), || {
+        follow(root, role, first, rest)
+    })
+}
+
+/// The address of the first field on the way to a role of an entity, and the offsets after it.
+/// Nothing is read.
+fn entity_place(entity_base: u64, role: &ReadyRole) -> WbResult<(u64, &[u64])> {
     if entity_base == 0 {
         return Err(TypedFailure::invalid_argument(
             "the entity base is null",
@@ -282,24 +451,28 @@ pub fn evaluate_entity_role(
             "give the path at least the offset of the field",
         ));
     };
-    let add = |base: u64, offset: u64| {
-        base.checked_add(offset).ok_or_else(|| {
-            TypedFailure::invalid_argument(
-                format!(
-                    "role {} is past the end of the address space: 0x{base:x} + 0x{offset:x}",
-                    role.role
-                ),
-                "check the entity base and the offset of the role",
-            )
+    Ok((add_offset(role, entity_base, *first)?, rest))
+}
+
+/// Follows a pointer for each of `offsets`, from the one at `first`.
+fn follow(root: &dyn MemoryAccess, role: &ReadyRole, first: u64, offsets: &[u64]) -> WbResult<u64> {
+    offsets
+        .iter()
+        .enumerate()
+        .try_fold(first, |address, (step, offset)| {
+            add_offset(role, read_pointer(root, step, address)?, *offset)
         })
-    };
-    let first = add(entity_base, *first)?;
-    read_fixed(root, role, !rest.is_empty(), || {
-        rest.iter()
-            .enumerate()
-            .try_fold(first, |address, (step, offset)| {
-                add(read_pointer(root, step, address)?, *offset)
-            })
+}
+
+fn add_offset(role: &ReadyRole, base: u64, offset: u64) -> WbResult<u64> {
+    base.checked_add(offset).ok_or_else(|| {
+        TypedFailure::invalid_argument(
+            format!(
+                "role {} is past the end of the address space: 0x{base:x} + 0x{offset:x}",
+                role.role
+            ),
+            "check the entity base and the offset of the role",
+        )
     })
 }
 

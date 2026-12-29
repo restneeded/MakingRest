@@ -49,6 +49,7 @@ public class Body // TypeDefIndex: 3
 	// Fields
 	public bool visible; // 0x18
 	public float seenAt; // 0x1C
+	public NativeArray<Vector3> bones; // 0x20
 }
 ";
 
@@ -189,6 +190,11 @@ impl MemoryAccess for Game {
 
 /// Imports the dump and stores a recipe that has every offset from its facts.
 fn recipe(visibility: bool) -> VisualStatus {
+    recipe_of(visibility, false)
+}
+
+/// The same, with the bones of the body if `bones`.
+fn recipe_of(visibility: bool, bones: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in [
         ("dump.cs", DUMP),
@@ -241,8 +247,18 @@ fn recipe(visibility: bool) -> VisualStatus {
                           "path": [body, offset("Body::seenAt")], "max_age_ms": 250}),
         );
     }
-    for role in ["head_position", "armor", "team", "name", "skeleton_root"] {
+    for role in ["head_position", "armor", "team", "name"] {
         roles.push(json!({"role": role, "absent": true}));
+    }
+    if bones {
+        // A native array starts with the pointer to its elements.
+        roles.push(
+            json!({"role": "skeleton_root", "source": from("field", "Body::bones"), "ty": "ptr",
+                   "path": [offset("Entity::body"), offset("Body::bones")]}),
+        );
+        roles.push(json!({"role": "bone_links", "links": [[0, 1]]}));
+    } else {
+        roles.push(json!({"role": "skeleton_root", "absent": true}));
     }
 
     let source = Source::new("test", "1", Provenance::Derived);
@@ -329,4 +345,34 @@ fn a_unity_scene_advances_whether_or_not_its_entities_are_seen() {
             .collect();
         assert_eq!(classify_scene(&frames), wanted, "{steps:?}");
     }
+}
+
+#[test]
+fn a_unity_scene_has_the_bones_of_each_body() {
+    let recipe = recipe_of(false, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let game = |second| {
+        let mut game = Game::new(&[(NEAR, Some(1)), (FAR, Some(0))]);
+        for (index, bones) in [(0, [NEAR, second]), (1, [second, NEAR])] {
+            let array = BASE + 0xC00 + index * 0x40;
+            game.pointer(entity(index) + 0xA0, array);
+            game.floats(array, &bones.concat());
+        }
+        game
+    };
+    let first = frame(&game(FAR), &recipe, 0);
+    assert_eq!(first.errors, []);
+    let points = |index: usize| -> Vec<_> {
+        let bones = first.entities[index].bones.iter();
+        bones
+            .map(|bone| bone.screen.map(|point| (point.x, point.y)))
+            .collect()
+    };
+    let (near, far) = (Some((600.0, 100.0)), Some((500.0, 150.0)));
+    assert_eq!(points(0), [near, far]);
+    assert_eq!(points(1), [far, near]);
+
+    // Only the bones move.
+    let next = frame(&game(NEAR), &recipe, 1);
+    assert_eq!(classify_scene(&[first, next]), SceneFailure::NoFailure);
 }

@@ -47,8 +47,9 @@ const DUMP: &str = r#"{
       {"name": "m_bSpotted", "offset": "0x88", "ty": "uint16_t", "size": 2},
       {"name": "m_flSpottedTime", "offset": "0x8c", "ty": "float", "size": 4}
     ]},
-    {"name": "CPlayer", "parent": "CBaseEntity", "size": "0x120", "fields": [
-      {"name": "m_vecHead", "offset": "0x104", "ty": "Vector", "size": 12}
+    {"name": "CPlayer", "parent": "CBaseEntity", "size": "0x140", "fields": [
+      {"name": "m_vecHead", "offset": "0x104", "ty": "Vector", "size": 12},
+      {"name": "m_vecBones", "offset": "0x110", "ty": "Vector[4]", "size": 48}
     ]}
   ]
 }"#;
@@ -170,11 +171,11 @@ impl MemoryAccess for Game {
 }
 
 fn recipe() -> VisualStatus {
-    recipe_of(false, false)
+    recipe_of(false, false, false)
 }
 
 /// Imports the dump and binds the roles to its facts.
-fn recipe_of(sparse: bool, spotted: bool) -> VisualStatus {
+fn recipe_of(sparse: bool, spotted: bool, bones: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.json");
     std::fs::write(&path, DUMP).unwrap();
@@ -218,8 +219,17 @@ fn recipe_of(sparse: bool, spotted: bool) -> VisualStatus {
         roles.push(json!({"role": "visibility_generation", "max_age_ms": 250,
                           "source": from("CBaseEntity::m_flSpottedTime")}));
     }
-    for role in ["armor", "name", "skeleton_root"] {
+    for role in ["armor", "name"] {
         roles.push(json!({"role": role, "absent": true}));
+    }
+    if bones {
+        roles.push(
+            json!({"role": "skeleton_root", "source": from("CPlayer::m_vecBones"),
+                          "ty": "inline"}),
+        );
+        roles.push(json!({"role": "bone_links", "links": [[0, 3], [3, 1]]}));
+    } else {
+        roles.push(json!({"role": "skeleton_root", "absent": true}));
     }
     let roles = roles.into_iter().map(|mut role: Value| {
         role["evidence"] = json!(["test"]);
@@ -319,7 +329,7 @@ fn a_native_entity_list_is_bounded_and_ends_at_its_first_gap() {
 
 #[test]
 fn a_sparse_native_entity_list_is_read_past_its_gaps() {
-    let recipe = recipe_of(true, false);
+    let recipe = recipe_of(true, false, false);
     assert_eq!(recipe.status, "READY", "{recipe:?}");
     let mut game = Game::new(&[[NEAR, FAR], [FAR, NEAR], [NEAR, FAR], [FAR, NEAR]]);
     // The first and third slots are free, and so are all after the fourth.
@@ -336,7 +346,7 @@ fn a_sparse_native_entity_list_is_read_past_its_gaps() {
 
 #[test]
 fn a_native_scene_has_the_visibility_of_each_player() {
-    let recipe = recipe_of(false, true);
+    let recipe = recipe_of(false, true, false);
     assert_eq!(recipe.status, "READY", "{recipe:?}");
     let mut game = Game::new(&[[NEAR, FAR]; 4]);
     for (index, flag) in [(0, 1u16), (1, 0), (2, 0x100)] {
@@ -388,5 +398,29 @@ fn frames_of_a_native_scene_are_static_or_advance() {
         let still = wanted == SceneFailure::StaleTransform;
         assert_eq!(frames[0].same_scene(&frames[2]), still);
         assert_eq!(pixels(frames[2].entities[0].world_screen), Some(last));
+    }
+}
+
+#[test]
+fn a_native_scene_has_the_bones_in_each_player() {
+    let recipe = recipe_of(false, false, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let mut game = Game::new(&[[NEAR, FAR]; 2]);
+    let array = |index: u64| player(index) + 0x110;
+    game.floats(array(0), &[NEAR, FAR, NEAR, BEHIND].concat());
+    game.floats(array(1), &[FAR, NEAR, FAR, NEAR].concat());
+    let found = scene(&game, &recipe, 2).unwrap();
+    assert_eq!(found.errors, []);
+    let (near, far) = (Some((600.0, 100.0)), Some((500.0, 150.0)));
+    for (index, wanted) in [(0, [near, None, far]), (1, [far, near, near])] {
+        let entity = &found.entities[index as usize];
+        assert_eq!(entity.bone_links, [(0, 3), (3, 1)]);
+        assert_eq!(entity.bones.len(), 3);
+        for ((bone, slot), point) in entity.bones.iter().zip([0, 3, 1]).zip(wanted) {
+            assert_eq!(bone.index, slot);
+            let raw = bone.raw.as_ref().unwrap();
+            assert_eq!(raw.address, array(index) + u64::from(slot) * 12);
+            assert_eq!(pixels(bone.screen), point, "{index} {slot}");
+        }
     }
 }

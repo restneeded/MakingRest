@@ -42,12 +42,13 @@ public:
 };
 
 // Class Engine.MeshComponent
-// 0x0010 (0x0210 - 0x0200)
+// 0x0018 (0x0218 - 0x0200)
 class UMeshComponent : public USceneComponent
 {
 public:
 	bool                                          bRecentlyRendered;                                 // 0x0200(0x0001)(Transient)
 	float                                         LastRenderTime;                                    // 0x0204(0x0004)(Transient)
+	TArray<struct FVector>                        BoneLocations;                                     // 0x0208(0x0010)(Transient)
 };
 
 // Class Engine.Actor
@@ -202,11 +203,11 @@ impl MemoryAccess for Game {
 
 /// Imports the header and stores a recipe that has every offset from the facts of the import.
 fn recipe() -> VisualStatus {
-    recipe_of(false)
+    recipe_of(false, false)
 }
 
-/// The same, with the visibility of the mesh if `rendered`.
-fn recipe_of(rendered: bool) -> VisualStatus {
+/// The same, with the visibility of the mesh if `rendered`, and its bones if `bones`.
+fn recipe_of(rendered: bool, bones: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Engine_classes.hpp");
     std::fs::write(&path, SDK).unwrap();
@@ -251,6 +252,13 @@ fn recipe_of(rendered: bool) -> VisualStatus {
         }
         more[1]["max_age_ms"] = json!(250);
     }
+    if bones {
+        let field = "UMeshComponent::BoneLocations";
+        let source = json!({"kind": "field", "key": field});
+        let path = [offset("AActor::Mesh"), offset(field)];
+        more.push(json!({"role": "skeleton_root", "source": source, "ty": "ptr", "path": path}));
+        more.push(json!({"role": "bone_links", "links": [[0, 1], [1, 2]]}));
+    }
 
     let source = Source::new("test", "1", Provenance::Derived);
     for (key, offsets) in globals {
@@ -294,7 +302,9 @@ fn bind(
         json!({"role": "health", "source": from("field", "AActor::Health")}),
     ];
     for role in ["armor", "team", "name", "skeleton_root"] {
-        roles.push(json!({"role": role, "absent": true}));
+        if more.iter().all(|stored| stored["role"] != role) {
+            roles.push(json!({"role": role, "absent": true}));
+        }
     }
     let roles = roles.into_iter().chain(more).map(|mut role: Value| {
         role["evidence"] = json!(["test"]);
@@ -442,7 +452,7 @@ fn a_static_path_leads_from_the_module_it_names_to_the_scene() {
 
 #[test]
 fn an_unreal_scene_has_the_visibility_of_each_mesh() {
-    let recipe = recipe_of(true);
+    let recipe = recipe_of(true, false);
     assert_eq!(recipe.status, "READY", "{recipe:?}");
     let game = |first| {
         let mut game = Game::new(&[[first, FAR], [NEAR, FAR], [FAR, NEAR]]);
@@ -492,4 +502,31 @@ fn frames_of_an_unreal_scene_are_static_or_advance() {
         };
         assert_eq!(moved, Some(place));
     }
+}
+
+#[test]
+fn an_unreal_scene_has_the_bones_of_each_mesh() {
+    let recipe = recipe_of(false, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let mut game = Game::new(&[[NEAR, FAR]; 3]);
+    let array = |index: u64| BASE + 0x1A00 + index * 0x40;
+    // The mesh of the second actor has no bones yet, and the last actor has no mesh.
+    for index in [0, 1] {
+        game.pointer(actor(index) + 0x148, mesh(index) + index * 0x40);
+    }
+    game.pointer(mesh(0) + 0x208, array(0));
+    game.floats(array(0), &[NEAR, FAR, BEHIND].concat());
+    let found = scene(&game, &recipe, 3).unwrap();
+    let bones = &found.entities[0].bones;
+    let points: Vec<_> = bones.iter().map(|b| (b.index, pixels(b.screen))).collect();
+    let (near, far) = (Some((600.0, 100.0)), Some((500.0, 150.0)));
+    assert_eq!(points, [(0, near), (1, far), (2, None)]);
+    assert_eq!(bones[2].status, BehindCamera);
+    assert_eq!(bones[2].raw.as_ref().unwrap().address, array(0) + 24);
+    assert_eq!(found.entities[0].bone_links, [(0, 1), (1, 2)]);
+    assert_eq!(found.entities[1].bones, []);
+    assert_eq!(found.entities[2].bones, []);
+    assert_eq!(found.errors.len(), 1);
+    assert_eq!(found.errors[0].entity, actor(2));
+    assert_eq!(found.errors[0].role, "skeleton_root");
 }
