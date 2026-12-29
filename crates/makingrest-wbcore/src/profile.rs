@@ -462,7 +462,7 @@ macro_rules! native_recipe {
 
 macro_rules! native_update {
     () => {
-        "Use re_inspect PE views, re_search, and re_decompile view=assembly, callers, or callees; view=pseudocode when re_probe lists Zword as ready."
+        "Use re_inspect PE views, re_search, re_decompile view=assembly|callers|callees; view=pseudocode if re_probe lists Zword."
     };
 }
 
@@ -473,15 +473,28 @@ macro_rules! unity_rigs {
     };
 }
 
+/// How Source and Unreal rigs are sampled once their bone array is found.
+macro_rules! bone_array_sampling {
+    () => {
+        "; cached bone topology/links; coherent current root/bone bulk snapshot; camera separate; no draw-time bone walks; discover layouts."
+    };
+}
+
 macro_rules! unreal_rigs {
     () => {
-        " Rigs: semantic actor -> skeletal-mesh component state."
+        concat!(
+            " Rigs: actor -> mesh -> active ComponentSpaceTransforms + ComponentToWorld -> world bones",
+            bone_array_sampling!()
+        )
     };
 }
 
 macro_rules! source_rigs {
     () => {
-        " Source rigs: scene node -> model state -> bone array."
+        concat!(
+            " Rigs: controller -> pawn scene node -> model state -> world bone array",
+            bone_array_sampling!()
+        )
     };
 }
 
@@ -769,10 +782,9 @@ pub fn update_note(profile: &ToolProfile) -> String {
             "GameAssembly.dll: dump run --engine unity_il2cpp or dump import.",
             unity_rigs!()
         ),
-        TargetKindHint::Unreal => concat!(
-            "Use dump run --engine unreal (Zircon) or import Dumper-7/UE4SS output.",
-            unreal_rigs!()
-        ),
+        TargetKindHint::Unreal => {
+            concat!("Unreal: dump run/import with that engine.", unreal_rigs!())
+        }
     };
     let extra = match profile.anti_cheat {
         AntiCheatClass::Kernel => " Anti-cheat is kernel: DMA mode is recommended.",
@@ -1184,6 +1196,7 @@ mod tests {
     fn a_mid_run_update_carries_the_engines_rig_acquisition_uncut() {
         use {AntiCheatClass as A, EngineFamily as E};
         let all = [unity_rigs!(), unreal_rigs!(), source_rigs!()];
+        let parts = || BONE_ARRAY_SAMPLING.iter().chain([&UNREAL_RIG, &SOURCE_RIG]);
         let cases = [
             (E::Unknown, None),
             (E::DotNet, None),
@@ -1198,9 +1211,21 @@ mod tests {
                 for (engine, rigs) in cases.clone() {
                     let p = resolve(&ProfileInputs {
                         anti_cheat: Some(anti_cheat),
-                        ..inputs(mode, Some(engine))
+                        ..inputs(mode, Some(engine.clone()))
                     });
                     let note = update_note(&p);
+                    // The short sampling parts may occur in other engines' wording.
+                    let other_rig = match engine {
+                        E::Unreal => Some(SOURCE_RIG),
+                        E::Source => Some(UNREAL_RIG),
+                        _ => None,
+                    };
+                    if let Some(other_rig) = other_rig {
+                        for part in parts() {
+                            let expected = *part != other_rig;
+                            assert_eq!(note.contains(part), expected, "{part}: {note}");
+                        }
+                    }
                     assert!(note.len() <= 620, "{}: {note}", note.len());
                     assert!(!note.ends_with("..."), "cut: {note}");
                     let commands = note.find(" Commands: ").unwrap();
@@ -1250,6 +1275,18 @@ mod tests {
     }
 
     const MODES: [Mode; 3] = [Mode::External, Mode::Internal, Mode::Dma];
+
+    const UNREAL_RIG: &str =
+        "actor -> mesh -> active ComponentSpaceTransforms + ComponentToWorld -> world bones";
+    const SOURCE_RIG: &str = "controller -> pawn scene node -> model state -> world bone array";
+    /// What Source and Unreal both require of a rig's samples.
+    const BONE_ARRAY_SAMPLING: [&str; 5] = [
+        "cached bone topology/links",
+        "coherent current root/bone bulk snapshot",
+        "camera separate",
+        "no draw-time bone walks",
+        "discover layouts.",
+    ];
 
     /// The analysis tools every run is offered, whatever is known about its target.
     const STABLE_RE_TOOLS: [&str; 8] = [
@@ -1457,8 +1494,9 @@ mod tests {
             "typed metadata over whole-heap scans",
             "discover version layouts/offsets, never hardcode",
         ];
-        let unreal = ["semantic actor -> skeletal-mesh component state"];
-        let source = ["scene node -> model state -> bone array"];
+        let [a, b, c, d, e] = BONE_ARRAY_SAMPLING;
+        let unreal = [UNREAL_RIG, a, b, c, d, e];
+        let source = [SOURCE_RIG, a, b, c, d, e];
         let cases: [(Option<E>, &[&str]); 8] = [
             (None, &[]),
             (Some(E::Unknown), &[]),
@@ -1472,11 +1510,15 @@ mod tests {
         for mode in MODES {
             for (engine, expected) in cases.clone() {
                 let text = prompt_block(&resolve(&inputs(mode, engine.clone())));
-                for part in unity.iter().chain(&unreal).chain(&source) {
+                for part in expected {
+                    assert!(text.contains(part), "{mode} {engine:?} {part}: {text}");
+                }
+                // The short sampling parts may occur in other engines' wording.
+                for rig in [UNREAL_RIG, SOURCE_RIG] {
                     assert_eq!(
-                        text.contains(part),
-                        expected.contains(part),
-                        "{mode} {engine:?} {part}: {text}"
+                        text.contains(rig),
+                        expected.contains(&rig),
+                        "{mode} {engine:?} {rig}: {text}"
                     );
                 }
                 assert_eq!(text.matches(GEOMETRY_NOTE).count(), 1);
@@ -1484,7 +1526,16 @@ mod tests {
             }
         }
         // A native target of no known engine gets no engine's rig instructions.
-        assert!(!engine_recipe(TargetKindHint::NativePe).contains("rigs:"));
+        let native = resolve(&ProfileInputs {
+            target_kind: Some(TargetKindHint::NativePe),
+            ..ProfileInputs::default()
+        });
+        for text in [prompt_block(&native), update_note(&native)] {
+            assert!(!text.contains("Rigs:"), "{text}");
+            for part in unreal.iter().chain(&source) {
+                assert!(!text.contains(part), "{part}: {text}");
+            }
+        }
     }
 
     #[test]
