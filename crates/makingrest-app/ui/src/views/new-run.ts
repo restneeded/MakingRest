@@ -224,7 +224,7 @@ export function newRunView(app: App): HTMLElement {
   const modeButtons = [["external", "External", "Separate EXE"], ["internal", "Internal", "DLL + loader"], ["dma", "DMA", "Card + paired helper"]]
     .map(([value, text, title]) => ({ value, el: h("button", { type: "button", title, onclick: () => {
       if (d.mode === value) return;
-      d.mode = value; save(); renderMode(); renderModeHint(); renderOverlay(); renderPaired();
+      d.mode = value; save(); renderMode(); renderModeHint(); renderOverlay(); renderDriver(); renderPaired();
     } }, text) }));
   const modeSeg = h("div.seg", { role: "group", "aria-label": "Cheat mode" }, modeButtons.map((b) => b.el));
   function renderMode() {
@@ -372,11 +372,27 @@ export function newRunView(app: App): HTMLElement {
   }
   renderOverlay();
 
+  const driverSelect = h("select", {
+    onchange: (e: Event) => { d.runtimeDriver = (e.target as HTMLSelectElement).value; save(); },
+  },
+    h("option", { value: "process" }, "Process (default)"),
+    h("option", { value: "ironshield" }, "Ironshield (tvk.sys)")) as HTMLSelectElement;
+  driverSelect.value = d.runtimeDriver;
+  const driverField = h("div.field",
+    h("div.label", "External memory driver"),
+    driverSelect,
+    h("div.hint", "The built External cheat uses this runtime transport. A selected driver never falls back to process access."));
+  function renderDriver() {
+    driverField.hidden = d.mode !== "external";
+  }
+  renderDriver();
+
   const cheatBench = h("section.cheat-bench",
     h("div.section-title", h("h2", "Cheat Bench")),
     h("div.cheat-box",
       h("div.field", h("div.label", "Mode"), modeSeg, modeHint),
       overlayField,
+      driverField,
       h("div.field", h("div.label", "Game"), gameSelect, gameHint),
       h("div.field",
         h("div.label", "Menu"),

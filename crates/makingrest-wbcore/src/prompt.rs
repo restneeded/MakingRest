@@ -42,6 +42,11 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
             "- External overlay provider for this run: {name}. Render through {name}'s trusted overlay process; do not use MakingRest's standalone overlay.\n"
         ));
     }
+    if settings.runtime_driver.as_deref() == Some("ironshield") {
+        text.push_str(
+            "- External runtime memory driver: Ironshield. Set `driver = \"ironshield\"` in cheat.toml, include `runtime_memory.hpp`, and use `makingrest_runtime::Memory` for every target read, write, query, and module-base lookup. Do not use OpenProcess or process-memory APIs as a fallback.\n",
+        );
+    }
     if let Some(overlay) = &settings.overlay_process {
         text.push_str(&format!(
             "- The overlay process `{overlay}` is approved for screenshots and OCR.\n"
@@ -149,6 +154,19 @@ mod tests {
             prompt(&WorkbenchSettings::default())
                 .contains("standalone click-through overlay is not an External fallback")
         );
+    }
+
+    #[test]
+    fn the_ironshield_runtime_adapter_is_required_without_process_fallback() {
+        let s = WorkbenchSettings {
+            runtime_driver: Some("ironshield".into()),
+            ..WorkbenchSettings::default()
+        };
+        let text = prompt(&s);
+        assert!(text.contains("driver = \"ironshield\""), "{text}");
+        assert!(text.contains("makingrest_runtime::Memory"), "{text}");
+        assert!(text.contains("Do not use OpenProcess"), "{text}");
+        assert!(!prompt(&WorkbenchSettings::default()).contains("External runtime memory driver"));
     }
 
     #[test]

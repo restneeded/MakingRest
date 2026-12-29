@@ -241,7 +241,7 @@ test("a new run asks for no tool preview, and still starts with every choice", a
   answers = { start_run: () => "demo-run", memory_games: () => games };
   const v = await open(newRunView);
   await v.press("Internal");
-  const [, game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
+  const [, , game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
   for (const [select, value] of [[game, "g2"], [menu, ""]] as const) {
     select.value = value;
     select.fire("change");
@@ -256,7 +256,7 @@ test("a new run asks for no tool preview, and still starts with every choice", a
 
   // Choosing no menu is a choice too, so the next form does not go back to the default.
   assert.equal(JSON.parse(local.values.draft2).menuTemplate, "");
-  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[2].value, "");
+  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[3].value, "");
 });
 
 test("the Cheat Bench is always in view, and each cheat mode is sent and remembered", async () => {
@@ -293,12 +293,19 @@ test("the External page chooses its trusted overlay provider", async () => {
   assert.equal(select.value, "nvidia");
   select.value = "discord";
   select.fire("change");
+  const driver = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
+  assert.equal(driver.value, "process");
+  driver.value = "ironshield";
+  driver.fire("change");
   await v.press("Start");
   assert.equal(asked("start_run")[0].request.overlay_provider, "discord");
+  assert.equal(asked("start_run")[0].request.runtime_driver, "ironshield");
   const reopened = await open(newRunView);
   assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!.querySelector("select")!.value, "discord");
+  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!.value, "ironshield");
   await reopened.press("Internal");
   assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!.hidden, true);
+  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.hidden, true);
   delete local.values.draft2;
 });
 

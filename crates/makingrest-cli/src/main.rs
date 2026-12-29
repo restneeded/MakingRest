@@ -323,6 +323,9 @@ struct RunArgs {
     /// Trusted overlay provider for an External run: nvidia, steelseries, or discord.
     #[arg(long)]
     overlay_provider: Option<String>,
+    /// Runtime memory driver for the generated External cheat: process or ironshield.
+    #[arg(long)]
+    runtime_driver: Option<String>,
     /// Saved overlay menu template id or template file, pinned to this run's snapshot.
     #[arg(long, value_name = "ID|FILE")]
     menu_template: Option<String>,
@@ -1349,6 +1352,7 @@ fn workbench_settings(
     state_dir: &Path,
     menu_template: Option<&str>,
     overlay_provider: Option<&str>,
+    runtime_driver: Option<&str>,
 ) -> Result<Option<makingrest_wbcore::WorkbenchSettings>, String> {
     if disabled || !config.workbench.enabled.unwrap_or(true) {
         return Ok(None);
@@ -1373,6 +1377,16 @@ fn workbench_settings(
             return Err("--overlay-provider must be nvidia, steelseries, or discord".into());
         }
         settings.overlay_provider = Some(provider);
+    }
+    if let Some(driver) = runtime_driver.map(str::trim).filter(|v| !v.is_empty()) {
+        if settings.mode != makingrest_wbcore::Mode::External {
+            return Err("--runtime-driver applies only to external mode".into());
+        }
+        let driver = driver.to_ascii_lowercase();
+        if !matches!(driver.as_str(), "process" | "ironshield") {
+            return Err("--runtime-driver must be process or ironshield".into());
+        }
+        settings.runtime_driver = Some(driver);
     }
     settings.overlay_process = config.workbench.overlay_process.clone();
     settings.bridge = config.workbench.bridge.clone();
@@ -1817,6 +1831,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         &state_dir,
         args.menu_template.as_deref(),
         args.overlay_provider.as_deref(),
+        args.runtime_driver.as_deref(),
     )?;
     set_remote_target(
         workbench.as_mut(),
@@ -3863,6 +3878,7 @@ mod tests {
             dir.path(),
             None,
             None,
+            None,
         )
         .unwrap();
         set_remote_target(
@@ -3904,6 +3920,7 @@ mod tests {
             dir.path(),
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(!desktop_cmd::uses_paired_desktop(
@@ -3926,6 +3943,7 @@ mod tests {
             false,
             &run_dir,
             dir.path(),
+            None,
             None,
             None,
         )

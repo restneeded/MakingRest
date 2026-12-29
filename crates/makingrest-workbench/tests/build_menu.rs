@@ -305,6 +305,10 @@ fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
         failure
     };
     assert_eq!(failure("external", "process")["code"], "BuildToolMissing");
+    assert_eq!(
+        failure("external", "ironshield")["code"],
+        "BuildToolMissing"
+    );
     for mode in ["internal", "dma"] {
         assert_eq!(failure(mode, "")["code"], "BuildToolMissing", "{mode}");
         let refused = failure(mode, "process");
@@ -320,7 +324,8 @@ fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
     assert_eq!(unknown["code"], "InvalidArgument");
     let text = unknown.to_string();
     assert!(text.contains("`kernel`"), "{text}");
-    assert!(text.contains("process runtime driver"), "{text}");
+    assert!(text.contains("process"), "{text}");
+    assert!(text.contains("ironshield"), "{text}");
 }
 
 /// A payload root holding empty stand-ins for every file an overlay build compiles.
@@ -965,6 +970,10 @@ mod live {
         for dir in ["templates/overlay-d3d11", "templates/external"] {
             copy_files(&repo().join("payload").join(dir), &payload.join(dir));
         }
+        copy_files(
+            &repo().join("payload/templates/external/ironshield"),
+            &payload.join("templates/external/ironshield"),
+        );
         command
             .env("MAKINGREST_ROOT", &root)
             .env(
@@ -1413,6 +1422,68 @@ mod live {
 
     /// Compiles entity_snapshot_probe.cpp on its own, then with the overlay helpers and the
     /// recording ImGui stub, and runs both. It reads fake memory and opens no window.
+    #[test]
+    #[ignore = "needs the staged clang and sysroot"]
+    fn runtime_memory_transports_compile() {
+        let env = Env::new();
+        let staged = staged_payload();
+        let sysroot = staged.join("sysroot/win-x64");
+        let templates = repo().join("payload/templates/external");
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        for driver in ["process", "ironshield"] {
+            let exe = env.dir.path().join(format!("runtime_memory_{driver}.exe"));
+            let mut command = Command::new(staged.join("toolchains/llvm/bin/clang++.exe"));
+            command
+                .args(["--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2"])
+                .args(["-Wall", "-Wextra", "-Werror", "-fuse-ld=lld", "-isystem"])
+                .arg(sysroot.join("include"))
+                .arg("-L")
+                .arg(sysroot.join("lib"))
+                .arg("-I")
+                .arg(&templates)
+                .arg(support.join("runtime_memory_probe.cpp"));
+            if driver == "ironshield" {
+                command
+                    .arg("-DMAKINGREST_DRIVER_IRONSHIELD")
+                    .arg(templates.join("ironshield/tvk.cpp"))
+                    .arg("-lbcrypt");
+            }
+            command.arg("-o").arg(&exe);
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{driver}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = Command::new(&exe).output().unwrap();
+            assert!(output.status.success(), "{driver} probe failed");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the staged clang and sysroot"]
+    fn ironshield_build_adds_its_certificate_marker() {
+        let env = Env::new();
+        let dir = env.dir.path().join("ironshield-build");
+        std::fs::create_dir_all(&dir).unwrap();
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        std::fs::copy(
+            support.join("runtime_memory_probe.cpp"),
+            dir.join("main.cpp"),
+        )
+        .unwrap();
+        let spec = dir.join("cheat.toml");
+        std::fs::write(&spec, "mode = \"external\"\nsources = [\"main.cpp\"]\ndriver = \"ironshield\"\noutput = \"cheat.exe\"\n").unwrap();
+        let out = dir.join("build");
+        let mut command = env.build_command(&spec, &out);
+        use_staged_toolchain(&env, &mut command);
+        let built = json(&command.output().unwrap());
+        assert_eq!(built["ok"], true);
+        let exe = std::fs::read(out.join("cheat.exe")).unwrap();
+        assert!(exe.windows(18).any(|w| w == b"IRONMACE Co., Ltd."));
+        assert!(exe.windows(24).any(|w| w == b"DigiCert Trusted Root G4"));
+    }
+
     #[test]
     #[ignore = "needs the staged clang and sysroot"]
     fn entity_snapshots_work_when_compiled() {

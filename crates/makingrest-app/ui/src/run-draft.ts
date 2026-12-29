@@ -18,6 +18,8 @@ export interface Draft {
   mode: string; menuTemplate: string; gameId: string;
   // Trusted overlay provider for an External run: nvidia, steelseries, or discord.
   overlayProvider: string;
+  // Runtime memory driver for an External cheat: process or ironshield.
+  runtimeDriver: string;
   // For a DMA run through the paired agent with a screen: the game program and folder on
   // the paired PC, as full paths there, or this PC's screen instead. Under Cheat Bench.
   remoteTarget: string; remoteGameDir: string; localDesktop: boolean;
@@ -31,7 +33,7 @@ export function blankDraft(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
-    mode: "external", menuTemplate: "default", gameId: "", overlayProvider: "nvidia",
+    mode: "external", menuTemplate: "default", gameId: "", overlayProvider: "nvidia", runtimeDriver: "process",
     remoteTarget: "", remoteGameDir: "", localDesktop: false,
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
@@ -51,6 +53,7 @@ export function parseDraft(raw: string | null): Draft {
   if (typeof draft.gameId !== "string") draft.gameId = "";
   if (typeof draft.gameDir !== "string") draft.gameDir = "";
   if (!["nvidia", "steelseries", "discord"].includes(draft.overlayProvider)) draft.overlayProvider = "nvidia";
+  if (!["process", "ironshield"].includes(draft.runtimeDriver)) draft.runtimeDriver = "process";
   if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
   if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
   draft.localDesktop = draft.localDesktop === true;
@@ -102,6 +105,7 @@ export function startRequest(d: Draft, defaults: Defaults | null): StartRequest 
     no_executor: o.oneModel,
     mode: d.mode || "external",
     overlay_provider: d.mode === "external" && d.overlayProvider ? d.overlayProvider : undefined,
+    runtime_driver: d.mode === "external" && d.runtimeDriver ? d.runtimeDriver : undefined,
     menu_template: d.menuTemplate || undefined,
     game_id: d.gameId ? d.gameId : undefined,
     remote_target: remoteTarget || undefined,

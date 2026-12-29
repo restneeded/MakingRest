@@ -210,6 +210,8 @@ export interface StartRequest {
   mode?: string;
   /** Trusted overlay provider for an External run: nvidia, steelseries, or discord. */
   overlay_provider?: string;
+  /** Runtime memory driver for an External cheat: process or ironshield. */
+  runtime_driver?: string;
   /** Saved overlay menu template id, pinned to this run. */
   menu_template?: string;
   /** Game profile id to preload; empty auto-detects from the first target. */

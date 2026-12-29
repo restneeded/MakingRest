@@ -99,16 +99,12 @@ mod tests {
     }
 
     #[test]
-    fn the_builtin_catalog_is_only_process() {
-        assert_eq!(
-            builtin().unwrap(),
-            [RuntimeDriver {
-                id: "process".into(),
-                name: "Process".into(),
-                adapter: "process".into(),
-                source: "builtin".into(),
-            }]
-        );
+    fn the_builtin_catalog_contains_process_and_ironshield() {
+        let drivers = builtin().unwrap();
+        assert_eq!(drivers.len(), 2);
+        assert_eq!(drivers[0].id, "process");
+        assert_eq!(drivers[1].id, "ironshield");
+        assert_eq!(drivers[1].adapter, "ironshield");
     }
 
     #[test]

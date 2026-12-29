@@ -27,6 +27,9 @@ pub struct WorkbenchSettings {
     /// Trusted overlay provider selected for an External run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_provider: Option<String>,
+    /// Runtime memory driver selected for the generated External cheat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_driver: Option<String>,
     /// The memory bridge the user configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeConfig>,
@@ -90,6 +93,7 @@ impl Default for WorkbenchSettings {
             verify_timeout_ms: 5_000,
             overlay_process: None,
             overlay_provider: None,
+            runtime_driver: None,
             bridge: None,
             root: None,
             workbench_dir: None,

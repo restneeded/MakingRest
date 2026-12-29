@@ -230,6 +230,8 @@ pub struct StartRequest {
     pub mode: Option<String>,
     /// Trusted overlay provider selected for an External run.
     pub overlay_provider: Option<String>,
+    /// Runtime memory driver selected for the generated External cheat.
+    pub runtime_driver: Option<String>,
     /// Saved menu template id, or a path to a template file, pinned to this run.
     pub menu_template: Option<String>,
     /// Game profile id to preload, or `none` to leave the run on auto-detect.
@@ -353,6 +355,10 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if let Some(provider) = filled(&req.overlay_provider) {
         args.push("--overlay-provider".into());
         args.push(provider.into());
+    }
+    if let Some(driver) = filled(&req.runtime_driver) {
+        args.push("--runtime-driver".into());
+        args.push(driver.into());
     }
     if let Some(template) = filled(&req.menu_template) {
         args.push("--menu-template".into());
@@ -2605,6 +2611,14 @@ mod tests {
         .unwrap();
         let index = args.iter().position(|a| a == "--overlay-provider").unwrap();
         assert_eq!(args[index + 1], "discord");
+        let args = run_args(&StartRequest {
+            goal: Some("x".into()),
+            runtime_driver: Some("ironshield".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let index = args.iter().position(|a| a == "--runtime-driver").unwrap();
+        assert_eq!(args[index + 1], "ironshield");
     }
 
     #[test]

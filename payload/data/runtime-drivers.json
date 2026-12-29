@@ -6,6 +6,12 @@
       "name": "Process",
       "adapter": "process",
       "source": "builtin"
+    },
+    {
+      "id": "ironshield",
+      "name": "Ironshield (tvk.sys)",
+      "adapter": "ironshield",
+      "source": "https://github.com/broodyxd/ironshield-analysis"
     }
   ]
 }

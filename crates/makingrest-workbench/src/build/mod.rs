@@ -1,5 +1,6 @@
 //! `makingrest-wb build --spec cheat.toml` and `makingrest-wb build --self-test`
 
+mod ironshield;
 pub mod manifest;
 pub mod menu;
 pub mod templates;
@@ -226,6 +227,18 @@ pub fn build(
     };
     let effective_overlay = spec.overlay || menu_artifact.is_some();
     let mut sources = resolve_sources(&spec.sources, spec_dir)?;
+    if driver == "ironshield" {
+        let template = template.as_ref().ok_or_else(|| {
+            TypedFailure::new(
+                "RuntimeDriverUnavailable",
+                "the Ironshield runtime adapter is missing from this payload",
+                "update or reinstall MakingRest before selecting Ironshield",
+            )
+        })?;
+        sources.push(template.join("ironshield").join("tvk.cpp"));
+        spec.defines.push("MAKINGREST_DRIVER_IRONSHIELD".into());
+        spec.libraries.push("bcrypt".into());
+    }
     // A staged template source still includes the headers beside it in the template.
     let mut template_include = None;
     if sources.is_empty()
@@ -247,6 +260,12 @@ pub fn build(
         includes.push(out_dir.to_path_buf());
     }
     if let Some(dir) = template_include
+        && !includes.contains(&dir)
+    {
+        includes.push(dir);
+    }
+    if driver == "ironshield"
+        && let Some(dir) = template.clone()
         && !includes.contains(&dir)
     {
         includes.push(dir);
@@ -280,6 +299,9 @@ pub fn build(
                 ),
                 "check the compiler command; the spec output path may be wrong",
             ));
+        }
+        if driver == "ironshield" {
+            ironshield::mark(out_path)?;
         }
         let sha256 = BinaryId::of_file(out_path)
             .map_err(|e| {
