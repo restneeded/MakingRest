@@ -628,6 +628,222 @@ fn the_sessions_installed_game_starts_in_place_and_outside_paths_are_refused() {
     assert_eq!(probe.foreground().unwrap(), Some(10));
 }
 
+/// Pairs with the agent at `endpoint` and declares `exe` and `dir` there.
+#[cfg(windows)]
+fn paired_with_target(
+    endpoint: &str,
+    exe: Option<&str>,
+    dir: Option<&str>,
+) -> Result<RemoteDesktop, String> {
+    let attempt = client::pair_begin(endpoint).map_err(|e| e.to_string())?;
+    attempt
+        .wait_until_paired(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let pairing = attempt.save().map_err(|e| e.to_string())?;
+    RemoteDesktop::connect(endpoint, pairing)
+        .and_then(|d| d.with_target(exe, dir))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn info(d: &RemoteDesktop, path: &str) -> Result<StageSpec, String> {
+    let value = d
+        .request(Op::TargetFileInfo { path: path.into() })
+        .map_err(|e| e.code)?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn read(d: &RemoteDesktop, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let op = Op::ReadTargetFile {
+        path: path.into(),
+        offset,
+        len,
+    };
+    let value = d.request(op).map_err(|e| e.code)?;
+    let chunk: TargetFileChunk = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    assert_eq!(chunk.offset, offset);
+    base64::engine::general_purpose::STANDARD
+        .decode(chunk.data)
+        .map_err(|e| e.to_string())
+}
+
+/// The code both target reads refuse `path` with.
+#[cfg(windows)]
+fn read_refusal(d: &RemoteDesktop, path: &str) -> String {
+    let code = info(d, path).unwrap_err();
+    assert_eq!(read(d, path, 0, 16).unwrap_err(), code, "{path}");
+    code
+}
+
+#[cfg(windows)]
+#[test]
+fn target_read_returns_declared_game_files_with_size_and_hash() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let game = InstalledGame::new();
+    let nested = game.dir.join(r"Game_Data\il2cpp_data\Metadata");
+    std::fs::create_dir_all(&nested).unwrap();
+    let metadata: Vec<u8> = (0..MAX_READ_CHUNK + 1000)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(nested.join("global-metadata.dat"), &metadata).unwrap();
+    std::fs::write(game.dir.join("GameAssembly.DLL"), b"library").unwrap();
+    std::fs::write(game.dir.join("empty.dat"), b"").unwrap();
+    let files: Vec<(String, Vec<u8>)> = [
+        game.exe.clone(),
+        game.dir.join("GameAssembly.DLL"),
+        nested.join("global-metadata.dat"),
+        game.dir.join("empty.dat"),
+    ]
+    .iter()
+    .map(|path| (text(path), std::fs::read(path).unwrap()))
+    .collect();
+    let (exe, dir) = (text(&game.exe), text(&game.dir));
+    // No window is approved, since reading touches none.
+    fixture.drive(move |endpoint| {
+        let d = paired_with_target(&endpoint, Some(&exe), Some(&dir))?;
+        for (path, bytes) in &files {
+            let spec = info(&d, path)?;
+            assert_eq!(spec.size, bytes.len() as u64, "{path}");
+            assert_eq!(spec.sha256, client::sha256_hex(bytes), "{path}");
+            assert!(std::path::Path::new(&spec.path).is_absolute());
+            assert!(!spec.path.starts_with(r"\\"), "{}", spec.path);
+            let mut copy = Vec::new();
+            loop {
+                let part = read(&d, path, copy.len() as u64, MAX_READ_CHUNK)?;
+                if part.is_empty() {
+                    break;
+                }
+                copy.extend(part);
+            }
+            assert!(copy == *bytes, "{path} was not copied exactly");
+        }
+        Ok(())
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn target_read_needs_a_declared_program_inside_a_declared_folder() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let game = InstalledGame::new();
+    let (exe, dir, outside) = (text(&game.exe), text(&game.dir), text(&game.outside));
+    fixture.drive(move |endpoint| {
+        let d = paired_with_target(&endpoint, None, None)?;
+        assert_eq!(read_refusal(&d, &exe), "TargetNotSet");
+        let pairing = d.pairing().clone();
+        drop(d);
+        for (declared_exe, declared_dir, code) in [
+            (Some(&exe), None, "TargetNotSet"),
+            (None, Some(&dir), "TargetNotSet"),
+            (Some(&outside), Some(&dir), "OutsideTarget"),
+        ] {
+            let d = RemoteDesktop::connect(&endpoint, pairing.clone())
+                .and_then(|d| {
+                    d.with_target(
+                        declared_exe.map(String::as_str),
+                        declared_dir.map(String::as_str),
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            assert_eq!(read_refusal(&d, &exe), code);
+        }
+        Ok(())
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn target_read_refuses_paths_outside_the_game_and_other_file_types() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let game = InstalledGame::new();
+    // A folder in the game that is really the one outside it.
+    let link = game.dir.join("linked");
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(game.outside.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    assert!(link.join("other.exe").is_file());
+    std::fs::create_dir(game.dir.join("folder.dat")).unwrap();
+    std::fs::write(game.dir.join("noextension"), b"x").unwrap();
+    let (exe, dir, outside) = (text(&game.exe), text(&game.dir), text(&game.outside));
+    fixture.drive(move |endpoint| {
+        let d = paired_with_target(&endpoint, Some(&exe), Some(&dir))?;
+        for (path, code) in [
+            (outside.clone(), "OutsideTarget"),
+            (format!(r"{dir}\linked\other.exe"), "OutsideTarget"),
+            (format!(r"{dir}\..\..\Elsewhere\other.exe"), "BadTargetPath"),
+            (
+                format!(r"\\127.0.0.1\{}", exe.replacen(':', "$", 1)),
+                "BadTargetPath",
+            ),
+            (format!(r"\\?\{exe}"), "BadTargetPath"),
+            (r"Games\Fixture Game\game.exe".into(), "BadTargetPath"),
+            (format!("{exe}:stream.dat"), "BadTargetPath"),
+            (dir.clone(), "BadTargetPath"),
+            (format!(r"{dir}\folder.dat"), "BadTargetPath"),
+            (format!(r"{dir}\missing.dat"), "BadTargetPath"),
+            (format!(r"{dir}\readme.txt"), "TargetFileTypeRefused"),
+            (format!(r"{dir}\noextension"), "TargetFileTypeRefused"),
+        ] {
+            assert_eq!(read_refusal(&d, &path), code, "{path}");
+        }
+        Ok(())
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn target_read_refuses_oversized_files_and_bad_ranges() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let game = InstalledGame::new();
+    let huge = game.dir.join("huge.dat");
+    let file = std::fs::File::create(&huge).unwrap();
+    // Sparse, so the size takes no room on the disk.
+    let sparse = std::process::Command::new("fsutil")
+        .args(["sparse", "setflag"])
+        .arg(&huge)
+        .output()
+        .unwrap();
+    assert!(sparse.status.success(), "{sparse:?}");
+    file.set_len(MAX_TARGET_FILE_BYTES + 1).unwrap();
+    drop(file);
+    let small = game.dir.join("small.dat");
+    std::fs::write(&small, b"0123456789").unwrap();
+    let (exe, dir) = (text(&game.exe), text(&game.dir));
+    let (huge, small) = (text(&huge), text(&small));
+    fixture.drive(move |endpoint| {
+        let d = paired_with_target(&endpoint, Some(&exe), Some(&dir))?;
+        assert_eq!(read_refusal(&d, &huge), "TargetFileTooLarge");
+        for (offset, len) in [
+            (0, 0),
+            (0, MAX_READ_CHUNK + 1),
+            (0, u32::MAX),
+            (11, 1),
+            (u64::MAX, 1),
+        ] {
+            assert_eq!(
+                read(&d, &small, offset, len).unwrap_err(),
+                "BadReadRange",
+                "{offset}+{len}"
+            );
+        }
+        // Inside the file, across its end, and exactly at it.
+        assert_eq!(read(&d, &small, 2, 3)?, b"234");
+        assert_eq!(read(&d, &small, 8, MAX_READ_CHUNK)?, b"89");
+        assert_eq!(read(&d, &small, 10, 1)?, b"");
+        Ok(())
+    });
+}
+
 #[test]
 fn tls_smoke_handshake() {
     let server_identity = TlsIdentity::generate("server").unwrap();

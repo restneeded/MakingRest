@@ -225,6 +225,22 @@ pub struct StageSpec {
     pub sha256: String,
 }
 
+/// The `Hello` capability of an agent that knows `Op::TargetFileInfo` and
+/// `Op::ReadTargetFile`.
+pub const CAP_READ_TARGET: &str = "read_target_file";
+/// The largest game file the agent hashes or reads from.
+pub const MAX_TARGET_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The most bytes one `Op::ReadTargetFile` may ask for.
+pub const MAX_READ_CHUNK: u32 = 4 * 1024 * 1024;
+
+/// The reply to `Op::ReadTargetFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetFileChunk {
+    pub offset: u64,
+    /// The bytes as base64. Fewer than asked for when the file ends first.
+    pub data: String,
+}
+
 /// Every operation the agent understands. There is no memory operation by design.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -322,6 +338,19 @@ pub enum Op {
         #[serde(default)]
         args: Vec<String>,
     },
+    /// Size and hash of an .exe, .dll, or .dat file inside the declared `dir`, as a
+    /// `StageSpec`. Needs both `exe` and `dir` declared, with the program in the folder.
+    TargetFileInfo {
+        path: String,
+    },
+    /// Up to `len` bytes at `offset` of a file `TargetFileInfo` would describe, as a
+    /// `TargetFileChunk`. The agent keeps no state between reads, so the harness compares
+    /// the whole copy with the hash to notice a file that changed meanwhile.
+    ReadTargetFile {
+        path: String,
+        offset: u64,
+        len: u32,
+    },
 }
 
 impl Op {
@@ -356,6 +385,8 @@ impl Op {
             Op::Kill { .. } => "kill",
             Op::SetTarget { .. } => "set_target",
             Op::LaunchTarget { .. } => "launch_target",
+            Op::TargetFileInfo { .. } => "target_file_info",
+            Op::ReadTargetFile { .. } => "read_target_file",
         }
     }
 
@@ -424,4 +455,44 @@ pub fn ui_node_value(node: &UiNode) -> Value {
 
 pub fn text_lines_value(lines: &[TextLine]) -> Value {
     json!(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_read_ops_round_trip_and_are_not_mutating() {
+        let path = r"C:\Games\Game\game.exe";
+        let cases = [
+            (
+                Op::TargetFileInfo { path: path.into() },
+                json!({"id": 3, "op": "target_file_info", "path": path}),
+            ),
+            (
+                Op::ReadTargetFile {
+                    path: path.into(),
+                    offset: MAX_TARGET_FILE_BYTES,
+                    len: MAX_READ_CHUNK,
+                },
+                json!({
+                    "id": 3, "op": "read_target_file", "path": path,
+                    "offset": MAX_TARGET_FILE_BYTES, "len": MAX_READ_CHUNK,
+                }),
+            ),
+        ];
+        for (op, wire) in cases {
+            assert_eq!(wire["op"], op.name());
+            assert!(!op.is_mutating());
+            assert!(!op.allowed_unpaired());
+            assert_eq!(op.window(), None);
+            let request = Request {
+                id: 3,
+                device_id: None,
+                op,
+            };
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), request);
+        }
+    }
 }

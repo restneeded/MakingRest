@@ -15,7 +15,7 @@ use makingrest_perception::Frame;
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,6 @@ impl Staging {
                 "declare the right size in StageBegin",
             ));
         }
-        use std::io::{Seek, SeekFrom};
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -353,6 +352,149 @@ impl InstalledTarget {
             })?;
         Ok((child.id(), run))
     }
+
+    /// The resolved game file `path` names, when it may be read: an .exe, .dll, or .dat
+    /// inside the declared folder, which must hold the declared program too. The folder
+    /// check alone would let a folder that is no game, such as Documents, be read.
+    fn check_readable(&self, path: &str) -> WbResult<PathBuf> {
+        let (Some(exe), Some(dir)) = (&self.exe, &self.dir) else {
+            return Err(TypedFailure::new(
+                "TargetNotSet",
+                "reading game files needs both the game program and its folder declared",
+                "send SetTarget with the session's game program and folder first",
+            ));
+        };
+        if !exe.starts_with(dir) {
+            return Err(TypedFailure::new(
+                "OutsideTarget",
+                "the declared game program is not inside the declared game folder",
+                "declare the folder the game program is installed in",
+            ));
+        }
+        let resolved = resolve_local(path, "the game file")?;
+        if !resolved.starts_with(dir) {
+            return Err(TypedFailure::new(
+                "OutsideTarget",
+                format!("`{path}` is not inside the session's game folder"),
+                "read only files in the configured game folder",
+            ));
+        }
+        if !resolved.is_file() {
+            return Err(TypedFailure::new(
+                "BadTargetPath",
+                format!("`{path}` is not a file"),
+                "name one file in the game folder",
+            ));
+        }
+        let readable = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                READABLE_EXTENSIONS
+                    .iter()
+                    .any(|r| e.eq_ignore_ascii_case(r))
+            });
+        if !readable {
+            return Err(TypedFailure::new(
+                "TargetFileTypeRefused",
+                format!("`{path}` is not an .exe, .dll, or .dat file"),
+                "read only the game's program, library, and metadata files",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Opens a readable game file, and gives its size, which is within the limit.
+    fn open_readable(&self, path: &str) -> WbResult<(PathBuf, std::fs::File, u64)> {
+        let resolved = self.check_readable(path)?;
+        let file = std::fs::File::open(&resolved).map_err(|e| target_read_failed(path, e))?;
+        let size = file
+            .metadata()
+            .map_err(|e| target_read_failed(path, e))?
+            .len();
+        if size > MAX_TARGET_FILE_BYTES {
+            return Err(target_too_large(path));
+        }
+        Ok((resolved, file, size))
+    }
+
+    fn file_info(&self, path: &str) -> WbResult<StageSpec> {
+        use sha2::{Digest, Sha256};
+        let (resolved, file, _) = self.open_readable(path)?;
+        // The size is what was hashed, and a file that grows meanwhile stays bounded.
+        let mut file = file.take(MAX_TARGET_FILE_BYTES + 1);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(target_read_failed(path, e)),
+            };
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        if size > MAX_TARGET_FILE_BYTES {
+            return Err(target_too_large(path));
+        }
+        Ok(StageSpec {
+            path: plain_path(&resolved).display().to_string(),
+            size,
+            sha256: crate::crypto::hex(&hasher.finalize()),
+        })
+    }
+
+    fn read_file(&self, path: &str, offset: u64, len: u32) -> WbResult<TargetFileChunk> {
+        let bad_range = |why: String| {
+            TypedFailure::new(
+                "BadReadRange",
+                why,
+                "read inside the size TargetFileInfo reported, in smaller pieces",
+            )
+        };
+        let (_, mut file, size) = self.open_readable(path)?;
+        if len == 0 || len > MAX_READ_CHUNK {
+            return Err(bad_range(format!(
+                "a read takes 1 to {MAX_READ_CHUNK} bytes, not {len}"
+            )));
+        }
+        if offset > size {
+            return Err(bad_range(format!(
+                "offset {offset} is past the end of the {size}-byte file"
+            )));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| target_read_failed(path, e))?;
+        let mut bytes = Vec::with_capacity((size - offset).min(u64::from(len)) as usize);
+        file.take(u64::from(len))
+            .read_to_end(&mut bytes)
+            .map_err(|e| target_read_failed(path, e))?;
+        Ok(TargetFileChunk {
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
+}
+
+/// The kinds of game file the harness may read: programs, libraries, and metadata.
+const READABLE_EXTENSIONS: [&str; 3] = ["exe", "dll", "dat"];
+
+fn target_read_failed(path: &str, e: std::io::Error) -> TypedFailure {
+    TypedFailure::new(
+        "TargetReadFailed",
+        format!("could not read `{path}`: {e}"),
+        "check the file is readable and no update of the game is running",
+    )
+}
+
+fn target_too_large(path: &str) -> TypedFailure {
+    TypedFailure::new(
+        "TargetFileTooLarge",
+        format!("`{path}` is larger than {MAX_TARGET_FILE_BYTES} bytes"),
+        "copy the file to the harness PC by hand",
+    )
 }
 
 /// Resolves `text`, an absolute path on a local drive, to the real file it names. Network,
@@ -694,6 +836,7 @@ impl AgentServer {
                 "stage".into(),
                 "launch".into(),
                 "launch_target".into(),
+                CAP_READ_TARGET.into(),
                 "kill".into(),
                 "pairing".into(),
             ],
@@ -904,6 +1047,16 @@ impl AgentServer {
         Ok(())
     }
 
+    fn declared_target(&self) -> WbResult<&InstalledTarget> {
+        self.target.as_ref().ok_or_else(|| {
+            TypedFailure::new(
+                "TargetNotSet",
+                "this connection declared no installed target",
+                "send SetTarget with the session's game program or folder first",
+            )
+        })
+    }
+
     fn dispatch_desktop(&mut self, op: Op, timeout: Duration) -> WbResult<Value> {
         match op {
             Op::Monitors => {
@@ -1091,17 +1244,14 @@ impl AgentServer {
                 // Like Launch, no approved window is needed: only the program the session
                 // declared, or one in its game folder, starts, and its windows take no
                 // input until one of them is approved.
-                let Some(target) = &self.target else {
-                    return Err(TypedFailure::new(
-                        "TargetNotSet",
-                        "this connection declared no installed target",
-                        "send SetTarget with the session's game program or folder first",
-                    ));
-                };
-                let (pid, exe) = target.launch(&path, &args)?;
+                let (pid, exe) = self.declared_target()?.launch(&path, &args)?;
                 self.approval.record_launch(pid);
                 Ok(json!({"pid": pid, "path": exe.display().to_string()}))
             }
+            Op::TargetFileInfo { path } => Ok(json!(self.declared_target()?.file_info(&path)?)),
+            Op::ReadTargetFile { path, offset, len } => Ok(json!(
+                self.declared_target()?.read_file(&path, offset, len)?
+            )),
             // Pairing ops are handled before dispatch_desktop.
             Op::Ping
             | Op::PairBegin { .. }

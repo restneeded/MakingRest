@@ -1,6 +1,7 @@
-//! The paired LAN agent: screen, windows, UI tree, input, OCR, staging, launch, and kill.
-//! It never reads memory. The harness talks to it with `RemoteDesktop`, which implements
-//! the existing `Desktop` trait, so no tool schema changes.
+//! The paired LAN agent: screen, windows, UI tree, input, OCR, staging, launch, kill, and
+//! reading the declared game's program files. It never reads memory. The harness talks to it
+//! with `RemoteDesktop`, which implements the existing `Desktop` trait, so no tool schema
+//! changes.
 
 pub mod approval;
 pub mod client;

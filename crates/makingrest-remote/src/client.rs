@@ -49,7 +49,9 @@ fn timeout_for(op: &Op) -> Duration {
         | Op::LaunchTarget { .. }
         | Op::StageBegin { .. }
         | Op::StageChunk { .. }
-        | Op::StageCommit { .. } => Duration::from_secs(60),
+        | Op::StageCommit { .. }
+        | Op::TargetFileInfo { .. }
+        | Op::ReadTargetFile { .. } => Duration::from_secs(60),
         Op::Ping => Duration::from_secs(3),
         Op::Focus { .. }
         | Op::Perform { .. }
