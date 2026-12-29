@@ -32,8 +32,9 @@ const NUMBERS: &[&str] = &[
 const VECTORS: &[&str] = &["f32[3]", "f64[3]"];
 /// The types of `visibility`. Any value but 0 is visible.
 pub const FLAGS: &[&str] = &["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"];
-/// A number has a bit for each bone index, and an array has a byte for each.
-const BONE_FLAGS: &[&str] = &["u32", "u64", "i32", "i64", "ptr", "inline"];
+/// The types of `bone_visibility`. A number has a bit for each bone index, and an array has a
+/// byte for each.
+pub const BONE_FLAGS: &[&str] = &["u32", "u64", "i32", "i64", "ptr", "inline"];
 const ANGLES: &[&str] = &["f32[2]", "f32[3]", "f64[2]", "f64[3]"];
 /// The entity under the crosshair as an index or a pointer, or a place on the screen.
 const CROSSHAIRS: &[&str] = &["u32", "i32", "ptr", "f32[2]"];

@@ -50,6 +50,7 @@ public class Body // TypeDefIndex: 3
 	public bool visible; // 0x18
 	public float seenAt; // 0x1C
 	public NativeArray<Vector3> bones; // 0x20
+	public ulong visibleBones; // 0x30
 }
 ";
 
@@ -193,7 +194,7 @@ fn recipe(visibility: bool) -> VisualStatus {
     recipe_of(visibility, false)
 }
 
-/// The same, with the bones of the body if `bones`.
+/// The same, with the bones of the body if `bones`. With both, each bone has its visibility.
 fn recipe_of(visibility: bool, bones: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in [
@@ -256,7 +257,15 @@ fn recipe_of(visibility: bool, bones: bool) -> VisualStatus {
             json!({"role": "skeleton_root", "source": from("field", "Body::bones"), "ty": "ptr",
                    "path": [offset("Entity::body"), offset("Body::bones")]}),
         );
-        roles.push(json!({"role": "bone_links", "links": [[0, 1]]}));
+        let mut links = json!([[0, 1]]);
+        if visibility {
+            links = json!([[0, 1], [31, 32], [63, 64]]);
+            roles.push(
+                json!({"role": "bone_visibility", "source": from("field", "Body::visibleBones"), "ty": "u64",
+                       "path": [offset("Entity::body"), offset("Body::visibleBones")]}),
+            );
+        }
+        roles.push(json!({"role": "bone_links", "links": links}));
     } else {
         roles.push(json!({"role": "skeleton_root", "absent": true}));
     }
@@ -374,5 +383,38 @@ fn a_unity_scene_has_the_bones_of_each_body() {
 
     // Only the bones move.
     let next = frame(&game(NEAR), &recipe, 1);
+    assert_eq!(classify_scene(&[first, next]), SceneFailure::NoFailure);
+}
+
+#[test]
+fn a_unity_scene_has_the_visibility_of_each_bone_in_a_mask() {
+    let recipe = recipe_of(true, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let role = recipe.roles.iter().find(|r| r.role == "bone_visibility");
+    assert_eq!(role.unwrap().ty.as_deref(), Some("u64"));
+    let game = |position| {
+        let mut game = Game::new(&[(position, Some(1)), (FAR, Some(0))]);
+        for (index, mask) in [(0, 1 | 1 << 31 | 1 << 63), (1, 1 << 1 | 1 << 32)] {
+            game.pointer(entity(index) + 0xA0, BASE + 0xC00);
+            game.put(entity(index) + 0xB0, &u64::to_le_bytes(mask));
+        }
+        game
+    };
+    let first = frame(&game(NEAR), &recipe, 0);
+    let bones = |index: usize| -> Vec<_> {
+        let bones = first.entities[index].bones.iter();
+        bones.map(|bone| (bone.index, bone.visibility)).collect()
+    };
+    let indexes = [0, 1, 31, 32, 63, 64];
+    // The mask has no bit for the last bone.
+    let wanted = [Visible, Occluded, Visible, Occluded, Visible, Unknown];
+    assert!(bones(0).into_iter().eq(indexes.into_iter().zip(wanted)));
+    // That of the entity does not change that of its bones.
+    let wanted = [Occluded, Visible, Occluded, Visible, Occluded, Unknown];
+    assert!(bones(1).into_iter().eq(indexes.into_iter().zip(wanted)));
+    assert_eq!(seen(&first), [Visible, Occluded]);
+    assert_eq!(first.errors, []);
+
+    let next = frame(&game(FAR), &recipe, 1);
     assert_eq!(classify_scene(&[first, next]), SceneFailure::NoFailure);
 }

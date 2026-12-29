@@ -17,7 +17,8 @@ pub enum SceneFailure {
     /// Every frame has the same camera and entities, and at least one entity could be read.
     StaleTransform,
     /// The list keeps an entity that has the same errors in at least 2 frames and was never read
-    /// without them. One without its visibility or a bone has an error too.
+    /// without them. One without its visibility, a bone, or the visibility of a bone has an
+    /// error too.
     PooledEntity,
     /// The entities that could not be read whole, or the reasons, differ between frames.
     Tearing,

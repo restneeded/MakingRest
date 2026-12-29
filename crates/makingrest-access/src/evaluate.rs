@@ -2,7 +2,7 @@
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
-use makingrest_bindb::visual::{FLAGS, Location, ReadyRole, VisualStatus};
+use makingrest_bindb::visual::{BONE_FLAGS, FLAGS, Location, ReadyRole, VisualStatus};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 
@@ -44,8 +44,9 @@ pub struct SceneFrame {
     pub camera: EvaluatedRole,
     /// The entities that could be read, in the order of the list.
     pub entities: Vec<SceneEntity>,
-    /// One error for each entity that could not. An entity of which only the visibility or bones
-    /// could not be read is here and in `entities`, once for each of them.
+    /// One error for each entity that could not. An entity of which only the visibility, bones,
+    /// or the visibility of bones could not be read is here and in `entities`, once for each of
+    /// them.
     pub errors: Vec<SceneError>,
 }
 
@@ -58,7 +59,7 @@ impl SceneFrame {
     }
 }
 
-/// Whether the game says that an entity can be seen.
+/// Whether the game says that an entity or a bone can be seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
@@ -66,7 +67,8 @@ pub enum Visibility {
     Visible,
     /// The flag is 0.
     Occluded,
-    /// The flag could not be read. The reason is in the errors of the frame.
+    /// The flag could not be read, and the reason is in the errors of the frame. Or it is of a
+    /// bone that the mask of the recipe has no bit for, which is not an error.
     Unknown,
 }
 
@@ -79,6 +81,8 @@ pub struct SceneBone {
     pub raw: Option<EvaluatedRole>,
     pub screen: Option<ScreenPoint>,
     pub status: ProjectionStatus,
+    /// Does not depend on whether the position could be read.
+    pub visibility: Visibility,
 }
 
 /// The positions, the visibility, and the bones of one entity. A screen point is `None` unless
@@ -102,15 +106,17 @@ pub struct SceneEntity {
     pub bone_links: Vec<(u32, u32)>,
 }
 
-/// Why an entity of the list is not in the scene, or why its visibility or a bone is unknown.
+/// Why an entity of the list is not in the scene, or why its visibility, a bone, or the
+/// visibility of a bone is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneError {
     pub entity: u64,
-    /// The role that could not be read. For `visibility` and `skeleton_root` the entity is still
-    /// in the scene.
+    /// The role that could not be read. For `visibility`, `skeleton_root` and `bone_visibility`
+    /// the entity is still in the scene.
     pub role: &'static str,
     /// The index of the bone that could not be read. `None` for `skeleton_root` when the array
-    /// of the bones could not be found.
+    /// of the bones could not be found, and for `bone_visibility` when its mask could not be read
+    /// or its array could not be found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bone: Option<u32>,
     /// Always `ReadFailed`.
@@ -120,9 +126,9 @@ pub struct SceneError {
 
 /// Reads the camera, the entity list, and the positions, visibility and bones of each entity
 /// once, and projects the positions to a `width` by `height` screen. An entity that cannot be
-/// read is an entry in `errors`, and so is a visibility or a bone that cannot. A camera, a list,
-/// or a role that cannot be evaluated is an error of the scene. The frame is the first of its
-/// check, at the time of the system clock.
+/// read is an entry in `errors`, and so is a visibility, a bone, or the visibility of a bone that
+/// cannot. A camera, a list, or a role that cannot be evaluated is an error of the scene. The
+/// frame is the first of its check, at the time of the system clock.
 pub fn evaluate_scene(
     root: &dyn MemoryAccess,
     visual: &VisualStatus,
@@ -176,10 +182,13 @@ pub fn evaluate_scene_at(
     let head_position = find("head_position");
     let visibility = find("visibility");
     if let Some(role) = visibility {
-        check_flag(role)?;
+        check_type(role, FLAGS)?;
     }
     let skeleton = find("skeleton_root")
         .map(|role| Skeleton::new(role, find("bone_links"), find("hitbox_bone")))
+        .transpose()?;
+    let bone_visibility = find("bone_visibility")
+        .map(BoneVisibility::new)
         .transpose()?;
 
     let camera = evaluate_role(root, view_matrix)?;
@@ -238,6 +247,18 @@ pub fn evaluate_scene_at(
                             None
                         }
                     };
+                    let flags = match &bone_visibility {
+                        Some(found) if base.is_some() && !skeleton.bones.is_empty() => {
+                            match found.read(root, entity) {
+                                Ok(flags) => flags,
+                                Err(error) => {
+                                    errors.push(failed((found.role.role, error))?);
+                                    BoneFlags::Same(Visibility::Unknown)
+                                }
+                            }
+                        }
+                        _ => BoneFlags::Same(Visibility::Visible),
+                    };
                     for (base, index) in base
                         .into_iter()
                         .flat_map(|base| skeleton.bones.iter().map(move |index| (base, *index)))
@@ -257,11 +278,22 @@ pub fn evaluate_scene_at(
                                 (None, Err(ProjectionStatus::ReadFailed))
                             }
                         };
+                        let visibility = match flags.of(root, index) {
+                            Ok(visibility) => visibility,
+                            Err((role, error)) => {
+                                errors.push(SceneError {
+                                    bone: Some(index),
+                                    ..failed((role, error))?
+                                });
+                                Visibility::Unknown
+                            }
+                        };
                         bones.push(SceneBone {
                             index,
                             raw,
                             screen: projected.ok(),
                             status: projected.err().unwrap_or(ProjectionStatus::OnScreen),
+                            visibility,
                         });
                     }
                 }
@@ -344,14 +376,7 @@ impl<'a> Skeleton<'a> {
 
     /// The address of the first bone of an entity, or `None` if the pointer to it is null.
     fn base(&self, root: &dyn MemoryAccess, entity: u64) -> WbResult<Option<u64>> {
-        let (first, rest) = entity_place(entity, self.root)?;
-        let address = follow(root, self.root, first, rest)?;
-        let base = if self.pointed {
-            read_u64(root, address)?
-        } else {
-            address
-        };
-        Ok((base != 0).then_some(base))
+        array_base(root, self.root, self.pointed, entity)
     }
 
     fn read(&self, root: &dyn MemoryAccess, base: u64, bone: u32) -> WbResult<EvaluatedRole> {
@@ -363,6 +388,98 @@ impl<'a> Skeleton<'a> {
             bytes: root.read_exact(address, BONE_SIZE)?,
         })
     }
+}
+
+/// The visibility of bones that a recipe reads of every entity.
+struct BoneVisibility<'a> {
+    role: &'a ReadyRole,
+    /// Whether the array is behind a pointer, or `None` for a mask.
+    pointed: Option<bool>,
+}
+
+impl<'a> BoneVisibility<'a> {
+    /// Refuses a role that is neither a mask nor an array.
+    fn new(role: &'a ReadyRole) -> WbResult<Self> {
+        check_type(role, BONE_FLAGS)?;
+        let pointed = match role.ty.as_deref() {
+            Some("ptr") => Some(true),
+            Some("inline") => Some(false),
+            _ => None,
+        };
+        Ok(Self { role, pointed })
+    }
+
+    /// Reads the mask of an entity, or finds its array. Unlike a skeleton, an array that is not
+    /// there is an error: the entity has bones, and nothing says whether they can be seen.
+    fn read(&self, root: &dyn MemoryAccess, entity: u64) -> WbResult<BoneFlags<'a>> {
+        let Some(pointed) = self.pointed else {
+            return evaluate_entity_role(root, entity, self.role)
+                .map(|mask| BoneFlags::Mask(mask.bytes));
+        };
+        match array_base(root, self.role, pointed, entity)? {
+            Some(base) => Ok(BoneFlags::Array(self.role, base)),
+            None => Err(TypedFailure::new(
+                "PointerUnreadable",
+                format!("the pointer to the array of {} is null", self.role.role),
+                "check the offset of the role, or whether the entity is still in use",
+            )),
+        }
+    }
+}
+
+/// The visibility of the bones of one entity.
+enum BoneFlags<'a> {
+    /// Every bone has the same one.
+    Same(Visibility),
+    /// The bytes of a little-endian number with a bit for each bone index.
+    Mask(Vec<u8>),
+    /// The address of the first of the bytes, one for each bone index.
+    Array(&'a ReadyRole, u64),
+}
+
+impl BoneFlags<'_> {
+    /// The visibility of one bone, or the role that could not be read and why.
+    fn of(
+        &self,
+        root: &dyn MemoryAccess,
+        bone: u32,
+    ) -> Result<Visibility, (&'static str, TypedFailure)> {
+        let set = match self {
+            Self::Same(visibility) => return Ok(*visibility),
+            Self::Mask(bytes) => match bytes.get(bone as usize / 8) {
+                Some(byte) => byte & (1 << (bone % 8)) != 0,
+                None => return Ok(Visibility::Unknown),
+            },
+            Self::Array(role, base) => add_offset(role, *base, bone.into())
+                .and_then(|address| root.read_exact(address, 1))
+                .map_err(|error| (role.role, error))?
+                .iter()
+                .any(|byte| *byte != 0),
+        };
+        Ok(if set {
+            Visibility::Visible
+        } else {
+            Visibility::Occluded
+        })
+    }
+}
+
+/// The address of the first item of an array of an entity, or `None` if the pointer to it is
+/// null.
+fn array_base(
+    root: &dyn MemoryAccess,
+    role: &ReadyRole,
+    pointed: bool,
+    entity: u64,
+) -> WbResult<Option<u64>> {
+    let (first, rest) = entity_place(entity, role)?;
+    let address = follow(root, role, first, rest)?;
+    let base = if pointed {
+        read_u64(root, address)?
+    } else {
+        address
+    };
+    Ok((base != 0).then_some(base))
 }
 
 /// Whether an array role is a pointer to the array, and not the array itself.
@@ -381,15 +498,15 @@ fn is_pointed(role: &ReadyRole) -> WbResult<bool> {
     }
 }
 
-/// Refuses a visibility that is not a bool or an integer.
-fn check_flag(role: &ReadyRole) -> WbResult<()> {
+/// Refuses a role whose type is not one of `types`.
+fn check_type(role: &ReadyRole, types: &[&str]) -> WbResult<()> {
     let ty = role.ty.as_deref().unwrap_or("none");
-    if FLAGS.contains(&ty) {
+    if types.contains(&ty) {
         return Ok(());
     }
     Err(TypedFailure::unsupported(
         format!("role {} cannot have the type {ty}", role.role),
-        format!("use one of {}", FLAGS.join(", ")),
+        format!("use one of {}", types.join(", ")),
     ))
 }
 

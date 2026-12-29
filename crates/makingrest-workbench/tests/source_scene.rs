@@ -47,9 +47,10 @@ const DUMP: &str = r#"{
       {"name": "m_bSpotted", "offset": "0x88", "ty": "uint16_t", "size": 2},
       {"name": "m_flSpottedTime", "offset": "0x8c", "ty": "float", "size": 4}
     ]},
-    {"name": "CPlayer", "parent": "CBaseEntity", "size": "0x140", "fields": [
+    {"name": "CPlayer", "parent": "CBaseEntity", "size": "0x148", "fields": [
       {"name": "m_vecHead", "offset": "0x104", "ty": "Vector", "size": 12},
-      {"name": "m_vecBones", "offset": "0x110", "ty": "Vector[4]", "size": 48}
+      {"name": "m_vecBones", "offset": "0x110", "ty": "Vector[4]", "size": 48},
+      {"name": "m_bBoneVisible", "offset": "0x140", "ty": "bool[4]", "size": 4}
     ]}
   ]
 }"#;
@@ -174,7 +175,8 @@ fn recipe() -> VisualStatus {
     recipe_of(false, false, false)
 }
 
-/// Imports the dump and binds the roles to its facts.
+/// Imports the dump and binds the roles to its facts. With `spotted` and `bones`, each bone has its
+/// visibility.
 fn recipe_of(sparse: bool, spotted: bool, bones: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.json");
@@ -228,6 +230,10 @@ fn recipe_of(sparse: bool, spotted: bool, bones: bool) -> VisualStatus {
                           "ty": "inline"}),
         );
         roles.push(json!({"role": "bone_links", "links": [[0, 3], [3, 1]]}));
+        if spotted {
+            roles.push(json!({"role": "bone_visibility", "ty": "inline",
+                              "source": from("CPlayer::m_bBoneVisible")}));
+        }
     } else {
         roles.push(json!({"role": "skeleton_root", "absent": true}));
     }
@@ -423,4 +429,26 @@ fn a_native_scene_has_the_bones_in_each_player() {
             assert_eq!(pixels(bone.screen), point, "{index} {slot}");
         }
     }
+}
+
+#[test]
+fn a_native_scene_has_the_visibility_of_each_bone_in_a_player() {
+    let recipe = recipe_of(false, true, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let mut game = Game::new(&[[NEAR, FAR]; 2]);
+    // The third bone is in no link.
+    game.put(player(0) + 0x140, &[1, 0, 1, 0xFF]);
+    game.put(player(1) + 0x140, &[0, 1, 1, 0]);
+    let found = scene(&game, &recipe, 2).unwrap();
+    assert_eq!(found.errors, []);
+    let wanted = [[Visible, Visible, Occluded], [Occluded, Occluded, Visible]];
+    for (entity, wanted) in found.entities.iter().zip(wanted) {
+        let seen: Vec<_> = entity.bones.iter().map(|b| b.visibility).collect();
+        assert_eq!(seen, wanted);
+    }
+
+    // Without the role every bone is visible.
+    let found = scene(&game, &recipe_of(false, false, true), 2).unwrap();
+    let mut bones = found.entities.iter().flat_map(|entity| &entity.bones);
+    assert!(bones.all(|bone| bone.visibility == Visible));
 }

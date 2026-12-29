@@ -42,13 +42,14 @@ public:
 };
 
 // Class Engine.MeshComponent
-// 0x0018 (0x0218 - 0x0200)
+// 0x0028 (0x0228 - 0x0200)
 class UMeshComponent : public USceneComponent
 {
 public:
 	bool                                          bRecentlyRendered;                                 // 0x0200(0x0001)(Transient)
 	float                                         LastRenderTime;                                    // 0x0204(0x0004)(Transient)
 	TArray<struct FVector>                        BoneLocations;                                     // 0x0208(0x0010)(Transient)
+	TArray<uint8>                                 BoneVisibilityStates;                              // 0x0218(0x0010)(Transient)
 };
 
 // Class Engine.Actor
@@ -206,7 +207,8 @@ fn recipe() -> VisualStatus {
     recipe_of(false, false)
 }
 
-/// The same, with the visibility of the mesh if `rendered`, and its bones if `bones`.
+/// The same, with the visibility of the mesh if `rendered`, and its bones if `bones`. With both,
+/// each bone has its visibility.
 fn recipe_of(rendered: bool, bones: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Engine_classes.hpp");
@@ -258,6 +260,12 @@ fn recipe_of(rendered: bool, bones: bool) -> VisualStatus {
         let path = [offset("AActor::Mesh"), offset(field)];
         more.push(json!({"role": "skeleton_root", "source": source, "ty": "ptr", "path": path}));
         more.push(json!({"role": "bone_links", "links": [[0, 1], [1, 2]]}));
+    }
+    if rendered && bones {
+        let field = "UMeshComponent::BoneVisibilityStates";
+        let source = json!({"kind": "field", "key": field});
+        let path = [offset("AActor::Mesh"), offset(field)];
+        more.push(json!({"role": "bone_visibility", "source": source, "ty": "ptr", "path": path}));
     }
 
     let source = Source::new("test", "1", Provenance::Derived);
@@ -529,4 +537,67 @@ fn an_unreal_scene_has_the_bones_of_each_mesh() {
     assert_eq!(found.errors.len(), 1);
     assert_eq!(found.errors[0].entity, actor(2));
     assert_eq!(found.errors[0].role, "skeleton_root");
+}
+
+#[test]
+fn an_unreal_scene_has_the_visibility_of_each_bone_in_an_array() {
+    let recipe = recipe_of(true, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    // The array of the last actor is cut short by the end of memory, after its first byte.
+    let game = |location, second: bool| {
+        let mut game = Game::new(&[[location, FAR]; 3]);
+        let end = BASE + game.0.len() as u64;
+        let states = [BASE + 0x1B00, BASE + 0x1B10, end - 1];
+        for (index, states) in (0..).zip(states) {
+            game.pointer(actor(index) + 0x148, mesh(index));
+            game.pointer(mesh(index) + 0x208, BASE + 0x1A00);
+            if index != 1 || second {
+                game.pointer(mesh(index) + 0x218, states);
+            }
+        }
+        game.floats(BASE + 0x1A00, &[NEAR, FAR, NEAR].concat());
+        game.put(states[0], &[1, 0, 0x80]);
+        game.put(states[2], &[1]);
+        game
+    };
+    let found = scene(&game(NEAR, false), &recipe, 3).unwrap();
+    for (entity, wanted) in found.entities.iter().zip([
+        [Visible, Occluded, Visible],
+        [Unknown; 3],
+        [Visible, Unknown, Unknown],
+    ]) {
+        let seen: Vec<_> = entity.bones.iter().map(|b| b.visibility).collect();
+        assert_eq!(seen, wanted);
+        // Every bone still has its place.
+        assert!(entity.bones.iter().all(|bone| bone.status == OnScreen));
+    }
+    let errors: Vec<_> = found
+        .errors
+        .iter()
+        .map(|error| (error.entity, error.role, error.bone))
+        .collect();
+    let role = "bone_visibility";
+    assert_eq!(
+        errors,
+        [
+            (actor(1), role, None),
+            (actor(2), role, Some(1)),
+            (actor(2), role, Some(2)),
+        ]
+    );
+    assert_eq!(found.errors[0].error.code, "PointerUnreadable");
+
+    // The last actor is never whole.
+    let next = frame(&game(FAR, true), &recipe, 3, 1).unwrap();
+    assert_eq!(classify_scene(&[found, next]), SceneFailure::PooledEntity);
+
+    // An array that is there in only one of the frames.
+    let one = |location, second, at| {
+        let mut game = game(location, second);
+        game.pointer(ACTORS, actor(1));
+        game.pointer(ACTORS + 8, 0);
+        frame(&game, &recipe, 3, at).unwrap()
+    };
+    let frames = [one(NEAR, false, 0), one(FAR, true, 1)];
+    assert_eq!(classify_scene(&frames), SceneFailure::Tearing);
 }

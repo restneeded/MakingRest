@@ -1999,3 +1999,359 @@ fn a_known_visibility_does_not_hide_failed_bones() {
         }
     }
 }
+
+/// The recipe of `boned` with the bones of `links` and `role` as their visibility.
+fn visual_bones_seen(role: ReadyRole, links: &[(u32, u32)]) -> VisualStatus {
+    let mut visual = visual_bones(components(&[0x20], "ptr"), links, None);
+    visual.roles.push(named("bone_visibility", role));
+    visual
+}
+
+fn bones_seen(frame: &SceneFrame, index: usize) -> Vec<(u32, Visibility)> {
+    let bones = frame.entities[index].bones.iter();
+    bones.map(|bone| (bone.index, bone.visibility)).collect()
+}
+
+/// The frame with every bone visible, to compare the rest of it.
+fn all_bones_seen(frame: &SceneFrame) -> Vec<makingrest_access::evaluate::SceneEntity> {
+    let mut entities = frame.entities.clone();
+    for bone in entities.iter_mut().flat_map(|found| &mut found.bones) {
+        bone.visibility = Visibility::Visible;
+    }
+    entities
+}
+
+#[test]
+fn a_bone_mask_has_a_bit_for_each_bone_up_to_its_width() {
+    use Visibility::{Occluded, Unknown, Visible};
+    let links = [(0, 31), (32, 63), (64, 100)];
+    let indexes = [0, 31, 32, 63, 64, 100];
+    for (ty, width) in [("u32", 32), ("i32", 32), ("u64", 64), ("i64", 64)] {
+        let visual = visual_bones_seen(flag(ty), &links);
+        for mask in [
+            0,
+            u64::MAX,
+            1,
+            1 << 31,
+            1 << 32,
+            1 << 63,
+            !(1 << 31),
+            !(1 << 63),
+        ] {
+            let mut root = boned(SHOWN, &[&[SHOWN]]);
+            root.data.resize(0x1000, 0);
+            // What is after a mask of 4 bytes is not a part of it.
+            put(&mut root, entity(0) + 0x10, &mask.to_le_bytes());
+            let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+            let wanted = indexes.map(|bone| {
+                let state = match bone {
+                    _ if bone >= width => Unknown,
+                    _ if mask & (1 << bone) != 0 => Visible,
+                    _ => Occluded,
+                };
+                (bone, state)
+            });
+            assert_eq!(bones_seen(&frame, 0), wanted, "{ty} 0x{mask:x}");
+            // A bone without a bit is not a failed read.
+            assert_eq!(frame.errors, []);
+            let size = width as usize / 8;
+            let reads = root.reads();
+            let masks = reads.iter().filter(|r| **r == (entity(0) + 0x10, size));
+            assert_eq!(masks.count(), 1, "{ty}");
+        }
+    }
+}
+
+#[test]
+fn a_bone_array_has_a_byte_for_each_bone() {
+    use Visibility::{Occluded, Visible};
+    let links = [(0, 31), (32, 63), (64, 100)];
+    let bytes = [(0, 1), (31, 0), (32, 0x80), (63, 0), (64, 0xFF), (100, 0)];
+    let array = BASE + 0xC00;
+    for (role, pointed) in [
+        (components(&[0x18], "ptr"), true),
+        (ready(Location::Offset { offset: 0x18 }, Some("ptr")), true),
+        (components(&[0x8, 0x38], "ptr"), true),
+        // The pointer to the array is the last component.
+        (components(&[0x18, 0], "inline"), true),
+        (
+            ready(Location::Offset { offset: 0xA00 }, Some("inline")),
+            false,
+        ),
+        (components(&[0xA00], "inline"), false),
+        (components(&[0x8, 0x9C0], "inline"), false),
+    ] {
+        let at = role.at.clone();
+        let mut root = boned(SHOWN, &[&[SHOWN]]);
+        root.data.resize(0x1000, 0);
+        if pointed {
+            put(&mut root, entity(0) + 0x18, &array.to_le_bytes());
+            put(&mut root, entity(0) + 0x78, &array.to_le_bytes());
+        }
+        for (bone, byte) in bytes {
+            put(&mut root, array + bone, &[byte]);
+        }
+        let visual = visual_bones_seen(role, &links);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.errors, [], "{at}");
+        assert_eq!(
+            bones_seen(&frame, 0),
+            [
+                (0, Visible),
+                (31, Occluded),
+                (32, Visible),
+                (63, Occluded),
+                (64, Visible),
+                (100, Occluded),
+            ],
+            "{at}"
+        );
+        for (bone, _) in bytes {
+            assert!(root.reads().contains(&(array + bone, 1)), "{at} {bone}");
+        }
+    }
+}
+
+#[test]
+fn a_recipe_without_bone_visibility_shows_every_bone() {
+    let links = [(0, 1), (1, 64)];
+    let missing = visual_bones(components(&[0x20], "ptr"), &links, None);
+    let absent = visual_bones_seen(ready(Location::Absent, None), &links);
+    let mut read = Vec::new();
+    for visual in [missing, absent] {
+        let mut root = boned(SHOWN, &[&[SHOWN; 2]]);
+        // Also a bone that cannot be read, and in an entity that is occluded.
+        put(&mut root, entity(0) + 0x20, &0x9000u64.to_le_bytes());
+        let mut visual = visual;
+        visual.roles.push(named("visibility", flag("u8")));
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(seen(&frame), [Visibility::Occluded]);
+        let wanted = [0, 1, 64].map(|bone| (bone, Visibility::Visible));
+        assert_eq!(bones_seen(&frame, 0), wanted);
+        assert!(frame.errors.iter().all(|e| e.role == "skeleton_root"));
+        read.push(root.reads());
+    }
+    assert_eq!(read[0], read[1]);
+}
+
+#[test]
+fn the_visibility_of_bones_is_read_only_for_an_entity_with_bones() {
+    let mut root = boned(SHOWN, &[&[SHOWN; 2][..]; 3]);
+    // The first entity has no skeleton, and that of the second is not found.
+    put(&mut root, entity(0) + 0x70, &[0; 8]);
+    put(&mut root, entity(1) + 0x18, &[0; 8]);
+    for (skeleton, index) in [
+        (components(&[0x8, 0x30], "ptr"), 0),
+        (components(&[0x18, 0x30], "ptr"), 1),
+    ] {
+        let mut visual = visual_bones(skeleton, &[(0, 1)], None);
+        visual.roles.push(named("bone_visibility", flag("u32")));
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.entities[index].bones, []);
+        assert!(!root.reads().contains(&(entity(index as u64) + 0x10, 4)));
+        root.reads.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn an_unreadable_bone_visibility_is_unknown_and_changes_no_bone() {
+    use Visibility::{Occluded, Unknown, Visible};
+    let role = "bone_visibility";
+    let links = [(0, 1), (1, 40)];
+    let plain = visual_bones(components(&[0x20], "ptr"), &links, None);
+    let mut root = boned(SHOWN, &[&[SHOWN, FARTHER][..]; 4]);
+    root.data.resize(0x1000, 0);
+    let end = BASE + root.data.len() as u64;
+    // The array of the first entity ends after its second byte. The second has none, that of the
+    // third is not in memory, and that of the last is whole.
+    put(&mut root, end - 2, &[1, 0]);
+    put(&mut root, entity(0) + 0x18, &(end - 2).to_le_bytes());
+    put(&mut root, entity(2) + 0x18, &0x9000u64.to_le_bytes());
+    put(&mut root, entity(3) + 0x18, &BASE.to_le_bytes());
+    let without = evaluate_scene(&root, &plain, 800, 400, 10).unwrap();
+    assert_eq!(without.errors, []);
+
+    let visual = visual_bones_seen(components(&[0x18], "ptr"), &links);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    let states = |index| {
+        bones_seen(&frame, index)
+            .into_iter()
+            .map(|(_, state)| state)
+    };
+    assert!(states(0).eq([Visible, Occluded, Unknown]));
+    assert!(states(1).eq([Unknown; 3]));
+    assert!(states(2).eq([Unknown; 3]));
+    // Every byte of the first memory is its own offset.
+    assert!(states(3).eq([Occluded, Visible, Visible]));
+    let short = bone_errors(&frame)[0];
+    assert_eq!((short.0, short.1, short.2), (entity(0), role, Some(40)));
+    assert_eq!(
+        bone_errors(&frame)[1..],
+        [
+            (entity(1), role, None, "PointerUnreadable"),
+            (entity(2), role, Some(0), "ReadFailed"),
+            (entity(2), role, Some(1), "ReadFailed"),
+            (entity(2), role, Some(40), "ReadFailed"),
+        ]
+    );
+    assert_eq!(all_bones_seen(&frame), without.entities);
+    let value = serde_json::to_value(&frame).unwrap();
+    let bones = &value["entities"][0]["bones"];
+    assert_eq!(bones[0]["visibility"], "visible");
+    assert_eq!(bones[1]["visibility"], "occluded");
+    assert_eq!(bones[2]["visibility"], "unknown");
+    assert_eq!(value["errors"][0]["role"], role);
+    assert_eq!(value["errors"][0]["status"], "read_failed");
+
+    // A mask, or an array in place, behind a component that is null is one error of all bones.
+    for ty in ["u32", "u64", "inline", "ptr"] {
+        let visual = visual_bones_seen(components(&[0x18, 0x10], ty), &links);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        let errors: Vec<_> = bone_errors(&frame)
+            .into_iter()
+            .filter(|error| error.0 == entity(1))
+            .collect();
+        assert_eq!(errors, [(entity(1), role, None, "PointerUnreadable")]);
+        assert_eq!(all_bones_seen(&frame), without.entities);
+    }
+}
+
+#[test]
+fn a_bone_and_its_visibility_fail_on_their_own() {
+    let mut root = boned(SHOWN, &[&[SHOWN]]);
+    put(&mut root, entity(0) + 0x20, &0x9000u64.to_le_bytes());
+    put(&mut root, entity(0) + 0x10, &[0b10, 0, 0, 0]);
+    let visual = visual_bones_seen(flag("u32"), &[(0, 1)]);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    // The bones have no position, but the mask still says what it does.
+    let wanted = [(0, Visibility::Occluded), (1, Visibility::Visible)];
+    assert_eq!(bones_seen(&frame, 0), wanted);
+    let failed = |bone, role| (entity(0), role, Some(bone), "ReadFailed");
+    let bones = [failed(0, "skeleton_root"), failed(1, "skeleton_root")];
+    assert_eq!(bone_errors(&frame), bones);
+
+    let visual = visual_bones_seen(components(&[0x20], "ptr"), &[(0, 1)]);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    assert_eq!(
+        bone_errors(&frame),
+        [
+            failed(0, "skeleton_root"),
+            failed(0, "bone_visibility"),
+            failed(1, "skeleton_root"),
+            failed(1, "bone_visibility"),
+        ]
+    );
+}
+
+#[test]
+fn a_bone_visibility_past_the_end_of_the_address_space_is_an_error() {
+    let mut root = boned(SHOWN, &[&[SHOWN]]);
+    put(&mut root, entity(0) + 0x18, &u64::MAX.to_le_bytes());
+    let visual = visual_bones_seen(components(&[0x18], "ptr"), &[(0, 1)]);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    let failed = |bone, code| (entity(0), "bone_visibility", Some(bone), code);
+    assert_eq!(
+        bone_errors(&frame),
+        [failed(0, "ReadFailed"), failed(1, "InvalidArgument")]
+    );
+}
+
+#[test]
+fn a_bone_visibility_of_the_wrong_type_stops_a_scene_before_a_read() {
+    // The recipe is wrong whether or not there is an entity right now.
+    for root in [boned(SHOWN, &[&[SHOWN]]), boned(SHOWN, &[])] {
+        let mut roles: Vec<_> = [
+            "bool", "u8", "i8", "u16", "i16", "f32", "f64", "f32[3]", "cstr", "bytes",
+        ]
+        .map(flag)
+        .into();
+        roles.push(ready(Location::Offset { offset: 0x10 }, None));
+        for role in roles {
+            let visual = visual_bones_seen(role, &[(0, 1)]);
+            let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+            assert_eq!(err.code, "Unsupported", "{}", err.message);
+            assert!(err.message.contains("bone_visibility"), "{}", err.message);
+        }
+        assert_eq!(root.reads(), []);
+    }
+    // So is one that is not in an entity.
+    let root = boned(SHOWN, &[&[SHOWN]]);
+    for ty in ["u32", "ptr", "inline"] {
+        let visual = visual_bones_seen(global(0x20, ty), &[(0, 1)]);
+        let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+        assert_eq!(err.code, "Unsupported", "{ty}");
+    }
+}
+
+#[test]
+fn frames_are_classified_with_the_visibility_of_their_bones() {
+    let links = [(0, 1)];
+    let array = visual_bones_seen(components(&[0x18], "ptr"), &links);
+    let mask = visual_bones_seen(components(&[0x18, 0], "u32"), &links);
+    let wide = visual_bones_seen(components(&[0x18, 0], "u32"), &[(0, 40)]);
+    // The flags are at the end of memory, if there are any.
+    let at = |world, flags: Option<[u8; 4]>| {
+        let mut root = boned(world, &[&[SHOWN; 2]]);
+        let end = BASE + root.data.len() as u64;
+        if let Some(flags) = flags {
+            put(&mut root, end - 4, &flags);
+            put(&mut root, entity(0) + 0x18, &(end - 4).to_le_bytes());
+        }
+        root
+    };
+    let (on, off) = (Some([1; 4]), Some([0; 4]));
+    for (name, steps, wanted) in [
+        ("seen", [(SHOWN, on), (FARTHER, on)], "NoFailure"),
+        ("occluded", [(SHOWN, off), (FARTHER, off)], "NoFailure"),
+        (
+            "only the flags change",
+            [(SHOWN, on), (SHOWN, off)],
+            "NoFailure",
+        ),
+        (
+            "nothing changes",
+            [(SHOWN, on), (SHOWN, on)],
+            "StaleTransform",
+        ),
+        (
+            "nothing changes and the flags fail",
+            [(SHOWN, None), (SHOWN, None)],
+            "StaleTransform",
+        ),
+        (
+            "never known",
+            [(SHOWN, None), (FARTHER, None)],
+            "PooledEntity",
+        ),
+        ("known later", [(SHOWN, None), (FARTHER, on)], "Tearing"),
+        ("known once", [(SHOWN, off), (FARTHER, None)], "Tearing"),
+    ] {
+        for visual in [&array, &mask] {
+            let roots = steps.map(|(world, flags)| at(world, flags));
+            let found = frames_of(visual, &roots);
+            assert_eq!(classify_scene(&found).code(), wanted, "{name}");
+        }
+    }
+    // A bone without a bit is unknown in every frame, but nothing is wrong with the entity.
+    let found = frames_of(&wide, &[at(SHOWN, on), at(FARTHER, on)]);
+    assert_eq!(bones_seen(&found[0], 0)[1], (40, Visibility::Unknown));
+    assert_eq!(classify_scene(&found), SceneFailure::NoFailure);
+
+    // An array that is short for the second bone, for both, or not at all.
+    let short = |world, bytes: u64| {
+        let mut root = at(world, None);
+        let end = BASE + root.data.len() as u64;
+        put(&mut root, entity(0) + 0x18, &(end - bytes).to_le_bytes());
+        root
+    };
+    for (bytes, wanted) in [
+        ([1, 1], "PooledEntity"),
+        ([0, 0], "PooledEntity"),
+        ([1, 2], "Tearing"),
+        ([1, 0], "Tearing"),
+    ] {
+        let roots = [short(SHOWN, bytes[0]), short(FARTHER, bytes[1])];
+        let found = frames_of(&array, &roots);
+        assert_eq!(classify_scene(&found).code(), wanted, "{bytes:?}");
+    }
+}
