@@ -265,6 +265,8 @@ td .sub { display: block; font-family: var(--sans); font-size: calc(12.5px * var
 .check .line1 { display: flex; justify-content: space-between; gap: calc(12px * var(--space)); align-items: baseline; }
 .check .desc { font-weight: 500; }
 .check .cmd { font-family: var(--mono); font-size: calc(12.5px * var(--text)); color: var(--mute); overflow-wrap: anywhere; }
+.shot-open { display: block; width: 100%; padding: 0; border: 0; background: none; }
+.shot-open:focus-visible { outline-offset: -2px; }
 .shot-main { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: contain; background: var(--bg); border-bottom: 1px solid var(--line); cursor: zoom-in; }
 .shots { display: grid; grid-template-columns: repeat(4, 1fr); gap: calc(6px * var(--space)); padding: calc(10px * var(--space)); }
 .shots button { padding: 0; border: 1px solid var(--line); background: var(--bg); cursor: pointer; aspect-ratio: 16 / 10; overflow: hidden; border-radius: 2px; }
@@ -276,6 +278,8 @@ td .sub { display: block; font-family: var(--sans); font-size: calc(12.5px * var
 .note .k { display: flex; justify-content: space-between; gap: calc(10px * var(--space)); margin-bottom: calc(4px * var(--space)); }
 .lightbox { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 92%, transparent); display: flex; align-items: center; justify-content: center; z-index: 100; cursor: zoom-out; padding: calc(40px * var(--space)); animation: rise .2s var(--ease); }
 .lightbox img { max-width: 100%; max-height: 100%; box-shadow: var(--shadow); border: 1px solid var(--line-2); }
+.lightbox-close { position: absolute; top: 0; right: 0; }
+.lightbox-close:focus-visible { outline-offset: -2px; }
 .stopbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: calc(16px * var(--space)); padding: calc(12px * var(--space)) calc(48px * var(--space)); background: var(--bg); border-bottom: 1px solid var(--line); }
 
 /* ---------- memory ---------- */

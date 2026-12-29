@@ -104,10 +104,11 @@ export async function openPage(browser: string): Promise<Page> {
         await page.run(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
       },
       async press(key, shift = false) {
-        const code = { Tab: 9, Escape: 27, Enter: 13, ArrowDown: 40, ArrowUp: 38 }[key] ?? 0;
-        const event = { key, code: key, windowsVirtualKeyCode: code, modifiers: shift ? 8 : 0 };
-        // Enter presses a button only when it comes with its character.
-        await send("Input.dispatchKeyEvent", key === "Enter" ? { ...event, type: "keyDown", text: "\r" } : { ...event, type: "rawKeyDown" });
+        const code = { Tab: 9, Escape: 27, Enter: 13, " ": 32, ArrowDown: 40, ArrowUp: 38 }[key] ?? 0;
+        const event = { key, code: key === " " ? "Space" : key, windowsVirtualKeyCode: code, modifiers: shift ? 8 : 0 };
+        // Enter and Space press a button only when they come with their character.
+        const text = { Enter: "\r", " ": " " }[key];
+        await send("Input.dispatchKeyEvent", text ? { ...event, type: "keyDown", text } : { ...event, type: "rawKeyDown" });
         await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
       },
       async open(storage) {

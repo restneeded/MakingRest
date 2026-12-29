@@ -280,6 +280,7 @@ type Step = [selector: string, text: string];
 const SCREENS: Record<string, Step[]> = {
   "Runs": [[".nav button", "Runs"]],
   "Runs, renaming": [[".nav button", "Runs"], [".rename-btn", ""]],
+  "Run screenshots": [[".nav button", "Runs"], ["tr.click", "Create a player cheat menu"], [".tabs button", "Shots"]],
   "Memory games": [[".nav button", "Memory"]],
   "Memory game profile": [[".nav button", "Memory"], ["button", "Edit profile"], ["button", "Merge"]],
   "Memory preview": [[".nav button", "Memory"], ["button", "Preview"]],
@@ -317,6 +318,12 @@ async function openScreen(name: string, storage: Record<string, string> = {}) {
       list_windows: () => ({ windows: [{ id: 1, title: long, process_name: "long-process-name.exe", minimized: false, foreground: false }] }),
       list_runs: (runs) => runs.map((r: any) => ({ ...r, goal: `${r.goal} ${long} ${word}`, project: word, detail: long, game: long })),
       active_runs: () => [],
+      run_detail: (run) => ({ ...run, screens: (window as any).testScreens ?? ["shot-1.png", "shot-2.png"] }),
+      screenshot: () => {
+        const canvas = Object.assign(document.createElement("canvas"), { width: 1600, height: 1000 });
+        canvas.getContext("2d")!.fillRect(0, 0, 1600, 1000);
+        return canvas.toDataURL();
+      },
       memory_games: () => [game("g1"), game("g2")],
       memory_game: (_, args) => ({
         profile: { ...profile, id: args.id ?? args.gameId ?? "g1", created_at: 1, updated_at: 1 },
@@ -376,7 +383,8 @@ for (const name of Object.keys(SCREENS)) {
           // The menu canvas and a wide table scroll sideways on their own.
           const scrolls = (e: Element) => e.matches(".mb-viewport, .card:has(> table.list)") && getComputedStyle(e).overflowX === "auto";
           for (const e of [root, ...root.querySelectorAll<HTMLElement>("*")]) {
-            if (!e.getClientRects().length || e.matches("option, svg, svg *")) continue;
+            // What a closed fold holds has a place on the page but is not shown.
+            if (!e.getClientRects().length || !e.checkVisibility() || e.matches("option, svg, svg *")) continue;
             let inScroll = false;
             for (let p: Element | null = e; p && p !== root; p = p.parentElement) inScroll ||= scrolls(p);
             if (inScroll) continue;
@@ -457,6 +465,109 @@ test("Tab stays in the welcome window and Escape goes back to its button", { ski
   await page.press("Escape");
   assert.deepEqual(seen, [["Choose model", "solid"], ["New run", "solid"], ["Close", "solid"]]);
   assert.equal(await page.run(() => document.activeElement!.textContent), "Show welcome");
+});
+
+/** Opens the shown screenshot of a run from the keyboard. */
+async function openShot(key = "Enter") {
+  await page.size(980, 640, 1);
+  await openScreen("Run screenshots");
+  await tabTo(".shot-open");
+  assert.deepEqual(await outline(), ["shot-open", "solid"]);
+  await page.press(key);
+}
+
+const shotState = () => page.run(() => ({
+  open: document.querySelectorAll(".lightbox").length, inert: document.querySelector("#app")!.hasAttribute("inert"),
+  focus: document.activeElement!.getAttribute("aria-label") ?? document.activeElement!.textContent,
+}));
+const SHOT_OPEN = { open: 1, inert: true, focus: "Close" };
+const SHOT_CLOSED = { open: 0, inert: false, focus: "Enlarge shot-2.png" };
+
+test("Enter and Space open a screenshot as a named modal dialog", { skip }, async () => {
+  for (const key of ["Enter", " "]) {
+    await openShot(key);
+    assert.deepEqual(await shotState(), SHOT_OPEN, key);
+    assert.deepEqual(await page.run(() => {
+      const box = document.querySelector(".lightbox")!;
+      return [box.getAttribute("role"), box.getAttribute("aria-modal"), box.getAttribute("aria-label"), box.querySelector("img")!.alt];
+    }), ["dialog", "true", "Screenshot shot-2.png", "shot-2.png"]);
+  }
+});
+
+test("Escape, Close and a click on a large screenshot go back to its button", { skip }, async () => {
+  await openShot();
+  for (const how of ["Escape", "Enter", " ", ".lightbox", ".lightbox img"]) {
+    assert.deepEqual(await shotState(), SHOT_OPEN, how);
+    if (how.startsWith(".")) await page.run((how) => document.querySelector<HTMLElement>(how)!.click(), how);
+    else await page.press(how);
+    assert.deepEqual(await shotState(), SHOT_CLOSED, how);
+    await page.press("Enter");
+  }
+});
+
+test("Tab stays on Close in a large screenshot and the page behind cannot be reached", { skip }, async () => {
+  await openShot();
+  for (const shift of [false, true]) {
+    await page.press("Tab", shift);
+    assert.deepEqual(await shotState(), SHOT_OPEN);
+  }
+  const reached = await page.run(() => [...document.querySelectorAll<HTMLElement>("#app button, #app textarea, #app [tabindex]")]
+    .filter((e) => { e.focus(); return document.activeElement === e; }).length);
+  assert.equal(reached, 0);
+  // The focus comes back from a click on nothing too.
+  await page.run(() => (document.activeElement as HTMLElement).blur());
+  await page.press("Tab");
+  assert.deepEqual(await shotState(), SHOT_OPEN);
+});
+
+test("a screenshot that arrives leaves the focus on the large view and on its button", { skip }, async () => {
+  const arrive = (screens: string[]) => page.run(async (screens) => {
+    (window as any).testScreens = screens;
+    [...document.querySelectorAll<HTMLElement>(".tabs button")].find((b) => b.textContent === "Shots")!.click();
+    const last = `Enlarge ${screens.at(-1)}`;
+    for (let i = 0; i < 200 && document.querySelector(".shot-open")!.getAttribute("aria-label") !== last; i++) await new Promise((r) => setTimeout(r, 25));
+  }, screens);
+  await openShot();
+  await arrive(["shot-1.png", "shot-2.png", "shot-3.png"]);
+  assert.deepEqual(await shotState(), SHOT_OPEN);
+  await page.press("Escape");
+  assert.deepEqual(await shotState(), { ...SHOT_CLOSED, focus: "Enlarge shot-3.png" });
+  await arrive(["shot-1.png", "shot-2.png", "shot-3.png", "shot-4.png"]);
+  assert.deepEqual(await shotState(), { ...SHOT_CLOSED, focus: "Enlarge shot-4.png" });
+});
+
+test("leaving the run closes a large screenshot", { skip }, async () => {
+  await openShot();
+  await page.run(() => [...document.querySelectorAll<HTMLElement>(".nav button")].find((b) => b.textContent!.startsWith("Settings"))!.click());
+  const { open, inert } = await shotState();
+  assert.deepEqual([open, inert], [0, false]);
+});
+
+test("the screenshot fills its card, and Close stays beside the large one", { skip }, async () => {
+  const wrong: string[] = [];
+  for (const text of TEXT) {
+    await openScreen("Run screenshots", text);
+    for (const [width, height, scale] of SIZES) {
+      await page.size(width, height, scale);
+      const at = `${width}x${height} at ${scale * 100}%${text.spacing ? ", larger text" : ""}`;
+      wrong.push(...await page.run((at) => {
+        const found: string[] = [];
+        const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+        const small = box(".shot-main");
+        const card = document.querySelector(".shot-open")!.parentElement!;
+        if (Math.abs(small.width - card.clientWidth) > 1 || Math.abs(small.width / small.height - 1.6) > .02) found.push(`the screenshot is ${small.width}x${small.height} in ${card.clientWidth}`);
+        document.querySelector<HTMLElement>(".shot-open")!.click();
+        for (const a of document.getAnimations()) { try { a.finish(); } catch { /* it never ends */ } }
+        const large = box(".lightbox img");
+        const close = box(".lightbox-close");
+        if (large.width < 100 || large.left < 0 || large.top < 0 || large.right > innerWidth || large.bottom > innerHeight) found.push("the window cuts the large one off");
+        if (close.left < 0 || close.top < 0 || close.right > innerWidth || (close.bottom > large.top && close.left < large.right)) found.push("Close is out of place");
+        document.querySelector<HTMLElement>(".lightbox-close")!.click();
+        return found.map((what) => `${at}: ${what}`);
+      }, at));
+    }
+  }
+  assert.deepEqual(wrong, []);
 });
 
 /** Opens the Memory preview from the keyboard, with a brief of this many lines. */

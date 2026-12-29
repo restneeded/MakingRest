@@ -235,23 +235,53 @@ export function runView(app: App, id: string): HTMLElement {
       return;
     }
     if (follow || !selected || !screens.includes(selected)) selected = screens[screens.length - 1];
-    const main = h("img.shot-main", { alt: selected });
+    const name = selected;
+    const main = h("img.shot-main", { alt: name });
+    const enlarge = h("button.shot-open", { type: "button", "aria-label": `Enlarge ${name}` }, main);
     const thumbs = screens.slice(-12);
+    // A new screenshot draws the card again, which takes the focused button out of the page.
+    const focused = shotsBox.contains(document.activeElement) && document.activeElement!.matches(".shot-open");
     clear(shotsBox,
       h("div.card-head", h("h3", "Screenshots"), h("span.label", `${screens.length}`)),
-      main,
+      enlarge,
       h("div.shot-cap", h("span.mono", selected), h("span", follow ? "following the latest" : h("button.btn.btn-quiet", { onclick: () => { follow = true; lastScreens = ""; renderShots(screens); } }, "Follow latest"))),
       h("div.shots", thumbs.map((n) => {
         const img = h("img", { alt: n });
         shot(id, n, THUMB_WIDTH).then((src) => img.setAttribute("src", src)).catch(() => {});
         return h(`button${n === selected ? ".on" : ""}`, { title: n, onclick: () => { selected = n; follow = n === screens[screens.length - 1]; lastScreens = ""; renderShots(screens); } }, img);
       })));
-    const src = await shot(id, selected!).catch(() => "");
+    if (focused) enlarge.focus({ preventScroll: true });
+    const src = await shot(id, name).catch(() => "");
     main.setAttribute("src", src);
-    main.addEventListener("click", () => {
-      const box = h("div.lightbox", { onclick: () => box.remove() }, h("img", { src }));
-      document.body.append(box);
-    });
+    enlarge.addEventListener("click", () => openShot(name, src));
+  }
+
+  let closeShot = () => {};
+  /** Shows a screenshot over the page. A click anywhere, Close and Escape go back to it. */
+  function openShot(name: string, src: string) {
+    closeShot();
+    const behind = document.getElementById("app");
+    // Close needs no handler of its own: its click reaches the box.
+    const closeButton = h("button.btn.btn-quiet.lightbox-close", { type: "button" }, "Close");
+    const box = h("div.lightbox", { role: "dialog", "aria-modal": "true", "aria-label": `Screenshot ${name}`, onclick: () => closeShot() },
+      h("img", { src, alt: name }), closeButton);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); closeShot(); }
+      // Close is the only control here, so Tab stays on it.
+      else if (e.key === "Tab") { e.preventDefault(); closeButton.focus(); }
+    };
+    closeShot = () => {
+      closeShot = () => {};
+      document.removeEventListener("keydown", onKey);
+      box.remove();
+      behind?.removeAttribute("inert");
+      // The card may have been drawn again meanwhile, with a new button.
+      shotsBox.querySelector<HTMLElement>(".shot-open")?.focus({ preventScroll: true });
+    };
+    document.addEventListener("keydown", onKey);
+    document.body.append(box);
+    behind?.setAttribute("inert", "");
+    closeButton.focus({ preventScroll: true });
   }
 
   // The planner (the only model, without an executor) and the executor can be changed
@@ -794,7 +824,7 @@ export function runView(app: App, id: string): HTMLElement {
     }
   }
 
-  app.onLeave(() => { left = true; clearTimeout(timer); clearInterval(ticker); });
+  app.onLeave(() => { left = true; closeShot(); clearTimeout(timer); clearInterval(ticker); });
   poll();
   return page;
 }
