@@ -30,6 +30,8 @@ $required = @(
     'payload\tools\zword\THIRD-PARTY-NOTICES.txt'
     'payload\tools\die\diec.exe'
     'payload\tools\memprocfs\MemProcFS.exe'
+    'payload\templates\external\ironshield\tvk.sys'
+    'payload\templates\external\ironshield\USAGE.md'
     'payload\toolchains\llvm\bin\clang++.exe'
 )
 $required | Where-Object { $staged -notcontains $_ } | ForEach-Object { $problems.Add("the stage lacks $_") }
@@ -55,6 +57,7 @@ if ($Installer) {
         if ($line.StartsWith('Path = ')) { [void]$packed.Add($line.Substring(7).Replace('/', '\')) }
     }
     $expected = @($staged | Where-Object { $_ -match '^payload\\tools\\' })
+    $expected += @('payload\templates\external\ironshield\tvk.sys', 'payload\templates\external\ironshield\USAGE.md')
     $missing = @($expected | Where-Object { -not $packed.Contains($_) })
     if ($missing.Count) {
         $problems.Add("the installer lacks $($missing.Count) of $($expected.Count) tool files, such as $($missing[0])")
