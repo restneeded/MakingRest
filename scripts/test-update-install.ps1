@@ -211,7 +211,7 @@ function Start-Program([string]$Path) {
 }
 
 $both = 'makingrest-app.exe', 'bin\makingrest.exe', 'bin\makingrest-helper.exe', 'payload\manifest.json',
-    'payload\bin\makingrest-wb.exe', 'payload\tools\frida\frida-inject.exe', 'payload\tools\memprocfs\vmm.dll',
+    'payload\bin\makingrest-wb.exe', 'payload\bin\makingrest-xhunter2-bridge.exe', 'payload\tools\frida\frida-inject.exe', 'payload\tools\memprocfs\vmm.dll',
     'payload\tools\dnspyex\bin\dnSpy.Console.dll', 'payload\tools\ue4ss\ue4ss\UE4SS.dll',
     'payload\tools\zword\zword-mcp.exe', 'payload\tools\die\diec.exe', 'payload\templates\dma\cheat.toml'
 $newFiles = @($both + 'payload\tools\ue4ss\added.dll' | Sort-Object)
@@ -259,7 +259,7 @@ try {
     Write-Host '== The app and the programs of a run are running'
     Install $old | Out-Null
     $open = Start-Program (Join-Path $dir 'makingrest-app.exe')
-    $programs = 'bin\makingrest.exe', 'payload\bin\makingrest-wb.exe', 'payload\tools\frida\frida-inject.exe',
+    $programs = 'bin\makingrest.exe', 'payload\bin\makingrest-wb.exe', 'payload\bin\makingrest-xhunter2-bridge.exe', 'payload\tools\frida\frida-inject.exe',
         'payload\tools\zword\zword-mcp.exe', 'payload\tools\die\diec.exe' |
         ForEach-Object { Start-Program (Join-Path $dir $_) }
     Start-Sleep -Milliseconds 500
@@ -278,7 +278,7 @@ try {
     Write-Host '== A file of the payload is open'
     Install $old | Out-Null
     # The last one is of the older payload only.
-    $programs = 'payload\bin\makingrest-wb.exe', 'payload\tools\frida\frida-inject.exe', 'payload\tools\zword\zword-mcp.exe',
+    $programs = 'payload\bin\makingrest-wb.exe', 'payload\bin\makingrest-xhunter2-bridge.exe', 'payload\tools\frida\frida-inject.exe', 'payload\tools\zword\zword-mcp.exe',
         'payload\tools\die\diec.exe', 'payload\tools\dropped\tool.exe' |
         ForEach-Object { Start-Program (Join-Path $dir $_) }
     # Open so that it can be deleted, but its folder cannot be moved.

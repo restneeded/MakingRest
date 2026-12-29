@@ -5,15 +5,24 @@ schema = 1
 payload_revision = 1
 
 [entries.makingrest-wb]
-version = "2.1.0"
+version = "2.1.1"
 kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
 source = "bundle"
 built = true
 
+[entries.makingrest-xhunter2-bridge]
+version = "2.1.1"
+protocol = 2
+kind = "file"
+path = "bin/makingrest-xhunter2-bridge.exe"
+entry = "bin/makingrest-xhunter2-bridge.exe"
+source = "bundle"
+built = true
+
 [entries.makingrest-agent]
-version = "2.1.0"
+version = "2.1.1"
 protocol = 1
 kind = "file"
 path = "bin/makingrest-agent.exe"
@@ -176,7 +185,7 @@ size = 2931134
 strip = 1
 
 [entries.dma-templates]
-version = "2.1.0"
+version = "2.1.1"
 kind = "tree"
 path = "templates/dma"
 entry = "templates/dma/cheat.toml"

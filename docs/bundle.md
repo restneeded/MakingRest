@@ -5,6 +5,7 @@ Everything a run needs ships in the installer. [`payload/pins.toml`](../payload/
 | Tool | Use |
 | --- | --- |
 | `makingrest-wb`, `makingrest-agent` | The workbench helper, and the DMA agent for the game PC |
+| `makingrest-xhunter2-bridge` | Signed-driver local memory reads for protected processes |
 | `dnspyex` | C# and IL for .NET and Mono |
 | `zword` | Native decompilation and cross-references: the `zword-mcp` server and the `zword` command line |
 | `detect-it-easy` | Packer and compiler detection |

@@ -55,7 +55,7 @@ foreach ($dir in 'data', 'templates', 'licenses', 'patches', 'sysroot') {
 # 2. Built workspace binaries.
 Step 'Staging built binaries'
 New-Item -ItemType Directory -Force (Join-Path $Stage 'bin') | Out-Null
-foreach ($exe in 'makingrest-wb.exe', 'makingrest-agent.exe') {
+foreach ($exe in 'makingrest-wb.exe', 'makingrest-agent.exe', 'makingrest-xhunter2-bridge.exe') {
     $from = Join-Path $Root "target\release\$exe"
     if (Test-Path $from) {
         Copy-Item -Force $from (Join-Path $Stage "bin\$exe")
@@ -68,7 +68,7 @@ foreach ($exe in 'makingrest-wb.exe', 'makingrest-agent.exe') {
 $pinsJson = & $Wb payload pins --pins $pinsPath
 if ($LASTEXITCODE -ne 0) { throw 'makingrest-wb payload pins failed' }
 $pins = $pinsJson | ConvertFrom-Json
-foreach ($id in 'makingrest-wb', 'makingrest-agent', 'dma-templates') {
+foreach ($id in 'makingrest-wb', 'makingrest-agent', 'makingrest-xhunter2-bridge', 'dma-templates') {
     $pin = $pins.entries.$id
     if ($pin -and $pin.version -and $pin.version -ne $Version) {
         throw "$id built pin version $($pin.version) does not match workspace $Version"

@@ -48,6 +48,17 @@ scan_project = true                # read build files for commands and layout
 call_timeout_secs = 600                # one analysis-engine query
 ```
 
+## Protected-process memory
+
+Process access remains the default. To read a protected local process through the bundled, signed `xhunter2` driver, add this section with the absolute installed path to the bridge:
+
+```toml
+[workbench.bridge]
+executable = 'C:\Program Files\MakingRest\payload\bin\makingrest-xhunter2-bridge.exe'
+```
+
+Run MakingRest elevated when the driver is first loaded. The bridge supports live reads, modules, and memory regions, but not writes. Select `configured_bridge` with the normal backend controls. MakingRest validates known bytes before using it and never falls back to process access if the driver fails. DMA remains a separate mode.
+
 ## Providers
 
 Add a provider, or change a [built in one](providers.md#built-in-providers), under its name. This one runs with `--model lab` or `--model lab:<model>`.
