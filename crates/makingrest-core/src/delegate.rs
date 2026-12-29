@@ -1329,7 +1329,7 @@ pub fn visual_stages_prompt(reader: StagesFor, visibility: bool) -> String {
     let mut stages = vec![
         format!("Attach and preflight. Before any research into inputs, confirm that the program runs against the live game: the driver, device, or memory source it reads through is present and opens; the game's process and window are found and attached to; one known value, such as the header at the main module's base, reads back right; and the frame counter, log, or snapshot keeps advancing. {hand_out} no work on offsets, matrices, bones, or drawing before this stage passes."),
         format!("Inputs. Complete the semantic inputs first: every value the drawing needs (the view or view-projection matrix, the screen size, the entity list, {inputs}), each resolved, named, and stored where the drawing code reads it. {query}: run the workbench command `goal visual-status --binary <id>` with {feature}. READY means the recipe is complete; otherwise it names the roles that are missing or invalid. For those roles only, {bind} with one `goal visual-bind --binary <id> --batch <JSON>` (or `--batch-file`), which binds every role in it with its evidence or none of them, never as separate facts, notes, or hardcoded offsets beside the recipe. Then query the status again; {done}. {hand_out} no drawing work before this stage is done."),
-        "Samples. Validate live samples of the matrix and the entities: read the matrix and a few entities and check that they make sense (finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene). Report a sample that fails; do not draw around it.".to_string(),
+        "Samples. Validate live samples of the matrix and the entities: read the matrix and a few entities and check that they make sense (finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene). Where the goal uses bones or another transform hierarchy, sample the entity root and its bones coherently from the same current frame before anything is drawn from them. Compare the raw entity-root coordinates with the raw bone or hierarchy coordinates before any projection, and compose each bone's full chain of ancestor transforms before you judge its world position. If the root and the bones disagree on coordinate space, classify it as INPUT_GEOMETRY_MISMATCH, a sample and input-geometry failure of this stage: fix how the input is read or composed, and never hide it by changing the drawing. Fixed-height or span normalization, arbitrary scale factors, and rebasing onto the renderer's root are prohibited as repairs. Report a sample that fails; do not draw around it.".to_string(),
     ];
     if visibility {
         stages.push("Visibility validation (VISIBILITY_VALIDATION). Required after the samples pass and before any rendering or targeting. For each bone or target the goal draws, aims at, or locks onto, collect known visible samples and known occluded samples (the same bone in clear view and behind a wall) and check that the visibility read tells every one of them apart. Require fresh, explicit visibility read per bone for the current frame: never infer visibility from health, team, distance, or whether the point projects onto the screen, and treat visibility that is unknown or stale as not visible. Select targets only after occluded ones are filtered out, and release a lock as soon as its target's visibility becomes unknown, stale, or occluded. Bind the visibility roles the recipe status names (visibility, bone_visibility, visibility_generation or visibility_timestamp, and for aim also hitbox_bone, view_angles, and crosshair) with one `goal visual-bind`, as in the inputs stage, and the stage passes only when `goal visual-status` reports READY for the feature.".into());
@@ -1344,20 +1344,21 @@ pub fn visual_stages_prompt(reader: StagesFor, visibility: bool) -> String {
     } else {
         "have an executor that takes images use record_screen"
     };
-    stages.push(format!("Live check. After launch, and only once the game window has had time to draw, {record}, whose timed frames show whether what is drawn keeps to its target while the target and the camera move, and compare the frames with what the goal asks to see. One still screenshot does not show tracking. A render self-test classified RENDER_HOST_UNVERIFIED does not excuse this check. Without record_screen, live tracking is unchecked: say so when you finish, and do not claim that it works."));
+    stages.push(format!("Live check. After launch, and only once the game window has had time to draw, {record}, whose timed frames show whether what is drawn keeps to its target while the target and the camera move, and compare the frames with what the goal asks to see. One still screenshot does not show tracking. To verify attachment or tracking, the timed frames must show the real game scene with its target and the drawing together, while the target or the camera actually moves. A recording of an isolated transparent or black overlay window proves only that something is drawn, not that it attaches to or tracks a target. If that is the only evidence you can get, attachment and tracking remain unverified, and the final report must say so: projected coordinates, logs, text claims, and a drawing that moves on its own are not substitutes. A render self-test classified RENDER_HOST_UNVERIFIED does not excuse this check. Without record_screen, live tracking is unchecked: say so when you finish, and do not claim that it works."));
 
     let mut failures = vec![
         "DATA_SOURCE_UNAVAILABLE (the driver, device, or memory source it reads through is absent or does not open)",
         "ATTACH_FAILED (the source works, but the game, its process, or its window was not found or attached to)",
         "FRAME_STALLED (it attached, but the frame, log, or snapshot stopped updating)",
         "DATA_MISSING (an input is absent or unresolved)",
+        "INPUT_GEOMETRY_MISMATCH (raw entity-root and bone/hierarchy coordinates disagree on coordinate space, or root/bone samples are not from one current frame)",
         "PROJECTION_INVALID (the inputs are present but projected points are off screen, not finite, or in the wrong place)",
         "RENDER_HOST_FAILED (the self-test that matches the renderer the project draws through does not draw, or the overlay or its window does not show)",
         "RENDER_HOST_UNVERIFIED (no deterministic self-test that matches that renderer exists or has been run, so the render host is neither cleared nor blamed)",
         "NO_VISIBLE_TARGET (everything works but nothing to draw is in view)",
     ];
     let mut fixes = String::from(
-        "for DATA_SOURCE_UNAVAILABLE, only getting the source the project already uses present and open, or telling the person what they need to start or connect; for ATTACH_FAILED, only finding and attaching to the process or window; for FRAME_STALLED, only the loop, thread, or snapshot handoff that stopped; for RENDER_HOST_UNVERIFIED, only adding and running the fixed-scene proof that matches the renderer",
+        "for DATA_SOURCE_UNAVAILABLE, only getting the source the project already uses present and open, or telling the person what they need to start or connect; for ATTACH_FAILED, only finding and attaching to the process or window; for FRAME_STALLED, only the loop, thread, or snapshot handoff that stopped; for INPUT_GEOMETRY_MISMATCH, only correcting the hierarchy input reads, the full ancestor composition, or the coherent root/bone sampling, never drawing changes, normalization, scaling, or renderer-root rebasing; for RENDER_HOST_UNVERIFIED, only adding and running the fixed-scene proof that matches the renderer",
     );
     if visibility {
         failures.extend([
@@ -3613,6 +3614,111 @@ mod tests {
             .find(|l| l.starts_with("4. Visibility validation"))
             .unwrap();
         assert!(visibility.contains("with one `goal visual-bind`, as in the inputs stage, and the stage passes only when `goal visual-status` reports READY for the feature."));
+    }
+
+    #[test]
+    fn the_samples_stage_compares_raw_geometry_and_forbids_corrective_rescaling() {
+        for reader in [StagesFor::Planner, StagesFor::Alone] {
+            for visibility in [false, true] {
+                let text = visual_stages_prompt(reader, visibility);
+                let samples = text
+                    .lines()
+                    .find(|l| l.starts_with("3. Samples."))
+                    .unwrap_or_else(|| panic!("{text}"));
+                let mut from = 0;
+                for part in [
+                    "finite matrix values that change when the camera moves, positions near the player, bones near their entity, a count that matches the scene",
+                    "sample the entity root and its bones coherently from the same current frame before anything is drawn from them",
+                    "Compare the raw entity-root coordinates with the raw bone or hierarchy coordinates before any projection",
+                    "compose each bone's full chain of ancestor transforms before you judge its world position",
+                    "If the root and the bones disagree on coordinate space, classify it as INPUT_GEOMETRY_MISMATCH, a sample and input-geometry failure of this stage",
+                    "never hide it by changing the drawing",
+                    "Fixed-height or span normalization, arbitrary scale factors, and rebasing onto the renderer's root are prohibited as repairs",
+                    "Report a sample that fails; do not draw around it.",
+                ] {
+                    let at = samples[from..]
+                        .find(part)
+                        .unwrap_or_else(|| panic!("{part} after byte {from}: {samples}"));
+                    from += at + part.len();
+                }
+                // It is named by the samples stage and the failure list, then once more by
+                // its narrow fix.
+                let (before, fixes) = text
+                    .split_once("a narrow fix for that one stage: ")
+                    .unwrap();
+                assert_eq!(before.matches("INPUT_GEOMETRY_MISMATCH").count(), 2);
+                assert_eq!(fixes.matches("INPUT_GEOMETRY_MISMATCH").count(), 1);
+                assert!(before.contains(
+                    "DATA_MISSING (an input is absent or unresolved), INPUT_GEOMETRY_MISMATCH (raw entity-root and bone/hierarchy coordinates disagree on coordinate space, or root/bone samples are not from one current frame), PROJECTION_INVALID ("
+                ));
+                assert!(fixes.contains(
+                    "for INPUT_GEOMETRY_MISMATCH, only correcting the hierarchy input reads, the full ancestor composition, or the coherent root/bone sampling, never drawing changes, normalization, scaling, or renderer-root rebasing;"
+                ));
+                // The stages keep their order.
+                let names: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+                    .filter_map(|l| l.split(". ").nth(1))
+                    .collect();
+                let mut expected = vec!["Attach and preflight", "Inputs", "Samples"];
+                if visibility {
+                    expected.push("Visibility validation (VISIBILITY_VALIDATION)");
+                }
+                expected.extend(["Render self-test", "Live check"]);
+                assert_eq!(names, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn the_live_check_needs_the_real_scene_and_the_drawing_in_the_same_frames() {
+        for (reader, record) in [
+            (
+                StagesFor::Planner,
+                "have an executor that takes images use record_screen, whose timed frames show",
+            ),
+            (
+                StagesFor::Alone,
+                "had time to draw, use record_screen, whose timed frames show",
+            ),
+        ] {
+            for visibility in [false, true] {
+                let text = visual_stages_prompt(reader, visibility);
+                let live = text
+                    .lines()
+                    .find(|l| l.contains(". Live check."))
+                    .unwrap_or_else(|| panic!("{text}"));
+                let mut from = 0;
+                for part in [
+                    record,
+                    "One still screenshot does not show tracking.",
+                    "the timed frames must show the real game scene with its target and the drawing together, while the target or the camera actually moves",
+                    "A recording of an isolated transparent or black overlay window proves only that something is drawn, not that it attaches to or tracks a target",
+                    "If that is the only evidence you can get, attachment and tracking remain unverified, and the final report must say so",
+                    "projected coordinates, logs, text claims, and a drawing that moves on its own are not substitutes",
+                    "A render self-test classified RENDER_HOST_UNVERIFIED does not excuse this check.",
+                    "Without record_screen, live tracking is unchecked",
+                ] {
+                    let at = live[from..]
+                        .find(part)
+                        .unwrap_or_else(|| panic!("{part} after byte {from}: {live}"));
+                    from += at + part.len();
+                }
+                // Only the live check says it, and the stages keep their order.
+                assert_eq!(text.matches("isolated transparent or black").count(), 1);
+                let names: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+                    .filter_map(|l| l.split(". ").nth(1))
+                    .collect();
+                let mut expected = vec!["Attach and preflight", "Inputs", "Samples"];
+                if visibility {
+                    expected.push("Visibility validation (VISIBILITY_VALIDATION)");
+                }
+                expected.extend(["Render self-test", "Live check"]);
+                assert_eq!(names, expected);
+            }
+        }
     }
 
     #[test]
