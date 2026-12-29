@@ -1831,6 +1831,10 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
                 run,
                 number: args.executor_number.unwrap_or(1),
                 planner: args.planner.clone(),
+                areas: Some(makingrest_core::supervisor::ExecutorAreas {
+                    owns: args.owns.clone(),
+                    keep_out: args.keep_out.clone(),
+                }),
             }),
         stuck: stuck_config(&config.run)?,
         run_dir: Some(run_dir.clone()),
@@ -1928,8 +1932,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     ctx.state_dir = Some(state_dir.clone());
     ctx.shell_timeout = args.shell_timeout;
     ctx.cancel = Some(cancel_on(&stop));
-    ctx.keep_out = args.keep_out.clone();
-    ctx.only_in = args.owns.clone();
+    keep_to_areas(&mut ctx, &settings);
     if let Some(profile) = run_profile {
         ctx.workbench = re_tools::workbench_tool_context(&state_dir, &run_dir, &settings, profile);
     }
@@ -2528,6 +2531,19 @@ fn cmd_resume(mut args: ResumeArgs) -> Result<ExitCode, String> {
     })
 }
 
+/// Holds an executor's file tools to the areas saved with its run, the same when it starts
+/// and when it is resumed. Other runs have none and are not limited.
+fn keep_to_areas(ctx: &mut ToolContext, settings: &SupervisorSettings) {
+    if let Some(areas) = settings
+        .executor_of
+        .as_ref()
+        .and_then(|of| of.areas.as_ref())
+    {
+        ctx.only_in = areas.owns.clone();
+        ctx.keep_out = areas.keep_out.clone();
+    }
+}
+
 fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
     if !valid_run_id(&args.run) {
         return Err(format!("`{}` is not a run id", args.run));
@@ -2555,6 +2571,17 @@ fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
     let mut settings: SupervisorSettings = serde_json::from_value(record.settings.clone())
         .map_err(|e| format!("the stored settings for this run are not readable: {e}"))?;
     settings.executor_max_steps = executor_steps(settings.executor_max_steps);
+    // Going on without them would let it change the files of the others.
+    if let Some(of) = settings
+        .executor_of
+        .as_ref()
+        .filter(|of| of.areas.is_none())
+    {
+        return Err(format!(
+            "run `{}` is an executor saved by an older version, without the files it may change, so it cannot be resumed safely. Resume its planner instead, which can hand the work out again: makingrest resume --run {}",
+            args.run, of.run
+        ));
+    }
     let run_dir = paths::run_dir(&state_dir, &args.run);
     // Checked before the stop file is cleared, so a resume cannot undo a stop that a
     // running process has not seen yet.
@@ -2771,6 +2798,7 @@ fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
     ctx.state_dir = Some(state_dir.clone());
     ctx.shell_timeout = Duration::from_secs(settings.shell_timeout_secs);
     ctx.cancel = Some(cancel_on(&stop));
+    keep_to_areas(&mut ctx, &settings);
     let mut echo = EchoLog {
         inner: log,
         quiet: args.quiet,

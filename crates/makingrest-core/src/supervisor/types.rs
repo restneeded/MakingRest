@@ -116,6 +116,21 @@ pub struct ExecutorOf {
     /// The planner's model spec, which answers the executor's questions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<String>,
+    /// What its file tools may change, for an executor in a process of its own. None on an
+    /// executor inside its planner's process, which is never resumed by itself, and on
+    /// runs saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areas: Option<ExecutorAreas>,
+}
+
+/// The files and folders an executor working beside others keeps to, relative to its
+/// working folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutorAreas {
+    /// Given any, its file tools change nothing else.
+    pub owns: Vec<String>,
+    /// What the others own, which its file tools leave alone.
+    pub keep_out: Vec<String>,
 }
 
 fn default_shell_timeout() -> u64 {

@@ -595,6 +595,7 @@ fn a_goal_that_may_not_set_the_engine_leaves_the_start_unchanged() {
             "an executor in its own process",
             Box::new(|s| {
                 s.settings.executor_of = Some(ExecutorOf {
+                    areas: None,
                     run: "planner".into(),
                     number: 1,
                     planner: None,
@@ -1434,6 +1435,7 @@ fn hand_out_phases(
                 child.goal = launch.goal;
                 child.settings.workbench = Some(workbench_with(launch.profile));
                 child.settings.executor_of = Some(ExecutorOf {
+                    areas: None,
                     run: launch.parent_run,
                     number: launch.number,
                     planner: None,
@@ -1634,6 +1636,7 @@ fn a_resumed_executor_keeps_the_guidance_of_its_phase() {
         let mut s = in_run_dir(&h);
         s.workbench = Some(session_workbench(&h));
         s.executor_of = Some(ExecutorOf {
+            areas: None,
             run: "run-0".into(),
             number: 1,
             planner: None,
@@ -1822,6 +1825,7 @@ fn every_choice_a_run_is_constructed_with_changes_its_prompt() {
             Box::new(|s| {
                 s.goal = plan.clone();
                 s.settings.executor_of = Some(ExecutorOf {
+                    areas: None,
                     run: "planner".into(),
                     number: 1,
                     planner: None,
@@ -2103,6 +2107,7 @@ fn a_visual_goal_or_follow_up_never_stages_an_executor() {
             setup.goal = goal.into();
             setup.asks_planner = asks_planner;
             setup.settings.executor_of = Some(ExecutorOf {
+                areas: None,
                 run: "planner".into(),
                 number: 1,
                 planner: None,
@@ -2455,6 +2460,7 @@ fn without_its_planner_an_executor_gets_one_stretch_for_progress() {
     let mut model = script(Value::Array(steps));
     let mut s = settings();
     s.executor_of = Some(ExecutorOf {
+        areas: None,
         run: "planner".into(),
         number: 1,
         planner: None,
@@ -5982,6 +5988,7 @@ fn an_executor_keeps_its_planners_rejected_probes_only_for_the_same_binary() {
         setup.goal = GOAL.into();
         setup.settings.game_id = Some(game.to_string());
         setup.settings.executor_of = Some(ExecutorOf {
+            areas: None,
             run: "planner".into(),
             number: 1,
             planner: None,
@@ -7836,6 +7843,7 @@ fn results_of(h: &Harness, tool: &str) -> Vec<(bool, String)> {
 fn as_executor() -> SupervisorSettings {
     let mut s = settings();
     s.executor_of = Some(ExecutorOf {
+        areas: None,
         run: "plan".into(),
         number: 1,
         planner: None,
@@ -12680,6 +12688,7 @@ fn an_executor_in_a_process_of_its_own_keeps_its_plan() {
     );
     let mut s = settings();
     s.executor_of = Some(ExecutorOf {
+        areas: None,
         run: "planner-run".into(),
         number: 2,
         planner: None,
@@ -12722,6 +12731,7 @@ fn a_plan_moves_on_when_a_command_changes_the_files_it_names() {
     );
     let mut s = settings();
     s.executor_of = Some(ExecutorOf {
+        areas: None,
         run: "planner-run".into(),
         number: 1,
         planner: None,

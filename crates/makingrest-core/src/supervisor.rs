@@ -147,7 +147,7 @@ pub(crate) use read_only::is_read_only_command;
 use repeats::same_task;
 use repeats::{handoff_failed, repeated_failure, same_handoff};
 pub use types::{
-    DiskBudget, ExecutorOf, Outcome, Services, SupervisedReport, SupervisorError,
+    DiskBudget, ExecutorAreas, ExecutorOf, Outcome, Services, SupervisedReport, SupervisorError,
     SupervisorSettings,
 };
 

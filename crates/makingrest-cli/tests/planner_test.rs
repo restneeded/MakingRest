@@ -751,3 +751,231 @@ fn a_killed_planner_finds_its_background_executor_at_work_when_it_is_resumed() {
     assert_eq!(copied, own.len());
     assert_eq!(fs::read_dir(state.path().join("runs")).unwrap().count(), 2);
 }
+
+/// The results of a run's calls of `write_file`, in order.
+fn writes(state: &Path, run: &str) -> Vec<String> {
+    let log = state.join("runs").join(run).join("events.jsonl");
+    makingrest_core::eventlog::read_events(&log)
+        .unwrap()
+        .iter()
+        .filter(|e| e.data["name"] == "write_file" && e.data["content"].is_string())
+        .map(|e| e.data["content"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_resumed_executor_keeps_to_the_areas_it_started_with() {
+    let [work, scripts, state] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let write = |path: &str| call("write_file", json!({"path": path, "content": path}));
+    // Outside its files, and inside another's part of them, before and after the resume.
+    let replies = json!([
+        write("stray.txt"),
+        write("lib/theirs/x.txt"),
+        write("stray.txt"),
+        write("lib/theirs/x.txt"),
+        write("a.txt"),
+        write("lib/mine.txt"),
+        call("finish", json!({"summary": "made both"})),
+    ]);
+    let script = scripts.path().join("executor.json");
+    fs::write(&script, replies.to_string()).unwrap();
+    let id = "r1-x1";
+    let out = makingrest(
+        &[
+            "run",
+            "--goal",
+            "make a.txt and lib/mine.txt",
+            "--model",
+            &format!("fake:{}", script.display()),
+            "--no-executor",
+            "--verify",
+            &exists_check("lib/mine.txt"),
+            "--max-steps",
+            "2",
+            "--workdir",
+            work.path().to_str().unwrap(),
+            "--run-id",
+            id,
+            "--executor-of",
+            "r1",
+            "--executor-number",
+            "1",
+            "--owns",
+            "a.txt",
+            "--owns",
+            "lib/",
+            "--keep-out",
+            "lib/theirs/",
+        ],
+        state.path(),
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", shown(&out));
+    assert_eq!(writes(state.path(), id).len(), 2, "{}", shown(&out));
+
+    // As an older version saved it, the run is refused and left as it was.
+    let db = state.path().join("goals.db");
+    let stored = || {
+        let tasks = makingrest_goal::TaskStore::open(&db).unwrap();
+        tasks.run(id).unwrap().unwrap().settings
+    };
+    let save = |settings: &Value| {
+        let tasks = makingrest_goal::TaskStore::open(&db).unwrap();
+        tasks.save_settings(id, settings).unwrap();
+    };
+    let saved = stored();
+    assert_eq!(
+        saved["executor_of"]["areas"],
+        json!({"owns": ["a.txt", "lib/"], "keep_out": ["lib/theirs/"]})
+    );
+    let mut legacy = saved.clone();
+    legacy["executor_of"]
+        .as_object_mut()
+        .unwrap()
+        .remove("areas");
+    save(&legacy);
+    let resume = || makingrest(&["resume", "--run", id, "--max-steps", "8"], state.path());
+    let refused = resume();
+    assert!(!refused.status.success(), "{}", shown(&refused));
+    assert!(
+        shown(&refused).contains("makingrest resume --run r1"),
+        "{}",
+        shown(&refused)
+    );
+    assert_eq!(writes(state.path(), id).len(), 2);
+    save(&saved);
+
+    let resumed = resume();
+    assert!(resumed.status.success(), "{}", shown(&resumed));
+    let results = writes(state.path(), id);
+    assert_eq!(results.len(), 6, "{results:?}");
+    assert!(
+        results[0].contains("outside the files you own (a.txt, lib/)"),
+        "{results:?}"
+    );
+    assert!(
+        results[1].contains("belongs to another executor"),
+        "{results:?}"
+    );
+    // Refused word for word as at the start.
+    assert_eq!(results[2..4], results[..2]);
+    assert!(!work.path().join("stray.txt").exists());
+    assert!(!work.path().join("lib/theirs").exists());
+    assert!(work.path().join("a.txt").exists());
+    assert!(work.path().join("lib/mine.txt").exists());
+    assert_eq!(stored()["executor_of"], saved["executor_of"]);
+}
+
+#[test]
+fn a_resumed_executor_has_its_work_merged_beside_its_sibling() {
+    let [work, scripts, state] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let mut first = handoff("a");
+    first["owns"] = json!(["a.txt", "lib/"]);
+    let wait = collect(json!({"wait": true}));
+    let planner = json!([
+        call(
+            "update_plan",
+            json!({"brief": "Three plain text files in an empty test folder, a.txt and b.txt in its top and one more in lib. Each holds one short line; nothing reads them but the checks.", "steps": [
+                {"title": "Make a.txt", "owns": ["a.txt", "lib/"], "checks": [exists_check("a.txt")]},
+                {"title": "Make b.txt", "owns": ["b.txt"], "checks": [exists_check("b.txt")]},
+            ]})
+        ),
+        call(
+            "delegate_parallel",
+            json!({"background": true, "tasks": [first, handoff("b")]})
+        ),
+        // The kill cuts this one off, and the resumed planner goes on after it.
+        wait,
+        wait,
+        call("finish", json!({"summary": "the files are there"})),
+        audit_passes(),
+    ]);
+    let sleep = if cfg!(windows) {
+        "Start-Sleep -Seconds 8"
+    } else {
+        "sleep 8"
+    };
+    let write = |path: &str| call("write_file", json!({"path": path, "content": path}));
+    // Both run this script, and each is let to write only what it owns.
+    let executor = json!([
+        call("shell", json!({"command": sleep})),
+        write("a.txt"),
+        write("lib/more.txt"),
+        write("b.txt"),
+        call("finish", json!({"summary": "made my files"})),
+    ]);
+    let spec = |name: &str, script: &Value| {
+        let path = scripts.path().join(name);
+        fs::write(&path, script.to_string()).unwrap();
+        format!("fake:{}", path.display())
+    };
+    let mut running = Command::new(env!("CARGO_BIN_EXE_makingrest"))
+        .args(["run", "--goal", "make a.txt and b.txt", "--model"])
+        .arg(spec("planner.json", &planner))
+        .arg("--executor")
+        .arg(spec("executor.json", &executor))
+        .args(["--verify", &exists_check("a.txt")])
+        .args(["--verify", &exists_check("b.txt")])
+        .arg("--workdir")
+        .arg(work.path())
+        .arg("--state-dir")
+        .arg(state.path())
+        .env_remove("MAKINGREST_CONFIG")
+        .env_remove("MAKINGREST_HOME")
+        .env_remove("MAKINGREST_WB")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let runs = state.path().join("runs");
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < 60, "never came: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let logged = |id: &str, what: &str| {
+        fs::read_to_string(runs.join(id).join("events.jsonl")).is_ok_and(|t| t.contains(what))
+    };
+    let planner_id = || {
+        fs::read_dir(&runs)
+            .ok()?
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|id| !id.contains("-x"))
+    };
+    wait_for("both executors at work", &|| {
+        planner_id().is_some_and(|id| {
+            logged(&id, "\"delegate_collect\"")
+                && logged(&format!("{id}-x1"), "\"tool_call\"")
+                && logged(&format!("{id}-x2"), "\"tool_call\"")
+        })
+    });
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let id = planner_id().unwrap();
+    let [one, two] = [1, 2].map(|n| format!("{id}-x{n}"));
+    fs::write(runs.join(&one).join(makingrest_core::paths::STOP_FILE), "").unwrap();
+    wait_for("the first executor stopped", &|| {
+        !makingrest_core::inbox::is_live(&runs.join(&one))
+    });
+    assert!(writes(state.path(), &one).is_empty());
+
+    let child = makingrest(&["resume", "--run", &one], state.path());
+    assert!(child.status.success(), "{}", shown(&child));
+    let resumed = makingrest(&["resume", "--run", &id], state.path());
+    assert!(resumed.status.success(), "{}", shown(&resumed));
+    let outside = |results: &[String]| -> Vec<bool> {
+        let refused = |r: &String| r.contains("outside the files you own");
+        results.iter().map(refused).collect()
+    };
+    assert_eq!(outside(&writes(state.path(), &one)), [false, false, true]);
+    assert_eq!(outside(&writes(state.path(), &two)), [true, true, false]);
+    // All it owns came in, and the sibling's file is the sibling's.
+    for name in ["a.txt", "lib/more.txt", "b.txt"] {
+        assert_eq!(fs::read_to_string(work.path().join(name)).unwrap(), name);
+    }
+    // The planner itself is not limited.
+    let tasks = makingrest_goal::TaskStore::open(&state.path().join("goals.db")).unwrap();
+    let settings = tasks.run(&id).unwrap().unwrap().settings;
+    assert!(settings["executor_of"].is_null(), "{settings}");
+}

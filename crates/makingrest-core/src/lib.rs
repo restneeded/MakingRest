@@ -54,6 +54,6 @@ pub use eventlog::{Event, EventKind, EventLog, EventLogError, InMemoryEventLog, 
 pub use memory_glue::{MemoryBudgets, MemoryCapture, bare_task, rescan_project};
 #[cfg(feature = "agent")]
 pub use supervisor::{
-    ExecutorOf, Outcome, Services, SupervisedReport, SupervisorError, SupervisorSettings,
-    resume_run, start_run, supervised_system_prompt,
+    ExecutorAreas, ExecutorOf, Outcome, Services, SupervisedReport, SupervisorError,
+    SupervisorSettings, resume_run, start_run, supervised_system_prompt,
 };

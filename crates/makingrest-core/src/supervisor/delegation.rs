@@ -171,6 +171,7 @@ impl<'a> Supervisor<'a> {
             run: self.run_id.clone(),
             number,
             planner: self.settings.model_spec.clone(),
+            areas: None,
         });
         // Its own stop switch, in its box in the run folder, so the person can stop this
         // executor and leave the planner going. Stopping the run stops it too.
