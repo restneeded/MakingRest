@@ -168,6 +168,28 @@ impl RemoteFiles<'_> {
             .fetch_target_file(&remote, &dest, MAX_TARGET_FILE_BYTES, &StopSignal::new())?;
         Ok(dest)
     }
+
+    /// `fetch` for a file the game may not have. Without it there is no copy either: one from
+    /// an earlier version of the game is removed.
+    pub fn fetch_optional(&self, parts: &[&str]) -> WbResult<Option<PathBuf>> {
+        match self.fetch(parts) {
+            Ok(copy) => Ok(Some(copy)),
+            Err(e) if e.code == "BadTargetPath" => {
+                let stale = parts
+                    .iter()
+                    .fold(self.files.clone(), |path, part| path.join(part));
+                match std::fs::remove_file(&stale) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(TypedFailure::new(
+                        "DumpWriteFailed",
+                        format!("could not remove the old copy {}: {e}", stale.display()),
+                        "close whatever has the file open, then try again",
+                    )),
+                    _ => Ok(None),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// A path on this machine for `binary`. A local file is returned as it is. In a DMA run that

@@ -1,7 +1,8 @@
-//! `dump run` in a DMA run: the game's IL2CPP files are copied from the paired machine, here an
-//! agent on loopback, and dumped from the copies.
+//! `dump run` in a DMA run: the game's IL2CPP or Mono files are copied from the paired machine,
+//! here an agent on loopback, and dumped from the copies.
 #![cfg(windows)]
 
+use makingrest_bindb::BinaryDb;
 use makingrest_control::FakeDesktop;
 use makingrest_remote::{AgentServer, AgentServerConfig, BindMode, TlsIdentity, pair_now};
 use makingrest_wbcore::menu::sha256_hex;
@@ -230,6 +231,90 @@ fn a_refused_copy_keeps_its_code_and_runs_no_dumper(env: &Env, game: &Game) {
     }
 }
 
+/// Makes `game` a Mono game, and returns its Managed folder.
+fn stage_managed(game: &Game) -> PathBuf {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dumps/unity-mono");
+    let managed = game.dir.join(r"Fixture Game_Data\Managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    for name in ["Assembly-CSharp.dll", "UnityEngine.CoreModule.dll"] {
+        std::fs::copy(fixtures.join(name), managed.join(name)).unwrap();
+    }
+    managed
+}
+
+fn dumps_a_mono_game_from_its_assemblies(env: &Env) {
+    let game = Game::new(env.path("games").join("Mono"));
+    let managed = stage_managed(&game);
+    let optional = "Assembly-CSharp-firstpass.dll";
+    std::fs::copy(managed.join("Assembly-CSharp.dll"), managed.join(optional)).unwrap();
+    let args = ["game", "--engine", "unity_mono"];
+    let (exit, value) = env.dump("wb-mono", &game.exe, Some(&game.dir), &args);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["status"], "dumped");
+    assert_eq!(value["engine"], "unity_mono");
+    let sha256 = sha256_hex(&std::fs::read(&game.exe).unwrap());
+    assert_eq!(value["binary_id"], json!(sha256));
+
+    let files = env.path("wb-mono").join("target-files");
+    let copies = files
+        .join(key(&game.exe))
+        .join(r"Fixture Game_Data\Managed");
+    assert_eq!(value["output"], json!(copies.join("Assembly-CSharp.dll")));
+    for name in [
+        "Assembly-CSharp.dll",
+        "UnityEngine.CoreModule.dll",
+        optional,
+    ] {
+        assert!(
+            std::fs::read(copies.join(name)).unwrap() == std::fs::read(managed.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    assert!(!env.path("wb-mono").join("dumps").exists(), "no dumper ran");
+
+    // The offsets are the ones a dump of the game's own folder has.
+    let model = makingrest_dump::import_file(&managed.join("Assembly-CSharp.dll")).unwrap();
+    assert_eq!(model.find_field("Player", "alive").unwrap().offset, 0x48);
+    let mut expected = BinaryDb::open_in_memory().unwrap();
+    makingrest_dump::apply_to_db(&mut expected, &sha256, &model, None).unwrap();
+    let fields = |db: &BinaryDb| -> Vec<_> {
+        let facts = db.facts_of_kind(&sha256, "field").unwrap();
+        facts
+            .into_iter()
+            .map(|f| (f.key, f.value, f.status))
+            .collect()
+    };
+    let stored = BinaryDb::open(&env.path("wb-mono").join("binary.db")).unwrap();
+    assert!(!fields(&stored).is_empty());
+    assert_eq!(fields(&stored), fields(&expected));
+
+    // An assembly the game no longer has does not stay behind.
+    std::fs::remove_file(managed.join(optional)).unwrap();
+    let (exit, value) = env.dump("wb-mono", &game.exe, Some(&game.dir), &args);
+    assert_eq!(exit, 0, "{value}");
+    assert!(!copies.join(optional).exists());
+}
+
+/// Without Unity's assemblies there would be a dump, but one with no offsets.
+fn a_mono_game_without_unity_assemblies_is_refused(env: &Env) {
+    let game = Game::new(env.path("games").join("No Unity"));
+    let managed = stage_managed(&game);
+    let args = ["game", "--engine", "unity_mono"];
+    let (exit, value) = env.dump("wb-had-unity", &game.exe, Some(&game.dir), &args);
+    assert_eq!(exit, 0, "{value}");
+    std::fs::remove_file(managed.join("UnityEngine.CoreModule.dll")).unwrap();
+    // A copy from an earlier dump does not stand in for the missing file.
+    for wb in ["wb-no-unity", "wb-had-unity"] {
+        let (exit, value) = env.dump(wb, &game.exe, Some(&game.dir), &args);
+        assert_eq!((exit, &value["code"]), (1, &json!("DumpUnavailable")));
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains("UnityEngine.CoreModule.dll"), "{message}");
+    }
+    let sha256 = sha256_hex(&std::fs::read(&game.exe).unwrap());
+    let db = BinaryDb::open(&env.path("wb-no-unity").join("binary.db")).unwrap();
+    assert!(db.facts_of_kind(&sha256, "field").unwrap().is_empty());
+}
+
 /// The only test in this file, because it sets this process's `MAKINGREST_HOME`.
 #[test]
 fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
@@ -274,6 +359,8 @@ fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
             ignores_local_processes(&env, &game);
             an_engine_it_cannot_dump_is_not_guessed(&env, &game);
             a_refused_copy_keeps_its_code_and_runs_no_dumper(&env, &game);
+            dumps_a_mono_game_from_its_assemblies(&env);
+            a_mono_game_without_unity_assemblies_is_refused(&env);
         });
         server.serve_until(&stop);
         client.join().unwrap();

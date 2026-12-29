@@ -1,7 +1,7 @@
 //! `makingrest-wb dump import|show|refs|run|<target>`
 
 use crate::common;
-use crate::remote_target::RemoteGame;
+use crate::remote_target::{RemoteFiles, RemoteGame};
 use clap::Subcommand;
 use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
 use makingrest_dump::il2cpp::Types;
@@ -630,6 +630,22 @@ fn engine_unknown(binary_id: &str) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The assemblies that mark a Managed folder as a Unity game's. Newer versions of Unity have
+/// both, and older ones only the first.
+const UNITY_ASSEMBLIES: [&str; 2] = ["UnityEngine.dll", "UnityEngine.CoreModule.dll"];
+
+/// Other assemblies whose base classes and structs game classes often use. Without one, the
+/// fields that depend on it have no known offset.
+const SIBLING_ASSEMBLIES: [&str; 7] = [
+    "mscorlib.dll",
+    "netstandard.dll",
+    "System.dll",
+    "System.Core.dll",
+    "Assembly-CSharp-firstpass.dll",
+    "UnityEngine.PhysicsModule.dll",
+    "UnityEngine.UI.dll",
+];
+
 /// Dumps the game declared on the paired machine from fresh copies of its files. Processes
 /// on this machine are never looked at.
 fn run_remote(
@@ -652,27 +668,72 @@ fn run_remote(
     if engine == EngineFamily::Unknown {
         return engine_unknown(&binary_id);
     }
-    if engine != EngineFamily::UnityIl2Cpp {
-        return Err(TypedFailure::new(
-            "DumpUnavailable",
-            format!(
-                "a game on the paired machine can only be dumped as unity_il2cpp, not {engine}"
-            ),
-            "pass --engine unity_il2cpp if it is a Unity IL2CPP game, or import a dump file",
-        ));
-    }
-    let payload = common::payload()?;
     let stem = exe
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     let data = format!("{stem}_Data");
+    if engine == EngineFamily::UnityMono {
+        return run_remote_mono(&files, &data, &binary_id);
+    }
+    if engine != EngineFamily::UnityIl2Cpp {
+        return Err(TypedFailure::new(
+            "DumpUnavailable",
+            format!(
+                "a game on the paired machine can only be dumped as unity_il2cpp or unity_mono, not {engine}"
+            ),
+            "pass --engine unity_il2cpp or --engine unity_mono if it is a Unity game, or import a dump file",
+        ));
+    }
+    let payload = common::payload()?;
     let assembly = files.fetch(&["GameAssembly.dll"])?;
     let metadata = files.fetch(&[&data, "il2cpp_data", "Metadata", "global-metadata.dat"])?;
     let out_dir = common::workbench_dir()
         .join("dumps")
         .join(format!("il2cpp-{}", game.key()));
     run_il2cpp(&payload, &assembly, &metadata, &out_dir, &binary_id)
+}
+
+/// Reads a Unity Mono game's own assembly, which needs no dumper. The copies keep the game's
+/// layout, because the assemblies beside it and the program give the sizes it depends on.
+fn run_remote_mono(
+    files: &RemoteFiles,
+    data: &str,
+    binary_id: &str,
+) -> Result<ExitCode, TypedFailure> {
+    let assembly = files.fetch(&[data, "Managed", "Assembly-CSharp.dll"])?;
+    let mut unity = false;
+    for name in UNITY_ASSEMBLIES {
+        unity |= files.fetch_optional(&[data, "Managed", name])?.is_some();
+    }
+    if !unity {
+        return Err(TypedFailure::new(
+            "DumpUnavailable",
+            format!(
+                "{data}\\Managed has neither {}, so field offsets cannot be known",
+                UNITY_ASSEMBLIES.join(" nor ")
+            ),
+            "check the game is a Unity Mono game and its Managed folder is complete",
+        ));
+    }
+    for name in SIBLING_ASSEMBLIES {
+        files.fetch_optional(&[data, "Managed", name])?;
+    }
+    let mut model = makingrest_dump::import_file(&assembly)?;
+    model.binary_id = Some(binary_id.to_string());
+    let mut db = common::open_db()?;
+    let facts = makingrest_dump::apply_to_db(&mut db, binary_id, &model, None)?;
+    common::print_json(&json!({
+        "ok": true,
+        "status": "dumped",
+        "engine": model.engine,
+        "source": model.source,
+        "output": assembly,
+        "binary_id": binary_id,
+        "facts_written": facts.total(),
+        "import": facts,
+    }))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Runs the bundled offline IL2CPP dumper on local files and stores what it finds.
