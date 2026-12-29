@@ -1,8 +1,9 @@
 //! Says what is wrong with the frames of a scene, from their values alone.
 
-use crate::evaluate::{SceneFrame, Visibility, decode_matrix};
+use crate::evaluate::{SceneFrame, decode_matrix};
 use crate::scene::ProjectionStatus;
 use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
 
 /// What is wrong with the frames of a scene. The names are stable codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -15,8 +16,8 @@ pub enum SceneFailure {
     WrongCamera,
     /// Every frame has the same camera and entities, and at least one entity could be read.
     StaleTransform,
-    /// The list keeps an entity that failed the same way in at least 2 frames and was never read
-    /// whole. One without its visibility was not.
+    /// The list keeps an entity that has the same errors in at least 2 frames and was never read
+    /// without them. One without its visibility or a bone has an error too.
     PooledEntity,
     /// The entities that could not be read whole, or the reasons, differ between frames.
     Tearing,
@@ -87,20 +88,30 @@ fn has_usable_camera(frame: &SceneFrame) -> bool {
     })
 }
 
+/// What could not be read of an entity in one frame: the role, its bone, and the code.
+type Failures<'a> = BTreeSet<(&'a str, Option<u32>, &'a str)>;
+
+/// Whether an entity has the same failures in every frame that lists it, and in at least 2.
 fn has_pooled_entity(frames: &[SceneFrame]) -> bool {
-    // Each entity is in a frame once, so its errors are of different frames.
-    let mut failed = std::collections::HashMap::new();
-    for error in frames.iter().flat_map(|frame| &frame.errors) {
-        let ways: &mut Vec<(bool, &str)> = failed.entry(error.entity).or_default();
-        // Without its visibility an entity is in the scene, and without a position it is not.
-        ways.push((error.role == "visibility", &error.error.code));
-    }
-    for found in frames.iter().flat_map(|frame| &frame.entities) {
-        if found.visibility != Visibility::Unknown {
-            failed.remove(&found.entity);
+    let mut listed: HashMap<u64, Vec<Failures>> = HashMap::new();
+    for frame in frames {
+        // An entity that is read whole has no failures, which is not the same as any.
+        let mut found: HashMap<u64, Failures> = frame
+            .entities
+            .iter()
+            .map(|found| (found.entity, Failures::new()))
+            .collect();
+        for error in &frame.errors {
+            let failure = (error.role, error.bone, error.error.code.as_str());
+            found.entry(error.entity).or_default().insert(failure);
+        }
+        for (entity, failures) in found {
+            listed.entry(entity).or_default().push(failures);
         }
     }
-    failed
-        .values()
-        .any(|ways| ways.len() > 1 && ways.iter().all(|way| *way == ways[0]))
+    listed.values().any(|frames| {
+        frames.len() > 1
+            && !frames[0].is_empty()
+            && frames.iter().all(|failures| *failures == frames[0])
+    })
 }

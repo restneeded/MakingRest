@@ -1882,6 +1882,16 @@ fn frames_are_classified_with_their_bones() {
             "NoFailure",
         ),
         (
+            "a bone always fails",
+            vec![torn(SHOWN), torn(FARTHER), torn(SHOWN)],
+            "PooledEntity",
+        ),
+        (
+            "a bone fails in all frames but the last",
+            vec![torn(SHOWN), torn(FARTHER), whole(SHOWN)],
+            "Tearing",
+        ),
+        (
             "a bone fails once",
             vec![whole(SHOWN), torn(SHOWN), whole(FARTHER)],
             "Tearing",
@@ -1899,5 +1909,93 @@ fn frames_are_classified_with_their_bones() {
     ] {
         let found = frames_of(&visual, &roots);
         assert_eq!(classify_scene(&found).code(), wanted, "{name}");
+    }
+}
+
+#[test]
+fn an_entity_whose_failed_bones_change_is_tearing() {
+    let visual = visual_bones(components(&[0x20], "ptr"), &[(0, 2)], None);
+    let at = |world, array: u64| {
+        let mut root = boned(world, &[&[SHOWN]]);
+        put(&mut root, entity(0) + 0x20, &array.to_le_bytes());
+        root
+    };
+    // The first bone is before the memory, the last one is after it, or both are.
+    let end = BASE + boned(SHOWN, &[&[SHOWN]]).data.len() as u64;
+    let (first, last, both) = (BASE - 24, end - 12, 0x9000);
+    let failed = |bone| (entity(0), "skeleton_root", Some(bone), "ReadFailed");
+    for (arrays, errors, wanted) in [
+        ([first, first], [vec![0], vec![0]], "PooledEntity"),
+        ([both, both], [vec![0, 2], vec![0, 2]], "PooledEntity"),
+        ([first, last], [vec![0], vec![2]], "Tearing"),
+        ([last, both], [vec![2], vec![0, 2]], "Tearing"),
+    ] {
+        let found = frames_of(&visual, &[at(SHOWN, arrays[0]), at(FARTHER, arrays[1])]);
+        for (frame, bones) in found.iter().zip(&errors) {
+            let wanted: Vec<_> = bones.iter().map(|bone| failed(*bone)).collect();
+            assert_eq!(bone_errors(frame), wanted);
+        }
+        assert_eq!(classify_scene(&found).code(), wanted, "{errors:?}");
+    }
+}
+
+#[test]
+fn one_entity_with_failed_bones_is_found_among_healthy_ones() {
+    let visual = visual_bones(components(&[0x20], "ptr"), &[(0, 1)], None);
+    // The bones of the first entity move, and those of the second do not or cannot be read.
+    let frame = |bone, failed: bool| {
+        let mut root = boned(SHOWN, &[&[SHOWN, bone], &[SHOWN; 2]]);
+        if failed {
+            put(&mut root, entity(1) + 0x20, &0x9000u64.to_le_bytes());
+        }
+        root
+    };
+    for (failed, wanted) in [
+        ([false, false, false], "NoFailure"),
+        ([true, true, true], "PooledEntity"),
+        ([true, false, true], "Tearing"),
+        ([false, true, false], "Tearing"),
+    ] {
+        let roots: Vec<_> = failed
+            .into_iter()
+            .zip([SHOWN, FARTHER, SHOWN])
+            .map(|(failed, bone)| frame(bone, failed))
+            .collect();
+        let found = frames_of(&visual, &roots);
+        assert_eq!(classify_scene(&found).code(), wanted, "{failed:?}");
+    }
+}
+
+#[test]
+fn a_known_visibility_does_not_hide_failed_bones() {
+    let mut visual = visual_bones(components(&[0x20], "ptr"), &[(0, 1)], None);
+    visual.roles.push(named("visibility", flag("u8")));
+    let frame = |world, seen: u8, failed: bool| {
+        let mut root = boned(world, &[&[SHOWN; 2]]);
+        put(&mut root, entity(0) + 0x10, &[seen]);
+        if failed {
+            put(&mut root, entity(0) + 0x20, &0x9000u64.to_le_bytes());
+        }
+        root
+    };
+    for flags in [[1, 1], [0, 0], [1, 0]] {
+        for (failed, wanted) in [
+            ([false, false], "NoFailure"),
+            ([true, true], "PooledEntity"),
+            ([true, false], "Tearing"),
+        ] {
+            let found = frames_of(
+                &visual,
+                &[
+                    frame(SHOWN, flags[0], failed[0]),
+                    frame(FARTHER, flags[1], failed[1]),
+                ],
+            );
+            assert_eq!(
+                classify_scene(&found).code(),
+                wanted,
+                "{flags:?} {failed:?}"
+            );
+        }
     }
 }
