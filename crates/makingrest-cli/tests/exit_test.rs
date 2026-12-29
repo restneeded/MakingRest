@@ -198,6 +198,60 @@ fn step_budget_ends_the_run_with_exit_code_3() {
 }
 
 #[test]
+fn a_config_with_retired_backend_keys_still_starts_and_resumes_a_run() {
+    const OLD: &str = include_str!("../../../fixtures/config/retired-backends.toml");
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = state.path().join("config.toml");
+    fs::write(&config, OLD).unwrap();
+    let step = r#"{"tool_calls": [{"name": "read_file", "arguments": {"path": "missing.txt"}}]}"#;
+    let script = work.path().join("loop.json");
+    fs::write(&script, format!("[{step}, {step}, {step}]")).unwrap();
+    let model = format!("fake:{}", script.display());
+    let start = [
+        "run",
+        "--goal",
+        "never ends",
+        "--model",
+        &model,
+        "--max-steps",
+        "1",
+        "--quiet",
+        "--workdir",
+        work.path().to_str().unwrap(),
+    ];
+    let shown = |out: &Output| {
+        format!(
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let started = makingrest(&start, state.path());
+    assert_eq!(started.status.code(), Some(3), "{}", shown(&started));
+
+    let run_id = only_run_id(state.path());
+    let resume = ["resume", "--run", &run_id, "--quiet", "--max-steps", "2"];
+    let resumed = makingrest(&resume, state.path());
+    assert_eq!(resumed.status.code(), Some(3), "{}", shown(&resumed));
+    assert!(
+        String::from_utf8_lossy(&resumed.stdout).contains("2 sessions"),
+        "{}",
+        shown(&resumed)
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), OLD);
+
+    // A key that was never valid still stops both.
+    fs::write(&config, OLD.replace("[re]\n", "[re]\nunknown = 1\n")).unwrap();
+    for args in [&start[..], &resume[..]] {
+        let refused = makingrest(args, state.path());
+        assert_eq!(refused.status.code(), Some(1), "{}", shown(&refused));
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(why.contains("unknown field `unknown`"), "{why}");
+    }
+}
+
+#[test]
 fn openrouter_without_a_key_fails_before_creating_a_run() {
     let work = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();

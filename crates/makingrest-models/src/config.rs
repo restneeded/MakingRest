@@ -45,6 +45,9 @@ pub struct Config {
     /// Game-cheat workbench: mode, guidance, and overlay scope. Additive only.
     #[serde(default)]
     pub workbench: WorkbenchSection,
+    /// Legacy: Cheat Engine settings. Accepted and ignored.
+    #[serde(default)]
+    pub cheat_engine: CheatEngineSection,
     /// Paired LAN agent endpoint and device settings.
     #[serde(default)]
     pub remote: RemoteSection,
@@ -67,6 +70,16 @@ pub struct WorkbenchSection {
     pub overlay_process: Option<String>,
     /// The memory bridge program to run, with its arguments and limits.
     pub bridge: Option<makingrest_wbcore::BridgeConfig>,
+}
+
+/// Legacy: the retired Cheat Engine backend. Every key is accepted and ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheatEngineSection {
+    pub lifecycle: Option<String>,
+    pub driver: Option<String>,
+    pub driver_service: Option<String>,
+    pub visible: Option<bool>,
 }
 
 /// Paired LAN agent settings.
@@ -102,8 +115,8 @@ pub struct DmaSection {
 }
 
 /// Binary analysis settings. Analysis is always on; caps, timeouts, and `log_dirs` stay
-/// active. `enabled`, `install_dir`, `node`, `ida`, `hopper`, `kuna`, and
-/// `server_side_families` are legacy keys kept parseable and ignored.
+/// active. `enabled`, `install_dir`, `node`, `ghidra`, `ida`, `hopper`, `kuna`,
+/// `decompile_timeout_secs`, and `server_side_families` are legacy keys kept parseable and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReSection {
@@ -113,6 +126,8 @@ pub struct ReSection {
     pub install_dir: Option<std::path::PathBuf>,
     /// Legacy: Node.js was only needed for REA. Accepted and ignored.
     pub node: Option<std::path::PathBuf>,
+    /// Legacy: Ghidra override. Accepted and ignored.
+    pub ghidra: Option<std::path::PathBuf>,
     /// Legacy: IDA override. Accepted and ignored.
     pub ida: Option<std::path::PathBuf>,
     /// Legacy: Hopper override. Accepted and ignored.
@@ -124,6 +139,8 @@ pub struct ReSection {
     pub max_output_bytes: Option<usize>,
     /// Longest one xref, index, or IL call may take, in seconds. Default 600.
     pub call_timeout_secs: Option<u64>,
+    /// Legacy: Ghidra decompile limit. Accepted and ignored.
+    pub decompile_timeout_secs: Option<u64>,
     /// Longest importing/analyzing a binary or building a dnSpy project may take, in
     /// seconds. Default 1200.
     pub open_timeout_secs: Option<u64>,
@@ -549,6 +566,60 @@ effort = "xhigh"
         let empty = Config::parse("").unwrap();
         assert_eq!(empty.workbench, super::WorkbenchSection::default());
         assert!(empty.workbench.bridge.is_none());
+    }
+
+    #[test]
+    fn retired_backend_keys_still_parse_and_other_unknown_keys_do_not() {
+        const OLD: &str = include_str!("../../../fixtures/config/retired-backends.toml");
+        let all = Config::parse(OLD).unwrap();
+        assert_eq!(all.default_model.as_deref(), Some("ollama:llama3.2"));
+        assert_eq!(all.run.max_steps, Some(40));
+        assert_eq!(all.workbench.mode.as_deref(), Some("internal"));
+        assert_eq!(all.re.call_timeout_secs, Some(300));
+
+        // The same file with none of the retired keys, then with each one alone.
+        const CHEAT_ENGINE: [&str; 4] = [
+            "lifecycle = \"short-lived\"\n",
+            "driver = \"driver\"\n",
+            "driver_service = \"MakingRestDbk\"\n",
+            "visible = false\n",
+        ];
+        const RE: [&str; 2] = [
+            "ghidra = \"C:/Tools/ghidra_12.2\"\n",
+            "decompile_timeout_secs = 1800\n",
+        ];
+        let mut current = OLD.replace("[cheat_engine]\n", "");
+        for key in CHEAT_ENGINE.iter().chain(&RE) {
+            assert!(current.contains(key), "{key}");
+            current = current.replace(key, "");
+        }
+        let kept = Config::parse(&current).unwrap();
+        let alone = CHEAT_ENGINE
+            .iter()
+            .map(|key| format!("{current}\n[cheat_engine]\n{key}"))
+            .chain([format!("{current}\n[cheat_engine]\n")])
+            .chain(
+                RE.iter()
+                    .map(|key| current.replace("[re]\n", &format!("[re]\n{key}"))),
+            );
+        for text in alone.chain([OLD.to_string()]) {
+            let mut config = Config::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            // Apart from the ignored keys, it reads as the current file does.
+            config.cheat_engine = CheatEngineSection::default();
+            config.re.ghidra = None;
+            config.re.decompile_timeout_secs = None;
+            assert_eq!(config, kept, "{text}");
+        }
+
+        for text in [
+            format!("unknown = 1\n{OLD}"),
+            format!("{OLD}\n[ghidra]\n"),
+            OLD.replace("[re]\n", "[re]\nunknown = 1\n"),
+            OLD.replace("[cheat_engine]\n", "[cheat_engine]\nunknown = 1\n"),
+        ] {
+            let error = Config::parse(&text).unwrap_err().to_string();
+            assert!(error.contains("unknown field"), "{error}");
+        }
     }
 
     #[test]

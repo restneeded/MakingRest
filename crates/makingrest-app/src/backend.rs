@@ -3790,6 +3790,36 @@ mod tests {
         assert!(saved.providers.iter().any(|p| p.name == "openrouter"));
     }
 
+    #[test]
+    fn settings_with_retired_backend_keys_do_not_fall_back_to_the_defaults() {
+        const OLD: &str = include_str!("../../../fixtures/config/retired-backends.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, OLD).unwrap();
+        let read = settings(dir.path());
+        assert_eq!(read.parse_error, None);
+        assert_eq!(read.default_model.as_deref(), Some("ollama:llama3.2"));
+        assert_eq!(read.compact_at, Some(128_000));
+        let defaults = crate::defaults::read(dir.path()).unwrap();
+        assert_eq!(defaults.max_steps, Some(40));
+        assert_eq!(defaults.workbench_mode, "internal");
+
+        // Saving leaves an old file, and one with only current keys, as it was written.
+        let current =
+            "default_model = \"ollama:llama3.2\"\n\n[re]\ncall_timeout_secs = 300 # short\n";
+        for raw in [OLD, current] {
+            let saved = save_settings(dir.path(), raw).unwrap();
+            assert_eq!(saved.parse_error, None);
+            assert_eq!(saved.raw, raw);
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+
+        let unknown = OLD.replace("[re]\n", "[re]\nunknown = 1\n");
+        assert!(save_settings(dir.path(), &unknown).is_err());
+        fs::write(&path, unknown).unwrap();
+        assert!(settings(dir.path()).parse_error.is_some());
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_detached_program_starts_and_writes_its_output() {

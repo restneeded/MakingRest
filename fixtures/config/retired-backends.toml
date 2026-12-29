@@ -1,0 +1,33 @@
+# A complete config from before the Cheat Engine and Ghidra backends were retired.
+default_model = "ollama:llama3.2"
+
+[run]
+max_steps = 40
+max_time = "30m"
+when_stuck = "patient"
+
+[compaction]
+compact_at = 128000
+
+[memory]
+enabled = true
+curate = "rules"
+
+[workbench]
+enabled = true
+mode = "internal"
+
+[cheat_engine]
+lifecycle = "short-lived"
+driver = "driver"
+driver_service = "MakingRestDbk"
+visible = false
+
+[re]
+enabled = true
+ghidra = "C:/Tools/ghidra_12.2"
+max_output_bytes = 8192
+call_timeout_secs = 300
+decompile_timeout_secs = 1800
+open_timeout_secs = 1200
+log_dirs = ["C:/Games/Demo/Logs"]
