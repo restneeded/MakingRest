@@ -111,3 +111,7 @@ For games, see [cheat memory](cheat-memory.md).
 | `--mode` | `external`, `internal`, or `dma` (pair the game PC in Settings, System) |
 | `--game` | A saved game; detected if left out |
 | `--menu-template` | A menu from the Menus page, or a [file you wrote](menu-template.md) |
+| `--runtime-driver` | For External: `process` (default), `ironshield`, or a personal driver registered in Settings, Drivers |
+| `--overlay-provider` | For External: `nvidia`, `steelseries`, or `discord` |
+
+External memory drivers belong to the generated cheat, not MakingRest's analysis provider. A personal driver is a name for one of the fixed runtime adapters; selecting it never silently falls back to Process. Ironshield requires its installed `tvk.sys` driver and a successful live known-byte check. External cheats render through the selected trusted overlay provider, not MakingRest's standalone overlay.
