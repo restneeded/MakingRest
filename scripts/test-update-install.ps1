@@ -211,17 +211,17 @@ function Start-Program([string]$Path) {
 }
 
 $both = 'makingrest-app.exe', 'bin\makingrest.exe', 'bin\makingrest-helper.exe', 'payload\manifest.json',
-    'payload\bin\makingrest-wb.exe', 'payload\tools\cheat-engine\makingrest-ce.exe', 'payload\tools\cheat-engine\lua.dll',
-    'payload\tools\ghidra\support\analyzeHeadless.bat', 'payload\tools\ghidra\Ghidra\Features\FunctionID\data\vs2022_x64.fidbf',
-    'payload\tools\jdk\bin\java.exe', 'payload\templates\dma\cheat.toml'
-$newFiles = @($both + 'payload\tools\ghidra\added.jar' | Sort-Object)
+    'payload\bin\makingrest-wb.exe', 'payload\tools\frida\frida-inject.exe', 'payload\tools\memprocfs\vmm.dll',
+    'payload\tools\dnspyex\bin\dnSpy.Console.dll', 'payload\tools\ue4ss\ue4ss\UE4SS.dll',
+    'payload\tools\zword\zword-mcp.exe', 'payload\tools\die\diec.exe', 'payload\templates\dma\cheat.toml'
+$newFiles = @($both + 'payload\tools\ue4ss\added.dll' | Sort-Object)
 try {
     New-Item -ItemType Directory -Force $work | Out-Null
     $dir = Join-Path $work 'MakingRest'
     [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($pathKey).SetValue('Path', '%USERPROFILE%\mine', 'ExpandString')
     $realPath = [IO.File]::ReadAllText((Join-Path $app 'installer\path.ps1')).Replace("`$KeyName = 'Environment'", "`$KeyName = '$pathKey'")
     if (-not $realPath.Contains($pathKey)) { throw 'path.ps1 has no key to replace' }
-    $old = New-Installer '1.0.0' ($both + 'payload\tools\ghidra\Ghidra\dropped.jar' + 'payload\tools\dropped\tool.exe') $dir
+    $old = New-Installer '1.0.0' ($both + 'payload\tools\ue4ss\ue4ss\dropped.dll' + 'payload\tools\dropped\tool.exe') $dir
     $new = New-Installer '1.1.0' $newFiles $dir
 
     Write-Host '== Nothing is running'
@@ -259,7 +259,8 @@ try {
     Write-Host '== The app and the programs of a run are running'
     Install $old | Out-Null
     $open = Start-Program (Join-Path $dir 'makingrest-app.exe')
-    $programs = 'bin\makingrest.exe', 'payload\bin\makingrest-wb.exe', 'payload\tools\cheat-engine\makingrest-ce.exe', 'payload\tools\jdk\bin\java.exe' |
+    $programs = 'bin\makingrest.exe', 'payload\bin\makingrest-wb.exe', 'payload\tools\frida\frida-inject.exe',
+        'payload\tools\zword\zword-mcp.exe', 'payload\tools\die\diec.exe' |
         ForEach-Object { Start-Program (Join-Path $dir $_) }
     Start-Sleep -Milliseconds 500
     Assert ((Install $new) -eq 0) 'the newer version installs without a question'
@@ -276,15 +277,21 @@ try {
 
     Write-Host '== A file of the payload is open'
     Install $old | Out-Null
-    $program = Start-Program (Join-Path $dir 'payload\tools\cheat-engine\makingrest-ce.exe')
+    # The last one is of the older payload only.
+    $programs = 'payload\bin\makingrest-wb.exe', 'payload\tools\frida\frida-inject.exe', 'payload\tools\zword\zword-mcp.exe',
+        'payload\tools\die\diec.exe', 'payload\tools\dropped\tool.exe' |
+        ForEach-Object { Start-Program (Join-Path $dir $_) }
     # Open so that it can be deleted, but its folder cannot be moved.
-    $open = New-Object IO.FileStream((Join-Path $dir 'payload\tools\ghidra\Ghidra\dropped.jar'), 'Open', 'Read', 'ReadWrite, Delete')
+    $open = New-Object IO.FileStream((Join-Path $dir 'payload\tools\ue4ss\ue4ss\dropped.dll'), 'Open', 'Read', 'ReadWrite, Delete')
     Start-Sleep -Milliseconds 500
     try { Assert ((Install $new) -eq 0) 'the newer version still installs' } finally { $open.Dispose() }
     $extra = @(Get-Files $dir | Where-Object { $_ -like 'payload\*' -and $newFiles -notcontains $_ })
     Assert (-not $extra) "and leaves nothing of the older payload$(if ($extra) { " (left: $($extra -join ', '))" })"
-    Assert (-not $program.HasExited) 'a running program goes on'
-    $program.Kill(); $program.WaitForExit()
+    Assert (-not @($newFiles | Where-Object { -not (Test-Path (Join-Path $dir $_)) })) 'and all of the newer one is there'
+    Assert (-not @($programs | Where-Object { $_.HasExited })) 'the running programs go on'
+    $programs | ForEach-Object { $_.Kill(); $_.WaitForExit() }
+    Install $new | Out-Null
+    Assert (-not @(Get-ChildItem $dir -Directory -Filter 'payload.old-*')) 'the next install deletes what was moved aside'
 
     Write-Host '== A program cannot be replaced'
     Install $old | Out-Null
@@ -297,7 +304,7 @@ try {
     Assert (-not (Compare-Object $before @(Get-Files $dir | Where-Object { $_ -ne 'opened' }))) 'and nothing of it was removed'
 
     Write-Host '== A file of the payload cannot be replaced'
-    $held = [IO.File]::Open((Join-Path $dir 'payload\tools\cheat-engine\lua.dll'), 'Open', 'Read', 'Read')
+    $held = [IO.File]::Open((Join-Path $dir 'payload\tools\memprocfs\vmm.dll'), 'Open', 'Read', 'Read')
     try { Assert ((Install $new) -ne 0) 'the install stops' } finally { $held.Dispose() }
     Assert ($windows -eq 0) 'without a window'
     $lines = @(Get-Log)

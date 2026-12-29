@@ -141,6 +141,33 @@ FunctionEnd
   Pop $R8
 !macroend
 
+; Moves every file under the folder on the stack to $INSTDIR\payload.old-$R9, with a number from
+; $R5 before its name as two folders can have the same one. A file that cannot be moved stays, and
+; writing the new one then stops the install.
+Function MakingRestMoveOut
+  Exch $R7
+  Push $R6
+  Push $R8
+  FindFirst $R8 $R6 "$R7\*.*"
+  ${DoWhile} $R6 != ""
+    ${If} $R6 != "."
+    ${AndIf} $R6 != ".."
+      ${If} ${FileExists} "$R7\$R6\*.*"
+        Push "$R7\$R6"
+        Call MakingRestMoveOut
+      ${Else}
+        IntOp $R5 $R5 + 1
+        Rename "$R7\$R6" "$INSTDIR\payload.old-$R9\$R5-$R6"
+      ${EndIf}
+    ${EndIf}
+    FindNext $R8 $R6
+  ${Loop}
+  FindClose $R8
+  Pop $R8
+  Pop $R6
+  Pop $R7
+FunctionEnd
+
 ; Takes the whole older payload away before the new one is written. An update does not run the
 ; older uninstaller, and a file that only the older payload has would make its tool differ from
 ; the manifest, which MakingRest then refuses to run. All of the payload comes from the
@@ -148,8 +175,9 @@ FunctionEnd
 ;
 ; A folder can be moved while programs in it run, so a run goes on with the older ones. It can
 ; not while another program has one of its files open. Then all that can be is deleted, and the
-; programs a run keeps open are moved out one by one. A virus scanner has a file open for a moment
-; only, and an update cannot ask to try again, so it first waits up to 5 seconds.
+; programs that run, with the libraries they loaded, are moved out one by one. A virus scanner has
+; a file open for a moment only, and an update cannot ask to try again, so it first waits up to 5
+; seconds.
 !macro MAKINGREST_CLEAR_PAYLOAD
   Push $R8
   Push $R9
@@ -173,8 +201,13 @@ FunctionEnd
     !insertmacro MAKINGREST_SAY "A program has a file of the older payload open, so its files are removed one by one"
     RMDir /r "$INSTDIR\payload"
     CreateDirectory "$INSTDIR\payload.old-$R9"
-    Rename "$INSTDIR\payload\bin\makingrest-wb.exe" "$INSTDIR\payload.old-$R9\makingrest-wb.exe"
-    Rename "$INSTDIR\payload\tools\cheat-engine\makingrest-ce.exe" "$INSTDIR\payload.old-$R9\makingrest-ce.exe"
+    Push $R5
+    StrCpy $R5 0
+    Push "$INSTDIR\payload"
+    Call MakingRestMoveOut
+    Pop $R5
+    ; The folders that are empty now.
+    RMDir /r "$INSTDIR\payload"
   clear_payload_moved:
   RMDir /r "$INSTDIR\payload.old-$R9"
   clear_payload_done:
