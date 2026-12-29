@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
-mod bridge_catalog;
 mod catalog;
 mod claude_setup;
 mod commands;

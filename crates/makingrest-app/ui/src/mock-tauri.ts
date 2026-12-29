@@ -1,6 +1,5 @@
 // Development browser preview, enabled by main.ts only with ?mock=1.
 import type { ClaudeSetup, MenuTemplate, UpdateStatus } from "./api";
-import { mockBridges } from "./mock-bridges.ts";
 import { mockMenus } from "./mock-menus.ts";
 import { TITLE_MAX } from "./run-state.ts";
 
@@ -35,7 +34,6 @@ const menu: MenuTemplate = {
   ],
 };
 const menus = mockMenus([menu], settings.default_model);
-const bridges = mockBridges();
 const tokens = {
   totals: { input: 0, output: 0, cached: 0, requests: 0, cost_micros: 0, unpriced: 0 },
   context_tokens: 0, context_limit: null, compact_at: null,
@@ -110,7 +108,6 @@ Object.assign(window, {
     invoke: async (command: string, args?: any) => {
       if (command.startsWith("plugin:event|")) return 1;
       if (menus[command]) return menus[command](args);
-      if (bridges[command]) return bridges[command](args);
       switch (command) {
         case "overview": return { version: "2.1.0", state_dir: "C:\\MakingRest", cli: "makingrest.exe", desktop_dir: "Desktop", platform: "windows" };
         case "list_runs": return [runSummary, spentSummary];

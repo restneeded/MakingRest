@@ -3,7 +3,7 @@
 //! the app start runs the same way. Saving edits the file in place and keeps everything else in it,
 //! comments included. Legacy `[re]` keys are left as they are.
 
-use crate::backend::{config_path, config_write_lock, load_config};
+use crate::backend::{config_path, load_config};
 use makingrest_core::MemoryBudgets;
 use makingrest_models::Effort;
 use makingrest_models::config::{Config, MemorySection};
@@ -385,7 +385,6 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
 }
 
 pub fn save(state_dir: &Path, d: &Defaults) -> Result<Defaults, String> {
-    let _guard = config_write_lock();
     let (path, _) = config_path(state_dir);
     let raw = fs::read_to_string(&path).unwrap_or_default();
     let text = apply(&raw, d)?;
@@ -666,28 +665,6 @@ path = \"mem.db\"",
         let dir = tempfile::tempdir().unwrap();
         let saved = save(dir.path(), &dma).unwrap();
         assert_eq!(saved.workbench_mode, "dma");
-    }
-
-    #[test]
-    fn saving_defaults_keeps_the_bridge_catalog() {
-        let raw = "[workbench.bridge_catalog]\nversion = 1\n\n\
-                   [[workbench.bridge_catalog.entries]]\nid = \"lab\"\nname = \"Lab bridge\"\n\n\
-                   [workbench.bridge_catalog.entries.config]\nexecutable = 'C:\\Tools\\lab.exe'\nargs = [\"--device\", \"a b\"]\n";
-        let before = Config::parse(raw).unwrap().workbench.bridge_catalog;
-        assert!(before.is_some());
-        let dir = tempfile::tempdir().unwrap();
-        let path = config_path(dir.path()).0;
-        fs::write(&path, raw).unwrap();
-        for mode in ["dma", "external"] {
-            let d = Defaults {
-                workbench_mode: mode.into(),
-                ..Default::default()
-            };
-            save(dir.path(), &d).unwrap();
-            let text = fs::read_to_string(&path).unwrap();
-            let after = Config::parse(&text).unwrap().workbench;
-            assert_eq!(after.bridge_catalog, before, "{text}");
-        }
     }
 
     #[test]

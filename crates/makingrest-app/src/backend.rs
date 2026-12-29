@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Task store and goal state, in the state folder. Same name the CLI uses.
@@ -98,13 +98,6 @@ pub fn config_path(state_dir: &Path) -> (PathBuf, bool) {
         return (PathBuf::from(path), true);
     }
     (state_dir.join(CONFIG_FILE_NAME), false)
-}
-
-/// Held while the app reads, changes, and writes the config file, so two saves at once do
-/// not lose one of the changes. It does not cover other programs.
-pub fn config_write_lock() -> MutexGuard<'static, ()> {
-    static WRITING: Mutex<()> = Mutex::new(());
-    WRITING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn load_config(state_dir: &Path) -> Result<Config, String> {
@@ -2265,13 +2258,11 @@ pub fn settings(state_dir: &Path) -> Settings {
 pub fn save_settings(state_dir: &Path, raw: &str) -> Result<Settings, String> {
     Config::parse(raw).map_err(|e| e.to_string())?;
     let (path, _) = config_path(state_dir);
-    let guard = config_write_lock();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
     }
     fs::write(&path, raw).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    drop(guard);
     Ok(settings(state_dir))
 }
 
