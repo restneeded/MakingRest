@@ -163,22 +163,22 @@ kind = "tree"
 path = "tools/memprocfs"
 entry = "tools/memprocfs/MemProcFS.exe"
 source = "bundle"
-url = "https://github.com/ufrisk/MemProcFS/releases/download/v5.19/MemProcFS_files_and_binaries_v5.19.8-win_x64-20261226.zip"
-archive = "MemProcFS_files_and_binaries_v5.19.8-win_x64-20261226.zip"
-sha256 = "e01c165146d4e6f79d83638e06b5090b64255f3b85e938dc158a0b23ff1128f3"
-size = 7351515
+url = "https://github.com/ufrisk/MemProcFS/releases/download/v5.19/MemProcFS_files_and_binaries_v5.19.8-win_x64-20261227.zip"
+archive = "MemProcFS_files_and_binaries_v5.19.8-win_x64-20261227.zip"
+sha256 = "83821f903ee99a7fff83e0613e5ce812bfc9cc4dc6e6863b0a77f963d5ac2445"
+size = 7351607
 strip = 0
 
 [entries.leechcore]
-version = "2.23.5"
+version = "2.23.6"
 kind = "tree"
 path = "tools/leechcore"
 entry = "tools/leechcore/leechcore.dll"
 source = "bundle"
-url = "https://github.com/ufrisk/LeechCore/releases/download/v2.23/LeechCore_files_and_binaries_v2.23.5-win_x64-20261102.zip"
-archive = "LeechCore_files_and_binaries_v2.23.5-win_x64-20261102.zip"
-sha256 = "5c0808671ad292689d827e1adb7a0a0afd8f5c474cf00279bb8d893fba87e402"
-size = 541899
+url = "https://github.com/ufrisk/LeechCore/releases/download/v2.23/LeechCore_files_and_binaries_v2.23.6-win_x64-20261227.zip"
+archive = "LeechCore_files_and_binaries_v2.23.6-win_x64-20261227.zip"
+sha256 = "91d0e98eec97a97fe15767f1d7103721232faa6207c223b0d70f334e4514dd32"
+size = 541991
 strip = 0
 
 [entries.dmalibrary]
