@@ -39,6 +39,8 @@ pub struct BuildSpec {
     /// `external`, `internal`, or `dma`.
     pub mode: String,
     pub arch: String,
+    /// Runtime driver: `process`, or empty for the default. Checked, but not used yet.
+    pub driver: String,
     /// Source files for the EXE (external/dma) or the DLL (internal).
     pub sources: Vec<String>,
     /// Loader sources for internal mode (the loader injects the DLL).
@@ -146,6 +148,17 @@ pub fn build(
             ));
         }
     };
+    match spec.driver.trim().to_ascii_lowercase().as_str() {
+        "" | "process" => {}
+        other => {
+            return Err(TypedFailure::invalid_argument(
+                format!(
+                    "unknown runtime driver `{other}`; this build supports the process runtime driver"
+                ),
+                "set driver = \"process\", or remove the driver line",
+            ));
+        }
+    }
     let toolchain = toolchain::resolve()?;
     let payload_dir = toolchain.payload_dir.clone();
     let template = templates::template_dir(payload_dir.as_deref(), mode);

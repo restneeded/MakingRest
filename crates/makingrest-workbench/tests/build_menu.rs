@@ -268,6 +268,50 @@ fn non_x64_architectures_are_rejected_before_compilation() {
     assert!(failure["fix"].as_str().unwrap().contains("x64 only"));
 }
 
+#[test]
+fn the_process_driver_builds_the_same_as_no_driver() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, false);
+    let plain = std::fs::read_to_string(&spec).unwrap();
+    let out = dir.join("build");
+    let omitted = json(&env.build(&spec, &out));
+    for driver in ["", "process", " Process "] {
+        std::fs::write(&spec, format!("{plain}driver = \"{driver}\"\n")).unwrap();
+        let built = json(&env.build(&spec, &out));
+        assert_eq!(built, omitted, "driver = {driver:?}");
+    }
+}
+
+#[test]
+fn an_unknown_driver_is_rejected_before_the_toolchain_is_resolved() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, false);
+    let plain = std::fs::read_to_string(&spec).unwrap();
+    let empty_root = env.dir.path().join("empty-root");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    // There is no compiler here, so a driver that passes the check fails on the toolchain.
+    let failure = |driver: &str| -> Value {
+        std::fs::write(&spec, format!("{plain}driver = \"{driver}\"\n")).unwrap();
+        let out = env
+            .build_command(&spec, &dir.join("build"))
+            .env("MAKINGREST_ROOT", &empty_root)
+            .env_remove("MAKINGREST_CLANG")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "driver = {driver:?}");
+        let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
+        envelope_check::assert_error(&failure);
+        failure
+    };
+    assert_eq!(failure("process")["code"], "BuildToolMissing");
+
+    let unknown = failure("Kernel");
+    assert_eq!(unknown["code"], "InvalidArgument");
+    let text = unknown.to_string();
+    assert!(text.contains("`kernel`"), "{text}");
+    assert!(text.contains("process runtime driver"), "{text}");
+}
+
 /// A payload root holding empty stand-ins for every file an overlay build compiles.
 fn fake_overlay_payload(env: &Env) -> PathBuf {
     let root = env.dir.path().join("root");
