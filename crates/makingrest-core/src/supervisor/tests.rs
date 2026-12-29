@@ -3244,6 +3244,7 @@ fn provider_guidance_matches_what_each_role_may_run() {
                 ("backend status", true),
                 ("backend probe", true),
                 ("backend select", false),
+                ("backend configure", false),
                 ("backend start", false),
             ] {
                 assert_eq!(system.contains(command), guided, "{mode}: {command}");
@@ -3876,6 +3877,7 @@ fn planner_workbench_commands_are_read_only() {
         "verify number 100",
         // Setting up the memory provider is the executor's work.
         "backend select configured_bridge",
+        "backend configure --executable C:\\bridge\\bridge.exe --arg --device",
         "backend start",
         "\"backend\" 'start'",
         "backend stop",

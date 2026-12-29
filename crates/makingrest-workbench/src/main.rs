@@ -37,7 +37,7 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::mem::MemCmd,
     },
-    /// Show, check, choose, and start the local memory providers.
+    /// Show, check, configure, choose, and start the local memory providers.
     Backend {
         #[command(subcommand)]
         cmd: cmd::backend::BackendCmd,

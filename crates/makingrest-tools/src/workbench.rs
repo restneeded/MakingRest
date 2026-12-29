@@ -264,9 +264,12 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// The `backend` commands: they check, choose, and start the local memory provider. The
-/// supervisor keeps a planner to `status` and `probe`.
-const BACKEND_COMMANDS: &[&str] = &["status", "probe", "select", "start"];
+/// The `backend` commands: they check, configure, choose, and start the local memory
+/// provider. The supervisor keeps a planner to `status` and `probe`.
+const BACKEND_COMMANDS: &[&str] = &["status", "probe", "configure", "select", "start"];
+
+/// What asks the helper itself which `backend` commands there are. Help only prints.
+const HELP_FLAGS: &[&str] = &["--help", "-h", "help"];
 
 /// The command families a profile may run. Only external mode has a local memory provider
 /// to choose, so `backend` goes with the mode, also for profiles stored before it existed.
@@ -423,7 +426,7 @@ impl Tool for WorkbenchTool {
         }
         if family == "backend" {
             let command = tokens.get(1).map_or("", String::as_str);
-            if !BACKEND_COMMANDS.contains(&command) {
+            if !BACKEND_COMMANDS.contains(&command) && !HELP_FLAGS.contains(&command) {
                 return ToolFailure::new(
                     "CommandNotAllowed",
                     format!("`backend {command}` is not a backend command"),
@@ -733,11 +736,16 @@ mod tests {
             "backend probe --provider process",
             "backend select configured_bridge",
             "backend start",
+            "backend configure --executable C:\\bridge\\bridge.exe --arg --device --arg 0",
+            "backend probe configured_bridge",
+            "backend --help",
+            "backend -h",
+            "backend configure --help",
         ];
         let unknown = [
             "backend",
             "backend stop",
-            "backend --help",
+            "backend --version",
             "backend Select process",
             "backend \"status start\"",
         ];

@@ -244,6 +244,17 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; Tauri leaves shortcuts alone in update mode. That also leaves them pointing at an older
+  ; installation when this update runs from another folder. Recreate only shortcuts that exist,
+  ; so Windows Search and the desktop open the copy that was just updated.
+  ${If} $UpdateLog != ""
+    IfFileExists "$SMPROGRAMS\${PRODUCTNAME}\${PRODUCTNAME}.lnk" 0 makingrest_start_menu_shortcut_updated
+    CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    makingrest_start_menu_shortcut_updated:
+    IfFileExists "$DESKTOP\${PRODUCTNAME}.lnk" 0 makingrest_desktop_shortcut_updated
+    CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    makingrest_desktop_shortcut_updated:
+  ${EndIf}
   !insertmacro MAKINGREST_SAY "Adding $INSTDIR\bin to your PATH"
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\installer\path.ps1" -Action Add -Dir "$INSTDIR\bin"'
   Pop $0

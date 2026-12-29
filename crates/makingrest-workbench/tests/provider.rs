@@ -572,6 +572,144 @@ fn starting_the_selected_bridge_makes_it_ready_once_known_bytes_match() {
     assert_eq!(value["last_attempt"], attempt(BRIDGE, "read", "succeeded"));
 }
 
+impl Env {
+    fn configure_args(&self, executable: &str, mode: &str) -> (i32, Value) {
+        let requests = self.requests_path();
+        self.wb(&[
+            "backend",
+            "configure",
+            "--executable",
+            executable,
+            "--arg",
+            "bridge",
+            "--arg",
+            mode,
+            "--arg",
+            requests.to_str().unwrap(),
+        ])
+    }
+
+    /// Saves the fake bridge in `mode` for the run with `backend configure`.
+    #[track_caller]
+    fn configure(&self, mode: &str) -> Value {
+        let (exit, value) = self.configure_args(fake_bridge().to_str().unwrap(), mode);
+        assert_eq!(exit, 0, "{value}");
+        assert_only_envelopes(&value);
+        value
+    }
+}
+
+#[test]
+fn a_configured_bridge_is_selected_and_started_without_the_environment() {
+    let env = Env::new();
+    std::fs::write(env.requests_path(), "").unwrap();
+    let (exit, value) = env.configure_args(fake_bridge().to_str().unwrap(), "image");
+    assert_eq!((exit, &value["code"]), (1, &json!("SessionMissing")));
+
+    env.init_session();
+    env.use_image(7);
+    assert_eq!(env.status()["providers"][1]["status"], "not_configured");
+    let value = env.configure("image");
+    assert_eq!(value["provider"], BRIDGE);
+    assert_eq!(value["status"], "unprobed");
+    assert_eq!(value["selected"], Value::Null);
+    assert_eq!(
+        value["next"],
+        "makingrest-wb backend select configured_bridge"
+    );
+    // The arguments are counted, never shown.
+    assert_eq!(value["args"], 3);
+    assert!(!value.to_string().contains("requests"), "{value}");
+    assert!(Path::new(value["path"].as_str().unwrap()).is_file());
+    // Configuring starts nothing and selects nothing.
+    assert_eq!(env.requests(), "");
+    assert_eq!(env.status()["selected"], Value::Null);
+    assert_eq!(env.status()["providers"][1]["status"], "unprobed");
+
+    env.select(BRIDGE);
+    let value = env.start();
+    assert_eq!(value["provider"], BRIDGE);
+    assert_eq!(value["ready"], true);
+    assert_eq!(value["status"], "validated");
+    assert!(!env.requests().is_empty());
+}
+
+#[test]
+fn the_configured_bridge_takes_the_place_of_the_one_the_run_was_given() {
+    // A bridge the run was given that refuses, and one with settings that are not valid.
+    let mut env = Env::with_bridge("refuse");
+    env.init_session();
+    env.use_image(7);
+    env.select(BRIDGE);
+    env.start_fails("BridgeFailed");
+    let path = PathBuf::from(env.configure("image")["path"].as_str().unwrap());
+    assert_eq!(env.start()["ready"], true);
+    env.bridge = Some("{".into());
+    assert_eq!(env.start()["ready"], true);
+    assert_eq!(env.status()["providers"][1]["status"], "validated");
+
+    // Settings saved for the run that cannot be read are reported, and the ones the run
+    // was given are not used in their place.
+    env.bridge = Some(json!({"executable": fake_bridge()}).to_string());
+    std::fs::write(&path, "{").unwrap();
+    let bridge = env.status()["providers"][1].clone();
+    assert_eq!(bridge["status"], "failed");
+    assert_eq!(bridge["failure"]["code"], "BridgeConfigInvalid");
+    assert!(
+        bridge["failure"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("backend configure"),
+        "{bridge}"
+    );
+    assert_eq!(
+        env.start_fails("BridgeConfigInvalid"),
+        json!([attempt(BRIDGE, "configure", "failed")])
+    );
+}
+
+#[test]
+fn configure_refuses_bridge_settings_that_are_not_valid() {
+    let env = Env::new();
+    env.init_session();
+    let batch = env.dir.path().join("bridge.cmd");
+    for executable in ["bridge.exe", batch.to_str().unwrap()] {
+        let (exit, value) = env.configure_args(executable, "image");
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], "BridgeConfigInvalid", "{value}");
+    }
+    assert!(!env.dir.path().join("bridge.json").exists());
+    assert_eq!(env.status()["providers"][1]["status"], "not_configured");
+}
+
+#[test]
+fn a_probe_takes_the_provider_by_name_or_option() {
+    let env = Env::with_bridge("image");
+    env.init_session();
+    env.use_image(7);
+    for args in [
+        &["backend", "probe", BRIDGE][..],
+        &["backend", "probe", "bridge"],
+        &["backend", "probe", "--provider", BRIDGE],
+    ] {
+        let (exit, value) = env.wb(args);
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        assert_eq!(value["provider"], BRIDGE, "{args:?}");
+        assert_eq!(value["status"], "validated", "{args:?}");
+    }
+    let (exit, value) = env.wb(&["backend", "probe", "process"]);
+    assert_eq!(
+        (exit, &value["provider"]),
+        (0, &json!("process")),
+        "{value}"
+    );
+    let (exit, value) = env.wb(&["backend", "probe", "process", "--provider", BRIDGE]);
+    assert_eq!(exit, 2, "{value}");
+    assert_error(&value);
+    assert_eq!(env.status()["selected"], Value::Null);
+}
+
 #[test]
 fn starting_without_a_selection_uses_the_process_and_selects_nothing() {
     let env = Env::with_bridge("image");

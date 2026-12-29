@@ -22,6 +22,19 @@ fn write(binary: &str, kind: &str, key: &str, value: serde_json::Value) -> FactW
 }
 
 #[test]
+fn one_tool_repeating_the_same_fact_keeps_one_revision_and_source() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "a".repeat(64);
+    let mut write = write(&binary, "field", "Player::health", json!({"offset": 16}));
+    write.source.tool = "il2cppdumper".into();
+    let first = db.record_fact(&write).unwrap();
+    let second = db.record_fact(&write).unwrap();
+    assert_eq!(second.revision, 1);
+    assert_eq!(second.sources.len(), 1);
+    assert_eq!(db.explain(first.id).unwrap().revisions.len(), 1);
+}
+
+#[test]
 fn two_tools_writing_the_same_fact_keep_two_revisions_and_sources() {
     let mut db = BinaryDb::open_in_memory().unwrap();
     let binary = "a".repeat(64);

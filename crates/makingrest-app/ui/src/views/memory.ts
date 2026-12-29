@@ -331,7 +331,8 @@ export function memoryView(app: App): HTMLElement {
         clear(factResults,
           h("div.fact-list", groups.map((group, i) => group.length ? h("div.fact-group",
             h("div.fact-group-title", `${FACT_GROUPS[i][0]} `, h("span.count", String(group.length))),
-            group.map(factRow)) : null)));
+            group.length > 200 ? h("div.hint", `Showing the first 200 of ${group.length}. Search to narrow this group.`) : null,
+            group.slice(0, 200).map(factRow)) : null)));
       }
       function factRow(f: TargetFact): HTMLElement {
         return h(`div.fact-row${f.outranked ? ".outranked" : ""}${f.stale ? ".stale" : ""}`,

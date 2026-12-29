@@ -1,4 +1,4 @@
-//! `makingrest-wb backend status|probe|select|start`
+//! `makingrest-wb backend status|probe|configure|select|start`
 
 use crate::common;
 use crate::envelope::ErrorEnvelope;
@@ -10,7 +10,7 @@ use makingrest_wbcore::{
     WorkbenchSession,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The PE signature and COFF header. They hold the link timestamp, and loading an image
@@ -30,8 +30,23 @@ pub enum BackendCmd {
     /// provider opened but there were no known bytes to compare. DMA has its own `dma probe`.
     Probe {
         /// The provider to check. Defaults to the selected one, or process.
+        #[arg(value_enum, value_name = "PROVIDER", conflicts_with = "provider")]
+        named: Option<ProviderArg>,
+        /// The provider to check, given as an option instead.
         #[arg(long, value_enum)]
         provider: Option<ProviderArg>,
+    },
+    /// Save how to run the bridge for this run, in place of any the run was given.
+    ///
+    /// Checks the settings without starting the bridge. Arguments are passed to it as
+    /// written, never through a shell. Run `backend select configured_bridge` next.
+    Configure {
+        /// The absolute path to the bridge program.
+        #[arg(long)]
+        executable: PathBuf,
+        /// One argument for the bridge; repeat for more.
+        #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Choose the local memory provider for the session's process.
     ///
@@ -69,7 +84,8 @@ impl From<ProviderArg> for ProviderId {
 pub fn run(cmd: BackendCmd) -> WbResult<ExitCode> {
     match cmd {
         BackendCmd::Status => status(),
-        BackendCmd::Probe { provider } => probe(provider.map(Into::into)),
+        BackendCmd::Probe { named, provider } => probe(named.or(provider).map(Into::into)),
+        BackendCmd::Configure { executable, args } => configure(executable, args),
         BackendCmd::Select { provider } => select(provider.into()),
         BackendCmd::Start => start(),
     }
@@ -141,6 +157,31 @@ fn probe(provider: Option<ProviderId>) -> WbResult<ExitCode> {
     let provider = provider.or(session.selected_provider()).unwrap_or_default();
     let checked = check_and_record(&session, provider)?;
     common::print_json(&checked_report(&session, provider, checked))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn configure(executable: PathBuf, args: Vec<String>) -> WbResult<ExitCode> {
+    let session = common::require_session()?;
+    // Left out, the limits take the defaults any settings without them get.
+    let config: BridgeConfig =
+        serde_json::from_value(json!({"executable": executable, "args": args})).map_err(|e| {
+            TypedFailure::new(
+                "BridgeConfigInvalid",
+                format!("the bridge settings are not valid: {e}"),
+                "give the full path to the bridge program",
+            )
+        })?;
+    config.validate()?;
+    let path = common::save_bridge(&config)?;
+    let mut report = provider_report(&session, ProviderId::ConfiguredBridge);
+    report["ok"] = json!(true);
+    report["path"] = json!(path);
+    report["executable"] = json!(config.executable);
+    // Only the count: arguments may hold secrets.
+    report["args"] = json!(config.args.len());
+    report["selected"] = json!(session.selected_provider());
+    report["next"] = json!("makingrest-wb backend select configured_bridge");
+    common::print_json(&report)?;
     Ok(ExitCode::SUCCESS)
 }
 

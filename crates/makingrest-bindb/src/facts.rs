@@ -296,13 +296,6 @@ fn insert_fact(tx: &Transaction<'_>, write: &FactWrite) -> Result<i64, TypedFail
             |r| r.get(0),
         )
         .map_err(db_err("find fact"))?;
-    let next_revision: u32 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(revision), 0) + 1 FROM fact_revisions WHERE fact_id = ?1",
-            [fact_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .map_err(db_err("next revision"))? as u32;
     let value_json = serde_json::to_string(&write.value).map_err(|e| {
         TypedFailure::new(
             "DbValueInvalid",
@@ -322,6 +315,42 @@ fn insert_fact(tx: &Transaction<'_>, write: &FactWrite) -> Result<i64, TypedFail
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "runtime_read".into());
+    // Repeating the same import is an observation of the same value, not a new revision.
+    // Different tools still keep independent revisions and sources.
+    let unchanged = write.source.tool == "il2cppdumper"
+        && tx
+            .query_row(
+                "SELECT EXISTS(
+               SELECT 1 FROM fact_revisions r
+               JOIN fact_sources s ON s.fact_id = r.fact_id AND s.revision = r.revision
+               WHERE r.fact_id = ?1
+                 AND r.revision = (SELECT MAX(revision) FROM fact_revisions WHERE fact_id = ?1)
+                 AND r.value_json = ?2 AND r.status = ?3 AND r.confidence = ?4
+                 AND r.carried_from IS ?5 AND r.stale = 0
+                 AND s.tool = ?6 AND s.version = ?7 AND s.provenance = ?8)",
+                params![
+                    fact_id,
+                    value_json,
+                    status,
+                    confidence,
+                    write.carried_from,
+                    write.source.tool,
+                    write.source.version,
+                    provenance
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_err("check unchanged fact"))?;
+    if unchanged {
+        return Ok(fact_id);
+    }
+    let next_revision: u32 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(revision), 0) + 1 FROM fact_revisions WHERE fact_id = ?1",
+            [fact_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(db_err("next revision"))? as u32;
     tx.execute(
         "INSERT INTO fact_revisions(fact_id, revision, value_json, status, confidence, created_at, carried_from)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

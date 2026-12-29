@@ -148,9 +148,86 @@ static SAFE_CALL: LazyLock<Regex> = LazyLock::new(|| {
         r"|^\[(?:system\.)?text\.encoding\]::\w+\.get\w+",
         r"|^\[(?:system\.)?diagnostics\.fileversioninfo\]::getversioninfo",
         r"|^[^:]*\.(?:kill|waitforexit|closemainwindow|refresh|gettype|tostring|trim\w*|split",
-        r"|contains|startswith|endswith|tolower|toupper|substring|indexof|padleft|padright))$",
+        r"|contains|startswith|endswith|tolower|toupper|substring|indexof|padleft|padright",
+        // A stream can only be written when a call that is not here opened it so.
+        r"|read|close|dispose))$",
     ))
 });
+/// `[IO.FileStream]::new`, which opens a file as its arguments say.
+static FILE_STREAM: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)^\[(?:system\.)?io\.filestream\]::new$"));
+
+/// A .NET method a command calls, with the text of its arguments.
+struct Call {
+    name: String,
+    args: String,
+}
+
+impl Call {
+    /// Whether it changes no files.
+    fn is_safe(&self) -> bool {
+        SAFE_CALL.is_match(&self.name) || self.only_opens_to_read()
+    }
+
+    /// `[IO.FileStream]::new(path, Open, Read, ReadWrite)`, or with `Read` sharing: it opens
+    /// a file that exists and only reads it. Any other mode or access may create or write.
+    fn only_opens_to_read(&self) -> bool {
+        if !FILE_STREAM.is_match(&self.name) {
+            return false;
+        }
+        let args = split_args(&self.args);
+        let [path, mode, access, share] = args.as_slice() else {
+            return false;
+        };
+        !path.is_empty()
+            && is_enum(mode, "filemode", &["open"])
+            && is_enum(access, "fileaccess", &["read"])
+            && is_enum(share, "fileshare", &["read", "readwrite"])
+    }
+}
+
+/// Whether `text` is one of `values` of the `System.IO` enum `kind`, written as
+/// `[IO.FileMode]::Open` or as the name in quotes.
+fn is_enum(text: &str, kind: &str, values: &[&str]) -> bool {
+    let text = text.to_ascii_lowercase();
+    let value = ["[io.", "[system.io."]
+        .iter()
+        .find_map(|lead| {
+            text.strip_prefix(lead)?
+                .strip_prefix(kind)?
+                .strip_prefix("]::")
+        })
+        .or_else(|| {
+            ['\'', '"']
+                .iter()
+                .find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q))
+        });
+    value.is_some_and(|value| values.contains(&value))
+}
+
+/// Splits the arguments of a call at the commas outside quotes and brackets.
+fn split_args(text: &str) -> Vec<String> {
+    let mut args = vec![String::new()];
+    let (mut quote, mut depth) = (None, 0usize);
+    for c in text.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                args.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(arg) = args.last_mut() {
+            arg.push(c);
+        }
+    }
+    args.into_iter().map(|arg| arg.trim().to_string()).collect()
+}
 
 pub(crate) struct GameGuard {
     folders: StateGuard,
@@ -327,7 +404,7 @@ struct Lexer {
     at: usize,
     parts: Vec<Part>,
     /// The .NET methods it calls.
-    calls: Vec<String>,
+    calls: Vec<Call>,
     /// It could not be read to the end.
     unclear: bool,
 }
@@ -470,12 +547,20 @@ impl Lexer {
                 }
                 '<' => now.end_word(),
                 '(' => {
-                    if let Some((word, _)) = &now.word
-                        && (word.contains("::") || word.contains('.'))
-                    {
-                        self.calls.push(word.clone());
-                    }
+                    let name = now
+                        .word
+                        .as_ref()
+                        .map(|(word, _)| word)
+                        .filter(|word| word.contains("::") || word.contains('.'))
+                        .cloned();
+                    let start = self.at;
                     self.run(Some(')'));
+                    if let Some(name) = name {
+                        // Without its `)` the command is unclear, and no call is safe then.
+                        let end = self.at.saturating_sub(1).max(start);
+                        let args = self.chars[start..end].iter().collect();
+                        self.calls.push(Call { name, args });
+                    }
                     now.text().push_str("$()");
                 }
                 '{' if now
@@ -571,7 +656,7 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn command(&mut self, command: &str) {
         let read = Lexer::read(command);
-        self.doubt |= read.unclear || read.calls.iter().any(|call| !SAFE_CALL.is_match(call));
+        self.doubt |= read.unclear || read.calls.iter().any(|call| !call.is_safe());
         for part in read.parts {
             self.part(part);
         }

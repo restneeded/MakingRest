@@ -493,6 +493,79 @@ fn powershell_commands_are_told_apart() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn game_files_open_to_read_only_through_dotnet() {
+    let place = Place::new();
+    let ctx = place.ctx();
+    let dll = place.at("bin/x64/client.dll");
+    let stream = |mode: &str, access: &str, share: &str| {
+        format!("[IO.FileStream]::new('{dll}', {mode}, {access}, {share})")
+    };
+    for command in [
+        stream(
+            "[IO.FileMode]::Open",
+            "[IO.FileAccess]::Read",
+            "[IO.FileShare]::ReadWrite",
+        ),
+        stream(
+            "[System.IO.FileMode]::Open",
+            "[System.IO.FileAccess]::Read",
+            "[System.IO.FileShare]::Read",
+        ),
+        format!(
+            "$fs = [IO.FileStream]::new('{dll}', 'Open', 'Read', 'ReadWrite'); $b = New-Object byte[] 64; $null = $fs.Read($b, 0, 64); $fs.Close()"
+        ),
+        format!(
+            "$v = (Get-Item '{dll}').VersionInfo; $s = [IO.File]::OpenRead('{dll}'); $s.Length; $s.Dispose(); $v.FileVersion"
+        ),
+        format!("(Get-Item '{dll}').VersionInfo.FileVersion"),
+    ] {
+        yes(&ctx, &command);
+    }
+    for command in [
+        // Any mode but Open may create or empty the file, and any access but Read writes.
+        stream(
+            "[IO.FileMode]::Create",
+            "[IO.FileAccess]::Read",
+            "[IO.FileShare]::ReadWrite",
+        ),
+        stream(
+            "[IO.FileMode]::OpenOrCreate",
+            "[IO.FileAccess]::Read",
+            "[IO.FileShare]::ReadWrite",
+        ),
+        stream("'Truncate'", "'Read'", "'ReadWrite'"),
+        stream(
+            "[IO.FileMode]::Open",
+            "[IO.FileAccess]::Write",
+            "[IO.FileShare]::ReadWrite",
+        ),
+        stream(
+            "[IO.FileMode]::Open",
+            "[IO.FileAccess]::ReadWrite",
+            "[IO.FileShare]::ReadWrite",
+        ),
+        stream("[IO.FileMode]::Open", "[IO.FileAccess]::Read", "$share"),
+        stream(
+            "[IO.FileMode]::Open",
+            "$access",
+            "[IO.FileShare]::ReadWrite",
+        ),
+        // The access defaults to ReadWrite when it is left out.
+        format!("[IO.FileStream]::new('{dll}', [IO.FileMode]::Open)"),
+        format!("[IO.FileStream]::new('{dll}', 'Open', 'Read', 'ReadWrite', 4096, $true)"),
+        format!("New-Object IO.FileStream('{dll}', 'Create')"),
+        format!("[IO.File]::Open('{dll}', 'Open', 'Read', 'ReadWrite')"),
+        format!("[IO.File]::OpenWrite('{dll}')"),
+        format!("$s = [IO.File]::OpenRead('{dll}'); $s.Write($b, 0, 1)"),
+        format!("$s = [IO.File]::OpenRead('{dll}'); $s.SetLength(0)"),
+        format!("(Get-Item '{dll}').VersionInfo; [IO.File]::WriteAllBytes('{dll}', $b)"),
+    ] {
+        no(&ctx, &command);
+    }
+}
+
 #[test]
 fn a_game_in_the_working_folder_and_a_project_in_the_game() {
     // The game kept inside the working folder.

@@ -692,7 +692,7 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
 
 /// How an external run finds and sets up its local memory provider. Planners and executors
 /// read the same text, so it says which commands are whose.
-const PROVIDER_WORKFLOW: &str = "- Memory providers: `backend status` shows saved state and `backend probe` tests a read; a planner runs only these and delegates `backend select` (saves a choice, proves nothing) and `backend start` (opens and tests it) to an executor. A failed provider is reported, never silently replaced. `configured_bridge` exists only if the user configured it; never assume a driver. Use a configured provider that works before suggesting DMA, whatever the anti-cheat. If none works, say so and continue static work.\n";
+const PROVIDER_WORKFLOW: &str = "- Memory providers: `backend status` shows saved state and `backend probe` tests a read; a planner runs only these and delegates `backend select` (saves a choice, proves nothing), `backend configure --executable <path> [--arg <arg>]...` (saves the bridge command for this run, in place of the configured one) and `backend start` (opens and tests it) to an executor. A failed provider is reported, never silently replaced. `configured_bridge` exists only if the user configured it or named the bridge program to configure; never assume a driver. Use a configured provider that works before suggesting DMA, whatever the anti-cheat. If none works, say so and continue static work.\n";
 
 /// The helper families to name in guidance. The workbench tool adds `backend` in external
 /// mode, also for profiles stored before it existed, so the guidance does too.
@@ -910,6 +910,7 @@ mod tests {
         for part in [
             "a planner runs only these and delegates `backend select`",
             "`backend start` (opens and tests it) to an executor",
+            "`backend configure --executable <path> [--arg <arg>]...` (saves the bridge command for this run",
             "never silently replaced",
             "`configured_bridge` exists only if the user configured it",
             "never assume a driver",

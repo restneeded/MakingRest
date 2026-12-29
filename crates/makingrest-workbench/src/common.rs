@@ -31,6 +31,11 @@ pub fn session_path() -> PathBuf {
     workbench_dir().join("session.json")
 }
 
+/// The bridge settings `backend configure` saved for this run.
+pub fn bridge_path() -> PathBuf {
+    workbench_dir().join("bridge.json")
+}
+
 pub fn snapshot_path(tag: &str) -> WbResult<PathBuf> {
     if !makingrest_wbcore::menu::valid_slug(tag) {
         return Err(TypedFailure::invalid_argument(
@@ -83,10 +88,13 @@ pub fn root_kind(text: &str) -> WbResult<&'static str> {
     match text.trim().to_ascii_lowercase().as_str() {
         "auto" | "" => Ok("auto"),
         "process" | "handle" => Ok("process"),
+        // Every local root reads through the provider selected for the target, so the bridge
+        // is used once `backend select configured_bridge` chose it, and never in its place.
+        "configured_bridge" | "bridge" => Ok("auto"),
         "dma" => Ok("dma"),
         other => Err(TypedFailure::invalid_argument(
             format!("unknown read root `{other}`"),
-            "use --root auto, process, or dma",
+            "use --root auto, process, configured_bridge, or dma",
         )),
     }
 }
@@ -181,26 +189,81 @@ fn selected_provider(pid: u32) -> WbResult<(ProviderId, Option<u64>)> {
     Ok((selected, now))
 }
 
-/// The run's bridge settings, which the harness passes in the environment.
+/// The run's bridge settings: those `backend configure` saved for this run, or else those
+/// the harness passes in the environment.
 pub fn configured_bridge() -> WbResult<Option<BridgeConfig>> {
+    let path = bridge_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            return serde_json::from_str(&text).map(Some).map_err(|e| {
+                bridge_invalid(
+                    format!(
+                        "the bridge settings in {} are not valid: {e}",
+                        path.display()
+                    ),
+                    "run `makingrest-wb backend configure --executable <path>` again",
+                )
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(bridge_invalid(
+                format!(
+                    "could not read the bridge settings in {}: {e}",
+                    path.display()
+                ),
+                "check that the workbench folder is readable, or run `makingrest-wb backend configure` again",
+            ));
+        }
+    }
     let Some(text) = std::env::var_os(BRIDGE_ENV).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
     serde_json::from_str(&text.to_string_lossy())
         .map(Some)
         .map_err(|e| {
-            let error = TypedFailure::new(
-                "BridgeConfigInvalid",
+            bridge_invalid(
                 format!("the bridge settings in {BRIDGE_ENV} are not valid: {e}"),
-                "correct [workbench.bridge] in the config and start the run again",
-            );
-            let attempt = ProviderAttempt::new(
-                ProviderId::ConfiguredBridge,
-                AttemptStage::Configure,
-                Some(error.clone()),
-            );
-            error.with_attempts(vec![attempt])
+                "correct [workbench.bridge] in the config and start the run again, or run `makingrest-wb backend configure --executable <path>`",
+            )
         })
+}
+
+fn bridge_invalid(message: String, fix: &str) -> TypedFailure {
+    let error = TypedFailure::new("BridgeConfigInvalid", message, fix);
+    let attempt = ProviderAttempt::new(
+        ProviderId::ConfiguredBridge,
+        AttemptStage::Configure,
+        Some(error.clone()),
+    );
+    error.with_attempts(vec![attempt])
+}
+
+/// Saves bridge settings for this run, through a temporary file so a reader never sees half
+/// of them. They take the place of any the harness passed in the environment.
+pub fn save_bridge(config: &BridgeConfig) -> WbResult<PathBuf> {
+    let path = bridge_path();
+    let failed = |message: String| {
+        TypedFailure::new(
+            "BridgeConfigWriteFailed",
+            message,
+            "check that the workbench folder is writable",
+        )
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| failed(format!("could not create {}: {e}", parent.display())))?;
+    }
+    let text = serde_json::to_string_pretty(config)
+        .map_err(|e| failed(format!("could not encode the bridge settings: {e}")))?;
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text + "\n")
+        .map_err(|e| failed(format!("could not write {}: {e}", tmp.display())))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed(format!("could not replace {}: {e}", path.display())));
+    }
+    Ok(path)
 }
 
 pub fn source(command: &str) -> Source {
@@ -261,12 +324,59 @@ pub fn binary_arg(
                 relocate_signatures(path, &id);
                 return Ok(Some(id));
             }
+            if is_id_prefix(t) {
+                let mut known: Vec<String> = session
+                    .and_then(|s| s.binary.as_ref().map(|b| b.sha256.to_ascii_lowercase()))
+                    .into_iter()
+                    .collect();
+                known.extend(
+                    open_db()?
+                        .binaries()?
+                        .into_iter()
+                        .map(|b| b.binary_id.to_ascii_lowercase()),
+                );
+                if let Some(id) = match_id_prefix(t, known)? {
+                    return Ok(Some(id));
+                }
+            }
             Err(TypedFailure::invalid_argument(
-                format!("`{t}` is neither a 64-char SHA-256 nor an existing file"),
-                "pass the binary path or its full SHA-256 hash",
+                format!(
+                    "`{t}` is neither a 64-char SHA-256, a prefix of a known binary ID, nor an existing file"
+                ),
+                "pass the binary path, its full SHA-256 hash, or a unique prefix of the session's or a DB binary's ID",
             ))
         }
         None => Ok(session.and_then(|s| s.binary.as_ref().map(|b| b.sha256.clone()))),
+    }
+}
+
+/// The fewest hex digits taken as a binary ID prefix, so that a short word is never one.
+const MIN_ID_PREFIX: usize = 6;
+
+fn is_id_prefix(text: &str) -> bool {
+    (MIN_ID_PREFIX..64).contains(&text.len()) && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The one known binary ID that starts with `prefix`, `None` when none does, and an error
+/// when several do.
+fn match_id_prefix(prefix: &str, known: Vec<String>) -> WbResult<Option<String>> {
+    let prefix = prefix.to_ascii_lowercase();
+    let mut matches: Vec<String> = known
+        .into_iter()
+        .filter(|id| id.starts_with(&prefix))
+        .collect();
+    matches.sort();
+    matches.dedup();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        n => Err(TypedFailure::invalid_argument(
+            format!(
+                "the binary ID prefix `{prefix}` matches {n} binaries: {}",
+                matches.join(", ")
+            ),
+            "pass more of the binary ID, the full SHA-256, or the binary path",
+        )),
     }
 }
 
@@ -503,5 +613,56 @@ mod tests {
             assert!(snapshot_path(tag).is_err(), "accepted {tag}");
         }
         assert!(snapshot_path("before-2_ok").is_ok());
+    }
+
+    #[test]
+    fn a_bridge_root_reads_through_the_selected_provider() {
+        for root in [
+            "configured_bridge",
+            "bridge",
+            "Configured_Bridge",
+            "auto",
+            "",
+        ] {
+            assert_eq!(root_kind(root).unwrap(), "auto", "{root}");
+        }
+        assert_eq!(root_kind("process").unwrap(), "process");
+        assert_eq!(root_kind("dma").unwrap(), "dma");
+        let error = root_kind("kernel").unwrap_err();
+        assert!(error.fix.contains("configured_bridge"), "{}", error.fix);
+    }
+
+    #[test]
+    fn binary_id_prefixes_resolve_only_when_unique() {
+        let a = format!("abcdef01{}", "0".repeat(56));
+        let b = format!("abcdef02{}", "0".repeat(56));
+        let known = || vec![a.clone(), b.clone(), a.clone()];
+        assert_eq!(
+            match_id_prefix("ABCDEF01", known()).unwrap(),
+            Some(a.clone())
+        );
+        assert_eq!(
+            match_id_prefix("abcdef02", known()).unwrap(),
+            Some(b.clone())
+        );
+        assert_eq!(match_id_prefix("123456", known()).unwrap(), None);
+        let ambiguous = match_id_prefix("abcdef", known()).unwrap_err();
+        assert_eq!(ambiguous.code, "InvalidArgument");
+        assert!(
+            ambiguous.message.contains("matches 2 binaries"),
+            "{}",
+            ambiguous.message
+        );
+        // The session binary and the same row in the DB are one binary.
+        assert_eq!(
+            match_id_prefix("abcdef", vec![a.clone(), a.clone()]).unwrap(),
+            Some(a)
+        );
+
+        assert!(is_id_prefix("abcdef"));
+        assert!(is_id_prefix(&b[..63]));
+        for text in ["abcde", "abcdefg", "client.dll", &b] {
+            assert!(!is_id_prefix(text), "{text}");
+        }
     }
 }

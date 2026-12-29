@@ -636,7 +636,7 @@ pub(super) fn planner_tool_kept(name: &str) -> bool {
 }
 
 /// The workbench commands a planner may run itself. Everything that initializes a session,
-/// selects or starts a memory provider, writes memory, creates a snapshot/signature, builds, or launches is delegated. The
+/// configures, selects, or starts a memory provider, writes memory, creates a snapshot/signature, builds, or launches is delegated. The
 /// command is split as the tool splits it, so quoting cannot hide what will run.
 pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
     let Ok(words) = makingrest_tools::workbench::split_command(str_arg(args, "command")) else {

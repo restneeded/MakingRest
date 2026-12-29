@@ -6,6 +6,7 @@ use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
 use makingrest_dump::il2cpp::Types;
 use makingrest_dump::il2cpp::refs::RefQuery;
 use makingrest_dump::{Applied, EngineModel};
+use makingrest_wbcore::provider::ProviderId;
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
 use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
@@ -505,6 +506,108 @@ fn run_target(
             "check the workbench folder is writable",
         )
     })?;
+    // A protected target's local files are still available even when Zircon sees no modules
+    // through the selected bridge. Use the bundled offline IL2CPP dumper in that configuration;
+    // never fall back to opening the protected process directly.
+    if engine == EngineFamily::UnityIl2Cpp
+        && session
+            .as_ref()
+            .and_then(WorkbenchSession::selected_provider)
+            == Some(ProviderId::ConfiguredBridge)
+    {
+        let image = PathBuf::from(makingrest_access::roots::process::process_image_path(pid)?);
+        let root = image.parent().ok_or_else(|| {
+            TypedFailure::new(
+                "DumpUnavailable",
+                format!("{} has no game folder", image.display()),
+                "pass a running Unity game process",
+            )
+        })?;
+        let assembly = root.join("GameAssembly.dll");
+        let data = image
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .map(|name| format!("{name}_Data"))
+            .unwrap_or_default();
+        let metadata = root
+            .join(data)
+            .join("il2cpp_data")
+            .join("Metadata")
+            .join("global-metadata.dat");
+        if !assembly.is_file() || !metadata.is_file() {
+            return Err(TypedFailure::new(
+                "DumpUnavailable",
+                format!(
+                    "Unity IL2CPP files are missing: {} and {}",
+                    assembly.display(),
+                    metadata.display()
+                ),
+                "keep GameAssembly.dll and global-metadata.dat in the Unity game folder",
+            ));
+        }
+        let dumper = payload
+            .resolve("il2cppdumper")
+            .map_err(common::payload_error)?;
+        let out_dir = dump_dir.join(format!("il2cpp-{pid}"));
+        std::fs::create_dir_all(&out_dir).map_err(|e| {
+            TypedFailure::new(
+                "DumpWriteFailed",
+                format!("could not create {}: {e}", out_dir.display()),
+                "check the workbench folder is writable",
+            )
+        })?;
+        let out = out_dir.join("dump.cs");
+        let _ = std::fs::remove_file(&out);
+        let output = std::process::Command::new(&dumper.path)
+            .arg(&assembly)
+            .arg(&metadata)
+            .arg(&out_dir)
+            .output()
+            .map_err(|e| {
+                TypedFailure::new(
+                    "DumpToolFailed",
+                    format!("could not run {}: {e}", dumper.path.display()),
+                    "run `makingrest-wb payload verify il2cppdumper`; the engine dumper must be staged",
+                )
+            })?;
+        if !output.status.success() || !out.is_file() {
+            let log = out_dir.join("il2cppdumper.log");
+            let _ = std::fs::write(
+                &log,
+                format!(
+                    "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            );
+            return Err(TypedFailure::new(
+                "DumpToolFailed",
+                format!(
+                    "offline IL2CPP dump exited with {:?}; log: {}",
+                    output.status.code(),
+                    log.display()
+                ),
+                "the IL2CPP metadata may be encrypted; use `dump import` with a dump made inside the produced cheat",
+            ));
+        }
+        let mut model = makingrest_dump::import_file(&out)?;
+        model.binary_id = Some(binary_id.clone());
+        let mut db2: BinaryDb = common::open_db()?;
+        let facts = makingrest_dump::apply_to_db(&mut db2, &binary_id, &model, None)?;
+        common::print_json(&json!({
+            "ok": true,
+            "status": "dumped",
+            "engine": model.engine,
+            "source": model.source,
+            "output": out,
+            "binary_id": binary_id,
+            "facts_written": facts.total(),
+            "import": facts,
+            "il2cppdumper": dumper.path,
+        }))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let out = dump_dir.join(format!("zircon-{pid}.json"));
     let _ = std::fs::remove_file(&out);
     let output = std::process::Command::new(&zircon.path)

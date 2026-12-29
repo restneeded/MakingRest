@@ -896,6 +896,12 @@ fn is_open_crash(fix_status: &str) -> bool {
     matches!(fix_status, "open" | "diagnosed")
 }
 
+/// Class and field layouts are searchable analysis data, not individual game-memory lessons.
+/// They still enter a brief when relevant to its goal, but do not swamp its omission count.
+fn is_bulk_analysis_fact(kind: &str) -> bool {
+    matches!(kind.to_ascii_lowercase().as_str(), "class" | "field")
+}
+
 /// A fact on its way into the brief.
 struct BriefFact<'a> {
     fact: &'a TargetFact,
@@ -1958,7 +1964,10 @@ impl<'a> TargetMemory<'a> {
             ..Default::default()
         };
         if budget == 0 {
-            brief.facts_omitted = facts.len();
+            brief.facts_omitted = facts
+                .iter()
+                .filter(|fact| !is_bulk_analysis_fact(&fact.fact.kind))
+                .count();
             brief.crashes_omitted = open_crashes.len();
             brief.records_omitted = records.len();
             return Ok(brief);
@@ -2019,7 +2028,7 @@ impl<'a> TargetMemory<'a> {
             }
             if confirmed_section.push("Facts:", &entry.line(), &mut text, &mut used, budget) {
                 brief.facts_included += 1;
-            } else {
+            } else if !is_bulk_analysis_fact(&entry.fact.kind) {
                 brief.facts_omitted += 1;
             }
         }
@@ -2088,7 +2097,7 @@ impl<'a> TargetMemory<'a> {
             }
             if other_section.push("Other facts:", &entry.line(), &mut text, &mut used, budget) {
                 brief.facts_included += 1;
-            } else {
+            } else if !is_bulk_analysis_fact(&entry.fact.kind) {
                 brief.facts_omitted += 1;
             }
         }
@@ -2099,7 +2108,7 @@ impl<'a> TargetMemory<'a> {
             if stale_section.push("Stale facts:", &entry.line(), &mut text, &mut used, budget) {
                 brief.facts_included += 1;
                 brief.stale_included += 1;
-            } else {
+            } else if !is_bulk_analysis_fact(&entry.fact.kind) {
                 brief.facts_omitted += 1;
             }
         }
