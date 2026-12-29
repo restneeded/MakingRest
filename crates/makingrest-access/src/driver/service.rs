@@ -1,6 +1,6 @@
 //! Read-only service status queries. Nothing here starts, stops, or installs a service.
 
-use makingrest_wbcore::{TypedFailure, WbResult};
+use makingrest_wbcore::WbResult;
 use serde::{Deserialize, Serialize};
 
 /// The state of a service.
@@ -15,6 +15,7 @@ pub struct ServiceStatus {
 pub fn query(name: &str) -> WbResult<ServiceStatus> {
     #[cfg(windows)]
     {
+        use makingrest_wbcore::TypedFailure;
         use windows::Win32::System::Services::{
             CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
             SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STATUS,
