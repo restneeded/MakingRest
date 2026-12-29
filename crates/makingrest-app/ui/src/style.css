@@ -143,6 +143,7 @@ a { color: inherit; }
 .btn .kbd { font-family: var(--mono); font-size: calc(11.5px * var(--text)); opacity: .7; font-weight: 400; }
 
 .field { display: flex; flex-direction: column; gap: calc(8px * var(--space)); }
+.field[hidden] { display: none; }
 .field > .label { display: flex; justify-content: space-between; }
 .field .hint { font-size: calc(12.5px * var(--text)); color: var(--mute); }
 input[type=text], input[type=password], input[type=number], select, textarea {

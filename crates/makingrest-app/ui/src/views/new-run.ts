@@ -224,7 +224,7 @@ export function newRunView(app: App): HTMLElement {
   const modeButtons = [["external", "External", "Separate EXE"], ["internal", "Internal", "DLL + loader"], ["dma", "DMA", "Card + paired helper"]]
     .map(([value, text, title]) => ({ value, el: h("button", { type: "button", title, onclick: () => {
       if (d.mode === value) return;
-      d.mode = value; save(); renderMode(); renderModeHint(); renderOverlay(); renderDriver(); renderPaired();
+      d.mode = value; save(); renderMode(); renderModeHint(); renderOverlay(); renderDriver(); renderGameDir(); renderPaired();
     } }, text) }));
   const modeSeg = h("div.seg", { role: "group", "aria-label": "Cheat mode" }, modeButtons.map((b) => b.el));
   function renderMode() {
@@ -365,15 +365,14 @@ export function newRunView(app: App): HTMLElement {
   overlaySelect.value = d.overlayProvider;
   const overlayField = h("div.field",
     h("div.label", "Trusted overlay provider"),
-    overlaySelect,
-    h("div.hint", "The External cheat renders through this provider, not MakingRest's standalone overlay."));
+    overlaySelect);
   function renderOverlay() {
     overlayField.hidden = d.mode !== "external";
   }
   renderOverlay();
 
   const driverSelect = h("select", {
-    onchange: (e: Event) => { d.runtimeDriver = (e.target as HTMLSelectElement).value; save(); clear(driverHint, "The built External cheat uses this runtime transport. A selected driver never falls back to process access."); },
+    onchange: (e: Event) => { d.runtimeDriver = (e.target as HTMLSelectElement).value; save(); clear(driverHint); },
   },
     h("option", { value: "process" }, "Process (default)"),
     h("option", { value: "ironshield" }, "Ironshield (tvk.sys)")) as HTMLSelectElement;
@@ -381,7 +380,8 @@ export function newRunView(app: App): HTMLElement {
     driverSelect.append(h("option", { value: d.runtimeDriver }, `${d.runtimeDriver} (loading…)`));
   }
   driverSelect.value = d.runtimeDriver;
-  const driverHint = h("div.hint", "The built External cheat uses this runtime transport. A selected driver never falls back to process access.");
+  /** Only says when the drivers, or the chosen one, cannot be loaded. */
+  const driverHint = h("div.hint");
   api.runtimeDrivers().then((list) => {
     clear(driverSelect, list.drivers.map((driver) => h("option", { value: driver.id },
       driver.id === "process" ? "Process (default)" : driver.id === "ironshield" ? "Ironshield (tvk.sys)" : `${driver.name} (${driver.adapter})`)));
@@ -400,6 +400,17 @@ export function newRunView(app: App): HTMLElement {
     driverField.hidden = d.mode !== "external";
   }
   renderDriver();
+
+  const gameDirField = h("div.field", h("div.label", "Game folder (read only)"),
+    h("div.inline", gameDirInput,
+      h("button.btn.btn-line", { onclick: async () => {
+        const f = await open({ directory: true, multiple: false, defaultPath: d.gameDir || d.workdir || app.overview.desktop_dir });
+        if (typeof f === "string") { d.gameDir = f; gameDirInput.value = f; save(); }
+      } }, "Browse")));
+  function renderGameDir() {
+    gameDirField.hidden = d.mode === "dma";
+  }
+  renderGameDir();
 
   const cheatBench = h("section.cheat-bench",
     h("div.section-title", h("h2", "Cheat Bench")),
@@ -448,12 +459,7 @@ export function newRunView(app: App): HTMLElement {
               const f = await open({ directory: true, multiple: false, defaultPath: d.workdir || app.overview.desktop_dir });
               if (typeof f === "string") { d.workdir = f; workdirInput.value = f; save(); describeDefaults(); }
             } }, "Browse"))),
-        h("div.field", h("div.label", "Game folder (read only)"),
-          h("div.inline", gameDirInput,
-            h("button.btn.btn-line", { onclick: async () => {
-              const f = await open({ directory: true, multiple: false, defaultPath: d.gameDir || d.workdir || app.overview.desktop_dir });
-              if (typeof f === "string") { d.gameDir = f; gameDirInput.value = f; save(); }
-            } }, "Browse")))),
+        gameDirField),
       h("div.start-row", startBtn, summary),
       errorBox,
       more,

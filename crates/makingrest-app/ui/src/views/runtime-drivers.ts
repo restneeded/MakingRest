@@ -1,6 +1,9 @@
 import { api, RuntimeDriverList, UserRuntimeDriver } from "../api";
 import { clear, errorText, h, toast } from "../dom";
 
+/** What each driver type is called on screen. */
+const TYPES: Record<string, string> = { process: "Standard access (default)", ironshield: "Ironshield (tvk.sys)" };
+
 /** Personal names for the fixed External runtime adapters. */
 export function runtimeDriversTab(): HTMLElement {
   const page = h("div.stack");
@@ -8,24 +11,23 @@ export function runtimeDriversTab(): HTMLElement {
   const status = h("div");
   let editing = false;
 
-  const id = h("input.mono", { type: "text", placeholder: "my-runtime", autocomplete: "off" }) as HTMLInputElement;
-  const name = h("input", { type: "text", placeholder: "My runtime", autocomplete: "off" }) as HTMLInputElement;
+  const id = h("input.mono", { type: "text", placeholder: "my-driver", autocomplete: "off" }) as HTMLInputElement;
+  const name = h("input", { type: "text", placeholder: "My driver", autocomplete: "off" }) as HTMLInputElement;
   const adapter = h("select",
-    h("option", { value: "process" }, "Process"),
-    h("option", { value: "ironshield" }, "Ironshield (tvk.sys)")) as HTMLSelectElement;
+    Object.entries(TYPES).map(([value, text]) => h("option", { value }, text))) as HTMLSelectElement;
   const save = h("button.btn", { type: "button", onclick: async () => {
     const driver: UserRuntimeDriver = { id: id.value.trim(), name: name.value.trim(), adapter: adapter.value };
     if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(driver.id)) {
-      clear(status, h("div.notice.err", "Use a lowercase id with letters, numbers, dashes, or underscores."));
+      clear(status, h("div.notice.err", "For the driver id, use only lowercase letters, numbers, dashes, or underscores. Start with a letter or number."));
       return;
     }
     if (!driver.name) {
-      clear(status, h("div.notice.err", "Give the runtime driver a display name."));
+      clear(status, h("div.notice.err", "Enter a display name for the driver."));
       return;
     }
     try {
       await api.runtimeDriverSave(driver, editing);
-      toast(editing ? "Runtime driver saved" : "Runtime driver added");
+      toast(editing ? "Driver saved" : "Driver added");
       reset();
       await load();
     } catch (e) { clear(status, h("div.notice.err", errorText(e))); }
@@ -53,11 +55,11 @@ export function runtimeDriversTab(): HTMLElement {
     name.focus();
   }
   async function remove(driverId: string) {
-    if (!window.confirm(`Remove runtime driver ${driverId}?`)) return;
+    if (!window.confirm(`Remove driver ${driverId}?`)) return;
     try {
       await api.runtimeDriverDelete(driverId);
       if (editing && driverId === id.value) reset();
-      toast("Runtime driver removed");
+      toast("Driver removed");
       await load();
     } catch (e) { clear(status, h("div.notice.err", errorText(e))); }
   }
@@ -68,25 +70,25 @@ export function runtimeDriversTab(): HTMLElement {
     const personal = list.drivers.filter((driver) => driver.source === "user");
     clear(listBox,
       personal.map((driver) => h("div.list-row",
-        h("div.set-text", h("div.set-title", driver.name), h("div.hint", `${driver.id} · ${driver.adapter}`)),
+        h("div.set-text", h("div.set-title", driver.name), h("div.hint", `${driver.id} · ${TYPES[driver.adapter] ?? driver.adapter}`)),
         h("button.btn.btn-quiet", { type: "button", onclick: () => edit(driver) }, "Edit"),
         h("button.btn.btn-quiet", { type: "button", onclick: () => remove(driver.id) }, "Remove"))),
       list.broken.map((driver) => h("div.list-row",
         h("div.set-text", h("div.set-title", `${driver.id} (cannot be read)`), h("div.hint", driver.error)),
         h("button.btn.btn-quiet", { type: "button", onclick: () => remove(driver.id) }, "Remove"))),
-      !personal.length && !list.broken.length ? h("div.hint", "No personal runtime drivers are registered.") : null);
+      !personal.length && !list.broken.length ? h("div.hint", "You have not added any drivers yet.") : null);
   }
 
   clear(page,
     h("section.section",
       h("div.section-title", h("h2", "External memory drivers")),
-      h("div.hint", "Register a personal name for a runtime adapter MakingRest already supports. The generated External cheat uses that fixed adapter and never falls back to Process."),
+      h("div.hint", "Choose a name and the access type to use when building an External cheat."),
       listBox),
     h("section.section",
-      h("div.section-title", h("h2", "Personal runtime driver")),
+      h("div.section-title", h("h2", "Add a driver")),
       h("div.field", h("div.label", "Driver id"), id),
       h("div.field", h("div.label", "Display name"), name),
-      h("div.field", h("div.label", "Runtime adapter"), adapter),
+      h("div.field", h("div.label", "Driver type"), adapter),
       h("div.inline", save, cancel),
       status));
   load();

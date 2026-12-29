@@ -309,6 +309,28 @@ test("the External page chooses its trusted overlay provider", async () => {
   delete local.values.draft2;
 });
 
+test("DMA hides the overlay, driver, and game folder fields, and the other modes bring back theirs", async () => {
+  answers = {};
+  delete local.values.draft2;
+  const labels = ["Trusted overlay provider", "External memory driver", "Game folder (read only)"];
+  const hidden = (v: Awaited<ReturnType<typeof open>>) =>
+    labels.map((label) => v.page.all("field").find((f) => f.children[0].textContent === label)!.hidden);
+  const v = await open(newRunView);
+  assert.deepEqual(hidden(v), [false, false, false]);
+  await v.press("DMA");
+  assert.deepEqual(hidden(v), [true, true, true]);
+  assert.deepEqual(hidden(await open(newRunView)), [true, true, true], "a remembered DMA draft opens with them hidden");
+  await v.press("Internal");
+  assert.deepEqual(hidden(v), [true, true, false]);
+  await v.press("External");
+  assert.deepEqual(hidden(v), [false, false, false]);
+  delete local.values.draft2;
+
+  // A field is a flex box, which would show in spite of `hidden` without this rule.
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
+  assert.match(css, /\.field\[hidden\] \{ display: none; \}/);
+});
+
 test("the External page chooses a personal runtime driver", async () => {
   answers = {
     start_run: () => "demo-run",
@@ -442,6 +464,9 @@ test("Settings registers, edits, and removes a personal runtime driver", async (
   };
   const v = await settingsTab("drivers");
   assert.ok(v.page.textContent.includes("Personal tvk"));
+  const type = v.page.all("field").find((f) => f.children[0].textContent === "Driver type")!.querySelector("select")!;
+  assert.deepEqual(type.children.map((o) => o.textContent), ["Standard access (default)", "Ironshield (tvk.sys)"]);
+  assert.doesNotMatch(v.page.textContent, /runtime/i);
   await v.press("Edit");
   const name = v.page.all("field").find((f) => f.children[0].textContent === "Display name")!.querySelector("input")!;
   name.value = "Renamed tvk";
