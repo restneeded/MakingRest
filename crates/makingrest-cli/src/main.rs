@@ -33,6 +33,9 @@ use makingrest_models::{FakeModel, FakeStep, Message, ModelProvider};
 use makingrest_tools::research::Endpoints;
 use makingrest_tools::{Cancel, ResearchKeys, ToolContext, Toolbox};
 use makingrest_wbcore::provider::BRIDGE_ENV;
+use makingrest_wbcore::workbench::{
+    REMOTE_ENDPOINT_ENV, REMOTE_GAME_DIR_ENV, REMOTE_TARGET_EXE_ENV,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -1447,8 +1450,32 @@ fn prepare_workbench_env(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| format!("could not encode the bridge settings: {e}"))?;
+    let paired = settings
+        .workbench
+        .as_ref()
+        .filter(|wb| wb.uses_paired_agent());
+    let remote = [
+        (
+            REMOTE_TARGET_EXE_ENV,
+            paired.and_then(|wb| wb.remote_target_exe.as_ref()),
+        ),
+        (
+            REMOTE_GAME_DIR_ENV,
+            paired.and_then(|wb| wb.remote_game_dir.as_ref()),
+        ),
+        (
+            REMOTE_ENDPOINT_ENV,
+            paired.and_then(|wb| wb.remote_endpoint.as_ref()),
+        ),
+    ];
     unsafe {
-        // An executor inherits its planner's environment, so an absent bridge is cleared.
+        // An executor inherits its planner's environment, so absent settings are cleared.
+        for (name, value) in remote {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
         match bridge {
             Some(bridge) => std::env::set_var(BRIDGE_ENV, bridge),
             None => std::env::remove_var(BRIDGE_ENV),
@@ -3907,6 +3934,87 @@ mod tests {
             &screen,
             memprocfs.as_ref()
         ));
+    }
+
+    /// Runs again in a process of its own, because it sets this process's environment.
+    #[test]
+    fn only_a_paired_dma_run_passes_its_remote_game_to_the_helper() {
+        const CHILD: &str = "MAKINGREST_TEST_REMOTE_ENV_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::only_a_paired_dma_run_passes_its_remote_game_to_the_helper",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paired = makingrest_wbcore::WorkbenchSettings {
+            mode: makingrest_wbcore::Mode::Dma,
+            remote_endpoint: Some("192.168.1.20:47100".into()),
+            remote_target_exe: Some(r"C:\Games\Fixture\game.exe".into()),
+            remote_game_dir: Some(r"C:\Games\Fixture".into()),
+            ..Default::default()
+        };
+        let prepare = |workbench: Option<makingrest_wbcore::WorkbenchSettings>| {
+            let mut settings: SupervisorSettings = serde_json::from_value(serde_json::json!({
+                "project": "fixture",
+                "compact_at_tokens": 1000,
+                "verify_timeout_secs": 60,
+                "git_checkpoints": false,
+            }))
+            .unwrap();
+            settings.workbench = workbench;
+            prepare_workbench_env(
+                &dir.path().join("run"),
+                dir.path(),
+                "run-1",
+                dir.path(),
+                &settings,
+            )
+            .unwrap();
+            [
+                "MAKINGREST_REMOTE_TARGET_EXE",
+                "MAKINGREST_REMOTE_GAME_DIR",
+                "MAKINGREST_REMOTE_ENDPOINT",
+            ]
+            .map(|name| std::env::var(name).ok())
+        };
+        let declared = [
+            paired.remote_target_exe.clone(),
+            paired.remote_game_dir.clone(),
+            paired.remote_endpoint.clone(),
+        ];
+        let external = makingrest_wbcore::WorkbenchSettings {
+            mode: makingrest_wbcore::Mode::External,
+            ..paired.clone()
+        };
+        let memprocfs = makingrest_wbcore::WorkbenchSettings {
+            dma_transport: "memprocfs".into(),
+            ..paired.clone()
+        };
+        // Each of the others clears what the paired run before it left behind.
+        for other in [Some(external), Some(memprocfs), None] {
+            assert_eq!(prepare(Some(paired.clone())), declared);
+            assert_eq!(prepare(other.clone()), [None, None, None], "{other:?}");
+        }
+        // A setting the run does not have is cleared on its own.
+        let no_dir = makingrest_wbcore::WorkbenchSettings {
+            remote_game_dir: None,
+            ..paired.clone()
+        };
+        let [exe, _, endpoint] = declared;
+        assert_eq!(prepare(Some(no_dir)), [exe, None, endpoint]);
     }
 
     #[test]

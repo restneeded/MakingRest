@@ -6,6 +6,12 @@ use crate::provider::BridgeConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// The variables that carry the declared game on the paired machine, and the agent's
+/// address, to the workbench helper. They are set only for a run through the paired agent.
+pub const REMOTE_TARGET_EXE_ENV: &str = "MAKINGREST_REMOTE_TARGET_EXE";
+pub const REMOTE_GAME_DIR_ENV: &str = "MAKINGREST_REMOTE_GAME_DIR";
+pub const REMOTE_ENDPOINT_ENV: &str = "MAKINGREST_REMOTE_ENDPOINT";
+
 /// Settings saved with a run and read when building the system prompt. Old runs without
 /// this field deserialize as `None` and see no extra guidance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

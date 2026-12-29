@@ -1,0 +1,281 @@
+//! `dump run` in a DMA run: the game's IL2CPP files are copied from the paired machine, here an
+//! agent on loopback, and dumped from the copies.
+#![cfg(windows)]
+
+use makingrest_control::FakeDesktop;
+use makingrest_remote::{AgentServer, AgentServerConfig, BindMode, TlsIdentity, pair_now};
+use makingrest_wbcore::menu::sha256_hex;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const DUMP: &str = r#"
+// Image 0: Assembly-CSharp.dll - 0
+
+// Namespace: 
+public class Player // TypeDefIndex: 0
+{
+	// Fields
+	private int health; // 0x10
+}
+"#;
+
+/// Stands in for the bundled dumper: records what it was given and writes a fixed dump.
+const DUMPER: &str = "@echo off\r\n\
+    >\"%~3\\args.txt\" echo %~1\r\n\
+    >>\"%~3\\args.txt\" echo %~2\r\n\
+    copy /y \"%~dp0sample.txt\" \"%~3\\dump.cs\" >nul\r\n";
+
+struct Env {
+    dir: tempfile::TempDir,
+    endpoint: String,
+}
+
+impl Env {
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self, wb: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_makingrest-wb"));
+        command
+            .args(args)
+            .env("MAKINGREST_HOME", self.path("home"))
+            .env("MAKINGREST_WORKBENCH_DIR", self.path(wb))
+            .env("MAKINGREST_DB", self.path(wb).join("binary.db"))
+            .env("MAKINGREST_ROOT", self.path("root"))
+            .env_remove("MAKINGREST_RUN_ID");
+        command
+    }
+
+    /// `dump run` in a DMA run that declared `exe` and `dir`, with its files under `wb`.
+    fn dump(&self, wb: &str, exe: &Path, dir: Option<&Path>, args: &[&str]) -> (i32, Value) {
+        let mut command = self.command(wb, &["dump", "run"]);
+        command
+            .args(args)
+            .env("MAKINGREST_MODE", "dma")
+            .env("MAKINGREST_REMOTE_ENDPOINT", &self.endpoint)
+            .env("MAKINGREST_REMOTE_TARGET_EXE", exe)
+            .env_remove("MAKINGREST_REMOTE_GAME_DIR");
+        if let Some(dir) = dir {
+            command.env("MAKINGREST_REMOTE_GAME_DIR", dir);
+        }
+        run(&mut command)
+    }
+
+    /// Stages the stand-in dumper as the only bundled tool, so using any other fails.
+    fn stage_dumper(&self) {
+        let payload = self.path("root").join("payload");
+        let tool = payload.join("tools").join("il2cppdumper");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(tool.join("dumper.cmd"), DUMPER).unwrap();
+        std::fs::write(tool.join("sample.txt"), DUMP).unwrap();
+        let pins = self.path("pins.toml");
+        std::fs::write(
+            &pins,
+            r#"
+schema = 1
+payload_revision = 1
+[entries.il2cppdumper]
+version = "1.0"
+kind = "tree"
+path = "tools/il2cppdumper"
+entry = "tools/il2cppdumper/dumper.cmd"
+"#,
+        )
+        .unwrap();
+        let mut command = self.command("stage", &["payload", "manifest", "--pins"]);
+        command
+            .arg(&pins)
+            .arg("--stage")
+            .arg(&payload)
+            .arg("--out")
+            .arg(payload.join("manifest.json"));
+        let (exit, value) = run(&mut command);
+        assert_eq!(exit, 0, "{value}");
+    }
+}
+
+fn run(command: &mut Command) -> (i32, Value) {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!("{command:?}: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    });
+    (output.status.code().unwrap_or(-1), value)
+}
+
+/// Where the copies and the dump of `exe` belong.
+fn key(exe: &Path) -> String {
+    sha256_hex(exe.to_str().unwrap().to_lowercase().as_bytes())[..16].to_string()
+}
+
+/// A Unity game's folder, whose program does nothing.
+struct Game {
+    dir: PathBuf,
+    exe: PathBuf,
+    metadata: PathBuf,
+}
+
+impl Game {
+    fn new(dir: PathBuf) -> Self {
+        let metadata = dir
+            .join(r"Fixture Game_Data\il2cpp_data\Metadata")
+            .join("global-metadata.dat");
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let exe = dir.join("Fixture Game.exe");
+        std::fs::copy(PathBuf::from(system).join(r"System32\where.exe"), &exe).unwrap();
+        std::fs::write(dir.join("GameAssembly.dll"), b"game library").unwrap();
+        std::fs::write(&metadata, b"game metadata").unwrap();
+        Self { dir, exe, metadata }
+    }
+}
+
+fn dumps_the_copied_files(env: &Env, game: &Game) {
+    let il2cpp = ["game", "--engine", "unity_il2cpp"];
+    let (exit, value) = env.dump("wb", &game.exe, Some(&game.dir), &il2cpp);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["status"], "dumped");
+    // The facts belong to the program's hash, as they do for a local game.
+    let sha256 = sha256_hex(&std::fs::read(&game.exe).unwrap());
+    assert_eq!(value["binary_id"], json!(sha256));
+    assert!(value["facts_written"].as_u64().unwrap() > 0, "{value}");
+
+    let key = key(&game.exe);
+    let files = env.path("wb").join("target-files").join(&key);
+    let assembly = files.join("GameAssembly.dll");
+    let metadata = files.join(r"Fixture Game_Data\il2cpp_data\Metadata\global-metadata.dat");
+    for (copy, original) in [
+        (&files.join("Fixture Game.exe"), &game.exe),
+        (&assembly, &game.dir.join("GameAssembly.dll")),
+        (&metadata, &game.metadata),
+    ] {
+        assert!(
+            std::fs::read(copy).unwrap() == std::fs::read(original).unwrap(),
+            "{}",
+            copy.display()
+        );
+    }
+
+    // The dumper was given the copies, not the game's own files.
+    let out_dir = env.path("wb").join("dumps").join(format!("il2cpp-{key}"));
+    assert_eq!(value["output"], json!(out_dir.join("dump.cs")));
+    let args = std::fs::read_to_string(out_dir.join("args.txt")).unwrap();
+    let args: Vec<PathBuf> = args.lines().map(PathBuf::from).collect();
+    assert_eq!(args, [assembly.clone(), metadata]);
+
+    // An import stores the engine for the program's hash, so it need not be named again. An
+    // updated library is copied again though the program is the same.
+    let mut import = env.command("wb", &["dump", "import", "--file"]);
+    import.arg(out_dir.join("dump.cs"));
+    import.arg("--binary").arg(files.join("Fixture Game.exe"));
+    let (exit, value) = run(&mut import);
+    assert_eq!(exit, 0, "{value}");
+    std::fs::write(game.dir.join("GameAssembly.dll"), b"updated library").unwrap();
+    let (exit, value) = env.dump("wb", &game.exe, None, &["game"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["status"], "dumped");
+    assert_eq!(std::fs::read(&assembly).unwrap(), b"updated library");
+}
+
+/// A pid in a DMA run belongs to the paired machine, even if a process here has it too.
+fn ignores_local_processes(env: &Env, game: &Game) {
+    let pid = std::process::id().to_string();
+    let sha256 = sha256_hex(&std::fs::read(&game.exe).unwrap());
+    for args in [
+        vec![pid.as_str(), "--engine", "unity_il2cpp"],
+        vec!["game", "--pid", &pid, "--engine", "unity_il2cpp"],
+    ] {
+        let (exit, value) = env.dump("wb-pid", &game.exe, Some(&game.dir), &args);
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        assert_eq!(value["binary_id"], json!(sha256), "{args:?}");
+        let output = PathBuf::from(value["output"].as_str().unwrap());
+        let folder = output.parent().unwrap().file_name().unwrap();
+        assert_eq!(
+            folder.to_str().unwrap(),
+            format!("il2cpp-{}", key(&game.exe))
+        );
+    }
+}
+
+fn an_engine_it_cannot_dump_is_not_guessed(env: &Env, game: &Game) {
+    let (exit, value) = env.dump("wb-engine", &game.exe, Some(&game.dir), &["game"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["status"], "engine_unknown");
+    let args = ["game", "--engine", "unreal"];
+    let (exit, value) = env.dump("wb-engine", &game.exe, Some(&game.dir), &args);
+    assert_eq!((exit, &value["code"]), (1, &json!("DumpUnavailable")));
+    assert!(!env.path("wb-engine").join("dumps").exists());
+}
+
+fn a_refused_copy_keeps_its_code_and_runs_no_dumper(env: &Env, game: &Game) {
+    let args = ["game", "--engine", "unity_il2cpp"];
+    let no_metadata = Game::new(env.path("games").join("No Metadata"));
+    std::fs::remove_file(&no_metadata.metadata).unwrap();
+    for (wb, exe, dir, code) in [
+        (
+            "wb-missing",
+            &no_metadata.exe,
+            &no_metadata.dir,
+            "BadTargetPath",
+        ),
+        ("wb-outside", &no_metadata.exe, &game.dir, "OutsideTarget"),
+    ] {
+        let (exit, value) = env.dump(wb, exe, Some(dir), &args);
+        assert_eq!((exit, &value["code"]), (1, &json!(code)), "{value}");
+        assert!(!env.path(wb).join("dumps").exists(), "{code}");
+    }
+}
+
+/// The only test in this file, because it sets this process's `MAKINGREST_HOME`.
+#[test]
+fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // SAFETY: nothing else in this process is running yet.
+    unsafe { std::env::set_var("MAKINGREST_HOME", &home) };
+
+    let agent = dir.path().join("agent");
+    let config = AgentServerConfig {
+        bind: BindMode::Loopback,
+        port: 0,
+        auto_confirm: true,
+        staging_root: dir.path().join("staging"),
+        pairing_path: agent.join("pairing.json"),
+        log_path: agent.join("agent.log"),
+        ..AgentServerConfig::new(TlsIdentity::generate("makingrest-agent").unwrap())
+    };
+    let (mut server, addr) =
+        AgentServer::bind(config, Box::new(FakeDesktop::new(Vec::new()))).unwrap();
+    let env = Env {
+        dir,
+        endpoint: format!("127.0.0.1:{}", addr.port()),
+    };
+    env.stage_dumper();
+    let game = Game::new(env.path("games").join("Fixture Game"));
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            /// Lets the agent end when an assertion fails here too.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            pair_now(&env.endpoint).unwrap();
+            dumps_the_copied_files(&env, &game);
+            ignores_local_processes(&env, &game);
+            an_engine_it_cannot_dump_is_not_guessed(&env, &game);
+            a_refused_copy_keeps_its_code_and_runs_no_dumper(&env, &game);
+        });
+        server.serve_until(&stop);
+        client.join().unwrap();
+    });
+}

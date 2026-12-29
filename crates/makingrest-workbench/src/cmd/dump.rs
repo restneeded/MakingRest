@@ -3,13 +3,21 @@
 use crate::common;
 use clap::Subcommand;
 use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
+use makingrest_control::StopSignal;
 use makingrest_dump::il2cpp::Types;
 use makingrest_dump::il2cpp::refs::RefQuery;
 use makingrest_dump::{Applied, EngineModel};
+use makingrest_payload::Payload;
+use makingrest_remote::RemoteDesktop;
+use makingrest_remote::protocol::MAX_TARGET_FILE_BYTES;
+use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::provider::ProviderId;
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
-use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::workbench::{
+    REMOTE_ENDPOINT_ENV, REMOTE_GAME_DIR_ENV, REMOTE_TARGET_EXE_ENV,
+};
+use makingrest_wbcore::{BinaryId, Mode, Source, TypedFailure, WbResult, now_ms};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -429,6 +437,9 @@ fn run_target(
     engine_override: Option<&str>,
 ) -> Result<ExitCode, TypedFailure> {
     let session = common::load_session().ok().flatten();
+    if let Some(game) = RemoteGame::declared(target) {
+        return run_remote(&game, engine_override, session.as_ref());
+    }
     let mut pid = pid_override;
     // The session's pid is only checked if the dumper is going to use it.
     let mut saved = None;
@@ -459,30 +470,9 @@ fn run_target(
             "pass a pid, a binary path, or run `session init` first",
         ));
     };
-    let db = common::open_db()?;
-    let engine = if let Some(e) = engine_override {
-        EngineFamily::parse(e)
-    } else if let Some(fact) = db.find_fact(&binary_id, "engine", "family")? {
-        fact.value
-            .get("family")
-            .and_then(|v| v.as_str())
-            .map(EngineFamily::parse)
-            .unwrap_or(EngineFamily::Unknown)
-    } else {
-        session
-            .as_ref()
-            .map(|s| s.engine.value.clone())
-            .unwrap_or(EngineFamily::Unknown)
-    };
+    let engine = target_engine(&binary_id, engine_override, session.as_ref())?;
     if engine == EngineFamily::Unknown {
-        common::print_json(&json!({
-            "ok": true,
-            "status": "engine_unknown",
-            "engine": "unknown",
-            "binary_id": binary_id,
-            "fix": "import an engine dump with `makingrest-wb dump import <file>`; raw scans still work",
-        }))?;
-        return Ok(ExitCode::SUCCESS);
+        return engine_unknown(&binary_id);
     }
     if pid.is_none()
         && let Some(process) = saved
@@ -545,68 +535,13 @@ fn run_target(
                 "keep GameAssembly.dll and global-metadata.dat in the Unity game folder",
             ));
         }
-        let dumper = payload
-            .resolve("il2cppdumper")
-            .map_err(common::payload_error)?;
-        let out_dir = dump_dir.join(format!("il2cpp-{pid}"));
-        std::fs::create_dir_all(&out_dir).map_err(|e| {
-            TypedFailure::new(
-                "DumpWriteFailed",
-                format!("could not create {}: {e}", out_dir.display()),
-                "check the workbench folder is writable",
-            )
-        })?;
-        let out = out_dir.join("dump.cs");
-        let _ = std::fs::remove_file(&out);
-        let output = std::process::Command::new(&dumper.path)
-            .arg(&assembly)
-            .arg(&metadata)
-            .arg(&out_dir)
-            .output()
-            .map_err(|e| {
-                TypedFailure::new(
-                    "DumpToolFailed",
-                    format!("could not run {}: {e}", dumper.path.display()),
-                    "run `makingrest-wb payload verify il2cppdumper`; the engine dumper must be staged",
-                )
-            })?;
-        if !output.status.success() || !out.is_file() {
-            let log = out_dir.join("il2cppdumper.log");
-            let _ = std::fs::write(
-                &log,
-                format!(
-                    "exit {:?}\nstdout:\n{}\nstderr:\n{}",
-                    output.status.code(),
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            );
-            return Err(TypedFailure::new(
-                "DumpToolFailed",
-                format!(
-                    "offline IL2CPP dump exited with {:?}; log: {}",
-                    output.status.code(),
-                    log.display()
-                ),
-                "the IL2CPP metadata may be encrypted; use `dump import` with a dump made inside the produced cheat",
-            ));
-        }
-        let mut model = makingrest_dump::import_file(&out)?;
-        model.binary_id = Some(binary_id.clone());
-        let mut db2: BinaryDb = common::open_db()?;
-        let facts = makingrest_dump::apply_to_db(&mut db2, &binary_id, &model, None)?;
-        common::print_json(&json!({
-            "ok": true,
-            "status": "dumped",
-            "engine": model.engine,
-            "source": model.source,
-            "output": out,
-            "binary_id": binary_id,
-            "facts_written": facts.total(),
-            "import": facts,
-            "il2cppdumper": dumper.path,
-        }))?;
-        return Ok(ExitCode::SUCCESS);
+        return run_il2cpp(
+            &payload,
+            &assembly,
+            &metadata,
+            &dump_dir.join(format!("il2cpp-{pid}")),
+            &binary_id,
+        );
     }
     let out = dump_dir.join(format!("zircon-{pid}.json"));
     let _ = std::fs::remove_file(&out);
@@ -663,6 +598,220 @@ fn run_target(
         "facts_written": facts.total(),
         "import": facts,
         "zircon": zircon.path,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The engine to dump `binary_id` as: the caller's choice, else the stored fact, else the
+/// session's.
+fn target_engine(
+    binary_id: &str,
+    engine_override: Option<&str>,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<EngineFamily> {
+    let db = common::open_db()?;
+    Ok(if let Some(e) = engine_override {
+        EngineFamily::parse(e)
+    } else if let Some(fact) = db.find_fact(binary_id, "engine", "family")? {
+        fact.value
+            .get("family")
+            .and_then(|v| v.as_str())
+            .map(EngineFamily::parse)
+            .unwrap_or(EngineFamily::Unknown)
+    } else {
+        session
+            .map(|s| s.engine.value.clone())
+            .unwrap_or(EngineFamily::Unknown)
+    })
+}
+
+fn engine_unknown(binary_id: &str) -> Result<ExitCode, TypedFailure> {
+    common::print_json(&json!({
+        "ok": true,
+        "status": "engine_unknown",
+        "engine": "unknown",
+        "binary_id": binary_id,
+        "fix": "import an engine dump with `makingrest-wb dump import <file>`; raw scans still work",
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The game a DMA run declared on the paired machine. Its paths are that machine's.
+struct RemoteGame {
+    exe: String,
+    /// The folder the agent may read in.
+    dir: String,
+    /// The folder the program itself is in.
+    exe_dir: String,
+    exe_name: String,
+    endpoint: Option<String>,
+}
+
+impl RemoteGame {
+    /// The declared game, unless `target` names a file on this machine. A pid is no reason
+    /// to stay local: in a DMA run the game's pid belongs to the paired machine.
+    fn declared(target: &str) -> Option<Self> {
+        let var = |name: &str| {
+            let value = std::env::var(name).ok()?;
+            Some(value.trim().to_string()).filter(|v| !v.is_empty())
+        };
+        let mode = var("MAKINGREST_MODE")?.parse::<Mode>().ok()?;
+        if mode != Mode::Dma || Path::new(target).is_file() {
+            return None;
+        }
+        let exe = var(REMOTE_TARGET_EXE_ENV)?;
+        let (exe_dir, exe_name) = exe.rsplit_once(['\\', '/'])?;
+        let (exe_dir, exe_name) = (exe_dir.to_string(), exe_name.to_string());
+        Some(Self {
+            dir: var(REMOTE_GAME_DIR_ENV).unwrap_or_else(|| exe_dir.clone()),
+            endpoint: var(REMOTE_ENDPOINT_ENV),
+            exe,
+            exe_dir,
+            exe_name,
+        })
+    }
+
+    /// Names this game's folders here. It is not the program's hash, because a Unity
+    /// launcher can stay the same while GameAssembly.dll changes.
+    fn key(&self) -> String {
+        sha256_hex(self.exe.to_lowercase().as_bytes())[..16].to_string()
+    }
+}
+
+/// Dumps the game declared on the paired machine from fresh copies of its files. Processes
+/// on this machine are never looked at.
+fn run_remote(
+    game: &RemoteGame,
+    engine_override: Option<&str>,
+    session: Option<&WorkbenchSession>,
+) -> Result<ExitCode, TypedFailure> {
+    let agent = RemoteDesktop::connect_stored(game.endpoint.as_deref())?
+        .with_target(Some(&game.exe), Some(&game.dir))?;
+    let key = game.key();
+    let files = common::workbench_dir().join("target-files").join(&key);
+    // Copies a file in the program's folder to the same place under `files`.
+    let fetch = |parts: &[&str]| -> WbResult<PathBuf> {
+        let dest = parts
+            .iter()
+            .fold(files.clone(), |path, part| path.join(part));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                TypedFailure::new(
+                    "DumpWriteFailed",
+                    format!("could not create {}: {e}", parent.display()),
+                    "check the workbench folder is writable",
+                )
+            })?;
+        }
+        let remote = format!("{}\\{}", game.exe_dir, parts.join("\\"));
+        agent.fetch_target_file(&remote, &dest, MAX_TARGET_FILE_BYTES, &StopSignal::new())?;
+        Ok(dest)
+    };
+
+    let exe = fetch(&[&game.exe_name])?;
+    let binary_id = BinaryId::of_file(&exe)
+        .map_err(|e| {
+            TypedFailure::new(
+                "HashFailed",
+                format!("could not hash {}: {e}", exe.display()),
+                "check file permissions",
+            )
+        })?
+        .0;
+    let engine = target_engine(&binary_id, engine_override, session)?;
+    if engine == EngineFamily::Unknown {
+        return engine_unknown(&binary_id);
+    }
+    if engine != EngineFamily::UnityIl2Cpp {
+        return Err(TypedFailure::new(
+            "DumpUnavailable",
+            format!(
+                "a game on the paired machine can only be dumped as unity_il2cpp, not {engine}"
+            ),
+            "pass --engine unity_il2cpp if it is a Unity IL2CPP game, or import a dump file",
+        ));
+    }
+    let payload = common::payload()?;
+    let stem = exe
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let data = format!("{stem}_Data");
+    let assembly = fetch(&["GameAssembly.dll"])?;
+    let metadata = fetch(&[&data, "il2cpp_data", "Metadata", "global-metadata.dat"])?;
+    let out_dir = common::workbench_dir()
+        .join("dumps")
+        .join(format!("il2cpp-{key}"));
+    run_il2cpp(&payload, &assembly, &metadata, &out_dir, &binary_id)
+}
+
+/// Runs the bundled offline IL2CPP dumper on local files and stores what it finds.
+fn run_il2cpp(
+    payload: &Payload,
+    assembly: &Path,
+    metadata: &Path,
+    out_dir: &Path,
+    binary_id: &str,
+) -> Result<ExitCode, TypedFailure> {
+    let dumper = payload
+        .resolve("il2cppdumper")
+        .map_err(common::payload_error)?;
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        TypedFailure::new(
+            "DumpWriteFailed",
+            format!("could not create {}: {e}", out_dir.display()),
+            "check the workbench folder is writable",
+        )
+    })?;
+    let out = out_dir.join("dump.cs");
+    let _ = std::fs::remove_file(&out);
+    let output = std::process::Command::new(&dumper.path)
+        .arg(assembly)
+        .arg(metadata)
+        .arg(out_dir)
+        .output()
+        .map_err(|e| {
+            TypedFailure::new(
+                "DumpToolFailed",
+                format!("could not run {}: {e}", dumper.path.display()),
+                "run `makingrest-wb payload verify il2cppdumper`; the engine dumper must be staged",
+            )
+        })?;
+    if !output.status.success() || !out.is_file() {
+        let log = out_dir.join("il2cppdumper.log");
+        let _ = std::fs::write(
+            &log,
+            format!(
+                "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        return Err(TypedFailure::new(
+            "DumpToolFailed",
+            format!(
+                "offline IL2CPP dump exited with {:?}; log: {}",
+                output.status.code(),
+                log.display()
+            ),
+            "the IL2CPP metadata may be encrypted; use `dump import` with a dump made inside the produced cheat",
+        ));
+    }
+    let mut model = makingrest_dump::import_file(&out)?;
+    model.binary_id = Some(binary_id.to_string());
+    let mut db2: BinaryDb = common::open_db()?;
+    let facts = makingrest_dump::apply_to_db(&mut db2, binary_id, &model, None)?;
+    common::print_json(&json!({
+        "ok": true,
+        "status": "dumped",
+        "engine": model.engine,
+        "source": model.source,
+        "output": out,
+        "binary_id": binary_id,
+        "facts_written": facts.total(),
+        "import": facts,
+        "il2cppdumper": dumper.path,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
