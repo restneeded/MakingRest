@@ -300,6 +300,16 @@ export interface Defaults {
    *  paired PC. Saving ignores it. */
   dma_paired?: boolean;
 }
+/** How to run a bridge program. */
+export interface BridgeConfig {
+  /** A full path. */
+  executable: string;
+  /** Passed exactly as written, blank ones included. */
+  args: string[];
+  timeout_ms: number; max_message_bytes: number;
+}
+/** A bridge in [workbench.bridge_catalog]. The id stays the same when the name changes. */
+export interface NamedBridge { id: string; name: string; config: BridgeConfig; }
 export interface AgentStatus {
   paired: boolean; reachable: boolean;
   status?: string; endpoint?: string; device_id?: string;
@@ -411,6 +421,11 @@ export const api = {
   models: () => invoke<string[]>("model_suggestions"),
   defaults: () => invoke<Defaults>("get_defaults"),
   saveDefaults: (defaults: Defaults) => invoke<Defaults>("save_defaults", { defaults }),
+  /** The named bridges, including any that need repair. Saving and removing give the new list. */
+  bridgeCatalogList: () => invoke<NamedBridge[]>("bridge_catalog_list"),
+  /** Updates the bridge with the same id, or adds it at the end. */
+  bridgeCatalogSave: (entry: NamedBridge) => invoke<NamedBridge[]>("bridge_catalog_save", { entry }),
+  bridgeCatalogRemove: (id: string) => invoke<NamedBridge[]>("bridge_catalog_remove", { id }),
   saveKey: (provider: string, key: string) => { catalogCache = null; return invoke<Settings>("save_key", { provider, key }); },
   removeKey: (provider: string) => { catalogCache = null; return invoke<Settings>("remove_key", { provider }); },
   testKey: (provider: string) => invoke<KeyTest>("test_key", { provider }),

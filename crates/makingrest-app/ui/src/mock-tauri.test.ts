@@ -1,9 +1,10 @@
-// The menu builder on the backend of the ?mock=1 preview, so its actions keep working there.
+// The menu builder and the named bridge calls on the backend of the ?mock=1 preview, so they
+// keep working there.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { runnerImport } from "vite";
-import type { MenuAiResult, MenuTemplateList } from "./api";
+import type { BridgeConfig, MenuAiResult, MenuTemplateList, NamedBridge } from "./api";
 import { validateTemplate } from "./menu-model.ts";
 import { FakeElement } from "./test-dom.ts";
 
@@ -22,6 +23,7 @@ async function load<T>(path: string): Promise<T> {
   return (await runnerImport<T>(file, { configFile: false, logLevel: "error" })).module;
 }
 await load("./mock-tauri.ts");
+const { api } = await load<typeof import("./api.ts")>("./api.ts");
 const { menuBuilderView } = await load<typeof import("./views/menu-builder.ts")>("./views/menu-builder.ts");
 const invoke = (command: string, args?: unknown) => (window as any).__TAURI_INTERNALS__.invoke(command, args);
 const settled = () => new Promise((done) => setImmediate(done));
@@ -132,4 +134,46 @@ test("what the backend refuses fails with its message", async () => {
   await refused("menu_template_save", { template: { ...templates[0], schema: 1 } }, /MenuTemplateInvalid: .*supports schema 2/);
   await refused("menu_template_check", { id: "gone" }, /`gone` was not found/);
   await refused("menu_template_duplicate", { id: "gone", name: null }, /`gone` was not found/);
+});
+
+const bridge = (id: string, config: Partial<BridgeConfig> = {}): NamedBridge => ({
+  id, name: `Bridge ${id}`,
+  config: { executable: `C:\\Tools\\${id}.exe`, args: [], timeout_ms: 5000, max_message_bytes: 16_777_216, ...config },
+});
+
+test("named bridges are added at the end, updated in place, and removed", async () => {
+  assert.deepEqual(await api.bridgeCatalogList(), []);
+  const [one, two] = [bridge("one"), bridge("two", { args: ["", " a b "] })];
+  assert.deepEqual(await api.bridgeCatalogSave(one), [one]);
+  assert.deepEqual(await api.bridgeCatalogSave(two), [one, two]);
+
+  const renamed = { ...one, name: "Renamed" };
+  const saved = await api.bridgeCatalogSave(renamed);
+  assert.deepEqual(saved, [renamed, two]);
+  // What came back is a copy, so editing it saves nothing.
+  saved[1].config.args.push("changed");
+  assert.deepEqual(await api.bridgeCatalogList(), [renamed, two]);
+
+  assert.deepEqual(await api.bridgeCatalogRemove("one"), [two]);
+  assert.deepEqual(await api.bridgeCatalogRemove("two"), []);
+});
+
+test("a refused bridge change fails with the backend's message and changes nothing", async () => {
+  const kept = await api.bridgeCatalogSave(bridge("kept"));
+  const refused = (change: Promise<unknown>, message: RegExp) =>
+    assert.rejects(change, (e) => typeof e === "string" && message.test(e));
+  await refused(api.bridgeCatalogSave(bridge("Bad Id")), /^BridgeCatalogInvalid: .*`Bad Id` is not a safe slug/);
+  await refused(api.bridgeCatalogSave({ ...bridge("kept"), name: "  " }), /^BridgeCatalogInvalid: .*has no name/);
+  for (const [config, message] of [
+    [{ executable: "bridge.exe" }, /not an absolute path/],
+    [{ executable: "C:\\Tools\\bridge.CMD" }, /is a batch file/],
+    [{ timeout_ms: 0 }, /timeout of 0 ms is out of range/],
+    [{ max_message_bytes: 4095 }, /limit of 4095 bytes is out of range/],
+  ] as const) {
+    await refused(api.bridgeCatalogSave(bridge("kept", config)), /^BridgeConfigInvalid: bridge `kept`: /);
+    await refused(api.bridgeCatalogSave(bridge("kept", config)), message);
+  }
+  await refused(api.bridgeCatalogRemove("gone"), /no bridge with the id `gone`/);
+  assert.deepEqual(await api.bridgeCatalogList(), kept);
+  await api.bridgeCatalogRemove("kept");
 });
