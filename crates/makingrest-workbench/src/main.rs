@@ -8,6 +8,7 @@ mod envelope;
 #[path = "../tests/support/envelope_check.rs"]
 mod envelope_check;
 mod goal;
+mod remote_target;
 
 use clap::{Parser, Subcommand};
 use envelope::ErrorEnvelope;

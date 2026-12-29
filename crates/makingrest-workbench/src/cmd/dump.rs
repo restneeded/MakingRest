@@ -1,23 +1,17 @@
 //! `makingrest-wb dump import|show|refs|run|<target>`
 
 use crate::common;
+use crate::remote_target::RemoteGame;
 use clap::Subcommand;
 use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
-use makingrest_control::StopSignal;
 use makingrest_dump::il2cpp::Types;
 use makingrest_dump::il2cpp::refs::RefQuery;
 use makingrest_dump::{Applied, EngineModel};
 use makingrest_payload::Payload;
-use makingrest_remote::RemoteDesktop;
-use makingrest_remote::protocol::MAX_TARGET_FILE_BYTES;
-use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::provider::ProviderId;
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
-use makingrest_wbcore::workbench::{
-    REMOTE_ENDPOINT_ENV, REMOTE_GAME_DIR_ENV, REMOTE_TARGET_EXE_ENV,
-};
-use makingrest_wbcore::{BinaryId, Mode, Source, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, Source, TypedFailure, WbResult, now_ms};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -636,48 +630,6 @@ fn engine_unknown(binary_id: &str) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The game a DMA run declared on the paired machine. Its paths are that machine's.
-struct RemoteGame {
-    exe: String,
-    /// The folder the agent may read in.
-    dir: String,
-    /// The folder the program itself is in.
-    exe_dir: String,
-    exe_name: String,
-    endpoint: Option<String>,
-}
-
-impl RemoteGame {
-    /// The declared game, unless `target` names a file on this machine. A pid is no reason
-    /// to stay local: in a DMA run the game's pid belongs to the paired machine.
-    fn declared(target: &str) -> Option<Self> {
-        let var = |name: &str| {
-            let value = std::env::var(name).ok()?;
-            Some(value.trim().to_string()).filter(|v| !v.is_empty())
-        };
-        let mode = var("MAKINGREST_MODE")?.parse::<Mode>().ok()?;
-        if mode != Mode::Dma || Path::new(target).is_file() {
-            return None;
-        }
-        let exe = var(REMOTE_TARGET_EXE_ENV)?;
-        let (exe_dir, exe_name) = exe.rsplit_once(['\\', '/'])?;
-        let (exe_dir, exe_name) = (exe_dir.to_string(), exe_name.to_string());
-        Some(Self {
-            dir: var(REMOTE_GAME_DIR_ENV).unwrap_or_else(|| exe_dir.clone()),
-            endpoint: var(REMOTE_ENDPOINT_ENV),
-            exe,
-            exe_dir,
-            exe_name,
-        })
-    }
-
-    /// Names this game's folders here. It is not the program's hash, because a Unity
-    /// launcher can stay the same while GameAssembly.dll changes.
-    fn key(&self) -> String {
-        sha256_hex(self.exe.to_lowercase().as_bytes())[..16].to_string()
-    }
-}
-
 /// Dumps the game declared on the paired machine from fresh copies of its files. Processes
 /// on this machine are never looked at.
 fn run_remote(
@@ -685,30 +637,8 @@ fn run_remote(
     engine_override: Option<&str>,
     session: Option<&WorkbenchSession>,
 ) -> Result<ExitCode, TypedFailure> {
-    let agent = RemoteDesktop::connect_stored(game.endpoint.as_deref())?
-        .with_target(Some(&game.exe), Some(&game.dir))?;
-    let key = game.key();
-    let files = common::workbench_dir().join("target-files").join(&key);
-    // Copies a file in the program's folder to the same place under `files`.
-    let fetch = |parts: &[&str]| -> WbResult<PathBuf> {
-        let dest = parts
-            .iter()
-            .fold(files.clone(), |path, part| path.join(part));
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                TypedFailure::new(
-                    "DumpWriteFailed",
-                    format!("could not create {}: {e}", parent.display()),
-                    "check the workbench folder is writable",
-                )
-            })?;
-        }
-        let remote = format!("{}\\{}", game.exe_dir, parts.join("\\"));
-        agent.fetch_target_file(&remote, &dest, MAX_TARGET_FILE_BYTES, &StopSignal::new())?;
-        Ok(dest)
-    };
-
-    let exe = fetch(&[&game.exe_name])?;
+    let files = game.connect()?;
+    let exe = files.fetch(&[game.exe_name()])?;
     let binary_id = BinaryId::of_file(&exe)
         .map_err(|e| {
             TypedFailure::new(
@@ -737,11 +667,11 @@ fn run_remote(
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     let data = format!("{stem}_Data");
-    let assembly = fetch(&["GameAssembly.dll"])?;
-    let metadata = fetch(&[&data, "il2cpp_data", "Metadata", "global-metadata.dat"])?;
+    let assembly = files.fetch(&["GameAssembly.dll"])?;
+    let metadata = files.fetch(&[&data, "il2cpp_data", "Metadata", "global-metadata.dat"])?;
     let out_dir = common::workbench_dir()
         .join("dumps")
-        .join(format!("il2cpp-{key}"));
+        .join(format!("il2cpp-{}", game.key()));
     run_il2cpp(&payload, &assembly, &metadata, &out_dir, &binary_id)
 }
 
