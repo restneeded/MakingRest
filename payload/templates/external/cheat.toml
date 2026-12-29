@@ -7,5 +7,6 @@ defines = ["WIN32_LEAN_AND_MEAN"]
 output = "cheat.exe"
 # driver = "process"
 # overlay = true
+# overlay_host = "standalone"
 # menu = "menu.json"   # optional overlay menu template; run-pinned templates are used automatically
 # libraries = ["user32"]
