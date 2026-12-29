@@ -42,9 +42,6 @@ pub struct BuildSpec {
     /// Runtime driver id for external builds, or empty for the default. Checked against the
     /// built-in catalog, but not used yet.
     pub driver: String,
-    /// Overlay host for external builds: `standalone`, or empty for the default. Checked, but
-    /// not used yet.
-    pub overlay_host: String,
     /// Source files for the EXE (external/dma) or the DLL (internal).
     pub sources: Vec<String>,
     /// Loader sources for internal mode (the loader injects the DLL).
@@ -171,23 +168,6 @@ pub fn build(
                     ids.join(" or ")
                 ),
                 "set driver to a supported id, or remove the driver line",
-            ));
-        }
-    }
-    let overlay_host = spec.overlay_host.trim().to_ascii_lowercase();
-    if !overlay_host.is_empty() {
-        if mode != "external" {
-            return Err(TypedFailure::invalid_argument(
-                format!("overlay_host `{overlay_host}` does not apply to {mode} builds"),
-                "remove the overlay_host line, or set mode = \"external\"",
-            ));
-        }
-        if overlay_host != "standalone" {
-            return Err(TypedFailure::invalid_argument(
-                format!(
-                    "unknown overlay host `{overlay_host}`; this build supports the standalone overlay host"
-                ),
-                "set overlay_host = \"standalone\", or remove the overlay_host line",
             ));
         }
     }

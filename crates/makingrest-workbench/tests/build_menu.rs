@@ -323,64 +323,6 @@ fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
     assert!(text.contains("process runtime driver"), "{text}");
 }
 
-#[test]
-fn the_standalone_overlay_host_builds_the_same_as_no_overlay_host() {
-    let env = Env::new();
-    let (spec, dir) = spec_dir(&env, false);
-    let plain = std::fs::read_to_string(&spec).unwrap();
-    let out = dir.join("build");
-    let omitted = json(&env.build(&spec, &out));
-    for host in ["", "standalone", " Standalone "] {
-        std::fs::write(&spec, format!("{plain}overlay_host = \"{host}\"\n")).unwrap();
-        let built = json(&env.build(&spec, &out));
-        assert_eq!(built, omitted, "overlay_host = {host:?}");
-    }
-}
-
-#[test]
-fn an_overlay_host_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
-    let env = Env::new();
-    let (spec, dir) = spec_dir(&env, false);
-    let plain = std::fs::read_to_string(&spec).unwrap();
-    let empty_root = env.dir.path().join("empty-root");
-    std::fs::create_dir_all(&empty_root).unwrap();
-    // There is no compiler here, so a host that passes the check fails on the toolchain.
-    let failure = |mode: &str, host: &str| -> Value {
-        let text = plain.replace("\"external\"", &format!("\"{mode}\""));
-        std::fs::write(&spec, format!("{text}overlay_host = \"{host}\"\n")).unwrap();
-        let out = env
-            .build_command(&spec, &dir.join("build"))
-            .env("MAKINGREST_ROOT", &empty_root)
-            .env_remove("MAKINGREST_CLANG")
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "{mode}, overlay_host = {host:?}");
-        let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
-        envelope_check::assert_error(&failure);
-        failure
-    };
-    assert_eq!(
-        failure("external", "standalone")["code"],
-        "BuildToolMissing"
-    );
-    for mode in ["internal", "dma"] {
-        assert_eq!(failure(mode, "")["code"], "BuildToolMissing", "{mode}");
-        let refused = failure(mode, "standalone");
-        assert_eq!(refused["code"], "InvalidArgument", "{mode}");
-        let text = refused.to_string();
-        assert!(
-            text.contains(&format!("does not apply to {mode} builds")),
-            "{text}"
-        );
-    }
-
-    let unknown = failure("external", "Injected");
-    assert_eq!(unknown["code"], "InvalidArgument");
-    let text = unknown.to_string();
-    assert!(text.contains("`injected`"), "{text}");
-    assert!(text.contains("standalone overlay host"), "{text}");
-}
-
 /// A payload root holding empty stand-ins for every file an overlay build compiles.
 fn fake_overlay_payload(env: &Env) -> PathBuf {
     let root = env.dir.path().join("root");
