@@ -13,6 +13,7 @@ pub mod mode;
 pub mod profile;
 pub mod prompt;
 pub mod provider;
+pub mod runtime_driver;
 pub mod session;
 pub mod source;
 pub mod taxonomy;
@@ -36,6 +37,7 @@ pub use prompt::prompt;
 pub use provider::{
     AttemptOutcome, AttemptStage, BridgeConfig, ProviderAttempt, ProviderId, ProviderStatus,
 };
+pub use runtime_driver::{RUNTIME_DRIVER_SCHEMA, RuntimeDriver};
 pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, TargetProvider, WorkbenchSession};
 pub use source::{Provenance, Source};
 pub use taxonomy::{AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus};

@@ -7,7 +7,7 @@ pub mod toolchain;
 
 use crate::common;
 use clap::Args;
-use makingrest_wbcore::{BinaryId, Diagnostic, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, Diagnostic, TypedFailure, WbResult, now_ms, runtime_driver};
 use manifest::{Artifact, BUILD_SCHEMA, BuildCommand, BuildManifest, MenuArtifact};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -39,7 +39,8 @@ pub struct BuildSpec {
     /// `external`, `internal`, or `dma`.
     pub mode: String,
     pub arch: String,
-    /// Runtime driver: `process`, or empty for the default. Checked, but not used yet.
+    /// Runtime driver id for external builds, or empty for the default. Checked against the
+    /// built-in catalog, but not used yet.
     pub driver: String,
     /// Source files for the EXE (external/dma) or the DLL (internal).
     pub sources: Vec<String>,
@@ -148,14 +149,25 @@ pub fn build(
             ));
         }
     };
-    match spec.driver.trim().to_ascii_lowercase().as_str() {
-        "" | "process" => {}
-        other => {
+    let driver = spec.driver.trim().to_ascii_lowercase();
+    if !driver.is_empty() {
+        if mode != "external" {
+            return Err(TypedFailure::invalid_argument(
+                format!("driver `{driver}` does not apply to {mode} builds"),
+                "remove the driver line, or set mode = \"external\"",
+            ));
+        }
+        let ids: Vec<String> = runtime_driver::builtin()?
+            .into_iter()
+            .map(|known| known.id)
+            .collect();
+        if !ids.contains(&driver) {
             return Err(TypedFailure::invalid_argument(
                 format!(
-                    "unknown runtime driver `{other}`; this build supports the process runtime driver"
+                    "unknown runtime driver `{driver}`; this build supports the {} runtime driver",
+                    ids.join(" or ")
                 ),
-                "set driver = \"process\", or remove the driver line",
+                "set driver to a supported id, or remove the driver line",
             ));
         }
     }

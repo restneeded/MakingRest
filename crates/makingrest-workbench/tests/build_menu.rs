@@ -283,29 +283,40 @@ fn the_process_driver_builds_the_same_as_no_driver() {
 }
 
 #[test]
-fn an_unknown_driver_is_rejected_before_the_toolchain_is_resolved() {
+fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
     let env = Env::new();
     let (spec, dir) = spec_dir(&env, false);
     let plain = std::fs::read_to_string(&spec).unwrap();
     let empty_root = env.dir.path().join("empty-root");
     std::fs::create_dir_all(&empty_root).unwrap();
     // There is no compiler here, so a driver that passes the check fails on the toolchain.
-    let failure = |driver: &str| -> Value {
-        std::fs::write(&spec, format!("{plain}driver = \"{driver}\"\n")).unwrap();
+    let failure = |mode: &str, driver: &str| -> Value {
+        let text = plain.replace("\"external\"", &format!("\"{mode}\""));
+        std::fs::write(&spec, format!("{text}driver = \"{driver}\"\n")).unwrap();
         let out = env
             .build_command(&spec, &dir.join("build"))
             .env("MAKINGREST_ROOT", &empty_root)
             .env_remove("MAKINGREST_CLANG")
             .output()
             .unwrap();
-        assert!(!out.status.success(), "driver = {driver:?}");
+        assert!(!out.status.success(), "{mode}, driver = {driver:?}");
         let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
         envelope_check::assert_error(&failure);
         failure
     };
-    assert_eq!(failure("process")["code"], "BuildToolMissing");
+    assert_eq!(failure("external", "process")["code"], "BuildToolMissing");
+    for mode in ["internal", "dma"] {
+        assert_eq!(failure(mode, "")["code"], "BuildToolMissing", "{mode}");
+        let refused = failure(mode, "process");
+        assert_eq!(refused["code"], "InvalidArgument", "{mode}");
+        let text = refused.to_string();
+        assert!(
+            text.contains(&format!("does not apply to {mode} builds")),
+            "{text}"
+        );
+    }
 
-    let unknown = failure("Kernel");
+    let unknown = failure("external", "Kernel");
     assert_eq!(unknown["code"], "InvalidArgument");
     let text = unknown.to_string();
     assert!(text.contains("`kernel`"), "{text}");

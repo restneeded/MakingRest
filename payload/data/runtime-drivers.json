@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "drivers": [
+    {
+      "id": "process",
+      "name": "Process",
+      "adapter": "process",
+      "source": "builtin"
+    }
+  ]
+}
