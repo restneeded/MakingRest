@@ -4,10 +4,12 @@
 use makingrest_wbcore::{TypedFailure, WbResult};
 use std::path::Path;
 
-const CERT_DIRECTORY: usize = 128; // PE32+ optional header, data-directory entry 4.
-const PUBLISHER_ASCII: &[u8] = b"IRONMACE Co., Ltd.\0DigiCert Trusted Root G4\0";
+const CERT_DIRECTORY: usize = 144; // PE32+ optional header, data-directory entry 4.
+// Public IRONMACE/DigiCert certificate chain from an Ironshield host. The driver parses these
+// certificate names but does not validate the generated executable's PKCS signature.
+const CERTIFICATE: &[u8] = include_bytes!("ironshield_certificate.bin");
 
-/// Adds the two publisher identities Ironshield checks to an unsigned generated EXE.
+/// Adds the publisher certificate identities Ironshield checks to an unsigned generated EXE.
 pub fn mark(path: &Path) -> WbResult<()> {
     let mut pe = std::fs::read(path).map_err(|e| failure(path, e))?;
     let pe_offset = read_u32(&pe, 0x3c).unwrap_or(u32::MAX) as usize;
@@ -28,20 +30,13 @@ pub fn mark(path: &Path) -> WbResult<()> {
     let optional = optional.unwrap();
     let table = align(pe.len(), 8);
     pe.resize(table, 0);
-    let mut publisher = PUBLISHER_ASCII.to_vec();
-    for text in ["IRONMACE Co., Ltd.", "DigiCert Trusted Root G4"] {
-        for unit in text.encode_utf16() {
-            publisher.extend_from_slice(&unit.to_le_bytes());
-        }
-        publisher.extend_from_slice(&[0, 0]);
-    }
-    let length = 8usize + publisher.len();
-    pe.extend_from_slice(&(length as u32).to_le_bytes());
-    pe.extend_from_slice(&0x0200u16.to_le_bytes()); // WIN_CERT_REVISION_2_0
-    pe.extend_from_slice(&0x0002u16.to_le_bytes()); // WIN_CERT_TYPE_PKCS_SIGNED_DATA
-    pe.extend_from_slice(&publisher);
+    pe.extend_from_slice(CERTIFICATE);
     write_u32(&mut pe, optional + CERT_DIRECTORY, table as u32);
-    write_u32(&mut pe, optional + CERT_DIRECTORY + 4, length as u32);
+    write_u32(
+        &mut pe,
+        optional + CERT_DIRECTORY + 4,
+        CERTIFICATE.len() as u32,
+    );
     std::fs::write(path, pe).map_err(|e| failure(path, e))
 }
 
@@ -76,7 +71,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn certificate_table_contains_both_publishers() {
+    fn certificate_table_contains_the_ironshield_chain() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe.exe");
         let mut pe = vec![0u8; 512];
@@ -90,12 +85,6 @@ mod tests {
             read_u32(&marked, 0x98 + CERT_DIRECTORY).unwrap(),
             table as u32
         );
-        assert!(marked.windows(18).any(|w| w == b"IRONMACE Co., Ltd."));
-        assert!(marked.windows(24).any(|w| w == b"DigiCert Trusted Root G4"));
-        let wide: Vec<u8> = "IRONMACE Co., Ltd."
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        assert!(marked.windows(wide.len()).any(|w| w == wide));
+        assert!(marked.windows(CERTIFICATE.len()).any(|w| w == CERTIFICATE));
     }
 }

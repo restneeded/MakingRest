@@ -1504,8 +1504,8 @@ mod live {
             let built = json(&command.output().unwrap());
             assert_eq!(built["ok"], true);
             let exe = std::fs::read(out.join("cheat.exe")).unwrap();
-            assert!(exe.windows(18).any(|w| w == b"IRONMACE Co., Ltd."));
-            assert!(exe.windows(24).any(|w| w == b"DigiCert Trusted Root G4"));
+            let certificate = include_bytes!("../src/build/ironshield_certificate.bin");
+            assert!(exe.windows(certificate.len()).any(|w| w == certificate));
             let status = Command::new(out.join("cheat.exe")).status().unwrap();
             assert!(
                 status.success(),
