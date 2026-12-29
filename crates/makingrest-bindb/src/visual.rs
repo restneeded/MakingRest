@@ -194,6 +194,9 @@ pub struct RoleBinding {
     /// Then it is unknown, which is not visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age_ms: Option<u64>,
+    /// The entity list has empty entries between its entities, so a null does not end it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse: bool,
     /// The game has no such data.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub absent: bool,
@@ -285,6 +288,9 @@ pub struct ReadyRole {
     /// The visibility is unknown when this has not changed for so long.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_age_ms: Option<u64>,
+    /// A null entry of the entity list is skipped and does not end it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sparse: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceFact>,
     pub status: FactStatus,
@@ -307,6 +313,9 @@ impl fmt::Display for ReadyRole {
         }
         if let Some(age) = self.max_age_ms {
             write!(f, " unknown after {age} ms without a change")?;
+        }
+        if self.sparse {
+            f.write_str(" sparse")?;
         }
         if let Some(source) = &self.source {
             write!(f, " | {} `{}`", source.kind, source.key)?;
@@ -605,6 +614,7 @@ fn check(
         min: binding.min,
         max: binding.max,
         max_age_ms: binding.max_age_ms,
+        sparse: binding.sparse,
         source: None,
         status: stored.status,
         carried_from: stored.carried_from.clone(),
@@ -718,6 +728,7 @@ fn only_its_own_settings(role: &Role, binding: &RoleBinding) -> Result<(), Strin
             binding.max_age_ms.is_some(),
             role.name == "visibility_generation",
         ),
+        ("sparse", binding.sparse, role.name == "entity_list"),
     ];
     if binding.absent && !role.optional {
         return Err("it cannot be absent".into());

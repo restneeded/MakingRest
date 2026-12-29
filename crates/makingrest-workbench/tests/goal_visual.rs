@@ -266,6 +266,37 @@ fn a_path_leads_through_a_component_to_a_field() {
 }
 
 #[test]
+fn only_the_entity_list_can_be_sparse() {
+    let env = Env::new();
+    let sparse = |at: usize, value: Value| {
+        let mut batch = recipe();
+        batch[at]["sparse"] = value;
+        batch
+    };
+    for (at, role) in [
+        (0, "view_matrix"),
+        (2, "list_stride"),
+        (3, "local_player"),
+        (5, "health"),
+    ] {
+        let part = format!("batch entry {at}: {role}: it takes no sparse");
+        env.refuses(&sparse(at, json!(true)), "InvalidArgument", &part);
+    }
+    env.refuses(&sparse(1, json!(1)), "InvalidArgument", "");
+
+    let list = |value: Value| {
+        let batch = sparse(1, value).to_string();
+        let bound = env.ok(&["goal", "visual-bind", "--batch", &batch]);
+        assert_eq!(bound["visual"]["status"], "READY", "{bound}");
+        let status = env.ok(&["goal", "visual-status"]);
+        let stored = bound["facts"][1]["value"].get("sparse").cloned();
+        (stored, status["roles"][1].get("sparse").cloned())
+    };
+    assert_eq!(list(json!(true)), (Some(json!(true)), Some(json!(true))));
+    assert_eq!(list(json!(false)), (None, None));
+}
+
+#[test]
 fn visibility_is_bound_and_reported_apart_from_other_roles() {
     let env = Env::new();
     let feature = |name: &str| env.ok(&["goal", "visual-status", "--feature", name]);

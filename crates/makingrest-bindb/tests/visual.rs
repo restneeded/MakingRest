@@ -677,7 +677,10 @@ fn an_update_keeps_the_roles_whose_signature_has_one_match() {
         &old,
         vec![
             signed("view_matrix", "matrix", "f32[16]"),
-            signed("entity_list", "list", "ptr"),
+            RoleBinding {
+                sparse: true,
+                ..signed("entity_list", "list", "ptr")
+            },
             role(json!({"role": "list_stride", "stride": 8})),
             signed("local_player", "player", "ptr"),
             sourced("feet", "field", "Entity::position", "f32[3]"),
@@ -730,6 +733,7 @@ fn an_update_keeps_the_roles_whose_signature_has_one_match() {
     for role in &status.roles {
         assert_eq!(role.status, FactStatus::Inferred);
         assert_eq!(role.carried_from.as_deref(), Some(old.as_str()));
+        assert_eq!(role.sparse, role.role == "entity_list");
     }
     // The mask leaves the new displacement open, so the old one is not used.
     assert_eq!(
@@ -745,6 +749,53 @@ fn an_update_keeps_the_roles_whose_signature_has_one_match() {
     let before = db.export_jsonl().unwrap();
     assert!(carry(&mut db).visual_roles.is_empty());
     assert_eq!(db.export_jsonl().unwrap(), before);
+}
+
+#[test]
+fn only_an_entity_list_is_sparse_and_an_old_one_is_not() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "a".repeat(64);
+    discover(&mut db, &binary);
+    // A recipe from before the setting has no `sparse`, and is still stored without it.
+    let old = sourced("entity_list", "binding", "World::entities", "ptr");
+    assert!(!old.sparse);
+    assert_eq!(serde_json::to_value(&old).unwrap().get("sparse"), None);
+    let status = bind(&mut db, &binary, required()).unwrap();
+    assert!(status.roles.iter().all(|role| !role.sparse));
+    bind(&mut db, &binary, optional()).unwrap();
+
+    for binding in required().into_iter().chain(optional()) {
+        if binding.role == "entity_list" {
+            continue;
+        }
+        let name = binding.role.clone();
+        let sparse = RoleBinding {
+            sparse: true,
+            ..binding
+        };
+        let err = bind(&mut db, &binary, vec![sparse]).unwrap_err();
+        assert!(err.contains("it takes no sparse"), "{name}: {err}");
+    }
+
+    let sparse = RoleBinding {
+        sparse: true,
+        ..old.clone()
+    };
+    let text = serde_json::to_string(&sparse).unwrap();
+    assert_eq!(serde_json::from_str::<RoleBinding>(&text).unwrap(), sparse);
+    let confirmed = db
+        .bind_visual_roles(&binary, vec![(sparse, true)], &source())
+        .unwrap()
+        .1;
+    let list = &confirmed.roles[1];
+    assert!(list.sparse);
+    assert_eq!(
+        list.to_string(),
+        "entity_list = game.exe+0x5100 ptr sparse | binding `World::entities`"
+    );
+    // It is part of what was confirmed.
+    let err = bind(&mut db, &binary, vec![old]).unwrap_err();
+    assert!(err.contains("it is confirmed"), "{err}");
 }
 
 #[test]

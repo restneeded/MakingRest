@@ -250,9 +250,11 @@ pub fn evaluate_entity_role(
     })
 }
 
-/// Reads the distinct entity pointers of a null-terminated list, in order. The list is at the
-/// address in `entity_list_role` if its type is `ptr`, and at the role itself if it is `inline`.
-/// A list with more than `maximum` entries is an error, and is never cut short.
+/// Reads the distinct entity pointers of a list, in order. The list is at the address in
+/// `entity_list_role` if its type is `ptr`, and at the role itself if it is `inline`.
+/// A null ends the list, and one with more than `maximum` entries is an error and is never cut
+/// short. A sparse list has no end of its own: its first `maximum` entries are read, and the
+/// nulls among them are skipped.
 pub fn evaluate_entity_list(
     root: &dyn MemoryAccess,
     entity_list_role: &ReadyRole,
@@ -323,8 +325,11 @@ pub fn evaluate_entity_list(
     if array_base == 0 {
         return Ok(entities);
     }
-    // The entry after the last allowed one must be the null that ends the list.
-    for index in 0..=maximum {
+    let sparse = entity_list_role.sparse;
+    // Unless the list is sparse, the entry after the last allowed one must be the null that
+    // ends it.
+    let count = if sparse { maximum } else { maximum + 1 };
+    for index in 0..count {
         let entry = (index as u64)
             .checked_mul(stride)
             .and_then(|offset| array_base.checked_add(offset))
@@ -339,6 +344,9 @@ pub fn evaluate_entity_list(
             })?;
         let entity = read_u64(root, entry)?;
         if entity == 0 {
+            if sparse {
+                continue;
+            }
             break;
         }
         if index == maximum {

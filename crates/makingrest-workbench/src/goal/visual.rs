@@ -38,6 +38,8 @@ pub struct VisualBindArgs {
     /// of what it points to.
     /// `ty` can be left out when the fact has a type of the role. For entity_list and
     /// skeleton_root it is `ptr`, or `inline` when the array itself is there.
+    /// The first null entry ends entity_list. With `"sparse": true` empty entries are skipped
+    /// instead, and every entry up to the maximum of the check is read.
     /// list_stride takes `stride`, and bone_links takes `links` such as `[[0, 1], [1, 2]]`.
     /// visibility is a field of every entity, and any value but 0 is visible. bone_visibility
     /// is a number with a bit for each bone index, or `ptr` or `inline` for an array with a
@@ -76,6 +78,8 @@ struct Request {
     links: Option<Vec<(u32, u32)>>,
     bone: Option<u32>,
     max_age_ms: Option<u64>,
+    #[serde(default)]
+    sparse: bool,
     #[serde(default)]
     absent: bool,
     evidence: String,
@@ -152,6 +156,7 @@ fn check(request: Request) -> WbResult<(RoleBinding, bool)> {
         links: request.links,
         bone: request.bone,
         max_age_ms: request.max_age_ms,
+        sparse: request.sparse,
         absent: request.absent,
         evidence,
     };

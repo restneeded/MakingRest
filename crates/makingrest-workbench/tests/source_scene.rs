@@ -166,8 +166,12 @@ impl MemoryAccess for Game {
     }
 }
 
-/// Imports the dump and binds the roles to its facts.
 fn recipe() -> VisualStatus {
+    recipe_of(false)
+}
+
+/// Imports the dump and binds the roles to its facts.
+fn recipe_of(sparse: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.json");
     std::fs::write(&path, DUMP).unwrap();
@@ -196,7 +200,8 @@ fn recipe() -> VisualStatus {
     let from = |key: &str| json!({"kind": "field", "key": key});
     let mut roles = vec![
         json!({"role": "view_matrix", "source": from("Globals::viewMatrix"), "ty": "f32[16]"}),
-        json!({"role": "entity_list", "source": from("Globals::entityList"), "ty": "inline"}),
+        json!({"role": "entity_list", "source": from("Globals::entityList"), "ty": "inline",
+               "sparse": sparse}),
         json!({"role": "list_stride", "stride": STRIDE}),
         json!({"role": "local_player", "source": from("Globals::localPlayer"), "ty": "ptr"}),
         json!({"role": "world_position", "source": from("CSceneNode::m_vecAbsOrigin"),
@@ -297,12 +302,28 @@ fn a_native_entity_list_is_bounded_and_ends_at_its_first_gap() {
     let error = scene(&game, &recipe, 2).unwrap_err();
     assert_eq!(error.code, "EntityListTooLong");
 
-    // A free slot ends the list, so a game that leaves slots free between its entities needs
-    // another list. This is a limit of every recipe.
+    // A free slot ends the list, unless the recipe says that it is sparse.
     game.pointer(record(1), 0);
     let found = scene(&game, &recipe, 3).unwrap();
     assert_eq!(listed(&found), [player(0)]);
     assert_eq!(found.errors, []);
+}
+
+#[test]
+fn a_sparse_native_entity_list_is_read_past_its_gaps() {
+    let recipe = recipe_of(true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let mut game = Game::new(&[[NEAR, FAR], [FAR, NEAR], [NEAR, FAR], [FAR, NEAR]]);
+    // The first and third slots are free, and so are all after the fourth.
+    for index in [0, 2] {
+        game.pointer(record(index), 0);
+    }
+    let found = scene(&game, &recipe, 8).unwrap();
+    assert_eq!(listed(&found), [player(1), player(3)]);
+    assert_eq!(found.errors, []);
+    // The maximum is where the list is no longer read, not an error.
+    let found = scene(&game, &recipe, 3).unwrap();
+    assert_eq!(listed(&found), [player(1)]);
 }
 
 #[test]

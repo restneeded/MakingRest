@@ -104,6 +104,7 @@ fn ready(location: Location, ty: Option<&str>) -> ReadyRole {
         min: None,
         max: None,
         max_age_ms: None,
+        sparse: false,
         source: None,
         status: FactStatus::Confirmed,
         carried_from: None,
@@ -657,6 +658,85 @@ fn an_entity_list_is_never_cut_short() {
     assert_eq!(root.reads().len(), 1 + 3001);
 }
 
+fn sparse(role: ReadyRole) -> ReadyRole {
+    ReadyRole {
+        sparse: true,
+        ..list(role)
+    }
+}
+
+#[test]
+fn a_sparse_entity_list_is_read_past_its_nulls() {
+    for step in [8, 24] {
+        // An entity after a null is found, once, and the entry after the maximum is not read.
+        let entries = [0, 0xA0, 0, 0, 0xB0, 0xA0, 0xC0, 0, 0xD0];
+        let items = (0..8).map(|index| (LIST + index * step, 8));
+        for (role, first) in [
+            (global(0x100, "inline"), None),
+            (global(0x8, "ptr"), Some((0x1008, 8))),
+        ] {
+            let root = list_root(&entries, step as usize);
+            let found = evaluate_entity_list(&root, &sparse(role), &stride(step), 8).unwrap();
+            assert_eq!(found, [0xA0, 0xB0, 0xC0]);
+            let reads: Vec<_> = first.into_iter().chain(items.clone()).collect();
+            assert_eq!(root.reads(), reads);
+        }
+        // Without the setting its first null still ends the list.
+        let root = list_root(&entries, step as usize);
+        let role = list(global(0x100, "inline"));
+        let found = evaluate_entity_list(&root, &role, &stride(step), 8).unwrap();
+        assert_eq!(found, Vec::<u64>::new());
+        assert_eq!(root.reads(), [(LIST, 8)]);
+    }
+}
+
+#[test]
+fn a_sparse_entity_list_without_entities_is_read_to_the_maximum() {
+    let root = list_root(&[0; 6], 8);
+    let role = sparse(global(0x100, "inline"));
+    let found = evaluate_entity_list(&root, &role, &stride(8), 5).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    assert_eq!(root.reads().len(), 5);
+
+    // There is no list.
+    let root = FakeRoot::new(&[(0x8, 0)]);
+    let role = sparse(global(0x8, "ptr"));
+    let found = evaluate_entity_list(&root, &role, &stride(8), 5).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    assert_eq!(root.reads(), [(0x1008, 8)]);
+}
+
+#[test]
+fn a_sparse_entity_list_has_the_same_bounds_and_errors() {
+    let role = sparse(global(0x100, "inline"));
+    let mut entries = vec![0; 3001];
+    entries[2999] = 0xA0;
+    entries[3000] = 0xB0;
+    let root = list_root(&entries, 8);
+    let found = evaluate_entity_list(&root, &role, &stride(8), 3000).unwrap();
+    assert_eq!(found, [0xA0]);
+    assert_eq!(root.reads().len(), 3000);
+    for maximum in [0, 3001] {
+        let err = evaluate_entity_list(&root, &role, &stride(8), maximum).unwrap_err();
+        assert_eq!(err.code, "InvalidArgument");
+    }
+    assert_eq!(root.reads().len(), 3000);
+
+    let root = list_root(&[0, 0xA0], 8);
+    let err = evaluate_entity_list(&root, &role, &stride(u64::MAX), 10).unwrap_err();
+    assert_eq!(err.code, "InvalidArgument");
+    assert_eq!(root.reads(), [(LIST, 8)]);
+
+    // Memory ends before the maximum, here inside the second entry.
+    let mut root = list_root(&[0xA0, 0], 8);
+    root.data.truncate(0x10C);
+    let err = evaluate_entity_list(&root, &role, &stride(8), 10).unwrap_err();
+    assert_eq!(err.code, "PartialRead");
+    // The entry after the maximum is not needed.
+    let found = evaluate_entity_list(&root, &role, &stride(8), 1).unwrap();
+    assert_eq!(found, [0xA0]);
+}
+
 /// A role with `values` as the bytes of an array of `float`, which is f32 or f64.
 fn floats(role: &'static str, float: &str, values: &[f64]) -> EvaluatedRole {
     let bytes = values
@@ -960,6 +1040,19 @@ fn a_scene_without_entities_is_only_the_camera() {
     assert_eq!(frame.camera.address, CAMERA);
     assert_eq!(frame.entities, []);
     assert_eq!(frame.errors, []);
+}
+
+#[test]
+fn a_scene_of_a_sparse_list_has_the_entities_after_a_gap() {
+    let mut root = scene_root(&[(SHOWN, SHOWN); 4]);
+    for index in [0, 2] {
+        put(&mut root, SCENE_LIST + index * 8, &[0; 8]);
+    }
+    let visual = visual_with(sparse(global(0x8, "ptr")));
+    let frame = evaluate_scene(&root, &visual, 800, 400, 4).unwrap();
+    assert_eq!(frame.errors, []);
+    let found: Vec<_> = frame.entities.iter().map(|found| found.entity).collect();
+    assert_eq!(found, [entity(1), entity(3)]);
 }
 
 #[test]
