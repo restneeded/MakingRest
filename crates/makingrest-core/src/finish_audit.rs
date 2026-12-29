@@ -317,6 +317,8 @@ const TRACKING_RULES: &str = "\
     - Timed visual tracking evidence is a timed screen recording: one picture of four frames, in order from left to right and then top to bottom. A screenshot, a click, a ui_tree, a visual check, or a command is not.\n\
     - Judge it from the picture of the recording, attached to this message, not from what its text or the claim says. When that picture is not attached, the requirement is not met.\n\
     - Compare the frames. It is met only when the real targets or the camera move between them and what is drawn stays on the same targets in every frame. Not met: a drawing that is frozen, trails behind, sits beside its target, or is missing in a frame; no target in view; or four frames in which nothing moves.\n\
+    - Every frame must show the real scene, with the real target and the drawing on it together in the same picture. Frames that show drawings only on an isolated transparent or black window, without the real game scene and its target, do not prove attachment or tracking, even if the drawing moves.\n\
+    - Text claims, projected coordinates, logs, or a moving drawing alone never stand in for seeing the real target and the drawing together.\n\
     - A self-test, a demo scene, or made-up targets and positions, even recorded, does not show tracking of the live targets.\n";
 
 /// The one message of the audit request.
@@ -669,6 +671,13 @@ mod tests {
         }
     }
 
+    /// What the audit is told about a recording of the overlay without the scene behind it.
+    const COMPOSITE_RULES: [&str; 3] = [
+        "Every frame must show the real scene, with the real target and the drawing on it together in the same picture.",
+        "drawings only on an isolated transparent or black window, without the real game scene and its target, do not prove attachment or tracking, even if the drawing moves.",
+        "Text claims, projected coordinates, logs, or a moving drawing alone never stand in for seeing the real target and the drawing together.",
+    ];
+
     const COMPLAINT: &str = "This is a previous cheat for my game that needs to be fixed, im having esp issues not attaching to players";
 
     /// A result with a saved picture, and the times of its frames when it has any.
@@ -818,6 +827,9 @@ mod tests {
         );
         assert!(text.contains("(needs a screenshot)"), "{text}");
         assert!(!text.contains(TRACKING_RULES), "{text}");
+        for part in COMPOSITE_RULES {
+            assert!(!text.contains(part), "{part}\n{text}");
+        }
     }
 
     #[test]
@@ -844,16 +856,22 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}\n{text}");
         }
+        for part in COMPOSITE_RULES {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
 
-        // A recorded self-test is of the right kind, so the reader's no has to stand.
-        let entries: Vec<Value> = requirements
-            .iter()
-            .map(|r| json!({"id": r.id, "met": false, "evidence": ["E2"], "why": "a self-test scene"}))
-            .collect();
-        let reply = json!({"requirements": entries}).to_string();
-        let audit = judge(&reply, &requirements, &catalog).unwrap();
-        assert!(met(&audit).iter().all(|m| !m));
-        assert_eq!(audit.findings[0].note, "a self-test scene");
+        // A recorded self-test or bare overlay is of the right kind, so the reader's no has
+        // to stand.
+        for why in ["a self-test scene", "only the overlay on a black window"] {
+            let entries: Vec<Value> = requirements
+                .iter()
+                .map(|r| json!({"id": r.id, "met": false, "evidence": ["E2"], "why": why}))
+                .collect();
+            let reply = json!({"requirements": entries}).to_string();
+            let audit = judge(&reply, &requirements, &catalog).unwrap();
+            assert!(met(&audit).iter().all(|m| !m));
+            assert_eq!(audit.findings[0].note, why);
+        }
     }
 
     #[test]
