@@ -59,6 +59,25 @@ executable = 'C:\Program Files\MakingRest\payload\bin\makingrest-xhunter2-bridge
 
 Run MakingRest elevated when the driver is first loaded. The bridge supports live reads, modules, and memory regions, but not writes. Select `configured_bridge` with the normal backend controls. MakingRest validates known bytes before using it and never falls back to process access if the driver fails. DMA remains a separate mode.
 
+### Named bridges
+
+`[workbench.bridge_catalog]` is an optional list of named bridges. It is only stored for now: runs still use `[workbench.bridge]`, which it does not change. Versions of MakingRest without this key refuse a file that has it.
+
+```toml
+[workbench.bridge_catalog]
+version = 1                        # required
+
+[[workbench.bridge_catalog.entries]]
+id = "lab"                         # unique; lowercase letters, digits, - and _
+name = "Lab bridge"
+
+[workbench.bridge_catalog.entries.config]   # the same keys as [workbench.bridge]
+executable = 'C:\Tools\lab-bridge.exe'
+args = ["--device", "0"]
+timeout_ms = 5000
+max_message_bytes = 16777216
+```
+
 ## Providers
 
 Add a provider, or change a [built in one](providers.md#built-in-providers), under its name. This one runs with `--model lab` or `--model lab:<model>`.

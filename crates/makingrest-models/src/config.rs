@@ -70,6 +70,8 @@ pub struct WorkbenchSection {
     pub overlay_process: Option<String>,
     /// The memory bridge program to run, with its arguments and limits.
     pub bridge: Option<makingrest_wbcore::BridgeConfig>,
+    /// Named bridge programs, kept apart from `bridge`. Runs do not use them yet.
+    pub bridge_catalog: Option<makingrest_wbcore::BridgeCatalog>,
 }
 
 /// Legacy: the retired Cheat Engine backend. Every key is accepted and ignored.
@@ -640,5 +642,142 @@ effort = "xhigh"
         let relative = parse("[workbench.bridge]\nexecutable = \"bridge.exe\"\n").unwrap();
         assert_eq!(relative.validate().unwrap_err().code, "BridgeConfigInvalid");
         assert!(Config::parse(&format!("{text}unknown = 1\n")).is_err());
+    }
+
+    /// A catalog of one bridge, `lab`, with only the required keys.
+    fn bridge_catalog_text() -> String {
+        format!(
+            "[workbench.bridge_catalog]\nversion = 1\n\n\
+             [[workbench.bridge_catalog.entries]]\nid = \"lab\"\nname = \"Lab bridge\"\n\n\
+             [workbench.bridge_catalog.entries.config]\nexecutable = '{}'\n",
+            std::env::temp_dir().join("lab.exe").display()
+        )
+    }
+
+    #[test]
+    fn the_bridge_catalog_is_optional_and_leaves_the_single_bridge_alone() {
+        let program = std::env::temp_dir().join("bridge.exe");
+        let single = format!(
+            "[workbench.bridge]\nexecutable = '{}'\nargs = [\"--device\", \"a b\"]\n",
+            program.display()
+        );
+        let old = Config::parse(&single).unwrap().workbench;
+        assert!(old.bridge.is_some());
+        assert!(old.bridge_catalog.is_none());
+
+        let both = Config::parse(&format!("{single}\n{}", bridge_catalog_text()))
+            .unwrap()
+            .workbench;
+        assert_eq!(both.bridge, old.bridge);
+        assert_eq!(both.bridge_catalog.unwrap().entries.len(), 1);
+
+        let only = Config::parse(&bridge_catalog_text()).unwrap().workbench;
+        assert!(only.bridge.is_none());
+        assert!(only.bridge_catalog.is_some());
+    }
+
+    #[test]
+    fn the_bridge_catalog_fills_defaults_and_round_trips() {
+        #[derive(serde::Serialize)]
+        struct Workbench<'a> {
+            bridge_catalog: &'a makingrest_wbcore::BridgeCatalog,
+        }
+        #[derive(serde::Serialize)]
+        struct File<'a> {
+            workbench: Workbench<'a>,
+        }
+
+        let parse = |text: &str| Config::parse(text).unwrap().workbench.bridge_catalog;
+        let mut catalog = parse(&bridge_catalog_text()).unwrap();
+        catalog.validate().unwrap();
+        assert_eq!(catalog.version, makingrest_wbcore::BRIDGE_CATALOG_VERSION);
+        let lab = &catalog.entries[0];
+        assert_eq!((lab.id.as_str(), lab.name.as_str()), ("lab", "Lab bridge"));
+        assert!(lab.config.args.is_empty());
+        assert_eq!(lab.config.timeout_ms, 5_000);
+        assert_eq!(lab.config.max_message_bytes, 16 * 1024 * 1024);
+
+        let mut second = lab.clone();
+        second.id = "lab-2".into();
+        second.config.args = vec!["--device".into(), "a b".into()];
+        second.config.timeout_ms = 9_000;
+        second.config.max_message_bytes = 8_192;
+        catalog.entries.push(second);
+        catalog.validate().unwrap();
+        let saved = toml::to_string(&File {
+            workbench: Workbench {
+                bridge_catalog: &catalog,
+            },
+        })
+        .unwrap();
+        assert_eq!(parse(&saved), Some(catalog));
+
+        let empty = parse("[workbench.bridge_catalog]\nversion = 1\n").unwrap();
+        assert!(empty.entries.is_empty());
+        empty.validate().unwrap();
+    }
+
+    #[test]
+    fn a_bad_bridge_catalog_parses_but_does_not_validate() {
+        let text = bridge_catalog_text();
+        let good = Config::parse(&text)
+            .unwrap()
+            .workbench
+            .bridge_catalog
+            .unwrap();
+        let error = |from: &str, to: &str| {
+            let changed = text.replace(from, to);
+            assert_ne!(changed, text, "{from}");
+            let config = Config::parse(&changed).unwrap();
+            config
+                .workbench
+                .bridge_catalog
+                .unwrap()
+                .validate()
+                .unwrap_err()
+        };
+        for (from, to) in [
+            ("version = 1", "version = 0"),
+            ("version = 1", "version = 2"),
+            ("id = \"lab\"", "id = \"\""),
+            ("id = \"lab\"", "id = \"Lab Bridge\""),
+            ("id = \"lab\"", "id = \"../lab\""),
+            ("name = \"Lab bridge\"", "name = \"  \""),
+        ] {
+            assert_eq!(error(from, to).code, "BridgeCatalogInvalid", "{to}");
+        }
+
+        let mut twice = good.clone();
+        twice.entries.push(good.entries[0].clone());
+        let duplicate = twice.validate().unwrap_err();
+        assert_eq!(duplicate.code, "BridgeCatalogInvalid");
+        assert!(duplicate.message.contains("more than once"));
+
+        // Every entry's own settings are checked, and the failure names the entry.
+        let mut nested = good.clone();
+        let mut second = good.entries[0].clone();
+        second.id = "second".into();
+        second.config.timeout_ms = 0;
+        nested.entries.push(second);
+        let nested = nested.validate().unwrap_err();
+        assert_eq!(nested.code, "BridgeConfigInvalid");
+        assert!(nested.message.contains("`second`"), "{}", nested.message);
+    }
+
+    #[test]
+    fn the_bridge_catalog_refuses_unknown_and_missing_keys() {
+        let text = bridge_catalog_text();
+        for (from, to) in [
+            ("version = 1\n", "version = 1\nunknown = 1\n"),
+            ("id = \"lab\"\n", "id = \"lab\"\nunknown = 1\n"),
+            ("executable = ", "unknown = 1\nexecutable = "),
+            ("version = 1\n", ""),
+            ("id = \"lab\"\n", ""),
+            ("name = \"Lab bridge\"\n", ""),
+        ] {
+            let changed = text.replace(from, to);
+            assert_ne!(changed, text, "{from}");
+            assert!(Config::parse(&changed).is_err(), "{changed}");
+        }
     }
 }

@@ -668,6 +668,28 @@ path = \"mem.db\"",
     }
 
     #[test]
+    fn saving_defaults_keeps_the_bridge_catalog() {
+        let raw = "[workbench.bridge_catalog]\nversion = 1\n\n\
+                   [[workbench.bridge_catalog.entries]]\nid = \"lab\"\nname = \"Lab bridge\"\n\n\
+                   [workbench.bridge_catalog.entries.config]\nexecutable = 'C:\\Tools\\lab.exe'\nargs = [\"--device\", \"a b\"]\n";
+        let before = Config::parse(raw).unwrap().workbench.bridge_catalog;
+        assert!(before.is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(dir.path()).0;
+        fs::write(&path, raw).unwrap();
+        for mode in ["dma", "external"] {
+            let d = Defaults {
+                workbench_mode: mode.into(),
+                ..Default::default()
+            };
+            save(dir.path(), &d).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            let after = Config::parse(&text).unwrap().workbench;
+            assert_eq!(after.bridge_catalog, before, "{text}");
+        }
+    }
+
+    #[test]
     fn dma_through_the_paired_agent_is_read_from_the_file_and_never_written() {
         let dir = tempfile::tempdir().unwrap();
         let read_with = |raw: &str| {

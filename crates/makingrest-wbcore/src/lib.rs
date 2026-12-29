@@ -34,7 +34,8 @@ pub use profile::{
 };
 pub use prompt::prompt;
 pub use provider::{
-    AttemptOutcome, AttemptStage, BridgeConfig, ProviderAttempt, ProviderId, ProviderStatus,
+    AttemptOutcome, AttemptStage, BRIDGE_CATALOG_VERSION, BridgeCatalog, BridgeConfig, NamedBridge,
+    ProviderAttempt, ProviderId, ProviderStatus,
 };
 pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, TargetProvider, WorkbenchSession};
 pub use source::{Provenance, Source};

@@ -2,7 +2,9 @@
 
 use crate::error::{TypedFailure, WbResult};
 use crate::ids::BinaryId;
+use crate::menu::valid_slug;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// The failure code when the bridge is asked for but none is set up.
@@ -10,6 +12,9 @@ pub const BRIDGE_NOT_CONFIGURED: &str = "BridgeNotConfigured";
 
 /// The variable that carries the run's bridge settings, as JSON, to the workbench helper.
 pub const BRIDGE_ENV: &str = "MAKINGREST_BRIDGE";
+
+/// The bridge catalog version this build reads.
+pub const BRIDGE_CATALOG_VERSION: u32 = 1;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
@@ -189,5 +194,68 @@ impl BridgeConfig {
     /// The most memory one read or write can carry within the message limit.
     pub fn max_data_bytes(&self) -> usize {
         self.max_message_bytes.saturating_sub(ENVELOPE_BYTES) / 2
+    }
+}
+
+/// A versioned list of named bridges. It is separate from the single configured bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeCatalog {
+    /// Always written out. Only `BRIDGE_CATALOG_VERSION` is supported.
+    pub version: u32,
+    #[serde(default)]
+    pub entries: Vec<NamedBridge>,
+}
+
+/// One bridge in a catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedBridge {
+    /// A slug that stays the same when the name changes.
+    pub id: String,
+    /// The name shown to people.
+    pub name: String,
+    pub config: BridgeConfig,
+}
+
+impl BridgeCatalog {
+    /// Checks the version and every entry without touching the file system.
+    pub fn validate(&self) -> WbResult<()> {
+        let invalid = |message: String, fix: &str| {
+            Err(TypedFailure::new("BridgeCatalogInvalid", message, fix))
+        };
+        if self.version != BRIDGE_CATALOG_VERSION {
+            return invalid(
+                format!("bridge catalog version {} is not supported", self.version),
+                "use version = 1",
+            );
+        }
+        let mut seen = HashSet::new();
+        for entry in &self.entries {
+            let id = &entry.id;
+            if !valid_slug(id) {
+                return invalid(
+                    format!("the bridge id `{id}` is not a safe slug"),
+                    "use lowercase letters, digits, '-' or '_', starting with a letter or digit",
+                );
+            }
+            if !seen.insert(id.as_str()) {
+                return invalid(
+                    format!("the bridge id `{id}` is used more than once"),
+                    "give every bridge its own id",
+                );
+            }
+            if entry.name.trim().is_empty() {
+                return invalid(
+                    format!("the bridge `{id}` has no name"),
+                    "give the bridge a name",
+                );
+            }
+            entry.config.validate().map_err(|mut e| {
+                e.message = format!("bridge `{id}`: {}", e.message);
+                e
+            })?;
+        }
+        Ok(())
     }
 }
