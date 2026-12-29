@@ -37,7 +37,10 @@ pub use prompt::prompt;
 pub use provider::{
     AttemptOutcome, AttemptStage, BridgeConfig, ProviderAttempt, ProviderId, ProviderStatus,
 };
-pub use runtime_driver::{RUNTIME_DRIVER_SCHEMA, RuntimeDriver};
+pub use runtime_driver::{
+    BrokenRuntimeDriver, RUNTIME_DRIVER_SCHEMA, RuntimeDriver, UserRuntimeDriver,
+    UserRuntimeDriverList,
+};
 pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, TargetProvider, WorkbenchSession};
 pub use source::{Provenance, Source};
 pub use taxonomy::{AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus};
