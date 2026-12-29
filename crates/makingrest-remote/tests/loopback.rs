@@ -844,6 +844,81 @@ fn target_read_refuses_oversized_files_and_bad_ranges() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn declared_game_files_are_fetched_whole_and_only_within_the_callers_limit() {
+    let _env = ENV_LOCK.lock().unwrap();
+    let mut fixture = Fixture::start(false, env!("CARGO_PKG_VERSION"));
+    let game = InstalledGame::new();
+    let big: Vec<u8> = (0..2 * MAX_READ_CHUNK + 1000)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(game.dir.join("big.exe"), &big).unwrap();
+    std::fs::write(game.dir.join("global-metadata.dat"), &big[1..]).unwrap();
+    std::fs::write(
+        game.dir.join("exact.dat"),
+        &big[..2 * MAX_READ_CHUNK as usize],
+    )
+    .unwrap();
+    std::fs::write(game.dir.join("empty.dat"), b"").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().to_path_buf();
+    let (exe, dir, from) = (text(&game.exe), text(&game.dir), game.dir.clone());
+    fixture.drive(move |endpoint| {
+        let d = paired_with_target(&endpoint, Some(&exe), Some(&dir))?;
+        let stop = StopSignal::new();
+        let left = || std::fs::read_dir(&to).unwrap().count();
+
+        // One byte over the limit, a refusal by the agent, and a stop from before.
+        let dest = to.join("big.exe");
+        let remote = text(&from.join("big.exe"));
+        let size = big.len() as u64;
+        let code = |remote: &str, max: u64, stop: &StopSignal| {
+            d.fetch_target_file(remote, &dest, max, stop)
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(code(&remote, size - 1, &stop), "TargetFileTooLarge");
+        assert_eq!(
+            code(&text(&from.join("readme.txt")), size, &stop),
+            "TargetFileTypeRefused"
+        );
+        let stopped = StopSignal::new();
+        stopped.request();
+        assert_eq!(code(&remote, size, &stopped), "Stopped");
+        assert_eq!(left(), 0);
+
+        // An earlier copy is replaced.
+        std::fs::write(&dest, b"earlier copy").unwrap();
+        let names = ["big.exe", "global-metadata.dat", "exact.dat", "empty.dat"];
+        for name in names {
+            let bytes = std::fs::read(from.join(name)).unwrap();
+            let spec = d
+                .fetch_target_file(
+                    &text(&from.join(name)),
+                    &to.join(name),
+                    bytes.len() as u64,
+                    &stop,
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(spec.size, bytes.len() as u64, "{name}");
+            assert_eq!(spec.sha256, client::sha256_hex(&bytes), "{name}");
+            assert!(std::fs::read(to.join(name)).unwrap() == bytes, "{name}");
+        }
+        assert_eq!(left(), names.len());
+
+        // A destination that cannot be replaced leaves no partial copy either.
+        let folder = to.join("folder.dat");
+        std::fs::create_dir(&folder).unwrap();
+        let e = d
+            .fetch_target_file(&text(&from.join("empty.dat")), &folder, 0, &stop)
+            .unwrap_err();
+        assert_eq!(e.code, "CopyWriteFailed");
+        assert_eq!(left(), names.len() + 1);
+        Ok(())
+    });
+}
+
 #[test]
 fn tls_smoke_handshake() {
     let server_identity = TlsIdentity::generate("server").unwrap();

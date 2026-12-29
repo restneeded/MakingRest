@@ -15,6 +15,9 @@ use makingrest_control::{
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -125,6 +128,8 @@ pub struct RemoteDesktop {
     supports_target: bool,
     /// Whether the agent said it can record several timed frames in one request.
     supports_record: bool,
+    /// Whether the agent said it can read the declared game's files.
+    supports_read_target: bool,
 }
 
 impl RemoteDesktop {
@@ -136,6 +141,7 @@ impl RemoteDesktop {
         let supports = |what: &str| conn.hello.capabilities.iter().any(|x| x == what);
         let supports_target = supports("launch_target");
         let supports_record = supports(CAP_RECORD);
+        let supports_read_target = supports(CAP_READ_TARGET);
         let conn = Arc::new(Mutex::new(Some(conn)));
         close_when_idle(&conn);
         Ok(Self {
@@ -146,6 +152,7 @@ impl RemoteDesktop {
             conn,
             supports_target,
             supports_record,
+            supports_read_target,
             target: None,
         })
     }
@@ -431,6 +438,133 @@ impl RemoteDesktop {
         Ok(files.iter().map(|(p, _)| p.clone()).collect())
     }
 
+    /// Copies `remote`, an .exe, .dll, or .dat file in the declared game folder, from the
+    /// game machine to `dest`, and returns its resolved path there, size, and hash. A file
+    /// larger than `max_bytes` is refused before anything is written. `dest` is replaced
+    /// only once the whole copy matches the agent's hash; on a failure or `stop` it is left
+    /// as it was. Its folder must exist.
+    pub fn fetch_target_file(
+        &self,
+        remote: &str,
+        dest: &Path,
+        max_bytes: u64,
+        stop: &StopSignal,
+    ) -> WbResult<StageSpec> {
+        self.fetch_with(remote, dest, max_bytes, stop, &mut |_| {})
+    }
+
+    /// `fetch_target_file`, which calls `wrote` with the bytes copied so far after each
+    /// chunk is written.
+    fn fetch_with(
+        &self,
+        remote: &str,
+        dest: &Path,
+        max_bytes: u64,
+        stop: &StopSignal,
+        wrote: &mut dyn FnMut(u64),
+    ) -> WbResult<StageSpec> {
+        use sha2::{Digest, Sha256};
+        if !self.supports_read_target {
+            return Err(TypedFailure::new(
+                "AgentTooOld",
+                "the paired agent cannot read game files",
+                "update makingrest-agent on the game machine",
+            ));
+        }
+        let go_on = || {
+            if stop.is_stopped() {
+                return Err(TypedFailure::new(
+                    "Stopped",
+                    format!("copying `{remote}` was stopped"),
+                    "start again",
+                ));
+            }
+            Ok(())
+        };
+        let changed = || {
+            TypedFailure::new(
+                "TargetFileChanged",
+                format!("`{remote}` changed while it was being copied"),
+                "wait until no update of the game is running, then copy it again",
+            )
+        };
+        let bad_reply = |why: String| {
+            TypedFailure::new(
+                "AgentBadResult",
+                why,
+                "update the agent to match the harness",
+            )
+        };
+
+        go_on()?;
+        let op = Op::TargetFileInfo {
+            path: remote.to_string(),
+        };
+        let spec: StageSpec = parse_value(self.request_until(op, Some(stop))?)?;
+        let limit = max_bytes.min(MAX_TARGET_FILE_BYTES);
+        if spec.size > limit {
+            return Err(TypedFailure::new(
+                "TargetFileTooLarge",
+                format!(
+                    "`{remote}` is {} bytes, over the limit of {limit}",
+                    spec.size
+                ),
+                "raise the copy limit, or copy the file to the harness PC by hand",
+            ));
+        }
+
+        go_on()?;
+        let mut part = PartFile::create(dest)?;
+        let mut hasher = Sha256::new();
+        let mut offset = 0u64;
+        while offset < spec.size {
+            go_on()?;
+            let len = (spec.size - offset).min(u64::from(MAX_READ_CHUNK)) as u32;
+            let op = Op::ReadTargetFile {
+                path: remote.to_string(),
+                offset,
+                len,
+            };
+            let value = self.request_until(op, Some(stop)).map_err(|e| {
+                // The range is inside the size the agent gave, so the file has shrunk.
+                if e.code == "BadReadRange" {
+                    changed()
+                } else {
+                    e
+                }
+            })?;
+            let chunk: TargetFileChunk = parse_value(value)?;
+            if chunk.offset != offset {
+                return Err(bad_reply(format!(
+                    "the agent sent offset {} of `{remote}` instead of {offset}",
+                    chunk.offset
+                )));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.data)
+                .map_err(|e| bad_reply(format!("the agent sent invalid base64: {e}")))?;
+            if bytes.len() > len as usize {
+                return Err(bad_reply(format!(
+                    "the agent sent {} bytes of `{remote}` instead of {len}",
+                    bytes.len()
+                )));
+            }
+            if bytes.len() < len as usize {
+                return Err(changed());
+            }
+            part.write(&bytes)?;
+            hasher.update(&bytes);
+            offset += u64::from(len);
+            wrote(offset);
+        }
+        if !crate::crypto::hex(&hasher.finalize()).eq_ignore_ascii_case(&spec.sha256) {
+            return Err(changed());
+        }
+        go_on()?;
+        part.commit(dest, spec.size)?;
+        Ok(spec)
+    }
+
     /// Launches a staged file on the game machine. Only files this harness staged can be
     /// started; input to the program's windows still needs one of them approved.
     pub fn launch(&self, path: &str, args: &[String], workdir: Option<&str>) -> WbResult<u32> {
@@ -463,6 +597,82 @@ impl RemoteDesktop {
             ControlError::Failed(format!("the agent returned an unexpected result: {e}"))
         })
     }
+}
+
+/// A copy being written next to its destination. Dropping it before `commit` deletes it.
+struct PartFile {
+    path: PathBuf,
+    /// Open until the copy is complete.
+    file: Option<File>,
+    committed: bool,
+}
+
+impl PartFile {
+    /// Starts a new file, named so that it is never one another copy is writing.
+    fn create(dest: &Path) -> WbResult<Self> {
+        static COPIES: AtomicU64 = AtomicU64::new(0);
+        let Some(name) = dest.file_name() else {
+            return Err(copy_write_failed(dest, "it has no file name"));
+        };
+        let mut name = name.to_os_string();
+        name.push(format!(
+            ".{}-{}.part",
+            std::process::id(),
+            COPIES.fetch_add(1, Ordering::SeqCst)
+        ));
+        let path = dest.with_file_name(name);
+        let file = File::create_new(&path).map_err(|e| copy_write_failed(&path, e))?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            committed: false,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> WbResult<()> {
+        let mut file = self.file.as_ref().expect("open until commit");
+        file.write_all(bytes)
+            .map_err(|e| copy_write_failed(&self.path, e))
+    }
+
+    /// Checks that all `size` bytes are on the disk, and renames the file to `dest`.
+    fn commit(mut self, dest: &Path, size: u64) -> WbResult<()> {
+        let file = self.file.take().expect("open until commit");
+        let written = file
+            .sync_all()
+            .and_then(|()| file.metadata())
+            .map_err(|e| copy_write_failed(&self.path, e))?
+            .len();
+        // Windows does not rename a file that is open.
+        drop(file);
+        if written != size {
+            return Err(copy_write_failed(
+                &self.path,
+                format!("it has {written} bytes instead of {size}"),
+            ));
+        }
+        std::fs::rename(&self.path, dest).map_err(|e| copy_write_failed(dest, e))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        // Closed first, since Windows does not delete a file that is open.
+        self.file = None;
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn copy_write_failed(path: &Path, why: impl std::fmt::Display) -> TypedFailure {
+    TypedFailure::new(
+        "CopyWriteFailed",
+        format!("could not write {}: {why}", path.display()),
+        "check the folder exists on this PC, is writable, and has enough free space",
+    )
 }
 
 fn decode_capture(wire: WireCapture) -> Result<Capture, ControlError> {
@@ -758,7 +968,13 @@ impl PairingAttempt {
 
     /// Builds and saves the harness-side pairing record after a successful pair.
     pub fn save(&self) -> WbResult<HarnessPairing> {
-        let pairing = HarnessPairing {
+        let pairing = self.record();
+        pin_store::save_harness_pairing(&pairing)?;
+        Ok(pairing)
+    }
+
+    fn record(&self) -> HarnessPairing {
+        HarnessPairing {
             device_id: self.challenge.device_id.clone(),
             endpoint: self.endpoint.clone(),
             server_cert_der: self.challenge.server_cert_der.clone(),
@@ -769,9 +985,7 @@ impl PairingAttempt {
             agent_version: self.challenge.agent_version.clone(),
             protocol: self.challenge.protocol,
             paired_at: makingrest_wbcore::error::now_ms(),
-        };
-        pin_store::save_harness_pairing(&pairing)?;
-        Ok(pairing)
+        }
     }
 }
 
@@ -1169,5 +1383,271 @@ mod tests {
             ControlError::Unsupported(_)
         ));
         assert!(matches!(of("Stopped"), ControlError::Stopped));
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// An agent that offers `capabilities`, serves `connections` in turn, and answers each
+    /// request with what `reply` gives, or not at all. Joining it gives the requests.
+    fn scripted_agent(
+        capabilities: &[&str],
+        connections: usize,
+        mut reply: impl FnMut(&Op) -> Option<Value> + Send + 'static,
+    ) -> (RemoteDesktop, std::thread::JoinHandle<Vec<Op>>) {
+        let agent = TlsIdentity::generate("agent").unwrap();
+        let harness = TlsIdentity::generate("harness").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let pairing = HarnessPairing {
+            device_id: "device".into(),
+            endpoint: endpoint.clone(),
+            server_cert_der: pin_store::encode_der(&agent.cert_der),
+            server_fingerprint: agent.fingerprint.clone(),
+            client_cert_der: pin_store::encode_der(&harness.cert_der),
+            client_key_der: pin_store::encode_der(&harness.key_der),
+            client_fingerprint: harness.fingerprint.clone(),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            protocol: PROTOCOL,
+            paired_at: 0,
+        };
+        let hello = Hello {
+            protocol: PROTOCOL,
+            version: env!("CARGO_PKG_VERSION").into(),
+            role: "agent".into(),
+            device_id: Some("device".into()),
+            cert_fp: agent.fingerprint.clone(),
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+        };
+        let served = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..connections {
+                let (sock, _) = listener.accept().unwrap();
+                let (mut stream, _) =
+                    transport::accept(sock, &agent, Duration::from_secs(10)).unwrap();
+                let _: Hello = framing::read_json(&mut stream, Some(KIND_HELLO)).unwrap();
+                framing::write_json(&mut stream, KIND_HELLO, &hello).unwrap();
+                while let Ok(request) =
+                    framing::read_json::<_, Request>(&mut stream, Some(KIND_REQUEST))
+                {
+                    if let Some(value) = reply(&request.op) {
+                        let response = Response::ok(request.id, value);
+                        framing::write_json(&mut stream, KIND_RESPONSE, &response).unwrap();
+                    }
+                    seen.push(request.op);
+                }
+            }
+            seen
+        });
+        (RemoteDesktop::connect(&endpoint, pairing).unwrap(), served)
+    }
+
+    fn spec_of(bytes: &[u8]) -> Value {
+        serde_json::json!(StageSpec {
+            path: r"C:\Game\game.exe".into(),
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        })
+    }
+
+    #[test]
+    fn an_agent_without_file_reads_is_refused_before_any_request() {
+        let out = tempfile::tempdir().unwrap();
+        let (d, served) = scripted_agent(&["launch_target", CAP_RECORD], 1, |_| None);
+        let e = d
+            .fetch_target_file("x.exe", &out.path().join("x.exe"), 100, &StopSignal::new())
+            .unwrap_err();
+        assert_eq!(e.code, "AgentTooOld");
+        drop(d);
+        assert_eq!(served.join().unwrap(), []);
+        assert!(names_in(out.path()).is_empty());
+    }
+
+    #[test]
+    fn a_reply_with_the_wrong_offset_length_or_encoding_is_refused() {
+        let encode = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        for (offset, data, code) in [
+            (1, encode(b"0123"), "AgentBadResult"),
+            (0, encode(b"01234"), "AgentBadResult"),
+            (0, "not base64!".into(), "AgentBadResult"),
+            (0, encode(b"012"), "TargetFileChanged"),
+            (0, String::new(), "TargetFileChanged"),
+        ] {
+            let out = tempfile::tempdir().unwrap();
+            let chunk = serde_json::json!({"offset": offset, "data": data});
+            let (d, served) = scripted_agent(&[CAP_READ_TARGET], 1, move |op| {
+                Some(match op {
+                    Op::TargetFileInfo { .. } => spec_of(b"0123"),
+                    _ => chunk.clone(),
+                })
+            });
+            let e = d
+                .fetch_target_file("x.exe", &out.path().join("x.exe"), 100, &StopSignal::new())
+                .unwrap_err();
+            assert_eq!(e.code, code, "{offset} {data}");
+            assert!(names_in(out.path()).is_empty());
+            drop(d);
+            assert_eq!(served.join().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_fetch_stopped_while_the_agent_reads_hangs_up_and_the_next_request_reconnects() {
+        let out = tempfile::tempdir().unwrap();
+        let stop = StopSignal::new();
+        let person = stop.clone();
+        // The agent never answers the read, so only the stop can end it.
+        let (d, served) = scripted_agent(&[CAP_READ_TARGET], 2, move |op| match op {
+            Op::TargetFileInfo { .. } => Some(spec_of(b"0123")),
+            Op::ReadTargetFile { .. } => {
+                person.request();
+                None
+            }
+            _ => Some(Value::Null),
+        });
+        let e = d
+            .fetch_target_file("x.exe", &out.path().join("x.exe"), 100, &stop)
+            .unwrap_err();
+        assert_eq!(e.code, "Stopped");
+        assert!(names_in(out.path()).is_empty());
+        d.request(Op::Ping).unwrap();
+        drop(d);
+        assert_eq!(served.join().unwrap().len(), 3);
+    }
+
+    /// Runs `test` with a desktop paired to a real agent that has a game declared, a file
+    /// of the game that takes three chunks, and an empty folder to copy to.
+    #[cfg(windows)]
+    fn with_game_agent(test: impl FnOnce(&RemoteDesktop, &Path, &Path)) {
+        use crate::server::{AgentServer, AgentServerConfig, BindMode};
+        use std::sync::atomic::AtomicBool;
+
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("Games").join("Fixture Game");
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        let exe = game.join("game.exe");
+        std::fs::write(&exe, b"program").unwrap();
+        let data = game.join("data.dat");
+        let bytes: Vec<u8> = (0..2 * MAX_READ_CHUNK + 1000)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&data, bytes).unwrap();
+
+        let config = AgentServerConfig {
+            bind: BindMode::Loopback,
+            port: 0,
+            auto_confirm: true,
+            staging_root: root.path().join("staging"),
+            pairing_path: root.path().join("agent").join("pairing.json"),
+            log_path: root.path().join("agent").join("agent.log"),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            identity: TlsIdentity::generate("makingrest-agent").unwrap(),
+            pair_timeout_ms: 120_000,
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let done_in = done.clone();
+        let (tell, told) = std::sync::mpsc::channel();
+        let served = std::thread::spawn(move || {
+            let desktop = makingrest_control::FakeDesktop::new(Vec::new());
+            let (mut server, addr) = AgentServer::bind(config, Box::new(desktop)).unwrap();
+            tell.send(addr.to_string()).unwrap();
+            server.serve_until(&done_in);
+        });
+        let endpoint = told.recv().unwrap();
+        let attempt = pair_begin(&endpoint).unwrap();
+        attempt.wait_until_paired(Duration::from_secs(5)).unwrap();
+        // Not saved, which would need this process's MAKINGREST_HOME.
+        let d = RemoteDesktop::connect(&endpoint, attempt.record())
+            .unwrap()
+            .with_target(exe.to_str(), game.to_str())
+            .unwrap();
+        test(&d, &data, &out);
+        drop(d);
+        done.store(true, Ordering::SeqCst);
+        served.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fetch_stopped_between_chunks_leaves_no_file_and_can_be_repeated() {
+        with_game_agent(|d, data, out| {
+            let (remote, dest) = (data.to_str().unwrap(), out.join("data.dat"));
+            let stop = StopSignal::new();
+            let mut chunks = 0;
+            let e = d
+                .fetch_with(remote, &dest, u64::MAX, &stop, &mut |_| {
+                    chunks += 1;
+                    assert_eq!(names_in(out).len(), 1, "the copy is under way");
+                    assert!(!dest.exists());
+                    stop.request();
+                })
+                .unwrap_err();
+            assert_eq!((e.code.as_str(), chunks), ("Stopped", 1));
+            assert!(names_in(out).is_empty());
+
+            d.fetch_target_file(remote, &dest, u64::MAX, &StopSignal::new())
+                .unwrap();
+            assert!(std::fs::read(&dest).unwrap() == std::fs::read(data).unwrap());
+            assert_eq!(names_in(out), ["data.dat"]);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_changes_or_shrinks_during_a_fetch_is_refused() {
+        with_game_agent(|d, data, out| {
+            let (remote, dest) = (data.to_str().unwrap(), out.join("data.dat"));
+            std::fs::write(&dest, b"earlier copy").unwrap();
+            let mut same_size = std::fs::read(data).unwrap();
+            *same_size.last_mut().unwrap() ^= 1;
+            for update in [same_size, b"short".to_vec()] {
+                let e = d
+                    .fetch_with(remote, &dest, u64::MAX, &StopSignal::new(), &mut |at| {
+                        if at == u64::from(MAX_READ_CHUNK) {
+                            std::fs::write(data, &update).unwrap();
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(e.code, "TargetFileChanged");
+                // The copy from before is still there, and nothing else.
+                assert_eq!(names_in(out), ["data.dat"]);
+                assert_eq!(std::fs::read(&dest).unwrap(), b"earlier copy");
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fetch_goes_on_after_the_idle_connection_closes() {
+        with_game_agent(|d, data, out| {
+            let dest = out.join("data.dat");
+            let mut closed = 0;
+            d.fetch_with(
+                data.to_str().unwrap(),
+                &dest,
+                u64::MAX,
+                &StopSignal::new(),
+                &mut |at| {
+                    if at == u64::from(MAX_READ_CHUNK) {
+                        // A slow write on this side: wait until the connection is let go.
+                        let waiting = Instant::now();
+                        while d.conn.lock().unwrap().is_some() {
+                            assert!(waiting.elapsed() < Duration::from_secs(30));
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        closed += 1;
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(closed, 1);
+            assert!(std::fs::read(&dest).unwrap() == std::fs::read(data).unwrap());
+        });
     }
 }
