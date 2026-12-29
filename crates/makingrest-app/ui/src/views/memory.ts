@@ -12,7 +12,7 @@ import {
   RunSummary,
   TargetFact,
 } from "../api";
-import { h, clear, status, when, ago, toast, errorText, short } from "../dom";
+import { h, clear, pressable, redrawRows, status, when, ago, toast, errorText, short } from "../dom";
 import { runLabel, runTitle } from "../run-state.ts";
 import type { App } from "../main";
 
@@ -77,7 +77,7 @@ function hashShort(hash: string | null | undefined, n = 12): string {
 
 /** Kind, trigger and action, confidence, evidence, track record, last use, origin, and cost. */
 function memRow(m: Memory, on: boolean, pick: () => void): HTMLElement {
-  return h(`div.mem-item${on ? ".on" : ""}`, { onclick: pick },
+  return h(`div.mem-item${on ? ".on" : ""}`, pressable(pick),
     h("div.top",
       h("span", { style: "display:flex;gap:calc(8px * var(--space));align-items:center;flex-wrap:wrap" },
         h("span.chip", m.kind), m.pinned ? h("span.chip", "pinned") : null, h("span.label", `m${m.id}`),
@@ -208,9 +208,7 @@ export function memoryView(app: App): HTMLElement {
         clear(listBody, h("div.empty", h("div.big", "No matches"), "No game matches that search."));
         return;
       }
-      clear(listBody, shown.map((g) => h(`div.game-row${g.id === selectedGame ? ".on" : ""}`, {
-        onclick: () => selectGame(g.id),
-      },
+      clear(listBody, shown.map((g) => h(`div.game-row${g.id === selectedGame ? ".on" : ""}`, pressable(() => void selectGame(g.id)),
         h("div.game-row-top", h("strong", g.name), g.stale ? h("span.chip", "old version") : null),
         h("div.mute", { style: "font-size:calc(12px * var(--text))" }, g.exe_name || "no executable"),
         h("div.mute", { style: "font-family:var(--mono);font-size:calc(11px * var(--text))" }, `sha256:${hashShort(g.current_hash)}`),
@@ -364,7 +362,7 @@ export function memoryView(app: App): HTMLElement {
           : h("div.hint", "not saved yet"));
 
       const recordsBox = d.records.length
-        ? d.records.map((r) => h("div.note.mem-mini", { onclick: () => openRecordInPlaybook(r.id) },
+        ? d.records.map((r) => h("div.note.mem-mini", pressable(() => openRecordInPlaybook(r.id)),
           h("div.k", h("span.label", `${r.kind} m${r.id}`),
             r.slot ? h("span.chip", r.slot) : null,
             h("span.mute", { style: "font-size:calc(12px * var(--text))" }, `${Math.round(r.confidence * 100)}%`)),
@@ -385,7 +383,7 @@ export function memoryView(app: App): HTMLElement {
           return h("div.empty", runsLoaded ? "No runs are linked to this game yet."
             : runsError ? `Could not read the runs: ${runsError}` : "Loading runs\u2026");
         }
-        return gameRuns.map((r) => h("div.note.mem-run-row", { onclick: () => openRunInTab(r.id) },
+        return gameRuns.map((r) => h("div.note.mem-run-row", pressable(() => openRunInTab(r.id)),
             h("div.k", h("span.label", short(runTitle(r), 80)), status(r.status, runLabel(r))),
             h("div.mute", { style: "font-size:calc(12px * var(--text))" },
               `${when(r.started_ms)} · ${r.workbench_mode || "no mode"}${r.target_hash ? ` · target ${hashShort(r.target_hash, 10)}` : ""}`)));
@@ -457,7 +455,7 @@ export function memoryView(app: App): HTMLElement {
     selectedGame = id;
     detail = null;
     detailBusy = true;
-    if (tab === "games") renderGames();
+    if (tab === "games") redrawRows(body, renderGames);
     try {
       const next = await api.memoryGame(id);
       if (mine !== gameSeq) return;
@@ -465,7 +463,7 @@ export function memoryView(app: App): HTMLElement {
     } catch (e) { if (mine === gameSeq) toast(errorText(e), true); }
     if (mine !== gameSeq) return;
     detailBusy = false;
-    if (tab === "games") renderGames();
+    if (tab === "games") redrawRows(body, renderGames);
   }
 
   async function reloadGame() {
@@ -550,7 +548,7 @@ export function memoryView(app: App): HTMLElement {
         return;
       }
       if (playbookSelected !== null && !playbook.some((m) => m.id === playbookSelected)) playbookSelected = null;
-      renderPlaybookList();
+      redrawRows(list, renderPlaybookList);
       const m = playbook.find((x) => x.id === playbookSelected);
       if (m) await renderDetail(m, detailEl);
       else if (!detailEl.childElementCount) clear(detailEl, addNoteForm());
@@ -565,7 +563,7 @@ export function memoryView(app: App): HTMLElement {
       }
       clear(list, playbook.map((m) => memRow(m, m.id === playbookSelected, () => {
         playbookSelected = m.id;
-        renderPlaybookList();
+        redrawRows(list, renderPlaybookList);
         renderDetail(m, detailEl);
       })));
     }
@@ -763,7 +761,7 @@ export function memoryView(app: App): HTMLElement {
           h("button.btn.btn-quiet", { onclick: () => act(() => api.memoryUpdate(r.id, r.pinned ? "unpin" : "pin"), "Done", () => openCard(projectId, container)) }, r.pinned ? "Unpin" : "Pin")))) : null,
         h("div.section-title", h("h2", { style: "font-size:calc(18px * var(--text))" }, "Sections and quotas")),
         sections, total,
-        h("div", { style: "display:flex;gap:calc(8px * var(--space))" },
+        h("div", { style: "display:flex;flex-wrap:wrap;gap:calc(8px * var(--space))" },
           h("button.btn.btn-dark", { onclick: async () => {
             try { card = await api.memorySaveLayout(projectId, layout); toast("Saved the card layout"); openCard(projectId, container); } catch (e) { toast(errorText(e), true); }
           } }, "Save layout"),
@@ -825,9 +823,7 @@ export function memoryView(app: App): HTMLElement {
         clear(list, h("div.empty", h("div.big", "No runs yet"), "Memory activity appears here after a run starts."));
         return;
       }
-      clear(list, filtered.map((r) => h(`div.mem-item${r.id === runId ? ".on" : ""}`, {
-        onclick: () => { runId = r.id; picker.value = runId; renderRunList(); loadRun(); },
-      },
+      clear(list, filtered.map((r) => h(`div.mem-item${r.id === runId ? ".on" : ""}`, pressable(() => { runId = r.id; picker.value = runId; redrawRows(list, renderRunList); loadRun(); }),
         h("div.top", h("span.label", short(runTitle(r), 90)), status(r.status, runLabel(r))),
         h("div.mem-meta",
           h("span", when(r.started_ms)),
@@ -888,7 +884,7 @@ export function memoryView(app: App): HTMLElement {
         h("div.card.mem-section",
           h("div.card-head", h("h3", "Shown to the model"), h("span.label", String(mem.shown.length))),
           h("div.card-pad", mem.shown.length
-            ? h("div.mem-scroll", mem.shown.map((s) => h("div.note.mem-mini", { onclick: () => openRecordInPlaybook(s.id) },
+            ? h("div.mem-scroll", mem.shown.map((s) => h("div.note.mem-mini", pressable(() => openRecordInPlaybook(s.id)),
                 h("div.k", h("span.label", `m${s.id} · step ${s.step} · ${PHASE_NAMES[s.phase] || s.phase}`),
                   h("span.mute", { style: "font-size:calc(12px * var(--text))" }, s.outcome)),
                 h("div", short(s.note, 180)))))
@@ -904,7 +900,7 @@ export function memoryView(app: App): HTMLElement {
         h("div.card.mem-section",
           h("div.card-head", h("h3", "Written to memory"), h("span.label", String(mem.written.length))),
           h("div.card-pad", mem.written.length
-            ? h("div.mem-scroll", mem.written.map((m) => h("div.note.mem-mini", { onclick: () => openRecordInPlaybook(m.id) },
+            ? h("div.mem-scroll", mem.written.map((m) => h("div.note.mem-mini", pressable(() => openRecordInPlaybook(m.id)),
                 h("div.k", h("span.label", `${m.kind} m${m.id}`), h("span.mute", { style: "font-size:calc(12px * var(--text))" }, `${Math.round(m.confidence * 100)}%`)),
                 h("div", m.note || m.context))))
             : h("div.empty", "No memory records from this run."))));

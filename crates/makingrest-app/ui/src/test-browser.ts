@@ -106,7 +106,8 @@ export async function openPage(browser: string): Promise<Page> {
       async press(key, shift = false) {
         const code = { Tab: 9, Escape: 27, Enter: 13, ArrowDown: 40, ArrowUp: 38 }[key] ?? 0;
         const event = { key, code: key, windowsVirtualKeyCode: code, modifiers: shift ? 8 : 0 };
-        await send("Input.dispatchKeyEvent", { ...event, type: "rawKeyDown" });
+        // Enter presses a button only when it comes with its character.
+        await send("Input.dispatchKeyEvent", key === "Enter" ? { ...event, type: "keyDown", text: "\r" } : { ...event, type: "rawKeyDown" });
         await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
       },
       async open(storage) {

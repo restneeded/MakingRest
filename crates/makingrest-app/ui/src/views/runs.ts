@@ -1,5 +1,5 @@
 import { api, RunSummary } from "../api";
-import { h, clear, status, short, when, errorText, toast } from "../dom";
+import { h, clear, pressable, status, short, when, errorText, toast } from "../dom";
 import { runLabel, runTitle, spentLimits } from "../run-state.ts";
 import { renameBox, renameButton } from "./rename";
 import type { App } from "../main";
@@ -46,9 +46,10 @@ export function runsView(app: App): HTMLElement {
         runs.length ? "Try another tab." : h("button.btn.btn-dark", { style: "margin-top:calc(14px * var(--space))", onclick: () => app.go({ view: "new" }) }, "Start a run")));
       return;
     }
+    const focused = (document.activeElement as HTMLElement | null)?.dataset?.run;
     clear(table, h("table.list",
       h("thead", h("tr", h("th", "Run"), h("th", "Checks"), h("th", "Steps"), h("th", "Status"), h("th", { style: "width:1%" }))),
-      h("tbody", shown.map((r) => h("tr.click", { onclick: () => app.go({ view: "run", id: r.id }) },
+      h("tbody", shown.map((r) => h("tr.click", { "data-run": r.id, ...pressable(() => app.go({ view: "run", id: r.id })) },
         h("td.goal-cell",
           r.id === editing ? editor : h("div.run-name", h("span", { title: r.title ? short(r.goal, 600) : null }, short(runTitle(r), 140)), renameButton(() => rename(r))),
           h("span.sub", `${when(r.started_ms)} \u00b7 ${r.id}`)),
@@ -61,6 +62,8 @@ export function runsView(app: App): HTMLElement {
           title: isActive(r) ? "Stop the run first" : "Delete this run and its folder; memory stays",
           onclick: (e: Event) => { e.stopPropagation(); void removeRun(r); },
         }, "Delete")))))));
+    // The list is drawn again while a run works.
+    if (focused) [...table.querySelectorAll<HTMLElement>("tr.click")].find((row) => row.dataset.run === focused)?.focus({ preventScroll: true });
   }
 
   function rename(r: RunSummary) {

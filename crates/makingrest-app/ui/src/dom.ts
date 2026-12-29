@@ -31,6 +31,26 @@ function append(el: HTMLElement, children: Child[]) {
   }
 }
 
+/** Attributes for a row that is clicked as a whole, so the keyboard can reach and press it too. */
+export function pressable(press: () => void): Attrs {
+  return {
+    tabindex: "0", onclick: press,
+    onkeydown: (e: KeyboardEvent) => {
+      // A button inside the row has its own keys.
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      press();
+    },
+  };
+}
+
+/** Draws a list again. When one of its rows had the focus, the chosen row gets it. */
+export function redrawRows(list: HTMLElement, draw: () => void) {
+  const row = document.activeElement?.getAttribute("tabindex") === "0" && list.contains(document.activeElement);
+  draw();
+  if (row) list.querySelector<HTMLElement>(".on[tabindex]")?.focus({ preventScroll: true });
+}
+
 export function clear(el: HTMLElement, ...children: Child[]) {
   el.replaceChildren();
   append(el, children);
