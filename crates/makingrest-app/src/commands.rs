@@ -16,6 +16,9 @@ use makingrest_core::{draft, inbox};
 use makingrest_remote::PairingAttempt;
 use makingrest_remote::client::{AgentState, UnpairedAgent};
 use makingrest_wbcore::menu::{self, MenuTemplate, MenuTemplateList};
+use makingrest_wbcore::runtime_driver::{
+    self, BrokenRuntimeDriver, RuntimeDriver, UserRuntimeDriver,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -25,6 +28,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
+
+#[derive(Serialize)]
+struct RuntimeDriverList {
+    drivers: Vec<RuntimeDriver>,
+    broken: Vec<BrokenRuntimeDriver>,
+}
 
 pub struct AppState {
     state_dir: PathBuf,
@@ -833,6 +842,32 @@ async fn menu_template_duplicate(
     menu::duplicate_template(&state.state_dir, &id, name.as_deref()).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn runtime_drivers(state: State<'_, AppState>) -> Result<RuntimeDriverList, String> {
+    let mut drivers = runtime_driver::builtin().map_err(|e| e.to_string())?;
+    let personal = runtime_driver::list_user(&state.state_dir).map_err(|e| e.to_string())?;
+    drivers.extend(personal.drivers);
+    Ok(RuntimeDriverList {
+        drivers,
+        broken: personal.broken,
+    })
+}
+
+#[tauri::command]
+async fn runtime_driver_save(
+    state: State<'_, AppState>,
+    driver: UserRuntimeDriver,
+    replace: Option<bool>,
+) -> Result<RuntimeDriver, String> {
+    runtime_driver::save_user(&state.state_dir, &driver, replace.unwrap_or(false))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn runtime_driver_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    runtime_driver::remove_user(&state.state_dir, &id).map_err(|e| e.to_string())
+}
+
 /// Asks the configured default model to describe or edit an overlay menu template.
 #[tauri::command]
 async fn menu_ai_chat(
@@ -1439,6 +1474,9 @@ pub fn run_app() {
             menu_template_check,
             menu_template_delete,
             menu_template_duplicate,
+            runtime_drivers,
+            runtime_driver_save,
+            runtime_driver_delete,
             menu_ai_chat,
         ])
         .on_window_event(|window, event| {

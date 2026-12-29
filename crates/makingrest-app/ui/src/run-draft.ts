@@ -53,7 +53,7 @@ export function parseDraft(raw: string | null): Draft {
   if (typeof draft.gameId !== "string") draft.gameId = "";
   if (typeof draft.gameDir !== "string") draft.gameDir = "";
   if (!["nvidia", "steelseries", "discord"].includes(draft.overlayProvider)) draft.overlayProvider = "nvidia";
-  if (!["process", "ironshield"].includes(draft.runtimeDriver)) draft.runtimeDriver = "process";
+  if (typeof draft.runtimeDriver !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(draft.runtimeDriver)) draft.runtimeDriver = "process";
   if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
   if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
   draft.localDesktop = draft.localDesktop === true;

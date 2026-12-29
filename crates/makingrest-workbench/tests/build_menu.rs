@@ -275,7 +275,17 @@ fn the_process_driver_builds_the_same_as_no_driver() {
     let plain = std::fs::read_to_string(&spec).unwrap();
     let out = dir.join("build");
     let omitted = json(&env.build(&spec, &out));
-    for driver in ["", "process", " Process "] {
+    makingrest_wbcore::runtime_driver::save_user(
+        &env.home,
+        &makingrest_wbcore::UserRuntimeDriver {
+            id: "personal".into(),
+            name: "Personal process".into(),
+            adapter: "process".into(),
+        },
+        false,
+    )
+    .unwrap();
+    for driver in ["", "process", " Process ", "personal"] {
         std::fs::write(&spec, format!("{plain}driver = \"{driver}\"\n")).unwrap();
         let built = json(&env.build(&spec, &out));
         assert_eq!(built, omitted, "driver = {driver:?}");
@@ -1472,16 +1482,28 @@ mod live {
             dir.join("main.cpp"),
         )
         .unwrap();
+        makingrest_wbcore::runtime_driver::save_user(
+            &env.home,
+            &makingrest_wbcore::UserRuntimeDriver {
+                id: "personal-tvk".into(),
+                name: "Personal tvk".into(),
+                adapter: "ironshield".into(),
+            },
+            false,
+        )
+        .unwrap();
         let spec = dir.join("cheat.toml");
-        std::fs::write(&spec, "mode = \"external\"\nsources = [\"main.cpp\"]\ndriver = \"ironshield\"\noutput = \"cheat.exe\"\n").unwrap();
-        let out = dir.join("build");
-        let mut command = env.build_command(&spec, &out);
-        use_staged_toolchain(&env, &mut command);
-        let built = json(&command.output().unwrap());
-        assert_eq!(built["ok"], true);
-        let exe = std::fs::read(out.join("cheat.exe")).unwrap();
-        assert!(exe.windows(18).any(|w| w == b"IRONMACE Co., Ltd."));
-        assert!(exe.windows(24).any(|w| w == b"DigiCert Trusted Root G4"));
+        for driver in ["ironshield", "personal-tvk"] {
+            std::fs::write(&spec, format!("mode = \"external\"\nsources = [\"main.cpp\"]\ndriver = \"{driver}\"\noutput = \"cheat.exe\"\n")).unwrap();
+            let out = dir.join(format!("build-{driver}"));
+            let mut command = env.build_command(&spec, &out);
+            use_staged_toolchain(&env, &mut command);
+            let built = json(&command.output().unwrap());
+            assert_eq!(built["ok"], true);
+            let exe = std::fs::read(out.join("cheat.exe")).unwrap();
+            assert!(exe.windows(18).any(|w| w == b"IRONMACE Co., Ltd."));
+            assert!(exe.windows(24).any(|w| w == b"DigiCert Trusted Root G4"));
+        }
     }
 
     #[test]

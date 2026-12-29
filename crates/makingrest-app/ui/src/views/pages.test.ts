@@ -309,6 +309,25 @@ test("the External page chooses its trusted overlay provider", async () => {
   delete local.values.draft2;
 });
 
+test("the External page chooses a personal runtime driver", async () => {
+  answers = {
+    start_run: () => "demo-run",
+    runtime_drivers: () => ({ drivers: [
+      { id: "process", name: "Process", adapter: "process", source: "builtin" },
+      { id: "personal-tvk", name: "Personal tvk", adapter: "ironshield", source: "user" },
+    ], broken: [] }),
+  };
+  delete local.values.draft2;
+  const v = await open(newRunView);
+  const driver = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
+  driver.value = "personal-tvk";
+  driver.fire("change");
+  await v.press("Start");
+  assert.equal(asked("start_run")[0].request.runtime_driver, "personal-tvk");
+  assert.equal((await open(newRunView)).page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!.value, "personal-tvk");
+  delete local.values.draft2;
+});
+
 test("a broken saved draft gives an empty form", async () => {
   answers = {};
   local.values.draft2 = "{not json";
@@ -412,6 +431,35 @@ test("a settings tab that loads late does not replace the one opened since", asy
   await defaults.give(await preview("get_defaults"));
   assert.ok(v.page.all("key-row").length > 0);
   assert.ok(!v.page.querySelectorAll("button").some((b) => b.textContent === "Extra high"));
+});
+
+test("Settings registers, edits, and removes a personal runtime driver", async () => {
+  const personal = { id: "personal-tvk", name: "Personal tvk", adapter: "ironshield", source: "user" };
+  answers = {
+    runtime_drivers: () => ({ drivers: [personal], broken: [] }),
+    runtime_driver_save: ({ driver }) => ({ ...driver, source: "user" }),
+    runtime_driver_delete: () => null,
+  };
+  const v = await settingsTab("drivers");
+  assert.ok(v.page.textContent.includes("Personal tvk"));
+  await v.press("Edit");
+  const name = v.page.all("field").find((f) => f.children[0].textContent === "Display name")!.querySelector("input")!;
+  name.value = "Renamed tvk";
+  name.fire("input");
+  await v.press("Save driver");
+  assert.deepEqual(asked("runtime_driver_save")[0], {
+    driver: { id: "personal-tvk", name: "Renamed tvk", adapter: "ironshield" }, replace: true,
+  });
+  await v.press("Remove");
+  assert.deepEqual(asked("runtime_driver_delete"), [{ id: "personal-tvk" }]);
+
+  const id = v.page.all("field").find((f) => f.children[0].textContent === "Driver id")!.querySelector("input")!;
+  id.value = "mine";
+  id.fire("input");
+  name.value = "My process";
+  name.fire("input");
+  await v.press("Add driver");
+  assert.equal(asked("runtime_driver_save").at(-1)!.replace, false);
 });
 
 test("diagnostic logs are exported to the file chosen in the Save dialog", async () => {

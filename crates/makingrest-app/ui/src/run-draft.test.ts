@@ -92,7 +92,7 @@ test("an External run sends only its trusted overlay provider", () => {
 });
 
 test("an External run sends only its runtime memory driver", () => {
-  for (const driver of ["process", "ironshield"]) {
+  for (const driver of ["process", "ironshield", "personal_runtime"]) {
     const request = startRequest(draft({ mode: "external", runtimeDriver: driver }), defaults());
     assert.equal(request.runtime_driver, driver);
     assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, driver);
@@ -100,7 +100,7 @@ test("an External run sends only its runtime memory driver", () => {
   for (const mode of ["internal", "dma"]) {
     assert.equal(startRequest(draft({ mode, runtimeDriver: "ironshield" }), defaults()).runtime_driver, undefined);
   }
-  for (const driver of ["", "Kernel", "other", null, 1]) {
+  for (const driver of ["", "Kernel", "../other", null, 1]) {
     assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, "process");
   }
   assert.equal(startRequest(draft({ mode: "external" }), defaults()).runtime_driver, "process");

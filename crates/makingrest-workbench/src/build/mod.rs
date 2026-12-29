@@ -151,27 +151,35 @@ pub fn build(
         }
     };
     let driver = spec.driver.trim().to_ascii_lowercase();
-    if !driver.is_empty() {
+    let adapter = if driver.is_empty() {
+        "process".to_string()
+    } else {
         if mode != "external" {
             return Err(TypedFailure::invalid_argument(
                 format!("driver `{driver}` does not apply to {mode} builds"),
                 "remove the driver line, or set mode = \"external\"",
             ));
         }
-        let ids: Vec<String> = runtime_driver::builtin()?
-            .into_iter()
-            .map(|known| known.id)
-            .collect();
-        if !ids.contains(&driver) {
-            return Err(TypedFailure::invalid_argument(
-                format!(
-                    "unknown runtime driver `{driver}`; this build supports the {} runtime driver",
-                    ids.join(" or ")
-                ),
-                "set driver to a supported id, or remove the driver line",
-            ));
-        }
-    }
+        runtime_driver::resolve(&makingrest_wbcore::workbench::state_dir(), &driver)
+            .map_err(|error| {
+                if error.code != "RuntimeDriverMissing" {
+                    return error;
+                }
+                let ids: Vec<String> = runtime_driver::builtin()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|known| known.id)
+                    .collect();
+                TypedFailure::invalid_argument(
+                    format!("unknown runtime driver `{driver}`"),
+                    format!(
+                        "set driver to a built-in ({}) or saved personal runtime driver, or remove the driver line",
+                        ids.join(", ")
+                    ),
+                )
+            })?
+            .adapter
+    };
     let toolchain = toolchain::resolve()?;
     let payload_dir = toolchain.payload_dir.clone();
     let template = templates::template_dir(payload_dir.as_deref(), mode);
@@ -227,7 +235,7 @@ pub fn build(
     };
     let effective_overlay = spec.overlay || menu_artifact.is_some();
     let mut sources = resolve_sources(&spec.sources, spec_dir)?;
-    if driver == "ironshield" {
+    if adapter == "ironshield" {
         let template = template.as_ref().ok_or_else(|| {
             TypedFailure::new(
                 "RuntimeDriverUnavailable",
@@ -264,7 +272,7 @@ pub fn build(
     {
         includes.push(dir);
     }
-    if driver == "ironshield"
+    if adapter == "ironshield"
         && let Some(dir) = template.clone()
         && !includes.contains(&dir)
     {
@@ -300,7 +308,7 @@ pub fn build(
                 "check the compiler command; the spec output path may be wrong",
             ));
         }
-        if driver == "ironshield" {
+        if adapter == "ironshield" {
             ironshield::mark(out_path)?;
         }
         let sha256 = BinaryId::of_file(out_path)

@@ -129,6 +129,10 @@ Object.assign(window, {
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];
         case "list_windows": return { windows: [] };
         case "readiness": return { ready: true, summary: "Ready", checked_at_ms: Date.now(), items: [] };
+        case "runtime_drivers": return { drivers: [
+          { id: "process", name: "Process", adapter: "process", source: "builtin" },
+          { id: "ironshield", name: "Ironshield", adapter: "ironshield", source: "builtin" },
+        ], broken: [] };
         case "claude_status": return claudeStep();
         case "claude_setup": claude.working = true; return { ...claude };
         case "update_status": return updateStep();

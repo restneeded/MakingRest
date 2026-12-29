@@ -262,6 +262,10 @@ export interface MenuTemplate {
 /** A saved file that is not a usable template. Its id is taken: saving under it replaces the file. */
 export interface BrokenMenuTemplate { id: string; path: string; error: string; }
 export interface MenuTemplateList { templates: MenuTemplate[]; broken: BrokenMenuTemplate[]; }
+export interface RuntimeDriver { id: string; name: string; adapter: string; source: string; }
+export interface BrokenRuntimeDriver { id: string; path: string; error: string; }
+export interface RuntimeDriverList { drivers: RuntimeDriver[]; broken: BrokenRuntimeDriver[]; }
+export interface UserRuntimeDriver { id: string; name: string; adapter: string; }
 /** What the workbench found wrong with a saved template. `widget` is null for the template itself. */
 export interface MenuCheck {
   diagnostics: { severity: "error" | "warning"; widget: string | null; field: string; message: string; }[];
@@ -439,6 +443,9 @@ export const api = {
   updateInstall: () => invoke<void>("update_install"),
   /** Writes a ZIP of recent diagnostics, without anything private, to `path`. */
   exportDiagnostics: (path: string) => invoke<{ path: string; runs: number; events: number }>("export_diagnostics", { path }),
+  runtimeDrivers: () => invoke<RuntimeDriverList>("runtime_drivers"),
+  runtimeDriverSave: (driver: UserRuntimeDriver, replace = false) => invoke<RuntimeDriver>("runtime_driver_save", { driver, replace }),
+  runtimeDriverDelete: (id: string) => invoke<void>("runtime_driver_delete", { id }),
   menuTemplates: () => invoke<MenuTemplateList>("menu_templates"),
   menuTemplateSave: (template: MenuTemplate) => invoke<MenuTemplate>("menu_template_save", { template }),
   /** Checks the saved file, so save edits first. */

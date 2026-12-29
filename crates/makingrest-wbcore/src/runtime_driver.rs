@@ -26,7 +26,7 @@ pub struct RuntimeDriver {
     /// The stable id a build spec names.
     pub id: String,
     pub name: String,
-    /// An opaque adapter id. Nothing interprets it yet.
+    /// The fixed generated-payload adapter selected by this entry.
     pub adapter: String,
     /// Where the entry comes from, such as `builtin`.
     pub source: String,

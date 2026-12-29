@@ -373,15 +373,29 @@ export function newRunView(app: App): HTMLElement {
   renderOverlay();
 
   const driverSelect = h("select", {
-    onchange: (e: Event) => { d.runtimeDriver = (e.target as HTMLSelectElement).value; save(); },
+    onchange: (e: Event) => { d.runtimeDriver = (e.target as HTMLSelectElement).value; save(); clear(driverHint, "The built External cheat uses this runtime transport. A selected driver never falls back to process access."); },
   },
     h("option", { value: "process" }, "Process (default)"),
     h("option", { value: "ironshield" }, "Ironshield (tvk.sys)")) as HTMLSelectElement;
+  if (!["process", "ironshield"].includes(d.runtimeDriver)) {
+    driverSelect.append(h("option", { value: d.runtimeDriver }, `${d.runtimeDriver} (loading…)`));
+  }
   driverSelect.value = d.runtimeDriver;
+  const driverHint = h("div.hint", "The built External cheat uses this runtime transport. A selected driver never falls back to process access.");
+  api.runtimeDrivers().then((list) => {
+    clear(driverSelect, list.drivers.map((driver) => h("option", { value: driver.id },
+      driver.id === "process" ? "Process (default)" : driver.id === "ironshield" ? "Ironshield (tvk.sys)" : `${driver.name} (${driver.adapter})`)));
+    if (!list.drivers.some((driver) => driver.id === d.runtimeDriver)) {
+      const broken = list.broken.find((driver) => driver.id === d.runtimeDriver);
+      driverSelect.append(h("option", { value: d.runtimeDriver }, `${d.runtimeDriver} (${broken ? "cannot be read" : "not saved"})`));
+      clear(driverHint, h("span.err", broken?.error || "This personal runtime driver is not saved. Select another driver or register it in Settings."));
+    }
+    driverSelect.value = d.runtimeDriver;
+  }).catch((e) => clear(driverHint, h("span.err", `Could not load personal runtime drivers: ${errorText(e)}`)));
   const driverField = h("div.field",
     h("div.label", "External memory driver"),
     driverSelect,
-    h("div.hint", "The built External cheat uses this runtime transport. A selected driver never falls back to process access."));
+    driverHint);
   function renderDriver() {
     driverField.hidden = d.mode !== "external";
   }

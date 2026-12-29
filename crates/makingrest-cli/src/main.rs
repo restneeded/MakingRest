@@ -1383,10 +1383,11 @@ fn workbench_settings(
             return Err("--runtime-driver applies only to external mode".into());
         }
         let driver = driver.to_ascii_lowercase();
-        if !matches!(driver.as_str(), "process" | "ironshield") {
-            return Err("--runtime-driver must be process or ironshield".into());
-        }
-        settings.runtime_driver = Some(driver);
+        let resolved = makingrest_wbcore::runtime_driver::resolve(state_dir, &driver)
+            .map_err(|e| format!("{}: {} (fix: {})", e.code, e.message, e.fix))?;
+        // Personal entries are names for a fixed adapter. Keep the adapter in the stored run
+        // settings so prompt, resume, and compaction all retain the same instructions.
+        settings.runtime_driver = Some(resolved.adapter);
     }
     settings.overlay_process = config.workbench.overlay_process.clone();
     settings.bridge = config.workbench.bridge.clone();
@@ -4066,6 +4067,43 @@ mod tests {
         let stored: makingrest_wbcore::WorkbenchSettings =
             serde_json::from_value(serde_json::to_value(settings(&config)).unwrap()).unwrap();
         assert_eq!(stored.bridge, Some(bridge));
+    }
+
+    #[test]
+    fn personal_runtime_drivers_resolve_to_their_fixed_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        makingrest_wbcore::runtime_driver::save_user(
+            dir.path(),
+            &makingrest_wbcore::UserRuntimeDriver {
+                id: "personal-tvk".into(),
+                name: "Personal tvk".into(),
+                adapter: "ironshield".into(),
+            },
+            false,
+        )
+        .unwrap();
+        let selected = |mode, driver| {
+            workbench_settings(
+                &Config::default(),
+                Some(mode),
+                false,
+                &dir.path().join("run"),
+                dir.path(),
+                None,
+                None,
+                Some(driver),
+            )
+        };
+        assert_eq!(
+            selected("external", "personal-tvk")
+                .unwrap()
+                .unwrap()
+                .runtime_driver
+                .as_deref(),
+            Some("ironshield")
+        );
+        assert!(selected("external", "missing").is_err());
+        assert!(selected("internal", "personal-tvk").is_err());
     }
 
     #[test]
