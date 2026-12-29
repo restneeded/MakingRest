@@ -3,7 +3,7 @@
 //! the app start runs the same way. Saving edits the file in place and keeps everything else in it,
 //! comments included. Legacy `[re]` keys are left as they are.
 
-use crate::backend::{config_path, load_config};
+use crate::backend::{config_path, config_write_lock, load_config};
 use makingrest_core::MemoryBudgets;
 use makingrest_models::Effort;
 use makingrest_models::config::{Config, MemorySection};
@@ -385,6 +385,7 @@ pub fn apply(raw: &str, d: &Defaults) -> Result<String, String> {
 }
 
 pub fn save(state_dir: &Path, d: &Defaults) -> Result<Defaults, String> {
+    let _guard = config_write_lock();
     let (path, _) = config_path(state_dir);
     let raw = fs::read_to_string(&path).unwrap_or_default();
     let text = apply(&raw, d)?;

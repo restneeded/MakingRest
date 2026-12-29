@@ -1,6 +1,7 @@
 //! The commands the window can call, and the app's shared state.
 
 use crate::backend::{self, Launched, ResumeRequest, RunSummary, StartRequest};
+use crate::bridge_catalog;
 use crate::catalog::{self, ProviderModels};
 use crate::claude_setup::{ClaudeSetup, ClaudeSetupState, SetupStep};
 use crate::defaults::{self, Defaults};
@@ -15,6 +16,7 @@ use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
 use makingrest_remote::PairingAttempt;
 use makingrest_remote::client::{AgentState, UnpairedAgent};
+use makingrest_wbcore::NamedBridge;
 use makingrest_wbcore::menu::{self, MenuTemplate, MenuTemplateList};
 use serde::Serialize;
 use serde_json::Value;
@@ -872,6 +874,31 @@ async fn save_defaults(state: State<'_, AppState>, defaults: Defaults) -> Result
     blocking(move || defaults::save(&dir, &defaults)).await
 }
 
+#[tauri::command]
+async fn bridge_catalog_list(state: State<'_, AppState>) -> Result<Vec<NamedBridge>, String> {
+    let dir = state.state_dir.clone();
+    blocking(move || bridge_catalog::list(&dir)).await
+}
+
+/// Adds a named bridge, or updates the one with the same id.
+#[tauri::command]
+async fn bridge_catalog_save(
+    state: State<'_, AppState>,
+    entry: NamedBridge,
+) -> Result<Vec<NamedBridge>, String> {
+    let dir = state.state_dir.clone();
+    blocking(move || bridge_catalog::save(&dir, &entry)).await
+}
+
+#[tauri::command]
+async fn bridge_catalog_remove(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<NamedBridge>, String> {
+    let dir = state.state_dir.clone();
+    blocking(move || bridge_catalog::remove(&dir, &id)).await
+}
+
 /// Saves a key in the system key store. The key comes in once and is never sent back.
 #[tauri::command]
 async fn save_key(
@@ -1412,6 +1439,9 @@ pub fn run_app() {
             model_suggestions,
             get_defaults,
             save_defaults,
+            bridge_catalog_list,
+            bridge_catalog_save,
+            bridge_catalog_remove,
             save_key,
             remove_key,
             test_key,
