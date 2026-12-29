@@ -535,6 +535,8 @@ static void print_frame(std::size_t x) {
 
 // Long enough for a stream to start and print, so that the first frame is seen fresh.
 static constexpr int kProbeAge = 1500;
+// Shorter than kMaxFrameAgeMs, so that the visibility gets old before the points do.
+static constexpr int kStallAge = 400;
 
 // The part of makingrest-wb. Each run adds a byte to PROBE_RUNS and prints their count as x.
 static int fake_workbench(int argc, char** argv) {
@@ -554,11 +556,20 @@ static int fake_workbench(int argc, char** argv) {
 
     const std::string mode = environment("PROBE_MODE");
     if (mode == "silent") return 0;
+    if (mode == "junk") {
+        // Runs, but never prints a whole frame. The event says that it is this mode that runs.
+        SetEvent(alive);
+        for (;; Sleep(5)) {
+            printf("not a frame\n{\"entities\":[{\n");
+            fflush(stdout);
+        }
+    }
     if (mode == "aging" || mode == "aging-fail" || mode == "stall") {
         // The time of the frames stands still, so only the clock of the provider goes on.
         const int value = atoi(environment("PROBE_GENERATION").c_str());
         const std::string at = "{\"x\":" + std::to_string(run) + ",\"y\":0}";
-        printf("%s\n", timed("1000", aged(1, generation(value, kProbeAge), at)).c_str());
+        const int age = mode == "stall" ? kStallAge : kProbeAge;
+        printf("%s\n", timed("1000", aged(1, generation(value, age), at)).c_str());
         fflush(stdout);
         if (mode == "stall") Sleep(60000);
         return mode == "aging-fail" ? 1 : 0;
@@ -585,6 +596,120 @@ static bool fake_is_alive() {
     HANDLE alive = OpenEventW(SYNCHRONIZE, FALSE, kAlive);
     if (alive) CloseHandle(alive);
     return alive != nullptr;
+}
+
+static ULONGLONG g_now = 0;
+
+static ULONGLONG WINAPI fake_clock() { return g_now; }
+
+// The number of streams started so far.
+static long count_runs() {
+    FILE* runs = nullptr;
+    if (fopen_s(&runs, environment("PROBE_RUNS").c_str(), "rb") != 0) return 0;
+    fseek(runs, 0, SEEK_END);
+    const long count = ftell(runs);
+    fclose(runs);
+    return count;
+}
+
+// How long the points of a frame stay, by a clock that only moves when the check moves it.
+static void check_frame_age() {
+    g_now = 50000;
+    const auto mode = [](const char* name) { SetEnvironmentVariableA("PROBE_MODE", name); };
+    const auto drawn_by = [](Provider& provider) { return drawn(provider.update(1920, 1080)); };
+    const auto shown = [&](Provider& provider) { return !drawn_by(provider).empty(); };
+    // Updates for long enough that anything a stream printed is read.
+    const auto stays = [&](Provider& provider, bool wanted) {
+        bool same = true;
+        for (int at = 0; at < 50; ++at, Sleep(2)) same = same && shown(provider) == wanted;
+        return same;
+    };
+    for (const ULONGLONG age : {kMaxFrameAgeMs - 1, kMaxFrameAgeMs, kMaxFrameAgeMs + 1}) {
+        mode("hang");
+        Provider provider(fake_clock);
+        const bool seen = wait_for([&] { return shown(provider); });
+        g_now += age;
+        check(seen && stays(provider, age < kMaxFrameAgeMs) && fake_is_alive(),
+              age < kMaxFrameAgeMs    ? "points stay just before the maximum age of a frame"
+              : age == kMaxFrameAgeMs ? "points are gone at exactly the maximum age of a frame"
+                                      : "points are gone after the maximum age of a frame");
+    }
+    {
+        // A world point and a link, whose visibility gets old first.
+        mode("stall");
+        SetEnvironmentVariableA("PROBE_GENERATION", "5");
+        Provider provider(fake_clock);
+        const bool fresh = wait_for([&] { return shown(provider); }) &&
+                           drawn_by(provider)[0] == "line 0,0 5,10 visible";
+        g_now += kStallAge;
+        const Calls old = drawn_by(provider);
+        check(fresh && old.size() == 2 && old[0] == "line 0,0 10,20 unknown",
+              "the visibility gets old before the points do");
+        g_now += kMaxFrameAgeMs - kStallAge - 1;
+        const bool kept = drawn_by(provider) == old;
+        g_now += 1;
+        check(kept && stays(provider, false) && fake_is_alive(),
+              "a stream that hangs after one frame ends up with nothing drawn");
+    }
+    {
+        // Every stream has one frame and ends. The clock moves on almost the whole age each time.
+        mode("end");
+        Provider provider(fake_clock);
+        bool kept = wait_for([&] { return shown(provider); });
+        float run = 0.0f;
+        kept = wait_for([&] {
+                   const auto& points = provider.update(1920, 1080);
+                   if (points.empty()) return !(kept = false);
+                   if (points[0].world->x == run) return false;
+                   run = points[0].world->x;
+                   g_now += kMaxFrameAgeMs - 1;
+                   kept = kept && shown(provider);
+                   return !kept || g_now > 60000;
+               }) && kept;
+        check(kept, "clean restarts do not flicker, and each frame starts the age again");
+
+        // The next streams print lines, but no frame.
+        mode("junk");
+        const bool started = wait_for([&] {
+            shown(provider);
+            HANDLE junk = OpenEventW(SYNCHRONIZE, FALSE, kAlive);
+            const bool runs = junk && WaitForSingleObject(junk, 0) == WAIT_OBJECT_0;
+            if (junk) CloseHandle(junk);
+            return runs;
+        });
+        const bool stayed = stays(provider, true);
+        g_now += kMaxFrameAgeMs;
+        check(started && stayed && stays(provider, false),
+              "a stream without a frame does not start the age again");
+    }
+    check(wait_for([] { return !fake_is_alive(); }), "the stream without a frame is ended");
+    {
+        bool cleared = true;
+        Provider provider(fake_clock);
+        for (int round = 0; round < 3; ++round) {
+            mode("end");
+            g_now += kMaxFrameAgeMs;
+            cleared = cleared && wait_for([&] { return shown(provider); });
+            mode("silent");
+            // At most the streams that already run have another frame.
+            cleared = cleared && wait_for([&] { return !shown(provider); });
+            for (int empty = 0; empty < 3; ++empty) {
+                const long before = count_runs();
+                g_now += kMaxFrameAgeMs;
+                cleared = cleared && wait_for([&] {
+                    cleared = cleared && !shown(provider);
+                    return count_runs() > before;
+                });
+                cleared = cleared && stays(provider, false);
+            }
+        }
+        check(cleared, "one frame and then empty streams leave nothing drawn, every time");
+        mode("hang");
+        g_now += kMaxFrameAgeMs;
+        check(wait_for([&] { return shown(provider); }) && stays(provider, true),
+              "a new frame is drawn at once after the points were gone");
+    }
+    check(wait_for([] { return !fake_is_alive(); }), "the last stream is ended");
 }
 
 static void check_process() {
@@ -661,9 +786,11 @@ static void check_process() {
             const auto& points = provider.update(1920, 1080);
             return !points.empty() && points[0].visibility == wanted;
         };
+        const auto gone = [&] { return provider.update(1920, 1080).empty(); };
         check(wait_for([&] { return shows(Visibility::Visible); }) &&
                   wait_for([&] { return shows(Visibility::Unknown); }) && fake_is_alive(),
               "an entity gets stale while the stream hangs");
+        check(wait_for(gone) && fake_is_alive(), "and is gone soon after, by the real clock");
     }
     check(wait_for([] { return !fake_is_alive(); }), "the stream that hangs is ended");
 
@@ -684,6 +811,7 @@ static void check_process() {
               "a frame is read while the stream runs");
     }
     check(wait_for([] { return !fake_is_alive(); }), "the destructor ends the workbench");
+    check_frame_age();
     DeleteFileA(runs);
 }
 

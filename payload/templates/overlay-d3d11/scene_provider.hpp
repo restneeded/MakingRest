@@ -64,6 +64,9 @@ inline constexpr std::size_t kMaxEntities = 3000;
 inline constexpr std::size_t kMaxBones = 128;
 // A longer line is skipped, so a stream without line ends cannot use up the memory.
 inline constexpr std::size_t kMaxLine = 8u << 20;
+// How long the points of a frame are shown while no other frame comes. Long enough for the next
+// stream to start, so that they do not flicker between two.
+inline constexpr std::uint64_t kMaxFrameAgeMs = 1000;
 
 namespace detail {
 
@@ -657,13 +660,17 @@ private:
 
 class Provider {
 public:
-    Provider() = default;
+    // The milliseconds of a clock that never goes back.
+    using Clock = ULONGLONG(WINAPI*)();
+
+    explicit Provider(Clock clock = GetTickCount64) : clock_(clock) {}
     Provider(const Provider&) = delete;
     Provider& operator=(const Provider&) = delete;
     ~Provider() { stop(); }
 
     // The points of the newest frame, for a screen of `width` by `height` pixels. Empty until
-    // the first frame, and after an error until the workbench prints a frame again.
+    // the first frame, and after an error or kMaxFrameAgeMs without a frame until the workbench
+    // prints one again.
     const std::vector<ScenePoint>& update(unsigned width, unsigned height) {
         if (width != width_ || height != height_) {
             // The points of the old size are in the wrong places.
@@ -675,10 +682,13 @@ public:
             retry_at_ = 0;
         }
         if (width_ == 0 || height_ == 0) return points_;
-        if (!process_ && GetTickCount64() >= retry_at_ && !start()) fail();
+        if (!process_ && clock_() >= retry_at_ && !start()) fail();
         if (process_) read();
-        // The points of the last frame stay while no other comes, but not their visibility.
-        frames_.expire(points_, GetTickCount64());
+        // Without another frame, the points of the last one stay only for a short time, and their
+        // visibility for no longer than its own limit.
+        const ULONGLONG now = clock_();
+        if (now - frame_at_ >= kMaxFrameAgeMs) points_.clear();
+        frames_.expire(points_, now);
         return points_;
     }
 
@@ -752,13 +762,16 @@ private:
             if (!ReadFile(output_.get(), buffer, wanted, &count, nullptr)) return fail();
             total += count;
             lines_.feed({buffer, count}, [&](std::string_view line) {
-                if (frames_.read(line, points_, GetTickCount64())) got_frame_ = true;
+                const ULONGLONG now = clock_();
+                if (!frames_.read(line, points_, now)) return;
+                got_frame_ = true;
+                frame_at_ = now;
             });
         }
     }
 
-    // The end of the stream. The points stay until the next one, which starts right away, and so
-    // do the ages of the generations.
+    // The end of the stream. The next one starts right away, so the points stay until it prints a
+    // frame or they are too old, and the ages of the generations go on.
     void finish() {
         DWORD code = 1;
         if (!GetExitCodeProcess(process_.get(), &code) || code != 0 || !got_frame_) return fail();
@@ -770,7 +783,7 @@ private:
         stop();
         frames_.reset();
         points_.clear();
-        retry_at_ = GetTickCount64() + kRetryMs;
+        retry_at_ = clock_() + kRetryMs;
     }
 
     void stop() {
@@ -781,6 +794,7 @@ private:
         got_frame_ = false;
     }
 
+    Clock clock_;
     std::vector<ScenePoint> points_;
     LineReader lines_;
     FrameReader frames_;
@@ -789,6 +803,8 @@ private:
     unsigned width_ = 0;
     unsigned height_ = 0;
     ULONGLONG retry_at_ = 0;
+    // When the last whole frame was read, from any stream.
+    ULONGLONG frame_at_ = 0;
     bool got_frame_ = false;
 };
 
