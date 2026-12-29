@@ -2,8 +2,6 @@ use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo};
 use makingrest_access::snapshot::{
     DiffFilter, LaunchMatch, Snapshot, SnapshotRegion, diff, snapshot,
 };
-use makingrest_access::value::decode;
-use makingrest_wbcore::ids::ValueType;
 use std::sync::{Arc, Mutex};
 
 /// A small in-memory root for snapshot/diff tests.
@@ -1458,7 +1456,9 @@ mod pointer_path {
 mod windows {
     use super::*;
     use makingrest_access::roots::process::{ProcessRoot, find_process};
+    use makingrest_access::value::decode;
     use makingrest_wbcore::AddressRef;
+    use makingrest_wbcore::ids::ValueType;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
