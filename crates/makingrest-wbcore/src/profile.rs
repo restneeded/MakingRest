@@ -478,7 +478,7 @@ fn build_notes(
     let mut notes = vec![engine_recipe(kind).to_string()];
     match inputs.mode {
         Mode::External => notes.push(
-            "External build: `build` -> EXE, then `launch`; prefer rendering through a third-party ImGui host, with the standalone click-through overlay as the fallback. Reads use `mem --root auto|process`; `mem trace-writer` lists static code references to a module address."
+            "External build: `build` -> EXE, then `launch`; prefer rendering through a third-party ImGui host such as NVIDIA, SteelSeries, or Discord, with the standalone click-through overlay as the fallback. Reads use `mem --root auto|process`; `mem trace-writer` lists static code references to a module address."
                 .into(),
         ),
         Mode::Internal => notes.push(
