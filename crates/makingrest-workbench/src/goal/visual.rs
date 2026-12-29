@@ -357,7 +357,7 @@ fn not_advancing_fix(failure: SceneFailure) -> &'static str {
 fn validation_fix(failure: SceneFailure) -> &'static str {
     match failure {
         SceneFailure::PooledEntity => {
-            "an entity in `errors` can never be read: check the entity_list, list_stride and position roles, and that the list has only live entities"
+            "an entity in `errors` can never be read: check the entity_list and list_stride roles and the `role` of its error, and that the list has only live entities"
         }
         SceneFailure::Tearing => {
             "the entities in `errors` can be read only in some frames: check that the list does not change while it is read, and run the check again"

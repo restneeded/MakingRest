@@ -4,6 +4,7 @@
 //! node.
 
 use makingrest_access::classify::{SceneFailure, classify_scene};
+use makingrest_access::evaluate::Visibility::{Occluded, Visible};
 use makingrest_access::scene::ProjectionStatus::{BehindCamera, OnScreen};
 use makingrest_access::scene::ScreenPoint;
 use makingrest_access::{
@@ -42,7 +43,9 @@ const DUMP: &str = r#"{
     ]},
     {"name": "CBaseEntity", "parent": "CEntity", "size": "0x90", "fields": [
       {"name": "m_iHealth", "offset": "0x80", "ty": "int32_t", "size": 4},
-      {"name": "m_iTeamNum", "offset": "0x84", "ty": "uint8_t", "size": 1}
+      {"name": "m_iTeamNum", "offset": "0x84", "ty": "uint8_t", "size": 1},
+      {"name": "m_bSpotted", "offset": "0x88", "ty": "uint16_t", "size": 2},
+      {"name": "m_flSpottedTime", "offset": "0x8c", "ty": "float", "size": 4}
     ]},
     {"name": "CPlayer", "parent": "CBaseEntity", "size": "0x120", "fields": [
       {"name": "m_vecHead", "offset": "0x104", "ty": "Vector", "size": 12}
@@ -167,11 +170,11 @@ impl MemoryAccess for Game {
 }
 
 fn recipe() -> VisualStatus {
-    recipe_of(false)
+    recipe_of(false, false)
 }
 
 /// Imports the dump and binds the roles to its facts.
-fn recipe_of(sparse: bool) -> VisualStatus {
+fn recipe_of(sparse: bool, spotted: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.json");
     std::fs::write(&path, DUMP).unwrap();
@@ -210,6 +213,11 @@ fn recipe_of(sparse: bool) -> VisualStatus {
         json!({"role": "health", "source": from("CBaseEntity::m_iHealth")}),
         json!({"role": "team", "source": from("CBaseEntity::m_iTeamNum")}),
     ];
+    if spotted {
+        roles.push(json!({"role": "visibility", "source": from("CBaseEntity::m_bSpotted")}));
+        roles.push(json!({"role": "visibility_generation", "max_age_ms": 250,
+                          "source": from("CBaseEntity::m_flSpottedTime")}));
+    }
     for role in ["armor", "name", "skeleton_root"] {
         roles.push(json!({"role": role, "absent": true}));
     }
@@ -311,7 +319,7 @@ fn a_native_entity_list_is_bounded_and_ends_at_its_first_gap() {
 
 #[test]
 fn a_sparse_native_entity_list_is_read_past_its_gaps() {
-    let recipe = recipe_of(true);
+    let recipe = recipe_of(true, false);
     assert_eq!(recipe.status, "READY", "{recipe:?}");
     let mut game = Game::new(&[[NEAR, FAR], [FAR, NEAR], [NEAR, FAR], [FAR, NEAR]]);
     // The first and third slots are free, and so are all after the fourth.
@@ -324,6 +332,21 @@ fn a_sparse_native_entity_list_is_read_past_its_gaps() {
     // The maximum is where the list is no longer read, not an error.
     let found = scene(&game, &recipe, 3).unwrap();
     assert_eq!(listed(&found), [player(1)]);
+}
+
+#[test]
+fn a_native_scene_has_the_visibility_of_each_player() {
+    let recipe = recipe_of(false, true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let mut game = Game::new(&[[NEAR, FAR]; 4]);
+    for (index, flag) in [(0, 1u16), (1, 0), (2, 0x100)] {
+        game.put(player(index) + 0x88, &flag.to_le_bytes());
+    }
+    // The last player was never seen.
+    let found = scene(&game, &recipe, 4).unwrap();
+    let seen: Vec<_> = found.entities.iter().map(|e| e.visibility).collect();
+    assert_eq!(seen, [Visible, Occluded, Visible, Occluded]);
+    assert_eq!(found.errors, []);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
-use makingrest_bindb::visual::{Location, ReadyRole, VisualStatus};
+use makingrest_bindb::visual::{FLAGS, Location, ReadyRole, VisualStatus};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 
@@ -39,7 +39,8 @@ pub struct SceneFrame {
     pub camera: EvaluatedRole,
     /// The entities that could be read, in the order of the list.
     pub entities: Vec<SceneEntity>,
-    /// The entities that could not, with one error for each.
+    /// One error for each entity that could not. An entity of which only the visibility could
+    /// not be read is here and in `entities`.
     pub errors: Vec<SceneError>,
 }
 
@@ -52,8 +53,20 @@ impl SceneFrame {
     }
 }
 
-/// The positions of one entity. A screen point is `None` unless the status of the position is
-/// `OnScreen`.
+/// Whether the game says that an entity can be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// The flag is not 0, or the recipe has none.
+    Visible,
+    /// The flag is 0.
+    Occluded,
+    /// The flag could not be read. The reason is in the errors of the frame.
+    Unknown,
+}
+
+/// The positions and the visibility of one entity. A screen point is `None` unless the status of
+/// the position is `OnScreen`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneEntity {
     pub entity: u64,
@@ -65,21 +78,25 @@ pub struct SceneEntity {
     pub head_screen: Option<ScreenPoint>,
     /// `None` when the recipe has no head position.
     pub head_status: Option<ProjectionStatus>,
+    pub visibility: Visibility,
 }
 
-/// Why an entity of the list is not in the scene.
+/// Why an entity of the list is not in the scene, or why its visibility is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneError {
     pub entity: u64,
+    /// The role that could not be read. For `visibility` the entity is still in the scene.
+    pub role: &'static str,
     /// Always `ReadFailed`.
     pub status: ProjectionStatus,
     pub error: TypedFailure,
 }
 
-/// Reads the camera, the entity list, and the positions of each entity once, and projects the
-/// positions to a `width` by `height` screen. An entity that cannot be read is an entry in
-/// `errors`. A camera, a list, or a role that cannot be evaluated is an error of the scene.
-/// The frame is the first of its check, at the time of the system clock.
+/// Reads the camera, the entity list, and the positions and visibility of each entity once, and
+/// projects the positions to a `width` by `height` screen. An entity that cannot be read is an
+/// entry in `errors`, and so is a visibility that cannot. A camera, a list, or a role that cannot
+/// be evaluated is an error of the scene. The frame is the first of its check, at the time of the
+/// system clock.
 pub fn evaluate_scene(
     root: &dyn MemoryAccess,
     visual: &VisualStatus,
@@ -131,6 +148,10 @@ pub fn evaluate_scene_at(
     let list_stride = required("list_stride")?;
     let world_position = required("world_position")?;
     let head_position = find("head_position");
+    let visibility = find("visibility");
+    if let Some(role) = visibility {
+        check_flag(role)?;
+    }
 
     let camera = evaluate_role(root, view_matrix)?;
     // Without entities nothing else would refuse a camera of the wrong type.
@@ -145,13 +166,38 @@ pub fn evaluate_scene_at(
     let mut entities = Vec::new();
     let mut errors = Vec::new();
     for entity in listed {
-        let read = |role: &ReadyRole| evaluate_entity_role(root, entity, role);
+        let read = |role: &ReadyRole| {
+            evaluate_entity_role(root, entity, role).map_err(|error| (role.role, error))
+        };
+        let failed = |(role, error): (&'static str, TypedFailure)| {
+            // The role is at fault, not the entity, so every other one would fail too.
+            if error.code == "Unsupported" {
+                return Err(error);
+            }
+            Ok(SceneError {
+                entity,
+                role,
+                status: ProjectionStatus::ReadFailed,
+                error,
+            })
+        };
         let positions = read(world_position)
             .and_then(|world| Ok((world, head_position.map(read).transpose()?)));
         match positions {
             Ok((world, head)) => {
                 let (world_screen, world_status) = project(&world)?;
                 let projected = head.as_ref().map(project).transpose()?;
+                let visibility = match visibility.map(read) {
+                    None => Visibility::Visible,
+                    Some(Ok(flag)) if flag.bytes.iter().all(|byte| *byte == 0) => {
+                        Visibility::Occluded
+                    }
+                    Some(Ok(_)) => Visibility::Visible,
+                    Some(Err(error)) => {
+                        errors.push(failed(error)?);
+                        Visibility::Unknown
+                    }
+                };
                 entities.push(SceneEntity {
                     entity,
                     world,
@@ -160,15 +206,10 @@ pub fn evaluate_scene_at(
                     head,
                     head_screen: projected.and_then(|(point, _)| point),
                     head_status: projected.map(|(_, status)| status),
+                    visibility,
                 });
             }
-            // The role is at fault, not the entity, so every other one would fail too.
-            Err(error) if error.code == "Unsupported" => return Err(error),
-            Err(error) => errors.push(SceneError {
-                entity,
-                status: ProjectionStatus::ReadFailed,
-                error,
-            }),
+            Err(error) => errors.push(failed(error)?),
         }
     }
     Ok(SceneFrame {
@@ -178,6 +219,18 @@ pub fn evaluate_scene_at(
         entities,
         errors,
     })
+}
+
+/// Refuses a visibility that is not a bool or an integer.
+fn check_flag(role: &ReadyRole) -> WbResult<()> {
+    let ty = role.ty.as_deref().unwrap_or("none");
+    if FLAGS.contains(&ty) {
+        return Ok(());
+    }
+    Err(TypedFailure::unsupported(
+        format!("role {} cannot have the type {ty}", role.role),
+        format!("use one of {}", FLAGS.join(", ")),
+    ))
 }
 
 /// Resolves a role that is an address or a pointer path, and reads exactly the bytes of its

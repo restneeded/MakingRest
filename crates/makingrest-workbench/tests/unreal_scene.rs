@@ -3,6 +3,7 @@
 //! `GameAssembly.dll`. A normalized dump also has the way from the module to the world.
 
 use makingrest_access::classify::{SceneFailure, classify_scene};
+use makingrest_access::evaluate::Visibility::{Occluded, Unknown, Visible};
 use makingrest_access::scene::ProjectionStatus::{BehindCamera, OnScreen};
 use makingrest_access::scene::ScreenPoint;
 use makingrest_access::{
@@ -40,14 +41,24 @@ public:
 	struct FMatrix                                ViewProjection;                                    // 0x0240(0x0040)(Transient)
 };
 
+// Class Engine.MeshComponent
+// 0x0010 (0x0210 - 0x0200)
+class UMeshComponent : public USceneComponent
+{
+public:
+	bool                                          bRecentlyRendered;                                 // 0x0200(0x0001)(Transient)
+	float                                         LastRenderTime;                                    // 0x0204(0x0004)(Transient)
+};
+
 // Class Engine.Actor
-// 0x0120 (0x0148 - 0x0028)
+// 0x0128 (0x0150 - 0x0028)
 class AActor : public UObject
 {
 public:
 	class USceneComponent*                        RootComponent;                                     // 0x0130(0x0008)(ExportObject, ZeroConstructor)
 	class USceneComponent*                        HeadComponent;                                     // 0x0138(0x0008)(ExportObject, ZeroConstructor)
 	float                                         Health;                                            // 0x0140(0x0004)(Edit, Net)
+	class UMeshComponent*                         Mesh;                                              // 0x0148(0x0008)(ExportObject)
 };
 
 // Class Engine.Level
@@ -97,6 +108,11 @@ fn actor(index: u64) -> u64 {
 /// The root component of an actor, and the one of its head.
 fn component(index: u64) -> [u64; 2] {
     [actor(index) + 0x180, actor(index) + 0x2B0]
+}
+
+/// The mesh of an actor, which says whether it was drawn.
+fn mesh(index: u64) -> u64 {
+    BASE + 0x1700 + index * 0x20
 }
 
 /// The memory of the game. It has the offsets of `SDK` as numbers of its own, so one that the
@@ -186,6 +202,11 @@ impl MemoryAccess for Game {
 
 /// Imports the header and stores a recipe that has every offset from the facts of the import.
 fn recipe() -> VisualStatus {
+    recipe_of(false)
+}
+
+/// The same, with the visibility of the mesh if `rendered`.
+fn recipe_of(rendered: bool) -> VisualStatus {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Engine_classes.hpp");
     std::fs::write(&path, SDK).unwrap();
@@ -218,6 +239,18 @@ fn recipe() -> VisualStatus {
     let location = offset("USceneComponent::RelativeLocation");
     let root = [offset("AActor::RootComponent"), location];
     let head = [offset("AActor::HeadComponent"), location];
+    let mut more = Vec::new();
+    if rendered {
+        let mesh = offset("AActor::Mesh");
+        for (role, field) in [
+            ("visibility", "UMeshComponent::bRecentlyRendered"),
+            ("visibility_generation", "UMeshComponent::LastRenderTime"),
+        ] {
+            let source = json!({"kind": "field", "key": field});
+            more.push(json!({"role": role, "source": source, "path": [mesh, offset(field)]}));
+        }
+        more[1]["max_age_ms"] = json!(250);
+    }
 
     let source = Source::new("test", "1", Provenance::Derived);
     for (key, offsets) in globals {
@@ -236,16 +269,17 @@ fn recipe() -> VisualStatus {
         .unwrap();
     }
     let globals = ["camera", "actors", "player"].map(|key| json!({"kind": "finding", "key": key}));
-    bind(&mut db, &binary, globals, root, head)
+    bind(&mut db, &binary, globals, [root, head], more)
 }
 
-/// Binds the camera, the actors, and the player of `globals`, and the fields of an actor.
+/// Binds the camera, the actors, and the player of `globals`, the fields of an actor, and the
+/// roles of `more`.
 fn bind(
     db: &mut BinaryDb,
     binary: &str,
     [camera, actors, player]: [Value; 3],
-    root: [u64; 2],
-    head: [u64; 2],
+    [root, head]: [[u64; 2]; 2],
+    more: Vec<Value>,
 ) -> VisualStatus {
     let source = Source::new("test", "1", Provenance::Derived);
     let from = |kind: &str, key: &str| json!({"kind": kind, "key": key});
@@ -262,7 +296,7 @@ fn bind(
     for role in ["armor", "team", "name", "skeleton_root"] {
         roles.push(json!({"role": role, "absent": true}));
     }
-    let roles = roles.into_iter().map(|mut role: Value| {
+    let roles = roles.into_iter().chain(more).map(|mut role: Value| {
         role["evidence"] = json!(["test"]);
         (serde_json::from_value(role).unwrap(), false)
     });
@@ -303,7 +337,8 @@ fn dumped_recipe() -> VisualStatus {
     apply_to_db(&mut db, &binary, &model, None).unwrap();
     let globals = ["camera", "actors", "player"]
         .map(|name| json!({"kind": "field", "key": format!("Globals::{name}")}));
-    bind(&mut db, &binary, globals, [0x130, 0x11C], [0x138, 0x11C])
+    let positions = [[0x130, 0x11C], [0x138, 0x11C]];
+    bind(&mut db, &binary, globals, positions, vec![])
 }
 
 fn scene(game: &Game, recipe: &VisualStatus, maximum: usize) -> WbResult<SceneFrame> {
@@ -403,6 +438,33 @@ fn a_static_path_leads_from_the_module_it_names_to_the_scene() {
     // The same memory in another module is not the root.
     game.1 = "GameAssembly.dll";
     assert!(scene(&game, &recipe, 10).is_err());
+}
+
+#[test]
+fn an_unreal_scene_has_the_visibility_of_each_mesh() {
+    let recipe = recipe_of(true);
+    assert_eq!(recipe.status, "READY", "{recipe:?}");
+    let game = |first| {
+        let mut game = Game::new(&[[first, FAR], [NEAR, FAR], [FAR, NEAR]]);
+        // The last actor has no mesh.
+        for (index, flag) in [(0, 1), (1, 0)] {
+            game.pointer(actor(index) + 0x148, mesh(index));
+            game.put(mesh(index) + 0x200, &[flag]);
+        }
+        game
+    };
+    let found = scene(&game(NEAR), &recipe, 3).unwrap();
+    let seen: Vec<_> = found.entities.iter().map(|e| e.visibility).collect();
+    assert_eq!(seen, [Visible, Occluded, Unknown]);
+    assert_eq!(pixels(found.entities[2].world_screen), Some((500.0, 150.0)));
+    assert_eq!(found.errors.len(), 1);
+    assert_eq!(found.errors[0].entity, actor(2));
+    assert_eq!(found.errors[0].role, "visibility");
+    assert_eq!(found.errors[0].error.code, "PointerUnreadable");
+
+    // An actor that never gets a mesh is one the game only keeps.
+    let next = frame(&game(FAR), &recipe, 3, 1).unwrap();
+    assert_eq!(classify_scene(&[found, next]), SceneFailure::PooledEntity);
 }
 
 #[test]

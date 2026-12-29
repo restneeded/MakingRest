@@ -2,7 +2,8 @@
 
 use makingrest_access::classify::{SceneFailure, classify_scene};
 use makingrest_access::evaluate::{
-    EvaluatedRole, evaluate_entity_list, evaluate_entity_role, evaluate_scene, project_world,
+    EvaluatedRole, Visibility, evaluate_entity_list, evaluate_entity_role, evaluate_scene,
+    project_world,
 };
 use makingrest_access::scene::ProjectionStatus::{
     BehindCamera, InvalidPosition, OffScreen, OnScreen, ReadFailed,
@@ -1027,9 +1028,11 @@ fn a_scene_is_serialized_with_its_points_and_errors() {
     assert!(found["head_screen"].is_null(), "{value}");
     assert_eq!(found["world_status"], "on_screen");
     assert_eq!(found["head_status"], "behind_camera");
+    assert_eq!(found["visibility"], "visible");
     assert_eq!(value["sequence"], 0);
     assert!(value["timestamp_ms"].as_u64().unwrap() > 0);
     assert_eq!(value["errors"][0]["entity"], 0x9000);
+    assert_eq!(value["errors"][0]["role"], "world_position");
     assert_eq!(value["errors"][0]["status"], "read_failed");
     assert_eq!(value["errors"][0]["error"]["code"], "ReadFailed");
 }
@@ -1231,6 +1234,10 @@ fn a_scene_can_do_without_head_positions() {
 
 /// The scenes of `roots` as the frames of one check.
 fn frames(roots: &[FakeRoot]) -> Vec<SceneFrame> {
+    frames_of(&visual(), roots)
+}
+
+fn frames_of(visual: &VisualStatus, roots: &[FakeRoot]) -> Vec<SceneFrame> {
     (0..)
         .zip(roots)
         .map(|(sequence, root)| {
@@ -1238,7 +1245,7 @@ fn frames(roots: &[FakeRoot]) -> Vec<SceneFrame> {
                 sequence,
                 timestamp_ms: 1000 + sequence * 16,
             };
-            evaluate_scene_at(root, &visual(), 800, 400, 10, stamp).unwrap()
+            evaluate_scene_at(root, visual, 800, 400, 10, stamp).unwrap()
         })
         .collect()
 }
@@ -1388,4 +1395,206 @@ fn one_frame_shows_no_failure_that_takes_time() {
         assert_eq!(classify_scene(&frames(&[root])), wanted);
     }
     assert_eq!(classify_scene(&[]), SceneFailure::EmptyTargets);
+}
+
+/// The recipe of `scene_root` with a visibility.
+fn visual_seen(role: ReadyRole) -> VisualStatus {
+    let mut visual = visual();
+    visual.roles.push(named("visibility", role));
+    visual
+}
+
+/// The flag is in the entity itself, after the pointer to its component.
+fn flag(ty: &str) -> ReadyRole {
+    components(&[0x10], ty)
+}
+
+/// The flag is behind a pointer of its own, so that it can fail while the positions do not.
+fn far_flag() -> ReadyRole {
+    components(&[0x18, 0x30], "u32")
+}
+
+/// Entities at `worlds`, with the value of the flag of `far_flag`, or no way to it.
+fn flagged(entities: &[([f64; 3], Option<u32>)]) -> FakeRoot {
+    let positions: Vec<_> = entities.iter().map(|(world, _)| (*world, SHOWN)).collect();
+    let mut root = scene_root(&positions);
+    for (index, (_, flag)) in (0..).zip(entities) {
+        if let Some(flag) = flag {
+            let base = entity(index);
+            put(&mut root, base + 0x18, &(base + 0x40).to_le_bytes());
+            put(&mut root, base + 0x70, &flag.to_le_bytes());
+        }
+    }
+    root
+}
+
+fn seen(frame: &SceneFrame) -> Vec<Visibility> {
+    let found = frame.entities.iter();
+    found.map(|found| found.visibility).collect()
+}
+
+#[test]
+fn a_flag_of_any_width_is_visible_unless_it_is_zero() {
+    for (ty, len) in [
+        ("bool", 1),
+        ("u8", 1),
+        ("i8", 1),
+        ("u16", 2),
+        ("i16", 2),
+        ("u32", 4),
+        ("i32", 4),
+        ("u64", 8),
+        ("i64", 8),
+    ] {
+        let visual = visual_seen(flag(ty));
+        let mut last = vec![0; len];
+        last[len - 1] = 0x80;
+        let mut one = vec![0; len];
+        one[0] = 1;
+        for (bytes, wanted) in [
+            (one, Visibility::Visible),
+            (last, Visibility::Visible),
+            (vec![0xFF; len], Visibility::Visible),
+            (vec![0; len], Visibility::Occluded),
+        ] {
+            let mut root = scene_root(&[(SHOWN, SHOWN)]);
+            // The byte after the flag is not a part of it.
+            put(&mut root, entity(0) + 0x10 + len as u64, &[0xFF]);
+            put(&mut root, entity(0) + 0x10, &bytes);
+            let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+            assert_eq!(seen(&frame), [wanted], "{ty} {bytes:?}");
+            assert_eq!(frame.errors, []);
+            assert_eq!(root.reads().last(), Some(&(entity(0) + 0x10, len)));
+        }
+    }
+}
+
+#[test]
+fn a_recipe_without_visibility_shows_every_entity() {
+    for visual in [visual(), visual_seen(ready(Location::Absent, None))] {
+        let root = scene_root(&[(SHOWN, SHOWN); 2]);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(seen(&frame), [Visibility::Visible; 2]);
+        assert_eq!(frame.errors, []);
+    }
+}
+
+#[test]
+fn a_visibility_that_is_not_a_flag_stops_a_scene_before_a_read() {
+    // The recipe is wrong whether or not there is an entity right now.
+    for root in [scene_root(&[(SHOWN, SHOWN)]), scene_root(&[])] {
+        let mut roles: Vec<_> = ["f32", "f64", "ptr", "inline", "f32[3]", "cstr"]
+            .map(flag)
+            .into();
+        roles.push(ready(Location::Offset { offset: 0x10 }, None));
+        for role in roles {
+            let visual = visual_seen(role);
+            let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+            assert_eq!(err.code, "Unsupported", "{}", err.message);
+            assert!(err.message.contains("visibility"), "{}", err.message);
+        }
+        assert_eq!(root.reads(), []);
+    }
+    // So is one that is not in an entity.
+    let root = scene_root(&[(SHOWN, SHOWN)]);
+    let visual = visual_seen(global(0x20, "u32"));
+    let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+    assert_eq!(err.code, "Unsupported");
+}
+
+#[test]
+fn an_unreadable_flag_is_unknown_and_changes_no_position() {
+    let entities = [
+        (SHOWN, Some(1)),
+        (FARTHER, Some(0)),
+        (SHOWN, None),
+        (OFF, Some(7)),
+    ];
+    let mut root = flagged(&entities);
+    let plain = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap();
+    let visual = visual_seen(far_flag());
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    use Visibility::{Occluded, Unknown, Visible};
+    assert_eq!(seen(&frame), [Visible, Occluded, Unknown, Visible]);
+    let mut same = frame.entities.clone();
+    for found in &mut same {
+        found.visibility = Visible;
+    }
+    assert_eq!(same, plain.entities);
+    let errors = |frame: &SceneFrame| -> Vec<_> {
+        let errors = frame.errors.iter();
+        errors
+            .map(|e| (e.entity, e.role, e.status, e.error.code.clone()))
+            .collect()
+    };
+    let null = "PointerUnreadable".to_string();
+    assert_eq!(
+        errors(&frame),
+        [(entity(2), "visibility", ReadFailed, null.clone())]
+    );
+
+    // A flag that is no longer in memory, and an entity that has no position either.
+    put(&mut root, entity(2) + 0x18, &0x9000u64.to_le_bytes());
+    put(&mut root, entity(3) + 0x8, &[0; 8]);
+    put(&mut root, entity(3) + 0x18, &[0; 8]);
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    assert_eq!(seen(&frame), [Visible, Occluded, Unknown]);
+    assert_eq!(
+        errors(&frame),
+        [
+            (entity(2), "visibility", ReadFailed, "ReadFailed".into()),
+            (entity(3), "world_position", ReadFailed, null),
+        ]
+    );
+}
+
+#[test]
+fn frames_are_classified_by_their_visibility() {
+    let visual = visual_seen(far_flag());
+    let one = |world, flag| flagged(&[(world, flag)]);
+    let two = |world, flag| flagged(&[(world, Some(1)), (SHOWN, flag)]);
+    let mut no_position = one(SHOWN, None);
+    put(&mut no_position, entity(0) + 0x8, &[0; 8]);
+    let cases = [
+        (
+            "visible",
+            vec![one(SHOWN, Some(1)), one(FARTHER, Some(1))],
+            "NoFailure",
+        ),
+        (
+            "occluded",
+            vec![one(SHOWN, Some(0)), one(FARTHER, Some(0))],
+            "NoFailure",
+        ),
+        (
+            "only the flag changes",
+            vec![one(SHOWN, Some(1)), one(SHOWN, Some(0))],
+            "NoFailure",
+        ),
+        (
+            "nothing changes",
+            vec![one(SHOWN, Some(0)), one(SHOWN, Some(0))],
+            "StaleTransform",
+        ),
+        (
+            "never known",
+            vec![two(SHOWN, None), two(FARTHER, None)],
+            "PooledEntity",
+        ),
+        (
+            "known once",
+            vec![two(SHOWN, None), two(FARTHER, None), two(SHOWN, Some(0))],
+            "Tearing",
+        ),
+        // Both have the same code, but only one of them has a position.
+        (
+            "unknown, then gone",
+            vec![one(SHOWN, None), no_position],
+            "Tearing",
+        ),
+    ];
+    for (name, roots, wanted) in cases {
+        let found = frames_of(&visual, &roots);
+        assert_eq!(classify_scene(&found).code(), wanted, "{name}");
+    }
 }

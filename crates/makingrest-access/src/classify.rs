@@ -1,6 +1,6 @@
 //! Says what is wrong with the frames of a scene, from their values alone.
 
-use crate::evaluate::{SceneFrame, decode_matrix};
+use crate::evaluate::{SceneFrame, Visibility, decode_matrix};
 use crate::scene::ProjectionStatus;
 use serde::Serialize;
 
@@ -15,9 +15,10 @@ pub enum SceneFailure {
     WrongCamera,
     /// Every frame has the same camera and entities, and at least one entity could be read.
     StaleTransform,
-    /// The list keeps an entity that failed the same way in at least 2 frames and was never read.
+    /// The list keeps an entity that failed the same way in at least 2 frames and was never read
+    /// whole. One without its visibility was not.
     PooledEntity,
-    /// The entities that could not be read, or the reasons, differ between frames.
+    /// The entities that could not be read whole, or the reasons, differ between frames.
     Tearing,
     /// There are entities, but none has a position on the screen in any frame.
     NoProjectedTargets,
@@ -90,13 +91,16 @@ fn has_pooled_entity(frames: &[SceneFrame]) -> bool {
     // Each entity is in a frame once, so its errors are of different frames.
     let mut failed = std::collections::HashMap::new();
     for error in frames.iter().flat_map(|frame| &frame.errors) {
-        let codes: &mut Vec<&str> = failed.entry(error.entity).or_default();
-        codes.push(&error.error.code);
+        let ways: &mut Vec<(bool, &str)> = failed.entry(error.entity).or_default();
+        // Without its visibility an entity is in the scene, and without a position it is not.
+        ways.push((error.role == "visibility", &error.error.code));
     }
     for found in frames.iter().flat_map(|frame| &frame.entities) {
-        failed.remove(&found.entity);
+        if found.visibility != Visibility::Unknown {
+            failed.remove(&found.entity);
+        }
     }
     failed
         .values()
-        .any(|codes| codes.len() > 1 && codes.iter().all(|code| *code == codes[0]))
+        .any(|ways| ways.len() > 1 && ways.iter().all(|way| *way == ways[0]))
 }
