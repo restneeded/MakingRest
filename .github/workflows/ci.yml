@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -24,6 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Linux packages for the desktop app
         if: runner.os == 'Linux'
         run: |
@@ -45,8 +50,6 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build
-        run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
       # Without Visual Studio or a network: how the live tests get the installer.
@@ -57,12 +60,15 @@ jobs:
 
   installer:
     name: windows installer
+    # Feature branches get the build/tests above without paying for a full installer every push.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     # Pinned: the payload needs Visual Studio 2022, and the windows-latest image does not have it.
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -108,6 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/download-artifact@v4
         with:
           name: makingrest-windows-installer
@@ -127,14 +134,24 @@ jobs:
             "$payload/toolchains/llvm/bin/clang++.exe",
             "$payload/sysroot/win-x64/include",
             "$payload/lib/imgui/imgui.cpp",
-            "$payload/templates/overlay-d3d11/overlay_host.cpp"
+            "$payload/templates/overlay-d3d11/overlay_host.cpp",
+            "$payload/templates/external/ironshield/tvk.sys"
           )
           foreach ($path in $required) {
             if (-not (Test-Path $path)) { throw "required staged menu build file missing: $path" }
           }
           $env:MAKINGREST_ROOT = (Resolve-Path target/installed).Path
+          $driver = (Resolve-Path "$payload/templates/external/ironshield/tvk.sys").Path
+          & sc.exe create TVK_1_1 type= kernel start= demand binPath= "\??\$driver"
+          & reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\TVK_1_1' /v Platform /t REG_DWORD /d 1 /f | Out-Null
+          & reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\TVK_1_1' /v App /t REG_DWORD /d 1 /f | Out-Null
+          & sc.exe start TVK_1_1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not start the packaged Ironshield driver' }
           cargo test -p makingrest-workbench --locked --test build_menu live:: -- --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { throw "live menu tests failed with $LASTEXITCODE" }
+          $testExit = $LASTEXITCODE
+          & sc.exe stop TVK_1_1 | Out-Null
+          & sc.exe delete TVK_1_1 | Out-Null
+          if ($testExit -ne 0) { throw "live menu tests failed with $testExit" }
 
           $work = Join-Path $env:RUNNER_TEMP 'menu-overlays'
           $env:MAKINGREST_PAYLOAD_ONLY = '1'
@@ -165,6 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/download-artifact@v4
         with:
           name: makingrest-windows-installer
