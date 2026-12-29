@@ -1,5 +1,6 @@
 //! `dump run` in a DMA run: the game's IL2CPP or Mono files are copied from the paired machine,
-//! here an agent on loopback, and dumped from the copies. Other commands that read a binary or
+//! here an agent on loopback, and dumped from the copies. An Unreal game is dumped from a copy
+//! of its MemProcFS minidump. Other commands that read a binary or
 //! need its hash use such copies too.
 #![cfg(windows)]
 
@@ -29,6 +30,14 @@ const DUMPER: &str = "@echo off\r\n\
     >\"%~3\\args.txt\" echo %~1\r\n\
     >>\"%~3\\args.txt\" echo %~2\r\n\
     copy /y \"%~dp0sample.txt\" \"%~3\\dump.cs\" >nul\r\n";
+
+/// Stands in for Zircon run as `dump --dump <minidump> --script --defaults -o <out>`. It fails
+/// when the minidump says so, and otherwise records its arguments and writes a fixed dump.
+const ZIRCON: &str = "@echo off\r\n\
+    findstr /c:\"no engine\" \"%~3\" >nul && (echo no object array 1>&2 & exit /b 3)\r\n\
+    >\"%~7.args\" echo %1 %2 %4 %5 %6\r\n\
+    >>\"%~7.args\" echo %~3\r\n\
+    copy /y \"%~dp0sample.json\" \"%~7\" >nul\r\n";
 
 struct Env {
     dir: tempfile::TempDir,
@@ -72,13 +81,17 @@ impl Env {
         run(&mut command)
     }
 
-    /// Stages the stand-in dumper as the only bundled tool, so using any other fails.
+    /// Stages the stand-in dumpers as the only bundled tools, so using any other fails.
     fn stage_dumper(&self) {
         let payload = self.path("root").join("payload");
         let tool = payload.join("tools").join("il2cppdumper");
         std::fs::create_dir_all(&tool).unwrap();
         std::fs::write(tool.join("dumper.cmd"), DUMPER).unwrap();
         std::fs::write(tool.join("sample.txt"), DUMP).unwrap();
+        let tool = payload.join("tools").join("zircon");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(tool.join("zircon.cmd"), ZIRCON).unwrap();
+        std::fs::copy(zircon_sample(), tool.join("sample.json")).unwrap();
         let pins = self.path("pins.toml");
         std::fs::write(
             &pins,
@@ -90,6 +103,11 @@ version = "1.0"
 kind = "tree"
 path = "tools/il2cppdumper"
 entry = "tools/il2cppdumper/dumper.cmd"
+[entries.zircon]
+version = "1.0"
+kind = "tree"
+path = "tools/zircon"
+entry = "tools/zircon/zircon.cmd"
 "#,
         )
         .unwrap();
@@ -113,6 +131,10 @@ fn run(command: &mut Command) -> (i32, Value) {
         panic!("{command:?}: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
     });
     (output.status.code().unwrap_or(-1), value)
+}
+
+fn zircon_sample() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dumps/zircon-mini.json")
 }
 
 /// Where the copies and the dump of `exe` belong.
@@ -213,7 +235,7 @@ fn an_engine_it_cannot_dump_is_not_guessed(env: &Env, game: &Game) {
     let (exit, value) = env.dump("wb-engine", &game.exe, Some(&game.dir), &["game"]);
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["status"], "engine_unknown");
-    let args = ["game", "--engine", "unreal"];
+    let args = ["game", "--engine", "godot"];
     let (exit, value) = env.dump("wb-engine", &game.exe, Some(&game.dir), &args);
     assert_eq!((exit, &value["code"]), (1, &json!("DumpUnavailable")));
     assert!(!env.path("wb-engine").join("dumps").exists());
@@ -867,6 +889,102 @@ fn known_bytes_come_from_a_copy(env: &Env) {
     assert_eq!((exit, &value["code"]), (1, &json!("BadTargetPath")));
 }
 
+/// An Unreal game is dumped from the memory that MemProcFS sees, and its facts belong to the
+/// program's hash.
+fn dumps_an_unreal_game_from_its_memory(env: &Env) {
+    let wb = "wb-unreal";
+    let game = Game::new(env.path("games").join("Unreal"));
+    let mount = mount(env, &[("Game", 0x1000, "Fixture Game.exe")]);
+    let process = Path::new(&mount).join("pid").join("4242");
+    let program = std::fs::read(&game.exe).unwrap();
+    let load = |program: &[u8]| {
+        let memory = [&[0; 0x1000], &program[..0x1000]].concat();
+        std::fs::write(process.join("memory.pmem"), memory).unwrap();
+    };
+    load(&program);
+    let dma = |args: &[&str]| {
+        let mut command = env.command(wb, args);
+        command
+            .env("MAKINGREST_MODE", "dma")
+            .env("MAKINGREST_DMA_ROOT", &mount)
+            .env("MAKINGREST_REMOTE_ENDPOINT", &env.endpoint)
+            .env("MAKINGREST_REMOTE_TARGET_EXE", &game.exe)
+            .env("MAKINGREST_REMOTE_GAME_DIR", &game.dir);
+        run(&mut command)
+    };
+    let dump = |args: &[&str]| dma(&[&["dump", "run"], args, &["--engine", "unreal"]].concat());
+    let refused = |args: &[&str], code: &str| {
+        let (exit, value) = dump(args);
+        assert_eq!(
+            (exit, &value["code"]),
+            (1, &json!(code)),
+            "{args:?}: {value}"
+        );
+        value
+    };
+    let dumps = env.path(wb).join("dumps");
+    let key = key(&game.exe);
+    let copy = dumps.join(format!("zircon-{key}.dmp"));
+    let out = dumps.join(format!("zircon-{key}.json"));
+    let sha256 = hash(&game.exe);
+    let facts = || {
+        let db = BinaryDb::open(&env.path(wb).join("binary.db")).unwrap();
+        db.facts_of_kind(&sha256, "field").unwrap().len()
+    };
+
+    // Without a pid or a session there is no process to dump, and this machine's are not it.
+    refused(&["game"], "InvalidArgument");
+    refused(&[&std::process::id().to_string()], "ProcessNotFound");
+    // Nor is another program's process dumped as this one.
+    load(&[0; 0x1000]);
+    refused(&["4242"], "KnownBytesMismatch");
+    load(&program);
+
+    refused(&["4242"], "MinidumpMissing");
+    let source = process.join("minidump").join("minidump.dmp");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"not a minidump").unwrap();
+    refused(&["4242"], "MinidumpInvalid");
+    assert!(!copy.exists() && !out.exists());
+    assert_eq!(facts(), 0);
+
+    let minidump = b"MDMP the game's memory";
+    std::fs::write(&source, minidump).unwrap();
+    let dumped = |args: &[&str]| {
+        let (exit, value) = dump(args);
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        assert_eq!(value["status"], "dumped");
+        assert_eq!(value["engine"], "unreal");
+        assert_eq!(value["binary_id"], json!(sha256));
+        assert_eq!(value["output"], json!(out));
+        assert!(value["facts_written"].as_u64().unwrap() > 0, "{value}");
+        assert_eq!(std::fs::read(&copy).unwrap(), minidump);
+        // Zircon was given the copy, not a pid that means nothing here.
+        let args = std::fs::read_to_string(dumps.join(format!("zircon-{key}.json.args"))).unwrap();
+        let lines: Vec<_> = args.lines().map(str::trim_end).collect();
+        let expected = ["dump --dump --script --defaults -o", copy.to_str().unwrap()];
+        assert_eq!(lines, expected);
+        std::fs::remove_file(&copy).unwrap();
+    };
+    dumped(&["4242"]);
+    dumped(&["game", "--pid", "4242"]);
+    assert!(facts() > 0);
+    // The session's process is used when none is named.
+    let (exit, value) = dma(&["session", "init", "--pid", "4242"]);
+    assert_eq!(exit, 0, "{value}");
+    dumped(&["game"]);
+
+    // A dump that failed leaves no output of an earlier one.
+    std::fs::write(&source, b"MDMP no engine").unwrap();
+    let value = refused(&["game"], "DumpToolFailed");
+    let log = dumps.join(format!("zircon-{key}.log"));
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains(log.to_str().unwrap()), "{message}");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("no object array"), "{log}");
+    assert!(!out.exists());
+}
+
 /// The only test in this file, because it sets this process's `MAKINGREST_HOME`.
 #[test]
 fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
@@ -923,6 +1041,7 @@ fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
             carries_to_and_from_the_remote_file(&env);
             a_finding_belongs_to_the_file_of_its_module(&env);
             known_bytes_come_from_a_copy(&env);
+            dumps_an_unreal_game_from_its_memory(&env);
         });
         server.serve_until(&stop);
         client.join().unwrap();

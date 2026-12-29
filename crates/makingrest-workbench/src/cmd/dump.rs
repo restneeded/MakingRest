@@ -1,5 +1,6 @@
 //! `makingrest-wb dump import|show|refs|run|<target>`
 
+use crate::cmd::backend;
 use crate::common;
 use crate::remote_target::{RemoteFiles, RemoteGame};
 use clap::Subcommand;
@@ -9,11 +10,12 @@ use makingrest_dump::il2cpp::refs::RefQuery;
 use makingrest_dump::{Applied, EngineModel};
 use makingrest_payload::Payload;
 use makingrest_wbcore::provider::ProviderId;
-use makingrest_wbcore::session::WorkbenchSession;
+use makingrest_wbcore::session::{BinaryInfo, WorkbenchSession};
 use makingrest_wbcore::taxonomy::{Confidence, EngineFamily, FactStatus};
-use makingrest_wbcore::{BinaryId, Source, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, Mode, Source, TypedFailure, WbResult, now_ms};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -441,7 +443,8 @@ fn run_target(
 ) -> Result<ExitCode, TypedFailure> {
     let session = common::load_session().ok().flatten();
     if let Some(game) = RemoteGame::declared(target) {
-        return run_remote(&game, engine_override, session.as_ref());
+        let pid = pid_override.or_else(|| target.trim().parse().ok());
+        return run_remote(&game, pid, engine_override, session.as_ref());
     }
     let is_dma = common::is_dma_run()?;
     let mut pid = pid_override;
@@ -553,28 +556,44 @@ fn run_target(
             &binary_id,
         );
     }
-    let out = dump_dir.join(format!("zircon-{pid}.json"));
+    run_zircon(
+        &zircon.path,
+        &["--pid".into(), pid.to_string().into()],
+        &dump_dir,
+        &pid.to_string(),
+        &binary_id,
+        "the game may be protected or the metadata encrypted; use `dump import` with a dump made inside the produced cheat",
+    )
+}
+
+/// Runs Zircon on `target`, its arguments for a process or a minidump, and stores what it
+/// finds. The dump and the log of a failure are named after `name`, and `fix` says what to do
+/// about one.
+fn run_zircon(
+    zircon: &Path,
+    target: &[OsString],
+    dump_dir: &Path,
+    name: &str,
+    binary_id: &str,
+    fix: &str,
+) -> Result<ExitCode, TypedFailure> {
+    let out = dump_dir.join(format!("zircon-{name}.json"));
     let _ = std::fs::remove_file(&out);
-    let output = std::process::Command::new(&zircon.path)
-        .args([
-            "dump",
-            "--pid",
-            &pid.to_string(),
-            "--script",
-            "--defaults",
-            "-o",
-        ])
+    let output = std::process::Command::new(zircon)
+        .arg("dump")
+        .args(target)
+        .args(["--script", "--defaults", "-o"])
         .arg(&out)
         .output()
         .map_err(|e| {
             TypedFailure::new(
                 "DumpToolFailed",
-                format!("could not run {}: {e}", zircon.path.display()),
+                format!("could not run {}: {e}", zircon.display()),
                 "run `makingrest-wb payload verify zircon`; the engine dumper must be staged",
             )
         })?;
     if !output.status.success() || !out.is_file() {
-        let log = dump_dir.join(format!("zircon-{pid}.log"));
+        let log = dump_dir.join(format!("zircon-{name}.log"));
         let _ = std::fs::write(
             &log,
             format!(
@@ -591,13 +610,13 @@ fn run_target(
                 output.status.code(),
                 log.display()
             ),
-            "the game may be protected or the metadata encrypted; use `dump import` with a dump made inside the produced cheat",
+            fix,
         ));
     }
     let mut model = makingrest_dump::import_file(&out)?;
-    model.binary_id = Some(binary_id.clone());
-    let mut db2: BinaryDb = common::open_db()?;
-    let facts = makingrest_dump::apply_to_db(&mut db2, &binary_id, &model, None)?;
+    model.binary_id = Some(binary_id.to_string());
+    let mut db: BinaryDb = common::open_db()?;
+    let facts = makingrest_dump::apply_to_db(&mut db, binary_id, &model, None)?;
     common::print_json(&json!({
         "ok": true,
         "status": "dumped",
@@ -607,7 +626,7 @@ fn run_target(
         "binary_id": binary_id,
         "facts_written": facts.total(),
         "import": facts,
-        "zircon": zircon.path,
+        "zircon": zircon,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -662,10 +681,11 @@ const SIBLING_ASSEMBLIES: [&str; 7] = [
     "UnityEngine.UI.dll",
 ];
 
-/// Dumps the game declared on the paired machine from fresh copies of its files. Processes
-/// on this machine are never looked at.
+/// Dumps the game declared on the paired machine from fresh copies of its files, or of its
+/// memory for Unreal. `pid` is that machine's, and processes on this one are never looked at.
 fn run_remote(
     game: &RemoteGame,
+    pid: Option<u32>,
     engine_override: Option<&str>,
     session: Option<&WorkbenchSession>,
 ) -> Result<ExitCode, TypedFailure> {
@@ -692,13 +712,16 @@ fn run_remote(
     if engine == EngineFamily::UnityMono {
         return run_remote_mono(&files, &data, &binary_id);
     }
+    if engine == EngineFamily::Unreal {
+        return run_remote_unreal(game, &exe, pid, &binary_id, session);
+    }
     if engine != EngineFamily::UnityIl2Cpp {
         return Err(TypedFailure::new(
             "DumpUnavailable",
             format!(
-                "a game on the paired machine can only be dumped as unity_il2cpp or unity_mono, not {engine}"
+                "a game on the paired machine can only be dumped as unreal, unity_il2cpp or unity_mono, not {engine}"
             ),
-            "pass --engine unity_il2cpp or --engine unity_mono if it is a Unity game, or import a dump file",
+            "pass --engine with one of these if the game uses it, or import a dump file",
         ));
     }
     let payload = common::payload()?;
@@ -708,6 +731,60 @@ fn run_remote(
         .join("dumps")
         .join(format!("il2cpp-{}", game.key()));
     run_il2cpp(&payload, &assembly, &metadata, &out_dir, &binary_id)
+}
+
+/// Dumps an Unreal game from a copy of the full-memory minidump that MemProcFS makes of it.
+/// `pid` is the one asked for; without it the session's process on the DMA target is used.
+fn run_remote_unreal(
+    game: &RemoteGame,
+    exe: &Path,
+    pid: Option<u32>,
+    binary_id: &str,
+    session: Option<&WorkbenchSession>,
+) -> Result<ExitCode, TypedFailure> {
+    let in_session = session.is_some_and(|s| s.mode == Mode::Dma);
+    let (pid, _) = common::resolve_target(pid, in_session, "dma")?;
+    // The facts go under the program's hash, so another process must not be dumped for it.
+    let program = BinaryInfo {
+        path: game.exe().to_string(),
+        sha256: binary_id.to_string(),
+        size: std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0),
+        arch: None,
+        image_base: None,
+        pe_timestamp: None,
+    };
+    backend::dma_process(pid, Some(&program))?;
+    let root = common::open_dma_root(pid, None)?;
+    // The copy can take many gigabytes and minutes, so a missing dumper is found first.
+    let payload = common::payload()?;
+    let zircon = payload.resolve("zircon").map_err(common::payload_error)?;
+    let dump_dir = common::workbench_dir().join("dumps");
+    let write_failed = |e: std::io::Error, path: &Path| {
+        TypedFailure::new(
+            "DumpWriteFailed",
+            format!("could not write to {}: {e}", path.display()),
+            "check the workbench folder is writable and nothing has the file open",
+        )
+    };
+    std::fs::create_dir_all(&dump_dir).map_err(|e| write_failed(e, &dump_dir))?;
+    let key = game.key();
+    let minidump = dump_dir.join(format!("zircon-{key}.dmp"));
+    // The disk need not have room for an earlier copy too.
+    match std::fs::remove_file(&minidump) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(write_failed(e, &minidump));
+        }
+        _ => {}
+    }
+    root.copy_minidump(&minidump)?;
+    run_zircon(
+        &zircon.path,
+        &["--dump".into(), minidump.into()],
+        &dump_dir,
+        &key,
+        binary_id,
+        "wait until the game is past its menus and dump again; if it still fails, the game may be protected, so use `dump import` with a dump made inside the produced cheat",
+    )
 }
 
 /// Reads a Unity Mono game's own assembly, which needs no dumper. The copies keep the game's

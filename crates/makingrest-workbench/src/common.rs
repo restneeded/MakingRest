@@ -106,37 +106,40 @@ pub fn root_kind(text: &str) -> WbResult<&'static str> {
 pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<dyn MemoryAccess>> {
     let kind = root_kind(kind)?;
     match kind {
-        "dma" => {
-            let root = dma_root
-                .map(Path::to_path_buf)
-                .or_else(|| std::env::var_os("MAKINGREST_DMA_ROOT").map(PathBuf::from))
-                .ok_or_else(|| {
-                    TypedFailure::new(
-                        "DmaUnavailable",
-                        "no MemProcFS mount was given for the DMA root",
-                        "pass --dma-root <mount> (for example M:\\) or set [dma] memprocfs_root",
-                    )
-                })?;
-            // A mount that lists processes but not this one is fine: the pid is what is wrong.
-            let processes = root.join("pid");
-            if processes.is_dir() && !processes.join(pid.to_string()).is_dir() {
-                return Err(TypedFailure::new(
-                    "ProcessNotFound",
-                    format!("the DMA target has no process with pid {pid}"),
-                    "start the game if it is not running, find its pid on the DMA target, then run `makingrest-wb session attach --pid <pid>`",
-                ));
-            }
-            let config = MemProcFsConfig {
-                root,
-                pid,
-                writable: true,
-                side: "harness".into(),
-                card: "dma".into(),
-            };
-            Ok(Box::new(MemProcFsRoot::open(config)?))
-        }
+        "dma" => Ok(Box::new(open_dma_root(pid, dma_root)?)),
         _ => Ok(open_selected(pid)?.root),
     }
+}
+
+/// Opens `pid` of the DMA target through the MemProcFS mount given, or the run's.
+pub fn open_dma_root(pid: u32, dma_root: Option<&Path>) -> WbResult<MemProcFsRoot> {
+    let root = dma_root
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("MAKINGREST_DMA_ROOT").map(PathBuf::from))
+        .ok_or_else(|| {
+            TypedFailure::new(
+                "DmaUnavailable",
+                "no MemProcFS mount was given for the DMA root",
+                "pass --dma-root <mount> (for example M:\\) or set [dma] memprocfs_root",
+            )
+        })?;
+    // A mount that lists processes but not this one is fine: the pid is what is wrong.
+    let processes = root.join("pid");
+    if processes.is_dir() && !processes.join(pid.to_string()).is_dir() {
+        return Err(TypedFailure::new(
+            "ProcessNotFound",
+            format!("the DMA target has no process with pid {pid}"),
+            "start the game if it is not running, find its pid on the DMA target, then run `makingrest-wb session attach --pid <pid>`",
+        ));
+    }
+    let config = MemProcFsConfig {
+        root,
+        pid,
+        writable: true,
+        side: "harness".into(),
+        card: "dma".into(),
+    };
+    MemProcFsRoot::open(config)
 }
 
 /// An open root with what a snapshot records about it.
