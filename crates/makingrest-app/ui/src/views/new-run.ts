@@ -5,7 +5,7 @@ import { h, clear, toast, errorText } from "../dom";
 import { CLAUDE, describe, keyProblem, providerOf } from "../models";
 import { modelPicker } from "../model-picker";
 import { monitorPicker } from "../monitor-picker";
-import { blankDraft, pairedScreen, startRequest, type Control, type Draft } from "../run-draft";
+import { pairedScreen, parseDraft, startRequest, type Control, type Draft } from "../run-draft";
 import type { App } from "../main";
 
 // The New run screen: a goal, a folder, and Start. Everything else comes from the
@@ -13,21 +13,9 @@ import type { App } from "../main";
 // apply only while the panel is open: a closed panel means the defaults, whatever it holds.
 
 function loadDraft(): Draft {
-  // The work folder is never remembered: it starts empty and means the Desktop.
-  let saved: Partial<Draft> = {};
-  try {
-    const { workdir: _old, ...rest } = JSON.parse(localStorage.getItem("draft2") || "{}");
-    saved = rest;
-  } catch { /* Start with a clean draft after corrupted local storage. */ }
-  const draft: Draft = { ...blankDraft(), ...saved };
-  if (!["external", "internal", "dma"].includes(draft.mode)) draft.mode = "external";
-  if (draft.menuTemplate == null) draft.menuTemplate = "default";
-  if (typeof draft.gameId !== "string") draft.gameId = "";
-  if (typeof draft.gameDir !== "string") draft.gameDir = "";
-  if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
-  if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
-  draft.localDesktop = draft.localDesktop === true;
-  return draft;
+  let raw: string | null = null;
+  try { raw = localStorage.getItem("draft2"); } catch { /* Start with a clean draft without local storage. */ }
+  return parseDraft(raw);
 }
 
 /** A full Windows path with a drive, as the paired PC needs it: `C:\Games` or `C:/Games`. */

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Defaults } from "./api.ts";
-import { blankDraft, pairedScreen, startRequest, type Draft } from "./run-draft.ts";
+import { blankDraft, pairedScreen, parseDraft, startRequest, type Draft } from "./run-draft.ts";
 
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...blankDraft(), ...over });
 const defaults = (over: Partial<Defaults> = {}): Defaults => ({
@@ -111,6 +111,33 @@ test("extra checks and approved apps are sent with the defaults they add to", ()
   assert.deepEqual([apps.processes, apps.windows, apps.full_screen], [["game.exe", "tool.exe"], ["Demo"], true]);
   const off = open({ picked: ["tool.exe"], control: "off" });
   assert.deepEqual([off.processes, off.windows, off.full_screen, off.no_allow_control], [[], [], false, true]);
+});
+
+test("a saved draft comes back as it was, but for its work folder", () => {
+  const saved = draft({
+    ...options, ...paths, goal: "Build it", workdir: "C:\\Work", gameDir: "D:\\Game", mode: "dma", menuTemplate: "", gameId: "none",
+    localDesktop: true, oneModel: true, goalFile: "C:\\goal.json", useFile: true, moreOpen: true,
+  });
+  assert.deepEqual(parseDraft(JSON.stringify(saved)), { ...saved, workdir: "" });
+  assert.deepEqual(parseDraft('{"workdir":"C:\\\\Work"}'), blankDraft());
+});
+
+test("no saved draft, or a corrupted one, gives a blank draft", () => {
+  for (const raw of [null, "", "{}", "{not json", '{"goal":"cut', "null"]) assert.deepEqual(parseDraft(raw), blankDraft(), String(raw));
+});
+
+test("a saved mode is kept only when it is exactly one of the three", () => {
+  for (const mode of ["external", "internal", "dma"]) assert.equal(parseDraft(JSON.stringify({ mode })).mode, mode);
+  for (const mode of ["", "DMA", "Internal", "internal ", "dma2", "kernel", null, 1, ["dma"]]) {
+    // Only the mode falls back; the rest of the draft stays.
+    assert.deepEqual(parseDraft(JSON.stringify({ mode, goal: "Build it" })), draft({ goal: "Build it" }), JSON.stringify(mode));
+  }
+});
+
+test("fields an older draft lacks, or holds as another type, get their defaults", () => {
+  assert.deepEqual(parseDraft('{"goal":"Build it","mode":"internal"}'), draft({ goal: "Build it", mode: "internal" }));
+  const wrong = { menuTemplate: null, gameId: null, gameDir: 1, remoteTarget: null, remoteGameDir: {}, localDesktop: "true" };
+  assert.deepEqual(parseDraft(JSON.stringify(wrong)), blankDraft());
 });
 
 test("one model alone sends no executor", () => {

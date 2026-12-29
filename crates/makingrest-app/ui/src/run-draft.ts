@@ -35,6 +35,25 @@ export function blankDraft(): Draft {
   };
 }
 
+/** The draft a saved text stands for, or a blank one when there is none or it is corrupted. */
+export function parseDraft(raw: string | null): Draft {
+  // The work folder is never remembered: it starts empty and means the Desktop.
+  let saved: Partial<Draft> = {};
+  try {
+    const { workdir: _old, ...rest } = JSON.parse(raw || "{}");
+    saved = rest;
+  } catch { /* Start with a clean draft after corrupted local storage. */ }
+  const draft: Draft = { ...blankDraft(), ...saved };
+  if (!["external", "internal", "dma"].includes(draft.mode)) draft.mode = "external";
+  if (draft.menuTemplate == null) draft.menuTemplate = "default";
+  if (typeof draft.gameId !== "string") draft.gameId = "";
+  if (typeof draft.gameDir !== "string") draft.gameDir = "";
+  if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
+  if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
+  draft.localDesktop = draft.localDesktop === true;
+  return draft;
+}
+
 /** Whether this run is a DMA run through the paired agent that asks for a screen: its
  *  own approved apps, or the default apps, windows, or full desktop. */
 export function pairedScreen(d: Draft, defaults: Defaults | null): boolean {
