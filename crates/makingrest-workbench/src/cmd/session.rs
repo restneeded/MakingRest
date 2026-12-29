@@ -1,7 +1,7 @@
 //! `makingrest-wb session init|attach|show`
 
 use crate::common;
-use crate::remote_target::local_copy;
+use crate::remote_target::{LocalCopy, local_copy};
 use clap::Subcommand;
 use makingrest_bindb::BinaryRow;
 use makingrest_target::{find_target, probe_admin, probe_anti_cheat, probe_process};
@@ -67,7 +67,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
             let mut pe_timestamp: Option<u32> = None;
             let mut size = 0u64;
             let mut binary_id: Option<String> = None;
-            let mut remote = false;
+            let mut copy = None;
 
             if let Some(pid) = pid {
                 let target = probe_process(pid)?;
@@ -118,7 +118,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                 binary_id = Some(id.0);
                 // The copy is only read: the session is on the file it was made from.
                 image_path = Some(source.origin.to_string_lossy().into_owned());
-                remote = source.is_copy();
+                copy = source.is_copy().then(|| source.file.clone());
                 size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 if let Ok(report) = makingrest_static::inspect(path) {
                     arch = Some(report.arch);
@@ -134,15 +134,18 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
 
             if let Some(sha) = binary_id.clone() {
                 let parsed_arch = arch.clone();
-                let row_path = if remote {
-                    // Already a full path, on a machine whose files cannot be scanned here.
+                let row_path = if copy.is_some() {
+                    // Already a full path, on the paired machine.
                     image_path.clone().unwrap_or_default()
                 } else {
-                    let row_path = common::stored_path(image_path.as_deref().unwrap_or_default());
-                    // Before the rows below register this binary at the path of the older one.
-                    common::relocate_signatures(std::path::Path::new(&row_path), &sha);
-                    row_path
+                    common::stored_path(image_path.as_deref().unwrap_or_default())
                 };
+                // Before the rows below register this binary at the path of the older one.
+                let mut source = LocalCopy::local(std::path::Path::new(&row_path));
+                if let Some(copy) = copy {
+                    source.file = copy;
+                }
+                common::relocate_signatures(&source, &sha);
                 if session.binary.as_ref().is_some_and(|b| b.sha256 != sha) {
                     // What was learned about the previous binary says nothing about this one.
                     session.engine = Fact::inferred(EngineFamily::Unknown);

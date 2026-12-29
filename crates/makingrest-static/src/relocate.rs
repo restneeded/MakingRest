@@ -17,6 +17,19 @@ pub fn relocate_signatures(
     older: &[String],
     source: &Source,
 ) -> WbResult<Option<CarryReport>> {
+    relocate_signatures_from_copy(db, path, path, binary_id, older, source)
+}
+
+/// `relocate_signatures` for a file on another machine: `path` is its full path there, and
+/// `file` a copy of it here to scan. Nothing stored names the copy.
+pub fn relocate_signatures_from_copy(
+    db: &mut BinaryDb,
+    path: &Path,
+    file: &Path,
+    binary_id: &str,
+    older: &[String],
+    source: &Source,
+) -> WbResult<Option<CarryReport>> {
     let current = path.to_string_lossy();
     // A relative path says nothing about which folder it was in.
     let here =
@@ -47,10 +60,10 @@ pub fn relocate_signatures(
     if db.finished_carry(binary_id)?.as_ref() == Some(&mark) {
         return Ok(None);
     }
-    let bytes = std::fs::read(path).map_err(|e| {
+    let bytes = std::fs::read(file).map_err(|e| {
         TypedFailure::new(
             "FileReadFailed",
-            format!("could not read {}: {e}", path.display()),
+            format!("could not read {}: {e}", file.display()),
             "check file permissions",
         )
     })?;

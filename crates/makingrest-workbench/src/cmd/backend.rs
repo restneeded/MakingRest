@@ -2,6 +2,7 @@
 
 use crate::common;
 use crate::envelope::ErrorEnvelope;
+use crate::remote_target::local_copy;
 use clap::{Subcommand, ValueEnum};
 use makingrest_access::roots::{KnownBytes, MemoryAccess, find_module, open_staged, probe_local};
 use makingrest_wbcore::provider::{AttemptStage, ProviderStatus};
@@ -382,7 +383,8 @@ fn known_bytes(root: &dyn MemoryAccess, binary: Option<&BinaryInfo>) -> WbResult
             "run `makingrest-wb session init --pid <pid>`, then probe again",
         )
     })?;
-    let file = std::fs::read(&binary.path).map_err(|e| {
+    let source = local_copy(Path::new(&binary.path))?;
+    let file = std::fs::read(&source.file).map_err(|e| {
         unknown(
             format!("could not read {}: {e}", binary.path),
             "check that the executable exists and is readable",

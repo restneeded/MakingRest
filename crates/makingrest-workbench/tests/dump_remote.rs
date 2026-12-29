@@ -1,6 +1,6 @@
 //! `dump run` in a DMA run: the game's IL2CPP or Mono files are copied from the paired machine,
-//! here an agent on loopback, and dumped from the copies. `static`, `session init` and
-//! `mem trace-writer` read such copies too.
+//! here an agent on loopback, and dumped from the copies. Other commands that read a binary or
+//! need its hash use such copies too.
 #![cfg(windows)]
 
 use makingrest_bindb::BinaryDb;
@@ -571,6 +571,282 @@ fn sessions_and_modules_keep_the_code_of_a_refused_file(env: &Env, game: &Game) 
     assert!(!env.path(wb).join("session.json").exists());
 }
 
+/// Changes a file as an update of the game would, and returns its new hash. Its code stays.
+fn update(file: &Path) -> String {
+    let mut bytes = std::fs::read(file).unwrap();
+    bytes.push(0);
+    std::fs::write(file, &bytes).unwrap();
+    sha256_hex(&bytes)
+}
+
+fn hash(file: &Path) -> String {
+    sha256_hex(&std::fs::read(file).unwrap())
+}
+
+/// Every command that takes `--binary` finds the facts of the file on the paired machine by
+/// its hash, and signatures follow an update of it.
+fn binary_arguments_name_the_remote_file(env: &Env) {
+    let wb = "wb-binary";
+    let game = Game::new(env.path("games").join("Binary"));
+    let name = "Plugin.dll";
+    let plugin = game.dir.join(name);
+    std::fs::copy(&game.exe, &plugin).unwrap();
+    let old = hash(&plugin);
+    let ok = |args: &[&str]| {
+        let (exit, value) = env.dma(wb, &game.exe, Some(&game.dir), args);
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        value
+    };
+
+    let dump = env.path("binary-dump.cs");
+    std::fs::write(&dump, DUMP).unwrap();
+    let dump = dump.to_str().unwrap();
+    let value = ok(&["dump", "import", "--file", dump, "--binary", name]);
+    assert_eq!(value["binary_id"], json!(old));
+    let copy = env
+        .path(wb)
+        .join("target-files")
+        .join(key(&game.exe))
+        .join(name);
+    let copied = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    let value = ok(&["dump", "show", "--binary", name]);
+    assert_eq!(value["binary_id"], json!(old));
+    assert_eq!(value["count"], 1, "{value}");
+    let value = ok(&["dump", "refs", "Player", "--binary", name]);
+    assert_eq!(value["binary_id"], json!(old));
+    // An unchanged file is not copied again.
+    let now = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    assert_eq!(now, copied);
+
+    let bind = |evidence: &str| {
+        let args = ["goal", "bind", "--struct", "Player", "--field", "health"];
+        let rest = ["--address", "Plugin.dll+0x10", "--evidence", evidence];
+        ok(&[&args[..], &rest, &["--binary", name]].concat())
+    };
+    assert_eq!(bind("before")["binary_id"], json!(old));
+    let value = ok(&["goal", "plan", "--goal", "health", "--binary", name]);
+    assert_eq!(value["binary_id"], json!(old));
+    assert!(value["count"].as_u64().unwrap() > 0, "{value}");
+    ok(&["goal", "visual-status", "--binary", name]);
+    let mut brief = env.command(wb, &["db", "brief", "--binary", name]);
+    brief
+        .env("MAKINGREST_MODE", "dma")
+        .env("MAKINGREST_REMOTE_ENDPOINT", &env.endpoint)
+        .env("MAKINGREST_REMOTE_TARGET_EXE", &game.exe)
+        .env("MAKINGREST_REMOTE_GAME_DIR", &game.dir);
+    let brief = brief.output().unwrap();
+    assert!(brief.status.success());
+    let brief = String::from_utf8(brief.stdout).unwrap();
+    assert!(brief.contains("health"), "{brief}");
+
+    // The session stores the path that the update is recognized by.
+    ok(&["session", "init", "--binary", name]);
+    let inspect = ok(&["static", "inspect", "--binary", name]);
+    let entry = inspect["inspect"]["entry_rva"].as_u64().unwrap();
+    let at = format!("0x{entry:x}");
+    let make = ["static", "sig", "make", "--binary", name, "--at", &at];
+    ok(&[&make[..], &["--len", "24", "--name", "entry"]].concat());
+    std::fs::remove_file(env.path(wb).join("session.json")).unwrap();
+    let new = update(&plugin);
+
+    // The module's whole range is scanned, and holds the code the signature was made from.
+    let mount = mount(env, &[("Plugin", 0x1000, name)]);
+    let pe = makingrest_static::PeFile::parse(std::fs::read(&plugin).unwrap()).unwrap();
+    let mut memory = vec![0u8; 0x101000];
+    memory[0x1100..0x1140].copy_from_slice(pe.bytes_at_rva(entry, 0x40).unwrap());
+    let process = Path::new(&mount).join("pid").join("4242");
+    std::fs::write(process.join("memory.pmem"), memory).unwrap();
+    std::fs::write(process.join("maps.txt"), "0x1000 0x1000 rx image\n").unwrap();
+    let find = ["static", "sig", "find", "--name", "entry", "--binary", name];
+    let target = ["--module", name, "--pid", "4242", "--root", "dma"];
+    let value = ok(&[&find[..], &target, &["--dma-root", &mount]].concat());
+    assert_eq!(value["binary_id"], json!(new));
+    assert_eq!(value["rva"], "0x100");
+    assert_eq!(bind("after")["binary_id"], json!(new));
+
+    let value = ok(&["db", "stale", "--binary", name]);
+    for fact in value["facts"].as_array().unwrap() {
+        assert_eq!(fact["binary_id"], json!(new));
+    }
+    let db = BinaryDb::open(&env.path(wb).join("binary.db")).unwrap();
+    let fact = db.find_fact(&new, "signature", "entry").unwrap().unwrap();
+    assert_eq!(
+        fact.value["anchor_rva"].as_u64(),
+        Some(entry),
+        "{}",
+        fact.value
+    );
+    let rows = db.binaries().unwrap();
+    let row = rows.iter().find(|r| r.binary_id == new).unwrap();
+    assert_eq!(row.path, plugin.to_str().unwrap());
+    assert!(!db.export_jsonl().unwrap().contains("target-files"));
+}
+
+/// Either side of a carry can be on the paired machine, whose path is the one stored.
+fn carries_to_and_from_the_remote_file(env: &Env) {
+    let wb = "wb-carry";
+    let game = Game::new(env.path("games").join("Carry"));
+    let name = "Plugin.dll";
+    let plugin = game.dir.join(name);
+    std::fs::copy(&game.exe, &plugin).unwrap();
+    let first = hash(&plugin);
+    let dma = |args: &[&str]| env.dma(wb, &game.exe, Some(&game.dir), args);
+    let ok = |args: &[&str]| {
+        let (exit, value) = dma(args);
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        value
+    };
+    let inspect = ok(&["static", "inspect", "--binary", name]);
+    let at = format!("0x{:x}", inspect["inspect"]["entry_rva"].as_u64().unwrap());
+    let make = ["static", "sig", "make", "--binary", name, "--at", &at];
+    ok(&[&make[..], &["--len", "24", "--name", "entry"]].concat());
+    let dump = env.path("carry-dump.cs");
+    std::fs::write(&dump, DUMP).unwrap();
+    let dump = dump.to_str().unwrap();
+
+    let second = update(&plugin);
+    let value = ok(&[
+        "db",
+        "carry",
+        "--from",
+        &first,
+        "--to",
+        name,
+        "--new-dump",
+        dump,
+    ]);
+    assert_eq!(
+        (&value["from"], &value["to"]),
+        (&json!(first), &json!(second))
+    );
+    assert_eq!(value["report"]["carried"].as_array().unwrap().len(), 1);
+    let db = BinaryDb::open(&env.path(wb).join("binary.db")).unwrap();
+    let rows = db.binaries().unwrap();
+    let row = rows.iter().find(|r| r.binary_id == second).unwrap();
+    assert_eq!(row.path, plugin.to_str().unwrap());
+
+    let local = env.path("carried.dll");
+    std::fs::copy(&plugin, &local).unwrap();
+    let third = update(&local);
+    let local = local.to_str().unwrap();
+    let value = ok(&["db", "carry", "--from", name, "--to", local]);
+    assert_eq!(
+        (&value["from"], &value["to"]),
+        (&json!(second), &json!(third))
+    );
+    assert_eq!(value["report"]["carried"].as_array().unwrap().len(), 1);
+    assert!(
+        db.find_fact(&third, "signature", "entry")
+            .unwrap()
+            .is_some()
+    );
+    assert!(!db.export_jsonl().unwrap().contains("target-files"));
+
+    for (path, code) in [
+        (r"..\other.dll", "OutsideTarget"),
+        ("Missing.dll", "BadTargetPath"),
+    ] {
+        for args in [
+            ["db", "carry", "--from", &first, "--to", path].as_slice(),
+            &["db", "carry", "--from", path, "--to", local],
+            &["dump", "show", "--binary", path],
+        ] {
+            let (exit, value) = dma(args);
+            assert_eq!((exit, &value["code"]), (1, &json!(code)), "{args:?}");
+        }
+    }
+}
+
+/// What is read in a module belongs to the module's own file, not to the session's.
+fn a_finding_belongs_to_the_file_of_its_module(env: &Env) {
+    let wb = "wb-module";
+    let game = Game::new(env.path("games").join("Module"));
+    let plugin = game.dir.join("Plugin.dll");
+    std::fs::copy(&game.exe, &plugin).unwrap();
+    let old = update(&plugin);
+    let program = hash(&game.exe);
+    let init = |name: &str| {
+        let args = ["session", "init", "--binary", name];
+        let (exit, value) = env.dma(wb, &game.exe, Some(&game.dir), &args);
+        assert_eq!(exit, 0, "{value}");
+    };
+    init("Fixture Game.exe");
+    let mount = mount(env, &[("Plugin", 0x1000, "Plugin.dll")]);
+    let by_rva = ["--module", "Plugin.dll", "--rva", "0x10", "--type", "u8"];
+    let by_address = ["--addr", "0x1010", "--type", "u8"];
+    let read = |at: &[&str]| mem(env, wb, &game, &mount, &[&["read"], at].concat());
+    let batch = || {
+        let args = ["read", "--entry", "u8:Plugin.dll+0x10"];
+        mem(env, wb, &game, &mount, &args).1["entries"][0].take()
+    };
+    let belongs_to = |sha256: Value| {
+        for (exit, value) in [read(&by_rva), read(&by_address), (0, batch())] {
+            assert_eq!(exit, 0, "{value}");
+            assert_eq!(value["value"], 7, "{value}");
+            assert_eq!(value["binary_sha256"], sha256, "{value}");
+            assert_eq!(value["fact_id"].is_null(), sha256.is_null(), "{value}");
+        }
+    };
+    belongs_to(json!(old));
+    let new = update(&plugin);
+    belongs_to(json!(new));
+
+    // An unknown file is not taken for the session's.
+    let kept = std::fs::read(&plugin).unwrap();
+    std::fs::remove_file(&plugin).unwrap();
+    belongs_to(Value::Null);
+    let db = BinaryDb::open(&env.path(wb).join("binary.db")).unwrap();
+    assert!(db.facts_of_kind(&program, "finding").unwrap().is_empty());
+    std::fs::write(&plugin, kept).unwrap();
+
+    // The session's own module is refused once its file was updated.
+    init("Plugin.dll");
+    belongs_to(json!(new));
+    let newest = update(&plugin);
+    let (exit, value) = read(&by_rva);
+    assert_eq!((exit, &value["code"]), (1, &json!("BinaryChanged")));
+    let value = batch();
+    assert_eq!(value["code"], "BinaryChanged", "{value}");
+    // A bare address names no module to refuse, so the finding goes to the new file.
+    let (exit, value) = read(&by_address);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["binary_sha256"], json!(newest));
+}
+
+/// The known bytes come from a copy when the session's binary is on the paired machine. The
+/// process read here is this one, whose program is put in the game's folder.
+fn known_bytes_come_from_a_copy(env: &Env) {
+    let wb = "wb-known";
+    let game = Game::new(env.path("games").join("Known"));
+    let program = std::env::current_exe().unwrap();
+    let name = program.file_name().unwrap().to_str().unwrap();
+    let remote = game.dir.join(name);
+    std::fs::copy(&program, &remote).unwrap();
+    let pid = std::process::id().to_string();
+    let dma = |args: &[&str]| env.dma(wb, &game.exe, Some(&game.dir), args);
+    let (exit, value) = dma(&["session", "init", "--pid", &pid]);
+    assert_eq!(exit, 0, "{value}");
+    // A full path would be a file here, because the agent shares this machine.
+    let file = env.path(wb).join("session.json");
+    let mut session: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    session["binary"]["path"] = json!(name);
+    std::fs::write(&file, session.to_string()).unwrap();
+
+    let (exit, value) = dma(&["backend", "probe", "process"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["known_bytes"]["source"], json!(name), "{value}");
+    assert_eq!(value["status"], "validated", "{value}");
+    let copies = env.path(wb).join("target-files").join(key(&game.exe));
+    assert!(copies.join(name).is_file());
+
+    update(&remote);
+    let (_, value) = dma(&["backend", "probe", "process"]);
+    assert_eq!(value["failure"]["code"], "BinaryChanged", "{value}");
+    std::fs::remove_file(&remote).unwrap();
+    let (_, value) = dma(&["backend", "probe", "process"]);
+    assert_eq!(value["failure"]["code"], "BadTargetPath", "{value}");
+}
+
 /// The only test in this file, because it sets this process's `MAKINGREST_HOME`.
 #[test]
 fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
@@ -623,6 +899,10 @@ fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
             a_session_is_on_the_remote_file(&env, &game);
             trace_writer_reads_a_copy_of_the_module(&env, &game);
             sessions_and_modules_keep_the_code_of_a_refused_file(&env, &game);
+            binary_arguments_name_the_remote_file(&env);
+            carries_to_and_from_the_remote_file(&env);
+            a_finding_belongs_to_the_file_of_its_module(&env);
+            known_bytes_come_from_a_copy(&env);
         });
         server.serve_until(&stop);
         client.join().unwrap();

@@ -75,7 +75,9 @@ impl RemoteGame {
 
     /// The full path on the paired machine of a file below the program's folder.
     fn path_of(&self, parts: &[&str]) -> String {
-        let dir = self.exe_dir.trim_end_matches(['\\', '/']);
+        // One spelling, because stored paths are compared as text.
+        let dir = self.exe_dir.replace('/', "\\");
+        let dir = dir.trim_end_matches('\\');
         format!("{dir}\\{}", parts.join("\\"))
     }
 
@@ -209,6 +211,14 @@ pub struct LocalCopy {
 }
 
 impl LocalCopy {
+    /// A file on this machine, which is its own origin.
+    pub fn local(path: &Path) -> Self {
+        Self {
+            file: path.to_path_buf(),
+            origin: path.to_path_buf(),
+        }
+    }
+
     /// Whether the binary is on the paired machine, so that `origin` names no file here.
     pub fn is_copy(&self) -> bool {
         self.file != self.origin
@@ -217,26 +227,37 @@ impl LocalCopy {
 
 /// Finds `binary` on this machine. A local file is used as it is. In a DMA run that declared
 /// a game, any other path names a file in the program's folder on the paired machine, which is
-/// copied again each time. Without such a game the path is used as it is.
+/// checked each time and copied again when it changed. Without such a game the path is used as
+/// it is.
 pub fn local_copy(binary: &Path) -> WbResult<LocalCopy> {
     let Some(game) = RemoteGame::declared_unless_local(binary) else {
-        return Ok(LocalCopy {
-            file: binary.to_path_buf(),
-            origin: binary.to_path_buf(),
-        });
+        return Ok(LocalCopy::local(binary));
     };
-    let text = binary.to_str().ok_or_else(|| {
-        TypedFailure::invalid_argument(
-            format!("`{}` is not valid Unicode", binary.display()),
-            "pass a path the paired machine can be sent as text",
-        )
-    })?;
     // A refused path never reaches the agent.
-    let parts = game.parts(text)?;
+    let parts = game.parts(sendable(binary)?)?;
     Ok(LocalCopy {
         file: game.connect()?.fetch(&parts)?,
         origin: game.path_of(&parts).into(),
     })
+}
+
+fn sendable(path: &Path) -> WbResult<&str> {
+    path.to_str().ok_or_else(|| {
+        TypedFailure::invalid_argument(
+            format!("`{}` is not valid Unicode", path.display()),
+            "pass a path the paired machine can be sent as text",
+        )
+    })
+}
+
+/// The `origin` that `local_copy` would give `path` if it would copy it, without connecting.
+/// `None` when the path is used as it is.
+pub fn remote_path(path: &Path) -> Option<WbResult<PathBuf>> {
+    let game = RemoteGame::declared_unless_local(path)?;
+    let origin = sendable(path)
+        .and_then(|text| game.parts(text))
+        .map(|parts| game.path_of(&parts).into());
+    Some(origin)
 }
 
 #[cfg(test)]
@@ -275,6 +296,10 @@ mod tests {
         let game = game("d:/GAMES/my game/bin/");
         let path = r"D:\Games\My Game\Bin\Game.exe";
         assert_eq!(game.parts(path).unwrap(), ["Game.exe"]);
+        assert_eq!(
+            game.path_of(&["Plugins", "a.dll"]),
+            r"d:\GAMES\my game\bin\Plugins\a.dll"
+        );
     }
 
     #[test]

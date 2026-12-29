@@ -1,5 +1,7 @@
 //! Shared helpers for the workbench CLI.
 
+use crate::remote_target::{LocalCopy, local_copy, remote_path};
+use makingrest_access::ModuleInfo;
 use makingrest_access::roots::{MemoryAccess, open_staged};
 use makingrest_bindb::{BinaryDb, FactRecord, FactWrite};
 use makingrest_dma::MemProcFsRoot;
@@ -12,8 +14,8 @@ use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::provider::{AttemptStage, BRIDGE_ENV};
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{
-    BinaryId, BridgeConfig, Confidence, FactStatus, ProcessInfo, ProviderAttempt, ProviderId,
-    Source, TypedFailure, WbResult, WorkbenchSession,
+    BinaryId, BinaryInfo, BridgeConfig, Confidence, FactStatus, ProcessInfo, ProviderAttempt,
+    ProviderId, Source, TypedFailure, WbResult, WorkbenchSession,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -298,8 +300,20 @@ pub fn record_fact(
     })
 }
 
-/// Resolves a binary argument: a 64-char hash, a file path, or the session binary. A file
-/// path also relocates signatures from the file's earlier version.
+/// The binary ID of a file on this machine.
+pub fn file_id(path: &Path) -> WbResult<String> {
+    BinaryId::of_file(path).map(|id| id.0).map_err(|e| {
+        TypedFailure::new(
+            "HashFailed",
+            format!("could not hash {}: {e}", path.display()),
+            "check file permissions",
+        )
+    })
+}
+
+/// Resolves a binary argument: a 64-char hash, a file path, or the session binary. A path
+/// that is no file here names one of the game a DMA run declared. A file path also relocates
+/// signatures from the file's earlier version.
 pub fn binary_arg(
     arg: Option<&str>,
     session: Option<&WorkbenchSession>,
@@ -312,16 +326,8 @@ pub fn binary_arg(
             }
             let path = Path::new(t);
             if path.is_file() {
-                let id = BinaryId::of_file(path)
-                    .map_err(|e| {
-                        TypedFailure::new(
-                            "HashFailed",
-                            format!("could not hash {}: {e}", path.display()),
-                            "check file permissions",
-                        )
-                    })?
-                    .0;
-                relocate_signatures(path, &id);
+                let id = file_id(path)?;
+                relocate_signatures(&LocalCopy::local(path), &id);
                 return Ok(Some(id));
             }
             if is_id_prefix(t) {
@@ -336,6 +342,13 @@ pub fn binary_arg(
                         .map(|b| b.binary_id.to_ascii_lowercase()),
                 );
                 if let Some(id) = match_id_prefix(t, known)? {
+                    return Ok(Some(id));
+                }
+            } else {
+                let source = local_copy(path)?;
+                if source.is_copy() {
+                    let id = file_id(&source.file)?;
+                    relocate_signatures(&source, &id);
                     return Ok(Some(id));
                 }
             }
@@ -467,11 +480,10 @@ pub fn resolve_address(
             if let Some(session) = load_session().ok().flatten()
                 && let Some(binary) = session.binary.as_ref()
                 && let Ok(info) = makingrest_access::roots::find_module(&modules, module)
-                && same_file(&binary.path, &info.path)
-                && let Ok(current) = BinaryId::of_file(Path::new(&info.path))
-                && !current.0.eq_ignore_ascii_case(&binary.sha256)
+                && let Some(current) = session_file_id(binary, &info)
+                && !current.eq_ignore_ascii_case(&binary.sha256)
             {
-                return Err(TypedFailure::binary_changed(&binary.sha256, &current.0));
+                return Err(TypedFailure::binary_changed(&binary.sha256, &current));
             }
             let va = makingrest_access::module_rva(&modules, module, rva)?;
             Ok((va, AddressRef::module_rva(module, rva)))
@@ -484,28 +496,101 @@ pub fn resolve_address(
     }
 }
 
-pub fn module_binary_id(module_path: &str) -> Option<String> {
-    let path = Path::new(module_path);
-    if path.is_file() {
-        let id = BinaryId::of_file(path).ok()?.0;
-        relocate_signatures(path, &id);
-        Some(id)
-    } else {
-        None
+/// The ID of the file `module` is loaded from now, when that is the session's binary. `None`
+/// for any other module, or when the file cannot be read.
+fn session_file_id(binary: &BinaryInfo, module: &ModuleInfo) -> Option<String> {
+    let path = Path::new(&module.path);
+    let Some(remote) = remote_path(path) else {
+        return same_file(&binary.path, &module.path)
+            .then(|| file_id(path).ok())
+            .flatten();
+    };
+    if !same_file(&binary.path, &remote.ok()?.to_string_lossy()) {
+        return None;
+    }
+    local_copy(path)
+        .and_then(|source| file_id(&source.file))
+        .inspect_err(|e| {
+            eprintln!(
+                "warning: could not check whether {} changed: {}",
+                binary.path, e.message
+            );
+        })
+        .ok()
+}
+
+/// The session's binary, when it is a file here with the name of `module`. It stands in for a
+/// module whose own file is on another machine.
+pub fn session_stand_in(binary: &BinaryInfo, module: &ModuleInfo) -> Option<PathBuf> {
+    let file = PathBuf::from(&binary.path);
+    let same_name = file
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&module.name));
+    (same_name && file.is_file()).then_some(file)
+}
+
+/// The binary that a finding in `module` belongs to: the module's own file, on this machine or
+/// the paired one. Without a module, or when no file is known for it, that is the session's
+/// binary. A file on the paired machine that cannot be copied gives `None`, unless it is the
+/// session's binary: another module's findings must not be stored as the session's.
+pub fn module_binary_id(
+    module: Option<&ModuleInfo>,
+    session: Option<&BinaryInfo>,
+) -> Option<String> {
+    let session_id = || session.map(|b| b.sha256.clone());
+    let Some(module) = module else {
+        return session_id();
+    };
+    let path = Path::new(&module.path);
+    let Some(remote) = remote_path(path) else {
+        if path.is_file()
+            && let Ok(id) = file_id(path)
+        {
+            relocate_signatures(&LocalCopy::local(path), &id);
+            return Some(id);
+        }
+        return session_id();
+    };
+    if session.is_some_and(|b| session_stand_in(b, module).is_some()) {
+        return session_id();
+    }
+    let copied = local_copy(path).and_then(|source| Ok((file_id(&source.file)?, source)));
+    match copied {
+        Ok((id, source)) => {
+            relocate_signatures(&source, &id);
+            Some(id)
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: the file of module {} could not be identified: {}",
+                module.name, e.message
+            );
+            let remote = remote.ok()?;
+            session
+                .filter(|b| same_file(&b.path, &remote.to_string_lossy()))
+                .map(|b| b.sha256.clone())
+        }
     }
 }
 
-/// Brings the signatures of the file that was at `path` before an update to `binary_id`, the
-/// file there now. Call it before reading facts of a binary ID computed from a file. A
-/// failure only leaves the signatures where they were, so it is a warning.
-pub fn relocate_signatures(path: &Path, binary_id: &str) {
+/// Brings the signatures of the file that was at the origin of `source` before an update to
+/// `binary_id`, the file there now. Call it before reading facts of a binary ID computed from
+/// a file. A failure only leaves the signatures where they were, so it is a warning.
+pub fn relocate_signatures(source: &LocalCopy, binary_id: &str) {
     let relocated = open_db().and_then(|mut db| {
-        makingrest_static::relocate_signatures(&mut db, path, binary_id, &[], &carry_source())
+        makingrest_static::relocate_signatures_from_copy(
+            &mut db,
+            &source.origin,
+            &source.file,
+            binary_id,
+            &[],
+            &carry_source(),
+        )
     });
     if let Err(e) = relocated {
         eprintln!(
             "warning: signatures were not relocated to {}: {}",
-            path.display(),
+            source.origin.display(),
             e.message
         );
     }

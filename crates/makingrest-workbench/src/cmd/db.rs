@@ -1,6 +1,7 @@
 //! `makingrest-wb db ...`: brief, find, explain, export/import, stats, carry, stale.
 
 use crate::common;
+use crate::remote_target::local_copy;
 use clap::Subcommand;
 use makingrest_bindb::carry_from_signatures;
 use makingrest_static::PeFile;
@@ -272,23 +273,20 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
                 let t = from.trim();
                 if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
                     t.to_ascii_lowercase()
-                } else if std::path::Path::new(t).is_file() {
-                    makingrest_wbcore::BinaryId::of_file(std::path::Path::new(t))
-                        .map_err(|e| {
-                            TypedFailure::new(
-                                "HashFailed",
-                                format!("could not hash {t}: {e}"),
-                                "check permissions",
-                            )
-                        })?
-                        .0
                 } else {
-                    return Err(TypedFailure::invalid_argument(
-                        format!("--from `{t}` is neither a hash nor a file"),
-                        "pass the old binary path or its SHA-256",
-                    ));
+                    let source = local_copy(std::path::Path::new(t))?;
+                    if !source.file.is_file() {
+                        return Err(TypedFailure::invalid_argument(
+                            format!("--from `{t}` is neither a hash nor a file"),
+                            "pass the old binary path or its SHA-256",
+                        ));
+                    }
+                    common::file_id(&source.file)?
                 }
             };
+            // The copy is only read: what is stored names the file it was made from.
+            let source = local_copy(&to)?;
+            let (to, to_path) = (source.file, source.origin);
             if !to.is_file() {
                 return Err(TypedFailure::new(
                     "FileReadFailed",
@@ -303,9 +301,7 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
                     "check file permissions",
                 )
             })?;
-            let to_id = makingrest_wbcore::BinaryId::of_file(&to)
-                .map_err(|e| TypedFailure::new("HashFailed", e.to_string(), "check permissions"))?
-                .0;
+            let to_id = makingrest_wbcore::BinaryId::of_bytes(&new_bytes).0;
             let new_len = new_bytes.len() as u64;
             let pe = PeFile::parse(new_bytes)?;
             let scan = common::signature_scan(pe);
@@ -350,7 +346,7 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
                 new_model.binary_id = Some(to_id.clone());
                 db.upsert_binary(&makingrest_bindb::BinaryRow {
                     binary_id: to_id.clone(),
-                    path: to.to_string_lossy().into_owned(),
+                    path: to_path.to_string_lossy().into_owned(),
                     size: new_len,
                     arch: None,
                     image_base: None,

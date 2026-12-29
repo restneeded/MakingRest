@@ -11,7 +11,7 @@ use makingrest_static::same_file;
 use makingrest_static::signature::find_all;
 use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
-use makingrest_wbcore::{BinaryId, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, BinaryInfo, TypedFailure, WbResult, now_ms};
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -254,7 +254,6 @@ fn resolve_from_args(
 }
 
 fn root_and_binary(
-    pid: u32,
     root: &dyn MemoryAccess,
     va: u64,
     session: Option<&makingrest_wbcore::WorkbenchSession>,
@@ -263,14 +262,8 @@ fn root_and_binary(
         .modules()
         .ok()
         .and_then(|ms| module_at(&ms, va).cloned());
-    let binary_id = module
-        .as_ref()
-        .and_then(|m| common::module_binary_id(&m.path))
-        .or_else(|| session.and_then(|s| s.binary.as_ref().map(|b| b.sha256.clone())))
-        .or_else(|| {
-            let _ = pid;
-            None
-        });
+    let binary_id =
+        common::module_binary_id(module.as_ref(), session.and_then(|s| s.binary.as_ref()));
     (module, binary_id)
 }
 
@@ -405,7 +398,7 @@ impl MemoryAccess for ListedOnce {
 fn read_entries(
     root: &ListedOnce,
     entries: &[(String, WbResult<BatchEntry>)],
-    session_binary: Option<&str>,
+    session_binary: Option<&BinaryInfo>,
 ) -> Vec<Value> {
     // Checking a module against the session hashes its file, so each is checked once.
     let mut checked: HashMap<&str, WbResult<()>> = HashMap::new();
@@ -434,14 +427,13 @@ fn read_entries(
         .map(|(index, ((text, parsed), resolved))| {
             let read = resolved.and_then(|(va, entry)| {
                 read_typed(root, va, &entry.address, entry.ty, entry.len, |module| {
-                    module
-                        .and_then(|m| {
-                            binary_ids
-                                .entry(m.path.clone())
-                                .or_insert_with(|| common::module_binary_id(&m.path))
-                                .clone()
-                        })
-                        .or_else(|| session_binary.map(str::to_string))
+                    let Some(m) = module else {
+                        return common::module_binary_id(None, session_binary);
+                    };
+                    binary_ids
+                        .entry(m.path.clone())
+                        .or_insert_with(|| common::module_binary_id(module, session_binary))
+                        .clone()
                 })
             });
             let mut result = read.unwrap_or_else(|e| {
@@ -494,11 +486,8 @@ fn read_batch(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
     }
     let (_pid, root) = args.target.open()?;
     let root = ListedOnce::new(root);
-    let session_binary = common::load_session()
-        .ok()
-        .flatten()
-        .and_then(|s| s.binary.map(|b| b.sha256));
-    let results = read_entries(&root, &entries, session_binary.as_deref());
+    let session_binary = common::load_session().ok().flatten().and_then(|s| s.binary);
+    let results = read_entries(&root, &entries, session_binary.as_ref());
     let read = results.iter().filter(|r| r["ok"] == true).count();
     let report = json!({
         "ok": true,
@@ -537,9 +526,7 @@ fn read(args: MemReadArgs) -> Result<ExitCode, TypedFailure> {
     )?;
     let session = common::load_session().ok().flatten();
     let mut report = read_typed(root.as_ref(), va, &reference, ty, args.len, |module| {
-        module
-            .and_then(|m| common::module_binary_id(&m.path))
-            .or_else(|| session.and_then(|s| s.binary.map(|b| b.sha256)))
+        common::module_binary_id(module, session.as_ref().and_then(|s| s.binary.as_ref()))
     })?;
     report["pid"] = json!(root.info().pid);
     report["root"] = json!(root.info());
@@ -561,7 +548,7 @@ fn write(args: MemWriteArgs) -> Result<ExitCode, TypedFailure> {
     let raw = root.read_exact(va, written)?;
     let decoded = decode(ty, &raw)?;
     let session = common::load_session().ok().flatten();
-    let (_module, binary_id) = root_and_binary(0, root.as_ref(), va, session.as_ref());
+    let (_module, binary_id) = root_and_binary(root.as_ref(), va, session.as_ref());
     let finding = common::record_discovery(
         binary_id.as_deref(),
         "finding",
@@ -676,10 +663,10 @@ fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
     let (decoded, _raw, region, module) =
         makingrest_access::read_value_at(log.root.as_ref(), value_va, ty, args.len)?;
     let session = common::load_session().ok().flatten();
-    let binary_id = module
-        .as_ref()
-        .and_then(|m| common::module_binary_id(&m.path))
-        .or_else(|| session.and_then(|s| s.binary.map(|b| b.sha256)));
+    let binary_id = common::module_binary_id(
+        module.as_ref(),
+        session.as_ref().and_then(|s| s.binary.as_ref()),
+    );
     let finding = common::record_discovery(
         binary_id.as_deref(),
         "finding",
@@ -1294,14 +1281,11 @@ fn module_file(module: &ModuleInfo) -> WbResult<PathBuf> {
         return Ok(path);
     }
     let binary = common::load_session().ok().flatten().and_then(|s| s.binary);
-    if let Some(binary) = &binary {
-        let file = PathBuf::from(&binary.path);
-        let same_name = file
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&module.name));
-        if same_name && file.is_file() {
-            return Ok(file);
-        }
+    if let Some(file) = binary
+        .as_ref()
+        .and_then(|b| common::session_stand_in(b, module))
+    {
+        return Ok(file);
     }
     let source = local_copy(&path)?;
     if !source.is_copy() {

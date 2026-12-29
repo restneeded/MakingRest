@@ -442,7 +442,8 @@ impl RemoteDesktop {
     /// game machine to `dest`, and returns its resolved path there, size, and hash. A file
     /// larger than `max_bytes` is refused before anything is written. `dest` is replaced
     /// only once the whole copy matches the agent's hash; on a failure or `stop` it is left
-    /// as it was. Its folder must exist.
+    /// as it was. When `dest` already has the agent's hash, nothing is copied. Its folder must
+    /// exist.
     pub fn fetch_target_file(
         &self,
         remote: &str,
@@ -511,6 +512,14 @@ impl RemoteDesktop {
                 ),
                 "raise the copy limit, or copy the file to the harness PC by hand",
             ));
+        }
+
+        // An unchanged game library can be hundreds of megabytes, so it is not copied again.
+        if std::fs::metadata(dest).is_ok_and(|m| m.is_file() && m.len() == spec.size)
+            && makingrest_wbcore::BinaryId::of_file(dest)
+                .is_ok_and(|id| id.0.eq_ignore_ascii_case(&spec.sha256))
+        {
+            return Ok(spec);
         }
 
         go_on()?;
