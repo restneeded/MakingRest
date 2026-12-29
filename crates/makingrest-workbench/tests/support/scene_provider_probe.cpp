@@ -18,6 +18,11 @@ static void check(bool passed, const char* name) {
     if (!passed) g_failed = 1;
 }
 
+// One line on its own.
+static bool parse_frame(std::string_view line, std::vector<ScenePoint>& points) {
+    return FrameReader().read(line, points);
+}
+
 static const char kOne[] =
     R"({"camera":{"address":4416,"bytes":[0,1],"role":"view_matrix","ty":"f32[16]"},)"
     R"("entities":[{"entity":18446744073709551615,"head":null,"head_screen":null,)"
@@ -111,6 +116,281 @@ static void check_lines() {
     check(frames == 2 && points.size() == 2, "a malformed line between two frames is skipped");
 }
 
+// Records what draw() asks of an ImDrawList, as text.
+struct FakeDrawList {
+    struct Vec2 {
+        float x, y;
+    };
+    std::vector<std::string> calls;
+
+    void add(const char* what, Vec2 a, Vec2 b, std::uint32_t color) {
+        const char* name = color == kVisibleColor    ? "visible"
+                           : color == kOccludedColor ? "occluded"
+                           : color == kUnknownColor  ? "unknown"
+                           : color == kWorldColor    ? "world"
+                           : color == kHeadColor     ? "head"
+                                                     : "?";
+        char text[128];
+        snprintf(text, sizeof(text), "%s %g,%g %g,%g %s", what, a.x, a.y, b.x, b.y, name);
+        calls.emplace_back(text);
+    }
+    void AddLine(Vec2 a, Vec2 b, std::uint32_t color) { add("line", a, b, color); }
+    void AddRect(Vec2 a, Vec2 b, std::uint32_t color) { add("rect", a, b, color); }
+    void AddCircle(Vec2 center, float radius, std::uint32_t color) {
+        add("circle", center, {radius, radius}, color);
+    }
+};
+
+using Calls = std::vector<std::string>;
+
+static Calls drawn(const std::vector<ScenePoint>& points) {
+    FakeDrawList list;
+    draw(list, points);
+    return list.calls;
+}
+
+// What is drawn for one line on its own. A malformed line draws "malformed".
+static Calls drawn(const std::string& line) {
+    std::vector<ScenePoint> points;
+    return parse_frame(line, points) ? drawn(points) : Calls{"malformed"};
+}
+
+static std::string bone(int index, const char* screen, const char* visibility) {
+    return "{\"index\":" + std::to_string(index) +
+           ",\"raw\":{\"address\":1,\"bytes\":[1,2],\"role\":\"skeleton_root\"},\"screen\":" + screen +
+           ",\"status\":\"OnScreen\",\"visibility\":" + visibility + "}";
+}
+
+static const char kAt0[] = R"({"x":0,"y":0})";
+static const char kAt10[] = R"({"x":10,"y":20})";
+static const char kAt30[] = R"({"x":30,"y":40})";
+
+// A frame of one entity at 100,100 with the other fields in `more`.
+static std::string entity_frame(const std::string& more) {
+    return R"({"entities":[{"entity":1,"world_screen":{"x":100,"y":100},"head_screen":{"x":100,"y":50})" +
+           more + "}]}";
+}
+
+static std::string bones_frame(const std::string& bones, const std::string& links) {
+    return entity_frame(R"(,"visibility":"visible","bone_links":)" + links + ",\"bones\":" + bones);
+}
+
+static Calls markers(const std::string& world, const std::string& head) {
+    return {"rect 95,95 105,105 " + world, "circle 100,50 5,5 " + head};
+}
+
+static Calls with_lines(Calls lines) {
+    for (const std::string& marker : markers("visible", "visible")) lines.push_back(marker);
+    return lines;
+}
+
+static void check_drawing() {
+    check(drawn(entity_frame("")) == markers("world", "head"), "no visibility, default colors");
+    bool same = true;
+    for (const std::string state : {"visible", "occluded", "unknown"}) {
+        same = same &&
+               drawn(entity_frame(",\"visibility\":\"" + state + "\"")) == markers(state, state);
+    }
+    check(same, "an entity has the color of its visibility");
+    for (const char* bad : {"null", "1", "\"Visible\"", "{\"a\":[]}"}) {
+        same = same && drawn(entity_frame(std::string(",\"visibility\":") + bad)) ==
+                           markers("unknown", "unknown");
+    }
+    check(same, "a visibility with another value is unknown");
+
+    const std::string first = bone(0, kAt0, "\"visible\"");
+    const std::string third = bone(7, kAt30, "\"unknown\"");
+    same = true;
+    for (const std::string state : {"visible", "occluded", "unknown"}) {
+        const std::string both = "[" + bone(0, kAt0, ("\"" + state + "\"").c_str()) + "," +
+                                 bone(3, kAt10, ("\"" + state + "\"").c_str()) + "]";
+        same = same && drawn(bones_frame(both, "[[0,3]]")) == with_lines({"line 0,0 10,20 " + state});
+    }
+    check(same, "linked bones have the color of their visibility");
+    const std::string mixed = first + "," + bone(3, kAt10, "\"occluded\"") + "," + third;
+    check(drawn(bones_frame("[" + mixed + "]", "[[0,3],[7,3]]")) ==
+              with_lines({"line 0,0 5,10 visible", "line 5,10 10,20 occluded",
+                          "line 30,40 20,30 unknown", "line 20,30 10,20 occluded"}),
+          "a link between different bones has both colors");
+    check(drawn(bones_frame("[" + first + "," + bone(3, "null", "\"visible\"") + "," + third + "]",
+                            "[[0,3],[3,7],[0,9],[0,0]]")) == with_lines({}),
+          "a link needs two bones on the screen");
+    const std::string only = R"({"entities":[{"entity":1,"world_screen":null,"head_screen":null,)"
+                             R"("bone_links":[[0,3]],"bones":[)" + mixed + "]}]}";
+    check(drawn(only) == Calls{"line 0,0 5,10 visible", "line 5,10 10,20 occluded"},
+          "links are drawn without a world or head point");
+
+    // Malformed bones and links, each next to a link that is right.
+    same = true;
+    const std::string good = first + "," + bone(3, kAt10, "\"visible\"");
+    const Calls line = with_lines({"line 0,0 10,20 visible"});
+    for (const std::string bad :
+         {"null", "5", "[]", "{}", "{\"index\":-1}", "{\"index\":7,\"screen\":{\"x\":1}}",
+          "{\"index\":7,\"screen\":{\"x\":1e99,\"y\":1}}", "{\"index\":7,\"screen\":\"here\"}",
+          "{\"screen\":{\"x\":1,\"y\":1}}"}) {
+        same = same && drawn(bones_frame("[" + bad + "," + good + "]", "[[0,7],[0,3]]")) == line;
+    }
+    check(same, "a malformed bone is skipped alone");
+    same = true;
+    for (const std::string bad : {"null", "3", "[]", "[0]", "[0,3,1]", "[0,-1]", "[\"0\",3]", "{}"}) {
+        same = same && drawn(bones_frame("[" + good + "]", "[" + bad + ",[0,3]]")) == line;
+    }
+    check(same, "a malformed link is skipped alone");
+    same = true;
+    for (const std::string bad : {"null", "3", "{\"a\":1}", "\"x\""}) {
+        same = same && drawn(bones_frame(bad, "[[0,3]]")) == with_lines({}) &&
+               drawn(bones_frame("[" + good + "]", bad)) == with_lines({});
+    }
+    check(same, "malformed bones or links keep the world and head points");
+    same = drawn(bones_frame("[" + good + ",{\"index\":nope}]", "[[0,3]]")) == Calls{"malformed"};
+    const std::string whole = bones_frame("[" + mixed + "]", "[[0,3]]");
+    for (std::size_t length = 0; length < whole.size(); ++length) {
+        same = same && drawn(whole.substr(0, length)) == Calls{"malformed"};
+    }
+    check(same, "bones that are not JSON make the line malformed");
+}
+
+// One entity with a visible world point and a link from a visible to an occluded bone.
+static std::string aged(int entity, const std::string& generation, const char* world = kAt0) {
+    return "{\"entity\":" + std::to_string(entity) + ",\"world_screen\":" + world +
+           ",\"visibility\":\"visible\",\"visibility_generation\":" + generation +
+           ",\"bone_links\":[[0,1]],\"bones\":[" + bone(0, kAt0, "\"visible\"") + "," +
+           bone(1, kAt10, "\"occluded\"") + "]}";
+}
+
+static std::string generation(int value, int max_age_ms = 100) {
+    return "{\"raw\":{\"address\":8,\"bytes\":[" + std::to_string(value) +
+           ",0,0,0],\"role\":\"visibility_generation\",\"ty\":\"u32\"},\"max_age_ms\":" +
+           std::to_string(max_age_ms) + "}";
+}
+
+static std::string timed(const std::string& time, const std::string& entities,
+                         const std::string& errors = "") {
+    return "{\"sequence\":0,\"timestamp_ms\":" + time + ",\"entities\":[" + entities +
+           "],\"errors\":[" + errors + "]}";
+}
+
+// Feeds lines to one reader, and says for each entity whether its visibility counts.
+struct Stream {
+    FrameReader reader;
+    std::vector<ScenePoint> points;
+
+    // "fresh" or "stale" for each entity, or "mixed" when its bones do not agree with it.
+    std::string operator()(const std::string& line) {
+        if (!reader.read(line, points)) return "malformed";
+        std::string all;
+        for (const ScenePoint& point : points) {
+            if (!all.empty()) all += " ";
+            const Calls calls = drawn(std::vector<ScenePoint>{point});
+            const std::string rect = point.world ? "rect -5,-5 5,5 " : "";
+            Calls fresh{"line 0,0 5,10 visible", "line 5,10 10,20 occluded"};
+            Calls stale{"line 0,0 10,20 unknown"};
+            if (point.world) {
+                fresh.push_back(rect + "visible");
+                stale.push_back(rect + "unknown");
+            }
+            all += calls == fresh ? "fresh" : calls == stale ? "stale" : "mixed";
+        }
+        return all;
+    }
+};
+
+static void check_generations() {
+    {
+        Stream stream;
+        check(stream(timed("1000", aged(1, generation(5)))) == "fresh" &&
+                  stream(timed("1099", aged(1, generation(5)))) == "fresh" &&
+                  stream(timed("1100", aged(1, generation(5)))) == "stale" &&
+                  stream(timed("1200", aged(1, generation(5)))) == "stale",
+              "a generation is stale at exactly its maximum age");
+        check(stream(timed("1201", aged(1, generation(6)))) == "fresh" &&
+                  stream(timed("1300", aged(1, generation(6)))) == "fresh" &&
+                  stream(timed("1301", aged(1, generation(6)))) == "stale",
+              "a changed generation is fresh again");
+    }
+    {
+        Stream stream;
+        stream(timed("1000", aged(1, generation(5)) + "," + aged(2, generation(5, 200))));
+        check(stream(timed("1100", aged(1, generation(5)) + "," + aged(2, generation(5, 200)))) ==
+                  "stale fresh",
+              "each entity has its own age");
+        check(stream(timed("1200", aged(2, generation(5, 200)))) == "stale" &&
+                  stream(timed("1201", aged(1, generation(5)) + "," +
+                                           aged(2, generation(5, 200)))) == "fresh stale",
+              "an entity that was gone starts again");
+        check(stream(timed("1202", aged(1, generation(9)))) == "fresh",
+              "an address with another generation starts again");
+    }
+    {
+        Stream stream;
+        stream(timed("1000", aged(1, generation(5))));
+        const bool refused = stream("{\"entities\":[") == "malformed" &&
+                             stream(timed("1050", aged(1, generation(6)) + ",{}")) == "malformed";
+        check(refused && stream(timed("1100", aged(1, generation(5)))) == "stale",
+              "a malformed line does not change an age");
+    }
+    {
+        // Off the screen, with nothing to draw.
+        const std::string hidden = R"({"entity":1,"world_screen":null,"visibility":"visible",)"
+                                   R"("visibility_generation":)" + generation(5) + "}";
+        Stream stream;
+        check(stream(timed("1000", hidden)).empty() &&
+                  stream(timed("1100", aged(1, generation(5)))) == "stale",
+              "an entity gets older off the screen");
+    }
+    {
+        const std::string failed = R"({"entity":1,"role":"world_position","status":"ReadFailed"})";
+        Stream stream;
+        stream(timed("1000", aged(1, generation(5))));
+        check(stream(timed("1050", "", failed)).empty() &&
+                  stream(timed("1100", aged(1, generation(5)))) == "stale",
+              "an entity that cannot be read is not gone");
+    }
+    {
+        Stream stream;
+        bool same = stream(timed("1000", aged(1, "null"))) == "fresh" &&
+                    stream(timed("9000", aged(1, "null"))) == "fresh";
+        check(same, "without a generation in the recipe nothing is stale");
+        check(stream(timed("9001", aged(1, "null") + "," + aged(2, generation(5)))) ==
+                      "stale fresh" &&
+                  stream(timed("9002", aged(1, "null"))) == "stale",
+              "a generation that is missing for one entity is unknown");
+        stream.reader.reset();
+        check(stream(timed("9003", aged(1, "null"))) == "fresh", "a new stream has a new recipe");
+        const std::string failed = R"({"entity":1,"role":"visibility_generation"})";
+        check(stream(timed("9004", aged(1, "null"), failed)) == "stale",
+              "a generation that could not be read is unknown");
+    }
+    {
+        Stream stream;
+        stream(timed("1000", aged(1, generation(5))));
+        check(stream(timed("1050", aged(1, "null"))) == "stale" &&
+                  stream(timed("1060", aged(1, generation(5)))) == "fresh" &&
+                  stream(timed("1100", aged(1, generation(5)))) == "stale",
+              "a failed read does not start the age again");
+    }
+    {
+        bool same = true;
+        for (const std::string bad :
+             {"5", "{}", "{\"max_age_ms\":100}", "{\"raw\":{\"bytes\":[]},\"max_age_ms\":100}",
+              "{\"raw\":{\"bytes\":[256]},\"max_age_ms\":100}", "{\"raw\":{\"bytes\":[1]}}",
+              "{\"raw\":{\"bytes\":[1]},\"max_age_ms\":-1}"}) {
+            same = same && Stream()(timed("1000", aged(1, bad))) == "stale";
+        }
+        for (const std::string bad : {"null", "-1", "\"1000\""}) {
+            same = same && Stream()(timed(bad, aged(1, generation(5)))) == "stale";
+        }
+        check(same, "a malformed generation or time is unknown");
+    }
+    {
+        Stream stream;
+        stream(timed("1000", aged(1, generation(5))));
+        check(stream(timed("500", aged(1, generation(5)))) == "fresh" &&
+                  stream(timed("600", aged(1, generation(5)))) == "stale",
+              "a clock that is set back does not keep a generation fresh");
+    }
+}
+
 static const wchar_t kAlive[] = L"Local\\makingrest-scene-probe";
 
 static std::string environment(const char* name) {
@@ -142,6 +422,14 @@ static int fake_workbench(int argc, char** argv) {
 
     const std::string mode = environment("PROBE_MODE");
     if (mode == "silent") return 0;
+    if (mode == "aging") {
+        // The first stream ends stale. The next one repeats its last frame.
+        if (run == 1) printf("%s\n", timed("1000", aged(1, generation(5))).c_str());
+        printf("%s\n", timed("1100", aged(1, generation(5))).c_str());
+        fflush(stdout);
+        if (run > 1) Sleep(60000);
+        return 0;
+    }
     printf("not a frame\n");
     print_frame(run);
     if (mode == "hang") Sleep(60000);
@@ -196,6 +484,20 @@ static void check_process() {
         check(provider.update(0, 0).empty(), "no screen, no points");
     }
 
+    DeleteFileA(runs);
+    SetEnvironmentVariableA("PROBE_MODE", "aging");
+    {
+        Provider provider;
+        const auto shows = [&](Visibility wanted) {
+            const auto& points = provider.update(1920, 1080);
+            return !points.empty() && points[0].visibility == wanted;
+        };
+        check(wait_for([&] { return shows(Visibility::Unknown); }), "a stream shows a stale entity");
+        check(wait_for([&] { return shows(Visibility::Visible); }),
+              "a restarted stream forgets the generations");
+    }
+    check(wait_for([] { return !fake_is_alive(); }), "the stream of the ages ends");
+
     SetEnvironmentVariableA("PROBE_MODE", "fail");
     {
         Provider provider;
@@ -220,6 +522,8 @@ int main(int argc, char** argv) {
     if (argc > 1) return fake_workbench(argc, argv);
     check_parser();
     check_lines();
+    check_drawing();
+    check_generations();
     check_process();
     return g_failed;
 }

@@ -5,7 +5,7 @@
 // prints (one JSON frame each), and keeps the points of the newest whole frame:
 //
 //     static makingrest_scene::Provider scene;
-//     for (const auto& point : scene.update(width, height)) { ... }
+//     makingrest_scene::draw(*ImGui::GetBackgroundDrawList(), scene.update(width, height));
 //
 // Call update() once per frame on one thread. It never waits for the workbench.
 #include <windows.h>
@@ -14,10 +14,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,15 +30,37 @@ struct ScreenPoint {
     float y = 0.0f;
 };
 
-// One entity with at least one position on the screen.
+// What the game says of an entity or a bone. Unknown is also a visibility that is stale, that
+// could not be read, or that has a value this file does not know.
+enum class Visibility : std::uint8_t { Unknown, Occluded, Visible };
+
+// One end of a skeleton link.
+struct SceneBone {
+    std::uint32_t index = 0;
+    ScreenPoint screen;
+    Visibility visibility = Visibility::Unknown;
+};
+
+// Two bones to join, both on the screen.
+struct SceneLink {
+    SceneBone from;
+    SceneBone to;
+};
+
+// One entity with at least one position or link on the screen.
 struct ScenePoint {
     std::uint64_t entity = 0;
     std::optional<ScreenPoint> world;
     std::optional<ScreenPoint> head;
+    // Empty when the frame does not say, which is not the same as Unknown.
+    std::optional<Visibility> visibility;
+    std::vector<SceneLink> links;
 };
 
 // The most entities `goal visual-check` prints in one frame.
 inline constexpr std::size_t kMaxEntities = 3000;
+// The most bones it reads of one entity. Any more are ignored.
+inline constexpr std::size_t kMaxBones = 128;
 // A longer line is skipped, so a stream without line ends cannot use up the memory.
 inline constexpr std::size_t kMaxLine = 8u << 20;
 
@@ -113,6 +137,16 @@ public:
         return take(']');
     }
 
+    // Calls read() at a value that the rest of the line does not depend on. When it fails, the
+    // value is skipped instead, so this only fails if the value is not JSON.
+    template <class Read>
+    bool attempt(Read read) {
+        const std::size_t start = at_;
+        if (read()) return true;
+        at_ = start;
+        return skip();
+    }
+
     // Reads any value and keeps nothing of it.
     bool skip(int depth = 0) {
         if (depth > kMaxDepth) return false;
@@ -185,21 +219,185 @@ inline bool read_point(Cursor& cursor, std::optional<ScreenPoint>& out) {
     return true;
 }
 
-inline bool read_entity(Cursor& cursor, std::vector<ScenePoint>& points) {
+// The value that changes when the game updates the visibility of an entity.
+struct Generation {
+    std::string bytes;
+    std::uint64_t max_age_ms = 0;
+};
+
+// One entity of a line, on the screen or not.
+struct FrameEntity {
     ScenePoint point;
+    std::optional<Generation> generation;
+    // The line has a generation, even if it is malformed.
+    bool has_generation = false;
+};
+
+struct Frame {
+    std::optional<std::uint64_t> timestamp_ms;
+    std::vector<FrameEntity> entities;
+    // The entities with an error. They are still in the list of the game.
+    std::vector<std::uint64_t> failed;
+    // The generation of an entity could not be read, so the recipe has one.
+    bool generation_failed = false;
+};
+
+inline bool read_visibility(Cursor& cursor, std::optional<Visibility>& out) {
+    out = Visibility::Unknown;
+    return cursor.attempt([&] {
+        std::string_view name;
+        if (!cursor.string(name)) return false;
+        if (name == "visible") out = Visibility::Visible;
+        if (name == "occluded") out = Visibility::Occluded;
+        return true;
+    });
+}
+
+inline bool read_generation(Cursor& cursor, FrameEntity& out) {
+    out.generation.reset();
+    out.has_generation = false;
+    if (cursor.take_null()) return true;
+    out.has_generation = true;
+    return cursor.attempt([&] {
+        Generation found;
+        bool has_age = false;
+        const auto byte = [&] {
+            std::uint8_t value = 0;
+            if (!cursor.number(value)) return false;
+            found.bytes.push_back(static_cast<char>(value));
+            return true;
+        };
+        const auto raw = [&](std::string_view key) {
+            if (key != "bytes") return cursor.skip();
+            found.bytes.clear();
+            return cursor.array(byte);
+        };
+        const bool read = cursor.object([&](std::string_view key) {
+            if (key == "raw") return cursor.object(raw);
+            if (key == "max_age_ms") return has_age = cursor.number(found.max_age_ms);
+            return cursor.skip();
+        });
+        if (!read || !has_age || found.bytes.empty()) return false;
+        out.generation = std::move(found);
+        return true;
+    });
+}
+
+// Keeps the bones that are on the screen. A malformed one is skipped alone.
+inline bool read_bones(Cursor& cursor, std::vector<SceneBone>& bones) {
+    bones.clear();
+    const auto bone = [&] {
+        SceneBone found;
+        bool has_index = false;
+        std::optional<ScreenPoint> screen;
+        std::optional<Visibility> visibility;
+        const bool read = cursor.object([&](std::string_view key) {
+            if (key == "index") return has_index = cursor.number(found.index);
+            if (key == "screen") return read_point(cursor, screen);
+            if (key == "visibility") return read_visibility(cursor, visibility);
+            return cursor.skip();
+        });
+        if (!read || !has_index) return false;
+        if (screen && bones.size() < kMaxBones) {
+            found.screen = *screen;
+            found.visibility = visibility.value_or(Visibility::Unknown);
+            bones.push_back(found);
+        }
+        return true;
+    };
+    return cursor.attempt([&] { return cursor.array([&] { return cursor.attempt(bone); }); });
+}
+
+using LinkIndexes = std::pair<std::uint32_t, std::uint32_t>;
+
+// A malformed link is skipped alone.
+inline bool read_links(Cursor& cursor, std::vector<LinkIndexes>& links) {
+    links.clear();
+    const auto link = [&] {
+        LinkIndexes found;
+        if (!cursor.take('[') || !cursor.number(found.first) || !cursor.take(',') ||
+            !cursor.number(found.second) || !cursor.take(']')) {
+            return false;
+        }
+        links.push_back(found);
+        return true;
+    };
+    return cursor.attempt([&] { return cursor.array([&] { return cursor.attempt(link); }); });
+}
+
+inline bool read_entity(Cursor& cursor, std::vector<FrameEntity>& entities) {
+    FrameEntity found;
+    ScenePoint& point = found.point;
+    std::vector<SceneBone> bones;
+    std::vector<LinkIndexes> links;
     bool has_id = false;
     const bool read = cursor.object([&](std::string_view key) {
         if (key == "entity") return has_id = cursor.number(point.entity);
         if (key == "world_screen") return read_point(cursor, point.world);
         if (key == "head_screen") return read_point(cursor, point.head);
+        if (key == "visibility") return read_visibility(cursor, point.visibility);
+        if (key == "visibility_generation") return read_generation(cursor, found);
+        if (key == "bones") return read_bones(cursor, bones);
+        if (key == "bone_links") return read_links(cursor, links);
+        return cursor.skip();
+    });
+    if (!read || !has_id || entities.size() == kMaxEntities) return false;
+    const auto find = [&](std::uint32_t index) -> const SceneBone* {
+        for (const SceneBone& bone : bones) {
+            if (bone.index == index) return &bone;
+        }
+        return nullptr;
+    };
+    for (const auto& [first, second] : links) {
+        const SceneBone* from = find(first);
+        const SceneBone* to = find(second);
+        if (from && to && from != to) point.links.push_back({*from, *to});
+    }
+    entities.push_back(std::move(found));
+    return true;
+}
+
+inline bool read_error(Cursor& cursor, Frame& frame) {
+    std::uint64_t entity = 0;
+    std::string_view role;
+    bool has_id = false;
+    const bool read = cursor.object([&](std::string_view key) {
+        if (key == "entity") return has_id = cursor.number(entity);
+        if (key == "role") return cursor.string(role);
         return cursor.skip();
     });
     if (!read || !has_id) return false;
-    if (point.world || point.head) {
-        if (points.size() == kMaxEntities) return false;
-        points.push_back(point);
-    }
+    frame.failed.push_back(entity);
+    if (role == "visibility_generation") frame.generation_failed = true;
     return true;
+}
+
+// False for a malformed line. Only the ids and the world and head points must be right: a bone,
+// link, visibility, generation, or error that is not is skipped or unknown on its own.
+inline bool read_frame(std::string_view line, Frame& frame) {
+    Cursor cursor(line);
+    bool has_entities = false;
+    const bool read = cursor.object([&](std::string_view key) {
+        if (key == "timestamp_ms") {
+            return cursor.attempt([&] {
+                std::uint64_t value = 0;
+                if (!cursor.number(value)) return false;
+                frame.timestamp_ms = value;
+                return true;
+            });
+        }
+        if (key == "errors") {
+            return cursor.attempt([&] {
+                return cursor.array(
+                    [&] { return cursor.attempt([&] { return read_error(cursor, frame); }); });
+            });
+        }
+        if (key != "entities") return cursor.skip();
+        frame.entities.clear();
+        has_entities = true;
+        return cursor.array([&] { return read_entity(cursor, frame.entities); });
+    });
+    return read && has_entities && cursor.at_end();
 }
 
 class Handle {
@@ -226,20 +424,135 @@ private:
 
 } // namespace detail
 
-// Replaces `points` with those of one line. False, changing nothing, for a malformed line.
-inline bool parse_frame(std::string_view line, std::vector<ScenePoint>& points) {
-    detail::Cursor cursor(line);
-    std::vector<ScenePoint> found;
-    bool has_entities = false;
-    const bool read = cursor.object([&](std::string_view key) {
-        if (key != "entities") return cursor.skip();
-        found.clear();
-        has_entities = true;
-        return cursor.array([&] { return detail::read_entity(cursor, found); });
-    });
-    if (!read || !has_entities || !cursor.at_end()) return false;
-    points = std::move(found);
-    return true;
+// Reads the frames of one stream in order, and finds the visibility that is no longer updated.
+//
+// The visibility of an entity and its bones is Unknown once its generation has been the same for
+// max_age_ms, by the timestamps of the frames. It is also Unknown while a generation that the
+// recipe has could not be read. A recipe without one has no such limit.
+class FrameReader {
+public:
+    // Replaces `points` with those of one line. False, changing nothing, for a malformed line.
+    bool read(std::string_view line, std::vector<ScenePoint>& points) {
+        detail::Frame frame;
+        if (!detail::read_frame(line, frame)) return false;
+        ++frame_;
+        has_generation_ = has_generation_ || frame.generation_failed;
+        for (const auto& found : frame.entities) {
+            has_generation_ = has_generation_ || found.has_generation;
+        }
+        points.clear();
+        for (auto& found : frame.entities) {
+            ScenePoint& point = found.point;
+            // Asked for every entity, since one that is off the screen gets older too.
+            if (has_generation_ && !is_fresh(found, frame.timestamp_ms)) {
+                point.visibility = Visibility::Unknown;
+                for (SceneLink& link : point.links) {
+                    link.from.visibility = link.to.visibility = Visibility::Unknown;
+                }
+            }
+            if (point.world || point.head || !point.links.empty()) {
+                points.push_back(std::move(point));
+            }
+        }
+        for (const std::uint64_t entity : frame.failed) keep(entity);
+        // An entity that is gone starts again if its address is used again.
+        for (auto at = ages_.begin(); at != ages_.end();) {
+            at = at->second.frame == frame_ ? std::next(at) : ages_.erase(at);
+        }
+        return true;
+    }
+
+    // Forgets the entities, for a new stream.
+    void reset() {
+        ages_.clear();
+        has_generation_ = false;
+    }
+
+private:
+    // A generation, and when it was first read.
+    struct Age {
+        std::string bytes;
+        std::uint64_t since_ms = 0;
+        // The last frame that listed the entity.
+        std::uint64_t frame = 0;
+    };
+
+    void keep(std::uint64_t entity) {
+        const auto at = ages_.find(entity);
+        if (at != ages_.end()) at->second.frame = frame_;
+    }
+
+    bool is_fresh(const detail::FrameEntity& found, std::optional<std::uint64_t> now_ms) {
+        if (!found.generation || !now_ms) {
+            // The age goes on from the last generation that was read.
+            keep(found.point.entity);
+            return false;
+        }
+        const auto [at, added] = ages_.try_emplace(found.point.entity);
+        Age& age = at->second;
+        // A clock that was set back must not keep a generation fresh until it catches up.
+        if (added || age.bytes != found.generation->bytes || *now_ms < age.since_ms) {
+            age.bytes = found.generation->bytes;
+            age.since_ms = *now_ms;
+        }
+        age.frame = frame_;
+        return *now_ms - age.since_ms < found.generation->max_age_ms;
+    }
+
+    std::unordered_map<std::uint64_t, Age> ages_;
+    std::uint64_t frame_ = 0;
+    bool has_generation_ = false;
+};
+
+// A color as IM_COL32 packs it.
+constexpr std::uint32_t rgb(std::uint32_t red, std::uint32_t green, std::uint32_t blue) {
+    return red | green << 8 | blue << 16 | 0xFF000000u;
+}
+
+inline constexpr std::uint32_t kVisibleColor = rgb(80, 220, 240);  // Cyan
+inline constexpr std::uint32_t kOccludedColor = rgb(170, 90, 255); // Purple
+inline constexpr std::uint32_t kUnknownColor = rgb(160, 160, 160); // Gray
+// Without a visibility.
+inline constexpr std::uint32_t kWorldColor = rgb(80, 220, 120); // Green
+inline constexpr std::uint32_t kHeadColor = rgb(240, 200, 80);  // Yellow
+
+constexpr std::uint32_t color_of(Visibility visibility) {
+    switch (visibility) {
+    case Visibility::Visible: return kVisibleColor;
+    case Visibility::Occluded: return kOccludedColor;
+    default: return kUnknownColor;
+    }
+}
+
+// Draws each entity's skeleton links, a rectangle at its world position, and a circle at its
+// head. A link between bones of different visibility has the color of each on its half. `list` is
+// an ImDrawList, or anything with the same three functions.
+template <class DrawList>
+void draw(DrawList& list, const std::vector<ScenePoint>& points) {
+    for (const ScenePoint& point : points) {
+        for (const SceneLink& link : point.links) {
+            const ScreenPoint a = link.from.screen, b = link.to.screen;
+            const std::uint32_t from = color_of(link.from.visibility);
+            const std::uint32_t to = color_of(link.to.visibility);
+            if (from == to) {
+                list.AddLine({a.x, a.y}, {b.x, b.y}, from);
+                continue;
+            }
+            // Halving first keeps the sum of two large values finite.
+            const ScreenPoint middle{a.x * 0.5f + b.x * 0.5f, a.y * 0.5f + b.y * 0.5f};
+            list.AddLine({a.x, a.y}, {middle.x, middle.y}, from);
+            list.AddLine({middle.x, middle.y}, {b.x, b.y}, to);
+        }
+        if (point.world) {
+            const auto [x, y] = *point.world;
+            list.AddRect({x - 5.0f, y - 5.0f}, {x + 5.0f, y + 5.0f},
+                         point.visibility ? color_of(*point.visibility) : kWorldColor);
+        }
+        if (point.head) {
+            list.AddCircle({point.head->x, point.head->y}, 5.0f,
+                           point.visibility ? color_of(*point.visibility) : kHeadColor);
+        }
+    }
 }
 
 // Joins the pieces of a stream into lines of at most `limit` bytes and drops longer ones.
@@ -370,7 +683,7 @@ private:
             if (!ReadFile(output_.get(), buffer, wanted, &count, nullptr)) return fail();
             total += count;
             lines_.feed({buffer, count}, [&](std::string_view line) {
-                if (parse_frame(line, points_)) got_frame_ = true;
+                if (frames_.read(line, points_)) got_frame_ = true;
             });
         }
     }
@@ -393,11 +706,13 @@ private:
         if (process_) TerminateProcess(process_.get(), 1);
         process_.close();
         lines_.reset();
+        frames_.reset();
         got_frame_ = false;
     }
 
     std::vector<ScenePoint> points_;
     LineReader lines_;
+    FrameReader frames_;
     detail::Handle process_;
     detail::Handle output_;
     unsigned width_ = 0;
