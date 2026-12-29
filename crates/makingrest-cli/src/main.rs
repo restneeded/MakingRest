@@ -317,6 +317,9 @@ struct RunArgs {
     /// Hidden: the tool profile JSON an executor receives from its planner.
     #[arg(long, hide = true)]
     workbench_profile: Option<String>,
+    /// Trusted overlay provider for an External run: nvidia, steelseries, or discord.
+    #[arg(long)]
+    overlay_provider: Option<String>,
     /// Saved overlay menu template id or template file, pinned to this run's snapshot.
     #[arg(long, value_name = "ID|FILE")]
     menu_template: Option<String>,
@@ -1342,6 +1345,7 @@ fn workbench_settings(
     run_dir: &Path,
     state_dir: &Path,
     menu_template: Option<&str>,
+    overlay_provider: Option<&str>,
 ) -> Result<Option<makingrest_wbcore::WorkbenchSettings>, String> {
     if disabled || !config.workbench.enabled.unwrap_or(true) {
         return Ok(None);
@@ -1356,6 +1360,16 @@ fn workbench_settings(
     }
     if let Some(ms) = config.workbench.verify_timeout_ms {
         settings.verify_timeout_ms = ms.max(100);
+    }
+    if let Some(provider) = overlay_provider.map(str::trim).filter(|v| !v.is_empty()) {
+        if settings.mode != makingrest_wbcore::Mode::External {
+            return Err("--overlay-provider applies only to external mode".into());
+        }
+        let provider = provider.to_ascii_lowercase();
+        if !matches!(provider.as_str(), "nvidia" | "steelseries" | "discord") {
+            return Err("--overlay-provider must be nvidia, steelseries, or discord".into());
+        }
+        settings.overlay_provider = Some(provider);
     }
     settings.overlay_process = config.workbench.overlay_process.clone();
     settings.bridge = config.workbench.bridge.clone();
@@ -1775,6 +1789,7 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
         &run_dir,
         &state_dir,
         args.menu_template.as_deref(),
+        args.overlay_provider.as_deref(),
     )?;
     set_remote_target(
         workbench.as_mut(),
@@ -3813,8 +3828,16 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let mut dma =
-            workbench_settings(&config, Some("dma"), false, &run_dir, dir.path(), None).unwrap();
+        let mut dma = workbench_settings(
+            &config,
+            Some("dma"),
+            false,
+            &run_dir,
+            dir.path(),
+            None,
+            None,
+        )
+        .unwrap();
         set_remote_target(
             dma.as_mut(),
             Some(r" C:\Games\Fixture\game.exe "),
@@ -3846,9 +3869,16 @@ mod tests {
 
         // An ordinary run, or one without the workbench, keeps this machine's screen and
         // cannot name a game on the paired machine.
-        let mut ordinary =
-            workbench_settings(&config, Some("external"), false, &run_dir, dir.path(), None)
-                .unwrap();
+        let mut ordinary = workbench_settings(
+            &config,
+            Some("external"),
+            false,
+            &run_dir,
+            dir.path(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!desktop_cmd::uses_paired_desktop(
             &screen,
             ordinary.as_ref()
@@ -3863,8 +3893,16 @@ mod tests {
         assert_eq!(ordinary.as_ref().unwrap().remote_target_exe, None);
         // A DMA run that reads memory through MemProcFS has no paired screen.
         config.dma.transport = Some("memprocfs".into());
-        let memprocfs =
-            workbench_settings(&config, Some("dma"), false, &run_dir, dir.path(), None).unwrap();
+        let memprocfs = workbench_settings(
+            &config,
+            Some("dma"),
+            false,
+            &run_dir,
+            dir.path(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!desktop_cmd::uses_paired_desktop(
             &screen,
             memprocfs.as_ref()
@@ -3876,9 +3914,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run_dir = dir.path().join("run");
         let settings = |config: &Config| {
-            workbench_settings(config, Some("external"), false, &run_dir, dir.path(), None)
-                .unwrap()
-                .unwrap()
+            workbench_settings(
+                config,
+                Some("external"),
+                false,
+                &run_dir,
+                dir.path(),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap()
         };
         let mut config = Config::default();
         assert_eq!(settings(&config).bridge, None);

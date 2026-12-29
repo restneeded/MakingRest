@@ -241,7 +241,7 @@ test("a new run asks for no tool preview, and still starts with every choice", a
   answers = { start_run: () => "demo-run", memory_games: () => games };
   const v = await open(newRunView);
   await v.press("Internal");
-  const [game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
+  const [, game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
   for (const [select, value] of [[game, "g2"], [menu, ""]] as const) {
     select.value = value;
     select.fire("change");
@@ -256,7 +256,7 @@ test("a new run asks for no tool preview, and still starts with every choice", a
 
   // Choosing no menu is a choice too, so the next form does not go back to the default.
   assert.equal(JSON.parse(local.values.draft2).menuTemplate, "");
-  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[1].value, "");
+  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[2].value, "");
 });
 
 test("the Cheat Bench is always in view, and each cheat mode is sent and remembered", async () => {
@@ -280,6 +280,25 @@ test("the Cheat Bench is always in view, and each cheat mode is sent and remembe
     assert.equal(asked("start_run")[0].request.mode, mode);
     assert.deepEqual(chosen(await open(newRunView)), [label]);
   }
+  delete local.values.draft2;
+});
+
+test("the External page chooses its trusted overlay provider", async () => {
+  answers = { start_run: () => "demo-run" };
+  delete local.values.draft2;
+  const v = await open(newRunView);
+  const field = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!;
+  const select = field.querySelector("select")!;
+  assert.equal(field.hidden, false);
+  assert.equal(select.value, "nvidia");
+  select.value = "discord";
+  select.fire("change");
+  await v.press("Start");
+  assert.equal(asked("start_run")[0].request.overlay_provider, "discord");
+  const reopened = await open(newRunView);
+  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!.querySelector("select")!.value, "discord");
+  await reopened.press("Internal");
+  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!.hidden, true);
   delete local.values.draft2;
 });
 

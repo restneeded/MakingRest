@@ -18,6 +18,9 @@ pub struct WorkbenchSettings {
     pub verify_timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_process: Option<String>,
+    /// Trusted overlay provider selected for an External run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_provider: Option<String>,
     /// The memory bridge the user configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeConfig>,
@@ -80,6 +83,7 @@ impl Default for WorkbenchSettings {
             mode: Mode::External,
             verify_timeout_ms: 5_000,
             overlay_process: None,
+            overlay_provider: None,
             bridge: None,
             root: None,
             workbench_dir: None,

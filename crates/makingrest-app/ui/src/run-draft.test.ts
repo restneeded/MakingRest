@@ -25,15 +25,15 @@ const options: Partial<Draft> = {
 const unchanged = {
   model: undefined, executor: undefined, no_executor: false, verify: [], visual: [], windows: [], processes: [],
   full_screen: false, allow_control: false, no_allow_control: false, no_default_checks: false,
-  max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined, overlay_provider: undefined,
+  max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined, overlay_provider: "nvidia",
 };
 const unpaired = { remote_target: undefined, remote_game_dir: undefined, local_desktop: undefined };
 
-test("without a paired screen, the same draft differs only in its mode", () => {
+test("without a paired screen, cheat modes keep their own overlay routing", () => {
   const same = { goal: "Build it", workdir: "C:\\Work", gameDir: "D:\\Game", gameId: "g2", menuTemplate: "mine", goalImages: ["a.png"], ...paths };
   for (const mode of ["external", "internal", "dma"]) {
     assert.deepEqual(startRequest(draft({ ...same, mode }), defaults()), {
-      ...unchanged, ...unpaired, mode, goal: "Build it", goal_file: undefined, workdir: "C:\\Work", game_dir: "D:\\Game",
+      ...unchanged, ...unpaired, mode, overlay_provider: mode === "external" ? "nvidia" : undefined, goal: "Build it", goal_file: undefined, workdir: "C:\\Work", game_dir: "D:\\Game",
       game_id: "g2", menu_template: "mine", goal_images: ["a.png"],
     });
   }
@@ -86,9 +86,9 @@ test("an External run sends only its trusted overlay provider", () => {
     assert.equal(startRequest(draft({ mode, overlayProvider: "nvidia" }), defaults()).overlay_provider, undefined);
   }
   for (const provider of ["", "NVIDIA", "other", null, 1]) {
-    assert.equal(parseDraft(JSON.stringify({ overlayProvider: provider })).overlayProvider, "");
+    assert.equal(parseDraft(JSON.stringify({ overlayProvider: provider })).overlayProvider, "nvidia");
   }
-  assert.equal(startRequest(draft({ mode: "external" }), defaults()).overlay_provider, undefined);
+  assert.equal(startRequest(draft({ mode: "external" }), defaults()).overlay_provider, "nvidia");
 });
 
 test("closed Options sends none of its options, and keeps the rest of the draft", () => {
@@ -96,9 +96,9 @@ test("closed Options sends none of its options, and keeps the rest of the draft"
   const def = defaults({ apps: ["game.exe"], checks: ["cargo test"] });
   const base = {
     ...unpaired, goal: "Build it", goal_file: undefined, workdir: "C:\\Work", game_dir: "D:\\Game",
-    mode: "internal", menu_template: undefined, game_id: "none", goal_images: ["a.png"],
+    mode: "internal", overlay_provider: undefined, menu_template: undefined, game_id: "none", goal_images: ["a.png"],
   };
-  assert.deepEqual(startRequest(draft({ ...kept, ...options, oneModel: true }), def), { ...base, ...unchanged });
+  assert.deepEqual(startRequest(draft({ ...kept, ...options, oneModel: true }), def), { ...unchanged, ...base });
   assert.deepEqual(startRequest(draft({ ...kept, ...options, moreOpen: true }), def), {
     ...base, model: "fake", executor: "venice:qwen-4-max", no_executor: false, verify: ["npm test"], visual: [],
     windows: [], processes: ["game.exe", "tool.exe"], full_screen: false, allow_control: true, no_allow_control: false,

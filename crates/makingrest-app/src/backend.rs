@@ -228,6 +228,8 @@ pub struct StartRequest {
     pub no_executor: bool,
     /// Workbench mode for the produced cheat: external, internal, or dma.
     pub mode: Option<String>,
+    /// Trusted overlay provider selected for an External run.
+    pub overlay_provider: Option<String>,
     /// Saved menu template id, or a path to a template file, pinned to this run.
     pub menu_template: Option<String>,
     /// Game profile id to preload, or `none` to leave the run on auto-detect.
@@ -347,6 +349,10 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     if let Some(mode) = filled(&req.mode) {
         args.push("--mode".into());
         args.push(mode.into());
+    }
+    if let Some(provider) = filled(&req.overlay_provider) {
+        args.push("--overlay-provider".into());
+        args.push(provider.into());
     }
     if let Some(template) = filled(&req.menu_template) {
         args.push("--menu-template".into());
@@ -2587,6 +2593,18 @@ mod tests {
         })
         .unwrap();
         assert!(!args.contains(&"--menu-template".to_string()));
+    }
+
+    #[test]
+    fn overlay_provider_becomes_a_flag() {
+        let args = run_args(&StartRequest {
+            goal: Some("x".into()),
+            overlay_provider: Some("discord".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let index = args.iter().position(|a| a == "--overlay-provider").unwrap();
+        assert_eq!(args[index + 1], "discord");
     }
 
     #[test]

@@ -31,6 +31,17 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
             "- Overlay menu template `{template}` is pinned for this run at `menu.json` in the workbench folder; `makingrest-wb build` uses it automatically. Keep its saved layout and labels; do not rewrite the template.\n"
         ));
     }
+    if let Some(provider) = &settings.overlay_provider {
+        let name = match provider.as_str() {
+            "nvidia" => "NVIDIA",
+            "steelseries" => "SteelSeries",
+            "discord" => "Discord",
+            _ => provider.as_str(),
+        };
+        text.push_str(&format!(
+            "- External overlay provider for this run: {name}. Render through {name}'s trusted overlay process; do not use MakingRest's standalone overlay.\n"
+        ));
+    }
     if let Some(overlay) = &settings.overlay_process {
         text.push_str(&format!(
             "- The overlay process `{overlay}` is approved for screenshots and OCR.\n"
@@ -107,6 +118,37 @@ mod tests {
         assert!(text.contains("menu.json"), "{text}");
         assert_eq!(text, prompt(&s));
         assert!(!prompt(&WorkbenchSettings::default()).contains("Overlay menu template"));
+    }
+
+    #[test]
+    fn the_external_overlay_provider_is_explicit_and_has_no_standalone_fallback() {
+        for (id, name) in [
+            ("nvidia", "NVIDIA"),
+            ("steelseries", "SteelSeries"),
+            ("discord", "Discord"),
+        ] {
+            let s = WorkbenchSettings {
+                overlay_provider: Some(id.into()),
+                ..WorkbenchSettings::default()
+            };
+            let text = prompt(&s);
+            assert!(
+                text.contains(&format!("External overlay provider for this run: {name}")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("Render through {name}'s trusted overlay process")),
+                "{text}"
+            );
+            assert!(
+                text.contains("do not use MakingRest's standalone overlay"),
+                "{text}"
+            );
+        }
+        assert!(
+            prompt(&WorkbenchSettings::default())
+                .contains("standalone click-through overlay is not an External fallback")
+        );
     }
 
     #[test]

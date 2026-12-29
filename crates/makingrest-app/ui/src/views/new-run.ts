@@ -224,7 +224,7 @@ export function newRunView(app: App): HTMLElement {
   const modeButtons = [["external", "External", "Separate EXE"], ["internal", "Internal", "DLL + loader"], ["dma", "DMA", "Card + paired helper"]]
     .map(([value, text, title]) => ({ value, el: h("button", { type: "button", title, onclick: () => {
       if (d.mode === value) return;
-      d.mode = value; save(); renderMode(); renderModeHint(); renderPaired();
+      d.mode = value; save(); renderMode(); renderModeHint(); renderOverlay(); renderPaired();
     } }, text) }));
   const modeSeg = h("div.seg", { role: "group", "aria-label": "Cheat mode" }, modeButtons.map((b) => b.el));
   function renderMode() {
@@ -356,10 +356,27 @@ export function newRunView(app: App): HTMLElement {
   }
   renderGameHint();
 
+  const overlaySelect = h("select", {
+    onchange: (e: Event) => { d.overlayProvider = (e.target as HTMLSelectElement).value; save(); },
+  },
+    h("option", { value: "nvidia" }, "NVIDIA"),
+    h("option", { value: "steelseries" }, "SteelSeries"),
+    h("option", { value: "discord" }, "Discord")) as HTMLSelectElement;
+  overlaySelect.value = d.overlayProvider;
+  const overlayField = h("div.field",
+    h("div.label", "Trusted overlay provider"),
+    overlaySelect,
+    h("div.hint", "The External cheat renders through this provider, not MakingRest's standalone overlay."));
+  function renderOverlay() {
+    overlayField.hidden = d.mode !== "external";
+  }
+  renderOverlay();
+
   const cheatBench = h("section.cheat-bench",
     h("div.section-title", h("h2", "Cheat Bench")),
     h("div.cheat-box",
       h("div.field", h("div.label", "Mode"), modeSeg, modeHint),
+      overlayField,
       h("div.field", h("div.label", "Game"), gameSelect, gameHint),
       h("div.field",
         h("div.label", "Menu"),
