@@ -95,6 +95,189 @@ fn a_synthetic_memprocfs_root_reads_writes_and_reports_typed_failures() {
     );
 }
 
+/// Writes the process folder MemProcFS 5.19 serves, with rows as its format strings give them.
+/// `header` is its default; `-fileinfoheader 0` turns it off.
+fn write_real_mount(root: &std::path::Path, header: bool) -> std::path::PathBuf {
+    let dir = root.join("pid").join("1234");
+    let table = |name: &str, title: &str, width: usize, rows: &[String]| {
+        let mut text = String::new();
+        if header {
+            text += &format!("{title:<width$}\n{:-<1$}\n", "", title.len());
+        }
+        for row in rows {
+            text += &format!("{row:<width$}\n");
+        }
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let page = |i: u32, start: u64, last: u64, flags: &str, text: &str| {
+        let pages = (last + 1 - start) >> 12;
+        format!(
+            "{i:05x}{:7} {pages:8x} {start:016x}-{last:016x} {flags}    {text}",
+            1234
+        )
+    };
+    table(
+        "memmap/pte.txt",
+        "    #    PID    Pages      Range Start-End              FLAGS   Description",
+        127,
+        &[
+            page(0, 0x1000, 0x1fff, "-r--", "My Game.exe"),
+            page(1, 0x2000, 0x4fff, "-rw-", "My Game.exe"),
+            page(2, 0x7ff6_0000_0000, 0x7ff6_0000_0fff, "-r-x", ""),
+            page(3, 0x7ff7_0000_0000, 0x7ff7_0000_0fff, "srw-", ""),
+        ],
+    );
+    let range = |i: u32, start: u64, last: u64, kind: &str, flags: &str, text: &str| {
+        let pages = (last + 1 - start) >> 12;
+        format!(
+            "{i:04x}{:7} {:016x} {pages:8x} {pages:8x} 1 {start:016x}-{last:016x} {kind:5} {flags} {text}",
+            1234, 0xffff_8000_1234_5678u64
+        )
+    };
+    table(
+        "memmap/vad.txt",
+        "   #    PID   Object Address    Pages     Commit      Range Start-End              Type  FLAGS  Description",
+        160,
+        &[
+            range(0, 0x1000, 0x2fff, "Image", "---wxc", r"\Games\My Game.exe"),
+            range(1, 0x3000, 0x3fff, "", "p-rw--", ""),
+            range(2, 0x7ff6_0000_0000, 0x7ff6_000f_ffff, "File", "--r---", ""),
+        ],
+    );
+    let module = |i: u32, start: u64, last: u64, wow: &str, name: &str| {
+        let pages = (last + 1 - start) >> 12;
+        format!(
+            "{i:04x}{:7} {pages:8x} {start:016x}-{last:016x} {wow:2} {name}",
+            1234
+        )
+    };
+    table(
+        "modules/modules.txt",
+        "   #    PID    Pages      Range Start-End                 Description",
+        122,
+        &[
+            module(0, 0x1000, 0x2fff, "", "My Game.exe"),
+            module(1, 0x7ff6_0000_0000, 0x7ff6_0000_0fff, "32", "ntdll.dll"),
+        ],
+    );
+    let exe = dir.join("modules").join("My Game.exe");
+    std::fs::create_dir_all(&exe).unwrap();
+    std::fs::write(exe.join("fullname.txt"), r"C:\Games\My Game.exe").unwrap();
+    let mut memory = vec![0u8; 0x5000];
+    memory[0x1000..0x1004].copy_from_slice(&42u32.to_le_bytes());
+    std::fs::write(dir.join("memory.vmem"), memory).unwrap();
+    dir
+}
+
+#[test]
+fn the_real_memprocfs_layout_gives_memory_regions_and_modules() {
+    for header in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let process = write_real_mount(dir.path(), header);
+        // Files of the flat test layout are ignored next to the real ones.
+        std::fs::write(process.join("memory.pmem"), [0xEE; 0x5000]).unwrap();
+        std::fs::write(process.join("maps.txt"), "0x9000 0x1000 rw private\n").unwrap();
+        std::fs::write(process.join("modules.txt"), "wrong.exe 0x9000 0x1000\n").unwrap();
+        let root = MemProcFsRoot::open(config(dir.path())).unwrap();
+
+        assert_eq!(root.read(0x1000, 4).unwrap(), 42u32.to_le_bytes());
+        root.write(0x1000, &99u32.to_le_bytes()).unwrap();
+        assert_eq!(root.read(0x1000, 4).unwrap(), 99u32.to_le_bytes());
+        assert_eq!(root.read(0x5000, 4).unwrap_err().code, "DmaReadFailed");
+
+        // The writable pages are split where the image ends, and the kernel's are left out.
+        let regions = root.regions().unwrap();
+        let regions: Vec<_> = regions
+            .iter()
+            .map(|r| (r.base, r.size, r.protection.as_str(), r.kind.as_str()))
+            .collect();
+        assert_eq!(
+            regions,
+            [
+                (0x1000, 0x1000, "r", "image"),
+                (0x2000, 0x1000, "rw", "image"),
+                (0x3000, 0x1000, "rw", "private"),
+                (0x4000, 0x1000, "rw", ""),
+                (0x7ff6_0000_0000, 0x1000, "rx", "mapped"),
+            ]
+        );
+
+        let modules = root.modules().unwrap();
+        let modules: Vec<_> = modules
+            .iter()
+            .map(|m| (m.name.as_str(), m.base, m.size, m.path.as_str()))
+            .collect();
+        assert_eq!(
+            modules,
+            [
+                ("My Game.exe", 0x1000, 0x2000, r"C:\Games\My Game.exe"),
+                ("ntdll.dll", 0x7ff6_0000_0000, 0x1000, "ntdll.dll"),
+            ]
+        );
+
+        // The flat files do not hide a missing real one.
+        std::fs::remove_file(process.join("memmap/pte.txt")).unwrap();
+        std::fs::remove_file(process.join("modules/modules.txt")).unwrap();
+        assert_eq!(root.regions().unwrap_err().code, "RegionsUnavailable");
+        assert_eq!(root.modules().unwrap_err().code, "ModulesUnavailable");
+    }
+}
+
+#[test]
+fn a_minidump_is_copied_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let process = write_real_mount(dir.path(), true);
+    let root = MemProcFsRoot::open(config(dir.path())).unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let dest = out.join("game.dmp");
+    let files = || std::fs::read_dir(&out).unwrap().count();
+
+    assert_eq!(
+        root.copy_minidump(&dest).unwrap_err().code,
+        "MinidumpMissing"
+    );
+    let source = process.join("minidump").join("minidump.dmp");
+    std::fs::create_dir(source.parent().unwrap()).unwrap();
+    for invalid in [&b""[..], b"MDM", b"PMDM and more"] {
+        std::fs::write(&source, invalid).unwrap();
+        assert_eq!(
+            root.copy_minidump(&dest).unwrap_err().code,
+            "MinidumpInvalid"
+        );
+    }
+    assert_eq!(files(), 0);
+
+    // More than two chunks, with a different byte at every nearby offset.
+    let mut dump: Vec<u8> = (0..2 * 1024 * 1024 + 123u32)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    dump[..4].copy_from_slice(b"MDMP");
+    std::fs::write(&source, &dump).unwrap();
+    std::fs::write(&dest, "an older dump").unwrap();
+    assert_eq!(root.copy_minidump(&dest).unwrap(), dump.len() as u64);
+    assert!(std::fs::read(&dest).unwrap() == dump);
+    assert_eq!(files(), 1);
+
+    // A destination that cannot be written is a copy failure and leaves nothing behind.
+    let missing = out.join("missing").join("game.dmp");
+    assert_eq!(
+        root.copy_minidump(&missing).unwrap_err().code,
+        "MinidumpCopyFailed"
+    );
+    let folder = dir.path().join("folder");
+    std::fs::create_dir_all(folder.join("game.dmp").join("full")).unwrap();
+    assert_eq!(
+        root.copy_minidump(&folder.join("game.dmp"))
+            .unwrap_err()
+            .code,
+        "MinidumpCopyFailed"
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
 #[test]
 fn a_fake_card_probe_and_missing_card_are_typed() {
     let dir = tempfile::tempdir().unwrap();
