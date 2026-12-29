@@ -288,11 +288,13 @@ td .sub { display: block; font-family: var(--sans); font-size: calc(12.5px * var
 
 /* ---------- windows picker ---------- */
 .win-list { max-height: 240px; overflow: auto; border: 1px solid var(--line); border-radius: 2px; background: var(--bg-2); }
-.win { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: calc(10px * var(--space)); align-items: center; padding: calc(9px * var(--space)) calc(12px * var(--space)); border-bottom: 1px solid var(--line); cursor: pointer; }
+.win { display: grid; grid-template-columns: fit-content(60%) minmax(0, 1fr); width: 100%; text-align: left; background: transparent; border: 0; gap: calc(10px * var(--space)); align-items: center; padding: calc(9px * var(--space)) calc(12px * var(--space)); border-bottom: 1px solid var(--line); cursor: pointer; }
+.win:has(> input) { grid-template-columns: 22px fit-content(60%) minmax(0, 1fr); }
 .win:last-child { border-bottom: 0; }
+.win:focus-visible { outline-offset: -2px; }
 .win:hover { background: var(--panel); }
 .win .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.win .p { font-family: var(--mono); font-size: calc(11.5px * var(--text)); color: var(--mute); }
+.win .p { font-family: var(--mono); font-size: calc(11.5px * var(--text)); color: var(--mute); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 input[type=checkbox] { accent-color: var(--ink); width: 15px; height: 15px; margin: 0; }
 
 .toast { position: fixed; bottom: 22px; right: 22px; z-index: 200; background: var(--invert-bg); color: var(--invert-ink); padding: calc(12px * var(--space)) calc(18px * var(--space)); border-radius: 2px; box-shadow: var(--shadow); font-weight: 500; animation: rise .25s var(--ease); max-width: 460px; }
@@ -335,19 +337,24 @@ details.more[open] summary::before, details.settings-fold[open] summary::before 
 .field > .seg { align-self: flex-start; }
 
 /* ---------- model picker ---------- */
+/* model-picker.ts sets where the popup goes and how large it may be. */
 .picker { position: relative; width: 100%; }
 .picker-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: calc(12px * var(--space)); text-align: left; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 2px; padding: calc(10px * var(--space)) calc(12px * var(--space)); cursor: pointer; transition: border-color .2s var(--ease); }
-.picker-btn:hover, .picker-btn:focus-visible { border-color: var(--ink-3); outline: none; }
+.picker-btn:hover, .picker-btn:focus-visible { border-color: var(--ink-3); }
 .picker-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .picker-caret { color: var(--mute); font-size: calc(12.5px * var(--text)); }
 .picker-pop { position: absolute; z-index: 60; left: 0; right: 0; top: calc(100% + 6px); min-width: 340px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 2px; box-shadow: var(--shadow); display: flex; flex-direction: column; animation: rise .18s var(--ease); }
+.picker-pop.up { top: auto; bottom: calc(100% + 6px); }
 .picker-pop[hidden] { display: none; }
 .picker-bar { display: flex; gap: calc(6px * var(--space)); align-items: center; padding: calc(10px * var(--space)); border-bottom: 1px solid var(--line); }
-.picker-list { max-height: 360px; overflow: auto; }
+.picker-bar, .picker-foot { flex: none; }
+/* A row reached with the keyboard stops below the heading that stays on top. */
+.picker-list { flex: 0 1 auto; min-height: 0; overflow: auto; scroll-padding-top: calc(18px * var(--space) + 20px * var(--text)); }
 .picker-head { position: sticky; top: 0; display: flex; justify-content: space-between; gap: calc(12px * var(--space)); padding: calc(9px * var(--space)) calc(14px * var(--space)); background: var(--bg-2); border-bottom: 1px solid var(--line); font-size: calc(11.5px * var(--text)); letter-spacing: .06em; text-transform: uppercase; color: var(--mute); }
 .picker-head .n { letter-spacing: 0; text-transform: none; }
 .picker-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: calc(12px * var(--space)); align-items: center; text-align: left; padding: calc(9px * var(--space)) calc(14px * var(--space)); background: transparent; border: 0; border-bottom: 1px solid var(--line); cursor: pointer; }
-.picker-row:hover, .picker-row:focus-visible { background: var(--bg-2); outline: none; }
+.picker-row:hover, .picker-row:focus-visible { background: var(--bg-2); }
+.picker-row:focus-visible, .picker-more:focus-visible { outline-offset: -2px; }
 .picker-row.on { box-shadow: inset 2px 0 0 var(--ink); }
 .picker-row .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .picker-row .p { font-family: var(--mono); font-size: calc(11.5px * var(--text)); color: var(--mute); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -391,11 +398,12 @@ details.more[open] summary::before, details.settings-fold[open] summary::before 
 .exec-close { display: none; position: absolute; top: 4px; right: 8px; z-index: 1; width: 28px; height: 28px; padding: 0; font: inherit; font-size: calc(18px * var(--text)); line-height: 1; color: var(--mute); background: none; border: 0; cursor: pointer; }
 .exec-close:hover { color: var(--ink); }
 .exec-chat.ended > .exec-close { display: block; }
-.exec-model { display: inline-flex; align-items: center; gap: calc(6px * var(--space)); }
-.exec-model-pick { width: auto; }
-.exec-model-pick .picker-btn { width: auto; padding: calc(2px * var(--space)) calc(8px * var(--space)); font-size: calc(13.5px * var(--text)); color: var(--ink-2); }
-.exec-model-pick .picker-pop { right: auto; width: 440px; max-height: 60vh; }
-.exec-model > b { margin-right: 0; }
+.run-head > div { min-width: 0; }
+.exec-model { display: inline-flex; align-items: center; gap: calc(6px * var(--space)); min-width: 0; max-width: 100%; }
+.exec-model-pick { width: auto; min-width: 0; }
+.exec-model-pick .picker-btn { width: auto; max-width: 100%; padding: calc(2px * var(--space)) calc(8px * var(--space)); font-size: calc(13.5px * var(--text)); color: var(--ink-2); }
+.exec-model-pick .picker-pop { right: auto; width: 440px; }
+.exec-model > b { flex: none; margin-right: 0; }
 .exec-stop { position: absolute; top: 6px; right: 10px; z-index: 1; padding: calc(3px * var(--space)) calc(10px * var(--space)); font-size: calc(12.5px * var(--text)); }
 .exec-stop[hidden] { display: none; }
 .exec-chat.working:has(> .exec-stop:not([hidden])) > .exec-head { padding-right: calc(96px * var(--space)); }
@@ -478,12 +486,12 @@ dl.kv.tok { font-size: calc(13.5px * var(--text)); margin: calc(2px * var(--spac
 /* ---------- step timeline ---------- */
 .trail-filters { display: flex; gap: calc(8px * var(--space)); align-items: center; }
 .segs { display: flex; border: 1px solid var(--line-2); border-radius: 2px; overflow: hidden; }
-.seg { border: 0; background: transparent; color: var(--ink-3); font: inherit; font-size: calc(11.5px * var(--text)); font-weight: 600; letter-spacing: .04em; padding: calc(4px * var(--space)) calc(10px * var(--space)); cursor: pointer; transition: color .2s var(--ease), background .2s var(--ease); }
-.segs .seg + .seg { border-left: 1px solid var(--line-2); }
-.seg:hover { color: var(--ink); }
-.seg.on { background: var(--invert-bg); color: var(--invert-ink); }
-.seg.solo { border: 1px solid var(--line-2); border-radius: 2px; }
-.seg.solo.on { border-color: var(--invert-bg); }
+button.seg { border: 0; background: transparent; color: var(--ink-3); font: inherit; font-size: calc(11.5px * var(--text)); font-weight: 600; letter-spacing: .04em; padding: calc(4px * var(--space)) calc(10px * var(--space)); cursor: pointer; transition: color .2s var(--ease), background .2s var(--ease); }
+.segs button.seg + .seg { border-left: 1px solid var(--line-2); }
+button.seg:hover { color: var(--ink); }
+button.seg.on { background: var(--invert-bg); color: var(--invert-ink); }
+button.seg.solo { border: 1px solid var(--line-2); border-radius: 2px; }
+button.seg.solo.on { border-color: var(--invert-bg); }
 
 .now-box:empty { display: none; }
 .now { display: flex; align-items: baseline; gap: calc(10px * var(--space)); padding: calc(10px * var(--space)) calc(18px * var(--space)); border-bottom: 1px solid var(--line); background: var(--bg-2); font-size: calc(13.5px * var(--text)); min-width: 0; }

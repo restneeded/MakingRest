@@ -28,6 +28,11 @@ export interface Picker {
 }
 
 const GROUP_SHOWN = 120;
+/** The tallest the list of models gets, the room between the popup and its button, and the
+ *  room it leaves at the edges of the page. */
+const LIST_HEIGHT = 360;
+const GAP = 6;
+const EDGE = 8;
 
 function matches(query: string, ...fields: (string | null | undefined)[]): boolean {
   const hay = fields.filter(Boolean).join(" ").toLowerCase();
@@ -48,21 +53,24 @@ export function modelPicker(opts: PickerOptions): Picker {
   pop.hidden = true;
   const search = h("input", { type: "text", placeholder: "Search every model, or type provider:model", spellcheck: "false" }) as HTMLInputElement;
   const refresh = h("button.btn.btn-quiet", { type: "button", onclick: () => load(true) }, "Refresh");
-  const list = h("div.picker-list");
+  const list = h("div.picker-list", { style: `max-height:${LIST_HEIGHT}px` });
+  const bar = h("div.picker-bar", search, refresh);
   const foot = h("div.picker-foot", "Not listed? Type provider:model, such as openrouter:vendor/name, then press Enter.");
-  pop.append(h("div.picker-bar", search, refresh), list, foot);
+  pop.append(bar, list, foot);
   wrap.append(button, pop);
 
   function pick(spec: string) {
     value = spec;
     opts.onChange(spec);
     close();
+    button.focus();
   }
 
   function drawButton() {
     const text = value
       ? label(describe(value, opts.providers()), opts.providers())
       : opts.emptyLabel?.() ?? "Choose a model";
+    button.title = text;
     clear(button, h("span.picker-text", text), h("span.picker-caret", "\u25BE"));
   }
 
@@ -127,7 +135,39 @@ export function modelPicker(opts: PickerOptions): Picker {
     if (q && !shown && !suggested.length && !typed.includes(":")) {
       rows.push(h("div.picker-note", "Nothing matches that search."));
     }
+    // Drawing the rows again takes the focus out of them. Give it to the row now in its place.
+    const at = [...list.children].indexOf(document.activeElement!);
     clear(list, rows);
+    if (at < 0) return;
+    (list.children[at] as HTMLElement | undefined)?.focus({ preventScroll: true });
+    if (!list.contains(document.activeElement)) search.focus({ preventScroll: true });
+  }
+
+  /** Puts the popup on the side of the button with room for it, inside the page. The side
+   *  goes by the tallest list, so the popup does not jump as the list loads or is searched. */
+  function place() {
+    const at = button.getBoundingClientRect();
+    const above = at.top - GAP - EDGE;
+    const below = innerHeight - at.bottom - GAP - EDGE;
+    const tallest = bar.offsetHeight + LIST_HEIGHT + foot.offsetHeight + 2;
+    const up = below < tallest && above > below;
+    pop.classList.toggle("up", up);
+    pop.style.maxHeight = `${Math.max(0, up ? above : below)}px`;
+
+    pop.style.left = pop.style.right = pop.style.width = "";
+    const page = wrap.closest(".main") ?? document.documentElement;
+    const left = page.getBoundingClientRect().left + EDGE;
+    const right = left + page.clientWidth - 2 * EDGE;
+    const width = Math.min(pop.offsetWidth, right - left);
+    const from = wrap.getBoundingClientRect().left;
+    pop.style.left = `${Math.max(left, Math.min(from, right - width)) - from}px`;
+    pop.style.right = "auto";
+    pop.style.width = `${width}px`;
+  }
+
+  function resized() {
+    button.scrollIntoView({ block: "nearest" });
+    place();
   }
 
   /** Specs to offer for typed text: as is when it names a provider, otherwise each provider that is ready. */
@@ -159,10 +199,12 @@ export function modelPicker(opts: PickerOptions): Picker {
     pop.hidden = false;
     search.value = "";
     draw();
-    search.focus();
+    place();
+    search.focus({ preventScroll: true });
     if (!catalog) load(false);
     setTimeout(() => document.addEventListener("mousedown", away), 0);
     document.addEventListener("keydown", keys);
+    window.addEventListener("resize", resized);
   }
 
   function close() {
@@ -170,6 +212,7 @@ export function modelPicker(opts: PickerOptions): Picker {
     pop.hidden = true;
     document.removeEventListener("mousedown", away);
     document.removeEventListener("keydown", keys);
+    window.removeEventListener("resize", resized);
     drawButton();
     opts.onClose?.();
   }
@@ -181,6 +224,12 @@ export function modelPicker(opts: PickerOptions): Picker {
   function keys(e: KeyboardEvent) {
     if (e.key === "Escape") { close(); button.focus(); }
   }
+
+  wrap.addEventListener("focusout", (e) => {
+    if (!open || !e.relatedTarget || wrap.contains(e.relatedTarget as Node)) return;
+    // Closing may draw the page around the list again, so let the focus arrive first.
+    setTimeout(() => { if (open && !wrap.contains(document.activeElement)) close(); }, 0);
+  });
 
   search.addEventListener("input", draw);
   search.addEventListener("keydown", (e) => {

@@ -374,6 +374,7 @@ export function runView(app: App, id: string): HTMLElement {
           h("div.run-goal-full", s.goal))
       : h("h1", name);
     const nameBox: HTMLElement = h("div.run-name", goalNode, renameButton(() => rename(nameBox)));
+    const focused = document.activeElement as HTMLElement | null;
     clear(headBox, h("header.head.run-head",
       h("div",
         h("div.label", `Run \u00b7 started ${when(s.started_ms)}`),
@@ -388,6 +389,8 @@ export function runView(app: App, id: string): HTMLElement {
           s.remote_target ? h("span", { title: "open_app may start this program on the paired PC; a resume keeps it" }, h("b", "Paired PC game"), s.remote_target) : null,
           s.remote_game_dir ? h("span", { title: "open_app may start programs in this folder on the paired PC; a resume keeps it" }, h("b", "Paired PC folder"), s.remote_game_dir) : null,
           s.detail ? h("span", h("b", "Note"), short(s.detail, 160)) : null))));
+    // The pickers are put back, but being taken out cost them the focus.
+    if (focused && headBox.contains(focused)) focused.focus({ preventScroll: true });
   }
 
   function renderBar(d: RunDetail) {

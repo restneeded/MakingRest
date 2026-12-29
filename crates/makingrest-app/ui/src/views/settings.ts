@@ -161,7 +161,12 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
         const wins = (await api.windows()).windows.filter((w) => w.title && w.title !== "MakingRest");
         const names = [...new Set(wins.map((w) => w.process_name))].filter((n) => !d.apps.includes(n)).sort();
         if (!names.length) { toast("No other apps are open"); return; }
-        clear(pickBox, h("div.win-list", names.map((n) => h("label.win", { onclick: () => { d.apps.push(n); clear(pickBox); renderApps(); } },
+        clear(pickBox, h("div.win-list", names.map((n) => h("button.win", { type: "button", onclick: () => {
+          d.apps.push(n);
+          clear(pickBox);
+          renderApps();
+          [...appsBox.querySelectorAll("button")].at(-1)?.focus();
+        } },
           h("span.t", n), h("span.p", wins.find((w) => w.process_name === n)?.title || "")))));
       } catch (e) { toast(errorText(e), true); }
     } }, "Pick from open apps")));

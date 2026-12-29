@@ -1,6 +1,5 @@
 // Where the run options and the shared popup land on a real page: window sizes, scales, long
-// labels and the keyboard. A test marked `todo` shows a known defect. It fails until the
-// layout is fixed, without failing the suite; the fix takes the mark away.
+// labels and the keyboard.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { findBrowser, openPage, type Page } from "./test-browser.ts";
@@ -70,7 +69,7 @@ function popup(index: number) {
     const main = document.querySelector(".main")!;
     return {
       button: box(button), pop: box(pop), list: box(pop.querySelector(".picker-list")!), foot: box(pop.querySelector(".picker-foot")!),
-      right: Math.round(main.getBoundingClientRect().left + main.clientWidth), height: innerHeight,
+      left: Math.round(main.getBoundingClientRect().left), right: Math.round(main.getBoundingClientRect().left + main.clientWidth), height: innerHeight,
     };
   }, index);
 }
@@ -88,19 +87,22 @@ async function eachSize(view: View, check: (at: string) => Promise<string[]>, ex
 }
 
 for (const view of ["New run", "Settings", "Runs"] as View[]) {
-  test(`${view}: an open model list stays inside the window`, { skip, todo: "C02: .picker-pop only opens down, at a fixed height" }, () =>
+  test(`${view}: an open model list stays inside the window`, { skip }, () =>
     eachSize(view, async (at) => {
       const wrong: string[] = [];
       for (const index of [0, 1]) {
-        const { pop, height } = await popup(index);
+        const { button, pop, list, left, right, height } = await popup(index);
         if (pop.top < 0 || pop.bottom > height) wrong.push(`${at}, picker ${index + 1}: ${pop.top} to ${pop.bottom} of ${height}`);
+        if (pop.left < left || pop.right > right) wrong.push(`${at}, picker ${index + 1}: ${pop.left} to ${pop.right}, page ${left} to ${right}`);
+        if (pop.top < button.bottom && pop.bottom > button.top) wrong.push(`${at}, picker ${index + 1}: covers its button`);
+        if (list.bottom - list.top < 60) wrong.push(`${at}, picker ${index + 1}: the list is ${list.bottom - list.top} tall`);
         await page.press("Escape");
       }
       return wrong;
     }));
 }
 
-test("an open model list still fits after the window shrinks", { skip, todo: "C02: .picker-pop is not placed again on resize" }, async () => {
+test("an open model list still fits after the window shrinks", { skip }, async () => {
   await page.size(1920, 1080, 1);
   await open("New run");
   await popup(0);
@@ -109,14 +111,42 @@ test("an open model list still fits after the window shrinks", { skip, todo: "C0
   assert.ok(bottom <= 640, `the list ends at ${Math.round(bottom)} of 640`);
 });
 
-test("the executor list of a run stays inside the page", { skip, todo: "C02: .exec-model-pick .picker-pop is 440px from the left of its button" }, () =>
+test("a model list opens on the side with room and stays there as it is searched", { skip }, async () => {
+  await page.size(1320, 860, 1);
+  await open("Settings");
+  const sides = await page.run(async () => {
+    const picker = document.querySelector(".picker")!;
+    const button = picker.querySelector<HTMLElement>(".picker-btn")!;
+    const pop = picker.querySelector<HTMLElement>(".picker-pop")!;
+    const search = pop.querySelector("input")!;
+    const page = document.querySelector<HTMLElement>(".page")!;
+    page.style.paddingTop = page.style.paddingBottom = "1000px";
+    const side = () => pop.getBoundingClientRect().top > button.getBoundingClientRect().top ? "down" : "up";
+    const seen: string[] = [];
+    for (const block of ["start", "end"] as const) {
+      button.scrollIntoView({ block });
+      button.click();
+      await new Promise((r) => setTimeout(r, 300));
+      seen.push(side());
+      search.value = "nothing has this name";
+      search.dispatchEvent(new Event("input"));
+      const gap = side() === "up" ? button.getBoundingClientRect().top - pop.getBoundingClientRect().bottom : pop.getBoundingClientRect().top - button.getBoundingClientRect().bottom;
+      seen.push(`${side()} ${Math.round(gap)}`);
+      button.click();
+    }
+    return seen;
+  });
+  assert.deepEqual(sides, ["down", "down 6", "up", "up 6"]);
+});
+
+test("the executor list of a run stays inside the page", { skip }, () =>
   eachSize("Runs", async (at) => {
     const { pop, right } = await popup(1);
     await page.press("Escape");
     return pop.right > right ? [`${at}: ends at ${pop.right} of ${right}`] : [];
   }, "openrouter:short"));
 
-test("the model button of a run is cut to the page", { skip, todo: "C02: .exec-model and its button do not shrink" }, () =>
+test("the model button of a run is cut to the page", { skip }, () =>
   eachSize("Runs", async (at) => {
     const { button, right } = await popup(1);
     await page.press("Escape");
@@ -142,7 +172,7 @@ test("long names do not push the run options off the page", { skip }, () =>
       .map((e) => `${at}: ${e.tagName} ${e.className}`);
   }, at)));
 
-test("an open app offered in Settings shows its name", { skip, todo: "C02: the name lands in the 22px checkbox column of .win" }, async () => {
+test("an open app offered in Settings shows its name", { skip }, async () => {
   await page.size(1320, 860, 1);
   await open("Settings");
   const [shown, needed] = await page.run(async () => {
@@ -157,7 +187,7 @@ test("an open app offered in Settings shows its name", { skip, todo: "C02: the n
   assert.ok(shown >= needed, `${shown}px of ${needed}px`);
 });
 
-test("a row of choices has its border", { skip, todo: "C02: the later .seg rule for step filters takes it away" }, async () => {
+test("a row of choices has its border", { skip }, async () => {
   await page.size(1320, 860, 1);
   await open("New run");
   assert.equal(await page.run(() => getComputedStyle(document.querySelector("div.seg")!).borderTopStyle), "solid");
@@ -168,7 +198,7 @@ const outline = () => page.run(() => {
   return [document.activeElement!.className.split(" ")[0], style.outlineStyle];
 });
 
-test("the keyboard shows where it is in the model picker", { skip, todo: "C02: .picker-btn and .picker-row drop the outline and look hovered" }, async () => {
+test("the keyboard shows where it is in the model picker", { skip }, async () => {
   await page.size(980, 640, 1);
   await open("New run");
   await popup(0);
@@ -193,7 +223,7 @@ test("Escape closes the model list and goes back to its button", { skip }, async
   assert.deepEqual(await state(), { focus: "picker-btn", closed: true });
 });
 
-test("choosing a model goes back to its button", { skip, todo: "C02: pick() closes the list with the focus still in it" }, async () => {
+test("choosing a model goes back to its button", { skip }, async () => {
   await page.size(980, 640, 1);
   await open("New run");
   await popup(0);
@@ -205,11 +235,42 @@ test("choosing a model goes back to its button", { skip, todo: "C02: pick() clos
   assert.deepEqual(await state(), { focus: "picker-btn", closed: true });
 });
 
-test("leaving the model list with Tab closes it", { skip, todo: "C02: only the mouse and Escape close the list" }, async () => {
+test("leaving the model list with Tab closes it", { skip }, async () => {
   await page.size(980, 640, 1);
   await open("New run");
   await popup(0);
   await page.run(() => [...document.querySelectorAll<HTMLElement>(".picker")[0].querySelectorAll<HTMLElement>("button")].at(-1)!.focus());
   await page.press("Tab");
   assert.equal((await state()).closed, true);
+});
+
+test("changing the model of a run leaves the focus on its button", { skip }, async () => {
+  await page.size(980, 640, 1);
+  await open("Runs");
+  await popup(0);
+  const focus = await page.run(async () => {
+    const row = document.querySelector<HTMLElement>(".picker-row:not(.on)")!;
+    row.focus();
+    row.click();
+    for (let i = 0; i < 200 && !document.querySelector(".toast"); i++) await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 100));
+    return document.activeElement === document.querySelector(".picker-btn");
+  });
+  assert.equal(focus, true);
+});
+
+test("the approved apps of a new run show their names beside long titles", { skip }, async () => {
+  await page.size(980, 640, 1);
+  await open("New run");
+  const [shown, needed, inside] = await page.run(async () => {
+    const button = (text: string) => [...document.querySelectorAll("button")].find((b) => b.textContent === text && b.getClientRects().length);
+    button("Allow")!.click();
+    button("Approve more apps for this run")!.click();
+    for (let i = 0; i < 200 && !document.querySelector(".win .t"); i++) await new Promise((r) => setTimeout(r, 25));
+    const name = document.querySelector(".win .t")!;
+    const list = document.querySelector(".win-list")!;
+    return [name.clientWidth, name.scrollWidth, list.scrollWidth <= list.clientWidth];
+  });
+  assert.ok(Number(shown) >= Number(needed), `${shown}px of ${needed}px`);
+  assert.equal(inside, true);
 });
