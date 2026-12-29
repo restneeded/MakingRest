@@ -5,7 +5,6 @@
 //! cargo test -p makingrest-dump --test live_il2cpp -- --ignored --nocapture
 //! ```
 
-use makingrest_dump::il2cpp::plan::ghidra_plan;
 use makingrest_dump::il2cpp::{Kind, Types};
 use makingrest_dump::import_file;
 use std::collections::HashSet;
@@ -49,22 +48,6 @@ fn a_real_dump_is_read_whole_and_its_own_offsets_agree_with_the_guesses() {
     );
     for ty in meta.types.iter().filter(|t| t.parent_inferred).take(8) {
         eprintln!("  uncertain: {} : {:?}", ty.name, ty.parent);
-    }
-
-    let start = Instant::now();
-    let plan = ghidra_plan(&model).unwrap();
-    let lines = |letter: &str| plan.lines().filter(|l| l.starts_with(letter)).count();
-    let (typed, named, shared) = (lines("M\t"), lines("N\t"), lines("X\t"));
-    eprintln!(
-        "{} KB for Ghidra in {:?}: {typed} functions with a signature, {named} with a name, {shared} shared, {} structures, {} variables",
-        plan.len() / 1024,
-        start.elapsed(),
-        lines("S\t"),
-        lines("G\t")
-    );
-    assert!(typed > named, "most methods get their types");
-    if let Some(out) = std::env::var_os("MAKINGREST_IL2CPP_PLAN") {
-        std::fs::write(out, &plan).unwrap();
     }
 
     // A class behind a generic base starts where the base ends, which the dump states.

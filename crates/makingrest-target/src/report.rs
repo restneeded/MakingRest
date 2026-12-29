@@ -6,7 +6,6 @@ use crate::probes::{
     anticheat::probe_anti_cheat,
     arch::probe_arch,
     capture::probe_capture,
-    cheat_engine::probe_cheat_engine,
     process::{find_target, probe_process},
 };
 use makingrest_wbcore::{TypedFailure, WbResult};
@@ -59,8 +58,6 @@ impl<T> ProbeField<T> {
             || failure.code.contains("NotInstalled")
             || failure.code.contains("NotRunning")
             || failure.code.contains("NotFound")
-            || failure.code.contains("CeNotRunning")
-            || failure.code == "CeBridgeUnreachable"
         {
             ProbeState::Unavailable
         } else {
@@ -89,7 +86,6 @@ pub struct EnvironmentReport {
     pub anti_cheat: ProbeField<crate::probes::anticheat::AntiCheatObservation>,
     pub admin: ProbeField<crate::probes::admin::AdminObservation>,
     pub capture: ProbeField<Vec<crate::probes::capture::CaptureDevice>>,
-    pub cheat_engine: ProbeField<crate::probes::cheat_engine::CheatEngineStatus>,
     pub agent: ProbeField<crate::probes::agent::AgentStatus>,
     pub fullscreen_exclusive_likely: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -118,7 +114,6 @@ pub fn probe_environment(pid: Option<u32>, name: Option<&str>) -> EnvironmentRep
     };
     let admin = ProbeField::from_result(probe_admin());
     let capture = ProbeField::from_result(probe_capture());
-    let cheat_engine = ProbeField::from_result(probe_cheat_engine());
     let agent = ProbeField::from_result(
         crate::probes::agent::probe_agent(None).map_err(|e| e.into_typed()),
     );
@@ -130,7 +125,6 @@ pub fn probe_environment(pid: Option<u32>, name: Option<&str>) -> EnvironmentRep
         anti_cheat,
         admin,
         capture,
-        cheat_engine,
         agent,
         fullscreen_exclusive_likely,
         notes,

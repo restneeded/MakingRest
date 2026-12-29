@@ -1161,6 +1161,11 @@ impl DotnetAnalysis {
         }
     }
 
+    /// The folder that holds every analysis cache, not only the dnSpyEx one.
+    pub(crate) fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
     /// The assembly's metadata, or `None` when only dnSpyEx may be able to read it.
     fn metadata(&self, binary: &Path) -> Option<Arc<ClrAssembly>> {
         let file = std::fs::metadata(binary).ok()?;
@@ -1182,10 +1187,6 @@ impl DotnetAnalysis {
 
     pub fn counters(&self) -> AnalysisCounters {
         *self.counters.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn cache_dir(&self) -> &Path {
-        &self.cache_dir
     }
 
     fn count(&self, run: bool) {
@@ -1229,7 +1230,7 @@ impl DotnetAnalysis {
             return Ok(work);
         }
         let dnspy = self.dnspy.as_ref().ok_or_else(|| {
-            "dnSpyEx console was not found in the payload; reinstall MakingRest or use the native Ghidra views".to_string()
+            "dnSpyEx console was not found in the payload; reinstall MakingRest".to_string()
         })?;
         if !dnspy.is_file() {
             return Err(format!(

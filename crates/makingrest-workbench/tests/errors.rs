@@ -30,7 +30,7 @@ impl Env {
         self.path(name).to_string_lossy().into_owned()
     }
 
-    /// Runs the helper with no payload, session, agent, or bridge to find.
+    /// Runs the helper with no payload, session, or agent to find.
     fn run(&self, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_makingrest-wb"))
             .args(args)
@@ -38,10 +38,6 @@ impl Env {
             .env("MAKINGREST_WORKBENCH_DIR", self.path("wb"))
             .env("MAKINGREST_DB", self.path("home").join("binary.db"))
             .env("MAKINGREST_ROOT", self.path("root"))
-            .env(
-                "MAKINGREST_CE_PIPE",
-                format!("makingrest-no-bridge-{}", std::process::id()),
-            )
             .env_remove("MAKINGREST_CLANG")
             .env_remove("MAKINGREST_DMA_ROOT")
             .env("PATH", "")
@@ -141,10 +137,6 @@ fn every_command_family_fails_with_the_envelope() {
             &["mem", "regions", "--pid", "1", "--root", "dma"],
             "DmaUnavailable",
         ),
-        (
-            &["mem", "modules", "--pid", "1", "--root", "ce"],
-            "CeUnavailable",
-        ),
         (&["mem", "write", "--value", "1"], "InvalidArgument"),
         (&["mem", "ptr", "--base", "0x1"], "InvalidArgument"),
         (&["mem", "struct"], "InvalidArgument"),
@@ -181,36 +173,6 @@ fn every_command_family_fails_with_the_envelope() {
         (
             &["static", "xrefs", "--binary", exe, "--to", "z"],
             "InvalidArgument",
-        ),
-        (
-            &[
-                "static",
-                "xrefs",
-                "--binary",
-                exe,
-                "--to",
-                "1",
-                "--ghidra-export",
-                exe,
-            ],
-            "GhidraFailed",
-        ),
-        (
-            &["static", "decompile", "--binary", exe, "--rva", "1"],
-            "PayloadNotInstalled",
-        ),
-        (
-            &[
-                "static",
-                "decompile",
-                "--binary",
-                exe,
-                "--rva",
-                "1",
-                "--ghidra-export",
-                gone,
-            ],
-            "FileReadFailed",
         ),
         (
             &[
@@ -261,12 +223,6 @@ fn every_command_family_fails_with_the_envelope() {
             ],
             "PinsInvalid",
         ),
-        // ce
-        (&["ce", "status"], "CeUnavailable"),
-        (&["ce", "stop"], "CeUnavailable"),
-        (&["ce", "script"], "InvalidArgument"),
-        (&["ce", "script", "--file", gone], "FileReadFailed"),
-        (&["ce", "start"], "PayloadNotInstalled"),
         // session and mode
         (&["session", "show"], "SessionMissing"),
         (&["session", "attach", "--pid", "1"], "SessionMissing"),
@@ -408,7 +364,6 @@ fn probes_that_fail_inside_a_report_are_envelopes_and_the_report_exits_0() {
     for (args, failure) in [
         (&["target", "probe"][..], "/target/failure"),
         (&["target", "probe"], "/arch/failure"),
-        (&["target", "probe"], "/cheat_engine/failure"),
         (&["target", "probe"], "/agent/failure"),
         (&["agent", "status"], "/failure"),
         // The app asks with `--json`.

@@ -35,19 +35,19 @@ fn two_tools_writing_the_same_fact_keep_two_revisions_and_sources() {
         .unwrap();
     assert_eq!(first.revision, 1);
     let mut second = write(&binary, "field", "Player::health", json!({"offset": 24}));
-    second.source = source("ghidra");
+    second.source = source("local");
     second.status = FactStatus::Confirmed;
     let second = db.record_fact(&second).unwrap();
     assert_eq!(second.revision, 2);
     assert_eq!(second.value, json!({"offset": 24}));
     assert_eq!(second.sources.len(), 1);
-    assert_eq!(second.sources[0].tool, "ghidra");
+    assert_eq!(second.sources[0].tool, "local");
 
     let explained = db.explain(first.id).unwrap();
     assert_eq!(explained.revisions.len(), 2);
     assert_eq!(explained.revisions[0].value, json!({"offset": 16}));
     assert_eq!(explained.revisions[0].sources[0].tool, "read");
-    assert_eq!(explained.revisions[1].sources[0].tool, "ghidra");
+    assert_eq!(explained.revisions[1].sources[0].tool, "local");
     assert_eq!(explained.fact.value, json!({"offset": 24}));
 }
 
@@ -170,10 +170,10 @@ fn export_import_is_idempotent_and_merges_only_newer_revisions() {
         ))
         .unwrap();
     let mut second = write(&binary, "field", "Player::health", json!({"offset": 24}));
-    second.source = source("ghidra");
+    second.source = source("local");
     second.status = FactStatus::Confirmed;
     second.confidence = Confidence::High;
-    second.evidence = Some("verified in Ghidra".into());
+    second.evidence = Some("verified in local".into());
     second.carried_from = Some("previous-binary".into());
     let second = source_db.record_fact(&second).unwrap();
     source_db
@@ -199,10 +199,10 @@ fn export_import_is_idempotent_and_merges_only_newer_revisions() {
     let explained = fresh.explain(fact.id).unwrap();
     assert_eq!(explained.revisions.len(), 2);
     assert_eq!(explained.revisions[0].sources[0].tool, "read");
-    assert_eq!(explained.revisions[1].sources[0].tool, "ghidra");
+    assert_eq!(explained.revisions[1].sources[0].tool, "local");
     assert_eq!(
         explained.revisions[1].sources[0].evidence.as_deref(),
-        Some("verified in Ghidra")
+        Some("verified in local")
     );
     assert!(explained.revisions[1].stale);
     assert_eq!(fresh.export_jsonl().unwrap(), text);
@@ -491,7 +491,7 @@ fn mixed_writes() -> Vec<FactWrite> {
     confirmed.confidence = Confidence::High;
     confirmed.evidence = Some("before, after".into());
     confirmed.carried_from = Some(two.clone());
-    confirmed.source = Source::new("ghidra", "11", Provenance::Derived)
+    confirmed.source = Source::new("local", "11", Provenance::Derived)
         .with_command("goal bind")
         .with_run("run-1")
         .with_session("session-1");

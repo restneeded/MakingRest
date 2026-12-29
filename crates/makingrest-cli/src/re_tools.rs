@@ -35,8 +35,8 @@ pub fn profile_inputs(
 }
 
 /// Builds the analysis tool configuration for one run. The persistent cache lives under
-/// `<state_dir>/cache` and `[re]` supplies the optional Ghidra override, caps, timeouts,
-/// and extra log folders.
+/// `<state_dir>/cache` and `[re]` supplies the caps, timeouts, and extra log
+/// folders.
 pub fn re_config(
     config: &Config,
     state_dir: &Path,
@@ -47,15 +47,11 @@ pub fn re_config(
     let section = &config.re;
     let mut cfg = makingrest_tools::re::ReConfig::new(run_dir.join("re"));
     cfg.cache_dir = state_dir.join("cache");
-    cfg.ghidra = section.ghidra.clone();
     if let Some(bytes) = section.max_output_bytes {
         cfg.max_output_bytes = bytes;
     }
     if let Some(secs) = section.call_timeout_secs {
         cfg.call_timeout = Duration::from_secs(secs.max(5));
-    }
-    if let Some(secs) = section.decompile_timeout_secs {
-        cfg.decompile_timeout = Duration::from_secs(secs.max(5));
     }
     if let Some(secs) = section.open_timeout_secs {
         cfg.open_timeout = Duration::from_secs(secs.max(30));
@@ -165,7 +161,7 @@ mod tests {
         assert_eq!(inputs.preferred_mode, Some(Mode::Dma));
         assert!(inputs.menu_template && inputs.visual_goal && inputs.allow_control);
         let profile = resolve(&inputs);
-        assert_eq!(profile.re_tools.len(), 9);
+        assert_eq!(profile.re_tools.len(), 8);
         assert!(
             profile
                 .capabilities
@@ -204,7 +200,7 @@ mod tests {
                 .iter()
                 .filter(|spec| spec.name.starts_with("re_"))
                 .collect();
-            assert_eq!(re.len(), 9, "profile {profile:?}");
+            assert_eq!(re.len(), 8, "profile {profile:?}");
             let inspect = re.iter().find(|spec| spec.name == "re_inspect").unwrap();
             let views = inspect.parameters["properties"]["view"]["enum"]
                 .as_array()
@@ -213,7 +209,6 @@ mod tests {
                 assert!(views.iter().any(|v| v == view), "missing {view}");
             }
             let decompile = re.iter().find(|spec| spec.name == "re_decompile").unwrap();
-            assert!(decompile.description.contains("Ghidra"));
             assert!(decompile.description.contains("dnSpyEx"));
         }
     }
@@ -254,10 +249,9 @@ mod tests {
         }
     }
     #[test]
-    fn re_config_puts_the_cache_under_state_and_keeps_legacy_timeouts() {
+    fn re_config_puts_the_cache_under_state_and_keeps_timeouts() {
         let mut config = Config::default();
-        config.re.ghidra = Some(PathBuf::from("C:/ghidra"));
-        config.re.decompile_timeout_secs = Some(30);
+        config.re.call_timeout_secs = Some(30);
         config.re.max_output_bytes = Some(4096);
         config.re.log_dirs = vec![PathBuf::from("C:/logs")];
         config.re.install_dir = Some(PathBuf::from("C:/old/rea"));
@@ -269,9 +263,8 @@ mod tests {
             "r1",
         );
         assert_eq!(cfg.cache_dir, Path::new("state").join("cache"));
-        assert_eq!(cfg.ghidra.as_deref(), Some(Path::new("C:/ghidra")));
         assert_eq!(cfg.max_output_bytes, 4096);
-        assert_eq!(cfg.decompile_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.call_timeout, Duration::from_secs(30));
         assert_eq!(cfg.log_dirs, vec![PathBuf::from("C:/logs")]);
         assert_eq!(cfg.memory_db.as_deref(), Some(Path::new("state/memory.db")));
         assert_eq!(cfg.run_id.as_deref(), Some("r1"));

@@ -642,24 +642,13 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
     let Ok(words) = makingrest_tools::workbench::split_command(str_arg(args, "command")) else {
         return false;
     };
-    // Opening the driver root starts its kernel service, even for a read.
-    let starts_driver = words.iter().enumerate().any(|(i, word)| {
-        let root = match word.as_str() {
-            "--root" => words.get(i + 1).map(String::as_str),
-            other => other.strip_prefix("--root="),
-        };
-        root.is_some_and(|root| root.trim().eq_ignore_ascii_case("driver"))
-    });
-    if starts_driver {
-        return false;
-    }
     let command: Vec<&str> = words.iter().map(String::as_str).collect();
     matches!(
         command.as_slice(),
         ["target", "probe", ..]
             | ["session", "show", ..]
             | ["db", "brief" | "find" | "explain" | "stats" | "stale", ..]
-            | ["static", "inspect" | "disasm" | "xrefs" | "decompile", ..]
+            | ["static", "inspect" | "disasm" | "xrefs", ..]
             | ["static", "sig", "find", ..]
             | ["dump", "show" | "refs", ..]
             | [

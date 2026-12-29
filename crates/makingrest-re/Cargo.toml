@@ -1,6 +1,6 @@
 [package]
 name = "makingrest-re"
-description = "Direct binary analysis for MakingRest: local probes, bundled Ghidra/dnSpyEx analysis, call-graph tracing, crash dumps, and an evidence cache"
+description = "Direct binary analysis for MakingRest: local native analysis and bundled dnSpyEx .NET analysis"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

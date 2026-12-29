@@ -620,12 +620,12 @@ path = \"mem.db\"",
 
     #[test]
     fn defaults_leave_existing_re_keys_alone() {
-        let raw = "[re]\nenabled = true\nghidra = \"C:/ghidra\"\n";
+        let raw = "[re]\nenabled = true\nmax_output_bytes = 8192\n";
         let text = apply(raw, &Defaults::default()).unwrap();
         let config = Config::parse(&text).unwrap();
-        // The legacy keys stay readable and untouched; no new `enabled` is written.
+        // Existing keys stay readable and untouched; no new `enabled` is written.
         assert_eq!(config.re.enabled, Some(true));
-        assert_eq!(config.re.ghidra.as_deref(), Some(Path::new("C:/ghidra")));
+        assert_eq!(config.re.max_output_bytes, Some(8192));
         // With nothing in it, the section goes away.
         assert!(!apply("", &Defaults::default()).unwrap().contains("[re]"));
         let dir = tempfile::tempdir().unwrap();

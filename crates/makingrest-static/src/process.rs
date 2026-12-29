@@ -108,8 +108,8 @@ impl Pipe {
 
 #[cfg(windows)]
 fn kill_process_tree(child: &mut Child) {
-    // Ghidra is launched through cmd.exe and dnSpy may launch its own helpers. Killing
-    // only the immediate child leaves those processes alive and can keep cache locks held.
+    // Tools such as dnSpy may launch their own helpers. Killing only the immediate child
+    // leaves those processes alive and can keep cache locks held.
     let _ = Command::new("taskkill")
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .stdin(Stdio::null())
@@ -154,17 +154,6 @@ pub fn run_captured(
     cancel: &dyn Fn() -> bool,
     label: &str,
 ) -> Result<Output, ProcessError> {
-    run_captured_with(command, timeout, cancel, label, &|_| {})
-}
-
-/// The same, and shows the process to `started` as soon as it runs.
-pub(crate) fn run_captured_with(
-    command: &mut Command,
-    timeout: Duration,
-    cancel: &dyn Fn() -> bool,
-    label: &str,
-    started: &dyn Fn(&Child),
-) -> Result<Output, ProcessError> {
     if cancel() {
         return Err(cancelled(label));
     }
@@ -183,7 +172,6 @@ pub(crate) fn run_captured_with(
             format!("could not start {label}: {e}"),
         )
     })?;
-    started(&child);
     let stdout = Pipe::read(child.stdout.take().expect("piped stdout"));
     let stderr = Pipe::read(child.stderr.take().expect("piped stderr"));
     let start = Instant::now();

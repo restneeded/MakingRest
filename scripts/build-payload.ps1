@@ -35,8 +35,7 @@ $regExe = Join-Path $env:SystemRoot 'System32\reg.exe'
 if (-not $SkipDownloads -and (Test-Path $Stage)) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage, $Cache | Out-Null
 foreach ($stale in 'tools\rea', 'tools\node', 'lib\lief', 'lib\capstone', 'tools\x64dbg',
-    'data\engine-signatures.toml', 'ghidra_scripts\makingrest\ExportSignatures.java',
-    'bin\restdecomp.exe', 'licenses\upstream\restdecomp-blood-*') {
+    'data\engine-signatures.toml') {
     Remove-Item -Recurse -Force (Join-Path $Stage $stale) -ErrorAction SilentlyContinue
 }
 
@@ -44,7 +43,7 @@ function Step($text) { Write-Host "== $text" }
 
 # 1. Repository content (data, templates, licenses, scripts, sysroot skeleton).
 Step 'Staging repository payload content'
-foreach ($dir in 'data', 'templates', 'licenses', 'ghidra_scripts', 'patches', 'sysroot') {
+foreach ($dir in 'data', 'templates', 'licenses', 'patches', 'sysroot') {
     $from = Join-Path $Root "payload\$dir"
     if (Test-Path $from) {
         $to = Join-Path $Stage $dir
@@ -64,36 +63,6 @@ foreach ($exe in 'makingrest-wb.exe', 'makingrest-agent.exe') {
         throw "missing $from; build makingrest-workbench and makingrest-remote first"
     }
 }
-$builtCheat = Join-Path $Root 'target\payload-build\cheat-engine'
-& (Join-Path $PSScriptRoot 'build-cheat-engine.ps1') -Root $Root -Out $builtCheat -Cache $Cache
-if ($LASTEXITCODE -ne 0) { throw 'build-cheat-engine failed' }
-foreach ($sub in 'cheat-engine', 'cheat-engine-driver') {
-    $from = Join-Path $builtCheat $sub
-    $to = Join-Path $Stage "tools\$sub"
-    if (Test-Path $to) { Remove-Item -Recurse -Force $to }
-    New-Item -ItemType Directory -Force $to | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $from '*') $to
-}
-$cheatStage = Join-Path $Stage 'tools\cheat-engine'
-$drop = @(
-    'Cheat Engine.exe', 'cheatengine-i386.exe', 'cheatengine-i386.exe.sig',
-    'cheatengine-x86_64.exe', 'cheatengine-x86_64.exe.sig',
-    'cheatengine-x86_64-SSE4-AVX2.exe', 'cheatengine-x86_64-SSE4-AVX2.exe.sig',
-    'gtutorial-i386.exe', 'gtutorial-x86_64.exe', 'Tutorial-x86_64.exe',
-    'Tutorial-i386.cepack', 'unins000.exe', 'unins000.dat', 'unins000.msg',
-    'windowsrepair.exe', 'ceregreset.exe', 'Kernelmoduleunloader.exe',
-    'DotNetDataCollector32.exe', 'DotNetDataCollector64.exe', 'CheatEngine.chm',
-    'allochook-i386.dll', 'ced3d10hook.dll', 'ced3d9hook.dll', 'd3dhook.dll',
-    'libipt-32.dll', 'libmikmod32.dll', 'lua53-32.dll', 'luaclient-i386.dll',
-    'vehdebug-i386.dll', 'winhook-i386.dll', 'dbk32.cepack',
-    'tcc32-32.dll', 'tcc32-64.dll', 'tcc64-32.dll', 'tcc64-arm64.dll',
-    'tcc32-arm64.dll', 'tcc32-32-linux.dll', 'tcc32-64-linux.dll',
-    'tcc32-arm-linux.dll', 'tcc32-arm64-linux.dll', 'tcc64-32-linux.dll',
-    'tcc64-64-linux.dll', 'tcc64-arm-linux.dll', 'tcc64-arm64-linux.dll',
-    'vmdisk.img', 'vmdisk.img.sig', 'cheatengine-x86_64.dbg', 'MakingRestDbk.pdb', 'MakingRestDbk.cer'
-)
-foreach ($name in $drop) { Remove-Item -Force (Join-Path $cheatStage $name) -ErrorAction SilentlyContinue }
-Remove-Item -Recurse -Force (Join-Path $cheatStage 'win32') -ErrorAction SilentlyContinue
 
 # 3. Pins as JSON, then download/extract every non-built row with a URL.
 $pinsJson = & $Wb payload pins --pins $pinsPath
@@ -221,42 +190,10 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
             Get-ChildItem $llvmLib -Force | Where-Object { $_.Name -ne 'clang' } | Remove-Item -Recurse -Force
         }
     }
-    if ($id -eq 'jdk') {
-        foreach ($rel in 'lib\src.zip', 'lib\ct.sym') { Remove-Item -Force (Join-Path $target $rel) -ErrorAction SilentlyContinue }
-    }
     if ($id -eq 'dnspyex') {
         $langs = 'cs', 'de', 'es', 'es-ES', 'fa', 'fr', 'hu', 'it', 'pt-BR', 'pt-PT', 'ru', 'tr', 'uk', 'vi', 'zh-CN'
         foreach ($lang in $langs) { Remove-Item -Recurse -Force (Join-Path $target "bin\$lang") -ErrorAction SilentlyContinue }
         Remove-Item -Force (Join-Path $target 'dnSpy.exe') -ErrorAction SilentlyContinue
-    }
-}
-
-# Ghidra only runs headless here, for decompilation, xrefs and the function IDs below. Drop its
-# documentation, optional extensions, Go type data, debugger, server, Python bridge, and the
-# program comparison features. The modules left do not use these. A reused stage has them trimmed too.
-$ghidra = Join-Path $Stage $pins.entries.ghidra.path
-foreach ($rel in 'docs', 'server', 'Ghidra\Debug', 'Ghidra\Features\Base\data\typeinfo\golang',
-    'Ghidra\Features\BSim', 'Ghidra\Features\BSimFeatureVisualizer', 'Ghidra\Features\GhidraServer',
-    'Ghidra\Features\PyGhidra', 'Ghidra\Features\VersionTracking', 'Ghidra\Features\VersionTrackingBSim') {
-    $unused = Join-Path $ghidra $rel
-    if (Test-Path $unused) { Remove-Item -Recurse -Force $unused }
-}
-Get-ChildItem (Join-Path $ghidra 'Extensions\Ghidra') -Filter '*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
-
-# Ghidra's function ID databases name the runtime inside a program. They end with Visual Studio
-# 2019 and have none for MinGW, so more are made, unless they are cached. Then only the release
-# libraries are kept in all of them.
-$functionIds = Join-Path $ghidra 'Ghidra\Features\FunctionID\data'
-if (Test-Path $functionIds) {
-    if (-not $SkipDownloads) {
-        Step 'Adding the function ID databases'
-        & (Join-Path $PSScriptRoot 'build-function-ids.ps1') -Root $Root -Cache $Cache -Ghidra $ghidra -Jdk (Join-Path $Stage $pins.entries.jdk.path) -Install
-    }
-    $minGw = @(& (Join-Path $PSScriptRoot 'function-id-libraries.ps1') | ForEach-Object { "$($_.name)_$($_.arch)" })
-    foreach ($name in @('vs2019_x64', 'vs2019_x86', 'vs2022_x64', 'vs2022_x86') + $minGw) {
-        if (-not (Test-Path (Join-Path $functionIds "$name.fidbf"))) {
-            throw "$functionIds has no $name.fidbf; stage the payload without -SkipDownloads"
-        }
     }
 }
 
@@ -302,11 +239,6 @@ foreach ($prop in $pins.entries.PSObject.Properties) {
         }
     }
 }
-$cheatLicense = Join-Path $Stage 'tools\cheat-engine\license.txt'
-if (Test-Path $cheatLicense) {
-    New-Item -ItemType Directory -Force (Join-Path $licenseStage 'cheat-engine') | Out-Null
-    Copy-Item -Force $cheatLicense (Join-Path $licenseStage 'cheat-engine\license.txt')
-}
 
 # 5. Sysroot headers and import libs from the installed Windows SDK + MSVC tools.
 Step 'Staging the Windows x64 sysroot'
@@ -320,8 +252,6 @@ if ($env:MAKINGREST_SIGN_COMMAND) {
     Step 'Signing payload executables'
     $candidates = @()
     $candidates += Get-ChildItem (Join-Path $Stage 'bin') -Filter '*.exe' -ErrorAction SilentlyContinue
-    $cheat = Join-Path $Stage 'tools\cheat-engine\makingrest-ce.exe'
-    if (Test-Path $cheat) { $candidates += Get-Item $cheat }
     foreach ($file in $candidates) {
         $cmd = $env:MAKINGREST_SIGN_COMMAND.Replace('%1', '"' + $file.FullName + '"')
         & (Join-Path $env:SystemRoot 'System32\cmd.exe') /c $cmd

@@ -1,7 +1,6 @@
 //! Memory access roots and the shared trait above them.
 
 pub mod bridge;
-pub mod ce;
 pub mod process;
 
 use bridge::{BridgeConfig, BridgeRoot};
@@ -23,7 +22,7 @@ pub type ValueRead = (DecodedValue, Vec<u8>, Option<Region>, Option<ModuleInfo>)
 /// Where a root's bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootInfo {
-    /// `process`, `ce`, `driver`, or `dma`.
+    /// `process` or `dma`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -69,7 +68,7 @@ pub struct ModuleInfo {
     pub path: String,
 }
 
-/// A read root. `ProcessRoot`, `CeRoot`, `DriverRoot`, and `MemProcFsRoot` implement it.
+/// A read root. `ProcessRoot` and `MemProcFsRoot` implement it.
 pub trait MemoryAccess: Send {
     fn info(&self) -> RootInfo;
     fn regions(&self) -> WbResult<Vec<Region>>;
@@ -274,15 +273,8 @@ pub fn write_at(root: &dyn MemoryAccess, addr: u64, ty: ValueType, text: &str) -
     Ok(bytes.len())
 }
 
-/// Opens the default root: the stealth CE bridge when it answers, otherwise a process
-/// handle. Selecting `external` never needs a driver for a basic read.
+/// Opens the default root: a process handle.
 pub fn open_auto(pid: u32) -> WbResult<Box<dyn MemoryAccess>> {
-    let client = ce::CeClient::from_env();
-    if client.ping().is_ok()
-        && let Ok(root) = ce::CeRoot::attach(pid, client)
-    {
-        return Ok(Box::new(root));
-    }
     open_local(ProviderId::Process, pid, None).0
 }
 

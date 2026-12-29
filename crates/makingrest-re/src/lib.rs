@@ -1,10 +1,9 @@
 //! Direct binary analysis tools for MakingRest.
 //!
-//! Nine model-facing tools cover probing, local PE views, search, decompilation with
-//! bundled Ghidra or dnSpyEx, call-graph/path/feature tracing, evidence persistence, and
-//! crash diagnosis. Analysis runs on bundled tools only: no Node.js and no external
-//! agent runtime. Large results spill to the run's scratch folder behind `rs_...`
-//! handles.
+//! The model-facing tools cover probing, local PE views, search, native decompilation with
+//! Zword, .NET decompilation with dnSpyEx, evidence persistence, and crash diagnosis. Analysis
+//! runs in process or on bundled tools only: no Node.js and no external agent runtime.
+//! Large results spill to the run's scratch folder behind `rs_...` handles.
 
 pub mod analysis;
 pub mod backends;
@@ -12,15 +11,12 @@ pub mod crash;
 pub mod crashlogs;
 pub mod dotnet;
 mod managed;
-mod native;
 pub mod probe;
 mod router;
 pub mod spill;
+mod zword;
 
-pub use analysis::{
-    Analysis, DecompileRequest, DirectAnalysis, GhidraAnalysis, LocalAnalysis, TraceRequest,
-    dotnet_target,
-};
+pub use analysis::{Analysis, DecompileRequest, DirectAnalysis, LocalAnalysis, dotnet_target};
 pub use backends::AnalysisTools;
 pub use dotnet::{DotnetAnalysis, DotnetIndex};
 pub use router::{ReOutput, ReSpec, ReStats, ReToolkit, TOOL_NAMES, specs, specs_for};
@@ -40,18 +36,15 @@ pub struct AnalysisCounters {
 pub struct ReConfig {
     /// Where large results are written. One folder per run.
     pub scratch_dir: PathBuf,
-    /// Persistent analysis caches (`ghidra-v2/`, `dotnet-v1/`), normally
+    /// Persistent analysis caches (`dotnet-v1/` and `zword-v0.2.6/`), normally
     /// `<state_dir>/cache`.
     pub cache_dir: PathBuf,
-    /// A `[re] ghidra` install folder overriding the bundled Ghidra.
-    pub ghidra: Option<PathBuf>,
     /// Most bytes of one result sent to the model.
     pub max_output_bytes: usize,
     /// Longest one non-decompile call (xrefs, index, IL) may take.
     pub call_timeout: Duration,
-    /// Longest decompiling one function may take.
-    pub decompile_timeout: Duration,
-    /// Longest importing/analyzing one binary or building a dnSpy project may take.
+    /// Longest one Zword call, which may first analyze the binary, or building a dnSpy
+    /// project may take.
     pub open_timeout: Duration,
     /// The run, recorded with each piece of evidence.
     pub run_id: Option<String>,
@@ -67,10 +60,8 @@ impl ReConfig {
         Self {
             scratch_dir: scratch_dir.into(),
             cache_dir: makingrest_wbcore::state_dir().join("cache"),
-            ghidra: None,
             max_output_bytes: spill::DEFAULT_CAP_BYTES,
             call_timeout: Duration::from_secs(600),
-            decompile_timeout: Duration::from_secs(1800),
             open_timeout: Duration::from_secs(1200),
             run_id: None,
             memory_db: None,

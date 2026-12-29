@@ -1,6 +1,7 @@
 //! What the repository says the release ships. `scripts/test-packaging.ps1` checks the staged
 //! files and the built installers.
 
+use makingrest_payload::manifest::EntrySource;
 use makingrest_payload::pins::Pins;
 use std::path::{Path, PathBuf};
 
@@ -10,57 +11,21 @@ fn repo(path: &str) -> PathBuf {
         .join(path)
 }
 
-fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            files_under(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
 #[test]
-fn ghidra_and_its_jdk_ship() {
+fn dnspyex_ships() {
     let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
-    let ghidra = &pins.entries["ghidra"];
-    assert_eq!(ghidra.entry, "tools/ghidra/support/analyzeHeadless.bat");
-    assert_eq!(ghidra.runtime, ["jdk"]);
-    assert_eq!(pins.entries["jdk"].entry, "tools/jdk/bin/java.exe");
-    for script in [
-        "ExportFunction.java",
-        "ExportFunctions.java",
-        "ExportXrefs.java",
-    ] {
-        let path = repo("payload/ghidra_scripts/makingrest").join(script);
-        assert!(path.is_file(), "{}", path.display());
-    }
+    let dnspyex = &pins.entries["dnspyex"];
+    assert_eq!(dnspyex.entry, "tools/dnspyex/dnSpy.Console.exe");
+    assert_eq!(dnspyex.source, Some(EntrySource::Bundle));
 }
 
-/// RestDecomp is unfinished. It is built and tested apart from what ships.
 #[test]
-fn nothing_of_restdecomp_ships() {
-    let names_it = |text: &str| text.to_ascii_lowercase().contains("restdecomp");
-
-    let mut files = Vec::new();
-    files_under(&repo("payload"), &mut files);
-    assert!(!files.is_empty());
-    for file in files {
-        let name = file.file_name().unwrap().to_string_lossy();
-        assert!(!names_it(&name), "{} is staged", file.display());
-    }
-
-    for path in [
-        "payload/pins.toml",
-        "NOTICE",
-        "crates/makingrest-app/tauri.installer.conf.json",
-    ] {
-        let text = std::fs::read_to_string(repo(path)).unwrap();
-        assert!(!names_it(&text), "{path} names RestDecomp");
-    }
-
-    // The staging script may only remove what an older build left behind.
-    let staging = std::fs::read_to_string(repo("scripts/build-payload.ps1")).unwrap();
-    assert!(!staging.contains("build-restdecomp"));
+fn zword_ships() {
+    let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
+    let zword = &pins.entries["zword"];
+    assert_eq!(zword.path, "tools/zword");
+    assert_eq!(zword.entry, "tools/zword/zword-mcp.exe");
+    assert_eq!(zword.source, Some(EntrySource::Bundle));
+    // The archive holds one versioned folder, which is not part of the entry path.
+    assert_eq!(zword.strip, Some(1));
 }

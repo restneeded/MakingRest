@@ -39,6 +39,4 @@ pub use provider::{
 pub use session::{BinaryInfo, ProcessInfo, SESSION_SCHEMA, TargetProvider, WorkbenchSession};
 pub use source::{Provenance, Source};
 pub use taxonomy::{AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus};
-pub use workbench::{
-    CeLifecycle, WorkbenchSettings, binary_db_path, session_path, state_dir, workbench_dir,
-};
+pub use workbench::{WorkbenchSettings, binary_db_path, session_path, state_dir, workbench_dir};

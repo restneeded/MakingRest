@@ -49,59 +49,15 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
-      # Without Ghidra, Visual Studio or a network: which databases get built and reused, what a
-      # failed one does to the others, and how the live tests get the installer.
+      # Without Visual Studio or a network: how the live tests get the installer.
       - name: Test the build scripts
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/test-build-scripts.ps1
 
-  # Making these takes most of an hour in total, so each group has its own job and cache. The key
-  # is the content they are made of. It is saved at once, whatever happens to the installer.
-  function-ids:
-    name: function IDs (${{ matrix.group }})
-    # Like the installer: the vs2022 databases are made of the Visual Studio its sysroot is from.
-    runs-on: windows-2022
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [vs2022, mingw6, mingw12, mingw14, mingw16]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Find the cache key
-        id: plan
-        shell: pwsh
-        run: |
-          $databases = @(./scripts/build-function-ids.ps1 -Names ${{ matrix.group }} -Plan)
-          $key = @($databases | ForEach-Object { "$($_.Id)-$($_.Key)" }) -join '-'
-          "key=function-ids-$key" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - uses: actions/cache/restore@v4
-        id: cache
-        with:
-          path: target/payload-cache/${{ matrix.group }}_*.fidbf
-          key: ${{ steps.plan.outputs.key }}
-      - name: Make the databases
-        if: steps.cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: ./scripts/build-function-ids.ps1 -Names ${{ matrix.group }}
-      - uses: actions/cache/save@v4
-        if: steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: target/payload-cache/${{ matrix.group }}_*.fidbf
-          key: ${{ steps.plan.outputs.key }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: function-ids-${{ matrix.group }}
-          path: target/payload-cache/${{ matrix.group }}_*.fidbf
-          if-no-files-found: error
-          retention-days: 1
-
   installer:
     name: windows installer
-    needs: function-ids
-    # Pinned: the payload needs Visual Studio 2022 and the WDK kernel headers, and the
-    # windows-latest image has neither.
+    # Pinned: the payload needs Visual Studio 2022, and the windows-latest image does not have it.
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
@@ -112,44 +68,12 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: crates/makingrest-app/ui/package-lock.json
-      # Only the downloads that ship or build what ships. The rest has caches of its own.
       - name: Restore the bundled payload downloads
         id: downloads
         uses: actions/cache/restore@v4
         with:
-          path: &downloads |
-            target/payload-cache/*
-            !target/payload-cache/*.fidbf
-            !target/payload-cache/rust-mingw-*
-            !target/payload-cache/*.7z
-            !target/payload-cache/git-sdk-*
-          key: payload-downloads-lazarus2.2.6-${{ hashFiles('payload/pins.toml', 'scripts/build-cheat-engine.ps1') }}
-      # A database with another key than the build expects is made again there.
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: function-ids-*
-          path: target/payload-cache
-          merge-multiple: true
-      - name: Install the pinned Lazarus toolchain
-        shell: pwsh
-        run: |
-          $url = 'https://download.lazarus-ide.org/Lazarus%20Windows%2064%20bits/Lazarus%202.2.6/lazarus-2.2.6-fpc-3.2.2-win64.exe'
-          $archive = 'target/payload-cache/lazarus-2.2.6-fpc-3.2.2-win64.exe'
-          $expected = '97461dfe6e282b172f33b80b00d771f2780b2d76bd346beccc43bc98e1a80a8d'
-          $size = 203577750
-          New-Item -ItemType Directory -Force target/payload-cache | Out-Null
-          $valid = (Test-Path $archive) -and (Get-Item $archive).Length -eq $size -and (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -eq $expected
-          if (-not $valid) {
-            Remove-Item $archive -Force -ErrorAction SilentlyContinue
-            Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
-          }
-          if ((Get-Item $archive).Length -ne $size -or (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $expected) {
-            throw 'Lazarus installer size or SHA-256 mismatch'
-          }
-          $process = Start-Process $archive -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DIR=C:\lazarus' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Lazarus installer exited $($process.ExitCode)" }
-          if (-not (Test-Path C:\lazarus\lazbuild.exe)) { throw 'lazbuild.exe is missing after Lazarus setup' }
-          'C:\lazarus' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          path: &downloads target/payload-cache/*
+          key: payload-downloads-${{ hashFiles('payload/pins.toml') }}
       - name: Build the installer
         shell: pwsh
         run: |
@@ -234,55 +158,7 @@ jobs:
           }
 
   live-analysis:
-    name: live Ghidra and dnSpy tests
-    needs: installer
-    runs-on: windows-2022
-    # The Ghidra tests queue for memory: 16 minutes on an idle desktop with 24 threads, more here.
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
-        with:
-          name: makingrest-windows-installer
-          path: target/installer-output
-      - name: Unpack the installer
-        shell: pwsh
-        run: ./scripts/expand-installer.ps1 -Out target/installed
-      # The tests link programs with the libraries the MinGW databases are made of.
-      - uses: actions/cache/restore@v4
-        id: libraries
-        with:
-          path: target/payload-cache
-          key: function-id-libraries-${{ hashFiles('scripts/function-id-libraries.ps1') }}
-      - name: Get the MinGW libraries
-        shell: pwsh
-        run: ./scripts/build-function-ids.ps1 -LibrariesOnly
-      - uses: actions/cache/save@v4
-        if: steps.libraries.outputs.cache-hit != 'true'
-        with:
-          path: target/payload-cache
-          key: function-id-libraries-${{ hashFiles('scripts/function-id-libraries.ps1') }}
-      - name: Test live Ghidra and dnSpy from the shipped payload
-        shell: pwsh
-        run: |
-          $required = @(
-            'target/installed/payload/tools/ghidra/support/analyzeHeadless.bat',
-            'target/installed/payload/tools/jdk/bin/java.exe',
-            'target/installed/payload/tools/dnspyex/dnSpy.Console.exe'
-          )
-          foreach ($path in $required) {
-            if (-not (Test-Path $path)) { throw "required staged analysis tool missing: $path" }
-          }
-          $env:MAKINGREST_ROOT = (Resolve-Path target/installed).Path
-          cargo test -p makingrest-re --locked --no-fail-fast --test live_ghidra --test live_il2cpp --test managed -- --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { throw "live Ghidra/dnSpy tests failed with $LASTEXITCODE" }
-
-  # RestDecomp does not ship, so no installer waits for it. This tests it against Capstone and the
-  # Rust PE parser, and through the re_* engine without Ghidra. The installer has the LLVM that it
-  # is built with.
-  restdecomp:
-    name: RestDecomp
+    name: live analysis tests
     needs: installer
     runs-on: windows-2022
     timeout-minutes: 60
@@ -295,32 +171,14 @@ jobs:
           path: target/installer-output
       - name: Unpack the installer
         shell: pwsh
-        run: |
-          ./scripts/expand-installer.ps1 -Out target/installed
-          "MAKINGREST_ROOT=$((Resolve-Path target/installed).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - uses: actions/cache/restore@v4
-        id: restdecomp
-        with:
-          path: target/restdecomp
-          key: restdecomp-${{ hashFiles('native/restdecomp/**', '!native/restdecomp/**/*.md', 'scripts/build-restdecomp.ps1', 'payload/pins.toml') }}
-      # Its own tests are part of the build, so a cached one has passed them.
-      - name: Build RestDecomp
-        if: steps.restdecomp.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: ./scripts/build-restdecomp.ps1 -Test
-      - uses: actions/cache/save@v4
-        if: steps.restdecomp.outputs.cache-hit != 'true'
-        with:
-          path: target/restdecomp
-          key: ${{ steps.restdecomp.outputs.cache-primary-key }}
-      - name: Test RestDecomp
+        run: ./scripts/expand-installer.ps1 -Out target/installed
+      - name: Test live analysis from the shipped payload
         shell: pwsh
         run: |
-          $env:MAKINGREST_RESTDECOMP = (Resolve-Path target/restdecomp/restdecomp.exe).Path
-          foreach ($name in 'ntdll.dll', 'ucrtbase.dll', 'shell32.dll') {
-            $env:MAKINGREST_RESTDECOMP_BINARY = Join-Path $env:SystemRoot "System32\$name"
-            cargo test -p makingrest-static --locked --test live_restdecomp -- --ignored --nocapture
-            if ($LASTEXITCODE -ne 0) { throw "RestDecomp disagrees on $name" }
-          }
-          cargo test -p makingrest-re --locked --test live_restdecomp -- --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { throw "live RestDecomp tests failed with $LASTEXITCODE" }
+          $dnspy = 'target/installed/payload/tools/dnspyex/dnSpy.Console.exe'
+          $zword = 'target/installed/payload/tools/zword/zword-mcp.exe'
+          if (-not (Test-Path $dnspy)) { throw "required staged analysis tool missing: $dnspy" }
+          if (-not (Test-Path $zword)) { throw "required staged analysis tool missing: $zword" }
+          $env:MAKINGREST_ROOT = (Resolve-Path target/installed).Path
+          cargo test -p makingrest-re --locked --test managed --test live_zword --no-fail-fast -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "live analysis tests failed with $LASTEXITCODE" }

@@ -67,7 +67,7 @@ impl TypedFailure {
         Self::new(
             "AccessDenied",
             format!("access to process {pid} was denied"),
-            "run the harness elevated, or choose a read root the anti-cheat allows (CE or driver)",
+            "run the harness elevated, or read through the DMA root",
         )
     }
 

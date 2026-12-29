@@ -373,7 +373,7 @@ fn failure_kind(content: &str) -> &'static str {
         ("skipped", "skipped"),
         ("not handed out", "not_handed_out"),
     ];
-    const PARTS: [(&str, &str); 12] = [
+    const PARTS: [(&str, &str); 11] = [
         ("exited with code", "exit_code"),
         (
             "is outside the working directory",
@@ -384,7 +384,6 @@ fn failure_kind(content: &str) -> &'static str {
         ("No such file", "not_found"),
         ("could not read", "could_not_read"),
         ("was not found in", "text_not_found"),
-        ("Ghidra has no function", "no_function_at_address"),
         ("no function or export", "no_such_function"),
         (
             "is not available for this profile",
@@ -1018,8 +1017,8 @@ mod tests {
                 "not_handed_out",
             ),
             (
-                "re_trace",
-                "re_trace secretplan needs `start`",
+                "re_crash_correlate",
+                "re_crash_correlate secretplan needs `rva`",
                 "missing_argument",
             ),
             ("re_probe", "secretplan went wrong", "other"),

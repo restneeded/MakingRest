@@ -713,7 +713,6 @@ fn reverse_engineering_errors_are_envelopes() {
                 "UnsupportedTarget",
                 false,
             ),
-            ("re_trace", text("mode", "x"), INVALID, false),
             ("re_evidence", json!({}), INVALID, false),
             ("re_evidence", json!({"handle": "rs_x"}), "NotFound", false),
             (
@@ -785,7 +784,7 @@ fn the_analysis_engine_reports_a_stopped_run_as_cancelled() {
 #[cfg(feature = "re")]
 #[test]
 fn stopping_the_run_cancels_an_inspection_under_way() {
-    use crate::re::{Analysis, DecompileRequest, ReConfig, ReToolkit, TraceRequest};
+    use crate::re::{Analysis, DecompileRequest, ReConfig, ReToolkit};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -829,10 +828,6 @@ fn stopping_the_run_cancels_an_inspection_under_way() {
             _req: &DecompileRequest,
             _cancel: &dyn Fn() -> bool,
         ) -> Result<Value, String> {
-            unreachable!()
-        }
-
-        fn trace(&self, _req: &TraceRequest, _cancel: &dyn Fn() -> bool) -> Result<Value, String> {
             unreachable!()
         }
     }

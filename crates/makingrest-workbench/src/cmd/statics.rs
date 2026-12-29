@@ -1,4 +1,4 @@
-//! `makingrest-wb static inspect|disasm|xrefs|decompile|sig make|sig find`
+//! `makingrest-wb static inspect|disasm|xrefs|sig make|sig find`
 
 use crate::common;
 use crate::envelope::ErrorEnvelope;
@@ -8,8 +8,8 @@ use makingrest_access::roots::MemoryAccess;
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_static::signature::{find_all, make_signature, signature_to_hex};
 use makingrest_static::{
-    PeFile, Signature, call_xrefs, disasm, inspect, make_signature_from_file, parse_export,
-    parse_pattern, rip_relative_xrefs,
+    PeFile, Signature, call_xrefs, disasm, inspect, make_signature_from_file, parse_pattern,
+    rip_relative_xrefs,
 };
 use makingrest_wbcore::ids::parse_u64_any;
 use makingrest_wbcore::source::Provenance;
@@ -21,7 +21,6 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 #[derive(Subcommand)]
 pub enum StaticCmd {
@@ -51,21 +50,6 @@ pub enum StaticCmd {
         module: Option<String>,
         #[arg(long)]
         to: String,
-        #[arg(long)]
-        ghidra_export: Option<PathBuf>,
-    },
-    /// Decompile a function with bundled Ghidra headless (cached by binary hash).
-    Decompile {
-        #[arg(long)]
-        binary: PathBuf,
-        #[arg(long)]
-        module: Option<String>,
-        #[arg(long)]
-        rva: String,
-        #[arg(long)]
-        ghidra_export: Option<PathBuf>,
-        #[arg(long)]
-        timeout: Option<String>,
     },
     /// Make and find AOB signatures.
     Sig {
@@ -150,26 +134,8 @@ pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
             len,
         } => disasm_cmd(&binary, module.as_deref(), &rva, len)
             .map_err(|e| name_replacement(e, DISASM_REPLACEMENT)),
-        StaticCmd::Xrefs {
-            binary,
-            module,
-            to,
-            ghidra_export,
-        } => xrefs_cmd(&binary, module.as_deref(), &to, ghidra_export.as_deref())
+        StaticCmd::Xrefs { binary, module, to } => xrefs_cmd(&binary, module.as_deref(), &to)
             .map_err(|e| name_replacement(e, XREFS_REPLACEMENT)),
-        StaticCmd::Decompile {
-            binary,
-            module,
-            rva,
-            ghidra_export,
-            timeout,
-        } => decompile_cmd(
-            &binary,
-            module.as_deref(),
-            &rva,
-            ghidra_export.as_deref(),
-            timeout.as_deref(),
-        ),
         StaticCmd::Sig { action } => {
             sig_cmd(action).map_err(|e| name_replacement(e, SIGNATURE_REPLACEMENT))
         }
@@ -263,51 +229,28 @@ fn xrefs_cmd(
     binary: &std::path::Path,
     module: Option<&str>,
     to: &str,
-    ghidra_export: Option<&std::path::Path>,
 ) -> Result<ExitCode, TypedFailure> {
     let target_rva = parse_rva_or_ref(to)?;
     let mut xrefs: Vec<Value> = Vec::new();
-    if let Some(export) = ghidra_export {
-        let text = std::fs::read_to_string(export).map_err(|e| {
-            TypedFailure::new(
-                "FileReadFailed",
-                format!("could not read {}: {e}", export.display()),
-                "pass a Ghidra export written by the bundled script",
-            )
-        })?;
-        let refs = makingrest_static::xref::xrefs_from_ghidra_json(
-            &text,
-            target_rva,
-            module.unwrap_or(""),
-        )?;
-        for x in refs {
-            xrefs.push(json!({
-                "from_rva": x.from_rva,
-                "kind": x.kind,
-                "from": module.map(|m| format!("{m}+0x{:x}", x.from_rva)).unwrap_or_else(|| format!("0x{:x}", x.from_rva)),
-            }));
-        }
-    } else {
-        let bytes = std::fs::read(binary).map_err(|e| {
-            TypedFailure::new(
-                "FileReadFailed",
-                format!("could not read {}: {e}", binary.display()),
-                "check the binary path",
-            )
-        })?;
-        let pe = makingrest_static::PeFile::parse(bytes)?;
-        let mut all = call_xrefs(&pe, target_rva);
-        all.extend(rip_relative_xrefs(&pe, target_rva));
-        all.sort_by_key(|x| x.from_rva);
-        all.dedup_by_key(|x| x.from_rva);
-        for x in all {
-            xrefs.push(json!({
-                "from_rva": x.from_rva,
-                "kind": x.kind,
-                "from": module.map(|m| format!("{m}+0x{:x}", x.from_rva)).unwrap_or_else(|| format!("0x{:x}", x.from_rva)),
-                "source": x.source,
-            }));
-        }
+    let bytes = std::fs::read(binary).map_err(|e| {
+        TypedFailure::new(
+            "FileReadFailed",
+            format!("could not read {}: {e}", binary.display()),
+            "check the binary path",
+        )
+    })?;
+    let pe = makingrest_static::PeFile::parse(bytes)?;
+    let mut all = call_xrefs(&pe, target_rva);
+    all.extend(rip_relative_xrefs(&pe, target_rva));
+    all.sort_by_key(|x| x.from_rva);
+    all.dedup_by_key(|x| x.from_rva);
+    for x in all {
+        xrefs.push(json!({
+            "from_rva": x.from_rva,
+            "kind": x.kind,
+            "from": module.map(|m| format!("{m}+0x{:x}", x.from_rva)).unwrap_or_else(|| format!("0x{:x}", x.from_rva)),
+            "source": x.source,
+        }));
     }
     common::print_json(&json!({
         "ok": !xrefs.is_empty(),
@@ -317,52 +260,7 @@ fn xrefs_cmd(
         "from": module.map(|m| format!("{m}+0x{target_rva:x}")).unwrap_or_else(|| format!("0x{target_rva:x}")),
         "count": xrefs.len(),
         "xrefs": xrefs,
-        "hint": xrefs.is_empty().then(|| format!("no direct references found; the value may be written via a computed pointer (use trace-writer) or the binary is stripped; {}", drop_for(XREFS_REPLACEMENT))),
-    }))?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn decompile_cmd(
-    binary: &std::path::Path,
-    module: Option<&str>,
-    rva_text: &str,
-    ghidra_export: Option<&std::path::Path>,
-    timeout: Option<&str>,
-) -> Result<ExitCode, TypedFailure> {
-    let rva = parse_num(rva_text)?;
-    let function = if let Some(export) = ghidra_export {
-        let text = std::fs::read_to_string(export).map_err(|e| {
-            TypedFailure::new(
-                "FileReadFailed",
-                format!("could not read {}: {e}", export.display()),
-                "check the export path",
-            )
-        })?;
-        parse_export(&text, rva)?
-    } else {
-        let payload = common::payload()?;
-        let ghidra = payload.resolve("ghidra").map_err(common::payload_error)?;
-        let payload_dir = payload.payload_dir();
-        let java_home = payload_dir.join("tools").join("jdk");
-        let script_dir = payload_dir.join("ghidra_scripts").join("makingrest");
-        let tool = makingrest_static::GhidraTool {
-            headless: ghidra.path.clone(),
-            java_home: java_home.is_dir().then_some(java_home),
-            script_dir,
-        };
-        let timeout = match timeout {
-            Some(t) => common::parse_duration(t)
-                .map_err(|e| TypedFailure::invalid_argument(e, "use a duration like 5m"))?,
-            None => Duration::from_secs(600),
-        };
-        let cache_dir = makingrest_wbcore::state_dir().join("cache");
-        makingrest_static::run_decompile(&tool, binary, &cache_dir, rva, timeout)?
-    };
-    common::print_json(&json!({
-        "ok": true,
-        "module": module,
-        "rva": format!("0x{rva:x}"),
-        "function": function,
+        "hint": xrefs.is_empty().then(|| format!("no direct references found; the value may be written via a computed pointer or the binary is stripped; {}", drop_for(XREFS_REPLACEMENT))),
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -942,7 +840,6 @@ mod tests {
             binary: missing.clone(),
             module: None,
             to: "0x1000".into(),
-            ghidra_export: None,
         });
         let signature = failure(StaticCmd::Sig {
             action: SigCmd::Make {

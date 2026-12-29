@@ -23,14 +23,14 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = dir.path().join("MakingRest");
     let payload_dir = root.join("payload");
     std::fs::create_dir_all(payload_dir.join("bin")).unwrap();
-    std::fs::create_dir_all(payload_dir.join("tools/ghidra/support")).unwrap();
+    std::fs::create_dir_all(payload_dir.join("tools/dnspyex/bin")).unwrap();
     std::fs::write(payload_dir.join("bin/makingrest-wb.exe"), b"MZ fake wb").unwrap();
     std::fs::write(
-        payload_dir.join("tools/ghidra/support/analyzeHeadless.bat"),
-        b"@echo off\n",
+        payload_dir.join("tools/dnspyex/dnSpy.Console.exe"),
+        b"MZ fake dnspy",
     )
     .unwrap();
-    std::fs::write(payload_dir.join("tools/ghidra/README.txt"), b"ghidra").unwrap();
+    std::fs::write(payload_dir.join("tools/dnspyex/bin/dnSpy.dll"), b"dnspy").unwrap();
 
     let mut entries = BTreeMap::new();
     entries.insert(
@@ -43,11 +43,11 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
         ),
     );
     entries.insert(
-        "ghidra".into(),
+        "dnspyex".into(),
         pin(
             EntryKind::Tree,
-            "tools/ghidra",
-            "tools/ghidra/support/analyzeHeadless.bat",
+            "tools/dnspyex",
+            "tools/dnspyex/dnSpy.Console.exe",
             false,
         ),
     );
@@ -74,12 +74,12 @@ fn every_entry_resolves_from_the_install_root_and_verifies() {
     assert_eq!(wb.version, "1.2.3");
     assert_eq!(wb.path, root.join("payload/bin/makingrest-wb.exe"));
 
-    let ghidra = payload.resolve("ghidra").unwrap();
+    let dnspyex = payload.resolve("dnspyex").unwrap();
     assert_eq!(
-        ghidra.path,
-        root.join("payload/tools/ghidra/support/analyzeHeadless.bat")
+        dnspyex.path,
+        root.join("payload/tools/dnspyex/dnSpy.Console.exe")
     );
-    assert_eq!(ghidra.root, root.join("payload/tools/ghidra"));
+    assert_eq!(dnspyex.root, root.join("payload/tools/dnspyex"));
 
     // Opening the payload directory itself works too.
     let by_dir = Payload::open(&root.join("payload")).unwrap();
@@ -97,13 +97,17 @@ fn verification_is_lazy_and_names_the_repair() {
     let wb = payload.resolve("makingrest-wb").unwrap();
     assert!(wb.path.exists());
 
-    // Corrupt ghidra before it has ever been resolved.
-    std::fs::write(root.join("payload/tools/ghidra/README.txt"), b"tampered").unwrap();
+    // Corrupt dnspyex before it has ever been resolved.
+    std::fs::write(
+        root.join("payload/tools/dnspyex/bin/dnSpy.dll"),
+        b"tampered",
+    )
+    .unwrap();
 
     // The already verified file is remembered in this process.
     assert!(payload.resolve("makingrest-wb").is_ok());
 
-    let err = payload.resolve("ghidra").unwrap_err();
+    let err = payload.resolve("dnspyex").unwrap_err();
     match &err {
         PayloadError::HashMismatch {
             tool,
@@ -111,7 +115,7 @@ fn verification_is_lazy_and_names_the_repair() {
             actual,
             fix,
         } => {
-            assert_eq!(tool, "ghidra");
+            assert_eq!(tool, "dnspyex");
             assert_eq!(expected.len(), 64);
             assert_eq!(actual.len(), 64);
             assert_ne!(expected, actual);
@@ -130,8 +134,8 @@ fn verification_is_lazy_and_names_the_repair() {
 fn changing_a_tree_after_open_is_caught_on_first_resolve() {
     let (dir, root) = fixture();
     let payload = Payload::open(&root).unwrap();
-    std::fs::write(root.join("payload/tools/ghidra/new.txt"), b"added").unwrap();
-    let err = payload.resolve("ghidra").unwrap_err();
+    std::fs::write(root.join("payload/tools/dnspyex/new.txt"), b"added").unwrap();
+    let err = payload.resolve("dnspyex").unwrap_err();
     assert!(matches!(err, PayloadError::HashMismatch { .. }));
     drop(dir);
 }
@@ -154,12 +158,12 @@ fn unknown_ids_and_missing_roots_are_typed() {
 fn tree_manifest_records_the_tree_digest_and_bytes() {
     let (dir, root) = fixture();
     let manifest = Manifest::load(&root.join("payload/manifest.json")).unwrap();
-    let ghidra = &manifest.entries["ghidra"];
-    assert_eq!(ghidra.kind, EntryKind::Tree);
-    assert_eq!(ghidra.sha256, None);
-    assert_eq!(ghidra.digest_alg.as_deref(), Some(TREE_DIGEST));
-    assert!(ghidra.sha256_tree.as_deref().unwrap().len() == 64);
-    assert!(ghidra.bytes > 0);
+    let dnspyex = &manifest.entries["dnspyex"];
+    assert_eq!(dnspyex.kind, EntryKind::Tree);
+    assert_eq!(dnspyex.sha256, None);
+    assert_eq!(dnspyex.digest_alg.as_deref(), Some(TREE_DIGEST));
+    assert!(dnspyex.sha256_tree.as_deref().unwrap().len() == 64);
+    assert!(dnspyex.bytes > 0);
     let wb = &manifest.entries["makingrest-wb"];
     assert_eq!(wb.kind, EntryKind::File);
     assert!(wb.sha256.is_some());

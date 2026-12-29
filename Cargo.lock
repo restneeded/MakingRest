@@ -2453,7 +2453,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "windows 0.101.0",
 ]
 
 [[package]]
@@ -2509,7 +2508,6 @@ dependencies = [
  "makingrest-dump",
  "makingrest-payload",
  "makingrest-perception",
- "makingrest-re",
  "makingrest-remote",
  "makingrest-static",
  "makingrest-target",

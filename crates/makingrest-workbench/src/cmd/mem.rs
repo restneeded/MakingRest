@@ -23,7 +23,7 @@ pub struct TargetArgs {
     /// Use the pid from the session file.
     #[arg(long)]
     pub session: bool,
-    /// `auto`, `process`, `ce`, `driver`, or `dma`.
+    /// `auto`, `process`, or `dma`.
     #[arg(long, default_value = "auto")]
     pub root: String,
     /// MemProcFS mount root for `--root dma`.
@@ -59,7 +59,7 @@ pub enum MemCmd {
     Snap(MemSnapArgs),
     /// Diff two snapshots.
     Diff(MemDiffArgs),
-    /// Trace the writer of an address with a CE hardware watchpoint.
+    /// Find code that may write a module address, from static references in its file.
     TraceWriter(MemTraceArgs),
 }
 
@@ -203,8 +203,6 @@ pub struct MemTraceArgs {
     pub rva: Option<String>,
     #[arg(long)]
     pub addr: Option<String>,
-    #[arg(long, default_value_t = 4)]
-    pub size: u32,
 }
 
 pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
@@ -1228,6 +1226,8 @@ fn diff(args: MemDiffArgs) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Lists the direct calls, jumps and RIP-relative instructions that name the address. The scan
+/// does not tell a write from a read, and it cannot see a write through a computed pointer.
 fn trace_writer(args: MemTraceArgs) -> Result<ExitCode, TypedFailure> {
     let (_pid, root) = args.target.open()?;
     let (va, reference) = resolve_from_args(
@@ -1236,61 +1236,72 @@ fn trace_writer(args: MemTraceArgs) -> Result<ExitCode, TypedFailure> {
         args.rva.as_deref(),
         args.addr.as_deref(),
     )?;
-    let client = makingrest_access::CeClient::from_env();
-    let mut outcome = makingrest_access::trace_writer_with_ce(
-        &client,
-        root.info().pid.unwrap_or(0),
-        va,
-        args.size,
-    )?;
-    if let makingrest_access::TraceOutcome::Degraded(deg) = &mut outcome {
-        // Static fallback: direct call and RIP-relative references in the module file.
-        let session = common::load_session().ok().flatten();
-        let module_info = root
-            .modules()
-            .ok()
-            .and_then(|ms| module_at(&ms, va).cloned());
-        let binary_path = module_info
-            .as_ref()
-            .map(|m| PathBuf::from(&m.path))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                session
-                    .and_then(|s| s.binary.map(|b| PathBuf::from(b.path)))
-                    .filter(|p| p.is_file())
-            });
-        let target_rva = match (&module_info, reference.rva()) {
-            (Some(m), _) => va.saturating_sub(m.base),
-            (None, Some(rva)) => rva,
-            (None, None) => va,
-        };
-        if let Some(path) = binary_path
-            && let Ok(pe) =
-                makingrest_static::PeFile::parse(std::fs::read(&path).unwrap_or_default())
-        {
-            let hint = makingrest_static::trace::xref_hint(&pe, target_rva);
-            deg.xrefs = hint
-                .xrefs
-                .into_iter()
-                .map(|x| {
-                    if let Some(m) = &module_info {
-                        AddressRef::module_rva(m.name.clone(), x.from_rva)
-                    } else {
-                        AddressRef::absolute(pe.image_base + x.from_rva)
-                    }
-                })
-                .collect();
-        }
-    }
+    let modules = root.modules()?;
+    let module = module_at(&modules, va).ok_or_else(|| {
+        TypedFailure::new(
+            "AddressNotInModule",
+            format!("0x{va:x} is not inside a loaded module, so no code refers to it directly"),
+            "pass an address inside a module, such as the static pointer the value is reached through",
+        )
+    })?;
+    let path = module_file(module).ok_or_else(|| {
+        TypedFailure::new(
+            "FileReadFailed",
+            format!("the file of module {} is not on this machine", module.name),
+            "run `makingrest-wb static xrefs --binary <path> --to <rva>` on a local copy of the module",
+        )
+    })?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        TypedFailure::new(
+            "FileReadFailed",
+            format!("could not read {}: {e}", path.display()),
+            "check file permissions",
+        )
+    })?;
+    let pe = makingrest_static::PeFile::parse(bytes)?;
+    let candidates: Vec<Value> = makingrest_static::xref_hint(&pe, va - module.base)
+        .xrefs
+        .into_iter()
+        .map(|x| {
+            json!({
+                "from": x.as_address_ref(&module.name),
+                "from_rva": x.from_rva,
+                "kind": x.kind,
+            })
+        })
+        .collect();
     common::print_json(&json!({
-        "ok": true,
+        "ok": !candidates.is_empty(),
+        "empty": candidates.is_empty(),
         "pid": root.info().pid,
         "address": format!("0x{va:x}"),
         "address_ref": reference,
-        "outcome": outcome,
+        "via": "static_xrefs",
+        "count": candidates.len(),
+        "candidates": candidates,
+        "hint": if candidates.is_empty() {
+            "no direct references found; the value may be written through a computed pointer"
+        } else {
+            "references include reads; disassemble each one to see whether it writes"
+        },
         "traced_at": now_ms(),
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The module's file. A DMA target's path is on the other machine, so the session's binary
+/// stands in when it has the same file name.
+fn module_file(module: &ModuleInfo) -> Option<PathBuf> {
+    let path = PathBuf::from(&module.path);
+    if path.is_file() {
+        return Some(path);
+    }
+    let session = common::load_session().ok().flatten()?;
+    let binary = PathBuf::from(session.binary?.path);
+    let same_name = binary
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&module.name));
+    (same_name && binary.is_file()).then_some(binary)
 }
 
 #[cfg(test)]

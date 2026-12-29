@@ -3874,12 +3874,6 @@ fn planner_workbench_commands_are_read_only() {
         "\"backend\" 'start'",
         "backend stop",
         "backend",
-        // A read through the driver root starts the driver service first.
-        "mem read --root driver --pid 42 --addr 0x1234",
-        "mem read --root=driver --pid 42 --addr 0x1234",
-        "mem read --root \"Driver\" --pid 42 --addr 0x1234",
-        "static sig find --name health --root 'driver'",
-        "goal visual-status --binary game.exe --root driver",
         // Binding the recipe, or any other goal command, changes the store.
         "goal visual-bind --batch []",
         "goal visual-bind --binary game.exe --batch-file roles.json",
@@ -4229,7 +4223,7 @@ fn analysis_guidance_is_always_on_and_workbench_guidance_follows_the_profile() {
     let system = model.requests()[0].messages[0].text();
     assert!(system.contains("Binary analysis tools"), "{system}");
     assert!(system.contains("re_probe"), "{system}");
-    assert!(system.contains("re_trace"), "{system}");
+    assert!(system.contains("re_decompile"), "{system}");
     assert!(!system.contains("Game-cheat workbench"), "{system}");
     assert!(
         h.events(EventKind::RunStarted)[0]["profile"].is_null(),
@@ -4249,7 +4243,7 @@ fn analysis_guidance_is_always_on_and_workbench_guidance_follows_the_profile() {
             makingrest_wbcore::EngineFamily::DotNet,
             "DMA mode",
             "Managed .NET target",
-            "CE bridge",
+            "External mode",
         ),
     ] {
         let profile = makingrest_wbcore::resolve(&makingrest_wbcore::ProfileInputs {
@@ -12859,7 +12853,6 @@ fn a_session_engine_updates_the_profile_without_rewriting_the_system_prompt() {
     assert!(second.contains("dotnet"), "{second}");
     assert!(second.contains("kernel"), "{second}");
     assert!(second.contains("C#/IL"), "{second}");
-    assert!(!second.contains("re_trace is not"), "{second}");
     let third = user_texts(&model, 2).join("\n");
     assert_eq!(
         third.matches("Tool profile update").count(),
@@ -12879,8 +12872,7 @@ fn a_session_engine_updates_the_profile_without_rewriting_the_system_prompt() {
     assert_eq!(profiles[0]["anti_cheat"], "kernel");
     assert_eq!(profiles[0]["target_kind"], "dotnet");
     let tools = profiles[0]["re_tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9, "{profiles:?}");
-    assert!(tools.iter().any(|t| t == "re_trace"));
+    assert_eq!(tools.len(), 8, "{profiles:?}");
     assert!(profiles[0]["note"].as_str().is_some());
     assert!(profiles[0]["tokens"].as_u64().unwrap() > 0);
 }

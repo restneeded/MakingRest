@@ -1,6 +1,6 @@
-//! The nine model-facing analysis tools and how each is answered by the direct engine.
+//! The eight model-facing analysis tools and how each is answered by the direct engine.
 
-use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis, TraceRequest};
+use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
 use crate::probe::{self, Probe, TargetKind};
@@ -17,12 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Every analysis tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 8] = [
     "re_probe",
     "re_inspect",
     "re_search",
     "re_decompile",
-    "re_trace",
     "re_evidence",
     "re_crash_analyze",
     "re_crash_logs",
@@ -63,7 +62,7 @@ impl ReOutput {
 /// Counters for the eval and the run's debrief.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReStats {
-    /// Ghidra/dnSpy analysis runs started.
+    /// dnSpy analysis runs started.
     pub analysis_runs: u32,
     /// Cache hits served from disk without a new analysis run.
     pub cache_hits: u32,
@@ -104,11 +103,11 @@ const INSPECT_DESC_NATIVE: &str = "Read a binary's structure locally. PE views: 
 const INSPECT_DESC_DOTNET: &str = "Read a binary's structure. On this managed target, view types lists types with their base, interfaces, members, enums, and constants, plus the field offsets of Unity Mono games, and view native lists P/Invoke boundaries and interop structs. dnSpyEx is used when the metadata cannot be read. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally.";
 const INSPECT_DESC_BOTH: &str = "Read a binary's structure. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally. On managed targets, view types lists types with their base, interfaces, members, enums, and constants, plus the field offsets of Unity Mono games, and view native lists P/Invoke boundaries and interop structs.";
 
-const DECOMPILE_DESC_NATIVE: &str = "Decompile one function: Ghidra C pseudocode and capstone assembly for a native PE, or show callers or callees. Give an address (VA or RVA, 0x...) or a function name.";
+const DECOMPILE_DESC_NATIVE: &str = "Read one native PE function: Zword C pseudocode (the default), capstone assembly, callers, or callees. Without Zword, assembly still works, and callers and callees come from a local scan of direct calls and references. Give an address (VA or RVA, 0x...) or a function name; re_search kind=procedures finds one.";
 const DECOMPILE_DESC_DOTNET: &str = "Decompile one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees. Code comes with the calls it makes and the fields it uses. Give a function name such as Type.Method or Namespace.Type::Method, or a type name. View callers also takes Type.field and lists what reads and writes it.";
-const DECOMPILE_DESC_BOTH: &str = "Decompile one function: Ghidra C pseudocode and capstone assembly for native code, or dnSpyEx C#/IL for .NET methods; views pseudocode, assembly, callers, callees. Give an address (VA or RVA) or a function name (Type.Method for managed code).";
+const DECOMPILE_DESC_BOTH: &str = "Read one function: pseudocode (the default), assembly, callers, or callees. .NET methods: dnSpyEx C# and IL. Native code: Zword C pseudocode, callers, and callees, and capstone assembly; without Zword, assembly still works, and callers and callees come from a local scan of direct calls and references. Give an address (VA or RVA) or a function name (Type.Method for managed code).";
 
-/// The full nine-tool specification, independent of a run's profile.
+/// The full eight-tool specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
     let path = json!({"type": "string", "description": "File or folder. Relative paths start at the working directory; absolute paths may point anywhere."});
     let limit = json!({"type": "integer", "description": "Most items to return."});
@@ -116,7 +115,7 @@ pub fn specs() -> Vec<ReSpec> {
     vec![
         ReSpec {
             name: "re_probe",
-            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Ghidra, JDK, dnSpyEx, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
+            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Zword, dnSpyEx, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
             parameters: object(json!({"path": path}), &["path"]),
         },
         ReSpec {
@@ -134,7 +133,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_search",
-            description: "Search a target. strings are local; symbols come from PE exports/imports, Ghidra labels, and .NET type/method names; procedures use the Ghidra function index or .NET cache; instructions match capstone disassembly text in executable sections; bytes scans an IDA-style pattern such as `48 8B ?? 05` over executable sections.",
+            description: "Search a target. strings are local; symbols come from PE exports/imports and .NET type/method names; procedures finds native functions with Zword and .NET methods by name; instructions match capstone disassembly text in executable sections; bytes scans an IDA-style pattern such as `48 8B ?? 05` over executable sections.",
             parameters: object(
                 json!({
                     "path": path,
@@ -155,23 +154,6 @@ pub fn specs() -> Vec<ReSpec> {
                     "function": {"type": "string", "description": "Function name, when there is no address. For .NET use Type.Method."},
                     "view": {"type": "string", "enum": ["pseudocode", "assembly", "callers", "callees"], "description": "Default pseudocode."},
                     "limit": limit,
-                }),
-                &["path"],
-            ),
-        },
-        ReSpec {
-            name: "re_trace",
-            description: "Navigate the cached Ghidra function index. call_graph returns nodes and call edges from a start symbol/address (direction callers or callees, depth, limit); path finds the shortest observed call path from start to goal; feature matches a literal query over function names, exports, and strings and returns references to those addresses from one batched xref run.",
-            parameters: object(
-                json!({
-                    "path": path,
-                    "mode": {"type": "string", "enum": ["call_graph", "path", "feature"], "description": "Default call_graph."},
-                    "start": {"type": "string", "description": "call_graph/path: symbol name or hex address."},
-                    "goal": {"type": "string", "description": "path: destination symbol name or hex address."},
-                    "direction": {"type": "string", "enum": ["callers", "callees"], "description": "Traversal direction; call_graph defaults to callers, path defaults to callees."},
-                    "depth": {"type": "integer", "description": "call_graph depth (1-4) or path depth (1-8)."},
-                    "limit": {"type": "integer", "description": "Most nodes, steps, or matches."},
-                    "query": {"type": "string", "description": "feature: literal name, symbol, or string fragment."},
                 }),
                 &["path"],
             ),
@@ -236,7 +218,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_crash_correlate",
-            description: "Explain a crash site in one call: maps the faulting RVA and the next frames in that module to the local binary, decompiles the fault with Ghidra or dnSpyEx, shows the assembly around the faulting instruction and the callers, and adds struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
+            description: "Explain a crash site in one call: maps the faulting RVA and the next frames in that module to the local binary, decompiles them with Zword, shows the assembly around the faulting instruction and the callers, and adds struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
             parameters: object(
                 json!({
                     "dump": {"type": "string", "description": "A .dmp file."},
@@ -253,12 +235,6 @@ pub fn specs() -> Vec<ReSpec> {
 
 /// The profile-filtered tool specification shown to one run.
 pub fn specs_for(profile: &ToolProfile) -> Vec<ReSpec> {
-    let has = |name: &str| {
-        name != "re_trace"
-            || profile
-                .capabilities
-                .contains(&Capability::AnalysisCallGraph)
-    };
     let has_native = profile.capabilities.contains(&Capability::AnalysisNative);
     let has_dotnet = profile.capabilities.contains(&Capability::AnalysisDotnet);
     let views: Vec<&str> = if has_dotnet {
@@ -268,9 +244,6 @@ pub fn specs_for(profile: &ToolProfile) -> Vec<ReSpec> {
     };
     let mut out = Vec::new();
     for mut spec in specs() {
-        if !has(spec.name) {
-            continue;
-        }
         match spec.name {
             "re_inspect" => {
                 spec.description = match (has_native, has_dotnet) {
@@ -405,7 +378,6 @@ impl ReToolkit {
             "re_inspect" => self.re_inspect(&mut inner, args, workdir, cancel),
             "re_search" => self.re_search(&mut inner, args, workdir, cancel),
             "re_decompile" => self.re_decompile(&mut inner, args, workdir, cancel),
-            "re_trace" => self.re_trace(&mut inner, args, workdir, cancel),
             "re_evidence" => self.re_evidence(&mut inner, args, workdir),
             "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
             "re_crash_logs" => self.re_crash_logs(&mut inner, args, workdir),
@@ -552,35 +524,6 @@ impl ReToolkit {
         };
         let value = self.engine.decompile(&req, cancel)?;
         Ok(self.spilled(inner, "re_decompile", &value))
-    }
-
-    fn re_trace(
-        &self,
-        inner: &mut Inner,
-        args: &Value,
-        workdir: &Path,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Value, String> {
-        let (_, target, probe) = self.probe_target(inner, workdir, str_arg(args, "path")?)?;
-        let mode = args["mode"].as_str().unwrap_or("call_graph");
-        if !matches!(mode, "call_graph" | "path" | "feature") {
-            return Err(format!(
-                "unknown trace mode `{mode}`; use call_graph, path, or feature"
-            ));
-        }
-        let req = TraceRequest {
-            path: target,
-            mode: mode.to_string(),
-            start: args["start"].as_str().map(str::to_string),
-            goal: args["goal"].as_str().map(str::to_string),
-            direction: args["direction"].as_str().map(str::to_string),
-            depth: args["depth"].as_u64().map(|n| n as usize),
-            limit: args["limit"].as_u64().map(|n| n as usize),
-            query: args["query"].as_str().map(str::to_string),
-        };
-        inner.current = Some(probe.sha256.clone());
-        let value = self.engine.trace(&req, cancel)?;
-        Ok(self.spilled(inner, "re_trace", &value))
     }
 
     fn re_evidence(
@@ -967,6 +910,7 @@ impl ReToolkit {
             let cap = self.cfg.max_output_bytes;
             'sites: for (i, s) in sites.iter().enumerate() {
                 let va = pe.image_base + s.rva;
+                // A calling site's assembly is read only when it has no pseudocode.
                 let views: &[(&str, usize, Option<usize>)] = if i == 0 {
                     &[
                         ("pseudocode", cap / 3, None),
@@ -974,10 +918,13 @@ impl ReToolkit {
                         ("callers", cap / 6, None),
                     ]
                 } else {
-                    &[("pseudocode", cap / 6, None)]
+                    &[
+                        ("pseudocode", cap / 6, None),
+                        ("assembly", cap / 6, Some(400)),
+                    ]
                 };
-                let mut failed = false;
                 for (view, budget, limit) in views {
+                    let mut done = false;
                     if cancel() {
                         break 'sites;
                     }
@@ -1005,6 +952,7 @@ impl ReToolkit {
                                 value["around_fault"] = json!(lines);
                             }
                             site_values[i][*view] = value;
+                            done = i > 0;
                         }
                         Err(e) => {
                             site_values[i][*view] = json!(format!("failed: {}", clip(&e, 300)));
@@ -1014,12 +962,13 @@ impl ReToolkit {
                                     s.label(),
                                     clip(&e, 200)
                                 ));
-                                failed = true;
+                                // The local views do not need the decompiler.
+                                done = *view != "pseudocode";
                             }
                         }
                     }
                     inner.budget = None;
-                    if failed {
+                    if done {
                         break;
                     }
                 }
@@ -1491,20 +1440,19 @@ impl ReToolkit {
 
 /// What a call asked for, in a few words, to tell its saved result from others.
 fn asked_for(args: &Value) -> String {
-    let words: Vec<&str> = [
-        "view", "kind", "mode", "function", "address", "query", "filter", "start", "goal",
-    ]
-    .iter()
-    .filter_map(|key| args[*key].as_str())
-    .map(str::trim)
-    .filter(|word| !word.is_empty())
-    .collect();
+    let words: Vec<&str> = ["view", "kind", "function", "address", "query", "filter"]
+        .iter()
+        .filter_map(|key| args[*key].as_str())
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .collect();
     clip(&words.join(" "), 60)
 }
 
 /// What to do next, by target kind and tool availability.
 fn next_steps(probe: &Probe, tools: &Value) -> Vec<String> {
-    let mut steps = Vec::new();
+    let has = |tool: &str| tools.get(tool).is_some_and(|path| !path.is_null());
+    let mut steps: Vec<String> = Vec::new();
     match probe.kind {
         TargetKind::Minidump => steps.push(
             "re_crash_analyze {\"path\": ...} for the faulting module, RVA, and stack".into(),
@@ -1514,23 +1462,20 @@ fn next_steps(probe: &Probe, tools: &Value) -> Vec<String> {
             if probe.kind == TargetKind::DotnetAssembly {
                 steps.push("re_inspect view=types|native uses dnSpyEx C# metadata; re_decompile takes C# pseudocode and IL assembly by Type.Method".into());
             } else {
-                steps.push("re_search, re_decompile (Ghidra C + capstone assembly), and re_trace (call_graph, path, feature) inspect native code".into());
+                steps.push("re_search kind=strings|symbols|instructions|bytes and re_decompile view=assembly are local".into());
+                steps.push(if has("zword") {
+                    "Zword reads native code: re_search kind=procedures finds functions, and re_decompile gives C pseudocode (the default view), callers, and callees".into()
+                } else {
+                    "Zword is not available: native pseudocode and re_search kind=procedures need it; use re_decompile view=assembly, or view=callers|callees from a local scan of direct calls and references".into()
+                });
             }
         }
         _ => steps.push(
             "re_inspect view=summary shows the format and Detect It Easy summary; other formats are best-effort".into(),
         ),
     }
-    let has = |tool: &str| tools.get(tool).is_some_and(|path| !path.is_null());
-    if has("restdecomp") {
-        steps.push("on x64, every re_decompile view and re_trace come from RestDecomp in milliseconds, and on 32-bit x86 all but pseudocode and re_trace with direction=callers; the rest needs Ghidra, whose first call indexes the whole file".into());
-        if !has("ghidra") {
-            steps.push(
-                "Ghidra headless is not available: pseudocode and re_trace with direction=callers work on x64 only".into(),
-            );
-        }
-    } else if !has("ghidra") {
-        steps.push("Ghidra headless is not available: pseudocode and re_trace need it; local views, capstone assembly, and crash analysis still work".into());
+    if probe.kind == TargetKind::DotnetAssembly && !has("dnspy") {
+        steps.push("dnSpyEx is not available: C# pseudocode and IL assembly need it; local PE views and searches still work".into());
     }
     steps.push("save confirmed findings with re_evidence {path, record: [...]}; large results come back as rs_... handles".into());
     steps.push("independent functions or subsystems can go to parallel executors; they share this evidence store".into());
@@ -1604,20 +1549,27 @@ fn resolve(workdir: &Path, path: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::AnalysisCounters;
+    use crate::backends::AnalysisTools;
+    use crate::dotnet::DotnetAnalysis;
     use crate::probe::tests::tiny_pe;
     use makingrest_memory::ReEvidence;
     use makingrest_wbcore::{Mode, ProfileInputs, resolve as resolve_profile};
+    use std::time::Duration;
 
     fn never() -> bool {
         false
+    }
+
+    /// The managed target of these tests; every other one is native.
+    fn is_managed(path: &Path) -> bool {
+        path.ends_with("managed.dll")
     }
 
     #[derive(Debug)]
     struct FakeAnalysis {
         stats: Mutex<AnalysisCounters>,
         calls: Mutex<Vec<String>>,
-        ghidra_present: bool,
-        fail_function: Option<&'static str>,
+        fail_view: Option<&'static str>,
     }
 
     impl FakeAnalysis {
@@ -1625,8 +1577,7 @@ mod tests {
             Self {
                 stats: Mutex::new(AnalysisCounters::default()),
                 calls: Mutex::new(Vec::new()),
-                ghidra_present: true,
-                fail_function: None,
+                fail_view: None,
             }
         }
     }
@@ -1634,8 +1585,7 @@ mod tests {
     impl Analysis for FakeAnalysis {
         fn tools(&self) -> Value {
             json!({
-                "ghidra": if self.ghidra_present { json!("ghidra") } else { Value::Null },
-                "jdk": "jdk",
+                "zword": "zword",
                 "dnspy": "dnspy",
                 "die": "die",
             })
@@ -1662,7 +1612,7 @@ mod tests {
 
         fn search(
             &self,
-            _path: &Path,
+            path: &Path,
             kind: &str,
             query: &str,
             _limit: Option<usize>,
@@ -1672,8 +1622,11 @@ mod tests {
             match kind {
                 "strings" => Ok(json!({"count": 1, "strings": format!("0x00001010 {query}")})),
                 "symbols" => Ok(json!({"symbols": ["export 0x00001010 UpdateTick"], "count": 1})),
+                "procedures" if is_managed(path) => Ok(
+                    json!({"procedures": [{"name":"Game.Player.TakeDamage","rva":null,"source":"dotnet"}], "count":1}),
+                ),
                 "procedures" => Ok(
-                    json!({"procedures": [{"name":"take_damage","rva":"0x1010","source":"ghidra"}], "count":1}),
+                    json!({"procedures": [{"name":"take_damage","rva":"0x1010","source":"zword"}], "count":1}),
                 ),
                 "instructions" => Ok(
                     json!({"instructions": [{"rva":"0x1010","va":"0x140001010","text":"mov eax, 1"}], "count":1}),
@@ -1692,21 +1645,24 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("decompile:{}", req.view));
-            if req.function.as_deref() == Some("boom")
-                || self.fail_function == Some(req.view.as_str())
-            {
-                return Err("Ghidra headless is not available".into());
+            if self.fail_view == Some(req.view.as_str()) {
+                return Err(format!("{} is not available", req.view));
             }
             let rva = req.address.unwrap_or(0x1010) & 0xffff;
             let rva_s = format!("{rva:#x}");
             match req.view.as_str() {
+                "pseudocode" if is_managed(&req.path) => Ok(
+                    json!({"function":"Game.Player.TakeDamage","pseudocode":"public int TakeDamage(int n) { return n; }"}),
+                ),
                 "pseudocode" => {
                     let body = if req.function.as_deref() == Some("big") {
                         "x".repeat(12_000)
                     } else {
                         "int take_damage(int n) { return n; }".to_string()
                     };
-                    Ok(json!({"function":"take_damage","rva":rva_s,"pseudocode":body}))
+                    Ok(
+                        json!({"function":"take_damage","rva":rva_s,"pseudocode":body,"source":"zword"}),
+                    )
                 }
                 "assembly" => Ok(json!({
                     "function":"take_damage","rva":rva_s,
@@ -1717,38 +1673,12 @@ mod tests {
                     "count":2
                 })),
                 "callers" => Ok(
-                    json!({"function":"take_damage","rva":rva_s,"callers":[{"from_rva":"0x1020","from_va":"0x140001020","function":"other","kind":"call","source":"ghidra"}],"count":1}),
+                    json!({"function":"take_damage","rva":rva_s,"callers":[{"from_rva":"0x1020","from_va":"0x140001020","function":"other","kind":"call","source":"zword"}],"count":1}),
                 ),
                 "callees" => Ok(
-                    json!({"function":"take_damage","rva":rva_s,"callees":[{"rva":"0x1030","va":"0x140001030","name":"helper","source":"ghidra"}],"count":1}),
+                    json!({"function":"take_damage","rva":rva_s,"callees":[{"rva":"0x1030","va":"0x140001030","name":"helper","source":"zword"}],"count":1}),
                 ),
                 other => Err(format!("unknown view `{other}`")),
-            }
-        }
-
-        fn trace(&self, req: &TraceRequest, _cancel: &dyn Fn() -> bool) -> Result<Value, String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("trace:{}", req.mode));
-            match req.mode.as_str() {
-                "call_graph" => Ok(json!({
-                    "mode":"call_graph","start":{"rva":"0x1010","name":"take_damage"},
-                    "direction": req.direction.clone().unwrap_or_else(|| "callers".into()),
-                    "nodes":[{"rva":"0x1010","name":"take_damage","resolved":true},{"rva":"0x1020","name":"other","resolved":true}],
-                    "edges":[{"from_rva":"0x1020","to_rva":"0x1010","resolved":true}]
-                })),
-                "path" => Ok(json!({
-                    "mode":"path","found":true,
-                    "from":{"rva":"0x1020","name":"other"},"to":{"rva":"0x1010","name":"take_damage"},
-                    "path":[{"rva":"0x1020","name":"other"},{"rva":"0x1010","name":"take_damage"}]
-                })),
-                "feature" => Ok(json!({
-                    "mode":"feature","query": req.query.clone().unwrap_or_default(),
-                    "matches":[{"kind":"function","rva":"0x1010","text":"take_damage"}],
-                    "references":[{"to_rva":"0x1010","from_rva":"0x1020","caller":"other","kind":"call","source":"ghidra"}]
-                })),
-                other => Err(format!("unknown trace mode `{other}`")),
             }
         }
 
@@ -1798,13 +1728,14 @@ mod tests {
         let (ok, probe) = call(&f, "re_probe", json!({"path": "game.exe"}));
         assert!(ok, "{probe}");
         assert_eq!(probe["target"]["kind"], "pe");
-        assert!(probe["backends"]["ghidra"].is_string());
+        assert_eq!(probe["backends"]["zword"], "zword");
         assert!(probe["backends"].get("rea").is_none());
         assert!(probe["backends"].get("node").is_none());
         let next = probe["next"].to_string();
         assert!(
             next.contains("re_inspect")
-                && next.contains("re_trace")
+                && next.contains("Zword reads native code")
+                && next.contains("kind=procedures")
                 && next.contains("re_evidence"),
             "{next}"
         );
@@ -1837,22 +1768,38 @@ mod tests {
     }
 
     #[test]
-    fn decompile_search_and_trace_route_through_the_engine() {
+    fn decompile_and_search_route_through_the_engine() {
         let f = fixture(4096);
+        std::fs::write(f.dir.path().join("managed.dll"), tiny_pe(true)).unwrap();
+        // The default view is pseudocode, for .NET and native code alike.
         let (ok, out) = call(
             &f,
             "re_decompile",
-            json!({"path": "game.exe", "function": "take_damage"}),
+            json!({"path": "managed.dll", "function": "Game.Player.TakeDamage"}),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["function"], "Game.Player.TakeDamage");
+        assert!(
+            out["result"]["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains("TakeDamage")
+        );
+        assert!(out.get("via").is_none());
+        let (ok, out) = call(
+            &f,
+            "re_decompile",
+            json!({"path": "game.exe", "address": "0x140001010"}),
         );
         assert!(ok, "{out}");
         assert_eq!(out["result"]["rva"], "0x1010");
+        assert_eq!(out["result"]["source"], "zword");
         assert!(
             out["result"]["pseudocode"]
                 .as_str()
                 .unwrap()
                 .contains("take_damage")
         );
-        assert!(out.get("via").is_none());
         let (ok, out) = call(
             &f,
             "re_decompile",
@@ -1887,35 +1834,26 @@ mod tests {
             err.as_str().unwrap().contains("address") || err.as_str().unwrap().contains("function")
         );
 
-        for (mode, extra) in [
-            (
-                "call_graph",
-                json!({"start": "take_damage", "direction": "callers"}),
-            ),
-            ("path", json!({"start": "other", "goal": "take_damage"})),
-            ("feature", json!({"query": "take_damage"})),
-        ] {
-            let mut args = json!({"path": "game.exe", "mode": mode});
-            if let Some(map) = extra.as_object() {
-                for (k, v) in map {
-                    args[k] = v.clone();
-                }
-            }
-            let (ok, out) = call(&f, "re_trace", args);
-            assert!(ok, "{mode}: {out}");
-            assert_eq!(out["result"]["mode"], mode);
-        }
-        let (ok, err) = call(&f, "re_trace", json!({"path": "game.exe", "mode": "nope"}));
-        assert!(!ok);
-        assert!(err.as_str().unwrap().contains("unknown trace mode"));
         let (ok, _) = call(
             &f,
             "re_search",
             json!({"path": "game.exe", "query": "tick", "kind": "symbols"}),
         );
         assert!(ok);
+        for (path, name, source) in [
+            ("game.exe", "take_damage", "zword"),
+            ("managed.dll", "Game.Player.TakeDamage", "dotnet"),
+        ] {
+            let (ok, out) = call(
+                &f,
+                "re_search",
+                json!({"path": path, "query": "damage", "kind": "procedures"}),
+            );
+            assert!(ok, "{out}");
+            assert_eq!(out["result"]["procedures"][0]["name"], name);
+            assert_eq!(out["result"]["procedures"][0]["source"], source);
+        }
         let calls = f.fake.calls.lock().unwrap().clone();
-        assert!(calls.contains(&"trace:call_graph".to_string()));
         assert!(calls.contains(&"decompile:callees".to_string()));
         assert!(calls.contains(&"search:symbols".to_string()));
     }
@@ -1944,7 +1882,9 @@ mod tests {
             .iter()
             .find(|s| s.name == "re_decompile")
             .unwrap();
-        assert!(decompile_native.description.contains("Ghidra"));
+        assert!(decompile_native.description.contains("Zword C pseudocode"));
+        assert!(decompile_native.description.contains("capstone"));
+        assert!(!decompile_native.description.contains("dnSpyEx"));
 
         let dotnet = resolve_profile(&ProfileInputs {
             mode: Mode::External,
@@ -1952,8 +1892,10 @@ mod tests {
             ..ProfileInputs::default()
         });
         let dotnet_specs = specs_for(&dotnet);
-        assert_eq!(dotnet_specs.len(), 8);
-        assert!(!dotnet_specs.iter().any(|s| s.name == "re_trace"));
+        assert_eq!(
+            dotnet_specs.iter().map(|s| s.name).collect::<Vec<_>>(),
+            TOOL_NAMES
+        );
         let inspect_dotnet = dotnet_specs
             .iter()
             .find(|s| s.name == "re_inspect")
@@ -1968,7 +1910,7 @@ mod tests {
             .find(|s| s.name == "re_decompile")
             .unwrap();
         assert!(decompile_dotnet.description.contains("dnSpyEx"));
-        assert!(!decompile_dotnet.description.contains("Ghidra"));
+        assert!(!decompile_dotnet.description.contains("Zword"));
 
         let dma_il2cpp = resolve_profile(&ProfileInputs {
             mode: Mode::Dma,
@@ -1976,23 +1918,16 @@ mod tests {
             ..ProfileInputs::default()
         });
         let dma_specs = specs_for(&dma_il2cpp);
-        assert_eq!(dma_specs.len(), 9);
+        assert_eq!(
+            dma_specs.iter().map(|s| s.name).collect::<Vec<_>>(),
+            TOOL_NAMES
+        );
 
         // The persisted string list is display/serialization compatibility, not a second
-        // source of truth: call-graph capability alone controls the sole variable tool.
-        let mut stale_native = native.clone();
-        stale_native.re_tools.clear();
-        assert_eq!(specs_for(&stale_native).len(), 9);
-        let mut stale_dotnet = dotnet.clone();
-        stale_dotnet.re_tools = makingrest_wbcore::ALL_RE_TOOLS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-        assert!(
-            !specs_for(&stale_dotnet)
-                .iter()
-                .any(|s| s.name == "re_trace")
-        );
+        // source of truth: capabilities alone shape the specs.
+        let mut stale = native.clone();
+        stale.re_tools.clear();
+        assert_eq!(specs_for(&stale), native_specs);
 
         let full = specs();
         assert_eq!(
@@ -2301,6 +2236,7 @@ mod tests {
         assert_eq!(site["va"], "0x140001010");
         assert_eq!(site["section"], ".text");
         assert_eq!(site["nearest_export"], "UpdateTick+0x0");
+        assert_eq!(site["pseudocode"]["source"], "zword", "{site}");
         assert!(
             site["pseudocode"]["pseudocode"]
                 .as_str()
@@ -2348,7 +2284,8 @@ mod tests {
             assert!(sites[0][view].is_object(), "{view}: {out}");
         }
         assert_eq!(sites[1]["frame"], "caller");
-        assert!(sites[1]["pseudocode"].is_object());
+        assert!(sites[1]["pseudocode"].is_object(), "{out}");
+        assert!(sites[1].get("assembly").is_none(), "{out}");
         assert!(
             out.to_string().len() <= 2 * 6144 + 512,
             "{}",
@@ -2357,9 +2294,37 @@ mod tests {
     }
 
     #[test]
-    fn correlation_reports_failed_decompilation_as_unknown() {
+    fn correlation_without_pseudocode_still_reads_the_code_locally() {
         let mut fake = FakeAnalysis::new();
-        fake.fail_function = Some("pseudocode");
+        fake.fail_view = Some("pseudocode");
+        let f = fixture_with(6144, Arc::new(fake));
+        let path = dump(&f, "crash.dmp", 0xC000_0005, false);
+        let (ok, out) = call(
+            &f,
+            "re_crash_correlate",
+            json!({"dump": path, "binary": "game.exe", "frames": 2}),
+        );
+        assert!(ok, "{out}");
+        let sites = out["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 2, "{out}");
+        for site in sites {
+            let failure = site["pseudocode"].as_str().unwrap();
+            assert!(failure.starts_with("failed:"), "{site}");
+            assert!(site["assembly"].is_object(), "{site}");
+        }
+        assert!(sites[0]["callers"].is_object(), "{out}");
+        assert!(
+            out["unknowns"]
+                .to_string()
+                .contains("pseudocode decompilation failed"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn correlation_reports_failed_disassembly_as_unknown() {
+        let mut fake = FakeAnalysis::new();
+        fake.fail_view = Some("assembly");
         let f = fixture_with(6144, Arc::new(fake));
         let (ok, out) = call(
             &f,
@@ -2368,12 +2333,17 @@ mod tests {
         );
         assert!(ok, "{out}");
         assert!(
-            out["sites"][0]["pseudocode"]
+            out["sites"][0]["assembly"]
                 .as_str()
                 .unwrap()
                 .starts_with("failed:")
         );
-        assert!(out.to_string().contains("decompilation failed"), "{out}");
+        assert!(
+            out["unknowns"]
+                .to_string()
+                .contains("assembly is not available"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2400,29 +2370,89 @@ mod tests {
         assert_eq!(out["logs"][0]["exit_codes"], json!(["3"]));
     }
 
+    /// The real engine with no tools installed, on a native PE and a managed one.
+    fn fixture_without_tools() -> Fixture {
+        let mut f = fixture(6144);
+        let mut bytes = tiny_pe(false);
+        // `call 0x1010; ret` at RVA 0x1020 (file offset 0x220).
+        bytes[0x220..0x226].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff, 0xc3]);
+        std::fs::write(&f.exe, bytes).unwrap();
+        std::fs::write(f.dir.path().join("managed.dll"), tiny_pe(true)).unwrap();
+        let dotnet = DotnetAnalysis::new(None, f.dir.path().join("cache"), Duration::from_secs(1));
+        let engine = DirectAnalysis::with_parts(AnalysisTools::default(), dotnet);
+        f.kit = ReToolkit::with_analysis(f.kit.config().clone(), Arc::new(engine));
+        f
+    }
+
     #[test]
-    fn a_missing_ghidra_is_reported_plainly() {
-        let mut fake = FakeAnalysis::new();
-        fake.ghidra_present = false;
-        let f = fixture_with(4096, Arc::new(fake));
+    fn native_code_is_read_locally_without_any_tool() {
+        let f = fixture_without_tools();
+        let view = |address: &str, view: &str| {
+            call(
+                &f,
+                "re_decompile",
+                json!({"path": "game.exe", "address": address, "view": view, "limit": 4}),
+            )
+        };
+        let (ok, out) = view("0x140001020", "assembly");
+        assert!(ok, "{out}");
+        let first = out["result"]["instructions"][0]["text"].as_str().unwrap();
+        assert!(first.starts_with("call"), "{out}");
+        let (ok, out) = view("0x1010", "callers");
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["callers"][0]["from_rva"], "0x1020", "{out}");
+        assert_eq!(out["result"]["callers"][0]["source"], "local-pe");
+        let (ok, out) = view("0x1020", "callees");
+        assert!(ok, "{out}");
+        assert_eq!(out["result"]["callees"][0]["rva"], "0x1010", "{out}");
+        let (ok, err) = view("0x1010", "pseudocode");
+        assert!(!ok);
+        assert!(err.as_str().unwrap().contains("not available"), "{err}");
         let (ok, probe) = call(&f, "re_probe", json!({"path": "game.exe"}));
-        assert!(ok);
-        assert!(probe["backends"]["ghidra"].is_null());
+        assert!(ok, "{probe}");
+        let next = probe["next"].to_string();
+        assert!(
+            next.contains("Zword is not available") && next.contains("view=assembly"),
+            "{next}"
+        );
+
+        let (ok, out) = call(
+            &f,
+            "re_crash_correlate",
+            json!({"module": "game.exe", "rva": "0x1010", "binary": "game.exe"}),
+        );
+        assert!(ok, "{out}");
+        let site = &out["sites"][0];
+        assert!(site["assembly"]["around_fault"].is_array(), "{out}");
+        assert_eq!(site["callers"]["callers"][0]["from_rva"], "0x1020", "{out}");
+        assert!(
+            out["unknowns"][0].as_str().unwrap().contains("pseudocode"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_missing_dnspy_is_reported_plainly() {
+        let f = fixture_without_tools();
+        let (ok, probe) = call(&f, "re_probe", json!({"path": "managed.dll"}));
+        assert!(ok, "{probe}");
+        assert!(probe["backends"]["dnspy"].is_null());
         assert!(
             probe["next"]
                 .to_string()
-                .contains("Ghidra headless is not available")
+                .contains("dnSpyEx is not available"),
+            "{probe}"
         );
-        let (ok, out) = call(
+        let (ok, err) = call(
             &f,
             "re_decompile",
-            json!({"path": "game.exe", "function": "boom"}),
+            json!({"path": "managed.dll", "function": "Player.TakeDamage"}),
         );
         assert!(!ok);
-        assert!(
-            out.as_str()
-                .unwrap()
-                .contains("Ghidra headless is not available")
-        );
+        assert!(err.as_str().unwrap().contains("dnSpyEx"), "{err}");
+        // A native target does not need it, so it is not mentioned.
+        let (ok, probe) = call(&f, "re_probe", json!({"path": "game.exe"}));
+        assert!(ok, "{probe}");
+        assert!(!probe["next"].to_string().contains("dnSpyEx"), "{probe}");
     }
 }

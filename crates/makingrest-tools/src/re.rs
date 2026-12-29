@@ -70,7 +70,6 @@ fn failure(message: String) -> ToolFailure {
     } else if has(&[
         "is not available in the payload",
         "was not found in the payload",
-        "headless was not found",
         "console was not found",
         "could not start ",
         "could not run ",
@@ -144,7 +143,6 @@ fn failure(message: String) -> ToolFailure {
         "no stored evidence",
         "is unmapped",
         "outside the analysed range",
-        "Ghidra has no function",
         "no faulting module",
     ]) {
         (
@@ -218,10 +216,9 @@ mod tests {
                 "Timeout",
                 true,
             ),
-            ("Ghidra headless timed out after 600s (x)", "Timeout", true),
             ("database is locked", "StoreBusy", true),
             (
-                "Ghidra headless is not available in the payload; native decompilation needs it",
+                "dnSpyEx console was not found in the payload; reinstall MakingRest",
                 "AnalyzerUnavailable",
                 false,
             ),
@@ -259,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_selects_eight_or_nine_re_tools() {
+    fn every_profile_selects_the_eight_re_tools() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = ReConfig::new(dir.path().join("scratch"));
         cfg.cache_dir = dir.path().join("cache");
@@ -275,7 +272,7 @@ mod tests {
                 .iter()
                 .filter(|n| n.starts_with("re_"))
                 .count(),
-            9
+            8
         );
         let dotnet = resolve(&ProfileInputs {
             mode: Mode::External,
@@ -291,6 +288,5 @@ mod tests {
                 .count(),
             8
         );
-        assert!(!dotnet_tools.names().contains(&"re_trace"));
     }
 }

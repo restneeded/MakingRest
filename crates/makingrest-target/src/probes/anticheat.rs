@@ -252,14 +252,7 @@ fn loaded_drivers() -> Vec<String> {
 
 fn loaded_driver_services() -> Vec<String> {
     let mut out = Vec::new();
-    for name in [
-        "MakingRestDbk",
-        "dbk64",
-        "dbk32",
-        "EasyAntiCheat",
-        "BEDaisy",
-        "vgk",
-    ] {
+    for name in ["EasyAntiCheat", "BEDaisy", "vgk"] {
         if let Ok(status) = makingrest_access::driver::service::query(name)
             && status.installed
         {

@@ -67,8 +67,8 @@ MakingRest works with OpenRouter, OrcaRouter, Silk Compute, Venice, UncensuredAI
 **Windows installers.** You need:
 
 - Rust stable and Node 20 or newer
-- WebView2 (already on Windows 11) and Lazarus/FPC 2.2.6 (`lazbuild.exe`)
-- Visual Studio 2022 with the x64 C++ and Windows kernel-mode driver toolsets
+- WebView2 (already on Windows 11)
+- Visual Studio 2022 with the x64 C++ toolset
 
 ```powershell
 pwsh scripts/build-installer.ps1

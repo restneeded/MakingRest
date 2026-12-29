@@ -1,6 +1,6 @@
 [package]
 name = "makingrest-workbench"
-description = "The makingrest-wb helper: target memory, CE, sessions, dumps, goals, builds, launch, verify, agent, static, DMA, and knowledge"
+description = "The makingrest-wb helper: target memory, sessions, dumps, goals, builds, launch, verify, agent, static, DMA, and knowledge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -34,5 +34,4 @@ version = "0.101"
 features = ["Win32_Foundation"]
 
 [dev-dependencies]
-makingrest-re.workspace = true
 tempfile.workspace = true

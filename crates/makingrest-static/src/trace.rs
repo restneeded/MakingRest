@@ -1,4 +1,4 @@
-//! Static fallback for writer traces: when the CE debugger cannot attach, the model still
+//! Static fallback for writer traces: when a live trace is not available, the model still
 //! gets the direct call and RIP-relative reference sites around the watched address.
 
 use crate::pe::PeFile;

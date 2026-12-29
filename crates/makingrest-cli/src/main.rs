@@ -635,7 +635,7 @@ enum MemoryAction {
 
 /// Stack for the thread the CLI's work runs on. A planner runs each `delegate` executor
 /// inside its own call, and the reverse engineering tools walk the nested JSON a
-/// decompiler sends, so one thread holds several runs' frames at once. The main thread's
+/// dnSpyEx sends, so one thread holds several runs' frames at once. The main thread's
 /// 1 MB on Windows can run out, which ends the process at once with nothing in the log.
 /// The memory is only reserved; pages are used as the stack grows.
 const WORK_STACK: usize = 64 * 1024 * 1024;
@@ -1361,16 +1361,6 @@ fn workbench_settings(
     settings.bridge = config.workbench.bridge.clone();
     settings.root = workbench_payload_root();
     settings.workbench_dir = Some(run_dir.join("workbench"));
-    if let Some(life) = config.cheat_engine.lifecycle.as_deref() {
-        settings.cheat_engine_lifecycle = if life.eq_ignore_ascii_case("short-lived")
-            || life.eq_ignore_ascii_case("short_lived")
-        {
-            makingrest_wbcore::CeLifecycle::ShortLived
-        } else {
-            makingrest_wbcore::CeLifecycle::Session
-        };
-    }
-    settings.cheat_engine_visible = config.cheat_engine.visible.unwrap_or(false);
     settings.remote_endpoint = config.remote.endpoint.clone();
     settings.dma_root = config.dma.memprocfs_root.clone();
     if let Some(launch) = &config.dma.launch {

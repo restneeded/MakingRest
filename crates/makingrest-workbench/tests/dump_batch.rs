@@ -6,7 +6,6 @@ mod envelope_check;
 use envelope_check::assert_error;
 use makingrest_bindb::BinaryDb;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,12 +18,10 @@ impl Env {
         let env = Self {
             dir: tempfile::tempdir().unwrap(),
         };
-        // Not a real module, so nothing says that a dump is about another build of it.
         std::fs::write(env.binary(), "the same in every test").unwrap();
         env
     }
 
-    /// Named so that IL2CPP metadata is kept for it.
     fn binary(&self) -> PathBuf {
         self.dir.path().join("GameAssembly.dll")
     }
@@ -125,23 +122,6 @@ impl Env {
         assert_eq!(binaries.len(), 1);
         binaries[0].engine.clone()
     }
-
-    /// The files kept for pseudocode, by folder and name.
-    fn cache(&self) -> BTreeMap<String, Vec<u8>> {
-        let cache = self.dir.path().join("cache");
-        let mut out = BTreeMap::new();
-        for kind in ["unreal", "il2cpp"] {
-            let Ok(files) = std::fs::read_dir(cache.join(kind)) else {
-                continue;
-            };
-            for file in files {
-                let file = file.unwrap();
-                let name = format!("{kind}/{}", file.file_name().to_str().unwrap());
-                out.insert(name, std::fs::read(file.path()).unwrap());
-            }
-        }
-        out
-    }
 }
 
 fn text(path: &Path) -> &str {
@@ -154,17 +134,6 @@ fn fixture(name: &str) -> PathBuf {
         .join(name);
     assert!(path.is_file(), "{}", path.display());
     path
-}
-
-/// The list of function names of one binary, and its metadata for RestDecomp.
-#[track_caller]
-fn assert_unreal_files<'a>(files: impl Iterator<Item = &'a String>) {
-    let files: Vec<&str> = files.filter_map(|f| f.strip_prefix("unreal/")).collect();
-    let [metadata, names] = files[..] else {
-        panic!("{files:?}");
-    };
-    let binary = names.strip_suffix(".tsv").unwrap();
-    assert_eq!(metadata, format!("{binary}.meta.tsv"));
 }
 
 #[test]
@@ -206,11 +175,6 @@ fn a_batch_stores_what_the_same_single_imports_store() {
     assert_eq!(together.rows(), one_by_one.rows());
     assert_eq!(together.engine().as_deref(), Some("unreal"));
     assert_eq!(together.engine(), one_by_one.engine());
-    let cache = together.cache();
-    assert_eq!(cache, one_by_one.cache());
-    let kinds: Vec<&str> = cache.keys().map(|k| k.split('/').next().unwrap()).collect();
-    assert_eq!(kinds, ["il2cpp", "unreal", "unreal"]);
-    assert_unreal_files(cache.keys());
 
     // Each result has the counts that the single import printed.
     assert_eq!(batch["count"], files.len());
@@ -230,11 +194,8 @@ fn a_batch_stores_what_the_same_single_imports_store() {
         ] {
             assert_eq!(result[key], single[key], "{key} of {}", file.display());
         }
-        let saved = |value: &Value| value["pseudocode_metadata"]["saved"].clone();
-        assert_eq!(saved(result), saved(single));
         total += single["facts_written"].as_u64().unwrap();
     }
-    assert_eq!(results[0]["pseudocode_metadata"]["saved"], true);
     assert_eq!(batch["facts_written"], total);
 }
 
@@ -270,7 +231,7 @@ fn a_batch_reports_each_file_and_takes_a_byte_order_mark() {
 fn one_malformed_file_leaves_everything_as_it_was() {
     let env = Env::new();
     env.single(&fixture("zircon-packages.json"));
-    let state = || (env.db().export_jsonl().unwrap(), env.engine(), env.cache());
+    let state = || (env.db().export_jsonl().unwrap(), env.engine());
     let before = state();
     let good = env.dump("good.json", Some("source"), "Good", &["a"]);
     let bad = env.dir.path().join("bad.json");
@@ -297,9 +258,8 @@ fn one_malformed_file_leaves_everything_as_it_was() {
 fn a_write_that_fails_midway_rolls_the_batch_back() {
     let env = Env::new();
     env.single(&env.dump("first.json", Some("source"), "One", &["a"]));
-    let state = || (env.db().export_jsonl().unwrap(), env.engine(), env.cache());
+    let state = || (env.db().export_jsonl().unwrap(), env.engine());
     let before = state();
-    assert!(before.2.is_empty());
     env.db()
         .conn()
         .execute_batch(
@@ -307,7 +267,7 @@ fn a_write_that_fails_midway_rolls_the_batch_back() {
              BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
         )
         .unwrap();
-    // The first dump has names to keep, a new class and an engine. None of it may stay.
+    // The first dump has new classes and an engine. None of it may stay.
     let batch = json!([
         fixture("zircon-packages.json"),
         env.dump("one.json", Some("unreal"), "One", &["a", "b"]),
@@ -323,9 +283,6 @@ fn a_write_that_fails_midway_rolls_the_batch_back() {
     let (exit, value) = env.batch(&batch.to_string());
     assert_eq!(exit, 0, "{value}");
     assert_eq!(env.engine().as_deref(), Some("unreal"));
-    let cache = env.cache();
-    assert_eq!(cache.len(), 2);
-    assert_unreal_files(cache.keys());
 }
 
 #[test]

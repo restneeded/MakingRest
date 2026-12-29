@@ -6,18 +6,6 @@ use crate::provider::BridgeConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// How Cheat Engine runs while the harness uses it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CeLifecycle {
-    /// Keep the hidden CE bridge running and close it with the session.
-    #[default]
-    Session,
-    /// Start CE for a scan/trace and close it before the game launches. Used when an open
-    /// CE process still blocks a protected title.
-    ShortLived,
-}
-
 /// Settings saved with a run and read when building the system prompt. Old runs without
 /// this field deserialize as `None` and see no extra guidance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,10 +27,6 @@ pub struct WorkbenchSettings {
     /// Where this run's workbench files live, normally `<run_dir>\workbench`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workbench_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub cheat_engine_lifecycle: CeLifecycle,
-    #[serde(default)]
-    pub cheat_engine_visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,8 +83,6 @@ impl Default for WorkbenchSettings {
             bridge: None,
             root: None,
             workbench_dir: None,
-            cheat_engine_lifecycle: CeLifecycle::Session,
-            cheat_engine_visible: false,
             remote_endpoint: None,
             dma_root: None,
             dma_launch: default_dma_launch(),
@@ -187,6 +169,21 @@ mod tests {
     }
 
     #[test]
+    fn remote_target_fields_are_optional_and_round_trip() {
+        let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
+        assert!(!encoded.contains("remote_target_exe"));
+        assert!(!encoded.contains("remote_game_dir"));
+        let s = WorkbenchSettings {
+            remote_target_exe: Some(r"C:\Games\Game\game.exe".into()),
+            remote_game_dir: Some(r"C:\Games\Game".into()),
+            ..WorkbenchSettings::default()
+        };
+        let back: WorkbenchSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
     fn the_bridge_is_optional_and_round_trips() {
         let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
         assert!(!encoded.contains("bridge"));
@@ -204,21 +201,6 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.bridge.unwrap().args, ["--device", "a b"]);
-    }
-
-    #[test]
-    fn remote_target_fields_are_optional_and_round_trip() {
-        let encoded = serde_json::to_string(&WorkbenchSettings::default()).unwrap();
-        assert!(!encoded.contains("remote_target_exe"));
-        assert!(!encoded.contains("remote_game_dir"));
-        let s = WorkbenchSettings {
-            remote_target_exe: Some(r"C:\Games\Game\game.exe".into()),
-            remote_game_dir: Some(r"C:\Games\Game".into()),
-            ..WorkbenchSettings::default()
-        };
-        let back: WorkbenchSettings =
-            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(back, s);
     }
 
     #[test]

@@ -196,7 +196,6 @@ pub(crate) const INPUTS: &[&str] = &[
     "--manifest",
     "--old-dump",
     "--new-dump",
-    "--ghidra-export",
 ];
 
 /// Whether an argument other than an input file names MakingRest's state folder. What the
@@ -661,7 +660,7 @@ mod tests {
         assert!(external.contains("working cheat"), "{external}");
         assert!(external.contains("local game binaries"), "{external}");
         assert!(external.contains("Do not use web research"), "{external}");
-        assert!(external.contains("ce"), "{external}");
+        assert!(external.contains("mem"), "{external}");
         assert!(!external.contains("agent"), "{external}");
         let mut known = resolve(&ProfileInputs {
             mode: Mode::External,
@@ -719,7 +718,7 @@ mod tests {
             "{}",
             out.content
         );
-        assert!(out.content.contains("ce"), "{}", out.content);
+        assert!(out.content.contains("mem"), "{}", out.content);
         let out = tools.call(&ctx, "workbench", r#"{"command": "target probe --json"}"#);
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("ok"), "{}", out.content);

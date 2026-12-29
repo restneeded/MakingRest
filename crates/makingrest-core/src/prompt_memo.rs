@@ -6,7 +6,7 @@
 //! miss. Text that depends on the run's progress stays out: the goal and its requirements,
 //! the team brief, the project card, and the game brief.
 
-use makingrest_wbcore::{CeLifecycle, ToolProfile, WorkbenchSettings};
+use makingrest_wbcore::{ToolProfile, WorkbenchSettings};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
@@ -78,8 +78,6 @@ pub(crate) fn workbench_inputs(settings: &WorkbenchSettings) -> WorkbenchSetting
         bridge: _,
         root: _,
         workbench_dir: _,
-        cheat_engine_lifecycle: _,
-        cheat_engine_visible: _,
         remote_endpoint: _,
         dma_root: _,
         dma_launch: _,
@@ -98,8 +96,6 @@ pub(crate) fn workbench_inputs(settings: &WorkbenchSettings) -> WorkbenchSetting
         bridge: None,
         root: None,
         workbench_dir: None,
-        cheat_engine_lifecycle: CeLifecycle::default(),
-        cheat_engine_visible: false,
         remote_endpoint: None,
         dma_root: None,
         dma_launch: String::new(),
@@ -255,8 +251,6 @@ mod tests {
         full.bridge = serde_json::from_str(r#"{"executable":"left-out"}"#).unwrap();
         full.root = Some("C:\\left-out".into());
         full.workbench_dir = Some("C:\\left-out".into());
-        full.cheat_engine_lifecycle = CeLifecycle::ShortLived;
-        full.cheat_engine_visible = true;
         full.remote_endpoint = Some("left-out".into());
         full.dma_root = Some("C:\\left-out".into());
         full.dma_launch = "left-out".into();

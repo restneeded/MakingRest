@@ -10,11 +10,9 @@ pub mod trace;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};
-pub use driver::{DriverConfig, DriverRoot};
 pub use evaluate::{
     EvaluatedRole, FrameStamp, SceneFrame, evaluate_role, evaluate_scene, evaluate_scene_at,
 };
-pub use roots::ce::{CeClient, CePipeTransport, CeRoot, CeTransport};
 pub use roots::process::ProcessRoot;
 pub use roots::{
     AttemptOutcome, AttemptStage, KnownBytes, MemoryAccess, ModuleInfo, ProviderAttempt,
@@ -25,5 +23,5 @@ pub use roots::{
 pub use snapshot::{
     Change, DiffFilter, DiffResult, LaunchMatch, NoChange, Snapshot, SnapshotRegion, diff, snapshot,
 };
-pub use trace::{TraceOutcome, WriteSite, trace_writer_with_ce};
+pub use trace::{TraceOutcome, WriteSite};
 pub use value::{DecodedValue, decode, encode, parse_path_offsets};

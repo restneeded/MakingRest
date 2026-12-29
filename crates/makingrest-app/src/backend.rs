@@ -3506,7 +3506,7 @@ mod tests {
         let view = summary.profile.expect("profile view from run_started");
         assert_eq!(view.mode, Mode::Internal);
         assert_eq!(view.engine, EngineFamily::DotNet);
-        assert_eq!(view.tool_count, 9);
+        assert_eq!(view.tool_count, 8);
         assert!(view.groups.iter().any(|g| g.id == "analysis"));
         assert!(view.groups.iter().any(|g| g.id == "memory"));
     }

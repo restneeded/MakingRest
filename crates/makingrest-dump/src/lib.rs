@@ -5,7 +5,6 @@ pub mod adapters;
 pub mod il2cpp;
 pub mod import;
 pub mod model;
-pub mod unreal_metadata;
 
 pub use import::{
     Applied, apply_to_db, import_file, import_json, import_text, number_type, split_type,

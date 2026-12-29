@@ -178,14 +178,14 @@ fn payload_manifest_resolves_lazily_from_a_temp_install_root() {
     let root = env.dir.path().join("MakingRest");
     let payload_dir = root.join("payload");
     std::fs::create_dir_all(payload_dir.join("bin")).unwrap();
-    std::fs::create_dir_all(payload_dir.join("tools/ghidra/support")).unwrap();
+    std::fs::create_dir_all(payload_dir.join("tools/dnspy/bin")).unwrap();
     std::fs::write(payload_dir.join("bin/makingrest-wb.exe"), b"MZ wb").unwrap();
     std::fs::write(
-        payload_dir.join("tools/ghidra/support/analyzeHeadless.bat"),
-        b"@echo off\n",
+        payload_dir.join("tools/dnspy/bin/dnSpy.Console.exe"),
+        b"MZ dnspy",
     )
     .unwrap();
-    std::fs::write(payload_dir.join("tools/ghidra/README.txt"), b"ghidra").unwrap();
+    std::fs::write(payload_dir.join("tools/dnspy/README.txt"), b"dnspy").unwrap();
     let pins = env.dir.path().join("pins.toml");
     std::fs::write(
         &pins,
@@ -198,11 +198,11 @@ kind = "file"
 path = "bin/makingrest-wb.exe"
 entry = "bin/makingrest-wb.exe"
 built = true
-[entries.ghidra]
+[entries.dnspy]
 version = "12.2"
 kind = "tree"
-path = "tools/ghidra"
-entry = "tools/ghidra/support/analyzeHeadless.bat"
+path = "tools/dnspy"
+entry = "tools/dnspy/bin/dnSpy.Console.exe"
 version = "12.2"
 "#
         .replace("version = \"12.2\"\nkind = \"tree\"", "kind = \"tree\"")
@@ -226,7 +226,7 @@ version = "12.2"
         concat!(env!("CARGO_PKG_VERSION"), "+payload.2")
     );
 
-    let mut cmd = env.command(&["payload", "path", "ghidra"]);
+    let mut cmd = env.command(&["payload", "path", "dnspy"]);
     cmd.env("MAKINGREST_ROOT", &root);
     let output = cmd.output().unwrap();
     assert!(
@@ -239,17 +239,17 @@ version = "12.2"
         value["path"]
             .as_str()
             .unwrap()
-            .ends_with("analyzeHeadless.bat")
+            .ends_with("dnSpy.Console.exe")
     );
     assert!(
-        value["root"].as_str().unwrap().ends_with("tools\\ghidra")
-            || value["root"].as_str().unwrap().contains("tools/ghidra")
+        value["root"].as_str().unwrap().ends_with("tools\\dnspy")
+            || value["root"].as_str().unwrap().contains("tools/dnspy")
     );
 
     // Corrupting an unresolved tool does not affect resolving the other, and naming it
     // yields a typed hash mismatch.
-    std::fs::write(payload_dir.join("tools/ghidra/README.txt"), b"tampered").unwrap();
-    let mut cmd = env.command(&["payload", "verify", "ghidra"]);
+    std::fs::write(payload_dir.join("tools/dnspy/README.txt"), b"tampered").unwrap();
+    let mut cmd = env.command(&["payload", "verify", "dnspy"]);
     cmd.env("MAKINGREST_ROOT", &root);
     let output = cmd.output().unwrap();
     assert!(!output.status.success());
@@ -374,8 +374,6 @@ fn session_memory_commands_work_against_the_fixture_target() {
     assert_eq!(probe["target"]["state"], "ok");
     assert_eq!(probe["target"]["value"]["pid"], fixture.pid());
     assert_eq!(probe["arch"]["state"], "ok");
-    assert_eq!(probe["cheat_engine"]["state"], "unavailable");
-    assert_eq!(probe["cheat_engine"]["failure"]["code"], "CeNotRunning");
 
     // Session init writes the session and records the binary hash.
     let session = env.ok_json(&["session", "init", "--pid", &pid, "--mode", "external"]);
@@ -1032,12 +1030,42 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     ]);
     assert_eq!(dma["state"], "ok");
     assert_eq!(dma["card"]["id"], "fpga-1");
+}
 
-    // CE status without a bridge is a typed failure.
-    let (code, stdout, _) = env.run(&["ce", "status"]);
-    assert_eq!(code, 1);
-    let failure: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(failure["code"], "CeUnavailable");
+#[test]
+#[cfg(windows)]
+fn trace_writer_lists_the_static_references_to_a_module_address() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let rva = fixture.rva("DATA_RVA");
+    let trace = env.ok_json(&[
+        "mem",
+        "trace-writer",
+        "--pid",
+        &pid,
+        "--module",
+        module,
+        "--rva",
+        &rva,
+    ]);
+    let xrefs = env.ok_json(&[
+        "static",
+        "xrefs",
+        "--binary",
+        &fixture.path.to_string_lossy(),
+        "--to",
+        &rva,
+    ]);
+    let from = |list: &Value| -> Vec<u64> {
+        let list = list.as_array().unwrap().iter();
+        list.map(|x| x["from_rva"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(trace["via"], "static_xrefs");
+    assert_eq!(from(&trace["candidates"]), from(&xrefs["xrefs"]));
+    assert_eq!(trace["count"], xrefs["count"]);
+    assert_eq!(trace["empty"], xrefs["empty"]);
 }
 
 #[test]
@@ -1081,29 +1109,22 @@ fn scans_and_diffs_that_match_nothing_say_so_and_still_exit_0() {
     assert_eq!(same["result"]["changes"], serde_json::json!([]));
     assert_empty(&diff("two", "three"), false);
 
-    let export = env.dir.path().join("export.json");
-    std::fs::write(
-        &export,
-        r#"{"xrefs": [{"from_rva": 8192, "to_rva": 4096, "kind": "call"}]}"#,
-    )
-    .unwrap();
     let xrefs = |to: &str| {
         env.ok_json(&[
             "static",
             "xrefs",
             "--binary",
-            "unused.exe",
-            "--ghidra-export",
-            export.to_str().unwrap(),
+            fixture.path.to_str().unwrap(),
             "--to",
             to,
         ])
     };
-    let none = xrefs("0x9999");
+    // Past the end of the image, so that nothing refers to it.
+    let none = xrefs("0x7fff0000");
     assert_empty(&none, true);
     assert_eq!(none["count"], 0);
     assert!(none["hint"].is_string());
-    assert_empty(&xrefs("0x1000"), false);
+    assert_empty(&xrefs(&fixture.rva("DATA_RVA")), false);
 }
 
 #[cfg(windows)]
@@ -1379,8 +1400,6 @@ fn an_il2cpp_struct_has_its_inherited_and_generic_fields() {
     let writer = fixture.rva("WRITER_RVA");
     let imported = env.ok_json(&["dump", "import", "--file", &write(&writer)]);
     assert_eq!(imported["engine"], "unity_il2cpp");
-    // The code of the game is in a module this program does not have.
-    assert_eq!(imported["pseudocode_metadata"]["saved"], false);
 
     let args = |class: &'static str| {
         [
@@ -1432,25 +1451,6 @@ fn an_il2cpp_struct_has_its_inherited_and_generic_fields() {
         said.contains("StructAmbiguous") && said.contains("Audio.Slot"),
         "{said}"
     );
-
-    // For the native module, the metadata is kept if the dump can be about it.
-    let native = env.dir.path().join("GameAssembly.dll");
-    std::fs::copy(&fixture.path, &native).unwrap();
-    let native = native.to_str().unwrap();
-    let import = |rva: &str| {
-        let out = env.ok_json(&["dump", "import", "--file", &write(rva), "--binary", native]);
-        out["pseudocode_metadata"].clone()
-    };
-    let kept = || {
-        let files = std::fs::read_dir(env.home.join("cache").join("il2cpp"));
-        files.map_or(0, Iterator::count)
-    };
-    let other = import(&data_rva);
-    assert_eq!(other["saved"], false, "{other}");
-    assert!(other["reason"].as_str().unwrap().contains("another build"));
-    assert_eq!(kept(), 0);
-    assert_eq!(import(&writer)["saved"], true);
-    assert_eq!(kept(), 1);
 }
 
 /// The fixture's data is 0x48 bytes: magic, health, speed, a pointer at 0x10, `makingrest` at

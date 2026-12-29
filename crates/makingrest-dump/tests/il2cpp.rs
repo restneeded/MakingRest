@@ -2,7 +2,6 @@
 //! `fixtures/dumps/il2cpp` has the three files of one Il2CppDumper run.
 
 use makingrest_bindb::BinaryDb;
-use makingrest_dump::il2cpp::plan::ghidra_plan;
 use makingrest_dump::il2cpp::{Kind, Layout, TypeDef, Types};
 use makingrest_dump::{EngineModel, apply_to_db, import_file};
 use makingrest_wbcore::{Confidence, FactStatus};
@@ -282,67 +281,6 @@ fn stored_facts_keep_guesses_inferred_and_lay_out_the_same() {
     ] {
         assert_eq!(layout(&stored, name), layout(&types, name), "{name}");
     }
-}
-
-#[test]
-fn the_plan_for_ghidra_names_only_what_is_certain() {
-    let plan = ghidra_plan(&model()).unwrap();
-    let line = |start: &str| {
-        let found = plan.lines().find(|l| l.starts_with(start));
-        found.unwrap_or_else(|| panic!("{start} in\n{plan}"))
-    };
-    let id = |name: &str| {
-        let found = plan.lines().find_map(|l| {
-            let mut parts = l.split('\t');
-            (matches!(parts.next(), Some("S" | "E")) && l.split('\t').nth(2) == Some(name))
-                .then(|| parts.next().unwrap())
-        });
-        found.unwrap_or_else(|| panic!("{name} in\n{plan}"))
-    };
-    let (player, stats) = (id("Player"), id("Player.Stats"));
-    assert_eq!(
-        line("M\t1300\t"),
-        format!(
-            "M\t1300\tGame\u{1f}Player\tHit\tv\t&={player}\tthis\tf4\tamount\t={stats}\tby\tp\tmethod"
-        )
-    );
-    // A parameter passed by address, and no object for a static method.
-    assert_eq!(
-        line("M\t1400\t"),
-        format!(
-            "M\t1400\tGame\u{1f}Player\tTryFind\tb1\t&&={player}\tfound\t&={}\tname\tp\tmethod",
-            id("String")
-        )
-    );
-    // The type of the parameter is unknown, so only the name is certain.
-    assert_eq!(line("N\t1500\t"), "N\t1500\tGame\u{1f}Player\tUnclear");
-    // One function for two methods has the name of neither.
-    assert_eq!(line("X\t1100\t"), "X\t1100\t2");
-    assert!(!plan.contains("M\t1100\t") && !plan.contains("N\t1100\t"));
-    assert!(plan.contains("D\t1100\tGame.Player.OnDisable()"));
-    // The instances of a generic class have functions of their own.
-    assert!(line("M\t1700\t").contains(&format!("&={}\tthis", id("Pool<int,Player.Stats>"))));
-    let instance = format!("S\t{}\t", id("Pool<int,Player.Stats>"));
-    let (_, body) = plan.split_once(&instance).unwrap();
-    assert!(body.contains("F\t30\ti4\tcount__inferred\n"), "{body}");
-    assert!(body.contains("F\t10\ti4\tversion\n"), "{body}");
-    // Both private fields are there.
-    let (_, body) = plan.split_once(&format!("S\t{player}\tPlayer\t")).unwrap();
-    assert!(body.contains("F\t14\tb1\tdirty\n") && body.contains("F\t18\tb1\tdirty_18\n"));
-    assert_eq!(
-        line("G\t3008\t"),
-        format!("G\t3008\t&={}\tGame.Player_TypeInfo\t", id("Player_c"))
-    );
-    assert!(line("G\t3000\t").ends_with("\tstr_Game_over_\tGame over\\n"));
-
-    assert_eq!(ghidra_plan(&model()).unwrap(), plan, "the same each time");
-    assert!(
-        plan.lines().next()
-            != ghidra_plan(&changed("0x1C", "0x1D"))
-                .unwrap()
-                .lines()
-                .next()
-    );
 }
 
 #[test]

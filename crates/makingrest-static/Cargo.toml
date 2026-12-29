@@ -1,6 +1,6 @@
 [package]
 name = "makingrest-static"
-description = "Static analysis: PE inspection, disassembly, signatures, xrefs, and Ghidra/DIE wrappers"
+description = "Static analysis: PE inspection, disassembly, signatures, xrefs, and a DIE wrapper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,16 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 capstone = "0.14"
-
-[target.'cfg(windows)'.dependencies.windows]
-version = "0.101"
-features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_JobObjects",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-]
 
 [dev-dependencies]
 tempfile.workspace = true

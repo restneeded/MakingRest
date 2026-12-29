@@ -243,7 +243,7 @@ fn search_and_native_views_read_the_metadata() {
 }
 
 fn bundled_dnspy() -> Option<PathBuf> {
-    let found = AnalysisTools::detect(None).dnspy;
+    let found = AnalysisTools::detect().dnspy;
     if found.is_none() {
         eprintln!("no bundled dnSpyEx; skipping");
     }
@@ -278,6 +278,27 @@ fn live_dnspy_writes_the_member_that_was_asked_for() {
     let runs = game.analysis.counters().analysis_runs;
     game.view("Inventory.Make", "assembly");
     assert_eq!(game.analysis.counters().analysis_runs, runs);
+}
+
+#[test]
+#[ignore = "needs the bundled dnSpyEx and the .NET Framework"]
+fn live_dnspy_reads_the_core_library_of_the_framework() {
+    let Some(dnspy) = bundled_dnspy() else { return };
+    let binary = PathBuf::from(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\mscorlib.dll");
+    if !binary.is_file() {
+        eprintln!("no mscorlib.dll; skipping");
+        return;
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let analysis = DotnetAnalysis::new(Some(dnspy), cache.path(), Duration::from_secs(300));
+    let types = analysis
+        .inspect_types(&binary, Some("System.String"), 5)
+        .expect("types");
+    assert!(!types["types"].as_array().unwrap().is_empty(), "{types}");
+    let trim = analysis
+        .decompile(&binary, "System.String.Trim", "pseudocode")
+        .expect("pseudocode");
+    assert!(trim["pseudocode"].is_string(), "{trim}");
 }
 
 /// The text reader is what is left when metadata cannot be read, so it has to agree with it.

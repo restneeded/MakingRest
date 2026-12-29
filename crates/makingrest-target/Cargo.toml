@@ -1,6 +1,6 @@
 [package]
 name = "makingrest-target"
-description = "Target probes: process identity, architecture, anti-cheat class, admin state, capture devices, Cheat Engine visibility, and agent presence"
+description = "Target probes: process identity, architecture, anti-cheat class, admin state, capture devices, and agent presence"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

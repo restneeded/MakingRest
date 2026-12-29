@@ -1,7 +1,6 @@
 //! Shared helpers for the workbench CLI.
 
 use makingrest_access::roots::{MemoryAccess, open_staged};
-use makingrest_access::{CeClient, CeRoot, DriverConfig, DriverRoot};
 use makingrest_bindb::{BinaryDb, FactRecord, FactWrite};
 use makingrest_dma::MemProcFsRoot;
 use makingrest_dma::memprocfs::MemProcFsConfig;
@@ -84,26 +83,19 @@ pub fn root_kind(text: &str) -> WbResult<&'static str> {
     match text.trim().to_ascii_lowercase().as_str() {
         "auto" | "" => Ok("auto"),
         "process" | "handle" => Ok("process"),
-        "ce" | "cheat-engine" => Ok("ce"),
-        "driver" => Ok("driver"),
         "dma" => Ok("dma"),
         other => Err(TypedFailure::invalid_argument(
             format!("unknown read root `{other}`"),
-            "use --root auto, process, ce, driver, or dma",
+            "use --root auto, process, or dma",
         )),
     }
 }
 
-/// Opens a read root for `pid`: the named one for DMA, CE, or the driver, otherwise the local
-/// provider selected for the target. A provider that fails is never replaced by another one.
+/// Opens a read root for `pid`: DMA when asked for, otherwise the local provider selected for
+/// the target. A provider that fails is never replaced by another one.
 pub fn open_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<Box<dyn MemoryAccess>> {
     let kind = root_kind(kind)?;
     match kind {
-        "ce" => {
-            let client = CeClient::from_env();
-            Ok(Box::new(CeRoot::attach(pid, client)?))
-        }
-        "driver" => Ok(Box::new(DriverRoot::open(pid, &DriverConfig::default())?)),
         "dma" => {
             let root = dma_root
                 .map(Path::to_path_buf)
@@ -139,15 +131,6 @@ pub struct SnapshotRoot {
 /// `open_root` for a snapshot, which records the provider and process it read.
 pub fn open_snapshot_root(kind: &str, pid: u32, dma_root: Option<&Path>) -> WbResult<SnapshotRoot> {
     let kind = root_kind(kind)?;
-    // These still name a process on this machine, held while the root opens.
-    if matches!(kind, "ce" | "driver") {
-        let process = PinnedProcess::open(pid).ok();
-        return Ok(SnapshotRoot {
-            root: open_root(kind, pid, dma_root)?,
-            provider: kind,
-            start_time: process.and_then(|p| p.start_time()),
-        });
-    }
     // A DMA pid is on the other machine, where this one cannot look up its start time.
     if kind == "dma" {
         return Ok(SnapshotRoot {

@@ -865,7 +865,6 @@ impl Walk<'_> {
                 ("build", "--spec") => spec = Some(value),
                 // `dump <binary>`
                 ("db", "--to") | ("dump", "") => {}
-                (_, "--lua") => self.changes |= self.folders.spelled_out(&value.text),
                 (_, name) if HELPER_OUTPUTS.contains(&name) => {
                     out |= name == "--out";
                     self.changes |= self.holds(&value.text);

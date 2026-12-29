@@ -129,7 +129,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("agent"), "{text}");
-        assert!(!text.contains("CE bridge"), "{text}");
+        assert!(!text.contains("External mode"), "{text}");
     }
 
     #[test]

@@ -21,36 +21,6 @@ entry = "bin/makingrest-agent.exe"
 source = "bundle"
 built = true
 
-[entries.cheat-engine]
-version = "7.5-mr.1"
-kind = "tree"
-path = "tools/cheat-engine"
-entry = "tools/cheat-engine/makingrest-ce.exe"
-source = "bundle"
-built = true
-
-[entries.cheat-engine-driver]
-version = "7.5-mr.1"
-kind = "tree"
-path = "tools/cheat-engine-driver"
-entry = "tools/cheat-engine-driver/makingrest-dbk.inf"
-source = "bundle"
-built = true
-
-[entries.ghidra]
-version = "12.2"
-kind = "tree"
-path = "tools/ghidra"
-entry = "tools/ghidra/support/analyzeHeadless.bat"
-source = "bundle"
-url = "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
-archive = "ghidra_12.2_PUBLIC_20261016.zip"
-sha256 = "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
-size = 569712708
-strip = 1
-runtime = ["jdk"]
-run = ["tools/jdk/bin/java.exe"]
-
 [entries.frida]
 version = "17.32.1"
 kind = "tree"
@@ -86,6 +56,18 @@ archive = "dnSpy-net-win64.zip"
 sha256 = "8ed48f165dc355e869f3a0037ad4f9216147f995a5ae0258b296eeef1f73aab0"
 size = 99558585
 strip = 0
+
+[entries.zword]
+version = "0.2.6"
+kind = "tree"
+path = "tools/zword"
+entry = "tools/zword/zword-mcp.exe"
+source = "bundle"
+url = "https://github.com/sai2fast/zword/releases/download/v0.2.6/zword-v0.2.6-x86_64-pc-windows-msvc.zip"
+archive = "zword-v0.2.6-x86_64-pc-windows-msvc.zip"
+sha256 = "11d001626cc3f854c68bd082ad0c03f449cac486297d8983b14fd0026402f613"
+size = 42584790
+strip = 1
 
 [entries.ue4ss]
 version = "4.0.0"
@@ -208,18 +190,6 @@ path = "data/ocr.txt"
 entry = "data/ocr.txt"
 source = "bundle"
 built = true
-
-[entries.jdk]
-version = "25.0.5.1+2"
-kind = "tree"
-path = "tools/jdk"
-entry = "tools/jdk/bin/java.exe"
-source = "bundle"
-url = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip"
-archive = "OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip"
-sha256 = "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b"
-size = 141295462
-strip = 1
 
 [entries.dokany]
 version = "2.3.1.1000"

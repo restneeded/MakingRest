@@ -356,7 +356,6 @@ pub fn cheat_command_slot(command: &str) -> Option<CheatCommandSlot> {
         "launch" => ("wb.launch", Topic::Recipe),
         "verify" => ("wb.verify", Topic::Recipe),
         "menu" => ("wb.menu", Topic::Recipe),
-        "ce" => ("wb.ce", Topic::Tooling),
         "mem" => ("wb.mem", Topic::Tooling),
         "static" => ("wb.static", Topic::Tooling),
         "dump" => ("wb.dump", Topic::Tooling),

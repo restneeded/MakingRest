@@ -637,10 +637,6 @@ fn workbench_output_does_not_go_to_the_folder() {
             place.wb_no(&ctx, &command);
         }
     }
-    place.wb_no(
-        &ctx,
-        &format!("ce script --lua \"io.open([[{game}/a.ini]], 'w')\""),
-    );
     for command in [
         "db export --out facts.jsonl".into(),
         "db export --out ../facts.jsonl".into(),
@@ -671,7 +667,7 @@ fn the_workbench_reads_and_launches_from_the_folder() {
             format!(
                 "db carry --from '{dir}/old.exe' --to '{dir}/game.exe' --old-dump '{dir}/a' --new-dump '{dir}/b'"
             ),
-            format!("static decompile --binary '{dir}/game.exe' --rva 0x10"),
+            format!("static disasm --binary '{dir}/game.exe' --rva 0x10 --len 16"),
             format!("session init --binary '{dir}/game.exe'"),
             format!("menu check --template '{dir}/menu.json'"),
             format!("build --spec '{dir}/cheat.toml' --out build"),

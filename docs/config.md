@@ -44,9 +44,8 @@ curate = "balanced"                # off, rules, balanced, or model
 scan_project = true                # read build files for commands and layout
 
 [re]
-# ghidra = "C:/Tools/ghidra_12.2"  # instead of the bundled one
 # log_dirs = ["C:/Games/Demo/Logs"]   # searched for crashes
-decompile_timeout_secs = 1800
+call_timeout_secs = 600                # one analysis-engine query
 ```
 
 ## Providers
@@ -148,7 +147,6 @@ For model keys, see [providers.md](providers.md#built-in-providers).
 | `GITHUB_TOKEN`, `GH_TOKEN` | GitHub. Without either, the `gh` login is used |
 | `MAKINGREST_POWERSHELL` | PowerShell program to run. Default: PowerShell 7 if installed |
 | `MAKINGREST_SHELL_HOST=0` | Start a new PowerShell for each command |
-| `MAKINGREST_GHIDRA_PROCESSES` | Most Ghidra processes at once. Default: one per core, from 2 to 4. Fewer run when memory is short |
 | `MAKINGREST_CLAUDE_CLI` | Claude Code program for [Claude Code (local)](providers.md#claude-code-local). Default: where its installer puts it, or on `PATH` |
 | `MAKINGREST_CONFIG` | Another config file |
 | `MAKINGREST_HOME` | Another state folder |

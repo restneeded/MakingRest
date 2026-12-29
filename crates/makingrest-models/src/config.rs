@@ -45,9 +45,6 @@ pub struct Config {
     /// Game-cheat workbench: mode, guidance, and overlay scope. Additive only.
     #[serde(default)]
     pub workbench: WorkbenchSection,
-    /// Stealth Cheat Engine lifecycle and driver settings.
-    #[serde(default)]
-    pub cheat_engine: CheatEngineSection,
     /// Paired LAN agent endpoint and device settings.
     #[serde(default)]
     pub remote: RemoteSection,
@@ -70,20 +67,6 @@ pub struct WorkbenchSection {
     pub overlay_process: Option<String>,
     /// The memory bridge program to run, with its arguments and limits.
     pub bridge: Option<makingrest_wbcore::BridgeConfig>,
-}
-
-/// Stealth Cheat Engine settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheatEngineSection {
-    /// `session` (default) keeps the hidden bridge open; `short-lived` closes it before launch.
-    pub lifecycle: Option<String>,
-    /// Read/write root choice: `auto`, `ce`, or `driver`.
-    pub driver: Option<String>,
-    /// The renamed CE DBK service name.
-    pub driver_service: Option<String>,
-    /// Whether the CE window is visible. Default false (hidden).
-    pub visible: Option<bool>,
 }
 
 /// Paired LAN agent settings.
@@ -118,8 +101,8 @@ pub struct DmaSection {
     pub hid_port: Option<String>,
 }
 
-/// Binary analysis settings. Analysis is always on; `[re] ghidra`, caps, timeouts, and
-/// `log_dirs` stay active. `enabled`, `install_dir`, `node`, `ida`, `hopper`, `kuna`, and
+/// Binary analysis settings. Analysis is always on; caps, timeouts, and `log_dirs` stay
+/// active. `enabled`, `install_dir`, `node`, `ida`, `hopper`, `kuna`, and
 /// `server_side_families` are legacy keys kept parseable and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,8 +113,6 @@ pub struct ReSection {
     pub install_dir: Option<std::path::PathBuf>,
     /// Legacy: Node.js was only needed for REA. Accepted and ignored.
     pub node: Option<std::path::PathBuf>,
-    /// Ghidra's install folder (the one holding `support`); overrides the bundled Ghidra.
-    pub ghidra: Option<std::path::PathBuf>,
     /// Legacy: IDA override. Accepted and ignored.
     pub ida: Option<std::path::PathBuf>,
     /// Legacy: Hopper override. Accepted and ignored.
@@ -143,8 +124,6 @@ pub struct ReSection {
     pub max_output_bytes: Option<usize>,
     /// Longest one xref, index, or IL call may take, in seconds. Default 600.
     pub call_timeout_secs: Option<u64>,
-    /// Longest decompiling one function may take, in seconds. Default 1800.
-    pub decompile_timeout_secs: Option<u64>,
     /// Longest importing/analyzing a binary or building a dnSpy project may take, in
     /// seconds. Default 1200.
     pub open_timeout_secs: Option<u64>,
@@ -407,13 +386,12 @@ mod tests {
     #[test]
     fn re_section_parses() {
         let config = super::Config::parse(
-            "[re]\nenabled = true\nghidra = 'C:/tools/ghidra_11.4_PUBLIC'\nmax_output_bytes = 8192\nlog_dirs = ['C:/Games/Foo/Logs']\n",
+            "[re]\nenabled = true\nmax_output_bytes = 8192\nlog_dirs = ['C:/Games/Foo/Logs']\n",
         )
         .unwrap();
         assert_eq!(config.re.enabled, Some(true));
         assert_eq!(config.re.max_output_bytes, Some(8192));
         assert_eq!(config.re.log_dirs.len(), 1);
-        assert!(config.re.ghidra.is_some());
         assert!(super::Config::parse("[re]\nunknown = 1\n").is_err());
         assert_eq!(super::Config::parse("").unwrap().re.enabled, None);
     }
@@ -557,21 +535,12 @@ effort = "xhigh"
     fn workbench_sections_parse_and_unknown_keys_are_refused() {
         let config = Config::parse(
             "[workbench]\nenabled = true\nmode = \"internal\"\nverify_timeout_ms = 7000\noverlay_process = \"overlay.exe\"\n\
-             [cheat_engine]\nlifecycle = \"short-lived\"\ndriver = \"driver\"\ndriver_service = \"MakingRestDbk\"\nvisible = false\n\
              [remote]\nendpoint = \"192.168.1.20:43655\"\nport = 43655\ndevice_id = \"abc\"\n\
              [dma]\nmemprocfs_root = 'M:\\\\'\ntarget_memprocfs_root = 'N:\\\\'\ndevice = \"fpga\"\ntransport = \"card_hid\"\nlaunch = \"host\"\ncapture_device = \"HDMI\"\nhid_port = \"COM4\"\n",
         )
         .unwrap();
         assert_eq!(config.workbench.mode.as_deref(), Some("internal"));
         assert_eq!(config.workbench.verify_timeout_ms, Some(7000));
-        assert_eq!(
-            config.cheat_engine.lifecycle.as_deref(),
-            Some("short-lived")
-        );
-        assert_eq!(
-            config.cheat_engine.driver_service.as_deref(),
-            Some("MakingRestDbk")
-        );
         assert_eq!(config.remote.port, Some(43655));
         assert_eq!(config.dma.transport.as_deref(), Some("card_hid"));
         assert_eq!(config.dma.launch.as_deref(), Some("host"));

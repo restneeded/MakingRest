@@ -10,17 +10,16 @@ Binary analysis. MakingRest bundles and runs these analysis tools from the insta
 payload. Each keeps the license files that come with it under payload\licenses or in its
 own tool folder:
 
-  Ghidra (https://github.com/NationalSecurityAgency/ghidra), Apache License 2.0.
-  Eclipse Temurin JDK (https://adoptium.net), GNU General Public License version 2 with the
-  Classpath Exception; Ghidra runs on it.
   dnSpyEx (https://github.com/dnSpyEx/dnSpy), GNU General Public License version 3.
+  Zword (https://github.com/sai2fast/zword), Apache License, Version 2.0; its own
+  third-party notices are in THIRD-PARTY-NOTICES.txt in its tool folder.
   Detect It Easy (https://github.com/horsicq/Detect-It-Easy), MIT License.
   Capstone (https://github.com/capstone-engine/capstone), BSD 3-Clause License; linked
   into the Rust tools for disassembly.
 
-The payload also carries a stealth Cheat Engine 7.5 fork with a DBK driver bridge,
-Zircon, Il2CppDumper, UE4SS, Dumper-7, Frida, MemProcFS, LeechCore, DMALibrary, Dokany,
-LLVM clang/lld, and the Windows x64 sysroot, each under the license shipped with it.
+The payload also carries Zircon, Il2CppDumper, UE4SS, Dumper-7, Frida, MemProcFS,
+LeechCore, DMALibrary, Dokany, LLVM clang/lld, and the Windows x64 sysroot, each under the
+license shipped with it.
 
 Analysis algorithms. Portions of the call-graph, path, and feature tracing, local PE
 inspection, and managed metadata parsing in makingrest-re are translated from or modeled

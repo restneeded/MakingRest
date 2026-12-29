@@ -132,7 +132,6 @@ fn import(
     model.binary_id = Some(binary_id.clone());
     let mut db = common::open_db()?;
     let facts = makingrest_dump::apply_to_db(&mut db, &binary_id, &model, None)?;
-    save_unreal_names(&model, &binary_id)?;
     db.upsert_binary(&binary_row(&binary_id, &model.engine))?;
     if let Some(write) = engine_write(&model, &binary_id, file) {
         db.record_fact(&write)?;
@@ -142,7 +141,7 @@ fn import(
         .iter()
         .map(|c| json!({"name": c.name, "parent": c.parent, "size": c.size, "fields": c.fields.len(), "methods": c.methods.len()}))
         .collect();
-    let mut out = json!({
+    common::print_json(&json!({
         "ok": true,
         "binary_id": binary_id,
         "engine": model.engine,
@@ -153,12 +152,7 @@ fn import(
         "enum_count": model.enums.len(),
         "facts_written": facts.total(),
         "import": facts,
-    });
-    if model.il2cpp.is_some() {
-        let path = binary_path(binary, session.as_ref(), &binary_id);
-        out["pseudocode_metadata"] = save_il2cpp_metadata(&model, path.as_deref())?;
-    }
-    common::print_json(&out)?;
+    }))?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -202,11 +196,9 @@ fn import_batch(batch: &Path, binary: Option<&str>, engine: Option<&str>) -> WbR
     let engine = engine.unwrap_or(&EngineFamily::Unknown);
     db.upsert_binary(&binary_row(&binary_id, engine))?;
 
-    let path = binary_path(binary, session.as_ref(), &binary_id);
     let mut results = Vec::with_capacity(models.len());
     for ((file, model), count) in files.iter().zip(&models).zip(&counts) {
-        save_unreal_names(model, &binary_id)?;
-        let mut result = json!({
+        results.push(json!({
             "file": file,
             "engine": model.engine,
             "source": model.source,
@@ -215,11 +207,7 @@ fn import_batch(batch: &Path, binary: Option<&str>, engine: Option<&str>) -> WbR
             "enum_count": model.enums.len(),
             "facts_written": count.total(),
             "import": count,
-        });
-        if model.il2cpp.is_some() {
-            result["pseudocode_metadata"] = save_il2cpp_metadata(model, path.as_deref())?;
-        }
-        results.push(result);
+        }));
     }
     common::print_json(&json!({
         "ok": true,
@@ -262,19 +250,6 @@ fn target_binary(arg: Option<&str>, session: Option<&WorkbenchSession>) -> WbRes
             "no target binary is selected for this dump",
             "pass --binary <hash|path> or run `makingrest-wb session init` first",
         )
-    })
-}
-
-/// The file of the binary, when the command or the session has it.
-fn binary_path(
-    arg: Option<&str>,
-    session: Option<&WorkbenchSession>,
-    binary_id: &str,
-) -> Option<PathBuf> {
-    let path = arg.map(PathBuf::from).filter(|path| path.is_file());
-    path.or_else(|| {
-        let known = session?.binary.as_ref()?;
-        (known.sha256 == binary_id).then(|| PathBuf::from(&known.path))
     })
 }
 
@@ -361,112 +336,6 @@ fn model_writes(model: &EngineModel, binary_id: &str) -> WbResult<(Vec<FactWrite
         });
     }
     Ok((writes, count))
-}
-
-/// The module that has the code of an IL2CPP game, which is next to the program.
-fn il2cpp_module(binary: &Path) -> Option<PathBuf> {
-    let name = binary.file_name()?.to_str()?;
-    if ["GameAssembly.dll", "libil2cpp.so"]
-        .iter()
-        .any(|module| name.eq_ignore_ascii_case(module))
-    {
-        return Some(binary.to_path_buf());
-    }
-    let module = binary.with_file_name("GameAssembly.dll");
-    module.is_file().then_some(module)
-}
-
-/// Keeps the metadata for the native module, so that its pseudocode has the names, types and
-/// fields. Says why not when the dump cannot be about that module.
-fn save_il2cpp_metadata(
-    model: &makingrest_dump::EngineModel,
-    binary: Option<&Path>,
-) -> Result<Value, TypedFailure> {
-    let skipped = |reason: String| Ok(json!({"saved": false, "reason": reason}));
-    let Some(module) = binary.and_then(il2cpp_module) else {
-        return skipped(
-            "no GameAssembly.dll is known; import again with --binary <path of GameAssembly.dll>"
-                .into(),
-        );
-    };
-    let rvas: Vec<u64> = model
-        .classes
-        .iter()
-        .flat_map(|class| &class.methods)
-        .filter_map(|method| method.rva)
-        .collect();
-    if rvas.is_empty() {
-        return skipped("the dump has no method addresses".into());
-    }
-    if let Ok(pe) = makingrest_static::PeFile::open(&module) {
-        let base = model.il2cpp.as_ref().and_then(|meta| meta.image_base);
-        let in_code = |rva: &&u64| {
-            pe.section_of(**rva)
-                .is_some_and(|section| section.executable)
-        };
-        let fit = rvas.iter().filter(in_code).count();
-        if base.is_some_and(|base| base != pe.image_base) || fit * 100 < rvas.len() * 99 {
-            return skipped(format!(
-                "the dump is of another build: {fit} of its {} method addresses are in the code of {}",
-                rvas.len(),
-                module.display()
-            ));
-        }
-    }
-    let Some(plan) = makingrest_dump::il2cpp::plan::ghidra_plan(model) else {
-        return skipped("the dump has no IL2CPP metadata".into());
-    };
-    let sha = common::binary_arg(module.to_str(), None)?.unwrap_or_default();
-    let cache = makingrest_wbcore::state_dir().join("cache");
-    let path = makingrest_static::ghidra::il2cpp_metadata_path(&cache, &sha);
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, plan));
-    written.map_err(|e| {
-        TypedFailure::new(
-            "DumpWriteFailed",
-            format!("could not write {}: {e}", path.display()),
-            "check that the MakingRest cache folder is writable",
-        )
-    })?;
-    Ok(json!({
-        "saved": true,
-        "module": module,
-        "methods": rvas.len(),
-        "next": "re_decompile on this module now shows C# names, fields and types; the first call takes longer, as it applies them",
-    }))
-}
-
-/// Keeps the names of an Unreal game's native functions and the layouts of its classes, which its
-/// pseudocode then has.
-fn save_unreal_names(
-    model: &makingrest_dump::EngineModel,
-    binary_id: &str,
-) -> Result<(), TypedFailure> {
-    if model.engine != EngineFamily::Unreal {
-        return Ok(());
-    }
-    let functions = model.classes.iter().flat_map(|class| {
-        let methods = class.methods.iter();
-        methods.filter_map(|method| Some((method.rva?, class.name.as_str(), method.name.as_str())))
-    });
-    let cache = makingrest_wbcore::state_dir().join("cache");
-    let metadata = || match makingrest_dump::unreal_metadata::unreal_metadata(model) {
-        Some(text) => {
-            let path = makingrest_static::unreal::unreal_metadata_path(&cache, binary_id);
-            std::fs::write(path, text)
-        }
-        None => Ok(()),
-    };
-    let names = makingrest_static::unreal::save_unreal_names(&cache, binary_id, functions);
-    names.and_then(|()| metadata()).map_err(|e| {
-        TypedFailure::new(
-            "DumpWriteFailed",
-            format!("could not write Unreal function names: {e}"),
-            "check that the MakingRest cache folder is writable",
-        )
-    })
 }
 
 fn show(binary: Option<&str>, file: Option<&std::path::Path>) -> Result<ExitCode, TypedFailure> {
@@ -610,7 +479,7 @@ fn run_target(
             "status": "engine_unknown",
             "engine": "unknown",
             "binary_id": binary_id,
-            "fix": "import an engine dump with `makingrest-wb dump import <file>`; raw scans and the CE bridge still work",
+            "fix": "import an engine dump with `makingrest-wb dump import <file>`; raw scans still work",
         }))?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -681,7 +550,6 @@ fn run_target(
     model.binary_id = Some(binary_id.clone());
     let mut db2: BinaryDb = common::open_db()?;
     let facts = makingrest_dump::apply_to_db(&mut db2, &binary_id, &model, None)?;
-    save_unreal_names(&model, &binary_id)?;
     common::print_json(&json!({
         "ok": true,
         "status": "dumped",

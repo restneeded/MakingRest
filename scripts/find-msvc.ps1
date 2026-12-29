@@ -1,5 +1,4 @@
-# Finds the installed Windows SDK and Visual Studio 2022 C++ tools. Dot-source this file: the
-# sysroot and the function ID databases must come from the same ones.
+# Finds the installed Windows SDK and Visual Studio 2022 C++ tools. Dot-source this file.
 function Find-Msvc {
     $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
     if (-not (Test-Path $kitsRoot)) { $kitsRoot = Join-Path $env:ProgramFiles 'Windows Kits\10' }

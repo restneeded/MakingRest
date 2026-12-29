@@ -110,7 +110,6 @@ trait ProbeRunner: Sync {
     fn payload(&self) -> ProbeOutcome;
     fn workbench(&self) -> ProbeOutcome;
     fn analysis(&self) -> ProbeOutcome;
-    fn cheat_engine(&self) -> ProbeOutcome;
     fn dma(&self) -> ProbeOutcome;
     fn target(&self) -> ProbeOutcome;
     fn agent(&self) -> ProbeOutcome;
@@ -128,47 +127,34 @@ fn now_ms() -> u64 {
 fn compose(runner: &dyn ProbeRunner) -> ReadinessReport {
     // The hardware and helper probes are independent subprocess/network calls. Run them
     // together, while retaining the stable display order below.
-    let (
-        cli,
-        payload,
-        workbench,
-        analysis,
-        cheat_engine,
-        dma,
-        target,
-        agent,
-        menu_templates,
-        memory_provider,
-    ) = std::thread::scope(|scope| {
-        let cli = scope.spawn(|| runner.cli());
-        let payload = scope.spawn(|| runner.payload());
-        let workbench = scope.spawn(|| runner.workbench());
-        let analysis = scope.spawn(|| runner.analysis());
-        let cheat_engine = scope.spawn(|| runner.cheat_engine());
-        let dma = scope.spawn(|| runner.dma());
-        let target = scope.spawn(|| runner.target());
-        let agent = scope.spawn(|| runner.agent());
-        let menu_templates = scope.spawn(|| runner.menu_templates());
-        let memory_provider = scope.spawn(|| runner.memory_provider());
-        (
-            cli.join().unwrap(),
-            payload.join().unwrap(),
-            workbench.join().unwrap(),
-            analysis.join().unwrap(),
-            cheat_engine.join().unwrap(),
-            dma.join().unwrap(),
-            target.join().unwrap(),
-            agent.join().unwrap(),
-            menu_templates.join().unwrap(),
-            memory_provider.join().unwrap(),
-        )
-    });
-    let checks: [(&str, &str, bool, ProbeOutcome); 10] = [
+    let (cli, payload, workbench, analysis, dma, target, agent, menu_templates, memory_provider) =
+        std::thread::scope(|scope| {
+            let cli = scope.spawn(|| runner.cli());
+            let payload = scope.spawn(|| runner.payload());
+            let workbench = scope.spawn(|| runner.workbench());
+            let analysis = scope.spawn(|| runner.analysis());
+            let dma = scope.spawn(|| runner.dma());
+            let target = scope.spawn(|| runner.target());
+            let agent = scope.spawn(|| runner.agent());
+            let menu_templates = scope.spawn(|| runner.menu_templates());
+            let memory_provider = scope.spawn(|| runner.memory_provider());
+            (
+                cli.join().unwrap(),
+                payload.join().unwrap(),
+                workbench.join().unwrap(),
+                analysis.join().unwrap(),
+                dma.join().unwrap(),
+                target.join().unwrap(),
+                agent.join().unwrap(),
+                menu_templates.join().unwrap(),
+                memory_provider.join().unwrap(),
+            )
+        });
+    let checks: [(&str, &str, bool, ProbeOutcome); 9] = [
         ("cli", "MakingRest CLI", true, cli),
         ("payload", "Bundled tools", true, payload),
         ("workbench", "Workbench helper", true, workbench),
-        ("analysis", "Binary analysis (Ghidra)", true, analysis),
-        ("cheat_engine", "Cheat Engine bridge", true, cheat_engine),
+        ("analysis", "Binary analysis", true, analysis),
         ("dma_card", "DMA card", false, dma),
         ("target", "Screen, capture and admin probes", true, target),
         ("agent", "DMA helper pairing", false, agent),
@@ -303,6 +289,22 @@ fn read_in_background(
         let _ = send.send(read.map(|_| bytes));
     });
     receive
+}
+
+/// Names a zword MCP executable to use instead of the payload's. The analysis tools in
+/// `makingrest-re`, which the app does not link, read the same variable.
+const ZWORD_MCP_ENV: &str = "MAKINGREST_ZWORD_MCP";
+
+/// How the analysis check describes zword: the override when it names an existing file,
+/// otherwise the payload's copy.
+fn zword_label(
+    named: Option<PathBuf>,
+    bundled: Result<Resolved, PayloadError>,
+) -> Result<String, PayloadError> {
+    if let Some(path) = named.filter(|path| path.is_file()) {
+        return Ok(format!("zword from {}", path.display()));
+    }
+    bundled.map(|resolved| format!("{} {}", resolved.id, resolved.version))
 }
 
 /// The session saved most recently by any run, executor runs included, because it is the
@@ -580,78 +582,25 @@ impl ProbeRunner for SystemProbes {
         if let Err(e) = self.payload() {
             return ProbeOutcome::missing(e.to_string(), e.fix());
         }
-        let ghidra = match self.resolve("ghidra") {
-            Ok(resolved) => resolved,
+        let named = std::env::var_os(ZWORD_MCP_ENV).map(PathBuf::from);
+        let zword = match zword_label(named, self.resolve("zword")) {
+            Ok(label) => label,
             Err(e) => {
                 return ProbeOutcome::missing(
-                    format!("Ghidra headless is not available: {e}"),
-                    e.fix(),
+                    format!("zword is not available: {e}"),
+                    "reinstall MakingRest so the payload includes zword",
                 );
             }
         };
-        let jdk = match self.resolve("jdk") {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                return ProbeOutcome::missing(
-                    format!("the JDK Ghidra runs on is not available: {e}"),
-                    e.fix(),
-                );
-            }
-        };
-        let extras: Vec<String> = ["dnspyex", "detect-it-easy"]
-            .iter()
-            .filter_map(|id| {
-                self.resolve(id)
-                    .ok()
-                    .map(|resolved| format!("{} {}", resolved.id, resolved.version))
-            })
-            .collect();
-        let detail = if extras.is_empty() {
-            format!(
-                "Ghidra {} \u{00b7} JDK {} \u{00b7} local PE and crash tools ready",
-                ghidra.version, jdk.version
-            )
-        } else {
-            format!(
-                "Ghidra {} \u{00b7} JDK {} \u{00b7} {}",
-                ghidra.version,
-                jdk.version,
-                extras.join(" \u{00b7} ")
-            )
-        };
-        ProbeOutcome::ready(detail, Some(ghidra.version))
-    }
-
-    fn cheat_engine(&self) -> ProbeOutcome {
-        if let Err(e) = self.payload() {
-            return ProbeOutcome::missing(e.to_string(), e.fix());
-        }
-        let engine = match self.resolve("cheat-engine") {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                return ProbeOutcome::missing(e.to_string(), e.fix());
-            }
-        };
-        if let Err(e) = self.resolve("cheat-engine-driver") {
-            return ProbeOutcome::missing(e.to_string(), e.fix());
-        }
-        if self.helper().is_none() {
-            return ProbeOutcome::missing(
-                "makingrest-wb is needed to drive the Cheat Engine bridge",
-                "reinstall MakingRest so payload\\bin\\makingrest-wb.exe is present",
-            );
-        }
-        let detail = match self.run_helper(&["ce", "status"]) {
-            Ok(value) if value["ok"].as_bool() == Some(true) => format!(
-                "Cheat Engine {} installed \u{00b7} bridge responding",
-                engine.version
-            ),
-            Ok(_) | Err(_) => format!(
-                "Cheat Engine {} installed \u{00b7} bridge idle, starts on demand",
-                engine.version
-            ),
-        };
-        ProbeOutcome::ready(detail, Some(engine.version))
+        // The PE and crash readers are built in. Any other bundled tool that is missing is
+        // named by the payload check.
+        let mut parts = vec!["local PE and crash tools ready".to_string(), zword];
+        parts.extend(["dnspyex", "detect-it-easy"].iter().filter_map(|id| {
+            self.resolve(id)
+                .ok()
+                .map(|resolved| format!("{} {}", resolved.id, resolved.version))
+        }));
+        ProbeOutcome::ready(parts.join(" \u{00b7} "), None)
     }
 
     fn dma(&self) -> ProbeOutcome {
@@ -837,9 +786,6 @@ mod tests {
         fn analysis(&self) -> ProbeOutcome {
             self.get("analysis")
         }
-        fn cheat_engine(&self) -> ProbeOutcome {
-            self.get("cheat_engine")
-        }
         fn dma(&self) -> ProbeOutcome {
             self.get("dma_card")
         }
@@ -907,7 +853,7 @@ mod tests {
     fn readiness_reports_ready_when_every_probe_succeeds() {
         let report = compose(&FakeProbes::all_ready());
         assert!(report.ready, "{}", report.summary);
-        assert_eq!(report.items.len(), 10);
+        assert_eq!(report.items.len(), 9);
         assert!(
             report
                 .items
@@ -915,14 +861,13 @@ mod tests {
                 .all(|i| i.state == ReadinessState::Ready)
         );
         assert!(report.items.iter().all(|i| i.fix.is_none()));
-        assert!(report.summary.contains("10 of 10"), "{}", report.summary);
+        assert!(report.summary.contains("9 of 9"), "{}", report.summary);
         let ids: Vec<&str> = report.items.iter().map(|i| i.id.as_str()).collect();
         for expected in [
             "cli",
             "payload",
             "workbench",
             "analysis",
-            "cheat_engine",
             "dma_card",
             "target",
             "agent",
@@ -933,7 +878,7 @@ mod tests {
         }
         assert!(!ids.contains(&"rea"), "old REA check is gone: {ids:?}");
         let analysis = report.items.iter().find(|i| i.id == "analysis").unwrap();
-        assert_eq!(analysis.title, "Binary analysis (Ghidra)");
+        assert_eq!(analysis.title, "Binary analysis");
         assert!(analysis.required);
         assert!(
             !report.items.iter().any(|i| i.title.contains("REA")),
@@ -941,13 +886,88 @@ mod tests {
         );
     }
 
+    /// A payload whose manifest lists `ids`, each with its file in place.
+    fn probes_with_payload(dir: &Path, ids: &[&str]) -> SystemProbes {
+        let payload_dir = dir.join("payload");
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        let mut entries = serde_json::Map::new();
+        for id in ids {
+            let file = format!("{id}.exe");
+            std::fs::write(payload_dir.join(&file), "").unwrap();
+            entries.insert(
+                id.to_string(),
+                serde_json::json!({
+                    "version": "1.2.3",
+                    "kind": "file",
+                    "path": file,
+                    "bytes": 0,
+                    "sha256": "",
+                    "source": "bundle",
+                }),
+            );
+        }
+        std::fs::write(
+            payload_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 1,
+                "payload_version": "1.0.0",
+                "target": "test",
+                "generated_at": "",
+                "entries": entries,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let probes = SystemProbes {
+            state_dir: dir.to_path_buf(),
+            payload: OnceLock::new(),
+        };
+        probes.payload.set(Payload::open(dir)).unwrap();
+        probes
+    }
+
+    #[test]
+    fn analysis_needs_zword_from_the_payload_or_the_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let without = probes_with_payload(&dir.path().join("without"), &["dnspyex"]);
+        let with = probes_with_payload(
+            &dir.path().join("with"),
+            &["zword", "dnspyex", "detect-it-easy"],
+        );
+
+        assert_eq!(
+            zword_label(None, with.resolve("zword")).unwrap(),
+            "zword 1.2.3"
+        );
+        assert!(zword_label(None, without.resolve("zword")).is_err());
+        let named = dir.path().join("zword-mcp.exe");
+        assert!(zword_label(Some(named.clone()), without.resolve("zword")).is_err());
+        std::fs::write(&named, "").unwrap();
+        let label = zword_label(Some(named.clone()), without.resolve("zword")).unwrap();
+        assert!(label.contains(&named.display().to_string()), "{label}");
+
+        // A developer's override would answer for the payload here.
+        if std::env::var_os(ZWORD_MCP_ENV).is_none() {
+            let missing = without.analysis();
+            assert_eq!(missing.state, ReadinessState::Missing);
+            assert!(missing.detail.contains("zword"), "{}", missing.detail);
+            assert!(missing.fix.unwrap().contains("zword"));
+
+            let ready = with.analysis();
+            assert_eq!(ready.state, ReadinessState::Ready);
+            for tool in ["zword 1.2.3", "dnspyex 1.2.3", "detect-it-easy 1.2.3"] {
+                assert!(ready.detail.contains(tool), "{tool}: {}", ready.detail);
+            }
+        }
+    }
+
     #[test]
     fn analysis_missing_reports_a_fix_without_an_install_action() {
         let report = compose(&FakeProbes::all_ready().with(
             "analysis",
             ProbeOutcome::missing(
-                "Ghidra headless is not available",
-                "run `makingrest-wb payload verify ghidra`, or reinstall MakingRest",
+                "the bundled tools were not found",
+                "run `makingrest-wb payload verify-all`, or reinstall MakingRest",
             ),
         ));
         let item = report.items.iter().find(|i| i.id == "analysis").unwrap();
@@ -960,9 +980,9 @@ mod tests {
     #[test]
     fn readiness_lists_each_check_and_marks_missing_with_a_fix() {
         let report = compose(&FakeProbes::all_ready().with(
-            "cheat_engine",
+            "workbench",
             ProbeOutcome::missing(
-                "Cheat Engine is not installed",
+                "makingrest-wb was not found",
                 "reinstall MakingRest so the payload is complete",
             ),
         ));
@@ -972,23 +992,23 @@ mod tests {
             "{}",
             report.summary
         );
-        let engine = report
+        let workbench = report
             .items
             .iter()
-            .find(|item| item.id == "cheat_engine")
+            .find(|item| item.id == "workbench")
             .unwrap();
-        assert_eq!(engine.state, ReadinessState::Missing);
+        assert_eq!(workbench.state, ReadinessState::Missing);
         assert_eq!(
-            engine.fix.as_deref(),
+            workbench.fix.as_deref(),
             Some("reinstall MakingRest so the payload is complete")
         );
-        assert_eq!(engine.action.as_deref(), Some("recheck"));
+        assert_eq!(workbench.action.as_deref(), Some("recheck"));
         let others: Vec<&ReadinessItem> = report
             .items
             .iter()
-            .filter(|item| item.id != "cheat_engine")
+            .filter(|item| item.id != "workbench")
             .collect();
-        assert_eq!(others.len(), 9);
+        assert_eq!(others.len(), 8);
         assert!(
             others
                 .iter()

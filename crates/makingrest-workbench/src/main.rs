@@ -37,11 +37,6 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::mem::MemCmd,
     },
-    /// Drive the stealth Cheat Engine bridge.
-    Ce {
-        #[command(subcommand)]
-        cmd: cmd::ce::CeCmd,
-    },
     /// Show, check, choose, and start the local memory providers.
     Backend {
         #[command(subcommand)]
@@ -80,7 +75,7 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::agent::AgentCmd,
     },
-    /// PE inspection, disassembly, xrefs, decompile, and signatures.
+    /// PE inspection, disassembly, xrefs, and signatures.
     Static {
         #[command(subcommand)]
         cmd: cmd::statics::StaticCmd,
@@ -115,7 +110,6 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Payload { cmd } => cmd::payload::run(cmd),
         Command::Mem { cmd } => cmd::mem::run(cmd),
-        Command::Ce { cmd } => cmd::ce::run(cmd),
         Command::Backend { cmd } => cmd::backend::run(cmd),
         Command::Session { cmd } => cmd::session::run(cmd),
         Command::Target { cmd } => cmd::target::run(cmd),

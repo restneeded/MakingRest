@@ -54,7 +54,7 @@ impl From<TypedFailure> for ErrorEnvelope {
             fix,
             attempts,
         } = failure;
-        // The Cheat Engine bridge and the agent send their own codes, so those are checked.
+        // The agent sends its own codes, so those are checked.
         let (code, message) = if is_code(&code) {
             (code, message)
         } else {
@@ -146,15 +146,15 @@ mod tests {
     fn every_failure_becomes_a_valid_envelope() {
         for (code, message, fix) in [
             ("ProcessNotFound", "no process with pid 1", "check the pid"),
-            ("CeError", "", ""),
+            ("AgentError", "", ""),
             ("", "no code", "x"),
-            ("lua error 3", "bad script", "fix it"),
+            ("agent error 3", "bad reply", "fix it"),
         ] {
             assert_error(&envelope(code, message, fix));
         }
-        let odd = envelope("lua error 3", "bad script", "fix it");
+        let odd = envelope("agent error 3", "bad reply", "fix it");
         assert_eq!(odd["code"], UNKNOWN_CODE);
-        assert_eq!(odd["message"], "lua error 3: bad script");
+        assert_eq!(odd["message"], "agent error 3: bad reply");
     }
 
     #[test]
@@ -167,7 +167,7 @@ mod tests {
             "InvalidArgument",
             "DeliveredUnknown",
             "ResponseMismatch",
-            "CeUnavailable",
+            "DmaUnavailable",
             "VerifyFailed",
             "SomethingNew",
         ] {

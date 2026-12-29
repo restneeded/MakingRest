@@ -20,12 +20,10 @@ pub const PROFILE_SCHEMA: u32 = 1;
 pub enum Capability {
     AnalysisNative,
     AnalysisDotnet,
-    AnalysisCallGraph,
     AnalysisCrash,
     DumpEngine,
     StaticTools,
     MemoryLocal,
-    MemoryCeBridge,
     MemoryDma,
     AgentRemote,
     BuildExternal,
@@ -264,12 +262,11 @@ pub struct ProfileItem {
 }
 
 /// All analysis tools, in display order.
-pub const ALL_RE_TOOLS: [&str; 9] = [
+pub const ALL_RE_TOOLS: [&str; 8] = [
     "re_probe",
     "re_inspect",
     "re_search",
     "re_decompile",
-    "re_trace",
     "re_evidence",
     "re_crash_analyze",
     "re_crash_logs",
@@ -296,7 +293,6 @@ pub fn resolve(inputs: &ProfileInputs) -> ToolProfile {
     match target_kind {
         TargetKindHint::Unknown | TargetKindHint::NativePe | TargetKindHint::Source => {
             capabilities.insert(Capability::AnalysisNative);
-            capabilities.insert(Capability::AnalysisCallGraph);
         }
         TargetKindHint::DotNet => {
             capabilities.insert(Capability::AnalysisDotnet);
@@ -307,7 +303,6 @@ pub fn resolve(inputs: &ProfileInputs) -> ToolProfile {
         }
         TargetKindHint::UnityIl2Cpp | TargetKindHint::Unreal => {
             capabilities.insert(Capability::AnalysisNative);
-            capabilities.insert(Capability::AnalysisCallGraph);
         }
     }
 
@@ -318,17 +313,15 @@ pub fn resolve(inputs: &ProfileInputs) -> ToolProfile {
     match inputs.mode {
         Mode::External => {
             capabilities.insert(Capability::MemoryLocal);
-            capabilities.insert(Capability::MemoryCeBridge);
             capabilities.insert(Capability::BuildExternal);
             capabilities.insert(Capability::LaunchLocal);
-            helper.extend(["mem", "ce", "goal"]);
+            helper.extend(["mem", "goal"]);
         }
         Mode::Internal => {
             capabilities.insert(Capability::MemoryLocal);
-            capabilities.insert(Capability::MemoryCeBridge);
             capabilities.insert(Capability::BuildInternal);
             capabilities.insert(Capability::LaunchLocal);
-            helper.extend(["mem", "ce", "goal"]);
+            helper.extend(["mem", "goal"]);
         }
         Mode::Dma => {
             capabilities.insert(Capability::MemoryDma);
@@ -459,7 +452,7 @@ fn engine_recipe(kind: TargetKindHint) -> &'static str {
             "Target engine is not known yet. Use `re_probe` and `target probe`, then `session init`; `dump` works best once the engine is known."
         }
         TargetKindHint::NativePe | TargetKindHint::Source => {
-            "Native target. Use `re_inspect` PE views, `re_search`, `re_decompile` (Ghidra C + capstone assembly), `re_trace` call graph/path/feature, `static`, and `dump import` for engine dumps."
+            "Native target. Use `re_inspect` PE views, `re_search`, `re_decompile` (`pseudocode` when `re_probe` lists Zword as ready; `assembly`, `callers`, and `callees` always), `static`, and `dump import` for engine dumps."
         }
         TargetKindHint::DotNet => {
             "Managed .NET target. Use `re_inspect` views `types`/`native`, `re_decompile` C#/IL, `re_search` symbols, and optional `dump import`."
@@ -471,7 +464,7 @@ fn engine_recipe(kind: TargetKindHint) -> &'static str {
             "Unity IL2CPP target. `re_probe` `GameAssembly.dll`; `dump run ... --engine unity_il2cpp` (Zircon) or import Il2CppDumper output with `dump import --engine unity_il2cpp`."
         }
         TargetKindHint::Unreal => {
-            "Unreal target. Use `re_probe`/`re_trace`, then `dump run ... --engine unreal` (Zircon) or import Dumper-7/UE4SS output with `dump import --engine unreal`."
+            "Unreal target. Use `re_probe`, then `dump run ... --engine unreal` (Zircon) or import Dumper-7/UE4SS output with `dump import --engine unreal`."
         }
     }
 }
@@ -485,11 +478,11 @@ fn build_notes(
     let mut notes = vec![engine_recipe(kind).to_string()];
     match inputs.mode {
         Mode::External => notes.push(
-            "External build: `build` -> EXE, then `launch`; prefer rendering through a third-party ImGui host, with the standalone click-through overlay as the fallback. Reads use `mem --root auto|process|ce|driver`; CE bridge commands: `ce status|start|script|stop`, `mem trace-writer`."
+            "External build: `build` -> EXE, then `launch`; prefer rendering through a third-party ImGui host, with the standalone click-through overlay as the fallback. Reads use `mem --root auto|process`; `mem trace-writer` lists static code references to a module address."
                 .into(),
         ),
         Mode::Internal => notes.push(
-            "Internal build: `build` -> DLL plus loader; `launch` starts the loader. Rendering belongs in the game's frame callback. Reads use `mem --root auto|process|ce|driver`; CE bridge commands: `ce status|start|script|stop`, `mem trace-writer`."
+            "Internal build: `build` -> DLL plus loader; `launch` starts the loader. Rendering belongs in the game's frame callback. Reads use `mem --root auto|process`; `mem trace-writer` lists static code references to a module address."
                 .into(),
         ),
         Mode::Dma => notes.push(
@@ -499,13 +492,13 @@ fn build_notes(
     }
     match anti_cheat {
         AntiCheatClass::Kernel => {
-            notes.push("Anti-cheat is kernel: prefer driver/CE short-lived reads or DMA.".into())
+            notes.push("Anti-cheat is kernel: DMA mode is recommended.".into())
         }
         AntiCheatClass::DmaAware => {
             notes.push("Anti-cheat is DMA-aware: DMA mode is recommended.".into())
         }
         AntiCheatClass::UserMode => {
-            notes.push("Anti-cheat is user-mode: process or CE reads are acceptable.".into())
+            notes.push("Anti-cheat is user-mode: process reads are acceptable.".into())
         }
         AntiCheatClass::None | AntiCheatClass::Unknown => {}
     }
@@ -540,8 +533,8 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
     if c.contains(&Capability::AnalysisNative) {
         analysis.push(ProfileItem {
             id: "analysis_native".into(),
-            label: "Ghidra native".into(),
-            detail: "Function index, decompile, xrefs, capstone assembly".into(),
+            label: "Native code".into(),
+            detail: "PE views, assembly, callers, callees; pseudocode with Zword".into(),
         });
     }
     if c.contains(&Capability::AnalysisDotnet) {
@@ -549,13 +542,6 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
             id: "analysis_dotnet".into(),
             label: "dnSpyEx .NET".into(),
             detail: "Types, member signatures, C# and IL".into(),
-        });
-    }
-    if c.contains(&Capability::AnalysisCallGraph) {
-        analysis.push(ProfileItem {
-            id: "analysis_call_graph".into(),
-            label: "Call graph".into(),
-            detail: "re_trace call graph, path, and feature search".into(),
         });
     }
     if c.contains(&Capability::AnalysisCrash) {
@@ -585,14 +571,7 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
         memory.push(ProfileItem {
             id: "memory_local".into(),
             label: "Local memory".into(),
-            detail: "mem roots auto, process, ce, driver".into(),
-        });
-    }
-    if c.contains(&Capability::MemoryCeBridge) {
-        memory.push(ProfileItem {
-            id: "memory_ce_bridge".into(),
-            label: "CE bridge".into(),
-            detail: "ce status/start/script/stop and mem trace-writer".into(),
+            detail: "mem roots auto, process".into(),
         });
     }
     if c.contains(&Capability::MemoryDma) {
@@ -733,7 +712,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
             "Probe the target and initialize the session when the engine becomes known."
         }
         TargetKindHint::NativePe | TargetKindHint::Source => {
-            "Use re_inspect PE views, re_search, re_decompile (Ghidra C + capstone assembly), and re_trace call graph/path/feature."
+            "Use re_inspect PE views, re_search, and re_decompile view=assembly, callers, or callees; view=pseudocode when re_probe lists Zword as ready."
         }
         TargetKindHint::DotNet => {
             "For this managed target, prefer re_inspect view=types|native and re_decompile C#/IL by Type.Method; native analysis remains available for accompanying binaries."
@@ -742,18 +721,16 @@ pub fn update_note(profile: &ToolProfile) -> String {
             "Inspect Assembly-CSharp.dll through dnSpyEx (view=types|native, re_decompile C#/IL by Type.Method); use dump import --file <game>_Data/Managed/Assembly-CSharp.dll to store its classes and field offsets."
         }
         TargetKindHint::UnityIl2Cpp => {
-            "Probe GameAssembly.dll; use re_trace for call graphs and dump run --engine unity_il2cpp (Zircon) or import Il2CppDumper output."
+            "Probe GameAssembly.dll; use dump run --engine unity_il2cpp (Zircon) or import Il2CppDumper output."
         }
         TargetKindHint::Unreal => {
-            "Use re_trace for call graphs and dump run --engine unreal (Zircon) or import Dumper-7/UE4SS output."
+            "Use dump run --engine unreal (Zircon) or import Dumper-7/UE4SS output."
         }
     };
     let extra = match profile.anti_cheat {
-        AntiCheatClass::Kernel => {
-            " Anti-cheat is kernel: prefer driver/CE short-lived or DMA reads."
-        }
+        AntiCheatClass::Kernel => " Anti-cheat is kernel: DMA mode is recommended.",
         AntiCheatClass::DmaAware => " Anti-cheat is DMA-aware: DMA mode is recommended.",
-        AntiCheatClass::UserMode => " Anti-cheat is user-mode: process/CE reads are acceptable.",
+        AntiCheatClass::UserMode => " Anti-cheat is user-mode: process reads are acceptable.",
         AntiCheatClass::None | AntiCheatClass::Unknown => "",
     };
     let mut note = format!(
@@ -824,8 +801,7 @@ mod tests {
 
         for p in [&external, &internal] {
             assert!(p.capabilities.contains(&Capability::MemoryLocal));
-            assert!(p.capabilities.contains(&Capability::MemoryCeBridge));
-            assert!(p.helper_commands.contains(&"ce".to_string()));
+            assert!(p.helper_commands.contains(&"mem".to_string()));
             assert!(!p.helper_commands.contains(&"dma".to_string()));
             assert!(!p.helper_commands.contains(&"agent".to_string()));
             assert!(!p.capabilities.contains(&Capability::MemoryDma));
@@ -839,8 +815,6 @@ mod tests {
         assert!(dma.capabilities.contains(&Capability::AgentRemote));
         assert!(dma.capabilities.contains(&Capability::BuildDma));
         assert!(dma.capabilities.contains(&Capability::LaunchRemote));
-        assert!(!dma.capabilities.contains(&Capability::MemoryCeBridge));
-        assert!(!dma.helper_commands.contains(&"ce".to_string()));
         assert!(dma.helper_commands.contains(&"dma".to_string()));
         assert!(dma.helper_commands.contains(&"agent".to_string()));
         assert!(dma.helper_commands.contains(&"mem".to_string()));
@@ -962,41 +936,24 @@ mod tests {
     }
 
     #[test]
-    fn engines_select_analysis_capabilities_and_tool_counts() {
-        let cases: [(Option<EngineFamily>, usize, bool, bool); 8] = [
-            (None, 9, true, true),
-            (Some(EngineFamily::Unknown), 9, true, true),
-            (Some(EngineFamily::Custom("native".into())), 9, true, true),
-            (Some(EngineFamily::DotNet), 9, false, false),
-            (Some(EngineFamily::UnityMono), 9, true, false),
-            (Some(EngineFamily::UnityIl2Cpp), 9, true, true),
-            (Some(EngineFamily::Unreal), 9, true, true),
-            (Some(EngineFamily::Source), 9, true, true),
+    fn engines_select_analysis_capabilities_and_keep_every_tool() {
+        let cases: [(Option<EngineFamily>, bool); 8] = [
+            (None, true),
+            (Some(EngineFamily::Unknown), true),
+            (Some(EngineFamily::Custom("native".into())), true),
+            (Some(EngineFamily::DotNet), false),
+            (Some(EngineFamily::UnityMono), true),
+            (Some(EngineFamily::UnityIl2Cpp), true),
+            (Some(EngineFamily::Unreal), true),
+            (Some(EngineFamily::Source), true),
         ];
-        for (engine, count, native, callgraph) in cases {
+        for (engine, native) in cases {
             let p = resolve(&inputs(Mode::External, engine.clone()));
-            assert_eq!(
-                p.re_tools.len(),
-                count,
-                "engine {:?}: {:?}",
-                engine,
-                p.re_tools
-            );
+            assert_eq!(p.re_tools.len(), 8, "engine {:?}: {:?}", engine, p.re_tools);
             assert_eq!(
                 p.capabilities.contains(&Capability::AnalysisNative),
                 native,
                 "native for {:?}",
-                engine
-            );
-            assert_eq!(
-                p.capabilities.contains(&Capability::AnalysisCallGraph),
-                callgraph,
-                "callgraph for {:?}",
-                engine
-            );
-            assert!(
-                p.re_tools.contains(&"re_trace".to_string()),
-                "stable schema for {:?}",
                 engine
             );
             for base in [
@@ -1028,14 +985,14 @@ mod tests {
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::DotNet);
-        assert_eq!(p.re_tools.len(), 9);
+        assert_eq!(p.re_tools.len(), 8);
 
         // A named engine wins over the target kind.
         let mut i = inputs(Mode::External, Some(EngineFamily::UnityIl2Cpp));
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::UnityIl2Cpp);
-        assert_eq!(p.re_tools.len(), 9);
+        assert_eq!(p.re_tools.len(), 8);
 
         assert_eq!(TargetKindHint::parse("pe"), Some(TargetKindHint::NativePe));
         assert_eq!(
@@ -1076,7 +1033,7 @@ mod tests {
         assert!(ids.contains(&"overlay_menu"));
         assert!(ids.contains(&"desktop_capture"));
         assert!(ids.contains(&"desktop_control"));
-        assert_eq!(v.tool_count, 9);
+        assert_eq!(v.tool_count, 8);
     }
 
     #[test]
@@ -1134,7 +1091,7 @@ mod tests {
         let v = view(&p);
         assert_eq!(v.mode, Mode::Dma);
         assert_eq!(v.engine, EngineFamily::Unreal);
-        assert_eq!(v.tool_count, 9);
+        assert_eq!(v.tool_count, 8);
         let group_ids: Vec<&str> = v.groups.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(group_ids, ["analysis", "memory", "build", "extras"]);
         assert!(v.groups[0].items.iter().any(|i| i.id == "analysis_native"));

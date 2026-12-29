@@ -6,7 +6,7 @@
 use makingrest_re::crash;
 use makingrest_re::{
     Analysis, AnalysisCounters, AnalysisTools, DecompileRequest, DirectAnalysis, ReConfig,
-    ReToolkit, TraceRequest, specs, specs_for,
+    ReToolkit, specs, specs_for,
 };
 use makingrest_static::PeFile as Pe;
 use makingrest_wbcore::{ProfileInputs, resolve as resolve_profile};
@@ -59,7 +59,7 @@ impl FakeAnalysis {
 
 impl Analysis for FakeAnalysis {
     fn tools(&self) -> Value {
-        json!({"ghidra":"ghidra","jdk":"jdk","dnspy":"dnspy","die":"die"})
+        json!({"dnspy":"dnspy","die":"die","zword":"zword"})
     }
 
     fn inspect(
@@ -86,7 +86,13 @@ impl Analysis for FakeAnalysis {
         _cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
         self.record("search");
-        Ok(json!({"kind": kind, "results": []}))
+        match kind {
+            "procedures" => Ok(json!({
+                "procedures": [{"name":"sub_1010","rva":"0x1010","source":"zword"}],
+                "count": 1,
+            })),
+            other => Ok(json!({"kind": other, "results": []})),
+        }
     }
 
     fn decompile(
@@ -112,22 +118,17 @@ impl Analysis for FakeAnalysis {
             "callers" => Ok(json!({
                 "function": format!("sub_{rva:x}"),
                 "rva": rva_s,
-                "callers": [{"from_rva":"0x1020","function":"caller","kind":"call","source":"ghidra"}],
+                "callers": [{"from_rva":"0x1020","function":"caller","kind":"call","source":"zword"}],
                 "count": 1,
             })),
             "callees" => Ok(json!({
                 "function": format!("sub_{rva:x}"),
                 "rva": rva_s,
-                "callees": [{"rva":"0x1040","name":"callee","source":"ghidra"}],
+                "callees": [{"rva":"0x1040","name":"callee","source":"zword"}],
                 "count": 1,
             })),
             other => Err(format!("unknown view `{other}`")),
         }
-    }
-
-    fn trace(&self, req: &TraceRequest, _cancel: &dyn Fn() -> bool) -> Result<Value, String> {
-        self.record("trace");
-        Ok(json!({"mode": req.mode, "nodes": [], "edges": []}))
     }
 
     fn counters(&self) -> AnalysisCounters {
@@ -147,7 +148,7 @@ fn default_engine() -> DirectAnalysis {
     let tools = AnalysisTools::default();
     let dotnet =
         makingrest_re::DotnetAnalysis::new(None, std::env::temp_dir(), Duration::from_secs(1));
-    DirectAnalysis::with_parts(tools, None, dotnet)
+    DirectAnalysis::with_parts(tools, dotnet)
 }
 
 fn kit_with_fake(cfg: ReConfig) -> (ReToolkit, std::sync::Arc<FakeAnalysis>) {
@@ -228,6 +229,7 @@ fn routing_speed() {
         json!({"path": binary, "address": "0x140001010"}),
     );
     let first_ms = start.elapsed().as_secs_f64() * 1000.0;
+    // The default view of native code is pseudocode.
     assert!(first["result"]["pseudocode"].is_string(), "{first}");
 
     let warm = limits["warm_calls"].as_u64().unwrap() as u32;
@@ -258,10 +260,22 @@ fn routing_speed() {
     );
     let diagnosis_ms = start.elapsed().as_secs_f64() * 1000.0;
     let behind = fake.calls() - before;
-    assert!(
-        correlated["sites"][0]["pseudocode"]["pseudocode"].is_string(),
+    // Native code: the fault site is read as pseudocode, assembly, and callers.
+    let site = &correlated["sites"][0];
+    assert!(site["pseudocode"]["pseudocode"].is_string(), "{correlated}");
+    assert_eq!(
+        site["assembly"]["around_fault"],
+        json!(["=> 0x1024 ret"]),
         "{correlated}"
     );
+    assert_eq!(
+        site["callers"]["callers"][0]["function"], "caller",
+        "{correlated}"
+    );
+    // Any further frame in the module is read as pseudocode too.
+    for site in &correlated["sites"].as_array().unwrap()[1..] {
+        assert!(site["pseudocode"]["pseudocode"].is_string(), "{correlated}");
+    }
     let model_calls = 2;
 
     report(

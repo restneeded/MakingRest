@@ -1,11 +1,9 @@
-use makingrest_access::driver::{DriverConfig, DriverIo, DriverRoot};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo};
 use makingrest_access::snapshot::{
     DiffFilter, LaunchMatch, Snapshot, SnapshotRegion, diff, snapshot,
 };
-use makingrest_access::value::{decode, encode};
+use makingrest_access::value::decode;
 use makingrest_wbcore::ids::ValueType;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// A small in-memory root for snapshot/diff tests.
@@ -1349,71 +1347,6 @@ fn changes_are_found_when_a_region_grows_or_splits() {
     assert_eq!(result.no_change.unwrap().bytes_compared, 0);
 }
 
-struct MockDriverIo {
-    mem: Mutex<HashMap<u64, Vec<u8>>>,
-    writable: bool,
-}
-
-impl DriverIo for MockDriverIo {
-    fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
-        let mem = self.mem.lock().unwrap();
-        let Some(bytes) = mem.get(&addr) else {
-            return Err(format!("unmapped 0x{addr:x}"));
-        };
-        Ok(bytes[..len.min(bytes.len())].to_vec())
-    }
-
-    fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
-        if !self.writable {
-            return Err("read-only".into());
-        }
-        self.mem.lock().unwrap().insert(addr, bytes.to_vec());
-        Ok(())
-    }
-
-    fn writable(&self) -> bool {
-        self.writable
-    }
-}
-
-#[test]
-fn driver_root_reads_writes_and_reports_its_limits() {
-    let mut mem = HashMap::new();
-    mem.insert(0x5000u64, 42u32.to_le_bytes().to_vec());
-    let root = DriverRoot::with_io(
-        Box::new(MockDriverIo {
-            mem: Mutex::new(mem),
-            writable: true,
-        }),
-        7,
-    );
-    assert_eq!(root.info().kind, "driver");
-    assert!(root.info().writable);
-    let raw = root.read_exact(0x5000, 4).unwrap();
-    let decoded = decode(ValueType::U32, &raw).unwrap();
-    assert_eq!(decoded.value, 42);
-    root.write(0x5000, &encode(ValueType::U32, "99").unwrap())
-        .unwrap();
-    let raw = root.read_exact(0x5000, 4).unwrap();
-    assert_eq!(decode(ValueType::U32, &raw).unwrap().value, 99);
-    assert_eq!(root.regions().unwrap_err().code, "Unsupported");
-    assert_eq!(root.modules().unwrap_err().code, "Unsupported");
-    assert_eq!(root.read(0x9000, 4).unwrap_err().code, "ReadFailed");
-
-    let readonly = DriverRoot::with_io(
-        Box::new(MockDriverIo {
-            mem: Mutex::new(HashMap::new()),
-            writable: false,
-        }),
-        7,
-    );
-    assert_eq!(
-        readonly.write(0x5000, &[1]).unwrap_err().code,
-        "DriverWriteUnsupported"
-    );
-    let _ = DriverConfig::default();
-}
-
 mod pointer_path {
     use super::*;
     use makingrest_access::resolve_pointer_path;
@@ -1526,6 +1459,7 @@ mod windows {
     use super::*;
     use makingrest_access::roots::process::{ProcessRoot, find_process};
     use makingrest_wbcore::AddressRef;
+    use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
 
@@ -1793,8 +1727,8 @@ mod windows {
     }
 
     #[test]
-    fn open_auto_falls_back_to_the_process_handle_without_ce() {
+    fn open_auto_uses_the_process_handle() {
         let root = makingrest_access::open_auto(std::process::id()).unwrap();
-        assert!(matches!(root.info().kind.as_str(), "process" | "ce"));
+        assert_eq!(root.info().kind, "process");
     }
 }
