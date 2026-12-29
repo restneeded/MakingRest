@@ -1599,6 +1599,147 @@ fn frames_are_classified_by_their_visibility() {
     }
 }
 
+/// The recipe of `generations`, whose visibility is stale after 100 ms.
+fn visual_aged() -> VisualStatus {
+    let mut visual = visual_seen(flag("u32"));
+    let mut role = named("visibility_generation", components(&[0x18, 0x34], "u32"));
+    role.max_age_ms = Some(100);
+    visual.roles.push(role);
+    visual
+}
+
+/// A frame at `timestamp_ms` of entities at `world` that can be seen, each with its generation,
+/// or no way to it.
+fn aged(
+    sequence: u64,
+    timestamp_ms: u64,
+    world: [f64; 3],
+    generations: &[Option<u32>],
+) -> SceneFrame {
+    let mut root = scene_root(&vec![(world, SHOWN); generations.len()]);
+    for (index, generation) in (0..).zip(generations) {
+        let base = entity(index);
+        put(&mut root, base + 0x10, &1u32.to_le_bytes());
+        put(&mut root, base + 0x18, &[0; 8]);
+        if let Some(generation) = generation {
+            put(&mut root, base + 0x18, &(base + 0x40).to_le_bytes());
+            put(&mut root, base + 0x74, &generation.to_le_bytes());
+        }
+    }
+    let stamp = FrameStamp {
+        sequence,
+        timestamp_ms,
+    };
+    evaluate_scene_at(&root, &visual_aged(), 800, 400, 10, stamp).unwrap()
+}
+
+/// When a frame was read, and the generation of each of its entities.
+type Step<'a> = (u64, &'a [Option<u32>]);
+
+/// Frames of entities that move all the time.
+fn aging(steps: &[Step]) -> Vec<SceneFrame> {
+    (0u64..)
+        .zip(steps)
+        .map(|(at, &(ms, generations))| {
+            let world = if at % 2 == 0 { SHOWN } else { FARTHER };
+            aged(at, 1000 + ms, world, generations)
+        })
+        .collect()
+}
+
+#[test]
+fn an_entity_keeps_its_raw_visibility_generation() {
+    let frame = aged(0, 1000, SHOWN, &[Some(0x0102), None]);
+    let found = frame.entities[0].visibility_generation.as_ref().unwrap();
+    assert_eq!(found.raw.role, "visibility_generation");
+    assert_eq!(found.raw.address, entity(0) + 0x74);
+    assert_eq!(found.raw.bytes, [2, 1, 0, 0]);
+    assert_eq!(found.max_age_ms, 100);
+    let value = serde_json::to_value(&frame).unwrap();
+    let generation = &value["entities"][0]["visibility_generation"];
+    assert_eq!(generation["max_age_ms"], 100);
+    assert_eq!(generation["raw"]["bytes"], serde_json::json!([2, 1, 0, 0]));
+
+    // One that cannot be read is an error, and the entity stays.
+    assert_eq!(frame.entities[1].visibility_generation, None);
+    let role = "visibility_generation";
+    let wanted = [(entity(1), role, None, "PointerUnreadable")];
+    assert_eq!(bone_errors(&frame), wanted);
+
+    let mut visual = visual_aged();
+    visual.roles.last_mut().unwrap().max_age_ms = None;
+    let root = scene_root(&[(SHOWN, SHOWN)]);
+    let err = evaluate_scene(&root, &visual, 800, 400, 10).unwrap_err();
+    assert_eq!(err.code, "InvalidArgument");
+    assert_eq!(root.reads(), []);
+}
+
+#[test]
+fn a_visibility_generation_is_stale_at_its_maximum_age() {
+    const A: &[Option<u32>] = &[Some(1)];
+    const B: &[Option<u32>] = &[Some(2)];
+    const LOST: &[Option<u32>] = &[None];
+    let cases: [(&str, &[Step], &str); 14] = [
+        ("fresh", &[(0, A), (99, A)], "NoFailure"),
+        ("exact", &[(0, A), (100, A)], "StaleVisibility"),
+        ("stale", &[(0, A), (500, A)], "StaleVisibility"),
+        ("adds up", &[(0, A), (60, A), (120, A)], "StaleVisibility"),
+        ("changes", &[(0, A), (500, B)], "NoFailure"),
+        ("changes in time", &[(0, A), (99, B), (198, B)], "NoFailure"),
+        (
+            "stale after a change",
+            &[(0, A), (99, B), (199, B)],
+            "StaleVisibility",
+        ),
+        ("changes back", &[(0, A), (60, B), (120, A)], "NoFailure"),
+        (
+            "stale before a change",
+            &[(0, A), (100, A), (101, B)],
+            "StaleVisibility",
+        ),
+        // A frame without the entity or its generation is not a change.
+        (
+            "gone between",
+            &[(0, A), (50, &[]), (100, A)],
+            "StaleVisibility",
+        ),
+        ("gone for less", &[(0, A), (50, &[]), (99, A)], "NoFailure"),
+        (
+            "lost between",
+            &[(0, A), (50, LOST), (100, A)],
+            "StaleVisibility",
+        ),
+        ("lost for less", &[(0, A), (50, LOST), (99, A)], "Tearing"),
+        (
+            "one of two",
+            &[(0, &[Some(1), Some(1)]), (100, &[Some(2), Some(1)])],
+            "StaleVisibility",
+        ),
+    ];
+    for (name, steps, wanted) in cases {
+        assert_eq!(classify_scene(&aging(steps)).code(), wanted, "{name}");
+    }
+}
+
+#[test]
+fn one_frame_has_no_stale_visibility() {
+    let frame = aged(0, u64::MAX, SHOWN, &[Some(0), Some(1)]);
+    assert_eq!(classify_scene(&[frame]), SceneFailure::NoFailure);
+}
+
+#[test]
+fn a_still_scene_is_a_stale_transform_while_its_generation_changes() {
+    let still =
+        |generation, ms: u64| aged(u64::from(ms > 0), 1000 + ms, SHOWN, &[Some(generation)]);
+    let frames = [still(1, 0), still(2, 100)];
+    assert!(frames[0].same_scene(&frames[1]));
+    assert_eq!(classify_scene(&frames), SceneFailure::StaleTransform);
+    let frames = [still(1, 0), still(1, 99)];
+    assert_eq!(classify_scene(&frames), SceneFailure::StaleTransform);
+    let frames = [still(1, 0), still(1, 100)];
+    assert_eq!(classify_scene(&frames), SceneFailure::StaleVisibility);
+}
+
 /// The first bone of an entity in `boned`.
 fn skeleton(index: u64) -> u64 {
     BASE + 0x400 + index * 0x100

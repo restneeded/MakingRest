@@ -14,6 +14,8 @@ pub enum SceneFailure {
     EmptyTargets,
     /// The camera of a frame has a value that is not finite, or gives every position a `w` of 0.
     WrongCamera,
+    /// The visibility generation of an entity did not change for its `max_age_ms` or longer.
+    StaleVisibility,
     /// Every frame has the same camera and entities, and at least one entity could be read.
     StaleTransform,
     /// The list keeps an entity that has the same errors in at least 2 frames and was never read
@@ -32,6 +34,7 @@ impl SceneFailure {
             Self::NoFailure => "NoFailure",
             Self::EmptyTargets => "EmptyTargets",
             Self::WrongCamera => "WrongCamera",
+            Self::StaleVisibility => "StaleVisibility",
             Self::StaleTransform => "StaleTransform",
             Self::PooledEntity => "PooledEntity",
             Self::Tearing => "Tearing",
@@ -41,8 +44,8 @@ impl SceneFailure {
 }
 
 /// The first failure that `frames` show, in the order of [`SceneFailure`]. The frames must be of
-/// one check, in the order they were read. One frame cannot show a stale transform, a pooled
-/// entity, or tearing.
+/// one check, in the order they were read. One frame cannot show a stale visibility, a stale
+/// transform, a pooled entity, or tearing.
 pub fn classify_scene(frames: &[SceneFrame]) -> SceneFailure {
     if frames
         .iter()
@@ -56,6 +59,9 @@ pub fn classify_scene(frames: &[SceneFrame]) -> SceneFailure {
     if let [first, rest @ ..] = frames
         && !rest.is_empty()
     {
+        if has_stale_visibility(frames) {
+            return SceneFailure::StaleVisibility;
+        }
         if !first.entities.is_empty() && rest.iter().all(|frame| frame.same_scene(first)) {
             return SceneFailure::StaleTransform;
         }
@@ -87,6 +93,28 @@ fn has_usable_camera(frame: &SceneFrame) -> bool {
         matrix.0.iter().all(|value| value.is_finite())
             && matrix.0[12..].iter().any(|value| *value != 0.0)
     })
+}
+
+/// Whether the generation of an entity stays the same for its maximum age. A frame without the
+/// entity or its generation shows no change, so the age goes on from the last one that was read.
+fn has_stale_visibility(frames: &[SceneFrame]) -> bool {
+    // The last generation of each entity, and when it was first read.
+    let mut since: HashMap<u64, (&[u8], u64)> = HashMap::new();
+    for frame in frames {
+        for found in &frame.entities {
+            let Some(generation) = &found.visibility_generation else {
+                continue;
+            };
+            let now = (generation.raw.bytes.as_slice(), frame.timestamp_ms);
+            let first = since.entry(found.entity).or_insert(now);
+            if first.0 != now.0 {
+                *first = now;
+            } else if now.1.saturating_sub(first.1) >= generation.max_age_ms {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// What could not be read of an entity in one frame: the role, its bone, and the code.

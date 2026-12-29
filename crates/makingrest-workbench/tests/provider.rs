@@ -1262,6 +1262,65 @@ fn frames_that_change_must_show_no_failure() {
     }
 }
 
+impl Env {
+    /// Adds a visibility to the scene, whose generation never changes.
+    fn bind_generation(&self, max_age_ms: u64) {
+        let session = WorkbenchSession::load(&self.session_path())
+            .unwrap()
+            .unwrap();
+        let mut db = BinaryDb::open(&self.dir.path().join("binary.db")).unwrap();
+        for (name, offset, ty) in [("seen", 0x20, "u8"), ("seen_at", 0x24, "u32")] {
+            db.record_fact(&FactWrite {
+                binary_id: session.binary.as_ref().unwrap().sha256.clone(),
+                kind: "field".into(),
+                key: format!("Entity::{name}"),
+                value: json!({"offset": offset, "ty": ty}),
+                status: FactStatus::Observed,
+                confidence: Confidence::Medium,
+                source: Source::new("test", "1", Provenance::Derived),
+                evidence: None,
+                carried_from: None,
+            })
+            .unwrap();
+        }
+        drop(db);
+        let roles = json!([
+            {"role": "visibility", "kind": "field", "key": "Entity::seen", "evidence": "a"},
+            {"role": "visibility_generation", "kind": "field", "key": "Entity::seen_at",
+             "max_age_ms": max_age_ms, "evidence": "a"},
+        ]);
+        let (exit, value) = self.wb(&["goal", "visual-bind", "--batch", &roles.to_string()]);
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(value["visual"]["status"], "READY", "{value}");
+    }
+}
+
+#[test]
+fn a_stale_visibility_fails_a_check_but_not_a_stream() {
+    // One scene moves, and the other is the same in every frame.
+    for mode in ["scene-healthy", "scene"] {
+        let env = Env::with_scene(mode);
+        env.bind_generation(1);
+        // The frames are at least 5 ms apart, so the generation is always too old.
+        let (exit, mut value) = env.check_frames("3", "5");
+        assert_eq!(exit, 1, "{mode}: {value}");
+        assert_eq!(value["code"], "SceneValidationFailed", "{mode}: {value}");
+        assert_eq!(value["classification"], "StaleVisibility", "{mode}");
+        let frames = value.as_object_mut().unwrap().remove("frames").unwrap();
+        assert_failed_result(&value);
+        let generation = &frames[0]["entities"][0]["visibility_generation"];
+        assert_eq!(generation["max_age_ms"], 1, "{mode}: {generation}");
+        assert_eq!(generation["raw"]["address"], 0x1124, "{mode}: {generation}");
+
+        let (exit, streamed, errors) = env.stream("3", "5");
+        assert_eq!((exit, errors.as_str()), (0, ""), "{mode}");
+        assert_eq!(streamed.len(), 3, "{mode}");
+
+        let (exit, value) = env.check_scene();
+        assert_eq!(exit, 0, "{mode}: {value}");
+    }
+}
+
 /// The frame without when it was read.
 fn unstamped(frame: &Value) -> Value {
     let mut frame = frame.clone();

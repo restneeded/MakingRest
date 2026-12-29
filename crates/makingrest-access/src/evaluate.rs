@@ -51,10 +51,16 @@ pub struct SceneFrame {
 }
 
 impl SceneFrame {
-    /// Whether both frames read the same, whenever that was.
+    /// Whether both frames read the same, whenever that was. The generations of the visibility
+    /// are not compared: they can count on while nothing in the scene changes.
     pub fn same_scene(&self, other: &Self) -> bool {
         self.camera == other.camera
-            && self.entities == other.entities
+            && self.entities.len() == other.entities.len()
+            && self
+                .entities
+                .iter()
+                .zip(&other.entities)
+                .all(|(found, other)| found.same_entity(other))
             && self.errors == other.errors
     }
 }
@@ -70,6 +76,14 @@ pub enum Visibility {
     /// The flag could not be read, and the reason is in the errors of the frame. Or it is of a
     /// bone that the mask of the recipe has no bit for, which is not an error.
     Unknown,
+}
+
+/// The value that changes when the game updates the visibility of an entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VisibilityGeneration {
+    pub raw: EvaluatedRole,
+    /// The visibility is stale when the bytes have not changed for so long.
+    pub max_age_ms: u64,
 }
 
 /// One bone of an entity. The screen point is `None` unless the status is `OnScreen`.
@@ -99,6 +113,8 @@ pub struct SceneEntity {
     /// `None` when the recipe has no head position.
     pub head_status: Option<ProjectionStatus>,
     pub visibility: Visibility,
+    /// `None` when the recipe has no generation, or when it or the visibility could not be read.
+    pub visibility_generation: Option<VisibilityGeneration>,
     /// The bones that the links and the hitbox of the recipe name, each one once. Empty when the
     /// recipe has no skeleton, or the entity has none that can be found.
     pub bones: Vec<SceneBone>,
@@ -106,13 +122,43 @@ pub struct SceneEntity {
     pub bone_links: Vec<(u32, u32)>,
 }
 
+impl SceneEntity {
+    /// Whether everything but the generation of the visibility is the same.
+    fn same_entity(&self, other: &Self) -> bool {
+        // Without `..`, so that a new field cannot be forgotten here.
+        let Self {
+            entity,
+            world,
+            world_screen,
+            world_status,
+            head,
+            head_screen,
+            head_status,
+            visibility,
+            visibility_generation: _,
+            bones,
+            bone_links,
+        } = self;
+        *entity == other.entity
+            && *world == other.world
+            && *world_screen == other.world_screen
+            && *world_status == other.world_status
+            && *head == other.head
+            && *head_screen == other.head_screen
+            && *head_status == other.head_status
+            && *visibility == other.visibility
+            && *bones == other.bones
+            && *bone_links == other.bone_links
+    }
+}
+
 /// Why an entity of the list is not in the scene, or why its visibility, a bone, or the
 /// visibility of a bone is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SceneError {
     pub entity: u64,
-    /// The role that could not be read. For `visibility`, `skeleton_root` and `bone_visibility`
-    /// the entity is still in the scene.
+    /// The role that could not be read. For `visibility`, `visibility_generation`,
+    /// `skeleton_root` and `bone_visibility` the entity is still in the scene.
     pub role: &'static str,
     /// The index of the bone that could not be read. `None` for `skeleton_root` when the array
     /// of the bones could not be found, and for `bone_visibility` when its mask could not be read
@@ -184,6 +230,15 @@ pub fn evaluate_scene_at(
     if let Some(role) = visibility {
         check_type(role, FLAGS)?;
     }
+    let generation = find("visibility_generation")
+        .map(|role| match role.max_age_ms {
+            Some(max_age_ms) => Ok((role, max_age_ms)),
+            None => Err(TypedFailure::invalid_argument(
+                "the role visibility_generation has no max_age_ms",
+                "store the role with the max_age_ms after which the visibility is stale",
+            )),
+        })
+        .transpose()?;
     let skeleton = find("skeleton_root")
         .map(|role| Skeleton::new(role, find("bone_links"), find("hitbox_bone")))
         .transpose()?;
@@ -236,6 +291,19 @@ pub fn evaluate_scene_at(
                         errors.push(failed(error)?);
                         Visibility::Unknown
                     }
+                };
+                // Without the visibility there is nothing that could be stale.
+                let visibility_generation = match generation {
+                    Some((role, max_age_ms)) if visibility != Visibility::Unknown => {
+                        match read(role) {
+                            Ok(raw) => Some(VisibilityGeneration { raw, max_age_ms }),
+                            Err(error) => {
+                                errors.push(failed(error)?);
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
                 };
                 let mut bones = Vec::new();
                 if let Some(skeleton) = &skeleton {
@@ -306,6 +374,7 @@ pub fn evaluate_scene_at(
                     head_screen: projected.and_then(|(point, _)| point),
                     head_status: projected.map(|(_, status)| status),
                     visibility,
+                    visibility_generation,
                     bones,
                     bone_links: skeleton
                         .as_ref()

@@ -191,7 +191,7 @@ pub struct VisualCheckArgs {
     maximum: usize,
     /// How many times to read them, up to 120. With more than 1, a frame must differ from
     /// the others and the `classification` must be NoFailure, except with --stream. A failed
-    /// check also has the frames and the classification, such as StaleTransform or PooledEntity.
+    /// check also has the frames and the classification, such as StaleTransform or StaleVisibility.
     #[arg(long, default_value_t = 1)]
     frames: u32,
     /// The milliseconds to wait between frames, up to 1000.
@@ -305,7 +305,15 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         "frame_count": captured.len(),
         "frames": captured,
     });
-    let error = if captured.iter().all(|frame| frame.same_scene(&captured[0])) {
+    let still = captured.iter().all(|frame| frame.same_scene(&captured[0]));
+    let error = if failure == SceneFailure::StaleVisibility {
+        // Also when nothing else changes, because the visibility is what cannot be trusted.
+        Some(TypedFailure::new(
+            "SceneValidationFailed",
+            format!("the {frames} frames of the scene show {}", failure.code()),
+            validation_fix(failure),
+        ))
+    } else if still {
         Some(TypedFailure::new(
             "FrameNotAdvancing",
             format!("all {frames} frames of the scene are the same"),
@@ -353,9 +361,12 @@ fn not_advancing_fix(failure: SceneFailure) -> &'static str {
     }
 }
 
-/// What to do about frames that change but show `failure`.
+/// What to do about frames that show `failure`, other than being all the same.
 fn validation_fix(failure: SceneFailure) -> &'static str {
     match failure {
+        SceneFailure::StaleVisibility => {
+            "the visibility_generation of an entity did not change for its max_age_ms: check that the game is running and updates the visibility of every entity, and the field and max_age_ms of the role"
+        }
         SceneFailure::PooledEntity => {
             "an entity in `errors` can never be read: check the entity_list and list_stride roles and the `role` of its error, and that the list has only live entities"
         }
