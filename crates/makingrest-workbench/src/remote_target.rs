@@ -73,6 +73,12 @@ impl RemoteGame {
         })
     }
 
+    /// The full path on the paired machine of a file below the program's folder.
+    fn path_of(&self, parts: &[&str]) -> String {
+        let dir = self.exe_dir.trim_end_matches(['\\', '/']);
+        format!("{dir}\\{}", parts.join("\\"))
+    }
+
     /// The parts of `path` below the program's folder. `path` is relative to that folder, as
     /// the program's name is, or absolute and inside it. Case and the kind of separator do
     /// not matter.
@@ -163,7 +169,7 @@ impl RemoteFiles<'_> {
                 )
             })?;
         }
-        let remote = format!("{}\\{}", self.game.exe_dir, parts.join("\\"));
+        let remote = self.game.path_of(parts);
         self.agent
             .fetch_target_file(&remote, &dest, MAX_TARGET_FILE_BYTES, &StopSignal::new())?;
         Ok(dest)
@@ -192,19 +198,25 @@ impl RemoteFiles<'_> {
     }
 }
 
-/// A path on this machine for `binary`. A local file is returned as it is. In a DMA run that
-/// declared a game, any other path names a file in the program's folder on the paired machine,
-/// which is copied again each time. Without such a game the path is returned as it is.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the commands that take --binary do not use it yet"
-    )
-)]
-pub fn local_copy(binary: &Path) -> WbResult<PathBuf> {
+/// A binary to analyze, which may be on the paired machine.
+#[derive(Debug)]
+pub struct LocalCopy {
+    /// The file to read on this machine.
+    pub file: PathBuf,
+    /// What to call the binary in anything stored: the path as it was given, or the full path
+    /// on the paired machine when `file` is a copy.
+    pub origin: PathBuf,
+}
+
+/// Finds `binary` on this machine. A local file is used as it is. In a DMA run that declared
+/// a game, any other path names a file in the program's folder on the paired machine, which is
+/// copied again each time. Without such a game the path is used as it is.
+pub fn local_copy(binary: &Path) -> WbResult<LocalCopy> {
     let Some(game) = RemoteGame::declared_unless_local(binary) else {
-        return Ok(binary.to_path_buf());
+        return Ok(LocalCopy {
+            file: binary.to_path_buf(),
+            origin: binary.to_path_buf(),
+        });
     };
     let text = binary.to_str().ok_or_else(|| {
         TypedFailure::invalid_argument(
@@ -214,7 +226,10 @@ pub fn local_copy(binary: &Path) -> WbResult<PathBuf> {
     })?;
     // A refused path never reaches the agent.
     let parts = game.parts(text)?;
-    game.connect()?.fetch(&parts)
+    Ok(LocalCopy {
+        file: game.connect()?.fetch(&parts)?,
+        origin: game.path_of(&parts).into(),
+    })
 }
 
 #[cfg(test)]
@@ -295,6 +310,7 @@ mod tests {
     #[test]
     fn a_local_file_is_not_copied() {
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(local_copy(&exe).unwrap(), exe);
+        let copy = local_copy(&exe).unwrap();
+        assert_eq!((&copy.file, &copy.origin), (&exe, &exe));
     }
 }

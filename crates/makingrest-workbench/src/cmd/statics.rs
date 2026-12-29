@@ -2,6 +2,7 @@
 
 use crate::common;
 use crate::envelope::ErrorEnvelope;
+use crate::remote_target::{LocalCopy, local_copy};
 use clap::Subcommand;
 use makingrest_access::ModuleInfo;
 use makingrest_access::roots::MemoryAccess;
@@ -126,15 +127,17 @@ fn name_replacement(mut failure: TypedFailure, replacement: &str) -> TypedFailur
 
 pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
     match cmd {
-        StaticCmd::Inspect { binary, die } => inspect_cmd(&binary, die),
+        StaticCmd::Inspect { binary, die } => inspect_cmd(&local_copy(&binary)?.file, die),
         StaticCmd::Disasm {
             binary,
             module,
             rva,
             len,
-        } => disasm_cmd(&binary, module.as_deref(), &rva, len)
+        } => local_copy(&binary)
+            .and_then(|binary| disasm_cmd(&binary.file, module.as_deref(), &rva, len))
             .map_err(|e| name_replacement(e, DISASM_REPLACEMENT)),
-        StaticCmd::Xrefs { binary, module, to } => xrefs_cmd(&binary, module.as_deref(), &to)
+        StaticCmd::Xrefs { binary, module, to } => local_copy(&binary)
+            .and_then(|binary| xrefs_cmd(&binary.file, module.as_deref(), &to))
             .map_err(|e| name_replacement(e, XREFS_REPLACEMENT)),
         StaticCmd::Sig { action } => {
             sig_cmd(action).map_err(|e| name_replacement(e, SIGNATURE_REPLACEMENT))
@@ -365,9 +368,9 @@ fn make_signatures(pe: &PeFile, entries: &[MakeEntry], wildcard: bool) -> WbResu
     ))
 }
 
-/// The fact that stores `sig`.
+/// The fact that stores `sig`. `origin` is where the binary really is, not a copy of it.
 fn signature_fact(
-    binary: &Path,
+    origin: &Path,
     binary_id: &str,
     module_hint: &str,
     rva: u64,
@@ -396,7 +399,7 @@ fn signature_fact(
         .with_command(common::command_line()),
         evidence: Some(format!(
             "static sig make at {} + 0x{rva:x}",
-            binary.display()
+            origin.display()
         )),
         carried_from: None,
     }
@@ -405,15 +408,15 @@ fn signature_fact(
 /// Reads, hashes and parses the binary once, however many signatures are made.
 fn make_batch(
     text: &str,
-    binary: &Path,
+    binary: &LocalCopy,
     module_hint: &str,
     wildcard: bool,
 ) -> Result<ExitCode, TypedFailure> {
     let entries = parse_make_batch(text, module_hint)?;
-    let bytes = std::fs::read(binary).map_err(|e| {
+    let bytes = std::fs::read(&binary.file).map_err(|e| {
         TypedFailure::new(
             "FileReadFailed",
-            format!("could not read {}: {e}", binary.display()),
+            format!("could not read {}: {e}", binary.file.display()),
             "check the binary path",
         )
     })?;
@@ -423,7 +426,14 @@ fn make_batch(
         .iter()
         .zip(&signatures)
         .map(|(entry, sig)| {
-            signature_fact(binary, &binary_id, module_hint, entry.rva, &entry.name, sig)
+            signature_fact(
+                &binary.origin,
+                &binary_id,
+                module_hint,
+                entry.rva,
+                &entry.name,
+                sig,
+            )
         })
         .collect();
     let facts = common::open_db()?.record_facts(&writes)?;
@@ -713,8 +723,10 @@ fn sig_cmd(action: SigCmd) -> Result<ExitCode, TypedFailure> {
             batch,
             batch_file,
         } => {
+            let binary = local_copy(&binary)?;
             let module_hint = module.unwrap_or_else(|| {
                 binary
+                    .origin
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "module".into())
@@ -730,18 +742,25 @@ fn sig_cmd(action: SigCmd) -> Result<ExitCode, TypedFailure> {
                 ));
             };
             let rva = parse_num(&at)?;
-            let sig = make_signature_from_file(&binary, rva, len, !no_wildcard)?;
+            let sig = make_signature_from_file(&binary.file, rva, len, !no_wildcard)?;
             let sig_name = name.unwrap_or_else(|| default_name(&module_hint, rva));
-            let binary_id = BinaryId::of_file(&binary)
+            let binary_id = BinaryId::of_file(&binary.file)
                 .map_err(|e| {
                     TypedFailure::new(
                         "HashFailed",
-                        format!("could not hash {}: {e}", binary.display()),
+                        format!("could not hash {}: {e}", binary.file.display()),
                         "check file permissions",
                     )
                 })?
                 .0;
-            let write = signature_fact(&binary, &binary_id, &module_hint, rva, &sig_name, &sig);
+            let write = signature_fact(
+                &binary.origin,
+                &binary_id,
+                &module_hint,
+                rva,
+                &sig_name,
+                &sig,
+            );
             let fact = common::open_db()?.record_fact(&write)?;
             common::print_json(&json!({
                 "ok": true,
