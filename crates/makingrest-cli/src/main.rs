@@ -1344,6 +1344,7 @@ fn workbench_wb_path() -> Option<PathBuf> {
 }
 
 /// Builds the stored workbench settings for a run from config, flags, and the run dir.
+#[allow(clippy::too_many_arguments)]
 fn workbench_settings(
     config: &Config,
     mode_flag: Option<&str>,
