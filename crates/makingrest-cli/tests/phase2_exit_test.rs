@@ -25,6 +25,14 @@ fn makingrest() -> Command {
 }
 
 fn run(args: &[&str], state: &Path) -> Output {
+    let mut args = args.to_vec();
+    let external = args
+        .windows(2)
+        .find(|pair| pair[0] == "--mode")
+        .is_none_or(|pair| pair[1] == "external");
+    if args.first() == Some(&"run") && external {
+        args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
     makingrest()
         .args(args)
         .arg("--state-dir")
@@ -86,6 +94,8 @@ fn failing_test_is_recorded_survives_a_kill_and_ends_verified() {
     let mut child = makingrest()
         .args([
             "run",
+            "--runtime-driver",
+            "ironshield",
             "--goal",
             "Make the tests in this crate pass",
             "--verify",

@@ -265,7 +265,7 @@ export interface MenuTemplateList { templates: MenuTemplate[]; broken: BrokenMen
 export interface RuntimeDriver { id: string; name: string; adapter: string; source: string; }
 export interface BrokenRuntimeDriver { id: string; path: string; error: string; }
 export interface RuntimeDriverList { drivers: RuntimeDriver[]; broken: BrokenRuntimeDriver[]; }
-export interface UserRuntimeDriver { id: string; name: string; adapter: string; }
+export interface UserRuntimeDriver { id: string; name: string; adapter: string; folder?: string; }
 /** What the workbench found wrong with a saved template. `widget` is null for the template itself. */
 export interface MenuCheck {
   diagnostics: { severity: "error" | "warning"; widget: string | null; field: string; message: string; }[];

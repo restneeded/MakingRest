@@ -33,7 +33,7 @@ export function blankDraft(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
-    mode: "external", menuTemplate: "default", gameId: "", overlayProvider: "nvidia", runtimeDriver: "process",
+    mode: "external", menuTemplate: "default", gameId: "", overlayProvider: "nvidia", runtimeDriver: "",
     remoteTarget: "", remoteGameDir: "", localDesktop: false,
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
@@ -53,7 +53,7 @@ export function parseDraft(raw: string | null): Draft {
   if (typeof draft.gameId !== "string") draft.gameId = "";
   if (typeof draft.gameDir !== "string") draft.gameDir = "";
   if (!["nvidia", "steelseries", "discord"].includes(draft.overlayProvider)) draft.overlayProvider = "nvidia";
-  if (typeof draft.runtimeDriver !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(draft.runtimeDriver)) draft.runtimeDriver = "process";
+  if (typeof draft.runtimeDriver !== "string" || draft.runtimeDriver === "process" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(draft.runtimeDriver)) draft.runtimeDriver = "";
   if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
   if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
   draft.localDesktop = draft.localDesktop === true;

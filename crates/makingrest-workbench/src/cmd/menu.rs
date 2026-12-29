@@ -54,6 +54,7 @@ pub fn run(cmd: MenuCmd) -> Result<ExitCode, TypedFailure> {
             // With no sources of its own, the build uses the bundled external scaffold.
             let spec = BuildSpec {
                 mode: "external".into(),
+                driver: "ironshield".into(),
                 defines: vec!["WIN32_LEAN_AND_MEAN".into()],
                 menu: Some(path.to_string_lossy().into_owned()),
                 ..BuildSpec::default()

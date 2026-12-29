@@ -124,6 +124,38 @@ pub fn pinned_menu() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+fn collect_driver_sources(dir: &Path, sources: &mut Vec<PathBuf>) -> WbResult<()> {
+    for entry in std::fs::read_dir(dir).map_err(|e| {
+        TypedFailure::new(
+            "RuntimeDriverUnavailable",
+            format!(
+                "could not read uploaded driver folder {}: {e}",
+                dir.display()
+            ),
+            "replace the driver files in Settings, Drivers",
+        )
+    })? {
+        let path = entry
+            .map_err(|e| {
+                TypedFailure::new(
+                    "RuntimeDriverUnavailable",
+                    e.to_string(),
+                    "replace the uploaded driver",
+                )
+            })?
+            .path();
+        if path.is_dir() {
+            collect_driver_sources(&path, sources)?;
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("c" | "cc" | "cpp" | "cxx")
+        ) {
+            sources.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// Compiles `spec` into `out_dir` and prints the result. `source` is the file the spec came
 /// from, and `spec_dir` is what its relative paths start at.
 pub fn build(
@@ -152,6 +184,12 @@ pub fn build(
     };
     let driver = spec.driver.trim().to_ascii_lowercase();
     let adapter = if driver.is_empty() {
+        if mode == "external" && !spec.no_menu {
+            return Err(TypedFailure::invalid_argument(
+                "an External build needs a memory driver",
+                "set driver = \"ironshield\" or select an uploaded driver",
+            ));
+        }
         "process".to_string()
     } else {
         if mode != "external" {
@@ -235,6 +273,14 @@ pub fn build(
     };
     let effective_overlay = spec.overlay || menu_artifact.is_some();
     let mut sources = resolve_sources(&spec.sources, spec_dir)?;
+    let needs_scaffold = sources.is_empty();
+    let custom_driver = (adapter == "custom").then(|| {
+        runtime_driver::user_files_dir(&makingrest_wbcore::workbench::state_dir(), &driver)
+    });
+    if let Some(dir) = &custom_driver {
+        spec.defines.push("MAKINGREST_DRIVER_CUSTOM".into());
+        collect_driver_sources(dir, &mut sources)?;
+    }
     if adapter == "ironshield" {
         let template = template.as_ref().ok_or_else(|| {
             TypedFailure::new(
@@ -250,7 +296,7 @@ pub fn build(
     }
     // A staged template source still includes the headers beside it in the template.
     let mut template_include = None;
-    if sources.is_empty()
+    if needs_scaffold
         && let Some(staged) =
             templates::stage_template_source(template.as_deref(), "main.cpp", out_dir)
     {
@@ -265,6 +311,11 @@ pub fn build(
         ));
     }
     let mut includes = resolve_includes(&spec.includes, spec_dir)?;
+    if let Some(dir) = &custom_driver
+        && !includes.contains(dir)
+    {
+        includes.push(dir.clone());
+    }
     if menu_artifact.is_some() && !includes.iter().any(|include| include == out_dir) {
         includes.push(out_dir.to_path_buf());
     }

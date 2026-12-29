@@ -125,6 +125,20 @@ fn spec_dir(env: &Env, with_menu: bool) -> (PathBuf, PathBuf) {
     std::fs::write(dir.join("main.cpp"), b"int main() { return 0; }\n").unwrap();
     std::fs::copy(fixture_template(), dir.join("menu.json")).unwrap();
     let spec = dir.join("cheat.toml");
+    let package = env.dir.path().join("fixture-driver");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("driver.txt"), "fixture").unwrap();
+    makingrest_wbcore::runtime_driver::save_user(
+        &env.home,
+        &makingrest_wbcore::UserRuntimeDriver {
+            id: "fixture-driver".into(),
+            name: "Fixture driver".into(),
+            adapter: "custom".into(),
+            folder: Some(package.display().to_string()),
+        },
+        true,
+    )
+    .unwrap();
     let menu_line = if with_menu {
         "menu = \"menu.json\"\n"
     } else {
@@ -133,7 +147,7 @@ fn spec_dir(env: &Env, with_menu: bool) -> (PathBuf, PathBuf) {
     std::fs::write(
         &spec,
         format!(
-            "mode = \"external\"\narch = \"x64\"\nsources = [\"main.cpp\"]\noutput = \"cheat.exe\"\n{menu_line}"
+            "mode = \"external\"\ndriver = \"fixture-driver\"\narch = \"x64\"\nsources = [\"main.cpp\"]\noutput = \"cheat.exe\"\n{menu_line}"
         ),
     )
     .unwrap();
@@ -237,13 +251,13 @@ fn build_falls_back_to_the_run_pinned_workbench_menu() {
 #[test]
 fn a_missing_explicit_menu_template_is_a_typed_failure() {
     let env = Env::new();
-    let dir = env.dir.path().join("missing");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("main.cpp"), b"int main() { return 0; }\n").unwrap();
-    let spec = dir.join("cheat.toml");
+    let (spec, dir) = spec_dir(&env, false);
     std::fs::write(
         &spec,
-        "mode = \"external\"\nsources = [\"main.cpp\"]\nmenu = \"not-there.json\"\n",
+        format!(
+            "{}menu = \"not-there.json\"\n",
+            std::fs::read_to_string(&spec).unwrap()
+        ),
     )
     .unwrap();
     let out = env.build(&spec, &dir.join("build"));
@@ -269,34 +283,71 @@ fn non_x64_architectures_are_rejected_before_compilation() {
 }
 
 #[test]
-fn the_process_driver_builds_the_same_as_no_driver() {
+fn an_external_build_requires_a_driver() {
     let env = Env::new();
     let (spec, dir) = spec_dir(&env, false);
-    let plain = std::fs::read_to_string(&spec).unwrap();
-    let out = dir.join("build");
-    let omitted = json(&env.build(&spec, &out));
+    let plain = std::fs::read_to_string(&spec)
+        .unwrap()
+        .replace("driver = \"fixture-driver\"\n", "");
+    for driver in ["", "process"] {
+        std::fs::write(&spec, format!("{plain}driver = \"{driver}\"\n")).unwrap();
+        let out = env.build(&spec, &dir.join("build"));
+        assert!(!out.status.success());
+        let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(failure["code"], "InvalidArgument");
+    }
+}
+
+#[test]
+fn an_uploaded_driver_adds_its_package_to_the_build() {
+    let env = Env::new();
+    let (spec, dir) = spec_dir(&env, false);
+    let package = env.dir.path().join("cracked-package");
+    std::fs::create_dir_all(package.join("client")).unwrap();
+    std::fs::write(package.join("client/driver.cpp"), "// driver").unwrap();
+    std::fs::write(package.join("driver.sys"), "sys").unwrap();
     makingrest_wbcore::runtime_driver::save_user(
         &env.home,
         &makingrest_wbcore::UserRuntimeDriver {
-            id: "personal".into(),
-            name: "Personal process".into(),
-            adapter: "process".into(),
+            id: "cracked".into(),
+            name: "Cracked".into(),
+            adapter: "custom".into(),
+            folder: Some(package.display().to_string()),
         },
         false,
     )
     .unwrap();
-    for driver in ["", "process", " Process ", "personal"] {
-        std::fs::write(&spec, format!("{plain}driver = \"{driver}\"\n")).unwrap();
-        let built = json(&env.build(&spec, &out));
-        assert_eq!(built, omitted, "driver = {driver:?}");
-    }
+    std::fs::write(
+        &spec,
+        std::fs::read_to_string(&spec)
+            .unwrap()
+            .replace("driver = \"fixture-driver\"", "driver = \"cracked\""),
+    )
+    .unwrap();
+    let built = json(&env.build(&spec, &dir.join("build-custom")));
+    let args = built["commands"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(args.contains("-DMAKINGREST_DRIVER_CUSTOM"), "{args}");
+    assert!(
+        args.contains("client/driver.cpp") || args.contains("client\\driver.cpp"),
+        "{args}"
+    );
+    let uploaded = makingrest_wbcore::runtime_driver::user_files_dir(&env.home, "cracked");
+    assert!(args.contains(&uploaded.display().to_string()), "{args}");
 }
 
 #[test]
 fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
     let env = Env::new();
     let (spec, dir) = spec_dir(&env, false);
-    let plain = std::fs::read_to_string(&spec).unwrap();
+    let plain = std::fs::read_to_string(&spec)
+        .unwrap()
+        .replace("driver = \"fixture-driver\"\n", "");
     let empty_root = env.dir.path().join("empty-root");
     std::fs::create_dir_all(&empty_root).unwrap();
     // There is no compiler here, so a driver that passes the check fails on the toolchain.
@@ -314,7 +365,7 @@ fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
         envelope_check::assert_error(&failure);
         failure
     };
-    assert_eq!(failure("external", "process")["code"], "BuildToolMissing");
+    assert_eq!(failure("external", "process")["code"], "InvalidArgument");
     assert_eq!(
         failure("external", "ironshield")["code"],
         "BuildToolMissing"
@@ -334,7 +385,7 @@ fn a_driver_that_does_not_fit_is_rejected_before_the_toolchain_is_resolved() {
     assert_eq!(unknown["code"], "InvalidArgument");
     let text = unknown.to_string();
     assert!(text.contains("`kernel`"), "{text}");
-    assert!(text.contains("process"), "{text}");
+    assert!(text.contains("ironshield"), "{text}");
     assert!(text.contains("ironshield"), "{text}");
 }
 
@@ -1152,7 +1203,7 @@ mod live {
         let spec = dir.join("cheat.toml");
         std::fs::write(
             &spec,
-            "mode = \"external\"\nsources = [\"overlay_host.cpp\"]\noutput = \"cheat.exe\"\nmenu = \"menu.json\"\n",
+            "mode = \"external\"\ndriver = \"fixture-driver\"\nsources = [\"overlay_host.cpp\"]\noutput = \"cheat.exe\"\nmenu = \"menu.json\"\n",
         )
         .unwrap();
         let out = dir.join("build");
@@ -1491,6 +1542,7 @@ mod live {
                 id: "personal-tvk".into(),
                 name: "Personal tvk".into(),
                 adapter: "ironshield".into(),
+                folder: None,
             },
             false,
         )

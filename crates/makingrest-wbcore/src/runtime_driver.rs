@@ -3,7 +3,7 @@
 //! The list is `payload/data/runtime-drivers.json`. It is compiled in, so a spec can be
 //! checked before the payload is found.
 //!
-//! A user can add named aliases for the same adapters. Each one is stored in
+//! A user can add a named driver package. Each one is stored in
 //! `<state_dir>/runtime-drivers/<id>.json`.
 
 use crate::error::{TypedFailure, WbResult};
@@ -84,8 +84,8 @@ fn invalid(reason: String) -> TypedFailure {
     )
 }
 
-/// The adapters an alias can name.
-const ADAPTERS: [&str; 2] = ["process", "ironshield"];
+/// The fixed adapters, plus a driver package uploaded by the user.
+const ADAPTERS: [&str; 2] = ["ironshield", "custom"];
 
 /// The `source` of every driver that comes from an alias.
 const USER_SOURCE: &str = "user";
@@ -97,6 +97,9 @@ pub struct UserRuntimeDriver {
     pub id: String,
     pub name: String,
     pub adapter: String,
+    /// Folder to upload for a custom driver. Omitted when renaming an existing upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 impl UserRuntimeDriver {
@@ -205,6 +208,17 @@ pub fn save_user(
             "pick another id, or replace the saved runtime driver",
         ));
     }
+    if alias.adapter == "custom" {
+        if let Some(folder) = alias.folder.clone() {
+            import_folder(Path::new(&folder), &user_files_dir(state_dir, &alias.id))?;
+        } else if !folder_has_files(&user_files_dir(state_dir, &alias.id)) {
+            return Err(invalid_user(format!(
+                "choose a folder containing the files for `{}`",
+                alias.name
+            )));
+        }
+        alias.folder = None;
+    }
     let text = serde_json::to_string_pretty(&alias).map_err(|e| invalid_user(e.to_string()))?;
     write_atomic(&path, format!("{text}\n").as_bytes())?;
     Ok(alias.into_driver())
@@ -218,7 +232,12 @@ pub fn remove_user(state_dir: &Path, id: &str) -> WbResult<()> {
     std::fs::remove_file(&path).map_err(|e| match e.kind() {
         ErrorKind::NotFound => missing(id),
         _ => io_failure(&path, "delete", e),
-    })
+    })?;
+    let files = user_files_dir(state_dir, id);
+    if files.exists() {
+        std::fs::remove_dir_all(&files).map_err(|e| io_failure(&files, "delete folder", e))?;
+    }
+    Ok(())
 }
 
 /// Finds a driver by id. A built-in driver wins over a stored file with the same id.
@@ -230,8 +249,66 @@ pub fn resolve(state_dir: &Path, id: &str) -> WbResult<RuntimeDriver> {
     read_user(&user_path(state_dir, id), id).map(UserRuntimeDriver::into_driver)
 }
 
+/// The uploaded package for a custom driver.
+pub fn user_files_dir(state_dir: &Path, id: &str) -> PathBuf {
+    store_dir(state_dir).join(id).join("files")
+}
+
 fn store_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("runtime-drivers")
+}
+
+fn folder_has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_file() || kind.is_dir())
+        })
+}
+
+fn import_folder(source: &Path, target: &Path) -> WbResult<()> {
+    if !source.is_dir() || !folder_has_files(source) {
+        return Err(invalid_user(format!(
+            "driver folder {} does not exist or has no files",
+            source.display()
+        )));
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| io_failure(parent, "create folder", e))?;
+    let staging = parent.join(format!(
+        ".upload-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    copy_folder(source, &staging)?;
+    if target.exists() {
+        std::fs::remove_dir_all(target).map_err(|e| io_failure(target, "replace folder", e))?;
+    }
+    std::fs::rename(&staging, target).map_err(|e| io_failure(target, "save folder", e))
+}
+
+fn copy_folder(source: &Path, target: &Path) -> WbResult<()> {
+    std::fs::create_dir_all(target).map_err(|e| io_failure(target, "create folder", e))?;
+    for entry in std::fs::read_dir(source).map_err(|e| io_failure(source, "read folder", e))? {
+        let entry = entry.map_err(|e| io_failure(source, "read folder", e))?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .map_err(|e| io_failure(&from, "inspect", e))?;
+        if kind.is_dir() {
+            copy_folder(&from, &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| io_failure(&from, "copy", e))?;
+        }
+    }
+    Ok(())
 }
 
 fn user_path(state_dir: &Path, id: &str) -> PathBuf {
@@ -254,6 +331,14 @@ fn read_user(path: &Path, id: &str) -> WbResult<UserRuntimeDriver> {
         )));
     }
     alias.validate()?;
+    if alias.adapter == "custom" {
+        let files = path.with_extension("").join("files");
+        if !folder_has_files(&files) {
+            return Err(invalid_user(format!(
+                "driver `{id}` has no uploaded files; replace its files or remove it"
+            )));
+        }
+    }
     Ok(alias)
 }
 
@@ -338,6 +423,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             adapter: adapter.into(),
+            folder: None,
         }
     }
 
@@ -364,7 +450,7 @@ mod tests {
                 source: "user".into(),
             }
         );
-        let other = save_user(state, &alias("a", "Other", "process"), false).unwrap();
+        let other = save_user(state, &alias("a", "Other", "ironshield"), false).unwrap();
         assert_eq!(resolve(state, "mine").unwrap(), saved);
         let list = list_user(state).unwrap();
         assert_eq!(list.drivers, [saved, other]);
@@ -388,10 +474,42 @@ mod tests {
     }
 
     #[test]
+    fn custom_driver_packages_round_trip_and_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let package = dir.path().join("package");
+        std::fs::create_dir_all(package.join("nested")).unwrap();
+        std::fs::write(package.join("nested/driver.cpp"), "// driver").unwrap();
+        std::fs::write(package.join("driver.sys"), "sys").unwrap();
+        let mut uploaded = alias("mine", "My cracked driver", "custom");
+        uploaded.folder = Some(package.display().to_string());
+        let saved = save_user(&state, &uploaded, false).unwrap();
+        assert_eq!(saved.adapter, "custom");
+        let files = user_files_dir(&state, "mine");
+        assert!(files.join("nested/driver.cpp").is_file());
+        assert!(files.join("driver.sys").is_file());
+        assert_eq!(resolve(&state, "mine").unwrap(), saved);
+        std::fs::remove_file(package.join("driver.sys")).unwrap();
+        assert!(
+            files.join("driver.sys").is_file(),
+            "the upload owns its copy"
+        );
+
+        let renamed = alias("mine", "Renamed", "custom");
+        save_user(&state, &renamed, true).unwrap();
+        assert!(
+            files.join("nested/driver.cpp").is_file(),
+            "renaming keeps files"
+        );
+        remove_user(&state, "mine").unwrap();
+        assert!(!files.exists());
+    }
+
+    #[test]
     fn collisions_need_replace_and_builtins_cannot_be_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        save_user(state, &alias("mine", "First", "process"), false).unwrap();
+        save_user(state, &alias("mine", "First", "ironshield"), false).unwrap();
         let second = alias("mine", "Second", "ironshield");
         let failure = save_user(state, &second, false).unwrap_err();
         assert_eq!(failure.code, "RuntimeDriverExists");
@@ -401,13 +519,13 @@ mod tests {
 
         // A broken file is not overwritten by accident either.
         store(state, "bad", "{");
-        let repaired = alias("bad", "Repaired", "process");
+        let repaired = alias("bad", "Repaired", "ironshield");
         let failure = save_user(state, &repaired, false).unwrap_err();
         assert_eq!(failure.code, "RuntimeDriverExists");
         save_user(state, &repaired, true).unwrap();
 
-        for id in ["process", "ironshield"] {
-            let failure = save_user(state, &alias(id, "Name", "process"), true).unwrap_err();
+        for id in ["ironshield"] {
+            let failure = save_user(state, &alias(id, "Name", "ironshield"), true).unwrap_err();
             assert_eq!(failure.code, "RuntimeDriverInvalid");
             assert!(failure.message.contains("built-in"), "{}", failure.message);
         }
@@ -419,8 +537,12 @@ mod tests {
         let state = dir.path();
         for (alias, reason) in [
             (alias("mine", "Name", "other"), "unknown adapter `other`"),
+            (
+                alias("mine", "Name", "process"),
+                "unknown adapter `process`",
+            ),
             (alias("mine", "Name", "Process"), "unknown adapter"),
-            (alias("mine", " ", "process"), "needs a name"),
+            (alias("mine", " ", "ironshield"), "needs a name"),
         ] {
             store(state, "mine", &serde_json::to_string(&alias).unwrap());
             for failure in [
@@ -435,7 +557,7 @@ mod tests {
             "", "Mine", "-a", "a b", "../a", "a.b", "con", "nul", "com1", "lpt9",
         ] {
             for failure in [
-                save_user(state, &alias(id, "Name", "process"), true).unwrap_err(),
+                save_user(state, &alias(id, "Name", "ironshield"), true).unwrap_err(),
                 resolve(state, id).unwrap_err(),
                 remove_user(state, id).unwrap_err(),
             ] {
@@ -443,7 +565,7 @@ mod tests {
             }
         }
         for id in ["console", "com", "com10", "lpt-1"] {
-            save_user(state, &alias(id, "Name", "process"), false).unwrap();
+            save_user(state, &alias(id, "Name", "ironshield"), false).unwrap();
         }
     }
 
@@ -451,7 +573,7 @@ mod tests {
     fn broken_files_are_listed_apart_and_do_not_block_others() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        let good = save_user(state, &alias("good", "Good", "process"), false).unwrap();
+        let good = save_user(state, &alias("good", "Good", "ironshield"), false).unwrap();
         let cases = [
             (
                 "extra",
@@ -494,17 +616,21 @@ mod tests {
     fn a_file_shadowed_by_a_builtin_is_broken_but_removable() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        let shadowed = alias("process", "Mine", "ironshield");
-        store(state, "process", &serde_json::to_string(&shadowed).unwrap());
-        assert_eq!(resolve(state, "process").unwrap(), builtin().unwrap()[0]);
+        let shadowed = alias("ironshield", "Mine", "process");
+        store(
+            state,
+            "ironshield",
+            &serde_json::to_string(&shadowed).unwrap(),
+        );
+        assert_eq!(resolve(state, "ironshield").unwrap(), builtin().unwrap()[0]);
         let list = list_user(state).unwrap();
         assert_eq!(list.drivers, []);
-        assert_eq!(list.broken[0].id, "process");
+        assert_eq!(list.broken[0].id, "ironshield");
         assert!(list.broken[0].error.contains("built-in"));
 
-        remove_user(state, "process").unwrap();
-        assert!(!user_path(state, "process").exists());
-        assert_eq!(resolve(state, "process").unwrap(), builtin().unwrap()[0]);
+        remove_user(state, "ironshield").unwrap();
+        assert!(!user_path(state, "ironshield").exists());
+        assert_eq!(resolve(state, "ironshield").unwrap(), builtin().unwrap()[0]);
     }
 
     fn entry(id: &str) -> Value {
@@ -523,12 +649,11 @@ mod tests {
     }
 
     #[test]
-    fn the_builtin_catalog_contains_process_and_ironshield() {
+    fn the_builtin_catalog_contains_ironshield() {
         let drivers = builtin().unwrap();
-        assert_eq!(drivers.len(), 2);
-        assert_eq!(drivers[0].id, "process");
-        assert_eq!(drivers[1].id, "ironshield");
-        assert_eq!(drivers[1].adapter, "ironshield");
+        assert_eq!(drivers.len(), 1);
+        assert_eq!(drivers[0].id, "ironshield");
+        assert_eq!(drivers[0].adapter, "ironshield");
     }
 
     #[test]

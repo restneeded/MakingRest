@@ -46,6 +46,16 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
         text.push_str(
             "- External runtime memory driver: Ironshield. Set `driver = \"ironshield\"` in cheat.toml, include `runtime_memory.hpp`, and use `makingrest_runtime::Memory` for every target read, write, query, and module-base lookup. Do not use OpenProcess or process-memory APIs as a fallback.\n",
         );
+    } else if let Some(driver) = settings
+        .runtime_driver
+        .as_deref()
+        .filter(|driver| !driver.is_empty() && *driver != "process")
+    {
+        let files = crate::runtime_driver::user_files_dir(&crate::workbench::state_dir(), driver);
+        text.push_str(&format!(
+            "- External memory driver uploaded by the user: `{driver}`. Set `driver = \"{driver}\"` in cheat.toml. Inspect and integrate the driver package at `{}` for every target read, write, query, and module-base lookup. Its source and header files are included by the build. Do not use OpenProcess, `makingrest_runtime::Memory`, or process-memory APIs as a fallback. If the package has no usable client interface, report that clearly.\n",
+            files.display()
+        ));
     }
     if let Some(overlay) = &settings.overlay_process {
         text.push_str(&format!(

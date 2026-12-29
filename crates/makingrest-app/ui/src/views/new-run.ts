@@ -93,7 +93,9 @@ export function newRunView(app: App): HTMLElement {
     if (starting) return;
     clear(errorBox);
     const request = startRequest(d, defaults);
-    const problem = (request.remote_target && !isDrivePath(request.remote_target)
+    const problem = (d.mode === "external" && !d.runtimeDriver
+        ? "Select a memory driver before starting an External run." : "")
+      || (request.remote_target && !isDrivePath(request.remote_target)
         ? "Game executable on paired PC needs a full path on that PC, such as C:\\Games\\Demo\\demo.exe." : "")
       || (request.remote_game_dir && !isDrivePath(request.remote_game_dir)
         ? "Game folder on paired PC needs a full path on that PC, such as C:\\Games\\Demo." : "")
@@ -374,18 +376,20 @@ export function newRunView(app: App): HTMLElement {
   const driverSelect = h("select", {
     onchange: (e: Event) => { d.runtimeDriver = (e.target as HTMLSelectElement).value; save(); clear(driverHint); },
   },
-    h("option", { value: "process" }, "Process (default)"),
+    h("option", { value: "" }, "Select a driver"),
     h("option", { value: "ironshield" }, "Ironshield (tvk.sys)")) as HTMLSelectElement;
-  if (!["process", "ironshield"].includes(d.runtimeDriver)) {
+  if (d.runtimeDriver && d.runtimeDriver !== "ironshield") {
     driverSelect.append(h("option", { value: d.runtimeDriver }, `${d.runtimeDriver} (loading…)`));
   }
   driverSelect.value = d.runtimeDriver;
   /** Only says when the drivers, or the chosen one, cannot be loaded. */
   const driverHint = h("div.hint");
   api.runtimeDrivers().then((list) => {
-    clear(driverSelect, list.drivers.map((driver) => h("option", { value: driver.id },
-      driver.id === "process" ? "Process (default)" : driver.id === "ironshield" ? "Ironshield (tvk.sys)" : `${driver.name} (${driver.adapter})`)));
-    if (!list.drivers.some((driver) => driver.id === d.runtimeDriver)) {
+    clear(driverSelect,
+      h("option", { value: "" }, "Select a driver"),
+      list.drivers.filter((driver) => driver.id !== "process").map((driver) => h("option", { value: driver.id },
+        driver.id === "ironshield" ? "Ironshield (tvk.sys)" : driver.name)));
+    if (d.runtimeDriver && !list.drivers.some((driver) => driver.id === d.runtimeDriver)) {
       const broken = list.broken.find((driver) => driver.id === d.runtimeDriver);
       driverSelect.append(h("option", { value: d.runtimeDriver }, `${d.runtimeDriver} (${broken ? "cannot be read" : "not saved"})`));
       clear(driverHint, h("span.err", broken?.error || "This personal runtime driver is not saved. Select another driver or register it in Settings."));

@@ -1,11 +1,11 @@
 # MakingRest external cheat scaffold
 # Build with: makingrest-wb build --spec cheat.toml
 mode = "external"
+driver = "ironshield"
 arch = "x64"
 sources = ["main.cpp"]
 defines = ["WIN32_LEAN_AND_MEAN"]
 output = "cheat.exe"
-# driver = "process"
 # overlay = true
 # menu = "menu.json"   # optional overlay menu template; run-pinned templates are used automatically
 # libraries = ["user32"]

@@ -25,7 +25,7 @@ const options: Partial<Draft> = {
 const unchanged = {
   model: undefined, executor: undefined, no_executor: false, verify: [], visual: [], windows: [], processes: [],
   full_screen: false, allow_control: false, no_allow_control: false, no_default_checks: false,
-  max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined, overlay_provider: "nvidia", runtime_driver: "process",
+  max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined, overlay_provider: "nvidia", runtime_driver: undefined,
 };
 const unpaired = { remote_target: undefined, remote_game_dir: undefined, local_desktop: undefined };
 
@@ -33,7 +33,7 @@ test("without a paired screen, cheat modes keep their own overlay routing", () =
   const same = { goal: "Build it", workdir: "C:\\Work", gameDir: "D:\\Game", gameId: "g2", menuTemplate: "mine", goalImages: ["a.png"], ...paths };
   for (const mode of ["external", "internal", "dma"]) {
     assert.deepEqual(startRequest(draft({ ...same, mode }), defaults()), {
-      ...unchanged, ...unpaired, mode, overlay_provider: mode === "external" ? "nvidia" : undefined, runtime_driver: mode === "external" ? "process" : undefined, goal: "Build it", goal_file: undefined, workdir: "C:\\Work", game_dir: "D:\\Game",
+      ...unchanged, ...unpaired, mode, overlay_provider: mode === "external" ? "nvidia" : undefined, runtime_driver: undefined, goal: "Build it", goal_file: undefined, workdir: "C:\\Work", game_dir: "D:\\Game",
       game_id: "g2", menu_template: "mine", goal_images: ["a.png"],
     });
   }
@@ -92,7 +92,7 @@ test("an External run sends only its trusted overlay provider", () => {
 });
 
 test("an External run sends only its runtime memory driver", () => {
-  for (const driver of ["process", "ironshield", "personal_runtime"]) {
+  for (const driver of ["ironshield", "personal_runtime"]) {
     const request = startRequest(draft({ mode: "external", runtimeDriver: driver }), defaults());
     assert.equal(request.runtime_driver, driver);
     assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, driver);
@@ -100,10 +100,10 @@ test("an External run sends only its runtime memory driver", () => {
   for (const mode of ["internal", "dma"]) {
     assert.equal(startRequest(draft({ mode, runtimeDriver: "ironshield" }), defaults()).runtime_driver, undefined);
   }
-  for (const driver of ["", "Kernel", "../other", null, 1]) {
-    assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, "process");
+  for (const driver of ["", "process", "Kernel", "../other", null, 1]) {
+    assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, "");
   }
-  assert.equal(startRequest(draft({ mode: "external" }), defaults()).runtime_driver, "process");
+  assert.equal(startRequest(draft({ mode: "external" }), defaults()).runtime_driver, undefined);
 });
 
 test("closed Options sends none of its options, and keeps the rest of the draft", () => {

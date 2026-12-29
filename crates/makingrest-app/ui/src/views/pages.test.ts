@@ -14,6 +14,7 @@ const kept = () => {
   };
 };
 const local = kept();
+local.values.draft2 = JSON.stringify({ runtimeDriver: "ironshield" });
 const session = kept();
 /** What a page waits to do later. A test runs it when it wants to. */
 let timers: (() => void)[] = [];
@@ -276,6 +277,11 @@ test("the Cheat Bench is always in view, and each cheat mode is sent and remembe
     assert.equal(bench.tag, "section");
     assert.equal(bench.querySelectorAll("summary").length, 0);
     assert.ok(v.page.querySelectorAll("details").every((fold) => !fold.all("cheat-bench").length));
+    if (mode === "external") {
+      const driver = bench.all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
+      driver.value = "ironshield";
+      driver.fire("change");
+    }
     await v.press("Start");
     assert.equal(asked("start_run")[0].request.mode, mode);
     assert.deepEqual(chosen(await open(newRunView)), [label]);
@@ -294,7 +300,10 @@ test("the External page chooses its trusted overlay provider", async () => {
   select.value = "discord";
   select.fire("change");
   const driver = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
-  assert.equal(driver.value, "process");
+  assert.equal(driver.value, "");
+  await v.press("Start");
+  assert.match(v.text("err"), /Select a memory driver/);
+  assert.equal(asked("start_run").length, 0);
   driver.value = "ironshield";
   driver.fire("change");
   await v.press("Start");
@@ -455,38 +464,115 @@ test("a settings tab that loads late does not replace the one opened since", asy
   assert.ok(!v.page.querySelectorAll("button").some((b) => b.textContent === "Extra high"));
 });
 
-test("Settings registers, edits, and removes a personal runtime driver", async () => {
-  const personal = { id: "personal-tvk", name: "Personal tvk", adapter: "ironshield", source: "user" };
+/** The Drivers page on a store that keeps what is saved. */
+async function driversPage(saved: any[] = [], broken: any[] = []) {
   answers = {
-    runtime_drivers: () => ({ drivers: [personal], broken: [] }),
-    runtime_driver_save: ({ driver }) => ({ ...driver, source: "user" }),
-    runtime_driver_delete: () => null,
+    runtime_drivers: () => ({ drivers: [
+      { id: "process", name: "Process", adapter: "process", source: "builtin" },
+      { id: "ironshield", name: "Ironshield (tvk.sys)", adapter: "ironshield", source: "https://example.com/ironshield" },
+      ...saved,
+    ], broken }),
+    runtime_driver_save: ({ driver, replace }) => {
+      const made = { ...driver, source: "user" };
+      if (replace) saved = saved.map((d) => d.id === driver.id ? made : d);
+      else saved = [...saved, made];
+      return made;
+    },
+    runtime_driver_delete: ({ id }) => { saved = saved.filter((d) => d.id !== id); return null; },
   };
   const v = await settingsTab("drivers");
-  assert.ok(v.page.textContent.includes("Personal tvk"));
-  const type = v.page.all("field").find((f) => f.children[0].textContent === "Driver type")!.querySelector("select")!;
-  assert.deepEqual(type.children.map((o) => o.textContent), ["Standard access (default)", "Ironshield (tvk.sys)"]);
-  assert.doesNotMatch(v.page.textContent, /runtime/i);
-  await v.press("Edit");
-  const name = v.page.all("field").find((f) => f.children[0].textContent === "Display name")!.querySelector("input")!;
-  name.value = "Renamed tvk";
-  name.fire("input");
-  await v.press("Save driver");
-  assert.deepEqual(asked("runtime_driver_save")[0], {
-    driver: { id: "personal-tvk", name: "Renamed tvk", adapter: "ironshield" }, replace: true,
-  });
-  await v.press("Remove");
-  assert.deepEqual(asked("runtime_driver_delete"), [{ id: "personal-tvk" }]);
+  return {
+    ...v,
+    labels: () => v.page.all("field").map((f) => f.children[0].textContent),
+    name: () => v.page.all("field")[0].querySelector("input")!,
+    buttons: () => v.page.querySelectorAll("button").map((b) => b.textContent).filter((b) => /driver|Cancel|Edit|Remove/.test(b) && b !== "Drivers"),
+    rows: () => v.page.all("driver-row").map((r) => r.all("set-title")[0].textContent),
+  };
+}
 
-  const id = v.page.all("field").find((f) => f.children[0].textContent === "Driver id")!.querySelector("input")!;
-  id.value = "mine";
-  id.fire("input");
-  name.value = "My process";
-  name.fire("input");
+test("the Drivers page lists the built-in drivers and opens its form only when asked", async () => {
+  const v = await driversPage();
+  assert.deepEqual(v.rows(), ["Ironshield (tvk.sys)"]);
+  assert.deepEqual(v.buttons(), ["Add driver"], "a built-in driver cannot be edited or removed");
+  assert.deepEqual(v.labels(), []);
+  assert.match(v.text("hint"), /own driver files/);
+
   await v.press("Add driver");
-  assert.equal(asked("runtime_driver_save").at(-1)!.replace, false);
+  assert.deepEqual(v.labels(), ["Driver name", "Driver folder"], "only a name and folder are needed");
+  assert.equal(v.page.querySelectorAll("select").length, 0);
+  assert.deepEqual(v.buttons(), ["Save driver", "Cancel"]);
+  assert.doesNotMatch(v.page.textContent, /runtime/i);
+
+  v.name().type("Half typed");
+  await v.press("Cancel");
+  assert.deepEqual(v.labels(), []);
+  await v.press("Add driver");
+  assert.equal(v.name().value, "", "Cancel empties the form");
+  assert.deepEqual(asked("runtime_driver_save"), []);
 });
 
+test("a new driver uploads its folder under an id made from its name", async () => {
+  for (const [name, id] of [["  My Driver ", "my-driver"], ["--Caf\u00e9 #2 (test)!", "cafe-2-test"], ["a".repeat(63) + " b", "a".repeat(63)]]) {
+    const v = await driversPage();
+    answers["plugin:dialog|open"] = () => "D:\\Drivers\\Cracked";
+    await v.press("Add driver");
+    v.name().type(name);
+    await v.press("Save driver");
+    assert.match(v.text("err"), /Choose the folder/);
+    await v.press("Browse");
+    assert.equal(asked("plugin:dialog|open")[0].options.directory, true);
+    await v.press("Save driver");
+    assert.deepEqual(asked("runtime_driver_save"), [{ driver: { id, name: name.trim(), adapter: "custom", folder: "D:\\Drivers\\Cracked" }, replace: false }]);
+    assert.deepEqual(v.labels(), [], "the form closes after a save");
+    assert.equal(v.rows().at(-1), name.trim());
+  }
+});
+
+test("a driver name that cannot be used says why and saves nothing", async () => {
+  const v = await driversPage([{ id: "mine", name: "Mine", adapter: "ironshield", source: "user" }], [{ id: "bad", path: "bad.json", error: "runtime driver is broken" }]);
+  assert.doesNotMatch(v.page.textContent, /runtime/i);
+  answers["plugin:dialog|open"] = () => "D:\\Drivers\\Cracked";
+  await v.press("Add driver");
+  await v.press("Browse");
+  for (const [name, reason] of [["  ", /Enter a name/], ["!?.", /letter or number/], ["MINE!", /already used/], ["Process", /already used/], ["Bad", /already used/]] as const) {
+    v.name().type(name);
+    await v.press("Save driver");
+    assert.match(v.text("err"), reason);
+    assert.equal(v.name().value, name);
+  }
+  assert.deepEqual(asked("runtime_driver_save"), []);
+
+  answers.runtime_driver_save = fail("runtime driver `con` is reserved");
+  v.name().type("Con");
+  await v.press("Save driver");
+  assert.equal(v.text("err"), "driver `con` is reserved");
+  assert.equal(v.name().value, "Con", "a failed save keeps the form open");
+});
+
+test("editing a driver keeps its id and adapter, and removing it closes its form", async () => {
+  for (const adapter of ["process", "ironshield"]) {
+    const v = await driversPage([{ id: "old_id", name: "Old", adapter, source: "user" }]);
+    await v.press("Edit");
+    assert.equal(v.name().value, "Old");
+    assert.deepEqual(v.labels(), ["Driver name", "Driver folder"]);
+    v.name().type("Renamed");
+    await v.press("Save driver");
+    assert.deepEqual(asked("runtime_driver_save"), [{ driver: { id: "old_id", name: "Renamed", adapter, folder: undefined }, replace: true }]);
+    assert.deepEqual(v.labels(), []);
+    assert.equal(v.rows().at(-1), "Renamed");
+
+    await v.press("Edit");
+    confirmed = false;
+    await v.press("Remove");
+    assert.deepEqual(asked("runtime_driver_delete"), []);
+    confirmed = true;
+    await v.press("Remove");
+    assert.deepEqual(questions, ["Remove Renamed?", "Remove Renamed?"]);
+    assert.deepEqual(asked("runtime_driver_delete"), [{ id: "old_id" }]);
+    assert.deepEqual(v.labels(), []);
+    assert.equal(v.rows().length, 1);
+  }
+});
 test("diagnostic logs are exported to the file chosen in the Save dialog", async () => {
   const path = "D:\\Reports\\logs.zip";
   const saved = later<{ path: string; runs: number; events: number }>();

@@ -323,7 +323,7 @@ struct RunArgs {
     /// Trusted overlay provider for an External run: nvidia, steelseries, or discord.
     #[arg(long)]
     overlay_provider: Option<String>,
-    /// Runtime memory driver for the generated External cheat: process or ironshield.
+    /// Required memory driver for an External cheat: ironshield or an uploaded driver.
     #[arg(long)]
     runtime_driver: Option<String>,
     /// Saved overlay menu template id or template file, pinned to this run's snapshot.
@@ -1386,9 +1386,17 @@ fn workbench_settings(
         let driver = driver.to_ascii_lowercase();
         let resolved = makingrest_wbcore::runtime_driver::resolve(state_dir, &driver)
             .map_err(|e| format!("{}: {} (fix: {})", e.code, e.message, e.fix))?;
-        // Personal entries are names for a fixed adapter. Keep the adapter in the stored run
-        // settings so prompt, resume, and compaction all retain the same instructions.
-        settings.runtime_driver = Some(resolved.adapter);
+        // Fixed adapters use their adapter name; uploaded packages retain their driver id so
+        // the build and prompt can find exactly the files the user selected.
+        settings.runtime_driver = Some(if resolved.adapter == "custom" {
+            resolved.id
+        } else {
+            resolved.adapter
+        });
+    } else if settings.mode == makingrest_wbcore::Mode::External {
+        return Err(
+            "External runs require --runtime-driver ironshield or an uploaded driver".into(),
+        );
     }
     settings.overlay_process = config.workbench.overlay_process.clone();
     settings.bridge = config.workbench.bridge.clone();
@@ -3922,7 +3930,7 @@ mod tests {
             dir.path(),
             None,
             None,
-            None,
+            Some("ironshield"),
         )
         .unwrap();
         assert!(!desktop_cmd::uses_paired_desktop(
@@ -4050,7 +4058,7 @@ mod tests {
                 dir.path(),
                 None,
                 None,
-                None,
+                Some("ironshield"),
             )
             .unwrap()
             .unwrap()
@@ -4079,6 +4087,7 @@ mod tests {
                 id: "personal-tvk".into(),
                 name: "Personal tvk".into(),
                 adapter: "ironshield".into(),
+                folder: None,
             },
             false,
         )
@@ -4105,6 +4114,45 @@ mod tests {
         );
         assert!(selected("external", "missing").is_err());
         assert!(selected("internal", "personal-tvk").is_err());
+        assert!(selected("external", "process").is_err());
+    }
+
+    #[test]
+    fn uploaded_drivers_keep_their_id_for_prompt_and_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("driver.hpp"), "// driver").unwrap();
+        makingrest_wbcore::runtime_driver::save_user(
+            dir.path(),
+            &makingrest_wbcore::UserRuntimeDriver {
+                id: "cracked".into(),
+                name: "Cracked".into(),
+                adapter: "custom".into(),
+                folder: Some(package.display().to_string()),
+            },
+            false,
+        )
+        .unwrap();
+        let settings = workbench_settings(
+            &Config::default(),
+            Some("external"),
+            false,
+            &dir.path().join("run"),
+            dir.path(),
+            None,
+            None,
+            Some("cracked"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.runtime_driver.as_deref(), Some("cracked"));
+        let prompt = makingrest_wbcore::prompt(&settings);
+        assert!(prompt.contains("driver = \"cracked\""), "{prompt}");
+        assert!(
+            prompt.contains("driver.hpp") || prompt.contains("cracked"),
+            "{prompt}"
+        );
     }
 
     #[test]

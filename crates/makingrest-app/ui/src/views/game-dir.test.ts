@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { runnerImport } from "vite";
 import { FakeElement } from "../test-dom.ts";
 
-const stored: Record<string, string> = {};
+const stored: Record<string, string> = { draft2: JSON.stringify({ runtimeDriver: "ironshield" }) };
 Object.assign(FakeElement.prototype, { scrollTo() {}, removeAttribute() {} });
 Object.assign(document, {
   body: new FakeElement("body"), hidden: false, querySelector: () => null, addEventListener() {}, removeEventListener() {},
@@ -229,7 +229,15 @@ async function pairedRun(mode: string, defaults: any = withScreen) {
     exe: () => input("Game executable on paired PC"),
     dir: () => input("Game folder on paired PC (optional)"),
     useLocal: () => box.all("switch")[0].querySelector("input")!,
-    sent: async () => { await view.press("Start"); return asked("start_run")[0]?.request; },
+    sent: async () => {
+      if (mode === "external") {
+        const driver = view.page.all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
+        driver.value = "ironshield";
+        driver.fire("change");
+      }
+      await view.press("Start");
+      return asked("start_run")[0]?.request;
+    },
   };
 }
 

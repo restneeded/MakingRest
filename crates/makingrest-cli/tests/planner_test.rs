@@ -7,6 +7,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn makingrest(args: &[&str], state: &Path) -> Output {
+    let mut args = args.to_vec();
+    let no_mode = !args.windows(2).any(|pair| pair[0] == "--mode");
+    if args.first() == Some(&"run") && no_mode {
+        args.splice(1..1, ["--mode", "dma"]);
+    }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)
         .arg("--state-dir")
@@ -681,7 +686,7 @@ fn a_killed_planner_finds_its_background_executor_at_work_when_it_is_resumed() {
     let scripts = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let wait = collect(json!({"wait": true}));
-    let args = background_run(
+    let mut args = background_run(
         scripts.path(),
         work.path(),
         &[
@@ -693,6 +698,7 @@ fn a_killed_planner_finds_its_background_executor_at_work_when_it_is_resumed() {
         ],
         8,
     );
+    args.splice(1..1, ["--mode".into(), "dma".into()]);
     let mut planner = Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(&args)
         .arg("--state-dir")
@@ -909,7 +915,14 @@ fn a_resumed_executor_has_its_work_merged_beside_its_sibling() {
         format!("fake:{}", path.display())
     };
     let mut running = Command::new(env!("CARGO_BIN_EXE_makingrest"))
-        .args(["run", "--goal", "make a.txt and b.txt", "--model"])
+        .args([
+            "run",
+            "--mode",
+            "dma",
+            "--goal",
+            "make a.txt and b.txt",
+            "--model",
+        ])
         .arg(spec("planner.json", &planner))
         .arg("--executor")
         .arg(spec("executor.json", &executor))

@@ -6,6 +6,14 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn makingrest(args: &[&str], state: &Path) -> Output {
+    let mut args = args.to_vec();
+    let external = args
+        .windows(2)
+        .find(|pair| pair[0] == "--mode")
+        .is_none_or(|pair| pair[1] == "external");
+    if args.first() == Some(&"run") && external {
+        args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)
         .arg("--state-dir")

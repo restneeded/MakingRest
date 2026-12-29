@@ -6,6 +6,10 @@
 #include <windows.h>
 #include <cstdint>
 
+// Uploaded drivers are integrated by the generated cheat from their own package. Do not expose
+// the ordinary Process implementation for a custom selection.
+#ifndef MAKINGREST_DRIVER_CUSTOM
+
 #ifdef MAKINGREST_DRIVER_IRONSHIELD
 #include "ironshield/tvk.h"
 #endif
@@ -163,3 +167,5 @@ private:
 };
 
 } // namespace makingrest_runtime
+
+#endif // MAKINGREST_DRIVER_CUSTOM

@@ -1155,6 +1155,20 @@ fn build_and_local_launch_use_the_configured_toolchain_and_manifest() {
     std::fs::create_dir_all(&spec_dir).unwrap();
     std::fs::write(spec_dir.join("main.cpp"), b"int main() { return 0; }\n").unwrap();
     std::fs::write(spec_dir.join("loader.cpp"), b"int main() { return 0; }\n").unwrap();
+    let package = env.dir.path().join("fixture-driver");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("driver.txt"), "fixture").unwrap();
+    makingrest_wbcore::runtime_driver::save_user(
+        &env.home,
+        &makingrest_wbcore::UserRuntimeDriver {
+            id: "fixture-driver".into(),
+            name: "Fixture driver".into(),
+            adapter: "custom".into(),
+            folder: Some(package.display().to_string()),
+        },
+        false,
+    )
+    .unwrap();
     let spec = spec_dir.join("cheat.toml");
     let source = if cfg!(windows) {
         write_fake_clang(env.dir.path())
@@ -1181,6 +1195,7 @@ fn build_and_local_launch_use_the_configured_toolchain_and_manifest() {
         &spec,
         r#"
 mode = "external"
+driver = "fixture-driver"
 arch = "x64"
 sources = ["main.cpp"]
 defines = ["MAKINGREST_TEST=1"]
