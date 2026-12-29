@@ -213,6 +213,14 @@ impl TryFrom<StoredProfile> for ToolProfile {
                     *note = now.clone();
                 }
             }
+            // A full profile, known by its engine note, also gets the geometry note that
+            // did not exist then, where `build_notes` puts it. A cut-down one stays as it is.
+            let geometry = note_subject(GEOMETRY_NOTE);
+            if !notes.iter().any(|note| note_subject(note) == geometry)
+                && let Some(engine) = notes.iter().position(|note| *note == current.notes[0])
+            {
+                notes.insert(engine + 1, GEOMETRY_NOTE.to_string());
+            }
         }
 
         Ok(ToolProfile {
@@ -446,28 +454,64 @@ pub fn phase_recipe(phase: TaskPhase) -> &'static str {
     }
 }
 
+macro_rules! native_recipe {
+    () => {
+        "Native target. Use `re_inspect` PE views, `re_search`, `re_decompile` (`pseudocode` when `re_probe` lists Zword as ready; `assembly`, `callers`, and `callees` always), `static`, and `dump import` for engine dumps."
+    };
+}
+
+macro_rules! native_update {
+    () => {
+        "Use re_inspect PE views, re_search, and re_decompile view=assembly, callers, or callees; view=pseudocode when re_probe lists Zword as ready."
+    };
+}
+
+/// How both Unity runtimes acquire a rig: they share the native Transform hierarchy.
+macro_rules! unity_rigs {
+    () => {
+        " Rigs: Transform-owned hierarchy index + nodeData/parentIndices; all ancestor TRS; cached named-bone topology with depth/count/cycle limits; coherent current samples; active enabled camera separately; typed metadata over whole-heap scans; discover version layouts/offsets, never hardcode."
+    };
+}
+
+macro_rules! unreal_rigs {
+    () => {
+        " Rigs: semantic actor -> skeletal-mesh component state."
+    };
+}
+
+macro_rules! source_rigs {
+    () => {
+        " Source rigs: scene node -> model state -> bone array."
+    };
+}
+
 fn engine_recipe(kind: TargetKindHint) -> &'static str {
     match kind {
         TargetKindHint::Unknown => {
             "Target engine is not known yet. Use `re_probe` and `target probe`, then `session init`; `dump` works best once the engine is known."
         }
-        TargetKindHint::NativePe | TargetKindHint::Source => {
-            "Native target. Use `re_inspect` PE views, `re_search`, `re_decompile` (`pseudocode` when `re_probe` lists Zword as ready; `assembly`, `callers`, and `callees` always), `static`, and `dump import` for engine dumps."
-        }
+        TargetKindHint::NativePe => native_recipe!(),
+        TargetKindHint::Source => concat!(native_recipe!(), source_rigs!()),
         TargetKindHint::DotNet => {
             "Managed .NET target. Use `re_inspect` views `types`/`native`, `re_decompile` C#/IL, `re_search` symbols, and optional `dump import`."
         }
-        TargetKindHint::UnityMono => {
-            "Unity Mono target. Inspect `Assembly-CSharp.dll` through dnSpyEx (`types`/`native`/C#), use `re_probe` for the Unity note, and `dump import --file <game>_Data/Managed/Assembly-CSharp.dll` to store its classes and field offsets."
-        }
-        TargetKindHint::UnityIl2Cpp => {
-            "Unity IL2CPP target. `re_probe` `GameAssembly.dll`; `dump run ... --engine unity_il2cpp` (Zircon) or import Il2CppDumper output with `dump import --engine unity_il2cpp`."
-        }
-        TargetKindHint::Unreal => {
-            "Unreal target. Use `re_probe`, then `dump run ... --engine unreal` (Zircon) or import Dumper-7/UE4SS output with `dump import --engine unreal`."
-        }
+        TargetKindHint::UnityMono => concat!(
+            "Unity Mono target. `re_probe`, dnSpyEx (`types`/`native`/C#), and `dump import --file` on `Assembly-CSharp.dll` in `<game>_Data/Managed`.",
+            unity_rigs!()
+        ),
+        TargetKindHint::UnityIl2Cpp => concat!(
+            "Unity IL2CPP target. `re_probe` `GameAssembly.dll`; `dump run ... --engine unity_il2cpp` (Zircon) or `dump import` with that engine (Il2CppDumper).",
+            unity_rigs!()
+        ),
+        TargetKindHint::Unreal => concat!(
+            "Unreal target. Use `re_probe`, then `dump run ... --engine unreal` (Zircon) or import Dumper-7/UE4SS output with `dump import --engine unreal`.",
+            unreal_rigs!()
+        ),
     }
 }
+
+/// How world-space figures are read, transformed, and drawn, whatever the engine or mode.
+const GEOMETRY_NOTE: &str = "World geometry: typed objects -> one coherent entity/root/bone snapshot -> validate raw root/bone agreement -> full hierarchy transforms -> current camera -> existing shared figure/bone-link helpers. Never use fixed height/span, unrelated renderer roots, fake bones over a real rig, mixed root/bone frames, or per-bone draw-time reads.";
 
 fn build_notes(
     inputs: &ProfileInputs,
@@ -475,7 +519,7 @@ fn build_notes(
     anti_cheat: AntiCheatClass,
     kind: TargetKindHint,
 ) -> Vec<String> {
-    let mut notes = vec![engine_recipe(kind).to_string()];
+    let mut notes = vec![engine_recipe(kind).to_string(), GEOMETRY_NOTE.to_string()];
     match inputs.mode {
         Mode::External => notes.push(
             "External build: `build` -> EXE, then `launch`; render through the run's selected trusted third-party ImGui host; the standalone click-through overlay is not an External fallback. Reads use `mem --root auto|process`; `mem trace-writer` lists static code references to a module address."
@@ -692,7 +736,7 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
 
 /// How an external run finds and sets up its local memory provider. Planners and executors
 /// read the same text, so it says which commands are whose.
-const PROVIDER_WORKFLOW: &str = "- Memory providers: `backend status` shows saved state and `backend probe` tests a read; a planner runs only these and delegates `backend select` (saves a choice, proves nothing), `backend configure --executable <path> [--arg <arg>]...` (saves the bridge command for this run, in place of the configured one) and `backend start` (opens and tests it) to an executor. A failed provider is reported, never silently replaced. `configured_bridge` exists only if the user configured it or named the bridge program to configure; never assume a driver. Use a configured provider that works before suggesting DMA, whatever the anti-cheat. If none works, say so and continue static work.\n";
+const PROVIDER_WORKFLOW: &str = "- Memory providers: `backend status` shows saved state and `backend probe` tests a read; a planner runs only these and delegates `backend select` (saves a choice, proves nothing), `backend configure --executable <path> [--arg <arg>]...` (saves the bridge command for this run) and `backend start` (opens and tests it) to an executor. A failed provider is reported, never silently replaced. `configured_bridge` exists only if the user configured it or named the bridge program to configure; never assume a driver. Use a configured provider that works before suggesting DMA, whatever the anti-cheat. If none works, say so and continue static work.\n";
 
 /// The helper families to name in guidance. The workbench tool adds `backend` in external
 /// mode, also for profiles stored before it existed, so the guidance does too.
@@ -711,21 +755,24 @@ pub fn update_note(profile: &ToolProfile) -> String {
         TargetKindHint::Unknown => {
             "Probe the target and initialize the session when the engine becomes known."
         }
-        TargetKindHint::NativePe | TargetKindHint::Source => {
-            "Use re_inspect PE views, re_search, and re_decompile view=assembly, callers, or callees; view=pseudocode when re_probe lists Zword as ready."
-        }
+        TargetKindHint::NativePe => native_update!(),
+        TargetKindHint::Source => concat!(native_update!(), source_rigs!()),
         TargetKindHint::DotNet => {
             "For this managed target, prefer re_inspect view=types|native and re_decompile C#/IL by Type.Method; native analysis remains available for accompanying binaries."
         }
-        TargetKindHint::UnityMono => {
-            "Inspect Assembly-CSharp.dll through dnSpyEx (view=types|native, re_decompile C#/IL by Type.Method); use dump import --file <game>_Data/Managed/Assembly-CSharp.dll to store its classes and field offsets."
-        }
-        TargetKindHint::UnityIl2Cpp => {
-            "Probe GameAssembly.dll; use dump run --engine unity_il2cpp (Zircon) or import Il2CppDumper output."
-        }
-        TargetKindHint::Unreal => {
-            "Use dump run --engine unreal (Zircon) or import Dumper-7/UE4SS output."
-        }
+        // Unity's import text is short so that its rigs and the commands both fit the cap.
+        TargetKindHint::UnityMono => concat!(
+            "Use dnSpyEx (C#/IL) and dump import --file on Assembly-CSharp.dll.",
+            unity_rigs!()
+        ),
+        TargetKindHint::UnityIl2Cpp => concat!(
+            "GameAssembly.dll: dump run --engine unity_il2cpp or dump import.",
+            unity_rigs!()
+        ),
+        TargetKindHint::Unreal => concat!(
+            "Use dump run --engine unreal (Zircon) or import Dumper-7/UE4SS output.",
+            unreal_rigs!()
+        ),
     };
     let extra = match profile.anti_cheat {
         AntiCheatClass::Kernel => " Anti-cheat is kernel: DMA mode is recommended.",
@@ -754,11 +801,11 @@ pub fn update_note(profile: &ToolProfile) -> String {
 /// System-prompt block for this profile: stable, compact, and free of vendor names.
 pub fn prompt_block(profile: &ToolProfile) -> String {
     let mut text = String::from(
-        "Game-cheat workbench. The goal is a working cheat, not research: inspect the target, find offsets/layouts on local game binaries, build, launch, and verify. The harness never injects, hooks, or runs inside the game.\n",
+        "Game-cheat workbench. The goal is a working cheat, not research. The harness never injects, hooks, or runs inside the game.\n",
     );
-    text.push_str("- Follow this sequence: `target probe --json`, `session init`, `db brief` -> discover offsets with `re_search` kind `bytes`, `static` signatures, or `mem` on local game files -> `build` -> `launch` -> `verify number`. Do not stop at planning or research.\n");
-    text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never look for tools on PATH). Its commands are listed here and in its schema; no `makingrest-wb --help` detour is needed.\n");
-    text.push_str("- Do not use web_search or web_fetch for MakingRest itself, its CLI, or current offsets. Use the local game binaries and saved knowledge first; external offset databases are only a fallback when local discovery fails.\n");
+    text.push_str("- Sequence: `target probe --json`, `session init`, `db brief` -> discover offsets with `re_search` kind `bytes`, `static` signatures, or `mem` on local game files -> `build` -> `launch` -> `verify number`.\n");
+    text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never PATH). Skip `--help`: commands are here and in the schema.\n");
+    text.push_str("- Do not use web_search or web_fetch for MakingRest, its CLI, or current offsets. Use local game binaries and saved knowledge first; external offset databases last.\n");
     text.push_str("- Helper commands for this profile: ");
     text.push_str(&offered_families(profile).join(", "));
     text.push_str(".\n- ");
@@ -772,12 +819,19 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
         text.push_str(note);
         text.push('\n');
     }
-    text.push_str("- Save every address, signature, struct, and field with its source through the helper; a fact without a source is not knowledge.\n");
-    text.push_str("- Read by module+RVA where possible so ASLR and relaunches resolve the same place. Use `mem ptr` for pointer chains and `mem struct` for a layout instead of guessing offsets.\n");
-    text.push_str("- Verify numeric results with `makingrest-wb verify number` (it polls the screen), and revert through the configured action if the check fails.\n");
+    // Profiles stored before this note existed get it here; their own notes stay as stored.
+    let geometry = note_subject(GEOMETRY_NOTE);
+    if !profile.notes.iter().any(|n| note_subject(n) == geometry) {
+        text.push_str("- ");
+        text.push_str(GEOMETRY_NOTE);
+        text.push('\n');
+    }
+    text.push_str("- Save every address, signature, struct, and field with its source.\n");
+    text.push_str("- Read by module+RVA where possible. Use `mem ptr` for pointer chains, `mem struct` for layouts; never guess offsets.\n");
     text.push_str(
-        "- Native and managed analysis tools remain available throughout the run; target detection narrows guidance, not the offered schema.\n",
+        "- If `verify number` (polls the screen) fails, revert through the configured action.\n",
     );
+    text.push_str("- Native and managed analysis tools remain available.\n");
     text
 }
 
@@ -1127,6 +1181,40 @@ mod tests {
     }
 
     #[test]
+    fn a_mid_run_update_carries_the_engines_rig_acquisition_uncut() {
+        use {AntiCheatClass as A, EngineFamily as E};
+        let all = [unity_rigs!(), unreal_rigs!(), source_rigs!()];
+        let cases = [
+            (E::Unknown, None),
+            (E::DotNet, None),
+            (E::Custom("inhouse".into()), None),
+            (E::UnityMono, Some(unity_rigs!())),
+            (E::UnityIl2Cpp, Some(unity_rigs!())),
+            (E::Unreal, Some(unreal_rigs!())),
+            (E::Source, Some(source_rigs!())),
+        ];
+        for mode in MODES {
+            for anti_cheat in [A::Unknown, A::None, A::UserMode, A::Kernel, A::DmaAware] {
+                for (engine, rigs) in cases.clone() {
+                    let p = resolve(&ProfileInputs {
+                        anti_cheat: Some(anti_cheat),
+                        ..inputs(mode, Some(engine))
+                    });
+                    let note = update_note(&p);
+                    assert!(note.len() <= 620, "{}: {note}", note.len());
+                    assert!(!note.ends_with("..."), "cut: {note}");
+                    let commands = note.find(" Commands: ").unwrap();
+                    for text in all {
+                        let at = note.find(text);
+                        assert_eq!(at.is_some(), rigs == Some(text), "{note}");
+                        assert!(at.is_none_or(|at| at < commands), "{note}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn each_task_phase_has_a_name_and_a_recipe_of_its_own() {
         let mut recipes = BTreeSet::new();
         for phase in TaskPhase::ALL {
@@ -1290,6 +1378,116 @@ mod tests {
     }
 
     #[test]
+    fn every_profile_gets_the_geometry_note_and_no_new_tools() {
+        let steps = [
+            "typed objects",
+            "one coherent entity/root/bone snapshot",
+            "validate raw root/bone agreement",
+            "full hierarchy transforms",
+            "current camera",
+            "existing shared figure/bone-link helpers",
+            "Never use fixed height/span",
+            "unrelated renderer roots",
+            "fake bones over a real rig",
+            "mixed root/bone frames",
+            "per-bone draw-time reads",
+        ];
+        let mut rest = GEOMETRY_NOTE;
+        for step in steps {
+            // Each part is there, in pipeline order.
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}"));
+            rest = &rest[at + step.len()..];
+        }
+
+        for mode in MODES {
+            for engine in [
+                None,
+                Some(EngineFamily::Custom("inhouse".into())),
+                Some(EngineFamily::DotNet),
+                Some(EngineFamily::UnityMono),
+                Some(EngineFamily::UnityIl2Cpp),
+                Some(EngineFamily::Unreal),
+                Some(EngineFamily::Source),
+            ] {
+                for visual_goal in [false, true] {
+                    let p = resolve(&ProfileInputs {
+                        visual_goal,
+                        ..inputs(mode, engine.clone())
+                    });
+                    let given = p.notes.iter().filter(|n| *n == GEOMETRY_NOTE).count();
+                    assert_eq!(given, 1, "{mode} {engine:?} {visual_goal}");
+                    assert_eq!(prompt_block(&p).matches(GEOMETRY_NOTE).count(), 1);
+
+                    assert_every_re_tool(&p);
+                    assert_helper_families(&p);
+                    let mut expected = match mode {
+                        Mode::External => vec!["memory_local", "build_external", "launch_local"],
+                        Mode::Internal => vec!["memory_local", "build_internal", "launch_local"],
+                        Mode::Dma => {
+                            vec!["memory_dma", "agent_remote", "build_dma", "launch_remote"]
+                        }
+                    };
+                    expected.extend([
+                        "dump_engine",
+                        "static_tools",
+                        "verify_number",
+                        "overlay_optional",
+                    ]);
+                    if visual_goal {
+                        expected.push("desktop_capture");
+                    }
+                    let mut capabilities = beyond_analysis(&p);
+                    capabilities.sort();
+                    expected.sort();
+                    assert_eq!(capabilities, expected, "{mode} {engine:?} {visual_goal}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn engines_direct_their_own_rig_acquisition_within_the_prompt_budget() {
+        use EngineFamily as E;
+        let unity = [
+            "Transform-owned hierarchy index + nodeData/parentIndices",
+            "all ancestor TRS",
+            "cached named-bone topology with depth/count/cycle limits",
+            "coherent current samples",
+            "active enabled camera separately",
+            "typed metadata over whole-heap scans",
+            "discover version layouts/offsets, never hardcode",
+        ];
+        let unreal = ["semantic actor -> skeletal-mesh component state"];
+        let source = ["scene node -> model state -> bone array"];
+        let cases: [(Option<E>, &[&str]); 8] = [
+            (None, &[]),
+            (Some(E::Unknown), &[]),
+            (Some(E::Custom("inhouse".into())), &[]),
+            (Some(E::DotNet), &[]),
+            (Some(E::UnityMono), &unity),
+            (Some(E::UnityIl2Cpp), &unity),
+            (Some(E::Unreal), &unreal),
+            (Some(E::Source), &source),
+        ];
+        for mode in MODES {
+            for (engine, expected) in cases.clone() {
+                let text = prompt_block(&resolve(&inputs(mode, engine.clone())));
+                for part in unity.iter().chain(&unreal).chain(&source) {
+                    assert_eq!(
+                        text.contains(part),
+                        expected.contains(part),
+                        "{mode} {engine:?} {part}: {text}"
+                    );
+                }
+                assert_eq!(text.matches(GEOMETRY_NOTE).count(), 1);
+                assert!(text.len() < 3_200, "{mode} {engine:?}: {}", text.len());
+            }
+        }
+        // A native target of no known engine gets no engine's rig instructions.
+        assert!(!engine_recipe(TargetKindHint::NativePe).contains("rigs:"));
+    }
+
+    #[test]
     fn a_profile_stored_with_fewer_tools_still_reads_and_resolves_to_all_of_them() {
         // The engine and target kind as stored, with the older spelling of .NET.
         for (engine, kind, parsed) in [
@@ -1320,6 +1518,7 @@ mod tests {
                 assert_eq!(old.re_tools, ["re_probe", "re_inspect", "re_evidence"]);
                 assert_eq!(old.helper_commands, ["target", "session", "build"]);
                 assert_eq!(old.notes, ["A stored note."]);
+                assert_eq!(prompt_block(&old).matches(GEOMETRY_NOTE).count(), 1);
                 let text = serde_json::to_string(&old).unwrap();
                 assert_eq!(serde_json::from_str::<ToolProfile>(&text).unwrap(), old);
 
