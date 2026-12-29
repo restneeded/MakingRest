@@ -14,10 +14,10 @@ export interface Draft {
   // Empty means the default monitor.
   monitor: string;
   // Workbench mode, overlay menu template, and game profile for this run. They live
-  // under Cheat setup.
+  // under Cheat Bench.
   mode: string; menuTemplate: string; gameId: string;
   // For a DMA run through the paired agent with a screen: the game program and folder on
-  // the paired PC, as full paths there, or this PC's screen instead. Under Cheat setup.
+  // the paired PC, as full paths there, or this PC's screen instead. Under Cheat Bench.
   remoteTarget: string; remoteGameDir: string; localDesktop: boolean;
   // Visual goal images, as paths. Not remembered between visits.
   goalImages: string[];

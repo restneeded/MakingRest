@@ -87,7 +87,7 @@ A `--mode dma` run through the paired helper (the default `[dma] transport = "ag
 | `--remote-game-dir "<C:\path>"` | Lets `open_app` start programs in that folder on the game PC |
 | `--local-desktop` | Uses this PC's screen instead |
 
-Paths must be full paths with a drive letter, on the game PC. A resume keeps them. In the app, choose DMA under Cheat setup on New run. When the run has a screen, **Game executable on paired PC** and **Game folder on paired PC (optional)** appear there, with a switch to use this PC's screen.
+Paths must be full paths with a drive letter, on the game PC. A resume keeps them. In the app, choose DMA under Cheat Bench on New run. When the run has a screen, **Game executable on paired PC** and **Game folder on paired PC (optional)** appear there, with a switch to use this PC's screen.
 
 ### Binary analysis
 

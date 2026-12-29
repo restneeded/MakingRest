@@ -240,8 +240,9 @@ test("a tab that loads late does not replace the one opened since", async () => 
 test("a new run asks for no tool preview, and still starts with every choice", async () => {
   answers = { start_run: () => "demo-run", memory_games: () => games };
   const v = await open(newRunView);
-  const [mode, game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
-  for (const [select, value] of [[mode, "internal"], [game, "g2"], [menu, ""]] as const) {
+  await v.press("Internal");
+  const [game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
+  for (const [select, value] of [[game, "g2"], [menu, ""]] as const) {
     select.value = value;
     select.fire("change");
   }
@@ -255,7 +256,31 @@ test("a new run asks for no tool preview, and still starts with every choice", a
 
   // Choosing no menu is a choice too, so the next form does not go back to the default.
   assert.equal(JSON.parse(local.values.draft2).menuTemplate, "");
-  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[2].value, "");
+  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[1].value, "");
+});
+
+test("the Cheat Bench is always in view, and each cheat mode is sent and remembered", async () => {
+  answers = { start_run: () => "demo-run" };
+  delete local.values.draft2;
+  const chosen = (v: Awaited<ReturnType<typeof open>>) => v.page.all("cheat-bench")[0].all("seg")[0].all("on").map((b) => b.textContent);
+  assert.deepEqual(chosen(await open(newRunView)), ["External"]);
+  // External comes last, so it is chosen here and not only the default.
+  for (const [label, mode] of [["Internal", "internal"], ["DMA", "dma"], ["External", "external"]]) {
+    const v = await open(newRunView);
+    await v.press(label);
+    assert.deepEqual(chosen(v), [label]);
+    const bench = v.page.all("cheat-bench")[0];
+    assert.equal(bench.querySelector("h2")!.textContent, "Cheat Bench");
+    assert.equal(bench.hidden, false);
+    // Nothing folds it away: it is neither a fold itself nor inside one.
+    assert.equal(bench.tag, "section");
+    assert.equal(bench.querySelectorAll("summary").length, 0);
+    assert.ok(v.page.querySelectorAll("details").every((fold) => !fold.all("cheat-bench").length));
+    await v.press("Start");
+    assert.equal(asked("start_run")[0].request.mode, mode);
+    assert.deepEqual(chosen(await open(newRunView)), [label]);
+  }
+  delete local.values.draft2;
 });
 
 test("a broken saved draft gives an empty form", async () => {
@@ -269,10 +294,7 @@ test("a broken saved draft gives an empty form", async () => {
 test("the DMA helper warning opens System in Settings", async () => {
   answers = {};
   const v = await open(newRunView);
-  const mode = v.page.all("cheat-box")[0].querySelectorAll("select")[0];
-  mode.value = "dma";
-  mode.fire("change");
-  await settled();
+  await v.press("DMA");
   await v.press("Set it up in Settings");
   assert.deepEqual(v.went, [{ view: "settings" }]);
   assert.equal(session.values["settings-tab"], "system");

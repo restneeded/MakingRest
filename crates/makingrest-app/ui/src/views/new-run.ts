@@ -220,11 +220,20 @@ export function newRunView(app: App): HTMLElement {
   const workdirInput = h("input.mono", { type: "text", value: d.workdir, placeholder: "Desktop (default)", oninput: (e: Event) => { d.workdir = (e.target as HTMLInputElement).value; save(); describeDefaults(); } }) as HTMLInputElement;
   const gameDirInput = h("input.mono", { type: "text", value: d.gameDir, placeholder: "Game install folder (optional)", oninput: (e: Event) => { d.gameDir = (e.target as HTMLInputElement).value; save(); } }) as HTMLInputElement;
 
-  const modeSelect = h("select", { onchange: (e: Event) => { d.mode = (e.target as HTMLSelectElement).value; save(); renderModeHint(); renderPaired(); } }) as HTMLSelectElement;
-  for (const [value, text] of [["external", "External (separate EXE)"], ["internal", "Internal (DLL + loader)"], ["dma", "DMA (card + paired helper)"]]) {
-    modeSelect.append(h("option", { value }, text));
+  // The buttons stay in place when the mode changes, so the keyboard keeps its focus.
+  const modeButtons = [["external", "External", "Separate EXE"], ["internal", "Internal", "DLL + loader"], ["dma", "DMA", "Card + paired helper"]]
+    .map(([value, text, title]) => ({ value, el: h("button", { type: "button", title, onclick: () => {
+      if (d.mode === value) return;
+      d.mode = value; save(); renderMode(); renderModeHint(); renderPaired();
+    } }, text) }));
+  const modeSeg = h("div.seg", { role: "group", "aria-label": "Cheat mode" }, modeButtons.map((b) => b.el));
+  function renderMode() {
+    for (const { value, el } of modeButtons) {
+      el.classList.toggle("on", d.mode === value);
+      el.setAttribute("aria-pressed", String(d.mode === value));
+    }
   }
-  modeSelect.value = d.mode;
+  renderMode();
   const modeHint = h("div.hint");
   /** The DMA helper is set up in Settings, System. */
   function openSystem() {
@@ -264,7 +273,7 @@ export function newRunView(app: App): HTMLElement {
     type: "text", value: d.remoteGameDir, placeholder: "C:\\Games\\Demo",
     oninput: (e: Event) => { d.remoteGameDir = (e.target as HTMLInputElement).value; save(); },
   }) as HTMLInputElement;
-  // A whole row of the Cheat setup grid. It has no display of its own, so `hidden` hides it.
+  // A whole row of the Cheat Bench grid. It has no display of its own, so `hidden` hides it.
   const pairedBox = h("div.paired-game", { style: "grid-column:1 / -1" });
   function renderPaired() {
     const shown = pairedScreen(d, defaults);
@@ -347,10 +356,10 @@ export function newRunView(app: App): HTMLElement {
   }
   renderGameHint();
 
-  const cheatBox = h("details.more",
-    h("summary", "Cheat setup"),
-    h("div.cheat-box.more-body",
-      h("div.field", h("div.label", "Mode"), modeSelect, modeHint),
+  const cheatBench = h("section.cheat-bench",
+    h("div.section-title", h("h2", "Cheat Bench")),
+    h("div.cheat-box",
+      h("div.field", h("div.label", "Mode"), modeSeg, modeHint),
       h("div.field", h("div.label", "Game"), gameSelect, gameHint),
       h("div.field",
         h("div.label", "Menu"),
@@ -384,7 +393,7 @@ export function newRunView(app: App): HTMLElement {
     h("div.simple",
       goalBox,
       goalDrop,
-      cheatBox,
+      cheatBench,
       h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:calc(12px * var(--space))" },
         h("div.field", h("div.label", "Work folder"),
           h("div.inline", workdirInput,

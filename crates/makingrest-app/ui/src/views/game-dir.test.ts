@@ -219,12 +219,7 @@ async function pairedRun(mode: string, defaults: any = withScreen) {
   answers.get_defaults = () => defaults;
   answers.start_run = () => "demo-run";
   const view = await open(newRunView);
-  const select = view.page.all("cheat-box")[0].querySelectorAll("select")[0];
-  if (select.value !== mode) {
-    select.value = mode;
-    select.fire("change");
-    await settled();
-  }
+  await view.press(mode === "dma" ? "DMA" : "External");
   const box = view.page.all("paired-game")[0];
   const input = (label: string) =>
     box.all("field").find((f) => f.children[0].textContent === label)?.querySelector("input") ?? null;
