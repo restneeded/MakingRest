@@ -504,7 +504,7 @@ pub fn resolve(
         .copied()
         .unwrap_or_default();
     let local = capabilities::is_local_server(provider, &base_url);
-    let mut known = capabilities::builtin(kind, &model, local);
+    let mut known = capabilities::builtin(provider, kind, &model, local);
     if provider == "refuseless"
         && let Some(limit) = capabilities::output_limit(provider, &model)
     {
@@ -1011,6 +1011,29 @@ guarded = true
         assert!(guarded("plain:other"), "an unknown model is guarded");
         assert!(!guarded("plain:house-tune"));
         assert!(guarded("plain:kept-uncensored"), "and wins over the name");
+    }
+
+    #[test]
+    fn abliterated_image_support_follows_the_provider_and_the_config_wins() {
+        let env = [("VENICE_API_KEY", "v"), ("UNCENSURED_API_KEY", "u")];
+        let venice = "venice:abliteration-abliterated-model-large-v2";
+        let uncensuredai = "uncensuredai:glm-5.3-abliterated";
+        let images = |spec: &str, config: &str| {
+            resolve_with(spec, config, &env)
+                .unwrap()
+                .settings
+                .capabilities
+                .images
+        };
+        assert!(images(venice, ""));
+        assert!(!images(uncensuredai, ""));
+        for (spec, set) in [(venice, false), (uncensuredai, true)] {
+            let model = format!("[models.\"{spec}\"]\nimages = {set}\n");
+            assert_eq!(images(spec, &model), set, "{spec}");
+            let provider = split_spec(spec).0;
+            let provider = format!("[providers.{provider}.capabilities]\nimages = {set}\n");
+            assert_eq!(images(spec, &provider), set, "{spec}");
+        }
     }
 
     #[test]

@@ -4913,6 +4913,106 @@ fn a_tracking_requirement_shows_the_audit_the_recording_itself() {
     }
 }
 
+/// Plays a script with the capabilities a real model spec resolves to.
+struct ResolvedAs {
+    inner: FakeModel,
+    capabilities: makingrest_models::Capabilities,
+}
+
+impl ModelProvider for ResolvedAs {
+    fn name(&self) -> &str {
+        "resolved"
+    }
+    fn capabilities(&self) -> makingrest_models::Capabilities {
+        self.capabilities
+    }
+    fn complete(
+        &mut self,
+        request: &ModelRequest,
+    ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+        self.inner.complete(request)
+    }
+}
+
+#[test]
+fn an_abliterated_model_sees_goal_screen_and_audit_pictures_unless_its_provider_takes_none() {
+    for (spec, sees) in [
+        ("venice:abliteration-abliterated-model-large-v2", true),
+        ("uncensuredai:glm-5.3-abliterated", false),
+    ] {
+        let resolved = makingrest_models::registry::resolve(
+            spec,
+            &makingrest_models::Config::default(),
+            &|name| name.ends_with("_API_KEY").then(|| "k".to_string()),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut model = ResolvedAs {
+            inner: script(json!([
+                call("screenshot", json!({})),
+                call("finish", json!({"summary": "the menu matches"})),
+                audit_passes(),
+            ])),
+            capabilities: resolved.settings.capabilities,
+        };
+        let mut h = Harness::new();
+        let (mut desktop, fake) = fake_session(h.dir.path());
+        let mut judge = FieldJudge { fake, want: "x" };
+        let mut s = settings();
+        s.desktop = Some(desktop_settings());
+        let services = Services {
+            model: &mut model,
+            tools: &h.tools,
+            ctx: &h.ctx,
+            log: &mut h.log,
+            tasks: &mut h.tasks,
+            memory: &mut h.memory,
+            desktop: Some(&mut desktop),
+            judge: Some(&mut judge),
+            reflector: None,
+            stop: None,
+            executor: None,
+            planner: None,
+            launcher: None,
+        };
+        let contract = GoalContract::new("The menu matches the mockup", 20, 600);
+        start_run(services, "run-1", contract, &goal_pictures(1), s).unwrap();
+
+        let shot = h
+            .log
+            .events()
+            .iter()
+            .find(|e| e.kind == EventKind::ToolResult && e.data["name"] == "screenshot")
+            .unwrap();
+        assert_eq!(shot.data["ok"], true, "{:?}", shot.data);
+        let requests = model.inner.requests();
+        assert!(
+            requests[2].messages[0]
+                .text()
+                .starts_with(finish_audit::AUDIT_MARK),
+            "{spec}: no audit"
+        );
+        let pictures: Vec<usize> = requests[..3]
+            .iter()
+            .map(|r| {
+                let parts = r.messages.iter().flat_map(|m| &m.content);
+                parts
+                    .filter(|p| matches!(p, ContentPart::ImageUrl(_)))
+                    .count()
+            })
+            .collect();
+        // The goal picture, then the screenshot with it, then the screenshot as evidence.
+        let expected = if sees { [1, 2, 1] } else { [0, 0, 0] };
+        assert_eq!(pictures, expected, "{spec}");
+        let label = format!("The picture of [E{}]:", shot.seq);
+        let labelled = requests[2].messages[0]
+            .content
+            .iter()
+            .any(|p| matches!(p, ContentPart::Text(t) if *t == label));
+        assert_eq!(labelled, sees, "{spec}");
+    }
+}
+
 #[test]
 fn only_the_dma_overlay_recording_reaches_the_audit_as_tracking_proof() {
     use makingrest_control::{FakeDesktop, FakeWindow};

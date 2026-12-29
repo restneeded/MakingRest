@@ -284,6 +284,50 @@ fn images_are_refused_for_a_text_only_model_before_any_run() {
 }
 
 #[test]
+fn goal_images_for_an_abliterated_model_depend_on_the_provider() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let png = work.path().join("shot.png");
+    fs::write(&png, [137u8, 80, 78, 71]).unwrap();
+    // The run id is checked after the images and is not valid, so nothing is ever sent.
+    for (model, expected) in [
+        (
+            "venice:abliteration-abliterated-model-large-v2",
+            "bad run id",
+        ),
+        (
+            "uncensuredai:glm-5.3-abliterated",
+            "not marked as accepting images",
+        ),
+    ] {
+        let out = makingrest(
+            &[
+                "run",
+                "--goal",
+                "g",
+                "--model",
+                model,
+                "--image",
+                png.to_str().unwrap(),
+                "--run-id",
+                "not/valid",
+                "--workdir",
+                work.path().to_str().unwrap(),
+            ],
+            state.path(),
+            &[
+                ("VENICE_API_KEY", TEST_KEY),
+                ("UNCENSURED_API_KEY", TEST_KEY),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let shown = text_of(&out);
+        assert!(shown.contains(expected), "{model}: {shown}");
+    }
+    assert!(!state.path().join("runs").exists());
+}
+
+#[test]
 fn missing_keys_and_unknown_providers_fail_clearly() {
     let work = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();

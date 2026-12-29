@@ -187,15 +187,15 @@ fn is_loopback_url(url: &str) -> bool {
         || host == "0.0.0.0"
 }
 
-/// The built in guess for `model`. `local` says whether the server runs on this machine,
-/// as `is_local_server` decides.
+/// The built in guess for `model` on `provider`. `local` says whether the server runs on
+/// this machine, as `is_local_server` decides.
 ///
 /// Models the table does not know are assumed to take images on hosted providers, which
 /// refuse the request themselves when a model cannot. On local servers they are assumed
 /// to be text only, because some local servers drop images without saying so. The context
 /// window of a local server depends on how it was started, so the guess there is small.
-pub fn builtin(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
-    let mut found = builtin_shape(kind, model, local);
+pub fn builtin(provider: &str, kind: ProviderKind, model: &str, local: bool) -> Capabilities {
+    let mut found = builtin_shape(provider, kind, model, local);
     // A model on this machine costs nothing per token, and OpenRouter's `:free` variants
     // cost nothing. Other prices change too often to keep a table of them here.
     if local || model.to_ascii_lowercase().ends_with(":free") {
@@ -225,7 +225,7 @@ fn guarded(kind: ProviderKind, model: &str) -> bool {
     })
 }
 
-fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
+fn builtin_shape(provider: &str, kind: ProviderKind, model: &str, local: bool) -> Capabilities {
     let full = model.to_ascii_lowercase();
     // OpenRouter and similar use `vendor/model`. The part after the slash names the model.
     let m = full.rsplit('/').next().unwrap_or(&full).to_string();
@@ -273,8 +273,9 @@ fn builtin_shape(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
         let window = if has("grok-4") { 256_000 } else { 131_072 };
         return caps(images, reasoning, window, 8_192);
     }
-    // UncensuredAI's models: only GLM Flash takes pictures there.
-    if has("abliterated") {
+    // Only GLM Flash takes pictures at UncensuredAI. Other hosts of abliterated models
+    // have no such limit.
+    if provider == "uncensuredai" && has("abliterated") {
         let images = has("glm") && has("flash");
         let reasoning = has("kimi") || has("deepseek") || has("qwen");
         return caps(images, reasoning, 128_000, 8_192);
@@ -502,6 +503,11 @@ impl Claude {
 mod tests {
     use super::*;
 
+    /// The guess on a provider with no rules of its own.
+    fn builtin(kind: ProviderKind, model: &str, local: bool) -> Capabilities {
+        super::builtin("compat", kind, model, local)
+    }
+
     #[test]
     fn output_limits_are_the_published_ones_and_never_a_guess() {
         let refuseless = |model| output_limit("refuseless", model);
@@ -585,31 +591,6 @@ mod tests {
 
         let vision = builtin(ProviderKind::OpenAiCompat, "llama3.2-vision", true);
         assert!(vision.images);
-        // UncensuredAI: only GLM Flash takes pictures.
-        assert!(
-            builtin(
-                ProviderKind::OpenAiCompat,
-                "glm-5.3-flash-abliterated",
-                false
-            )
-            .images
-        );
-        assert!(
-            !builtin(
-                ProviderKind::OpenAiCompat,
-                "qwen4-35b-a3b-abliterated",
-                false
-            )
-            .images
-        );
-        assert!(
-            !builtin(
-                ProviderKind::OpenAiCompat,
-                "kimi-k3.1-pro-abliterated",
-                false
-            )
-            .images
-        );
 
         let routed = builtin(
             ProviderKind::OpenAiCompat,
@@ -617,6 +598,41 @@ mod tests {
             false,
         );
         assert!(routed.images && routed.tools);
+    }
+
+    #[test]
+    fn only_uncensuredai_limits_abliterated_models_to_text() {
+        let on = |provider: &str, model: &str| {
+            super::builtin(provider, ProviderKind::OpenAiCompat, model, false)
+        };
+        for (model, images, reasoning) in [
+            ("glm-5.3-abliterated", false, false),
+            ("glm-5.3-flash-abliterated", true, false),
+            ("qwen4-35b-a3b-abliterated", false, true),
+            ("kimi-k3.1-pro-abliterated", false, true),
+            ("deepseek-v4.1-flash-abliterated", false, true),
+        ] {
+            let c = on("uncensuredai", model);
+            assert_eq!((c.images, c.reasoning), (images, reasoning), "{model}");
+        }
+        assert!(on("uncensuredai", "acme-chat-7").images);
+        // Elsewhere the word changes nothing but whether the model is guarded.
+        for provider in ["venice", "refuseless", "openrouter", "compat"] {
+            for (model, plain) in [
+                ("abliteration-abliterated-model-large-v2", "model-large-v2"),
+                ("glm-5.3-abliterated", "glm-5.3"),
+                ("kimi-k3.1-pro-abliterated", "kimi-k3.1-pro"),
+                ("deepseek-v4.1-flash-abliterated", "deepseek-v4.1-flash"),
+                ("qwen3-32b-abliterated", "qwen3-32b"),
+            ] {
+                let expected = Capabilities {
+                    guarded: false,
+                    ..on(provider, plain)
+                };
+                assert_eq!(on(provider, model), expected, "{provider}:{model}");
+            }
+        }
+        assert!(on("venice", "abliteration-abliterated-model-large-v2").images);
     }
 
     #[test]
