@@ -246,6 +246,7 @@ pub fn build(
         sources.push(template.join("ironshield").join("tvk.cpp"));
         spec.defines.push("MAKINGREST_DRIVER_IRONSHIELD".into());
         spec.libraries.push("bcrypt".into());
+        spec.libraries.push("advapi32".into());
     }
     // A staged template source still includes the headers beside it in the template.
     let mut template_include = None;

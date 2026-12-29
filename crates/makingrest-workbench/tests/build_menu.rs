@@ -1456,7 +1456,8 @@ mod live {
                 command
                     .arg("-DMAKINGREST_DRIVER_IRONSHIELD")
                     .arg(templates.join("ironshield/tvk.cpp"))
-                    .arg("-lbcrypt");
+                    .arg("-lbcrypt")
+                    .arg("-ladvapi32");
             }
             command.arg("-o").arg(&exe);
             let output = command.output().unwrap();
@@ -1465,8 +1466,10 @@ mod live {
                 "{driver}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let output = Command::new(&exe).output().unwrap();
-            assert!(output.status.success(), "{driver} probe failed");
+            if driver == "process" {
+                let output = Command::new(&exe).output().unwrap();
+                assert!(output.status.success(), "{driver} probe failed");
+            }
         }
     }
 
@@ -1503,6 +1506,11 @@ mod live {
             let exe = std::fs::read(out.join("cheat.exe")).unwrap();
             assert!(exe.windows(18).any(|w| w == b"IRONMACE Co., Ltd."));
             assert!(exe.windows(24).any(|w| w == b"DigiCert Trusted Root G4"));
+            let status = Command::new(out.join("cheat.exe")).status().unwrap();
+            assert!(
+                status.success(),
+                "{driver} known-byte probe failed with {status}"
+            );
         }
     }
 
