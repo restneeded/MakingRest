@@ -1,5 +1,6 @@
 //! `dump run` in a DMA run: the game's IL2CPP or Mono files are copied from the paired machine,
-//! here an agent on loopback, and dumped from the copies. `static` reads such copies too.
+//! here an agent on loopback, and dumped from the copies. `static`, `session init` and
+//! `mem trace-writer` read such copies too.
 #![cfg(windows)]
 
 use makingrest_bindb::BinaryDb;
@@ -321,6 +322,17 @@ fn a_mono_game_without_unity_assemblies_is_refused(env: &Env) {
     assert!(db.facts_of_kind(&sha256, "field").unwrap().is_empty());
 }
 
+/// Something the disassembled code calls or jumps to, which therefore has a reference.
+fn called_rva(disasm: &Value, base: u64) -> String {
+    let instructions = disasm["report"]["instructions"].as_array().unwrap();
+    let called = instructions
+        .iter()
+        .filter(|i| ["call", "jmp"].contains(&i["mnemonic"].as_str().unwrap()))
+        .find_map(|i| i["op_str"].as_str()?.strip_prefix("0x"))
+        .unwrap_or_else(|| panic!("no direct call in {disasm}"));
+    format!("0x{:x}", u64::from_str_radix(called, 16).unwrap() - base)
+}
+
 /// A path that is no file here names one in the game's folder, and the output is the same as
 /// for the file itself.
 fn static_commands_read_a_copy(env: &Env, game: &Game) {
@@ -358,14 +370,7 @@ fn static_commands_read_a_copy(env: &Env, game: &Game) {
     let disasm = local(&args);
     assert_eq!(remote(&args), disasm);
 
-    // Something the program's entry point calls or jumps to has a reference.
-    let instructions = disasm["report"]["instructions"].as_array().unwrap();
-    let called = instructions
-        .iter()
-        .filter(|i| ["call", "jmp"].contains(&i["mnemonic"].as_str().unwrap()))
-        .find_map(|i| i["op_str"].as_str()?.strip_prefix("0x"))
-        .unwrap_or_else(|| panic!("no direct call in {disasm}"));
-    let to = format!("0x{:x}", u64::from_str_radix(called, 16).unwrap() - base);
+    let to = called_rva(&disasm, base);
     let args = ["xrefs", "--to", &to];
     let xrefs = local(&args);
     assert!(xrefs["count"].as_u64().unwrap() > 0, "{xrefs}");
@@ -438,6 +443,134 @@ fn static_commands_keep_the_code_of_a_refused_file(env: &Env, game: &Game) {
     assert!(!copies.join(key(&game.exe)).join("Content.pak").exists());
 }
 
+/// Writes a stand-in for a MemProcFS mount with the process 4242 and these modules, each a
+/// name, a base and a path. A path with no folder is no file here, so it is the paired
+/// machine's.
+fn mount(env: &Env, modules: &[(&str, u64, &str)]) -> String {
+    let mount = env.path("mount");
+    let process = mount.join("pid").join("4242");
+    std::fs::create_dir_all(&process).unwrap();
+    std::fs::write(process.join("memory.pmem"), [7u8; 0x2000]).unwrap();
+    std::fs::write(process.join("maps.txt"), "0x1000 0x1000 r image\n").unwrap();
+    let lines = modules
+        .iter()
+        .map(|(name, base, path)| format!("{name} 0x{base:x} 0x100000 {path}\n"));
+    std::fs::write(process.join("modules.txt"), lines.collect::<String>()).unwrap();
+    mount.to_str().unwrap().to_string()
+}
+
+/// A `mem` command on the process of `mount`.
+fn mem(env: &Env, wb: &str, game: &Game, mount: &str, args: &[&str]) -> (i32, Value) {
+    let target = ["--pid", "4242", "--root", "dma", "--dma-root", mount];
+    let args = [&["mem"], args, &target].concat();
+    env.dma(wb, &game.exe, Some(&game.dir), &args)
+}
+
+/// The session and its row are those of the file itself, and nothing names the copy.
+fn a_session_is_on_the_remote_file(env: &Env, game: &Game) {
+    let wb = "wb-session";
+    let name = "Fixture Game.exe";
+    let original = game.exe.to_str().unwrap();
+    let args = ["session", "init", "--binary", name];
+    let (exit, session) = env.dma(wb, &game.exe, Some(&game.dir), &args);
+    assert_eq!(exit, 0, "{session}");
+    let args = ["session", "init", "--binary", original];
+    let (exit, expected) = run(&mut env.command("wb-session-local", &args));
+    assert_eq!(exit, 0, "{expected}");
+    let sha256 = sha256_hex(&std::fs::read(&game.exe).unwrap());
+    assert_eq!(session["binary"]["sha256"], json!(sha256));
+    assert_eq!(session["binary"]["path"], json!(original));
+    assert_eq!(session["binary"], expected["binary"]);
+    assert_eq!(session["root_kind"], "file");
+    let copies = env.path(wb).join("target-files").join(key(&game.exe));
+    assert!(copies.join(name).is_file());
+
+    let row = |wb: &str| {
+        let db = BinaryDb::open(&env.path(wb).join("binary.db")).unwrap();
+        let mut rows = db.binaries().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows.remove(0);
+        (row.binary_id, row.path, row.size, row.arch, row.image_base)
+    };
+    assert_eq!(row(wb), row("wb-session-local"));
+
+    // What is read in the program's module belongs to that hash.
+    let mount = mount(env, &[("Game", 0x1000, name)]);
+    let args = ["read", "--module", name, "--rva", "0x10", "--type", "u8"];
+    let (exit, value) = mem(env, wb, game, &mount, &args);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["value"], 7);
+    assert_eq!(value["binary_sha256"], json!(sha256));
+}
+
+fn trace_writer_reads_a_copy_of_the_module(env: &Env, game: &Game) {
+    let wb = "wb-trace";
+    let module = game.dir.join("Engine.dll");
+    std::fs::copy(&game.exe, &module).unwrap();
+    let local = |args: &[&str]| {
+        let args = [&["static"], args, &["--binary", module.to_str().unwrap()]].concat();
+        let (exit, value) = run(&mut env.command("wb-trace-local", &args));
+        assert_eq!(exit, 0, "{args:?}: {value}");
+        value
+    };
+    let inspect = local(&["inspect"]);
+    let entry = inspect["inspect"]["entry_rva"].as_u64().unwrap();
+    let base = inspect["inspect"]["image_base"].as_u64().unwrap();
+    let at = format!("0x{entry:x}");
+    let disasm = local(&["disasm", "--rva", &at, "--len", "32"]);
+    let rva = called_rva(&disasm, base);
+    let xrefs = local(&["xrefs", "--to", &rva]);
+
+    // The module's name is not the file's, so the session's binary cannot stand in for it.
+    let mount = mount(env, &[("Engine", 0x100000, "Engine.dll")]);
+    let args = ["trace-writer", "--module", "Engine.dll", "--rva", &rva];
+    let trace = || mem(env, wb, game, &mount, &args);
+    let from = |list: &Value| -> Vec<u64> {
+        let list = list.as_array().unwrap().iter();
+        list.map(|x| x["from_rva"].as_u64().unwrap()).collect()
+    };
+    let (exit, value) = trace();
+    assert_eq!(exit, 0, "{value}");
+    assert!(!from(&value["candidates"]).is_empty(), "{value}");
+    assert_eq!(from(&value["candidates"]), from(&xrefs["xrefs"]));
+    let copies = env.path(wb).join("target-files").join(key(&game.exe));
+    assert!(copies.join("Engine.dll").is_file());
+
+    // Once a session is on the module, an updated file is not taken for it.
+    let init = ["session", "init", "--binary", "Engine.dll"];
+    let (exit, value) = env.dma(wb, &game.exe, Some(&game.dir), &init);
+    assert_eq!(exit, 0, "{value}");
+    let (exit, value) = trace();
+    assert_eq!(exit, 0, "{value}");
+    let mut updated = std::fs::read(&module).unwrap();
+    updated.push(0);
+    std::fs::write(&module, updated).unwrap();
+    let (exit, value) = trace();
+    assert_eq!((exit, &value["code"]), (1, &json!("BinaryChanged")));
+}
+
+fn sessions_and_modules_keep_the_code_of_a_refused_file(env: &Env, game: &Game) {
+    let wb = "wb-refused-session";
+    std::fs::write(game.dir.join("Content.pak"), b"game content").unwrap();
+    let elsewhere = env.path("games").join("elsewhere.dll");
+    for (path, code) in [
+        (r"..\other.dll", "OutsideTarget"),
+        (elsewhere.to_str().unwrap(), "OutsideTarget"),
+        ("Content.pak", "TargetFileTypeRefused"),
+        ("Missing.dll", "BadTargetPath"),
+    ] {
+        let args = ["session", "init", "--binary", path];
+        let (exit, value) = env.dma(wb, &game.exe, Some(&game.dir), &args);
+        assert_eq!((exit, &value["code"]), (1, &json!(code)), "{path}: {value}");
+
+        let mount = mount(env, &[("Module", 0x100000, path)]);
+        let args = ["trace-writer", "--module", "Module", "--rva", "0x1000"];
+        let (exit, value) = mem(env, wb, game, &mount, &args);
+        assert_eq!((exit, &value["code"]), (1, &json!(code)), "{path}: {value}");
+    }
+    assert!(!env.path(wb).join("session.json").exists());
+}
+
 /// The only test in this file, because it sets this process's `MAKINGREST_HOME`.
 #[test]
 fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
@@ -487,6 +620,9 @@ fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
             static_commands_read_a_copy(&env, &game);
             signatures_name_the_remote_file(&env, &game);
             static_commands_keep_the_code_of_a_refused_file(&env, &game);
+            a_session_is_on_the_remote_file(&env, &game);
+            trace_writer_reads_a_copy_of_the_module(&env, &game);
+            sessions_and_modules_keep_the_code_of_a_refused_file(&env, &game);
         });
         server.serve_until(&stop);
         client.join().unwrap();

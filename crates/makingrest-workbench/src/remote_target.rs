@@ -208,6 +208,13 @@ pub struct LocalCopy {
     pub origin: PathBuf,
 }
 
+impl LocalCopy {
+    /// Whether the binary is on the paired machine, so that `origin` names no file here.
+    pub fn is_copy(&self) -> bool {
+        self.file != self.origin
+    }
+}
+
 /// Finds `binary` on this machine. A local file is used as it is. In a DMA run that declared
 /// a game, any other path names a file in the program's folder on the paired machine, which is
 /// copied again each time. Without such a game the path is used as it is.

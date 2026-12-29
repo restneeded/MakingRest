@@ -3,13 +3,15 @@
 use crate::cmd::layout::Layouts;
 use crate::common;
 use crate::envelope::ErrorEnvelope;
+use crate::remote_target::local_copy;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
+use makingrest_static::same_file;
 use makingrest_static::signature::find_all;
 use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
-use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, TypedFailure, WbResult, now_ms};
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -1244,13 +1246,7 @@ fn trace_writer(args: MemTraceArgs) -> Result<ExitCode, TypedFailure> {
             "pass an address inside a module, such as the static pointer the value is reached through",
         )
     })?;
-    let path = module_file(module).ok_or_else(|| {
-        TypedFailure::new(
-            "FileReadFailed",
-            format!("the file of module {} is not on this machine", module.name),
-            "run `makingrest-wb static xrefs --binary <path> --to <rva>` on a local copy of the module",
-        )
-    })?;
+    let path = module_file(module)?;
     let bytes = std::fs::read(&path).map_err(|e| {
         TypedFailure::new(
             "FileReadFailed",
@@ -1290,18 +1286,39 @@ fn trace_writer(args: MemTraceArgs) -> Result<ExitCode, TypedFailure> {
 }
 
 /// The module's file. A DMA target's path is on the other machine, so the session's binary
-/// stands in when it has the same file name.
-fn module_file(module: &ModuleInfo) -> Option<PathBuf> {
+/// stands in when it is a file here with the same name. Otherwise the file is copied from the
+/// declared game, and must still be the session's binary if that is what it was.
+fn module_file(module: &ModuleInfo) -> WbResult<PathBuf> {
     let path = PathBuf::from(&module.path);
     if path.is_file() {
-        return Some(path);
+        return Ok(path);
     }
-    let session = common::load_session().ok().flatten()?;
-    let binary = PathBuf::from(session.binary?.path);
-    let same_name = binary
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&module.name));
-    (same_name && binary.is_file()).then_some(binary)
+    let binary = common::load_session().ok().flatten().and_then(|s| s.binary);
+    if let Some(binary) = &binary {
+        let file = PathBuf::from(&binary.path);
+        let same_name = file
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&module.name));
+        if same_name && file.is_file() {
+            return Ok(file);
+        }
+    }
+    let source = local_copy(&path)?;
+    if !source.is_copy() {
+        return Err(TypedFailure::new(
+            "FileReadFailed",
+            format!("the file of module {} is not on this machine", module.name),
+            "run `makingrest-wb static xrefs --binary <path> --to <rva>` on a local copy of the module",
+        ));
+    }
+    if let Some(binary) = binary
+        && same_file(&binary.path, &source.origin.to_string_lossy())
+        && let Ok(current) = BinaryId::of_file(&source.file)
+        && !current.0.eq_ignore_ascii_case(&binary.sha256)
+    {
+        return Err(TypedFailure::binary_changed(&binary.sha256, &current.0));
+    }
+    Ok(source.file)
 }
 
 #[cfg(test)]
