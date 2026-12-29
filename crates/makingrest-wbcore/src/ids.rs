@@ -194,14 +194,14 @@ impl FromStr for ValueType {
 
     fn from_str(text: &str) -> Result<Self, String> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "u8" | "byte" => Ok(ValueType::U8),
-            "u16" | "short" => Ok(ValueType::U16),
-            "u32" | "uint" | "dword" => Ok(ValueType::U32),
-            "u64" | "qword" => Ok(ValueType::U64),
-            "i8" | "sbyte" => Ok(ValueType::I8),
-            "i16" => Ok(ValueType::I16),
-            "i32" | "int" => Ok(ValueType::I32),
-            "i64" | "long" => Ok(ValueType::I64),
+            "u8" | "byte" | "uint8" | "uint8_t" => Ok(ValueType::U8),
+            "u16" | "short" | "uint16" | "uint16_t" => Ok(ValueType::U16),
+            "u32" | "uint" | "dword" | "uint32" | "uint32_t" => Ok(ValueType::U32),
+            "u64" | "qword" | "uint64" | "uint64_t" => Ok(ValueType::U64),
+            "i8" | "sbyte" | "int8" | "int8_t" => Ok(ValueType::I8),
+            "i16" | "int16" | "int16_t" => Ok(ValueType::I16),
+            "i32" | "int" | "int32" | "int32_t" => Ok(ValueType::I32),
+            "i64" | "long" | "int64" | "int64_t" => Ok(ValueType::I64),
             "f32" | "float" => Ok(ValueType::F32),
             "f64" | "double" => Ok(ValueType::F64),
             "bool" | "boolean" => Ok(ValueType::Bool),
@@ -226,5 +226,23 @@ pub fn parse_u64_any(text: &str) -> Result<u64, String> {
         t.replace('_', "")
             .parse::<u64>()
             .map_err(|e| format!("`{text}` is not a number: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fixed_width_c_name_is_its_value_type() {
+        for sign in ["u", ""] {
+            for bits in [8, 16, 32, 64] {
+                let short = format!("{}{bits}", if sign.is_empty() { "i" } else { "u" });
+                let wanted: ValueType = short.parse().unwrap();
+                for name in [format!("{sign}int{bits}"), format!("{sign}int{bits}_t")] {
+                    assert_eq!(name.parse(), Ok(wanted), "{name}");
+                }
+            }
+        }
     }
 }
