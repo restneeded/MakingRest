@@ -25,7 +25,7 @@ const options: Partial<Draft> = {
 const unchanged = {
   model: undefined, executor: undefined, no_executor: false, verify: [], visual: [], windows: [], processes: [],
   full_screen: false, allow_control: false, no_allow_control: false, no_default_checks: false,
-  max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined,
+  max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined, overlay_provider: undefined,
 };
 const unpaired = { remote_target: undefined, remote_game_dir: undefined, local_desktop: undefined };
 
@@ -76,6 +76,21 @@ test("a paired DMA run sends its trimmed paths, or this PC's screen instead of t
   assert.deepEqual(sent({ remoteTarget: " " }), unpaired);
 });
 
+test("an External run sends only its trusted overlay provider", () => {
+  for (const provider of ["nvidia", "steelseries", "discord"]) {
+    const request = startRequest(draft({ mode: "external", overlayProvider: provider }), defaults());
+    assert.equal(request.overlay_provider, provider);
+    assert.equal(parseDraft(JSON.stringify({ overlayProvider: provider })).overlayProvider, provider);
+  }
+  for (const mode of ["internal", "dma"]) {
+    assert.equal(startRequest(draft({ mode, overlayProvider: "nvidia" }), defaults()).overlay_provider, undefined);
+  }
+  for (const provider of ["", "NVIDIA", "other", null, 1]) {
+    assert.equal(parseDraft(JSON.stringify({ overlayProvider: provider })).overlayProvider, "");
+  }
+  assert.equal(startRequest(draft({ mode: "external" }), defaults()).overlay_provider, undefined);
+});
+
 test("closed Options sends none of its options, and keeps the rest of the draft", () => {
   const kept = { goal: "Build it", workdir: "C:\\Work", gameDir: "D:\\Game", mode: "internal", menuTemplate: "", gameId: "none", goalImages: ["a.png"] };
   const def = defaults({ apps: ["game.exe"], checks: ["cargo test"] });
@@ -87,7 +102,7 @@ test("closed Options sends none of its options, and keeps the rest of the draft"
   assert.deepEqual(startRequest(draft({ ...kept, ...options, moreOpen: true }), def), {
     ...base, model: "fake", executor: "venice:qwen-4-max", no_executor: false, verify: ["npm test"], visual: [],
     windows: [], processes: ["game.exe", "tool.exe"], full_screen: false, allow_control: true, no_allow_control: false,
-    no_default_checks: true, max_steps: 40, max_time: "30m", git_checkpoints: false, monitor: "2",
+    no_default_checks: true, max_steps: 40, max_time: "30m", git_checkpoints: false, monitor: "2", overlay_provider: undefined,
   });
 });
 

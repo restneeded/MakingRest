@@ -16,6 +16,8 @@ export interface Draft {
   // Workbench mode, overlay menu template, and game profile for this run. They live
   // under Cheat Bench.
   mode: string; menuTemplate: string; gameId: string;
+  // Trusted overlay provider for an External run: nvidia, steelseries, or discord.
+  overlayProvider: string;
   // For a DMA run through the paired agent with a screen: the game program and folder on
   // the paired PC, as full paths there, or this PC's screen instead. Under Cheat Bench.
   remoteTarget: string; remoteGameDir: string; localDesktop: boolean;
@@ -29,7 +31,7 @@ export function blankDraft(): Draft {
   return {
     goalImages: [],
     goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
-    mode: "external", menuTemplate: "default", gameId: "",
+    mode: "external", menuTemplate: "default", gameId: "", overlayProvider: "",
     remoteTarget: "", remoteGameDir: "", localDesktop: false,
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
   };
@@ -48,6 +50,7 @@ export function parseDraft(raw: string | null): Draft {
   if (draft.menuTemplate == null) draft.menuTemplate = "default";
   if (typeof draft.gameId !== "string") draft.gameId = "";
   if (typeof draft.gameDir !== "string") draft.gameDir = "";
+  if (!["nvidia", "steelseries", "discord"].includes(draft.overlayProvider)) draft.overlayProvider = "";
   if (typeof draft.remoteTarget !== "string") draft.remoteTarget = "";
   if (typeof draft.remoteGameDir !== "string") draft.remoteGameDir = "";
   draft.localDesktop = draft.localDesktop === true;
@@ -98,6 +101,7 @@ export function startRequest(d: Draft, defaults: Defaults | null): StartRequest 
     executor: o.oneModel ? undefined : o.executor || undefined,
     no_executor: o.oneModel,
     mode: d.mode || "external",
+    overlay_provider: d.mode === "external" && d.overlayProvider ? d.overlayProvider : undefined,
     menu_template: d.menuTemplate || undefined,
     game_id: d.gameId ? d.gameId : undefined,
     remote_target: remoteTarget || undefined,
