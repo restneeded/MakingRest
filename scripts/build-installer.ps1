@@ -36,6 +36,8 @@ try {
     Step 'Building the CLI, helper, workbench, and agent'
     Native cargo build --release --locked -p makingrest-cli -p makingrest-helper -p makingrest-workbench -p makingrest-remote
     Check 'cargo build'
+    Native cargo build --release --locked -p makingrest-access --bin makingrest-xhunter2-bridge
+    Check 'cargo build xhunter2 bridge'
 
     # The CLI is copied aside before Tauri builds the app, so nothing the app build writes
     # into target\release can end up in the installer in its place.
