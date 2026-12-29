@@ -281,6 +281,7 @@ const SCREENS: Record<string, Step[]> = {
   "Runs": [[".nav button", "Runs"]],
   "Runs, renaming": [[".nav button", "Runs"], [".rename-btn", ""]],
   "Run screenshots": [[".nav button", "Runs"], ["tr.click", "Create a player cheat menu"], [".tabs button", "Shots"]],
+  "Run, Options open": [[".nav button", "Runs"], ["tr.click", "Create a player cheat menu"], [".resume-options summary", "Options"]],
   "Memory games": [[".nav button", "Memory"]],
   "Memory game profile": [[".nav button", "Memory"], ["button", "Edit profile"], ["button", "Merge"]],
   "Memory preview": [[".nav button", "Memory"], ["button", "Preview"]],
@@ -318,7 +319,7 @@ async function openScreen(name: string, storage: Record<string, string> = {}) {
       list_windows: () => ({ windows: [{ id: 1, title: long, process_name: "long-process-name.exe", minimized: false, foreground: false }] }),
       list_runs: (runs) => runs.map((r: any) => ({ ...r, goal: `${r.goal} ${long} ${word}`, project: word, detail: long, game: long })),
       active_runs: () => [],
-      run_detail: (run) => ({ ...run, screens: (window as any).testScreens ?? ["shot-1.png", "shot-2.png"] }),
+      run_detail: (run) => ({ ...run, summary: { ...run.summary, workdir: `C:\\${word}`, game_dir: `D:\\${word}` }, screens: (window as any).testScreens ?? ["shot-1.png", "shot-2.png"] }),
       screenshot: () => {
         const canvas = Object.assign(document.createElement("canvas"), { width: 1600, height: 1000 });
         canvas.getContext("2d")!.fillRect(0, 0, 1600, 1000);
@@ -465,6 +466,43 @@ test("Tab stays in the welcome window and Escape goes back to its button", { ski
   await page.press("Escape");
   assert.deepEqual(seen, [["Choose model", "solid"], ["New run", "solid"], ["Close", "solid"]]);
   assert.equal(await page.run(() => document.activeElement!.textContent), "Show welcome");
+});
+
+test("the keyboard opens the Options of a run and reaches every control in them", { skip }, async () => {
+  const wrong: string[] = [];
+  for (const text of TEXT) {
+    await openScreen("Run, Options open", text);
+    await page.run(() => document.querySelector<HTMLElement>(".resume-options summary")!.click());
+    for (const [width, height, scale] of SIZES) {
+      await page.size(width, height, scale);
+      const at = `${width}x${height} at ${scale * 100}%${text.spacing ? ", larger text" : ""}`;
+      const bar = () => page.run(() => [...document.querySelectorAll(".stopbar, .stopbar > *, .stopbar > .head-actions > *")]
+        .map((e) => { const { left, top, width, height } = e.getBoundingClientRect(); return [left, top, width, height].map(Math.round).join(" "); }));
+      const closed = await bar();
+      await page.run(() => document.querySelector<HTMLElement>(".resume-options summary")!.focus());
+      await page.press("Enter");
+      const seen: string[] = [];
+      for (let i = 0; i < 9; i++) {
+        await page.press("Tab");
+        const [name, shown] = await page.run(() => {
+          const e = document.activeElement!;
+          const { left, top, right, bottom } = e.getBoundingClientRect();
+          const main = document.querySelector(".main")!;
+          const edge = main.getBoundingClientRect().left;
+          const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+          return [e.tagName === "INPUT" ? e.parentElement!.querySelector("span")!.textContent! : e.textContent!,
+            left >= edge && right <= edge + main.clientWidth && top >= 0 && bottom <= innerHeight && !!hit && e.contains(hit)];
+        }) as [string, boolean];
+        seen.push(name);
+        if (!shown) wrong.push(`${at}: ${name} is out of reach`);
+      }
+      assert.deepEqual(seen, ["Step limit", "Time limit", "Work folder", "Browse", "Game folder (read only)", "Browse", "With control", "Without control", "Compact"], at);
+      await page.run(() => document.querySelector<HTMLElement>(".resume-options summary")!.focus());
+      await page.press("Enter");
+      assert.deepEqual(await bar(), closed, `${at}: closing Options puts the bar back`);
+    }
+  }
+  assert.deepEqual(wrong, []);
 });
 
 /** Opens the shown screenshot of a run from the keyboard. */

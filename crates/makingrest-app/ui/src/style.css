@@ -409,6 +409,7 @@ details.more[open] summary::before, details.settings-fold[open] summary::before 
 .exec-close:hover { color: var(--ink); }
 .exec-chat.ended > .exec-close { display: block; }
 .run-head > div { min-width: 0; }
+.run-head .meta > span { min-width: 0; }
 .exec-model { display: inline-flex; align-items: center; gap: calc(6px * var(--space)); min-width: 0; max-width: 100%; }
 .exec-model-pick { width: auto; min-width: 0; }
 .exec-model-pick .picker-btn { width: auto; max-width: 100%; padding: calc(2px * var(--space)) calc(8px * var(--space)); font-size: calc(13.5px * var(--text)); color: var(--ink-2); }
@@ -448,6 +449,10 @@ body.pane-dragging, body.pane-dragging * { cursor: ns-resize !important; user-se
 .resume-limit { display: inline-flex; align-items: center; gap: calc(8px * var(--space)); font-size: calc(12.5px * var(--text)); color: var(--ink-3); }
 .resume-limit input { width: 84px; padding: calc(7px * var(--space)) calc(10px * var(--space)); }
 .resume-limit .resume-game, .resume-limit .resume-work { width: 260px; }
+/* Open, the options of a run take as many rows as the page needs. */
+.stopbar:has(.resume-options[open]), .stopbar:has(.resume-options[open]) .head-actions { flex-wrap: wrap; }
+.stopbar:has(.resume-options[open]) > .head-actions, .resume-options[open], .resume-options[open] .resume-limit { max-width: 100%; }
+.resume-options[open] .resume-limit input { min-width: 0; }
 
 /* ---------- visual goal images ---------- */
 .goal-drop { border: 0; padding: 0; display: flex; flex-direction: column; gap: calc(10px * var(--space)); transition: border-color .2s var(--ease), background .2s var(--ease); }
