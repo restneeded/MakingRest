@@ -20,7 +20,7 @@ static void check(bool passed, const char* name) {
 
 // One line on its own.
 static bool parse_frame(std::string_view line, std::vector<ScenePoint>& points) {
-    return FrameReader().read(line, points);
+    return FrameReader().read(line, points, 0);
 }
 
 static const char kOne[] =
@@ -184,6 +184,46 @@ static Calls with_lines(Calls lines) {
     return lines;
 }
 
+// What the workbench prints for a recipe without a visibility, without one of bones, or both.
+static void check_unbound() {
+    const auto frame = [](const std::string& state, const char* bound, const char* bones_bound,
+                          const std::string& first, const std::string& second) {
+        return entity_frame(",\"visibility\":\"" + state + "\",\"visibility_bound\":" + bound +
+                            ",\"visibility_generation\":null,\"bones\":[" +
+                            bone(0, kAt0, first.c_str()) + "," + bone(3, kAt10, second.c_str()) +
+                            "],\"bone_visibility_bound\":" + bones_bound +
+                            ",\"bone_links\":[[0,3]]");
+    };
+    const auto shown = [](const std::string& line, const std::string& world,
+                          const std::string& head) {
+        Calls calls{"line 0,0 10,20 " + line};
+        for (const std::string& marker : markers(world, head)) calls.push_back(marker);
+        return calls;
+    };
+    const std::string visible = "\"visible\"", occluded = "\"occluded\"";
+    check(drawn(frame("visible", "false", "false", visible, visible)) ==
+              shown("world", "world", "head"),
+          "an unbound visibility has the default colors");
+    bool same = true;
+    for (const std::string state : {"visible", "occluded", "unknown"}) {
+        same = same && drawn(frame(state, "true", "false", visible, visible)) ==
+                           shown(state, state, state);
+    }
+    check(same, "bones with an unbound visibility have that of their entity");
+    check(drawn(frame("visible", "false", "true", occluded, occluded)) ==
+              shown("occluded", "world", "head"),
+          "bones keep their own visibility when that of the entity is unbound");
+    check(drawn(frame("occluded", "true", "true", visible, visible)) ==
+              shown("visible", "occluded", "occluded"),
+          "bound visibilities are independent");
+    same = true;
+    for (const char* bad : {"null", "0", "\"false\"", "{}"}) {
+        same = same && drawn(frame("occluded", bad, bad, visible, visible)) ==
+                           shown("visible", "occluded", "occluded");
+    }
+    check(same, "a malformed flag counts as bound");
+}
+
 static void check_drawing() {
     check(drawn(entity_frame("")) == markers("world", "head"), "no visibility, default colors");
     bool same = true;
@@ -197,6 +237,7 @@ static void check_drawing() {
                            markers("unknown", "unknown");
     }
     check(same, "a visibility with another value is unknown");
+    check_unbound();
 
     const std::string first = bone(0, kAt0, "\"visible\"");
     const std::string third = bone(7, kAt30, "\"unknown\"");
@@ -251,7 +292,8 @@ static void check_drawing() {
 }
 
 // One entity with a visible world point and a link from a visible to an occluded bone.
-static std::string aged(int entity, const std::string& generation, const char* world = kAt0) {
+static std::string aged(int entity, const std::string& generation,
+                        const std::string& world = kAt0) {
     return "{\"entity\":" + std::to_string(entity) + ",\"world_screen\":" + world +
            ",\"visibility\":\"visible\",\"visibility_generation\":" + generation +
            ",\"bone_links\":[[0,1]],\"bones\":[" + bone(0, kAt0, "\"visible\"") + "," +
@@ -274,10 +316,22 @@ static std::string timed(const std::string& time, const std::string& entities,
 struct Stream {
     FrameReader reader;
     std::vector<ScenePoint> points;
+    // The clock of the caller. The frames have their own times.
+    std::uint64_t clock = 50000;
 
     // "fresh" or "stale" for each entity, or "mixed" when its bones do not agree with it.
     std::string operator()(const std::string& line) {
-        if (!reader.read(line, points)) return "malformed";
+        return reader.read(line, points, clock) ? shown() : "malformed";
+    }
+
+    // The same without a new line, `ms` later.
+    std::string after(std::uint64_t ms) {
+        clock += ms;
+        reader.expire(points, clock);
+        return shown();
+    }
+
+    std::string shown() const {
         std::string all;
         for (const ScenePoint& point : points) {
             if (!all.empty()) all += " ";
@@ -356,7 +410,7 @@ static void check_generations() {
                   stream(timed("9002", aged(1, "null"))) == "stale",
               "a generation that is missing for one entity is unknown");
         stream.reader.reset();
-        check(stream(timed("9003", aged(1, "null"))) == "fresh", "a new stream has a new recipe");
+        check(stream(timed("9003", aged(1, "null"))) == "fresh", "a reset forgets the recipe");
         const std::string failed = R"({"entity":1,"role":"visibility_generation"})";
         check(stream(timed("9004", aged(1, "null"), failed)) == "stale",
               "a generation that could not be read is unknown");
@@ -391,6 +445,81 @@ static void check_generations() {
     }
 }
 
+static void check_clock() {
+    const std::string same_frame = timed("1000", aged(1, generation(5)));
+    {
+        Stream stream;
+        stream(same_frame);
+        check(stream.after(99) == "fresh" && stream.after(1) == "stale" &&
+                  stream.after(1000) == "stale",
+              "a generation gets older while no frame comes");
+        check(stream(same_frame) == "stale", "a frame with the same generation stays stale");
+        check(stream(timed("1000", aged(1, generation(6)))) == "fresh" &&
+                  stream.after(99) == "fresh" && stream.after(1) == "stale",
+              "a changed generation starts the clock again");
+    }
+    {
+        Stream stream;
+        stream(same_frame);
+        stream.clock += 60;
+        const bool fresh = stream(timed("500", aged(1, generation(5)))) == "fresh";
+        check(fresh && stream.after(39) == "fresh" && stream.after(1) == "stale",
+              "frames whose time is set back do not start the clock again");
+    }
+    {
+        Stream stream;
+        stream(same_frame);
+        stream.reader.end_stream();
+        const bool fresh = stream.after(60) == "fresh" && stream(same_frame) == "fresh";
+        check(fresh && stream.after(40) == "stale", "an age goes on in the next stream");
+        stream.reader.end_stream();
+        check(stream.after(0) == "stale" && stream(same_frame) == "stale",
+              "a stale entity stays stale in the next stream");
+        check(stream(timed("1000", aged(1, "null"))) == "stale",
+              "the next stream has the same recipe");
+        stream.reader.end_stream();
+        check(stream(timed("1000", "")).empty() && stream(same_frame) == "fresh",
+              "an entity that is gone in the next stream starts again");
+        stream.after(100);
+        stream.reader.reset();
+        check(stream(same_frame) == "fresh", "a reset starts the ages again");
+    }
+    {
+        // The generation was taken out of the recipe between two streams.
+        Stream stream;
+        const std::string without = timed("1000", aged(1, "null"));
+        stream(same_frame);
+        stream.reader.end_stream();
+        const bool stale = stream(without) == "stale";
+        stream.reader.end_stream();
+        check(stale && stream(without) == "fresh" && stream.after(100000) == "fresh",
+              "a stream without generations ends the limit");
+    }
+    {
+        // An unbound visibility has nothing that could be stale.
+        const std::string unbound =
+            R"({"entity":1,"world_screen":{"x":0,"y":0},"visibility":"visible",)"
+            R"("visibility_bound":false,"visibility_generation":)" + generation(5) + "}";
+        Stream stream;
+        stream(timed("1000", unbound));
+        stream.after(1000);
+        check(drawn(stream.points) == Calls{"rect -5,-5 5,5 world"},
+              "an unbound visibility keeps the default color");
+    }
+    {
+        const std::string inherits =
+            R"({"entity":1,"world_screen":null,"visibility":"occluded","visibility_generation":)" +
+            generation(5) + R"(,"bone_visibility_bound":false,"bone_links":[[0,1]],"bones":[)" +
+            bone(0, kAt0, "\"visible\"") + "," + bone(1, kAt10, "\"visible\"") + "]}";
+        Stream stream;
+        stream(timed("1000", inherits));
+        const bool occluded = drawn(stream.points) == Calls{"line 0,0 10,20 occluded"};
+        stream.after(100);
+        check(occluded && drawn(stream.points) == Calls{"line 0,0 10,20 unknown"},
+              "bones get stale with the entity they have their visibility from");
+    }
+}
+
 static const wchar_t kAlive[] = L"Local\\makingrest-scene-probe";
 
 static std::string environment(const char* name) {
@@ -403,6 +532,9 @@ static void print_frame(std::size_t x) {
     printf("{\"entities\":[{\"entity\":1,\"world_screen\":{\"x\":%zu,\"y\":2}}]}\n", x);
     fflush(stdout);
 }
+
+// Long enough for a stream to start and print, so that the first frame is seen fresh.
+static constexpr int kProbeAge = 1500;
 
 // The part of makingrest-wb. Each run adds a byte to PROBE_RUNS and prints their count as x.
 static int fake_workbench(int argc, char** argv) {
@@ -422,13 +554,14 @@ static int fake_workbench(int argc, char** argv) {
 
     const std::string mode = environment("PROBE_MODE");
     if (mode == "silent") return 0;
-    if (mode == "aging") {
-        // The first stream ends stale. The next one repeats its last frame.
-        if (run == 1) printf("%s\n", timed("1000", aged(1, generation(5))).c_str());
-        printf("%s\n", timed("1100", aged(1, generation(5))).c_str());
+    if (mode == "aging" || mode == "aging-fail" || mode == "stall") {
+        // The time of the frames stands still, so only the clock of the provider goes on.
+        const int value = atoi(environment("PROBE_GENERATION").c_str());
+        const std::string at = "{\"x\":" + std::to_string(run) + ",\"y\":0}";
+        printf("%s\n", timed("1000", aged(1, generation(value, kProbeAge), at)).c_str());
         fflush(stdout);
-        if (run > 1) Sleep(60000);
-        return 0;
+        if (mode == "stall") Sleep(60000);
+        return mode == "aging-fail" ? 1 : 0;
     }
     printf("not a frame\n");
     print_frame(run);
@@ -488,15 +621,51 @@ static void check_process() {
     SetEnvironmentVariableA("PROBE_MODE", "aging");
     {
         Provider provider;
+        float run = 0.0f;
+        const auto shows = [&](Visibility wanted) {
+            const auto& points = provider.update(1920, 1080);
+            if (points.empty()) return false;
+            run = points[0].world->x;
+            return points[0].visibility == wanted;
+        };
+        const auto visible = [&] { return shows(Visibility::Visible); };
+        const auto unknown = [&] { return shows(Visibility::Unknown); };
+        // Whether the entity stays stale, and on the screen, for three more streams.
+        const auto stays_stale = [&] {
+            bool stale = true;
+            const float last = run + 3.0f;
+            return wait_for([&] {
+                       stale = stale && unknown();
+                       return !stale || run >= last;
+                   }) && stale;
+        };
+        SetEnvironmentVariableA("PROBE_GENERATION", "5");
+        check(wait_for(visible) && wait_for(unknown) && run > 1.0f,
+              "an entity gets stale across clean restarts");
+        check(stays_stale(), "a restart never shows a stale entity as visible");
+        SetEnvironmentVariableA("PROBE_GENERATION", "6");
+        check(wait_for(visible) && wait_for(unknown) && stays_stale(),
+              "a changed generation is fresh for its maximum age");
+        SetEnvironmentVariableA("PROBE_MODE", "aging-fail");
+        check(wait_for([&] { return provider.update(1920, 1080).empty(); }),
+              "an error clears a stale entity");
+        SetEnvironmentVariableA("PROBE_MODE", "aging");
+        check(wait_for(visible) && wait_for(unknown), "an error forgets the generations");
+        check(provider.update(1280, 720).empty() && wait_for(visible),
+              "another screen size forgets the generations");
+    }
+    SetEnvironmentVariableA("PROBE_MODE", "stall");
+    {
+        Provider provider;
         const auto shows = [&](Visibility wanted) {
             const auto& points = provider.update(1920, 1080);
             return !points.empty() && points[0].visibility == wanted;
         };
-        check(wait_for([&] { return shows(Visibility::Unknown); }), "a stream shows a stale entity");
-        check(wait_for([&] { return shows(Visibility::Visible); }),
-              "a restarted stream forgets the generations");
+        check(wait_for([&] { return shows(Visibility::Visible); }) &&
+                  wait_for([&] { return shows(Visibility::Unknown); }) && fake_is_alive(),
+              "an entity gets stale while the stream hangs");
     }
-    check(wait_for([] { return !fake_is_alive(); }), "the stream of the ages ends");
+    check(wait_for([] { return !fake_is_alive(); }), "the stream that hangs is ended");
 
     SetEnvironmentVariableA("PROBE_MODE", "fail");
     {
@@ -524,6 +693,7 @@ int main(int argc, char** argv) {
     check_lines();
     check_drawing();
     check_generations();
+    check_clock();
     check_process();
     return g_failed;
 }

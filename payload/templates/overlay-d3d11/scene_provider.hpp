@@ -38,7 +38,8 @@ enum class Visibility : std::uint8_t { Unknown, Occluded, Visible };
 struct SceneBone {
     std::uint32_t index = 0;
     ScreenPoint screen;
-    Visibility visibility = Visibility::Unknown;
+    // That of the entity when the recipe has none for bones, so it is empty when that is.
+    std::optional<Visibility> visibility;
 };
 
 // Two bones to join, both on the screen.
@@ -52,7 +53,7 @@ struct ScenePoint {
     std::uint64_t entity = 0;
     std::optional<ScreenPoint> world;
     std::optional<ScreenPoint> head;
-    // Empty when the frame does not say, which is not the same as Unknown.
+    // Empty when the recipe has none or the frame does not say, which is not the same as Unknown.
     std::optional<Visibility> visibility;
     std::vector<SceneLink> links;
 };
@@ -145,6 +146,13 @@ public:
         if (read()) return true;
         at_ = start;
         return skip();
+    }
+
+    bool boolean(bool& out) {
+        const std::string_view text = word();
+        if (text != "true" && text != "false") return false;
+        out = text == "true";
+        return true;
     }
 
     // Reads any value and keeps nothing of it.
@@ -331,17 +339,26 @@ inline bool read_entity(Cursor& cursor, std::vector<FrameEntity>& entities) {
     std::vector<SceneBone> bones;
     std::vector<LinkIndexes> links;
     bool has_id = false;
+    // A visibility that the recipe does not have is only a default.
+    bool visibility_bound = true, bone_visibility_bound = true;
+    const auto flag = [&](bool& to) { return cursor.attempt([&] { return cursor.boolean(to); }); };
     const bool read = cursor.object([&](std::string_view key) {
         if (key == "entity") return has_id = cursor.number(point.entity);
         if (key == "world_screen") return read_point(cursor, point.world);
         if (key == "head_screen") return read_point(cursor, point.head);
         if (key == "visibility") return read_visibility(cursor, point.visibility);
+        if (key == "visibility_bound") return flag(visibility_bound);
         if (key == "visibility_generation") return read_generation(cursor, found);
+        if (key == "bone_visibility_bound") return flag(bone_visibility_bound);
         if (key == "bones") return read_bones(cursor, bones);
         if (key == "bone_links") return read_links(cursor, links);
         return cursor.skip();
     });
     if (!read || !has_id || entities.size() == kMaxEntities) return false;
+    if (!visibility_bound) point.visibility.reset();
+    if (!bone_visibility_bound) {
+        for (SceneBone& bone : bones) bone.visibility = point.visibility;
+    }
     const auto find = [&](std::uint32_t index) -> const SceneBone* {
         for (const SceneBone& bone : bones) {
             if (bone.index == index) return &bone;
@@ -424,32 +441,36 @@ private:
 
 } // namespace detail
 
-// Reads the frames of one stream in order, and finds the visibility that is no longer updated.
+// Reads the frames of one or more streams in order, and finds the visibility that is no longer
+// updated.
 //
 // The visibility of an entity and its bones is Unknown once its generation has been the same for
-// max_age_ms, by the timestamps of the frames. It is also Unknown while a generation that the
-// recipe has could not be read. A recipe without one has no such limit.
+// max_age_ms, by the timestamps of the frames or by the clock of the caller. The second also
+// counts while no frame comes. It is also Unknown while a generation that the recipe has could
+// not be read. A recipe without one has no such limit.
+//
+// `clock_ms` is the time now by a clock that never goes back, such as GetTickCount64().
 class FrameReader {
 public:
     // Replaces `points` with those of one line. False, changing nothing, for a malformed line.
-    bool read(std::string_view line, std::vector<ScenePoint>& points) {
+    bool read(std::string_view line, std::vector<ScenePoint>& points, std::uint64_t clock_ms) {
         detail::Frame frame;
         if (!detail::read_frame(line, frame)) return false;
         ++frame_;
-        has_generation_ = has_generation_ || frame.generation_failed;
+        bool has_generation = frame.generation_failed, readable = false;
         for (const auto& found : frame.entities) {
-            has_generation_ = has_generation_ || found.has_generation;
+            has_generation = has_generation || found.has_generation;
+            // The workbench reads no generation for a visibility that it could not read.
+            readable = readable || found.point.visibility != Visibility::Unknown;
         }
+        has_generation_ = has_generation_ || has_generation;
+        stream_has_generation_ = stream_has_generation_ || has_generation;
+        stream_lacks_generation_ = stream_lacks_generation_ || (readable && !has_generation);
         points.clear();
         for (auto& found : frame.entities) {
             ScenePoint& point = found.point;
             // Asked for every entity, since one that is off the screen gets older too.
-            if (has_generation_ && !is_fresh(found, frame.timestamp_ms)) {
-                point.visibility = Visibility::Unknown;
-                for (SceneLink& link : point.links) {
-                    link.from.visibility = link.to.visibility = Visibility::Unknown;
-                }
-            }
+            if (has_generation_ && !is_fresh(found, frame.timestamp_ms, clock_ms)) forget(point);
             if (point.world || point.head || !point.links.empty()) {
                 points.push_back(std::move(point));
             }
@@ -462,10 +483,25 @@ public:
         return true;
     }
 
-    // Forgets the entities, for a new stream.
+    // Makes the visibility of the points of the last frame Unknown once it is too old.
+    void expire(std::vector<ScenePoint>& points, std::uint64_t clock_ms) const {
+        for (ScenePoint& point : points) {
+            const auto at = ages_.find(point.entity);
+            if (at != ages_.end() && at->second.is_old(clock_ms)) forget(point);
+        }
+    }
+
+    // The next line is of a new stream of the same scene. The generations keep their ages, unless
+    // the recipe no longer had one in the stream that ended.
+    void end_stream() {
+        if (stream_lacks_generation_ && !stream_has_generation_) reset();
+        stream_has_generation_ = stream_lacks_generation_ = false;
+    }
+
+    // Forgets everything, for another scene or after an error.
     void reset() {
         ages_.clear();
-        has_generation_ = false;
+        has_generation_ = stream_has_generation_ = stream_lacks_generation_ = false;
     }
 
 private:
@@ -473,16 +509,36 @@ private:
     struct Age {
         std::string bytes;
         std::uint64_t since_ms = 0;
+        // The same by the clock of the caller.
+        std::uint64_t since_clock_ms = 0;
+        std::uint64_t max_age_ms = 0;
         // The last frame that listed the entity.
         std::uint64_t frame = 0;
+
+        bool is_old(std::uint64_t clock_ms) const {
+            return clock_ms - since_clock_ms >= max_age_ms;
+        }
     };
+
+    // A visibility that the recipe does not have stays empty.
+    static void forget(ScenePoint& point) {
+        const auto unknown = [](std::optional<Visibility>& visibility) {
+            if (visibility) visibility = Visibility::Unknown;
+        };
+        unknown(point.visibility);
+        for (SceneLink& link : point.links) {
+            unknown(link.from.visibility);
+            unknown(link.to.visibility);
+        }
+    }
 
     void keep(std::uint64_t entity) {
         const auto at = ages_.find(entity);
         if (at != ages_.end()) at->second.frame = frame_;
     }
 
-    bool is_fresh(const detail::FrameEntity& found, std::optional<std::uint64_t> now_ms) {
+    bool is_fresh(const detail::FrameEntity& found, std::optional<std::uint64_t> now_ms,
+                  std::uint64_t clock_ms) {
         if (!found.generation || !now_ms) {
             // The age goes on from the last generation that was read.
             keep(found.point.entity);
@@ -490,18 +546,24 @@ private:
         }
         const auto [at, added] = ages_.try_emplace(found.point.entity);
         Age& age = at->second;
-        // A clock that was set back must not keep a generation fresh until it catches up.
-        if (added || age.bytes != found.generation->bytes || *now_ms < age.since_ms) {
+        if (added || age.bytes != found.generation->bytes) {
             age.bytes = found.generation->bytes;
             age.since_ms = *now_ms;
+            age.since_clock_ms = clock_ms;
         }
+        // A clock that was set back must not keep a generation fresh until it catches up.
+        if (*now_ms < age.since_ms) age.since_ms = *now_ms;
+        age.max_age_ms = found.generation->max_age_ms;
         age.frame = frame_;
-        return *now_ms - age.since_ms < found.generation->max_age_ms;
+        return *now_ms - age.since_ms < age.max_age_ms && !age.is_old(clock_ms);
     }
 
     std::unordered_map<std::uint64_t, Age> ages_;
     std::uint64_t frame_ = 0;
     bool has_generation_ = false;
+    // What the frames since the last end_stream() say of the recipe.
+    bool stream_has_generation_ = false;
+    bool stream_lacks_generation_ = false;
 };
 
 // A color as IM_COL32 packs it.
@@ -525,15 +587,19 @@ constexpr std::uint32_t color_of(Visibility visibility) {
 }
 
 // Draws each entity's skeleton links, a rectangle at its world position, and a circle at its
-// head. A link between bones of different visibility has the color of each on its half. `list` is
-// an ImDrawList, or anything with the same three functions.
+// head. A link between bones of different visibility has the color of each on its half, and one
+// without a visibility has that of the world position. `list` is an ImDrawList, or anything with
+// the same three functions.
 template <class DrawList>
 void draw(DrawList& list, const std::vector<ScenePoint>& points) {
+    const auto color = [](const std::optional<Visibility>& visibility, std::uint32_t otherwise) {
+        return visibility ? color_of(*visibility) : otherwise;
+    };
     for (const ScenePoint& point : points) {
         for (const SceneLink& link : point.links) {
             const ScreenPoint a = link.from.screen, b = link.to.screen;
-            const std::uint32_t from = color_of(link.from.visibility);
-            const std::uint32_t to = color_of(link.to.visibility);
+            const std::uint32_t from = color(link.from.visibility, kWorldColor);
+            const std::uint32_t to = color(link.to.visibility, kWorldColor);
             if (from == to) {
                 list.AddLine({a.x, a.y}, {b.x, b.y}, from);
                 continue;
@@ -546,11 +612,11 @@ void draw(DrawList& list, const std::vector<ScenePoint>& points) {
         if (point.world) {
             const auto [x, y] = *point.world;
             list.AddRect({x - 5.0f, y - 5.0f}, {x + 5.0f, y + 5.0f},
-                         point.visibility ? color_of(*point.visibility) : kWorldColor);
+                         color(point.visibility, kWorldColor));
         }
         if (point.head) {
             list.AddCircle({point.head->x, point.head->y}, 5.0f,
-                           point.visibility ? color_of(*point.visibility) : kHeadColor);
+                           color(point.visibility, kHeadColor));
         }
     }
 }
@@ -602,6 +668,7 @@ public:
         if (width != width_ || height != height_) {
             // The points of the old size are in the wrong places.
             stop();
+            frames_.reset();
             points_.clear();
             width_ = width;
             height_ = height;
@@ -610,6 +677,8 @@ public:
         if (width_ == 0 || height_ == 0) return points_;
         if (!process_ && GetTickCount64() >= retry_at_ && !start()) fail();
         if (process_) read();
+        // The points of the last frame stay while no other comes, but not their visibility.
+        frames_.expire(points_, GetTickCount64());
         return points_;
     }
 
@@ -683,20 +752,23 @@ private:
             if (!ReadFile(output_.get(), buffer, wanted, &count, nullptr)) return fail();
             total += count;
             lines_.feed({buffer, count}, [&](std::string_view line) {
-                if (frames_.read(line, points_)) got_frame_ = true;
+                if (frames_.read(line, points_, GetTickCount64())) got_frame_ = true;
             });
         }
     }
 
-    // The end of the stream. The points stay until the next one, which starts right away.
+    // The end of the stream. The points stay until the next one, which starts right away, and so
+    // do the ages of the generations.
     void finish() {
         DWORD code = 1;
         if (!GetExitCodeProcess(process_.get(), &code) || code != 0 || !got_frame_) return fail();
         stop();
+        frames_.end_stream();
     }
 
     void fail() {
         stop();
+        frames_.reset();
         points_.clear();
         retry_at_ = GetTickCount64() + kRetryMs;
     }
@@ -706,7 +778,6 @@ private:
         if (process_) TerminateProcess(process_.get(), 1);
         process_.close();
         lines_.reset();
-        frames_.reset();
         got_frame_ = false;
     }
 
