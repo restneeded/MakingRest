@@ -7,10 +7,15 @@
 //! The listeners have no timeouts, so the public one has to be behind a proxy that reads whole
 //! requests before it passes them on, and that limits how often an address may enrol.
 //!
-//! No response or log has a token, an address, or text of a request.
+//! No log has a token, an address, or anything of a request, and no error repeats text of one.
+//! Bundles of diagnostics are only in the response to an administrator who fetches one.
 
-use crate::artifact::{ArtifactQuery, ContentHash, Purpose, SealedArtifact, unhex};
+use crate::artifact::{ArtifactQuery, ContentHash, Purpose, SealedArtifact, unhex, unhex_all};
 use crate::backend::ArtifactBackend;
+use crate::diagnostics::{
+    DiagnosticsBackend, DiagnosticsError, DiagnosticsMailbox, DiagnosticsRefusal,
+    DiagnosticsRequest, MAX_DIAGNOSTICS_TTL,
+};
 use crate::installation::{
     Denied, InstallationBackend, InstallationRegistry, InstallationToken, Limits,
     SubmissionRequest, TokenHashKey,
@@ -19,8 +24,8 @@ use crate::snapshot::{SignedSnapshot, SnapshotSigner};
 use crate::{Error, RestMemory};
 use makingrest_bindb::restmemory::{ArtifactEnvelope, ArtifactRole};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -35,6 +40,10 @@ const WORKERS: usize = 16;
 /// stored during it. Every other worker can do that once, and then waits for its own turn to
 /// publish, so more tries are only used up by other processes.
 const PUBLISH_ATTEMPTS: usize = 2 * WORKERS;
+
+/// The largest bundle of diagnostics that can be sent as hex in JSON. The mailbox takes larger
+/// ones, but twice this has to fit in a body with everything else.
+pub const MAX_BUNDLE_HEX_BYTES: usize = 32 * 1024;
 
 /// Which routes a request can reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +93,11 @@ impl Response {
     }
 
     fn snapshot(status: u16, snapshot: &SignedSnapshot) -> Self {
-        let signature = snapshot.signature.iter();
-        let signature: String = signature.map(|byte| format!("{byte:02x}")).collect();
         // As text, because the signature is of exactly these bytes.
-        let body = json!({ "manifest": snapshot.manifest, "signature": signature });
+        let body = json!({
+            "manifest": snapshot.manifest,
+            "signature": hex(&snapshot.signature),
+        });
         Self::json(status, &body)
     }
 
@@ -162,6 +172,34 @@ impl From<Error> for Response {
     }
 }
 
+impl From<DiagnosticsRefusal> for Response {
+    fn from(refusal: DiagnosticsRefusal) -> Self {
+        let (status, message) = match refusal {
+            DiagnosticsRefusal::InvalidTtl => (400, "ttl_seconds is not from 1 to 900"),
+            DiagnosticsRefusal::InstallationNotFound => {
+                (404, "there is no such installation, or it was revoked")
+            }
+            DiagnosticsRefusal::RequestNotFound => (404, "there is no such diagnostics request"),
+            DiagnosticsRefusal::ResponseNotFound => (404, "the request was not answered yet"),
+            DiagnosticsRefusal::Expired => (410, "the request was not answered in time"),
+            DiagnosticsRefusal::AlreadyResponded => (409, "the request was answered before"),
+            DiagnosticsRefusal::InvalidSize => (422, "the bundle is empty or too large"),
+            DiagnosticsRefusal::HashMismatch => (422, "the bundle does not have this SHA-256"),
+        };
+        Self::error(status, refusal.as_str(), message)
+    }
+}
+
+impl From<DiagnosticsError> for Response {
+    fn from(error: DiagnosticsError) -> Self {
+        match error {
+            DiagnosticsError::Refused(refusal) => refusal.into(),
+            DiagnosticsError::NoRandomness => Self::internal(500, &error.to_string()),
+            DiagnosticsError::Backend(error) => Self::internal(503, &error.reason()),
+        }
+    }
+}
+
 /// What has to be known before anything else about a submission is said. Other fields are
 /// ignored here.
 #[derive(Deserialize)]
@@ -183,6 +221,37 @@ struct Submission<'a> {
     /// Unparsed, because the contract also decides about repeated fields and the size.
     #[serde(borrow)]
     artifact: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewDiagnostics {
+    installation_id: String,
+    run_hash: Option<String>,
+    ttl_seconds: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnlyCredentials {
+    #[serde(rename = "installation_id")]
+    _installation_id: String,
+    #[serde(rename = "installation_token")]
+    _installation_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticsAnswer {
+    #[serde(rename = "installation_id")]
+    _installation_id: String,
+    #[serde(rename = "installation_token")]
+    _installation_token: String,
+    nonce: String,
+    timestamp: i64,
+    request_id: String,
+    bundle_hex: String,
+    bundle_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -224,17 +293,39 @@ fn uuid(text: &str) -> Option<Uuid> {
     (id.to_string() == text).then_some(id)
 }
 
+fn hex(bytes: &[u8]) -> String {
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    digits
+        .map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)]))
+        .collect()
+}
+
+fn nonce(text: &str) -> Result<[u8; 16], Response> {
+    unhex(text).ok_or_else(|| Response::invalid("nonce is not 32 lowercase hex characters"))
+}
+
+fn diagnostics_metadata(request: &DiagnosticsRequest) -> Value {
+    json!({
+        "request_id": request.request_id.to_string(),
+        "installation_id": request.installation_id.to_string(),
+        "run_hash": request.run_hash.map(|hash| hex(&hash)),
+        "created_at": request.created_at,
+        "expires_at": request.expires_at,
+    })
+}
+
 /// The routes of both listeners, for one storage.
 pub struct Service<B> {
     memory: RestMemory<Arc<B>>,
     installations: InstallationRegistry<Arc<B>>,
+    diagnostics: DiagnosticsMailbox<Arc<B>>,
     signer: SnapshotSigner,
     /// Held while a snapshot is made, because of two at the same time one fails.
     publishing: Mutex<()>,
     max_body_bytes: usize,
 }
 
-impl<B: ArtifactBackend + InstallationBackend> Service<B> {
+impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
     pub fn new(
         backend: Arc<B>,
         limits: Limits,
@@ -244,6 +335,7 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
     ) -> Self {
         Self {
             memory: RestMemory::new(Arc::clone(&backend)),
+            diagnostics: DiagnosticsMailbox::new(Arc::clone(&backend)),
             installations: InstallationRegistry::new(backend, limits, token_key),
             signer,
             publishing: Mutex::new(()),
@@ -299,12 +391,19 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
                 Ok(Response::json(201, &body))
             }
             ["v1", "artifacts"] if request.method == "POST" => {
-                // Without a valid token, all that matters of the body is that it is not too large.
-                let body = self.read(&mut request)?;
-                let (installation_id, token) = self.authenticate(&body)?;
-                self.expect_no_query(query)?;
-                expect_json(&request)?;
+                let (body, installation_id, token) = self.authenticated(&mut request, query)?;
                 self.submit(installation_id, token, &body, now)
+            }
+            ["v1", "diagnostics", "list"] => {
+                let (body, installation_id, _) = self.authenticated(&mut request, query)?;
+                let _: OnlyCredentials = object(&body)?;
+                let pending = self.diagnostics.pending(installation_id, now)?;
+                let requests: Vec<_> = pending.iter().map(diagnostics_metadata).collect();
+                Ok(Response::json(200, &json!({ "requests": requests })))
+            }
+            ["v1", "diagnostics", "respond"] => {
+                let (body, installation_id, token) = self.authenticated(&mut request, query)?;
+                self.respond(installation_id, token, &body, now)
             }
             ["v1", "artifacts"] => {
                 self.expect_method(&request, "GET")?;
@@ -377,6 +476,20 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
                 }
                 Ok(Response::json(200, &json!({ "publishing_paused": pause })))
             }
+            ["diagnostics"] => {
+                let body = self.body(&mut request, query)?;
+                self.request_diagnostics(object(&body)?, now)
+            }
+            ["diagnostics", id] => {
+                self.expect_get(&request, query)?;
+                let id = uuid(id).ok_or_else(|| Response::invalid("not a request id"))?;
+                let response = self.diagnostics.fetch(id, now)?;
+                let mut body = diagnostics_metadata(&response.request);
+                body["responded_at"] = response.responded_at.into();
+                body["bundle_hex"] = hex(response.bundle.bytes()).into();
+                body["bundle_sha256"] = hex(response.bundle.sha256()).into();
+                Ok(Response::json(200, &body))
+            }
             ["installations", id, "revoke"] => {
                 nothing(&self.body(&mut request, query)?)?;
                 let id = uuid(id).ok_or_else(|| Response::invalid("not an installation id"))?;
@@ -387,6 +500,69 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
             }
             _ => Err(Response::not_found("there is no such route")),
         }
+    }
+
+    /// The body of a `POST` with credentials. Without a valid token, all that matters of the
+    /// body is that it is not too large.
+    fn authenticated(
+        &self,
+        request: &mut Request<'_>,
+        query: Option<&str>,
+    ) -> Result<(Vec<u8>, Uuid, InstallationToken), Response> {
+        self.expect_method(request, "POST")?;
+        let body = self.read(request)?;
+        let (installation_id, token) = self.authenticate(&body)?;
+        self.expect_no_query(query)?;
+        expect_json(request)?;
+        Ok((body, installation_id, token))
+    }
+
+    fn request_diagnostics(&self, new: NewDiagnostics, now: i64) -> Result<Response, Response> {
+        let id = uuid(&new.installation_id);
+        let id = id.ok_or_else(|| Response::invalid("not an installation id"))?;
+        let run_hash =
+            match new.run_hash {
+                Some(text) => Some(unhex(&text).ok_or_else(|| {
+                    Response::invalid("run_hash is not 64 lowercase hex characters")
+                })?),
+                None => None,
+            };
+        let ttl = new.ttl_seconds.unwrap_or(MAX_DIAGNOSTICS_TTL);
+        let request = self.diagnostics.create(id, run_hash, ttl, now)?;
+        Ok(Response::json(201, &diagnostics_metadata(&request)))
+    }
+
+    /// Either the whole bundle is stored or nothing is, besides that the nonce is used up. After
+    /// a failure of the storage the request can still be answered, with a new nonce.
+    fn respond(
+        &self,
+        installation_id: Uuid,
+        token: InstallationToken,
+        body: &[u8],
+        now: i64,
+    ) -> Result<Response, Response> {
+        let answer: DiagnosticsAnswer = object(body)?;
+        let admission = SubmissionRequest {
+            installation_id,
+            token,
+            nonce: nonce(&answer.nonce)?,
+            timestamp: answer.timestamp,
+        };
+        let request_id =
+            uuid(&answer.request_id).ok_or_else(|| Response::invalid("not a request id"))?;
+        let sha256 = unhex(&answer.bundle_sha256)
+            .ok_or_else(|| Response::invalid("bundle_sha256 is not 64 lowercase hex characters"))?;
+        if answer.bundle_hex.is_empty() || answer.bundle_hex.len() > 2 * MAX_BUNDLE_HEX_BYTES {
+            return Err(DiagnosticsRefusal::InvalidSize.into());
+        }
+        let bundle = unhex_all(&answer.bundle_hex)
+            .ok_or_else(|| Response::invalid("bundle_hex is not lowercase hex"))?;
+        // This checks the token again, together with everything else.
+        self.installations.admit(&admission, now)?;
+        self.diagnostics
+            .respond(installation_id, request_id, bundle, sha256, now)?;
+        let body = json!({ "request_id": request_id.to_string(), "responded_at": now });
+        Ok(Response::json(201, &body))
     }
 
     fn authenticate(&self, body: &[u8]) -> Result<(Uuid, InstallationToken), Response> {
@@ -406,12 +582,10 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
         now: i64,
     ) -> Result<Response, Response> {
         let submission: Submission = object(body)?;
-        let nonce = unhex(&submission.nonce);
         let request = SubmissionRequest {
             installation_id,
             token,
-            nonce: nonce
-                .ok_or_else(|| Response::invalid("nonce is not 32 lowercase hex characters"))?,
+            nonce: nonce(&submission.nonce)?,
             timestamp: submission.timestamp,
         };
         // This checks the token again, together with everything else.
@@ -568,7 +742,7 @@ fn unix_now() -> i64 {
 
 fn answer<B>(service: &Service<B>, listener: Listener, mut request: tiny_http::Request)
 where
-    B: ArtifactBackend + InstallationBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
 {
     let method = request.method().to_string();
     let target = request.url().to_string();
@@ -611,7 +785,7 @@ pub fn serve<B>(
     admin: tiny_http::Server,
 ) -> io::Error
 where
-    B: ArtifactBackend + InstallationBackend + Send + Sync + 'static,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + Send + Sync + 'static,
 {
     let service = Arc::new(service);
     let (failed, failure) = mpsc::channel();

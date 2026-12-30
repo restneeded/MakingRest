@@ -32,7 +32,10 @@ fn service(limits: Limits) -> Service<MemoryBackend> {
     service_on(MemoryBackend::default(), limits)
 }
 
-fn service_on<B: ArtifactBackend + InstallationBackend>(backend: B, limits: Limits) -> Service<B> {
+fn service_on<B>(backend: B, limits: Limits) -> Service<B>
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
     let backend = Arc::new(backend);
     let key = TokenHashKey::from_bytes(&[9; 32]);
     Service::new(backend, limits, key, signer(), MAX_BODY)
@@ -47,7 +50,7 @@ impl Api {
     }
 }
 
-impl<B: ArtifactBackend + InstallationBackend> Api<B> {
+impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Api<B> {
     /// The latest snapshot as everyone gets it, with its signature checked.
     #[track_caller]
     fn latest(&self) -> SnapshotManifest {
@@ -62,7 +65,19 @@ impl<B: ArtifactBackend + InstallationBackend> Api<B> {
         method: &str,
         target: &str,
         content_type: Option<&str>,
+        body: &[u8],
+    ) -> Response {
+        self.send_at(listener, method, target, content_type, body, NOW)
+    }
+
+    fn send_at(
+        &self,
+        listener: Listener,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
         mut body: &[u8],
+        now: i64,
     ) -> Response {
         let request = Request {
             method,
@@ -71,7 +86,7 @@ impl<B: ArtifactBackend + InstallationBackend> Api<B> {
             content_length: Some(body.len()),
             body: &mut body,
         };
-        self.0.handle(listener, request, NOW)
+        self.0.handle(listener, request, now)
     }
 
     fn get(&self, target: &str) -> (u16, Value) {
@@ -371,7 +386,7 @@ fn a_rollback_lasts_until_the_next_submission() {
 /// Everybody submits at the same time, and finds the artifact in the latest snapshot at once.
 fn simultaneous_submissions_are_all_published<B>(backend: B)
 where
-    B: ArtifactBackend + InstallationBackend + Send + Sync,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + Send + Sync,
 {
     let api = Api(service_on(backend, MANY));
     let one = api.enrol();
@@ -498,6 +513,61 @@ impl InstallationBackend for Unpublishing {
     fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
         self.inner.admit(admission)
     }
+}
+
+impl DiagnosticsBackend for Unpublishing {
+    fn create_diagnostics(
+        &self,
+        request: &DiagnosticsRequest,
+    ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
+        self.inner.create_diagnostics(request)
+    }
+
+    fn pending_diagnostics(
+        &self,
+        installation_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<DiagnosticsRequest>, BackendError> {
+        self.inner.pending_diagnostics(installation_id, now)
+    }
+
+    fn respond_diagnostics(
+        &self,
+        installation_id: Uuid,
+        request_id: Uuid,
+        bundle: &DiagnosticsBundle,
+        now: i64,
+    ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
+        // The storage is gone after the nonce was used up.
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(BackendError("PRIVATE".into()));
+        }
+        self.inner
+            .respond_diagnostics(installation_id, request_id, bundle, now)
+    }
+
+    fn diagnostics_response(
+        &self,
+        request_id: Uuid,
+        now: i64,
+    ) -> Result<Result<DiagnosticsResponse, DiagnosticsRefusal>, BackendError> {
+        self.inner.diagnostics_response(request_id, now)
+    }
+}
+
+#[test]
+fn an_answer_that_could_not_be_stored_can_be_sent_again() {
+    let backend = Arc::new(Unpublishing::default());
+    let api = Api(service_on(Arc::clone(&backend), MANY));
+    let one = api.enrol();
+    let request = api.request(&one);
+    backend.fails.store(true, Ordering::Relaxed);
+    let failed = api.respond(&answer(&one, &request, b"x"));
+    assert!(!failed.1.to_string().contains("PRIVATE"));
+    assert_error(failed, 503, "unavailable");
+    backend.fails.store(false, Ordering::Relaxed);
+    assert_eq!(api.listed(&one), json!([request]));
+    assert_eq!(api.respond(&answer(&one, &request, b"x")).0, 201);
 }
 
 #[test]
@@ -709,7 +779,8 @@ fn a_pause_stops_writes_but_not_reads() {
     );
 }
 
-const ADMIN_ROUTES: [&str; 5] = [
+const ADMIN_ROUTES: [&str; 6] = [
+    DIAGNOSTICS,
     "/v1/admin/publish",
     "/v1/admin/rollback",
     "/v1/admin/pause",
@@ -810,7 +881,8 @@ fn bodies_are_bounded_with_and_without_a_length() {
         };
         parsed(&api.0.handle(listener, request, NOW))
     };
-    let routes = ["/v1/installations", "/v1/artifacts"].map(|route| (Listener::Public, route));
+    let routes = ["/v1/installations", "/v1/artifacts", LIST, RESPOND];
+    let routes = routes.map(|route| (Listener::Public, route));
     let admin = ADMIN_ROUTES.map(|route| (Listener::Admin, route));
     for (listener, target) in routes.into_iter().chain(admin) {
         // Nothing is read when the length already says it.
@@ -828,6 +900,454 @@ fn bodies_are_bounded_with_and_without_a_length() {
         "body_too_large",
     );
     assert_eq!(api.post("/v1/artifacts", &body).0, 201);
+}
+
+/// The routes of the diagnostics mailbox, in memory and in PostgreSQL.
+macro_rules! diagnostics_on_both {
+    ($($scenario:ident,)+) => {
+        mod diagnostics_in_memory {
+            use super::*;
+            $(#[test]
+            fn $scenario() {
+                super::$scenario(&Api::new());
+            })+
+        }
+        mod diagnostics_in_postgres {
+            use super::*;
+            $(#[test]
+            fn $scenario() {
+                if let Some(database) = Database::migrated(stringify!($scenario)) {
+                    super::$scenario(&Api(service_on(database.backend(), MANY)));
+                }
+            })+
+        }
+    };
+}
+
+diagnostics_on_both! {
+    diagnostics_go_from_a_request_to_an_administrator,
+    diagnostics_need_the_credentials_of_the_installation,
+    diagnostics_are_answered_once,
+    diagnostics_expire,
+    diagnostics_are_checked_for_size_and_hash,
+    diagnostics_requests_have_exactly_the_expected_fields,
+}
+
+const DIAGNOSTICS: &str = "/v1/admin/diagnostics";
+const LIST: &str = "/v1/diagnostics/list";
+const RESPOND: &str = "/v1/diagnostics/respond";
+const NOBODY: &str = "00000000-0000-4000-8000-000000000000";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+/// An answer with a nonce that no other has.
+fn answer_at(enrolment: &Value, request: &Value, bundle: &[u8], now: i64) -> Value {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    json!({
+        "installation_id": enrolment["installation_id"],
+        "installation_token": enrolment["installation_token"],
+        "nonce": format!("d{:031x}", NEXT.fetch_add(1, Ordering::Relaxed)),
+        "timestamp": now,
+        "request_id": request["request_id"],
+        "bundle_hex": hex(bundle),
+        "bundle_sha256": sha256(bundle),
+    })
+}
+
+fn answer(enrolment: &Value, request: &Value, bundle: &[u8]) -> Value {
+    answer_at(enrolment, request, bundle, NOW)
+}
+
+impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Api<B> {
+    #[track_caller]
+    fn request(&self, enrolment: &Value) -> Value {
+        let body = json!({ "installation_id": enrolment["installation_id"] });
+        let (status, request) = self.admin(DIAGNOSTICS, &body.to_string());
+        assert_eq!(status, 201, "{request}");
+        request
+    }
+
+    fn list_at(&self, enrolment: &Value, now: i64) -> (u16, Value) {
+        let body = enrolment.to_string();
+        let public = Listener::Public;
+        parsed(&self.send_at(public, "POST", LIST, JSON, body.as_bytes(), now))
+    }
+
+    /// The requests that the installation is told of.
+    #[track_caller]
+    fn listed(&self, enrolment: &Value) -> Value {
+        let (status, body) = self.list_at(enrolment, NOW);
+        assert_eq!(status, 200, "{body}");
+        body["requests"].clone()
+    }
+
+    fn respond_at(&self, answer: &Value, now: i64) -> (u16, Value) {
+        let body = answer.to_string();
+        let public = Listener::Public;
+        parsed(&self.send_at(public, "POST", RESPOND, JSON, body.as_bytes(), now))
+    }
+
+    fn respond(&self, answer: &Value) -> (u16, Value) {
+        self.respond_at(answer, NOW)
+    }
+
+    fn fetch_at(&self, request: &Value, now: i64) -> (u16, Value) {
+        let target = format!("{DIAGNOSTICS}/{}", request["request_id"].as_str().unwrap());
+        parsed(&self.send_at(Listener::Admin, "GET", &target, None, b"", now))
+    }
+
+    fn fetch(&self, request: &Value) -> (u16, Value) {
+        self.fetch_at(request, NOW)
+    }
+}
+
+fn diagnostics_go_from_a_request_to_an_administrator<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
+    let one = api.enrol();
+    let run_hash = "0f".repeat(32);
+    let new = json!({
+        "installation_id": one["installation_id"],
+        "run_hash": run_hash,
+        "ttl_seconds": 60,
+    });
+    let (status, first) = api.admin(DIAGNOSTICS, &new.to_string());
+    let expected = json!({
+        "request_id": first["request_id"],
+        "installation_id": one["installation_id"],
+        "run_hash": run_hash,
+        "created_at": NOW,
+        "expires_at": NOW + 60,
+    });
+    assert_eq!((status, &first), (201, &expected));
+    assert!(Uuid::try_parse(first["request_id"].as_str().unwrap()).is_ok());
+    let second = api.request(&one);
+    assert_eq!(second["run_hash"], json!(null));
+    assert_eq!(second["expires_at"], json!(NOW + 900));
+
+    // Listing uses nothing up.
+    for _ in 0..2 {
+        let listed = api.listed(&one);
+        let listed = listed.as_array().unwrap();
+        assert!(listed.len() == 2 && listed.contains(&first) && listed.contains(&second));
+    }
+    assert_error(api.fetch(&first), 404, "response_not_found");
+
+    // The largest bundle, with every byte.
+    let bundle: Vec<u8> = (0..=255).cycle().take(32 * 1024).collect();
+    let result = api.respond(&answer(&one, &first, &bundle));
+    let expected = json!({ "request_id": first["request_id"], "responded_at": NOW });
+    assert_eq!(result, (201, expected));
+    assert_eq!(api.listed(&one), json!([second]));
+    let expected = with(first.clone(), "responded_at", json!(NOW));
+    let expected = with(expected, "bundle_hex", json!(hex(&bundle)));
+    let expected = with(expected, "bundle_sha256", json!(sha256(&bundle)));
+    for _ in 0..2 {
+        assert_eq!(api.fetch(&first), (200, expected.clone()));
+    }
+}
+
+fn diagnostics_need_the_credentials_of_the_installation<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
+    let (one, two) = (api.enrol(), api.enrol());
+    let request = api.request(&one);
+    let valid = answer(&one, &request, b"PRIVATE");
+    let other_token = two["installation_token"].clone();
+    for (field, value) in [
+        ("installation_token", other_token),
+        ("installation_token", json!("PRIVATE")),
+        ("installation_token", json!(null)),
+        ("installation_id", json!(NOBODY)),
+        ("installation_id", two["installation_id"].clone()),
+    ] {
+        let list = api.list_at(&with(one.clone(), field, value.clone()), NOW);
+        assert_error(list, 401, "unauthorized");
+        // Also when something else is wrong with it.
+        for answer in [valid.clone(), with(valid.clone(), "bundle_hex", json!("x"))] {
+            let result = api.respond(&with(answer, field, value.clone()));
+            assert!(!result.1.to_string().contains("PRIVATE"));
+            assert_error(result, 401, "unauthorized");
+        }
+    }
+    for target in [LIST, RESPOND] {
+        for body in ["", "{}", "[]", "PRIVATE"] {
+            assert_error(api.post(target, body), 401, "unauthorized");
+        }
+    }
+
+    // Another installation with its own token learns no more than of an unknown request.
+    assert_eq!(api.listed(&two), json!([]));
+    let unknown = json!({ "request_id": NOBODY });
+    let foreign = api.respond(&answer(&two, &request, b"x"));
+    assert_eq!(foreign, api.respond(&answer(&two, &unknown, b"x")));
+    assert_error(foreign, 404, "request_not_found");
+    assert_error(api.fetch(&unknown), 404, "request_not_found");
+
+    // None of that used up the request or the nonce.
+    assert_eq!(api.listed(&one), json!([request]));
+    assert_eq!(api.respond(&valid).0, 201);
+    assert_error(
+        api.respond(&answer(&two, &request, b"x")),
+        404,
+        "request_not_found",
+    );
+
+    let id = one["installation_id"].as_str().unwrap();
+    let revoke = format!("/v1/admin/installations/{id}/revoke");
+    assert_eq!(api.admin(&revoke, "").0, 200);
+    assert_error(api.list_at(&one, NOW), 403, "revoked");
+    let result = api.respond(&answer(&one, &request, b"x"));
+    assert_error(result, 403, "revoked");
+    for id in [id, NOBODY] {
+        let body = json!({ "installation_id": id }).to_string();
+        let result = api.admin(DIAGNOSTICS, &body);
+        assert_error(result, 404, "installation_not_found");
+    }
+}
+
+fn diagnostics_are_answered_once<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
+    let one = api.enrol();
+    let (first, second) = (api.request(&one), api.request(&one));
+    let sent = answer(&one, &first, b"first");
+    assert_eq!(api.respond(&sent).0, 201);
+    let stored = api.fetch(&first);
+    // The same nonce is of no use for the same request, another one, or an artifact.
+    assert_error(api.respond(&sent), 409, "replayed");
+    let moved = with(sent.clone(), "request_id", second["request_id"].clone());
+    assert_error(api.respond(&moved), 409, "replayed");
+    let artifact = submission(&one, &artifact(1, "validated"));
+    let artifact = with(artifact, "nonce", sent["nonce"].clone());
+    assert_error(api.submit(&artifact), 409, "replayed");
+    // A new nonce does not make a second answer possible.
+    let again = api.respond(&answer(&one, &first, b"again"));
+    assert_error(again, 409, "already_responded");
+    assert_eq!(api.fetch(&first), stored);
+    assert_eq!(api.listed(&one), json!([second]));
+
+    for timestamp in [NOW - 301, NOW + 301] {
+        let result = api.respond(&answer_at(&one, &second, b"x", timestamp));
+        assert_error(result, 400, "timestamp_out_of_window");
+    }
+    assert_eq!(api.respond(&answer(&one, &second, b"x")).0, 201);
+}
+
+fn diagnostics_expire<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
+    let one = api.enrol();
+    let new = json!({ "installation_id": one["installation_id"] });
+    for ttl in [0, 901] {
+        let body = with(new.clone(), "ttl_seconds", json!(ttl)).to_string();
+        assert_error(api.admin(DIAGNOSTICS, &body), 400, "invalid_ttl");
+    }
+    let (late, in_time) = (api.request(&one), api.request(&one));
+    let end = NOW + 900;
+    let (_, listed) = api.list_at(&one, end - 1);
+    assert_eq!(listed["requests"].as_array().unwrap().len(), 2);
+    let result = api.respond_at(&answer_at(&one, &in_time, b"x", end - 1), end - 1);
+    assert_eq!(result.0, 201);
+
+    assert_eq!(api.list_at(&one, end), (200, json!({ "requests": [] })));
+    let result = api.respond_at(&answer_at(&one, &late, b"x", end), end);
+    assert_error(result, 410, "expired");
+    assert_error(api.fetch_at(&late, end), 410, "expired");
+    assert_eq!(api.fetch_at(&in_time, end).0, 200);
+    let deleted = api.fetch_at(&in_time, end + 7 * 86_400);
+    assert_error(deleted, 404, "request_not_found");
+}
+
+fn diagnostics_are_checked_for_size_and_hash<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
+    let one = api.enrol();
+    let request = api.request(&one);
+    for size in [0, 32 * 1024 + 1] {
+        let result = api.respond(&answer(&one, &request, &vec![7; size]));
+        assert_error(result, 422, "invalid_size");
+    }
+    let valid = || answer(&one, &request, b"PRIVATE");
+    let result = api.respond(&with(valid(), "bundle_sha256", json!(sha256(b"x"))));
+    assert_error(result, 422, "hash_mismatch");
+    for (field, value) in [
+        ("bundle_hex", json!("abc")),
+        ("bundle_hex", json!("AB")),
+        ("bundle_hex", json!("PRIVATE!")),
+        ("bundle_hex", json!("\u{e9}")),
+        ("bundle_hex", json!([1, 2])),
+        ("bundle_sha256", json!("PRIVATE")),
+        ("bundle_sha256", json!(sha256(b"PRIVATE").to_uppercase())),
+        ("nonce", json!("PRIVATE")),
+        ("timestamp", json!("PRIVATE")),
+        ("request_id", json!("PRIVATE")),
+        ("PRIVATE", json!(1)),
+    ] {
+        let result = api.respond(&with(valid(), field, value));
+        assert!(!result.1.to_string().contains("PRIVATE"), "{}", result.1);
+        assert_error(result, 400, "invalid_request");
+    }
+    // None of them used the request up.
+    assert_eq!(api.listed(&one), json!([request]));
+    assert_eq!(api.respond(&valid()).0, 201);
+}
+
+fn diagnostics_requests_have_exactly_the_expected_fields<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+{
+    let one = api.enrol();
+    let new = json!({ "installation_id": one["installation_id"] });
+    for (field, value) in [
+        ("installation_id", json!("PRIVATE")),
+        ("installation_id", json!(null)),
+        ("run_hash", json!("PRIVATE")),
+        ("run_hash", json!("AB".repeat(32))),
+        ("run_hash", json!("ab".repeat(31))),
+        ("ttl_seconds", json!(-1)),
+        ("ttl_seconds", json!("60")),
+        // There is nothing to ask for but a bundle.
+        ("command", json!("PRIVATE")),
+        ("path", json!("PRIVATE")),
+    ] {
+        let result = api.admin(DIAGNOSTICS, &with(new.clone(), field, value).to_string());
+        assert!(!result.1.to_string().contains("PRIVATE"), "{}", result.1);
+        assert_error(result, 400, "invalid_request");
+    }
+    let nonce = with(one.clone(), "nonce", json!("0".repeat(32)));
+    assert_error(api.list_at(&nonce, NOW), 400, "invalid_request");
+    let query = format!("{LIST}?x=1");
+    assert_error(api.post(&query, &one.to_string()), 400, "invalid_request");
+    let malformed = json!({ "request_id": NOBODY.replace('-', "") });
+    assert_error(api.fetch(&malformed), 400, "invalid_request");
+    assert_eq!(api.listed(&one), json!([]));
+}
+
+#[test]
+fn diagnostics_routes_are_only_on_their_listener() {
+    let api = Api::new();
+    let one = api.enrol();
+    let request = api.request(&one);
+    assert_eq!(api.respond(&answer(&one, &request, b"PRIVATE")).0, 201);
+    let fetch = format!("{DIAGNOSTICS}/{}", request["request_id"].as_str().unwrap());
+    let new = json!({ "installation_id": one["installation_id"] }).to_string();
+    // Not even with valid credentials or the right id.
+    for method in ["GET", "POST", "PUT", "DELETE", "OPTIONS"] {
+        for target in [DIAGNOSTICS, &fetch] {
+            for body in [&new, &one.to_string()] {
+                let body = body.as_bytes();
+                let response = api.send(Listener::Public, method, target, JSON, body);
+                assert_error(parsed(&response), 404, "not_found");
+            }
+        }
+        for target in [LIST, RESPOND] {
+            let body = one.to_string();
+            let response = api.send(Listener::Admin, method, target, JSON, body.as_bytes());
+            assert_error(parsed(&response), 404, "not_found");
+        }
+    }
+    assert_eq!(api.listed(&one), json!([]));
+    for (listener, method, target) in [
+        (Listener::Admin, "POST", fetch.as_str()),
+        (Listener::Public, "GET", LIST),
+        (Listener::Public, "GET", RESPOND),
+    ] {
+        let response = api.send(listener, method, target, JSON, b"");
+        assert_error(parsed(&response), 405, "method_not_allowed");
+    }
+    let response = api.send(
+        Listener::Public,
+        "POST",
+        LIST,
+        None,
+        one.to_string().as_bytes(),
+    );
+    assert_error(parsed(&response), 415, "unsupported_media_type");
+}
+
+#[test]
+fn answers_count_for_the_limits_but_listing_does_not() {
+    let limits = Limits {
+        per_minute: 1,
+        per_day: 1000,
+    };
+    let api = Api(service(limits));
+    let one = api.enrol();
+    let (first, second) = (api.request(&one), api.request(&one));
+    for _ in 0..3 {
+        api.listed(&one);
+    }
+    assert_eq!(api.respond(&answer(&one, &first, b"x")).0, 201);
+    let limited = api.respond(&answer(&one, &second, b"x"));
+    assert_error(limited, 429, "rate_limited");
+    assert_eq!(api.listed(&one), json!([second]));
+}
+
+/// One request from an administrator to its bundle. Returns what must not be logged.
+fn diagnostics_smoke(public: SocketAddr, admin: SocketAddr) -> Vec<String> {
+    let enrol = || http(public, "POST", "/v1/installations", "").1;
+    let (one, two) = (enrol(), enrol());
+    let run_hash = "0f".repeat(32);
+    let new = json!({ "installation_id": one["installation_id"], "run_hash": run_hash });
+    let new = new.to_string();
+    assert_eq!(http(public, "POST", DIAGNOSTICS, &new).0, 404);
+    let (status, request) = http(admin, "POST", DIAGNOSTICS, &new);
+    assert_eq!(status, 201, "{request}");
+    let id = request["request_id"].as_str().unwrap();
+    let fetch = format!("{DIAGNOSTICS}/{id}");
+    assert_error(http(admin, "GET", &fetch, ""), 404, "response_not_found");
+
+    let list = |who: &Value| http(public, "POST", LIST, &who.to_string());
+    assert_eq!(list(&one), (200, json!({ "requests": [request] })));
+    assert_eq!(list(&two), (200, json!({ "requests": [] })));
+    let wrong = with(one.clone(), "installation_token", json!("not-a-token"));
+    assert_error(list(&wrong), 401, "unauthorized");
+
+    // The largest bundle fits in a body.
+    let bundle = b"C:\\PRIVATE\\".repeat(32 * 1024 / 11);
+    let bundle = [bundle, vec![0; 32 * 1024 % 11]].concat();
+    let respond = |answer: &Value| http(public, "POST", RESPOND, &answer.to_string());
+    let foreign = answer_at(&two, &request, &bundle, unix_now());
+    assert_error(respond(&foreign), 404, "request_not_found");
+    let mismatch = answer_at(&one, &request, &bundle, unix_now());
+    let mismatch = with(mismatch, "bundle_sha256", json!(sha256(b"x")));
+    assert_error(respond(&mismatch), 422, "hash_mismatch");
+    let sent = answer_at(&one, &request, &bundle, unix_now());
+    assert_eq!(respond(&sent).0, 201);
+    assert_error(respond(&sent), 409, "replayed");
+    let again = answer_at(&one, &request, &bundle, unix_now());
+    assert_error(respond(&again), 409, "already_responded");
+    assert_eq!(list(&one), (200, json!({ "requests": [] })));
+
+    assert_error(http(public, "GET", &fetch, ""), 404, "not_found");
+    let (status, fetched) = http(admin, "GET", &fetch, "");
+    assert_eq!(status, 200);
+    assert_eq!(fetched["bundle_hex"], json!(hex(&bundle)));
+    assert_eq!(fetched["bundle_sha256"], json!(sha256(&bundle)));
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    vec![
+        text(&one["installation_id"]),
+        text(&one["installation_token"]),
+        text(&two["installation_token"]),
+        text(&sent["nonce"]),
+        id.to_string(),
+        run_hash,
+        sha256(&bundle),
+        hex(b"PRIVATE"),
+        "PRIVATE".into(),
+    ]
 }
 
 /// Sends the text of a request and returns the status and the whole response.
@@ -851,8 +1371,28 @@ fn http(address: SocketAddr, method: &str, target: &str, body: &str) -> (u16, Va
         ),
     );
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    assert!(head.contains("Content-Type: application/json"), "{head}");
-    (status, serde_json::from_str(body).unwrap())
+    let headers = head.to_lowercase();
+    assert!(headers.contains("content-type: application/json"), "{head}");
+    let body = if headers.contains("transfer-encoding: chunked") {
+        unchunked(body)
+    } else {
+        body.into()
+    };
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+/// A body that was sent in chunks, as large ones are.
+fn unchunked(mut body: &str) -> String {
+    let mut whole = String::new();
+    loop {
+        let (size, rest) = body.split_once("\r\n").unwrap();
+        let (chunk, rest) = rest.split_at(usize::from_str_radix(size, 16).unwrap());
+        body = rest.strip_prefix("\r\n").unwrap();
+        if chunk.is_empty() {
+            return whole;
+        }
+        whole += chunk;
+    }
 }
 
 fn unix_now() -> i64 {
@@ -916,6 +1456,7 @@ fn both_listeners_answer_over_http() {
     let addresses = (address(&public), address(&admin));
     std::thread::spawn(|| serve(service(MANY), public, admin));
     smoke(addresses.0, addresses.1);
+    diagnostics_smoke(addresses.0, addresses.1);
 }
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makingrest-restmemory-server");
@@ -1052,6 +1593,7 @@ fn the_program_serves_a_migrated_database_and_logs_nothing_private() {
     let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
     let (public, admin) = (local(port("public")), local(port("admin")));
     let one = smoke(public, admin);
+    let diagnostics = diagnostics_smoke(public, admin);
 
     let bind = format!("0.0.0.0:{}", public.port());
     let healthcheck = || program("healthcheck", &[("PUBLIC_BIND", &bind)]);
@@ -1082,7 +1624,10 @@ fn the_program_serves_a_migrated_database_and_logs_nothing_private() {
         "/healthz",
         "/v1",
         "not-a-token",
-    ] {
+    ]
+    .into_iter()
+    .chain(diagnostics.iter().map(String::as_str))
+    {
         assert!(!log.contains(private), "{log}");
     }
 }

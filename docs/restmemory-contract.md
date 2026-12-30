@@ -50,6 +50,17 @@ Diagnostics are apart from artifacts and are never shared with other installatio
 
 Stored are the ids, the run hash, the times of creation, expiry and answer, the bundle and its SHA-256, and nothing from inside the bundle. A bundle is deleted 7 days after it was received, and a request without one 7 days after it expired. The first mailbox operation after that time deletes them, whichever installation it is for; until then they are stored but no longer returned. The reasons for a refusal are `invalid_ttl`, `installation_not_found` (also when it is revoked), `request_not_found`, `response_not_found`, `expired`, `already_responded`, `invalid_size` and `hash_mismatch`; a request of another installation is `request_not_found`.
 
+| Route | Listener | Body | Answer |
+|---|---|---|---|
+| `POST /v1/admin/diagnostics` | admin | `installation_id`, optional `run_hash` (64 lowercase hex characters), optional `ttl_seconds` (1 to 900, default 900) | 201 with `request_id`, `installation_id`, `run_hash`, `created_at` and `expires_at` |
+| `GET /v1/admin/diagnostics/<request_id>` | admin | none | 200 with the same fields and `responded_at`, `bundle_hex` and `bundle_sha256` |
+| `POST /v1/diagnostics/list` | public | `installation_id`, `installation_token` | 200 with `requests`, a list of the open requests, oldest first |
+| `POST /v1/diagnostics/respond` | public | `installation_id`, `installation_token`, `nonce`, `timestamp`, `request_id`, `bundle_hex`, `bundle_sha256` | 201 with `request_id` and `responded_at` |
+
+Over JSON a bundle has at most 32768 bytes, so that its hex fits in a body. Listing only checks the token; it uses no nonce and does not count. An answer is admitted like a submission and counts for the same limits. One that is admitted but then refused, or that the storage could not take, has used up its nonce but not the request, so it can be sent again with a new nonce. If the answer of the server was lost, `already_responded` for a new nonce says that the bundle was stored.
+
+The statuses are 400 for `invalid_ttl`, 404 for the three that are not found, 409 for `already_responded`, 410 for `expired`, and 422 for `invalid_size` and `hash_mismatch`.
+
 ## Layout offsets and addresses
 
 A layout made from visual facts starts at `offset`. What `offset` is relative to follows from `artifact_role`:

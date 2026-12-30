@@ -2,7 +2,8 @@
 
 The deployment has three containers: PostgreSQL 17, `makingrest-restmemory-server` and an nginx
 HTTPS proxy. There is no AI or embedding service. What the server stores and promises is in
-[restmemory-contract.md](restmemory-contract.md).
+[restmemory-contract.md](restmemory-contract.md). To let a bot install and test it, use
+[restmemory-vps-bot-prompt.md](restmemory-vps-bot-prompt.md).
 
 ```text
 internet  --> public address:443 --> proxy --> server:8080 --> db
@@ -16,24 +17,23 @@ Tailscale --> 100.x.y.z:8481 ----------------> server:8081
 - The proxy has no access log, and it removes the headers that identify a client. It keeps
   addresses in memory only, to count requests for the rate limits.
 
-## What the server has to provide
+## What these files need from the server
 
-These files were written before the server. It has to match this list, or the list and the files
-have to change together.
+If one of these changes, the deployment files have to change with it.
 
-| Item | Expected |
+| Item | Behaviour |
 | --- | --- |
 | Binary | `makingrest-restmemory-server` in the crate `makingrest-restmemory` |
-| `serve` | Runs both listeners. Does not migrate, and refuses a database version it does not know |
+| `serve` | Runs both listeners and logs the snapshot public key. Does not migrate, and refuses a database that is not up to date |
 | `migrate` | Migrates as the owner of the tables, then exits. Changes everything or nothing |
 | `healthcheck` | Exits with 0 if the running server and its database work. The image has no shell or curl |
 | `RESTMEMORY_DATABASE_URL` | PostgreSQL URL, for `serve` and `migrate` |
-| `RESTMEMORY_TOKEN_HASH_KEY` | 32 bytes as hexadecimal digits, for `serve` |
-| `RESTMEMORY_MASTER_SIGNING_KEY` | 32-byte Ed25519 seed as hexadecimal digits, for `serve` |
+| `RESTMEMORY_TOKEN_HASH_KEY` | Key of the HMAC of installation tokens, 64 lowercase hexadecimal digits, for `serve` |
+| `RESTMEMORY_MASTER_SIGNING_KEY` | Ed25519 seed, 64 lowercase hexadecimal digits, for `serve` |
 | `RESTMEMORY_PUBLIC_BIND`, `RESTMEMORY_ADMIN_BIND` | Address and port of each listener |
 | `RESTMEMORY_MAX_BODY_BYTES` | Largest request body, 81920. The proxy has the same limit |
 | `GET /healthz` | 200 on both listeners, without a token |
-| `POST /v1/artifacts` | 401 without a valid token, whatever the body is |
+| `POST /v1/artifacts` | 401 without a valid `installation_id` and `installation_token` in the JSON body, whatever else it has |
 | Admin routes | On the admin listener only |
 | Logs | No client addresses, tokens, requests or bodies |
 
@@ -63,6 +63,7 @@ Anyone who can use Docker on the host can read the secrets from the containers.
 ## Requirements
 
 - A Linux host with Docker Engine 28 or newer, the Compose plugin, Git, curl, OpenSSL and certbot.
+  `api-test.sh` also needs Python 3.
 - Tailscale, connected. Its ACLs decide who can use the admin API, because the admin listener has
   no token of its own. Allow the admin port only for the administrators.
 - A DNS record for the host name. Port 443 must be open, and port 80 for certbot.
@@ -107,6 +108,7 @@ Certbot runs the hook again after every renewal.
 | --- | --- |
 | `health.sh` | Quick check of containers, HTTPS and the admin listener, for monitoring |
 | `smoke.sh` | Also checks tokens, limits, private routes, published ports and logs. Stores nothing |
+| `api-test.sh` | Tests the whole API in a test deployment. Stores artifacts for good, so it refuses production |
 | `backup.sh` | Makes a backup while the server runs, and prints its directory |
 | `restore.sh --verify <backup>` | Restores into a temporary database and checks it |
 | `restore.sh --replace <backup>` | Makes the backup the live database |
@@ -126,6 +128,9 @@ They are in `/var/lib/restmemory/backups`. Copy them to another machine, and run
 # /etc/cron.d/restmemory
 17 3 * * * root bash /opt/makingrest/deploy/restmemory/backup.sh >/dev/null
 ```
+
+They have no diagnostics, because those have to be deleted after 7 days. A restore therefore empties
+the diagnostics mailbox, also in the database that it replaces.
 
 ### Restore
 
@@ -167,7 +172,10 @@ bash generate-secrets.sh RESTMEMORY_DOMAIN=api.example.org RESTMEMORY_PROJECT=re
     RESTMEMORY_PUBLIC_IP=127.0.0.1 RESTMEMORY_PUBLIC_PORT=8444 RESTMEMORY_ADMIN_PORT=8482
 bash install-tls.sh /etc/letsencrypt/live/api.example.org
 bash update.sh
+bash api-test.sh write
 ```
+
+After a restart or a restore, `api-test.sh check` tests that everything it stored is still there.
 
 All scripts use it while `RESTMEMORY_ENV_FILE` is set. `compose.sh down --volumes` then deletes the
 test database, and does the same to production if the variable is not set.

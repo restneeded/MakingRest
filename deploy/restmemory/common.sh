@@ -263,8 +263,9 @@ make_backup() {
     partial=$BACKUPS/.partial-$created
     [[ ! -e $BACKUP ]] || die "$BACKUP exists already"
     mkdir -- "$partial"
+    # Diagnostics have to be deleted after some days, and backups are kept.
     dc exec -T db pg_dump -U "$OWNER" -d "$DATABASE" --format=custom --no-owner --no-privileges \
-        >"$partial/database.dump" || die "pg_dump failed; $partial is incomplete"
+        --exclude-table-data=public.restmemory_diagnostics >"$partial/database.dump" || die "pg_dump failed; $partial is incomplete"
     dc exec -T db pg_restore --list <"$partial/database.dump" >/dev/null ||
         die "the dump cannot be read; $partial is not usable"
     hash=$(sha256sum <"$partial/database.dump")
@@ -320,5 +321,10 @@ COMMIT;
 SQL
     SCRATCH=
     sql postgres <<<"REVOKE ALL ON DATABASE $old FROM PUBLIC, restmemory_app"
+    # No server will delete the old diagnostics in it.
+    sql "$old" <<'SQL'
+SELECT 'TRUNCATE public.restmemory_diagnostics'
+    WHERE to_regclass('public.restmemory_diagnostics') IS NOT NULL \gexec
+SQL
     say "the replaced database is kept as $old"
 }
