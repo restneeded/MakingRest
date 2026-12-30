@@ -23,13 +23,18 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Requests that one listener handles at the same time.
 const WORKERS: usize = 16;
+
+/// How often the snapshot of a submission is tried. A try only fails when something else was
+/// stored during it. Every other worker can do that once, and then waits for its own turn to
+/// publish, so more tries are only used up by other processes.
+const PUBLISH_ATTEMPTS: usize = 2 * WORKERS;
 
 /// Which routes a request can reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +88,27 @@ impl Response {
         let signature: String = signature.map(|byte| format!("{byte:02x}")).collect();
         // As text, because the signature is of exactly these bytes.
         let body = json!({ "manifest": snapshot.manifest, "signature": signature });
+        Self::json(status, &body)
+    }
+
+    /// For an artifact that was stored, so that it must not be submitted again, but that no
+    /// snapshot has yet. The next snapshot that is published will have it.
+    fn unpublished(hash: &ContentHash, revision: u64, error: &Error) -> Self {
+        let reason = match error {
+            Error::Backend(error) => error.reason(),
+            error => error.to_string(),
+        };
+        eprintln!("a stored artifact was not published: {reason}");
+        let status = match error {
+            Error::SnapshotConflict | Error::PublishingPaused | Error::Backend(_) => 503,
+            _ => 500,
+        };
+        let body = json!({
+            "error": "stored_not_published",
+            "message": "the artifact was stored, but it is not in a snapshot yet",
+            "content_hash": hash,
+            "revision": revision,
+        });
         Self::json(status, &body)
     }
 
@@ -203,6 +229,8 @@ pub struct Service<B> {
     memory: RestMemory<Arc<B>>,
     installations: InstallationRegistry<Arc<B>>,
     signer: SnapshotSigner,
+    /// Held while a snapshot is made, because of two at the same time one fails.
+    publishing: Mutex<()>,
     max_body_bytes: usize,
 }
 
@@ -218,6 +246,7 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
             memory: RestMemory::new(Arc::clone(&backend)),
             installations: InstallationRegistry::new(backend, limits, token_key),
             signer,
+            publishing: Mutex::new(()),
             max_body_bytes,
         }
     }
@@ -328,12 +357,14 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
         match path {
             ["publish"] => {
                 nothing(&self.body(&mut request, query)?)?;
+                let _turn = self.publishing_turn();
                 let snapshot = self.memory.publish(&self.signer, now)?;
                 Ok(Response::snapshot(201, &snapshot))
             }
             ["rollback"] => {
                 let body = self.body(&mut request, query)?;
                 let Rollback { target } = object(&body)?;
+                let _turn = self.publishing_turn();
                 let snapshot = self.memory.rollback(&self.signer, target, now)?;
                 Ok(Response::snapshot(201, &snapshot))
             }
@@ -391,11 +422,30 @@ impl<B: ArtifactBackend + InstallationBackend> Service<B> {
             submission.expected_revision,
             submission.artifact.get(),
         )?;
-        let body = json!({
-            "content_hash": stored.hash(),
-            "revision": stored.envelope().revision,
-        });
+        let (hash, revision) = (stored.hash(), stored.envelope().revision);
+        if let Err(error) = self.publish_stored(now) {
+            return Err(Response::unpublished(&hash, revision, &error));
+        }
+        let body = json!({ "content_hash": hash, "revision": revision });
         Ok(Response::json(201, &body))
+    }
+
+    /// Makes a snapshot that has everything that was stored before this was called.
+    fn publish_stored(&self, now: i64) -> Result<(), Error> {
+        let _turn = self.publishing_turn();
+        for _ in 1..PUBLISH_ATTEMPTS {
+            match self.memory.publish(&self.signer, now) {
+                Err(Error::SnapshotConflict) => {}
+                result => return result.map(|_| ()),
+            }
+        }
+        self.memory.publish(&self.signer, now).map(|_| ())
+    }
+
+    fn publishing_turn(&self) -> MutexGuard<'_, ()> {
+        // It guards no data that a panic could have left half changed.
+        let turn = self.publishing.lock();
+        turn.unwrap_or_else(PoisonError::into_inner)
     }
 
     fn query(&self, query: &str, now: i64) -> Result<Response, Response> {

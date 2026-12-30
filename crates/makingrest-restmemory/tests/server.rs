@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread::scope;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NOW: i64 = 1_800_000_000;
@@ -28,17 +29,31 @@ fn signer() -> SnapshotSigner {
 }
 
 fn service(limits: Limits) -> Service<MemoryBackend> {
-    let backend = Arc::new(MemoryBackend::default());
+    service_on(MemoryBackend::default(), limits)
+}
+
+fn service_on<B: ArtifactBackend + InstallationBackend>(backend: B, limits: Limits) -> Service<B> {
+    let backend = Arc::new(backend);
     let key = TokenHashKey::from_bytes(&[9; 32]);
     Service::new(backend, limits, key, signer(), MAX_BODY)
 }
 
-/// A service in memory, at [`NOW`].
-struct Api(Service<MemoryBackend>);
+/// A service at [`NOW`].
+struct Api<B = MemoryBackend>(Service<B>);
 
 impl Api {
     fn new() -> Self {
         Self(service(MANY))
+    }
+}
+
+impl<B: ArtifactBackend + InstallationBackend> Api<B> {
+    /// The latest snapshot as everyone gets it, with its signature checked.
+    #[track_caller]
+    fn latest(&self) -> SnapshotManifest {
+        let (status, body) = self.get("/v1/snapshots/latest");
+        assert_eq!(status, 200, "{body}");
+        signed(&body).verify(&signer().public_key()).unwrap()
     }
 
     fn send(
@@ -279,6 +294,260 @@ fn the_latest_snapshot_is_the_newest_also_after_a_rollback() {
         let result = api.admin("/v1/admin/rollback", bad);
         assert_error(result, 400, "invalid_request");
     }
+}
+
+fn hash_of(stored: &(u16, Value)) -> ContentHash {
+    assert_eq!(stored.0, 201, "{}", stored.1);
+    ContentHash::parse(stored.1["content_hash"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_submission_alone_updates_the_latest_snapshot() {
+    let api = Api::new();
+    let one = api.enrol();
+    let first = hash_of(&api.submit(&submission(&one, &artifact(1, "validated"))));
+    let latest = api.latest();
+    assert_eq!((latest.snapshot_sequence, latest.created_at), (1, NOW));
+    assert_eq!(
+        (latest.artifacts, latest.retractions),
+        (vec![first], vec![])
+    );
+
+    let second = submission(&one, &artifact(2, "validated"));
+    let second_hash = hash_of(&api.submit(&second));
+    assert_eq!(api.latest().artifacts, [second_hash]);
+
+    // What stores nothing publishes nothing.
+    let before = api.latest();
+    assert_eq!(api.submit(&second).0, 409);
+    let taken = submission(&one, &artifact(1, "validated"));
+    assert_error(api.submit(&taken), 409, "conflict");
+    let invalid = with(artifact(3, "validated"), "username", json!("x"));
+    assert_eq!(api.submit(&submission(&one, &invalid)).0, 422);
+    let wrong = submission(&one, &artifact(3, "validated"));
+    let wrong = with(wrong, "installation_token", json!("x"));
+    assert_eq!(api.submit(&wrong).0, 401);
+    assert_eq!(api.latest(), before);
+
+    let retraction = hash_of(&api.submit(&submission(&one, &artifact(3, "retracted"))));
+    let latest = api.latest();
+    assert_eq!(latest.snapshot_sequence, 3);
+    assert_eq!(
+        (latest.artifacts, latest.retractions),
+        (vec![], vec![retraction])
+    );
+
+    // Neither of the older revisions comes back.
+    for target in [1, 2] {
+        let target = json!({ "target": target }).to_string();
+        assert_eq!(api.admin("/v1/admin/rollback", &target).0, 201);
+        let latest = api.latest();
+        assert_eq!(
+            (latest.artifacts, latest.retractions),
+            (vec![], vec![retraction])
+        );
+    }
+}
+
+#[test]
+fn a_rollback_lasts_until_the_next_submission() {
+    let api = Api::new();
+    let one = api.enrol();
+    let first = hash_of(&api.submit(&submission(&one, &artifact(1, "validated"))));
+    let second = hash_of(&api.submit(&submission(&one, &artifact(2, "validated"))));
+    assert_eq!(api.admin("/v1/admin/rollback", r#"{"target":1}"#).0, 201);
+    assert_eq!(api.latest().artifacts, [first]);
+    let other = with(
+        artifact(1, "validated"),
+        "artifact_key",
+        json!("camera/other"),
+    );
+    let other = hash_of(&api.submit(&submission(&one, &other)));
+    let mut expected = [second, other];
+    expected.sort_unstable();
+    assert_eq!(api.latest().artifacts, expected);
+}
+
+/// Everybody submits at the same time, and finds the artifact in the latest snapshot at once.
+fn simultaneous_submissions_are_all_published<B>(backend: B)
+where
+    B: ArtifactBackend + InstallationBackend + Send + Sync,
+{
+    let api = Api(service_on(backend, MANY));
+    let one = api.enrol();
+    let barrier = Barrier::new(16);
+    scope(|scope| {
+        for writer in 0..16 {
+            let (api, one, barrier) = (&api, &one, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for number in 0..3 {
+                    let key = json!(format!("camera/{writer}_{number}"));
+                    let artifact = with(artifact(1, "validated"), "artifact_key", key);
+                    let hash = hash_of(&api.submit(&submission(one, &artifact)));
+                    assert!(api.latest().artifacts.contains(&hash));
+                }
+            });
+        }
+    });
+    let latest = api.latest();
+    assert_eq!((latest.artifacts.len(), latest.snapshot_sequence), (48, 48));
+}
+
+#[test]
+fn simultaneous_submissions_are_all_published_in_memory() {
+    simultaneous_submissions_are_all_published(MemoryBackend::default());
+}
+
+#[test]
+fn simultaneous_submissions_are_all_published_in_postgres() {
+    let database = database!(
+        migrated,
+        "simultaneous_submissions_are_all_published_in_postgres"
+    );
+    simultaneous_submissions_are_all_published(database.backend());
+}
+
+/// Stores artifacts, but its snapshots fail as they are told to.
+#[derive(Default)]
+struct Unpublishing {
+    inner: MemoryBackend,
+    /// As many snapshots are too late.
+    conflicts: AtomicU32,
+    /// An administrator pauses between the artifact and its snapshot.
+    pauses: AtomicBool,
+    /// The storage is gone before the snapshot.
+    fails: AtomicBool,
+}
+
+impl ArtifactBackend for Unpublishing {
+    fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError> {
+        self.inner.history(slot)
+    }
+
+    fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError> {
+        self.inner.heads(query)
+    }
+
+    fn artifact(&self, hash: &ContentHash) -> Result<Option<SealedArtifact>, BackendError> {
+        self.inner.artifact(hash)
+    }
+
+    fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError> {
+        self.inner.append(artifact)
+    }
+
+    fn snapshot_source(&self) -> Result<SnapshotSource, BackendError> {
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(BackendError("PRIVATE".into()));
+        }
+        self.inner.snapshot_source()
+    }
+
+    fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError> {
+        self.inner.snapshot(sequence)
+    }
+
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError> {
+        self.inner.latest_snapshot()
+    }
+
+    fn append_snapshot(
+        &self,
+        snapshot: &SignedSnapshot,
+        sequence: u64,
+        version: u64,
+    ) -> Result<AppendSnapshot, BackendError> {
+        let left = self.conflicts.load(Ordering::Relaxed);
+        if left > 0 {
+            self.conflicts.store(left - 1, Ordering::Relaxed);
+            return Ok(AppendSnapshot::Conflict);
+        }
+        if self.pauses.load(Ordering::Relaxed) {
+            self.inner.set_publishing_paused(true)?;
+        }
+        self.inner.append_snapshot(snapshot, sequence, version)
+    }
+
+    fn publishing_paused(&self) -> Result<bool, BackendError> {
+        self.inner.publishing_paused()
+    }
+
+    fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
+        self.inner.set_publishing_paused(paused)
+    }
+}
+
+impl InstallationBackend for Unpublishing {
+    fn enrol(&self, id: Uuid, token_hash: &TokenHash) -> Result<(), BackendError> {
+        self.inner.enrol(id, token_hash)
+    }
+
+    fn revoke(&self, id: Uuid) -> Result<bool, BackendError> {
+        self.inner.revoke(id)
+    }
+
+    fn authenticate(
+        &self,
+        id: Uuid,
+        token_hash: &TokenHash,
+    ) -> Result<Result<(), Denied>, BackendError> {
+        self.inner.authenticate(id, token_hash)
+    }
+
+    fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
+        self.inner.admit(admission)
+    }
+}
+
+#[test]
+fn an_artifact_that_could_not_be_published_is_reported_as_stored() {
+    type Change = fn(&Unpublishing);
+    let cases: [Change; 3] = [
+        |backend| backend.conflicts.store(u32::MAX, Ordering::Relaxed),
+        |backend| backend.pauses.store(true, Ordering::Relaxed),
+        |backend| backend.fails.store(true, Ordering::Relaxed),
+    ];
+    for change in cases {
+        let backend = Arc::new(Unpublishing::default());
+        let api = Api(service_on(Arc::clone(&backend), MANY));
+        let one = api.enrol();
+        change(&backend);
+        let first = submission(&one, &artifact(1, "validated"));
+        let (status, body) = api.submit(&first);
+        assert!(!body.to_string().contains("PRIVATE"), "{body}");
+        let hash = body["content_hash"].as_str().unwrap().to_string();
+        assert_eq!(body["revision"], json!(1));
+        assert_error((status, body), 503, "stored_not_published");
+        assert_eq!(api.get(&format!("/v1/artifacts/{hash}")).0, 200);
+        assert_eq!(api.get("/v1/snapshots/latest").0, 404);
+
+        // The next submission that is published brings it along.
+        backend.conflicts.store(0, Ordering::Relaxed);
+        backend.pauses.store(false, Ordering::Relaxed);
+        backend.fails.store(false, Ordering::Relaxed);
+        assert_eq!(api.admin("/v1/admin/resume", "").0, 200);
+        assert_error(api.submit(&first), 409, Denied::Replayed.as_str());
+        let other = with(
+            artifact(1, "validated"),
+            "artifact_key",
+            json!("camera/other"),
+        );
+        let other = hash_of(&api.submit(&submission(&one, &other)));
+        let mut expected = [ContentHash::parse(&hash).unwrap(), other];
+        expected.sort_unstable();
+        assert_eq!(api.latest().artifacts, expected);
+    }
+}
+
+#[test]
+fn a_snapshot_that_was_too_late_is_made_again() {
+    let backend = Arc::new(Unpublishing::default());
+    let api = Api(service_on(Arc::clone(&backend), MANY));
+    let one = api.enrol();
+    backend.conflicts.store(5, Ordering::Relaxed);
+    let hash = hash_of(&api.submit(&submission(&one, &artifact(1, "validated"))));
+    assert_eq!(api.latest().artifacts, [hash]);
 }
 
 #[test]
@@ -623,7 +892,11 @@ fn smoke(public: SocketAddr, admin: SocketAddr) -> Value {
     let (status, one) = http(public, "POST", "/v1/installations", "");
     assert_eq!(status, 201);
     let first = submission_at(&one, &artifact(1, "validated"), unix_now()).to_string();
-    assert_eq!(http(public, "POST", "/v1/artifacts", &first).0, 201);
+    let stored = http(public, "POST", "/v1/artifacts", &first);
+    let (status, latest) = http(public, "GET", "/v1/snapshots/latest", "");
+    assert_eq!(status, 200);
+    let latest = signed(&latest).verify(&signer().public_key()).unwrap();
+    assert_eq!(latest.artifacts, [hash_of(&stored)]);
     assert_eq!(http(public, "POST", "/v1/artifacts", &first).0, 409);
     let (status, published) = http(admin, "POST", "/v1/admin/publish", "");
     assert_eq!(status, 201);
