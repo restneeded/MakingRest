@@ -195,7 +195,7 @@ impl<'a> Supervisor<'a> {
         if let Some(stop) = child_stop.clone() {
             child_ctx.cancel = Some(makingrest_tools::Cancel::new(move || stop.is_stopped()));
         }
-        let mut log = ExecutorLog::new(&mut *self.log, number);
+        let mut log = ExecutorLog::new(&mut self.log, number);
         let services = Services {
             model: executor,
             tools: self.tools,
@@ -843,7 +843,7 @@ impl<'a> Supervisor<'a> {
     ) -> Result<bool, SupervisorError> {
         loop {
             for follower in followers.iter_mut() {
-                follower.poll(&mut *self.log)?;
+                follower.poll(&mut self.log)?;
             }
             self.poll_jobs()?;
             if followers.iter().all(Follower::ended) {

@@ -285,22 +285,22 @@ impl ModelResponse {
 
     /// The provider declined to answer, for safety or policy reasons.
     pub fn refused(&self) -> bool {
-        matches!(
-            self.finish_reason
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some(
-                "refusal"
-                    | "content_filter"
-                    | "safety"
-                    | "prohibited_content"
-                    | "blocklist"
-                    | "spii"
-                    | "recitation"
-            )
-        )
+        self.finish_reason.as_deref().is_some_and(is_refusal)
     }
+}
+
+/// Whether a finish reason says that the provider declined to answer.
+pub fn is_refusal(finish_reason: &str) -> bool {
+    matches!(
+        finish_reason.to_ascii_lowercase().as_str(),
+        "refusal"
+            | "content_filter"
+            | "safety"
+            | "prohibited_content"
+            | "blocklist"
+            | "spii"
+            | "recitation"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

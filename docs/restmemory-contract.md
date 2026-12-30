@@ -61,6 +61,24 @@ Over JSON a bundle has at most 32768 bytes, so that its hex fits in a body. List
 
 The statuses are 400 for `invalid_ttl`, 404 for the three that are not found, 409 for `already_responded`, 410 for `expired`, and 422 for `invalid_size` and `hash_mismatch`.
 
+### What a run answers
+
+When a run ends, it answers at most one open request, the oldest whose `run_hash` is absent or is the SHA-256 of its run id. It does this once and does not try again. A run that is an executor of another run does not answer. Only an installation that was saved before answers; none is made for this. `enabled = false` in `[restmemory]` turns it off. `share = false` does not: that is only about artifacts.
+
+The bundle is one JSON object of at most 1024 bytes, with these fields in this order and no others:
+
+| Field | Type | Meaning |
+|---|---|---|
+| schema | integer | 1. |
+| run_hash | string | SHA-256 of the run id, 64 lowercase hex characters. |
+| outcome | string enum | verified, finished, needs_review, step_budget, wall_clock, model_stopped, provider_declined, model_failed, stuck, context_exhausted, stopped. |
+| steps | integer | Steps of the run. |
+| failures.safeguard | integer | Replies in which the model turned the work down in its own words. |
+| failures.provider_declined | integer | Replies that the provider itself ended as refused. |
+| failures.model | integer | Failed model requests, also those tried again, and replies that were cut off. |
+
+It has no goal, message, path, command, tool, time, model name, hardware, network address, token, or error text. The counts leave out executors.
+
 ## Layout offsets and addresses
 
 A layout made from visual facts starts at `offset`. What `offset` is relative to follows from `artifact_role`:

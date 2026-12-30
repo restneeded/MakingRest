@@ -12,28 +12,36 @@ use std::thread::JoinHandle;
 
 const ENROL: &str = "POST /v1/installations";
 const SUBMIT: &str = "POST /v1/artifacts";
+pub(super) const LIST: &str = "POST /v1/diagnostics/list";
+
+fn now() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap().as_secs() as i64
+}
 
 fn signer() -> SnapshotSigner {
     SnapshotSigner::from_seed(&[7; 32])
 }
 
 /// The public listener, with a record of the requests and their bodies.
-struct Server {
+pub(super) struct Server {
+    service: Arc<Service<MemoryBackend>>,
     http: Arc<tiny_http::Server>,
     worker: Option<JoinHandle<()>>,
-    endpoint: String,
+    pub(super) endpoint: String,
     seen: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Server {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let limits = Limits {
             per_minute: 100,
             per_day: 100,
         };
         let key = TokenHashKey::from_bytes(&[9; 32]);
         let backend = Arc::new(MemoryBackend::default());
-        let service = Service::new(backend, limits, key, signer(), 100_000);
+        let service = Arc::new(Service::new(backend, limits, key, signer(), 100_000));
+        let public = Arc::clone(&service);
         let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let endpoint = format!("http://{}", http.server_addr().to_ip().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -48,11 +56,7 @@ impl Server {
                     .iter()
                     .find(|h| h.field.equiv("content-type"))
                     .map(|h| h.value.to_string());
-                let now = std::time::SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                let answer = service.handle(
+                let answer = public.handle(
                     Listener::Public,
                     Request {
                         method: &method,
@@ -61,7 +65,7 @@ impl Server {
                         content_length: Some(body.len()),
                         body: &mut body.as_bytes(),
                     },
-                    now as i64,
+                    now(),
                 );
                 log.lock()
                     .unwrap()
@@ -71,6 +75,7 @@ impl Server {
             }
         });
         Self {
+            service,
             http,
             worker: Some(worker),
             endpoint,
@@ -78,12 +83,25 @@ impl Server {
         }
     }
 
+    /// What the admin listener answers.
+    pub(super) fn admin(&self, method: &str, target: &str, body: &str) -> (u16, Value) {
+        let request = Request {
+            method,
+            target,
+            content_type: Some("application/json"),
+            content_length: Some(body.len()),
+            body: &mut body.as_bytes(),
+        };
+        let answer = self.service.handle(Listener::Admin, request, now());
+        (answer.status, serde_json::from_str(&answer.body).unwrap())
+    }
+
     /// The requests since the last call.
-    fn seen(&self) -> Vec<(String, String)> {
+    pub(super) fn seen(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.seen.lock().unwrap())
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self) -> Vec<String> {
         self.seen().into_iter().map(|(line, _)| line).collect()
     }
 }
@@ -98,13 +116,13 @@ impl Drop for Server {
     }
 }
 
-fn configure(h: &Harness, endpoint: &str, more: &str) {
+pub(super) fn configure(h: &Harness, endpoint: &str, more: &str) {
     let key = signer().public_key().0.map(|b| format!("{b:02x}")).concat();
     let text = format!("[restmemory]\nendpoint = \"{endpoint}\"\npublic_key = \"{key}\"\n{more}\n");
     std::fs::write(h.path("config.toml"), text).unwrap();
 }
 
-fn open(h: &Harness) -> BinaryDb {
+pub(super) fn open(h: &Harness) -> BinaryDb {
     BinaryDb::open(&h.path("binary.db")).unwrap()
 }
 
@@ -213,7 +231,7 @@ fn a_run_shares_what_it_confirmed_and_says_only_how_much() {
     let events = finish(&mut h, Some(&game));
     assert_eq!(events[0]["conflicts"], 1, "{events:?}");
     assert_eq!(events[0]["outcome"], "done");
-    assert_eq!(server.lines(), [SUBMIT]);
+    assert_eq!(server.lines(), [LIST, SUBMIT]);
 }
 
 #[test]

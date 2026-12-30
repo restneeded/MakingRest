@@ -367,7 +367,7 @@ impl<'a> Supervisor<'a> {
         let reply = complete_with_retry(
             &mut *self.model,
             &request,
-            &mut *self.log,
+            &mut self.log,
             self.steps,
             self.session_start,
             budget,

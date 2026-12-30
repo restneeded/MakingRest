@@ -244,7 +244,7 @@ impl<'a> Supervisor<'a> {
             step_screen: None,
             tools: services.tools,
             ctx: services.ctx,
-            log: services.log,
+            log: diagnostics::TallyLog::new(services.log),
             tasks: services.tasks,
             memory: services.memory,
             run_id: run_id.to_string(),

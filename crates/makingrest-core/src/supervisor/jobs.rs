@@ -167,7 +167,7 @@ impl<'a> Supervisor<'a> {
     /// Copies in what the executors of background jobs did since the last look.
     pub(super) fn poll_jobs(&mut self) -> Result<(), SupervisorError> {
         for follower in self.live_jobs.iter_mut().flat_map(|j| &mut j.followers) {
-            self.job_news |= follower.poll(&mut *self.log)?;
+            self.job_news |= follower.poll(&mut self.log)?;
         }
         Ok(())
     }

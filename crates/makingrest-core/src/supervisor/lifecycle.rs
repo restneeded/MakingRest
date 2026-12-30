@@ -315,6 +315,9 @@ pub fn resume_run(
     sup.messages = replayed.messages;
     sup.runtime_messages = replayed.runtime;
     sup.steps = replayed.steps;
+    for event in events {
+        sup.log.failures.note(event.kind, &event.data);
+    }
     if max_steps.is_some() || max_wall_secs.is_some() || derived {
         // Keep new limits for later resumes too.
         let stored = serde_json::to_value(&sup.contract)

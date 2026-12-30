@@ -38,6 +38,7 @@ mod compaction;
 mod construction;
 mod context_recovery;
 mod delegation;
+mod diagnostics;
 mod escalation;
 mod events;
 mod finalization;
@@ -708,7 +709,7 @@ struct Supervisor<'a> {
     step_screen: Option<String>,
     tools: &'a Toolbox,
     ctx: &'a ToolContext,
-    log: &'a mut dyn EventLog,
+    log: diagnostics::TallyLog<'a>,
     tasks: &'a mut TaskStore,
     memory: &'a mut SqliteStore,
     run_id: String,
@@ -805,6 +806,8 @@ impl<'a> Supervisor<'a> {
         }
         self.debrief()?;
         self.settle_plan(&outcome)?;
+        // First, since an installation that sharing makes now cannot have been asked.
+        self.answer_diagnostics(&outcome)?;
         self.share_artifacts()?;
         self.capture_at_end(&outcome)?;
         self.save()?;
@@ -913,7 +916,7 @@ impl<'a> Supervisor<'a> {
             let response = complete_with_output(
                 &mut *self.model,
                 &request,
-                &mut *self.log,
+                &mut self.log,
                 step,
                 self.session_start,
                 budget,

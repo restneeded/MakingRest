@@ -249,7 +249,7 @@ impl<'a> Supervisor<'a> {
         let reply = complete_with_retry(
             planner,
             &request,
-            &mut *self.log,
+            &mut self.log,
             step,
             self.session_start,
             budget,

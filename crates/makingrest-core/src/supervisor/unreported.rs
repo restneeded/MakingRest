@@ -102,7 +102,7 @@ impl Supervisor<'_> {
         // The planner's log has the events of a run inside this process, and copies of
         // those of a run whose own log is gone.
         if !activity.logged {
-            let read = ExecutorLog::new(&mut *self.log, number).scan_from(0, &mut |event| {
+            let read = ExecutorLog::new(&mut self.log, number).scan_from(0, &mut |event| {
                 activity.add(&event);
                 true
             });
