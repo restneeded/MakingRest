@@ -272,7 +272,13 @@ fn run_scenario(root: &Path, scenario: &Scenario) -> Result<(Timing, u64), Strin
         .arg("--model")
         .arg(format!("fake:{}", script.display()))
         .args(["--goal", scenario.what])
-        .args(["--max-steps", "60", "--no-default-checks", "--no-research"])
+        .args([
+            "--max-steps",
+            "60",
+            "--no-default-checks",
+            "--no-research",
+            "--no-workbench",
+        ])
         .arg("--verify")
         .arg(&scenario.check)
         .env("MAKINGREST_KEY_STORE", "none")
