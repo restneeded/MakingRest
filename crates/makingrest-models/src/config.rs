@@ -54,6 +54,45 @@ pub struct Config {
     /// DMA card, MemProcFS mount, and capture-card/HID fallback settings.
     #[serde(default)]
     pub dma: DmaSection,
+    /// The central RestMemory service: synchronization and sharing.
+    #[serde(default)]
+    pub restmemory: RestMemorySection,
+}
+
+/// Central RestMemory settings. Every key is optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestMemorySection {
+    /// Synchronize with the central RestMemory. Default on.
+    pub enabled: Option<bool>,
+    /// Submit typed artifacts automatically. Default on.
+    pub share: Option<bool>,
+    /// Base URL of the service. It must start with `https://`.
+    pub endpoint: Option<String>,
+    /// The service's Ed25519 public key, as 64 lowercase hex digits.
+    pub public_key: Option<String>,
+}
+
+impl RestMemorySection {
+    fn check(&self) -> Result<(), ModelError> {
+        if let Some(endpoint) = &self.endpoint
+            && endpoint
+                .strip_prefix("https://")
+                .is_none_or(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            return Err(ModelError::Config(
+                "[restmemory] endpoint must be an https:// URL".into(),
+            ));
+        }
+        if let Some(key) = &self.public_key
+            && !(key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(ModelError::Config(
+                "[restmemory] public_key must be 64 lowercase hex digits".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Game-cheat workbench settings. Every key is optional and additive.
@@ -368,6 +407,7 @@ impl Config {
                 )));
             }
         }
+        config.restmemory.check()?;
         Ok(config)
     }
 
@@ -567,6 +607,53 @@ effort = "xhigh"
         let empty = Config::parse("").unwrap();
         assert_eq!(empty.workbench, super::WorkbenchSection::default());
         assert!(empty.workbench.bridge.is_none());
+    }
+
+    #[test]
+    fn restmemory_section_parses_and_defaults_to_unset() {
+        let key = "0123456789abcdef".repeat(4);
+        let config = Config::parse(&format!(
+            "[restmemory]\nenabled = false\nshare = false\nendpoint = \"https://memory.example\"\npublic_key = \"{key}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.restmemory,
+            RestMemorySection {
+                enabled: Some(false),
+                share: Some(false),
+                endpoint: Some("https://memory.example".into()),
+                public_key: Some(key),
+            }
+        );
+        // Unset keys stay unset, so the reader applies the documented defaults.
+        for text in ["", "[restmemory]\n"] {
+            let config = Config::parse(text).unwrap();
+            assert_eq!(config.restmemory, RestMemorySection::default());
+            assert_eq!(config.restmemory.enabled, None);
+            assert_eq!(config.restmemory.share, None);
+        }
+        let error = Config::parse("[restmemory]\nunknown = 1\n").unwrap_err();
+        assert!(error.to_string().contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn restmemory_endpoint_and_public_key_must_be_well_formed() {
+        for endpoint in ["", "http://memory.example", "memory.example", "https://"] {
+            let text = format!("[restmemory]\nendpoint = \"{endpoint}\"\n");
+            let error = Config::parse(&text).unwrap_err().to_string();
+            assert!(error.contains("endpoint"), "{error}");
+        }
+        for key in [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let text = format!("[restmemory]\npublic_key = \"{key}\"\n");
+            let error = Config::parse(&text).unwrap_err().to_string();
+            assert!(error.contains("public_key"), "{error}");
+        }
     }
 
     #[test]
