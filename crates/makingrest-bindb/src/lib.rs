@@ -9,6 +9,7 @@ pub mod diff;
 pub mod export;
 pub mod facts;
 pub mod query;
+pub mod restmemory;
 pub mod schema;
 pub mod stats;
 pub mod store;
