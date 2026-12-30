@@ -1461,7 +1461,12 @@ where
         assert_eq!(set(&next, false, NOW + 102), changed(&next, false));
     }
     assert_eq!(api.active_at(NOW + 102), none);
-    assert_error(set(&next, true, NOW + 103), 409, "run_ended");
+    // A run that is resumed is active again, and can end again.
+    assert_eq!(set(&next, true, NOW + 103), changed(&next, true));
+    assert_eq!(api.active_at(NOW + 103), runs(&next, NOW + 103));
+    assert_error(set(&run, false, NOW + 104), 409, "run_not_current");
+    assert_eq!(set(&next, false, NOW + 104), changed(&next, false));
+    assert_eq!(api.active_at(NOW + 104), none);
 }
 
 fn presence_is_admitted_like_a_submission<B>(api: &Api<B>)

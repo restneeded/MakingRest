@@ -40,7 +40,8 @@ on_both! {
     presence_survives_reopening,
     presence_needs_an_installation_that_is_not_revoked,
     a_run_is_active_for_ninety_seconds_after_each_heartbeat,
-    an_ended_run_does_not_come_back,
+    a_heartbeat_makes_an_ended_run_active_again,
+    a_resumed_run_is_kept_for_a_day_after_its_last_end,
     the_last_run_heard_from_is_the_current_one,
     an_installation_only_changes_its_own_run,
     active_runs_are_listed_last_heard_from_first,
@@ -89,9 +90,10 @@ fn presence_survives_reopening<B: Backend>(open: impl Fn() -> B) {
     assert_eq!(runs().active(NOW).unwrap(), [run(one, A, NOW)]);
     runs().end(one, A, NOW + 1).unwrap();
     assert_eq!(runs().active(NOW + 1).unwrap(), []);
-    // That it ended is remembered too.
-    let late = outcome(runs().heartbeat(one, A, NOW + 2));
-    assert_eq!(late, Err(RunEnded));
+    // That it ended is remembered too, and so is that it was resumed.
+    assert_eq!(outcome(runs().end(one, A, NOW + 1)), Ok(()));
+    runs().heartbeat(one, A, NOW + 2).unwrap();
+    assert_eq!(runs().active(NOW + 2).unwrap(), [run(one, A, NOW + 2)]);
 }
 
 fn presence_needs_an_installation_that_is_not_revoked<B: Backend>(open: impl Fn() -> B) {
@@ -120,24 +122,52 @@ fn a_run_is_active_for_ninety_seconds_after_each_heartbeat<B: Backend>(open: imp
     assert_eq!(runs.active(NOW + 500).unwrap(), [run(one, A, NOW + 500)]);
     // A stale run can still be ended.
     runs.end(one, A, NOW + 1000).unwrap();
-    let late = outcome(runs.heartbeat(one, A, NOW + 1001));
-    assert_eq!(late, Err(RunEnded));
+    assert_eq!(runs.active(NOW + 1000).unwrap(), []);
+    runs.heartbeat(one, A, NOW + 1001).unwrap();
+    assert_eq!(runs.active(NOW + 1001).unwrap(), [run(one, A, NOW + 1001)]);
 }
 
-fn an_ended_run_does_not_come_back<B: Backend>(open: impl Fn() -> B) {
+fn a_heartbeat_makes_an_ended_run_active_again<B: Backend>(open: impl Fn() -> B) {
     let runs = ActiveRuns::new(open());
     let one = enrol(open());
     assert_eq!(outcome(runs.end(one, A, NOW)), Err(RunNotCurrent));
     runs.heartbeat(one, A, NOW).unwrap();
     // The end can be repeated, for example when its response was lost.
-    for now in [NOW + 1, NOW + 2] {
-        assert_eq!(outcome(runs.end(one, A, now)), Ok(()));
-        assert_eq!(outcome(runs.heartbeat(one, A, now)), Err(RunEnded));
-        assert_eq!(runs.active(now).unwrap(), []);
+    let end_twice = |hash, at| {
+        for now in [at, at + 1] {
+            assert_eq!(outcome(runs.end(one, hash, now)), Ok(()));
+            assert_eq!(runs.active(now).unwrap(), []);
+        }
+    };
+    end_twice(A, NOW + 1);
+    // The run was stopped and is resumed, as often as one likes.
+    for at in [NOW + 10, NOW + 20] {
+        runs.heartbeat(one, A, at).unwrap();
+        assert_eq!(runs.active(at + 89).unwrap(), [run(one, A, at)]);
+        assert_eq!(runs.active(at + 90).unwrap(), []);
+        end_twice(A, at + 1);
     }
-    // The next run is not held up by it.
-    runs.heartbeat(one, B, NOW + 3).unwrap();
-    assert_eq!(runs.active(NOW + 3).unwrap(), [run(one, B, NOW + 3)]);
+    // Another run takes its place. Neither its end nor its return brings back the first.
+    runs.heartbeat(one, B, NOW + 30).unwrap();
+    assert_eq!(outcome(runs.end(one, A, NOW + 31)), Err(RunNotCurrent));
+    assert_eq!(runs.active(NOW + 31).unwrap(), [run(one, B, NOW + 30)]);
+    end_twice(B, NOW + 32);
+    assert_eq!(outcome(runs.end(one, A, NOW + 34)), Err(RunNotCurrent));
+    assert_eq!(runs.active(NOW + 34).unwrap(), []);
+    runs.heartbeat(one, B, NOW + 35).unwrap();
+    assert_eq!(runs.active(NOW + 35).unwrap(), [run(one, B, NOW + 35)]);
+}
+
+fn a_resumed_run_is_kept_for_a_day_after_its_last_end<B: Backend>(open: impl Fn() -> B) {
+    let runs = ActiveRuns::new(open());
+    let one = enrol(open());
+    runs.heartbeat(one, A, NOW).unwrap();
+    runs.end(one, A, NOW + 1).unwrap();
+    runs.heartbeat(one, A, NOW + 2).unwrap();
+    runs.end(one, A, NOW + 50).unwrap();
+    assert_eq!(outcome(runs.end(one, A, NOW + DAY + 49)), Ok(()));
+    let late = outcome(runs.end(one, A, NOW + DAY + 50));
+    assert_eq!(late, Err(RunNotCurrent));
 }
 
 fn the_last_run_heard_from_is_the_current_one<B: Backend>(open: impl Fn() -> B) {
@@ -294,8 +324,8 @@ fn ended_presence_is_deleted_a_day_after_the_end<B: Backend>(open: impl Fn() -> 
 
 #[test]
 fn the_names_of_refusals_are_stable() {
-    let names = [InstallationNotFound, RunEnded, RunNotCurrent].map(PresenceRefusal::as_str);
-    let expected = ["installation_not_found", "run_ended", "run_not_current"];
+    let names = [InstallationNotFound, RunNotCurrent].map(PresenceRefusal::as_str);
+    let expected = ["installation_not_found", "run_not_current"];
     assert_eq!(names, expected);
 }
 
@@ -348,11 +378,11 @@ fn a_heartbeat_that_waited_sees_the_end_and_the_revocation() {
     for (change, expected) in [
         (
             "UPDATE restmemory_presence SET ended_at = last_seen",
-            RunEnded,
+            Ok(()),
         ),
         (
             "UPDATE restmemory_installations SET revoked = true",
-            InstallationNotFound,
+            Err(InstallationNotFound),
         ),
     ] {
         let mut first = client.transaction().unwrap();
@@ -361,8 +391,12 @@ fn a_heartbeat_that_waited_sees_the_end_and_the_revocation() {
             let waiting = scope.spawn(|| outcome(runs.heartbeat(one, A, NOW + 1)));
             database.wait_for_blocked(1);
             first.commit().unwrap();
-            assert_eq!(waiting.join().unwrap(), Err(expected));
+            assert_eq!(waiting.join().unwrap(), expected);
         });
+        // The heartbeat came after the end, so the run goes on.
+        if expected.is_ok() {
+            assert_eq!(runs.active(NOW + 1).unwrap(), [run(one, A, NOW + 1)]);
+        }
     }
 }
 

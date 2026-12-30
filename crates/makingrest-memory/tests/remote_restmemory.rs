@@ -1315,7 +1315,7 @@ fn presence_cannot_be_replayed() {
 }
 
 #[test]
-fn an_ended_run_stays_ended_and_a_stale_one_can_end() {
+fn an_ended_run_can_be_resumed_and_a_stale_one_can_end() {
     let server = Server::new();
     let client = server.client();
     let (_, installation) = enrolled(&server);
@@ -1326,11 +1326,12 @@ fn an_ended_run_stays_ended_and_a_stale_one_can_end() {
 
     set(RUN, true).unwrap();
     set(RUN, false).unwrap();
+    assert_eq!(active(&server), []);
     server.seen();
-    let late = set(RUN, true).unwrap_err();
-    assert_refused(&late, (409, Some("run_ended")));
-    // It is not tried again.
+    set(RUN, true).unwrap();
     assert_eq!(server.lines(), [format!("POST {PRESENCE}")]);
+    assert_eq!(active(&server), [(id, RUN)]);
+    set(RUN, false).unwrap();
     assert_eq!(active(&server), []);
 
     let (stale, next) = ([1; 32], [2; 32]);
@@ -1338,7 +1339,7 @@ fn an_ended_run_stays_ended_and_a_stale_one_can_end() {
     runs(&server).heartbeat(id, stale, long_ago).unwrap();
     assert_eq!(active(&server), []);
     set(stale, false).unwrap();
-    assert_refused(&set(stale, true).unwrap_err(), (409, Some("run_ended")));
+    assert_eq!(active(&server), []);
 
     // The end of a run that was replaced does not end the one in its place.
     set(next, true).unwrap();

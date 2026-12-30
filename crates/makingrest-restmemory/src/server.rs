@@ -226,7 +226,6 @@ impl From<PresenceError> for Response {
             PresenceRefusal::InstallationNotFound => {
                 (404, "there is no such installation, or it was revoked")
             }
-            PresenceRefusal::RunEnded => (409, "the run has ended"),
             PresenceRefusal::RunNotCurrent => (409, "this is not the current run"),
         };
         Self::error(status, refusal.as_str(), message)

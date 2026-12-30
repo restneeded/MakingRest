@@ -652,13 +652,8 @@ impl PresenceBackend for PostgresBackend {
             if found.is_none_or(|installation| installation.revoked) {
                 return Ok(Err(PresenceRefusal::InstallationNotFound));
             }
-            let row = tx.query_opt(PRESENCE_FOR_UPDATE, &[&id])?;
-            let stored = row.as_ref().map(stored_presence).transpose()?;
-            let checked = StoredPresence::check_heartbeat(stored.as_ref(), &presence.run_hash, now);
-            if checked.is_ok() {
-                tx.execute(UPSERT_PRESENCE, &[&id, &presence.run_hash.as_slice(), &now])?;
-            }
-            Ok(checked)
+            tx.execute(UPSERT_PRESENCE, &[&id, &presence.run_hash.as_slice(), &now])?;
+            Ok(Ok(()))
         })
     }
 

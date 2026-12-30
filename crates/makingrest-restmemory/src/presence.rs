@@ -3,7 +3,7 @@
 //!
 //! An installation has at most one current run. The run that was heard from last is the current
 //! one, and it stops being active when it ends or is not heard from for [`PRESENCE_TTL`]
-//! seconds. Of a run nothing is known but a hash that only the installation can resolve.
+//! seconds. A heartbeat makes it active again, because a stopped run can be resumed. Of a run nothing is known but a hash that only the installation can resolve.
 
 use crate::backend::BackendError;
 use crate::installation::DAY;
@@ -22,8 +22,6 @@ pub const PRESENCE_RETENTION: i64 = DAY;
 pub enum PresenceRefusal {
     /// There is no such installation, or it was revoked.
     InstallationNotFound,
-    /// The run has ended, so this heartbeat came late and does not bring it back.
-    RunEnded,
     /// The run to end is not the current one of the installation: it is unknown, was deleted
     /// or another run took its place. It is not said which.
     RunNotCurrent,
@@ -34,7 +32,6 @@ impl PresenceRefusal {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InstallationNotFound => "installation_not_found",
-            Self::RunEnded => "run_ended",
             Self::RunNotCurrent => "run_not_current",
         }
     }
@@ -117,20 +114,6 @@ impl StoredPresence {
         self.ended_at.is_none() && self.presence.last_seen > stale_until(now)
     }
 
-    /// Whether `run_hash` may become or stay the current run where `found` is stored.
-    pub fn check_heartbeat(
-        found: Option<&Self>,
-        run_hash: &[u8; 32],
-        now: i64,
-    ) -> Result<(), PresenceRefusal> {
-        match found.filter(|stored| stored.is_kept(now)) {
-            Some(stored) if stored.ended_at.is_some() && stored.presence.run_hash == *run_hash => {
-                Err(PresenceRefusal::RunEnded)
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// Whether `run_hash` is the run that is stored, also when it is stale or already ended.
     pub fn check_end(
         found: Option<&Self>,
@@ -147,13 +130,15 @@ impl StoredPresence {
 /// Storage of presence. Each method is atomic, and also deletes everything of all installations
 /// that is older than [`PRESENCE_RETENTION`], even when it refuses.
 pub trait PresenceBackend {
-    /// Makes the run the current one of its installation, in place of any other.
+    /// Makes the run the current one of its installation, in place of any other. If it had
+    /// ended, it no longer has.
     fn heartbeat(
         &self,
         presence: &RunPresence,
     ) -> Result<Result<(), PresenceRefusal>, BackendError>;
 
-    /// Ends the run if it is the current one. The time of the first end stays.
+    /// Ends the run if it is the current one. The time of the first end since its last
+    /// heartbeat stays.
     fn end_run(
         &self,
         installation_id: Uuid,
@@ -204,6 +189,7 @@ impl<B: PresenceBackend> ActiveRuns<B> {
 
     /// Says that the run is going on, when it starts and then more often than every
     /// [`PRESENCE_TTL`] seconds. Of several runs at once the last to say so is the current one.
+    /// A run that ended is active again, as it is when it was resumed.
     pub fn heartbeat(
         &self,
         installation_id: Uuid,

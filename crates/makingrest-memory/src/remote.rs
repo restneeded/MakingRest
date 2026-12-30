@@ -49,6 +49,7 @@ const PRIVATE_ROUTE_CODES: [&str; 20] = [
     "replayed",
     "request_not_found",
     "revoked",
+    // Only from servers that did not let a run be resumed.
     "run_ended",
     "run_not_current",
     "timestamp_out_of_window",
@@ -541,8 +542,8 @@ impl RemoteRestMemory {
     /// gets its token.
     ///
     /// A run is active for [`makingrest_restmemory::PRESENCE_TTL`] seconds after each call, so
-    /// it has to be repeated more often than that. A run that ended is refused with
-    /// `run_ended`, and the end of one that is not the current run with `run_not_current`. If
+    /// it has to be repeated more often than that. It also makes a run active again that
+    /// ended. The end of one that is not the current run is refused with `run_not_current`. If
     /// no valid response arrived the server may have done it all the same; both calls can be
     /// repeated.
     pub fn set_presence_as(

@@ -470,16 +470,12 @@ impl PresenceBackend for MemoryBackend {
         if !state.is_enrolled(presence.installation_id) {
             return Ok(Err(PresenceRefusal::InstallationNotFound));
         }
-        let found = state.presence.get(&presence.installation_id);
-        let checked = StoredPresence::check_heartbeat(found, &presence.run_hash, now);
-        if checked.is_ok() {
-            let stored = StoredPresence {
-                presence: presence.clone(),
-                ended_at: None,
-            };
-            state.presence.insert(presence.installation_id, stored);
-        }
-        Ok(checked)
+        let stored = StoredPresence {
+            presence: presence.clone(),
+            ended_at: None,
+        };
+        state.presence.insert(presence.installation_id, stored);
+        Ok(Ok(()))
     }
 
     fn end_run(
