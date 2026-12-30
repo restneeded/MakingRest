@@ -1,8 +1,9 @@
 //! The closed RestMemory artifact envelope of `docs/restmemory-contract.md`.
 //!
 //! Every artifact is untrusted data. Deserializing one validates it, and nothing in it can
-//! hold free text, code, or a path. This module checks artifacts and makes them from facts,
-//! also from those a local binary DB already has: it stores and sends nothing.
+//! hold free text, code, or a path. This module checks artifacts, makes them from facts, and
+//! joins those of a local binary DB with the shared ones it has cached: it stores and sends
+//! nothing.
 
 use crate::BinaryDb;
 use crate::facts::{BinaryRow, FactRecord};
@@ -806,7 +807,7 @@ pub struct LocalArtifacts {
     pub binary_sha256: String,
     /// The one role that was asked for, or `None` for all of them.
     pub requested: Option<ArtifactRole>,
-    /// The hits, in the order of [`ArtifactRole::ALL`] and then of the signature keys.
+    /// The hits, in the order of [`ArtifactRole::ALL`] and then of the artifact keys.
     pub artifacts: Vec<ArtifactEnvelope>,
     /// Every role that was asked for has a hit or a miss. Only signatures can have both.
     pub misses: Vec<ArtifactMiss>,
@@ -824,14 +825,30 @@ impl LocalArtifacts {
 }
 
 /// Makes every artifact, or those of `role`, that the current confirmed facts in `db` have for
-/// exactly the binary of `context`. It only reads, so the same facts always answer the same.
+/// exactly the binary of `context`, and adds the shared ones `db` has cached for the same
+/// binary, game, module, and architecture. It only reads.
 ///
 /// Which revision of a fact is current is the rule of [`BinaryDb::facts`]. When the DB knows
 /// the binary under another module name, size, or architecture, every role is a miss.
+///
+/// Where the cache has something of a slot, that decides over the local facts: a validated or
+/// implemented artifact takes the place of the local one, and one that is stale, retracted, or
+/// outside its validity window makes the slot a miss, so that facts do not bring it back.
 pub fn local_artifacts(
     db: &BinaryDb,
     context: &ArtifactContext<'_>,
     role: Option<ArtifactRole>,
+) -> Result<LocalArtifacts, LocalQueryError> {
+    // Like the other timestamps of the contract, a validity window is in Unix seconds.
+    let now = makingrest_wbcore::error::now_ms() / 1000;
+    local_artifacts_at(db, context, role, now as i64)
+}
+
+fn local_artifacts_at(
+    db: &BinaryDb,
+    context: &ArtifactContext<'_>,
+    role: Option<ArtifactRole>,
+    now: i64,
 ) -> Result<LocalArtifacts, LocalQueryError> {
     let binary = context.binary;
     let probe = ArtifactValue::Layout(LayoutValue {
@@ -867,28 +884,75 @@ pub fn local_artifacts(
         Some(ArtifactRole::Signature) => db.facts_of_kind(&binary.binary_id, "signature")?,
         _ => db.facts(&binary.binary_id)?,
     };
+    let mut shared = crate::shared::heads(db.conn(), &binary.binary_id, role)?;
+    let module = context.module_name();
+    shared.retain(|a| {
+        a.game_slug == context.game_slug
+            && a.module_name == module
+            && Some(&a.arch) == binary.arch.as_ref()
+    });
     for &role in roles {
-        let mut add = |fact_id, result| match result {
-            Ok(artifact) => found.artifacts.push(artifact),
-            Err(reason) => found.misses.push(ArtifactMiss {
+        let mut hits = Vec::new();
+        let mut misses = Vec::new();
+        let mut add = |fact_id, result: Result<ArtifactEnvelope, ConversionError>| {
+            let head = |a: &ArtifactEnvelope| shared.iter().find(|s| s.same_slot(a));
+            let reason = match result {
+                Ok(artifact) => match head(&artifact).map(|s| check_shared(s, binary, now)) {
+                    None => return hits.push(artifact),
+                    // It is added below.
+                    Some(Ok(())) => return,
+                    Some(Err(error)) => error.into(),
+                },
+                Err(reason) => reason,
+            };
+            misses.push(ArtifactMiss {
                 role,
                 fact_id,
                 reason,
-            }),
+            });
         };
         if role != ArtifactRole::Signature {
             add(None, visual_artifact(context, &facts, role));
-            continue;
+        } else {
+            let mut signatures = facts.iter().filter(|f| f.kind == "signature").peekable();
+            if signatures.peek().is_none() {
+                add(None, Err(ConversionError::MissingFact("signature")));
+            }
+            for fact in signatures {
+                add(Some(fact.id), signature_artifact(context, fact));
+            }
         }
-        let mut signatures = facts.iter().filter(|f| f.kind == "signature").peekable();
-        if signatures.peek().is_none() {
-            add(None, Err(ConversionError::MissingFact("signature")));
+        let usable = shared
+            .iter()
+            .filter(|s| s.artifact_role == role && check_shared(s, binary, now).is_ok());
+        hits.extend(usable.cloned());
+        hits.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+        if !hits.is_empty() {
+            // The role as a whole is no miss any more.
+            misses.retain(|miss| miss.fact_id.is_some());
         }
-        for fact in signatures {
-            add(Some(fact.id), signature_artifact(context, fact));
-        }
+        found.artifacts.append(&mut hits);
+        found.misses.append(&mut misses);
     }
     Ok(found)
+}
+
+/// Whether the current shared revision of a slot can be used for `binary` at `now`.
+fn check_shared(
+    artifact: &ArtifactEnvelope,
+    binary: &BinaryRow,
+    now: i64,
+) -> Result<(), RestMemoryError> {
+    match artifact.readiness {
+        Readiness::Validated | Readiness::ImplementedButLiveUnverified => {}
+        Readiness::Stale | Readiness::Retracted => {
+            return Err(RestMemoryError::NotValidated(artifact.readiness));
+        }
+    }
+    if artifact.byte_size != binary.size {
+        return Err(RestMemoryError::BinaryMismatch);
+    }
+    artifact.check_validity(now)
 }
 
 /// The fact with this kind and key. Two of them would leave open which one is current.
@@ -955,7 +1019,7 @@ fn file_name(path: &str) -> String {
     name.unwrap_or_default().to_ascii_lowercase()
 }
 
-fn is_sha256(text: &str) -> bool {
+pub(crate) fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -2166,6 +2230,183 @@ mod tests {
         }
         for miss in &found.misses {
             text.push_str(&miss.reason.to_string());
+        }
+        for private in ["private", "somebody", "Users"] {
+            assert!(!text.contains(private), "{private}");
+        }
+    }
+
+    /// A shared revision of the slot the local camera has, with another offset.
+    fn shared(changes: Value) -> ArtifactEnvelope {
+        let mut artifact = with(json!({"arch": "x64", "artifact_value": {"offset": 0x9000}}));
+        for (field, value) in changes.as_object().unwrap() {
+            artifact[field] = value.clone();
+        }
+        if let Some(before) = artifact["revision"].as_u64().filter(|r| *r > 1) {
+            artifact["supersedes"] = json!(before - 1);
+        }
+        parse(&artifact).unwrap()
+    }
+
+    fn camera(db: &BinaryDb, now: i64) -> LocalArtifacts {
+        let binary = binary();
+        local_artifacts_at(db, &context(&binary), Some(ArtifactRole::Camera), now).unwrap()
+    }
+
+    #[test]
+    fn a_usable_shared_artifact_takes_the_place_of_the_local_one() {
+        let mut db = stored();
+        let local = query(&db, &binary(), None);
+        for (sequence, readiness) in [(1, "validated"), (2, "implemented_but_live_unverified")] {
+            let artifact = shared(json!({"readiness": readiness}));
+            db.replace_shared_snapshot(sequence, std::slice::from_ref(&artifact))
+                .unwrap();
+            let found = camera(&db, 0);
+            assert_eq!((found.artifacts, found.misses), (vec![artifact], vec![]));
+            // Nothing else has changed.
+            let all = query(&db, &binary(), None);
+            assert_eq!(all.artifacts[1..], local.artifacts[1..]);
+            assert_eq!(all.misses, local.misses);
+        }
+    }
+
+    #[test]
+    fn a_shared_artifact_fills_a_role_without_local_facts() {
+        let mut db = stored();
+        let root = shared(json!({
+            "artifact_role": "root_transform", "artifact_key": "root_transform/root",
+        }));
+        let signature = |key: &str| {
+            shared(json!({"artifact_role": "signature", "artifact_key": key,
+                          "artifact_value": {"bytes": [1]}}))
+        };
+        let (first, last) = (signature("signature/a"), signature("signature/z"));
+        db.replace_shared_snapshot(1, &[last, root.clone(), first])
+            .unwrap();
+        let found = query(&db, &binary(), Some(ArtifactRole::RootTransform));
+        assert_eq!((found.artifacts, found.misses), (vec![root], vec![]));
+        let found = query(&db, &binary(), Some(ArtifactRole::Signature));
+        let keys: Vec<_> = found.artifacts.iter().map(|a| &*a.artifact_key).collect();
+        let expected = ["signature/a", "signature/camera::update", "signature/z"];
+        assert_eq!(keys, expected);
+        assert_eq!(found.misses, []);
+        let all = query(&db, &binary(), None);
+        assert_eq!(
+            all.hits() + all.misses.len(),
+            ArtifactRole::ALL.len() + 2,
+            "two more signatures"
+        );
+    }
+
+    #[test]
+    fn an_unusable_shared_artifact_is_a_miss_that_local_facts_do_not_undo() {
+        let mut db = stored();
+        let stale = RestMemoryError::NotValidated(Readiness::Stale);
+        let retracted = RestMemoryError::NotValidated(Readiness::Retracted);
+        for (sequence, changes, error) in [
+            (1, json!({"readiness": "stale"}), stale),
+            (2, json!({"byte_size": 1}), RestMemoryError::BinaryMismatch),
+            (
+                3,
+                json!({"revision": 2, "readiness": "retracted"}),
+                retracted,
+            ),
+        ] {
+            db.replace_shared_snapshot(sequence, &[shared(changes)])
+                .unwrap();
+            assert_miss(&db, ArtifactRole::Camera, None, error.into());
+        }
+    }
+
+    #[test]
+    fn a_shared_artifact_is_used_only_inside_its_window() {
+        let mut db = stored();
+        let artifact = shared(json!({"valid_from": 10, "valid_until": 20}));
+        db.replace_shared_snapshot(1, &[artifact]).unwrap();
+        for (now, hits) in [(9, 0), (10, 1), (19, 1), (20, 0)] {
+            let found = camera(&db, now);
+            assert_eq!((found.hits(), found.misses.len()), (hits, 1 - hits));
+            if let [miss] = found.misses[..] {
+                assert_eq!(miss.reason, RestMemoryError::OutsideValidity.into());
+            }
+        }
+        // The clock of the public query is in seconds: this one ends in the year 2100.
+        let current = shared(json!({"valid_from": 1_600_000_000, "valid_until": 4_102_444_800i64}));
+        db.replace_shared_snapshot(2, &[current]).unwrap();
+        assert_eq!(query(&db, &binary(), Some(ArtifactRole::Camera)).hits(), 1);
+    }
+
+    #[test]
+    fn a_retraction_outlives_the_snapshot_that_had_it() {
+        let mut db = stored();
+        let revision = |number: u64, readiness: &str| {
+            shared(json!({"revision": number, "readiness": readiness}))
+        };
+        let retracted = RestMemoryError::NotValidated(Readiness::Retracted);
+        let old = revision(1, "validated");
+        let snapshots = [
+            vec![old.clone(), revision(3, "retracted")],
+            // An older retraction does not take back the newer one.
+            vec![revision(2, "retracted"), revision(3, "validated")],
+            vec![old],
+            vec![],
+        ];
+        for (sequence, snapshot) in (1..).zip(snapshots) {
+            db.replace_shared_snapshot(sequence, &snapshot).unwrap();
+            assert_miss(&db, ArtifactRole::Camera, None, retracted.into());
+        }
+        let newer = revision(4, "validated");
+        db.replace_shared_snapshot(5, &[newer.clone(), revision(3, "retracted")])
+            .unwrap();
+        assert_eq!(camera(&db, 0).artifacts, [newer]);
+    }
+
+    #[test]
+    fn a_shared_artifact_of_another_context_is_not_used() {
+        let mut db = stored();
+        let local = query(&db, &binary(), None);
+        let others = [
+            json!({"game_slug": "other-game"}),
+            json!({"module_name": "other.dll"}),
+            json!({"arch": "x86"}),
+            json!({"binary_sha256": "b".repeat(64)}),
+        ];
+        let mut snapshot: Vec<_> = others.iter().cloned().map(shared).collect();
+        // Their retractions have no effect here either.
+        snapshot.extend(others.into_iter().map(|mut other| {
+            other["revision"] = json!(2);
+            other["readiness"] = json!("retracted");
+            shared(other)
+        }));
+        db.replace_shared_snapshot(1, &snapshot).unwrap();
+        assert_eq!(query(&db, &binary(), None), local);
+
+        // A binary the DB knows under another name stays a miss as a whole.
+        db.replace_shared_snapshot(2, &[shared(json!({"module_name": "other.dll"}))])
+            .unwrap();
+        let mut renamed = binary();
+        renamed.path = "other.dll".into();
+        assert_eq!(query(&db, &renamed, None).hits(), 0);
+    }
+
+    #[test]
+    fn the_shared_cache_and_local_facts_stay_apart() {
+        let mut db = stored();
+        let exported = db.export_jsonl().unwrap();
+        db.replace_shared_snapshot(1, &[shared(json!({}))]).unwrap();
+        assert_eq!(db.export_jsonl().unwrap(), exported);
+        let mut text = format!("{:?}", query(&db, &binary(), None));
+        text.push_str(&format!("{:?}", db.load_shared_snapshot().unwrap()));
+        for table in ["shared_artifacts", "shared_retractions"] {
+            let sql = format!("SELECT * FROM {table}");
+            let mut stmt = db.conn().prepare(&sql).unwrap();
+            let columns = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for column in 0..columns {
+                    text.push_str(&format!("{:?}", row.get_ref(column).unwrap()));
+                }
+            }
         }
         for private in ["private", "somebody", "Users"] {
             assert!(!text.contains(private), "{private}");

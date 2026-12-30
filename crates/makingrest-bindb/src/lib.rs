@@ -12,6 +12,7 @@ pub mod game_link;
 pub mod query;
 pub mod restmemory;
 pub mod schema;
+mod shared;
 pub mod stats;
 pub mod store;
 pub mod survival;

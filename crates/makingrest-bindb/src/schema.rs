@@ -59,6 +59,28 @@ CREATE TABLE IF NOT EXISTS fact_sources (
     provenance TEXT NOT NULL,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shared_artifacts (
+    binary_sha256 TEXT NOT NULL,
+    artifact_role TEXT NOT NULL,
+    artifact_key TEXT NOT NULL,
+    game_slug TEXT NOT NULL,
+    module_name TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    -- A snapshot can have an artifact and an older retraction of one slot.
+    retraction INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY (binary_sha256, artifact_role, artifact_key, game_slug, module_name, arch, retraction)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shared_retractions (
+    binary_sha256 TEXT NOT NULL,
+    artifact_role TEXT NOT NULL,
+    artifact_key TEXT NOT NULL,
+    game_slug TEXT NOT NULL,
+    module_name TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY (binary_sha256, artifact_role, artifact_key, game_slug, module_name, arch)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_facts_binary_kind ON facts(binary_id, kind);
 CREATE INDEX IF NOT EXISTS idx_revisions_fact ON fact_revisions(fact_id, revision);
 CREATE INDEX IF NOT EXISTS idx_sources_fact ON fact_sources(fact_id, revision);

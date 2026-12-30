@@ -1,6 +1,7 @@
 //! The SQLite store handle and high-level operations.
 
 use crate::facts;
+use crate::restmemory::{ArtifactEnvelope, ArtifactRole};
 use crate::schema;
 use makingrest_wbcore::TypedFailure;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -173,6 +174,37 @@ impl BinaryDb {
         text: &str,
     ) -> Result<crate::export::ImportReport, TypedFailure> {
         crate::export::import_jsonl(&mut self.conn, text)
+    }
+
+    /// The cached shared snapshot: its sequence and every envelope it was stored with, also
+    /// the retractions. The sequence is 0 when there is none.
+    pub fn load_shared_snapshot(&self) -> Result<(u64, Vec<ArtifactEnvelope>), TypedFailure> {
+        crate::shared::load(&self.conn)
+    }
+
+    /// Replaces the cached shared snapshot and its sequence, or changes nothing on a failure.
+    /// The caller must have verified the snapshot.
+    ///
+    /// An older sequence is refused, and so is the cached one with other envelopes. A slot can
+    /// have one artifact and one retraction. A retraction stays known to
+    /// [`crate::restmemory::local_artifacts`] when a later snapshot leaves it out.
+    pub fn replace_shared_snapshot(
+        &mut self,
+        sequence: u64,
+        envelopes: &[ArtifactEnvelope],
+    ) -> Result<(), TypedFailure> {
+        crate::shared::replace(&mut self.conn, sequence, envelopes)
+    }
+
+    /// The envelopes of the cached snapshot for exactly this binary, whatever their readiness
+    /// and validity: which of them can be used is for
+    /// [`crate::restmemory::local_artifacts`] to say.
+    pub fn shared_artifacts(
+        &self,
+        binary_sha256: &str,
+        role: Option<ArtifactRole>,
+    ) -> Result<Vec<ArtifactEnvelope>, TypedFailure> {
+        crate::shared::artifacts(&self.conn, binary_sha256, role)
     }
 
     pub fn stats(&self) -> Result<crate::stats::DbStats, TypedFailure> {
