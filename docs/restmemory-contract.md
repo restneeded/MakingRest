@@ -32,3 +32,18 @@ Artifact values are closed deterministic JSON objects: numeric offsets, dimensio
 Snapshots are canonical JSON manifests containing `schema_version`, an increasing `snapshot_sequence`, `created_at`, and an ordered list of artifact content hashes. Ed25519 signatures cover the canonical manifest bytes. Rollback publishes a higher-sequence manifest referencing older immutable artifacts. Clients reject duplicate or older snapshot sequences and invalid signatures. A publishing pause rejects new submissions and snapshots without changing existing cached data.
 
 The artifact slot is `(game_slug, binary_sha256, module_name, arch, artifact_role, artifact_key)`. Revisions within a slot are contiguous: revision 1 has no predecessor and each later revision names `revision - 1`. Submissions include `expected_revision`; the server inserts exactly `expected_revision + 1` or returns a conflict with the current head, never automatically retrying with a different expectation. Current state is derived from the highest revision before readiness or validity filtering, so an older validated value never reappears after retraction. Storage rejects update, delete, and truncate operations on artifact history. Every signed snapshot manifest includes all current retractions as well as artifact hashes; clients apply retractions before artifacts, including during rollback, so a rollback can never restore a known-retracted value.
+
+## Layout offsets and addresses
+
+A layout made from visual facts starts at `offset`. What `offset` is relative to follows from `artifact_role`:
+
+| artifact_role | `offset` is relative to | The layout leads to |
+|---|---|---|
+| camera | Load base of `module_name` (module RVA) | The 4 by 4 matrix of f32. |
+| entity_list | Load base of `module_name` (module RVA) | The first entry of the list. Entries are pointers to entities, `stride` bytes apart. |
+| local_player | Load base of `module_name` (module RVA) | The local player entity itself. |
+| visibility | Address of the entity | A flag of one byte that is not 0 when the entity is visible. |
+
+The first address is that base plus `offset`. For each number in `offsets`, in order, the pointer at the current address is read and the number is added to it; the sum is the next current address. The last address is that of the data itself, and nothing more is read to reach it. A final 0 in `offsets` therefore means that the place before it holds a pointer to the data. Without `offsets`, the data is at the first address.
+
+Values of the roles bone_link and signature have no such address. The roles root_transform, bone_transform, active_buffer_selector and transform_composition are not made from visual facts, and this section does not define their offsets.

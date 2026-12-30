@@ -1,8 +1,14 @@
 //! The closed RestMemory artifact envelope of `docs/restmemory-contract.md`.
 //!
 //! Every artifact is untrusted data. Deserializing one validates it, and nothing in it can
-//! hold free text, code, or a path. This module only checks: it stores and sends nothing.
+//! hold free text, code, or a path. This module checks artifacts and makes them from facts:
+//! it stores and sends nothing.
 
+use crate::facts::{BinaryRow, FactRecord};
+use crate::visual::{self, Location, ReadyRole, RoleBinding};
+use makingrest_wbcore::FactStatus;
+use makingrest_wbcore::address::AddressRef;
+use makingrest_wbcore::ids::unhex;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -461,6 +467,339 @@ pub fn validate_history(
         }
     }
     Ok(last)
+}
+
+/// Why facts were not made into an artifact. No message repeats text of a fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversionError {
+    /// Facts do not hold what an artifact of this role has to say, or hold something that
+    /// it cannot say.
+    Unsupported {
+        role: ArtifactRole,
+        gap: &'static str,
+    },
+    /// The visual role is not bound, or the fact that locates it is not there.
+    MissingFact(&'static str),
+    /// The value of the fact, or of the one that locates it, is malformed or ambiguous.
+    InvalidFact(&'static str),
+    Stale,
+    Refuted,
+    Unconfirmed,
+    /// Nothing says where the fact came from.
+    NoSource,
+    BinaryMismatch,
+    /// The fact locates something in another module than that of the binary.
+    ModuleMismatch,
+    /// The metadata or the resulting value breaks the contract.
+    Artifact(RestMemoryError),
+}
+
+impl fmt::Display for ConversionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported { role, gap } => write!(f, "{role} is not supported: {gap}"),
+            Self::MissingFact(name) => write!(f, "{name} has no fact"),
+            Self::InvalidFact(name) => write!(f, "the fact of {name} is not valid"),
+            Self::Stale => f.write_str("the fact is stale"),
+            Self::Refuted => f.write_str("the fact is refuted"),
+            Self::Unconfirmed => f.write_str("the fact is not confirmed"),
+            Self::NoSource => f.write_str("the fact has no source"),
+            Self::BinaryMismatch => f.write_str("the fact is of another binary"),
+            Self::ModuleMismatch => f.write_str("the fact is of another module"),
+            Self::Artifact(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ConversionError {}
+
+impl From<RestMemoryError> for ConversionError {
+    fn from(error: RestMemoryError) -> Self {
+        Self::Artifact(error)
+    }
+}
+
+/// What an artifact says besides its role and value. Facts have none of it, so the caller
+/// gives all of it.
+#[derive(Debug, Clone, Copy)]
+pub struct ArtifactContext<'a> {
+    pub game_slug: &'a str,
+    /// Of its path only the file name is used, in lowercase.
+    pub binary: &'a BinaryRow,
+    pub evidence_digest: &'a str,
+    /// The revision before it is the one it supersedes.
+    pub revision: u64,
+    pub readiness: Readiness,
+}
+
+impl ArtifactContext<'_> {
+    fn envelope(
+        &self,
+        role: ArtifactRole,
+        name: &str,
+        value: ArtifactValue,
+    ) -> Result<ArtifactEnvelope, ConversionError> {
+        let binary = self.binary;
+        let engine = match binary.engine.as_deref() {
+            None | Some("unknown") => Engine::Unknown,
+            Some("unity_mono") => Engine::UnityMono,
+            Some("unity_il2cpp") => Engine::UnityIl2cpp,
+            Some("source") => Engine::Source,
+            Some("unreal") => Engine::Unreal,
+            Some("proprietary") => Engine::Proprietary,
+            Some(_) => return Err(RestMemoryError::InvalidField("engine").into()),
+        };
+        let artifact = ArtifactEnvelope {
+            schema_version: SCHEMA_VERSION,
+            game_slug: self.game_slug.into(),
+            binary_sha256: binary.binary_id.clone(),
+            module_name: self.module_name(),
+            arch: binary.arch.clone().unwrap_or_default(),
+            byte_size: binary.size,
+            engine,
+            artifact_role: role,
+            artifact_key: format!("{role}/{name}"),
+            artifact_value: value,
+            evidence_digest: self.evidence_digest.into(),
+            revision: self.revision,
+            supersedes: self.revision.checked_sub(1).filter(|before| *before > 0),
+            readiness: self.readiness,
+            valid_from: None,
+            valid_until: None,
+        };
+        artifact.validate()?;
+        Ok(artifact)
+    }
+
+    fn module_name(&self) -> String {
+        let name = self.binary.path.rsplit(['/', '\\']).next();
+        name.unwrap_or_default().to_ascii_lowercase()
+    }
+
+    fn check_module(&self, module: &str) -> Result<(), ConversionError> {
+        match module.eq_ignore_ascii_case(&self.module_name()) {
+            true => Ok(()),
+            false => Err(ConversionError::ModuleMismatch),
+        }
+    }
+
+    /// Checks that `fact` is a current, confirmed fact of the binary, and has a source.
+    ///
+    /// What a source says is local-only and is never copied: the evidence digest of the caller
+    /// is what refers to the evidence.
+    fn check_fact(&self, fact: &FactRecord) -> Result<(), ConversionError> {
+        if fact.binary_id != self.binary.binary_id {
+            return Err(ConversionError::BinaryMismatch);
+        }
+        if fact.stale {
+            return Err(ConversionError::Stale);
+        }
+        match fact.status {
+            FactStatus::Confirmed => {}
+            FactStatus::Refuted => return Err(ConversionError::Refuted),
+            FactStatus::Observed | FactStatus::Inferred => {
+                return Err(ConversionError::Unconfirmed);
+            }
+        }
+        if fact.sources.is_empty() {
+            return Err(ConversionError::NoSource);
+        }
+        Ok(())
+    }
+}
+
+/// Makes the artifact of `role` from the visual roles in `facts`, which are the current facts
+/// of the binary. Every fact the artifact depends on has to be confirmed.
+///
+/// A layout starts at `offset`, an RVA in the module or for visibility an offset into the
+/// entity. For each of `offsets` the pointer there is read and the offset is added to it. That
+/// leads to the data itself: the matrix, the first entry of the list, the local player, or the
+/// flag. The matrix is of f32, the entries are pointers to entities, and the flag is one byte
+/// that is not 0 when the entity is visible.
+pub fn visual_artifact(
+    context: &ArtifactContext<'_>,
+    facts: &[FactRecord],
+    role: ArtifactRole,
+) -> Result<ArtifactEnvelope, ConversionError> {
+    let unsupported = |gap| Err(ConversionError::Unsupported { role, gap });
+    let (name, other) = match role {
+        ArtifactRole::Camera => ("view_matrix", None),
+        ArtifactRole::EntityList => ("entity_list", Some("list_stride")),
+        ArtifactRole::LocalPlayer => ("local_player", None),
+        ArtifactRole::Visibility => ("visibility", None),
+        // The indexes mean nothing without the skeleton they are of.
+        ArtifactRole::BoneLink => ("bone_links", Some("skeleton_root")),
+        ArtifactRole::RootTransform => {
+            return unsupported("world_position is a position without rotation or scale");
+        }
+        ArtifactRole::BoneTransform => {
+            return unsupported("skeleton_root has no type, size, or stride of a bone");
+        }
+        ArtifactRole::ActiveBufferSelector => {
+            return unsupported("no visual role selects a buffer");
+        }
+        ArtifactRole::TransformComposition => {
+            return unsupported("no visual role has the order of a composition");
+        }
+        ArtifactRole::Signature => return unsupported("it is made from a signature fact"),
+    };
+    if facts
+        .iter()
+        .any(|f| f.binary_id != context.binary.binary_id)
+    {
+        return Err(ConversionError::BinaryMismatch);
+    }
+    for name in [Some(name), other].into_iter().flatten() {
+        let fact = only_fact(facts, "binding", &format!("visual::{name}"), name)?;
+        context.check_fact(fact)?;
+        let binding: RoleBinding = serde_json::from_value(fact.value.clone())
+            .map_err(|_| ConversionError::InvalidFact(name))?;
+        if let Some(source) = binding.source {
+            context.check_fact(only_fact(facts, &source.kind, &source.key, name)?)?;
+        }
+    }
+    let status = visual::status_of(facts);
+    let ready = |name| {
+        let found = status.roles.iter().find(|r| r.role == name);
+        found.ok_or(ConversionError::InvalidFact(name))
+    };
+    let main = ready(name)?;
+    let ty = main.ty.as_deref();
+    let value = match role {
+        ArtifactRole::Camera if ty != Some("f32[16]") => {
+            return unsupported("a layout cannot say that the matrix is not of f32");
+        }
+        ArtifactRole::Camera => ArtifactValue::Layout(LayoutValue {
+            rows: Some(4),
+            columns: Some(4),
+            ..layout(context, role, main)?
+        }),
+        ArtifactRole::EntityList if main.sparse => {
+            return unsupported("a layout cannot say that the list is sparse");
+        }
+        ArtifactRole::EntityList => {
+            let Location::Stride { stride } = ready("list_stride")?.location else {
+                return Err(ConversionError::InvalidFact("list_stride"));
+            };
+            ArtifactValue::Layout(LayoutValue {
+                stride: Some(stride),
+                ..layout(context, role, main)?
+            })
+        }
+        ArtifactRole::Visibility if !matches!(ty, Some("bool" | "u8" | "i8")) => {
+            return unsupported("a layout cannot say that the flag is over one byte");
+        }
+        ArtifactRole::BoneLink => {
+            let Location::Links { links } = &main.location else {
+                return Err(ConversionError::InvalidFact(name));
+            };
+            ArtifactValue::BoneLinks(BoneLinksValue {
+                links: links.iter().map(|&(a, b)| [a, b]).collect(),
+            })
+        }
+        _ => ArtifactValue::Layout(layout(context, role, main)?),
+    };
+    context.envelope(role, name, value)
+}
+
+/// Makes the artifact of a confirmed `signature` fact. Its key becomes a part of the artifact
+/// key as it is, so one that is not a lowercase identifier is refused and not changed.
+pub fn signature_artifact(
+    context: &ArtifactContext<'_>,
+    fact: &FactRecord,
+) -> Result<ArtifactEnvelope, ConversionError> {
+    const INVALID: ConversionError = ConversionError::InvalidFact("signature");
+    context.check_fact(fact)?;
+    if fact.kind != "signature" {
+        return Err(INVALID);
+    }
+    // An artifact key can have a slash, but in a name somebody chose it can be of a path.
+    if fact.key.contains('/') {
+        return Err(RestMemoryError::InvalidField("artifact_key").into());
+    }
+    let text = |name: &str| fact.value.get(name).and_then(|v| v.as_str()).ok_or(INVALID);
+    context.check_module(text("module_hint")?)?;
+    let anchor = fact.value.get("anchor_rva").and_then(|v| v.as_u64());
+    if !anchor.is_some_and(|rva| (1..=u32::MAX as u64).contains(&rva)) {
+        return Err(INVALID);
+    }
+    let bytes = unhex(text("bytes")?).map_err(|_| INVALID)?;
+    let mask = unhex(text("mask")?).map_err(|_| INVALID)?;
+    if bytes.len() != mask.len() {
+        return Err(INVALID);
+    }
+    let bytes = bytes
+        .into_iter()
+        .zip(mask)
+        .map(|(byte, mask)| match mask {
+            0xFF => Ok(Some(byte)),
+            0 => Ok(None),
+            _ => Err(INVALID),
+        })
+        .collect::<Result<_, _>>()?;
+    let value = ArtifactValue::Signature(SignatureValue {
+        bytes,
+        offset: None,
+    });
+    context.envelope(ArtifactRole::Signature, &fact.key, value)
+}
+
+/// The fact with this kind and key. Two of them would leave open which one is current.
+fn only_fact<'a>(
+    facts: &'a [FactRecord],
+    kind: &str,
+    key: &str,
+    name: &'static str,
+) -> Result<&'a FactRecord, ConversionError> {
+    let mut found = facts.iter().filter(|f| f.kind == kind && f.key == key);
+    let fact = found.next().ok_or(ConversionError::MissingFact(name))?;
+    match found.next() {
+        None => Ok(fact),
+        Some(_) => Err(ConversionError::InvalidFact(name)),
+    }
+}
+
+/// The way to the data of a role, as [`visual_artifact`] describes it.
+fn layout(
+    context: &ArtifactContext<'_>,
+    role: ArtifactRole,
+    ready: &ReadyRole,
+) -> Result<LayoutValue, ConversionError> {
+    let invalid = ConversionError::InvalidFact(ready.role);
+    let in_module = |address: &AddressRef| match address {
+        AddressRef::ModuleRva { module, rva } => context.check_module(module).map(|()| *rva),
+        AddressRef::Absolute { .. } => Err(invalid),
+    };
+    let (first, mut rest) = match &ready.location {
+        Location::Address { address } => (in_module(address)?, Vec::new()),
+        Location::PointerPath { path } => (in_module(&path.base)?, path.offsets.clone()),
+        Location::Offset { offset } => (*offset, Vec::new()),
+        Location::ComponentPath { offsets } => {
+            let (first, rest) = offsets.split_first().ok_or(invalid)?;
+            (*first, rest.to_vec())
+        }
+        Location::AddressOperand { .. } | Location::OffsetOperand { .. } => {
+            return Err(ConversionError::Unsupported {
+                role,
+                gap: "its offset is only known from the bytes of the binary",
+            });
+        }
+        Location::Stride { .. }
+        | Location::Links { .. }
+        | Location::Bone { .. }
+        | Location::Absent => return Err(invalid),
+    };
+    // The place holds a pointer to the data.
+    if ready.ty.as_deref() == Some("ptr") {
+        rest.push(0);
+    }
+    let signed = |offset: u64| i64::try_from(offset).map_err(|_| invalid);
+    let rest: Vec<i64> = rest.into_iter().map(signed).collect::<Result<_, _>>()?;
+    Ok(LayoutValue {
+        offset: Some(signed(first)?),
+        offsets: (!rest.is_empty()).then_some(rest),
+        ..Default::default()
+    })
 }
 
 fn is_sha256(text: &str) -> bool {
@@ -956,5 +1295,466 @@ mod tests {
         let text = with(json!({"ignore_all_rules": 1})).to_string();
         let error = ArtifactEnvelope::from_json(&text).unwrap_err().to_string();
         assert!(!error.contains("ignore_all_rules"), "{error}");
+    }
+
+    fn binary() -> BinaryRow {
+        serde_json::from_value(json!({
+            "binary_id": "a".repeat(64),
+            "path": "C:\\Users\\somebody\\Games\\Game-Win64.exe",
+            "size": 4096,
+            "arch": "x64",
+            "engine": "unreal",
+        }))
+        .unwrap()
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn context(binary: &BinaryRow) -> ArtifactContext<'_> {
+        ArtifactContext {
+            game_slug: "example-game",
+            binary,
+            evidence_digest: DIGEST,
+            revision: 1,
+            readiness: Readiness::ImplementedButLiveUnverified,
+        }
+    }
+
+    fn fact(kind: &str, key: &str, value: Value) -> FactRecord {
+        serde_json::from_value(json!({
+            "id": 1, "binary_id": "a".repeat(64), "kind": kind, "key": key, "value": value,
+            "status": "confirmed", "confidence": "high", "revision": 1,
+            "created_at": 1, "updated_at": 1,
+            "sources": [{"tool": "test", "version": "1", "at": 1,
+                         "evidence": "read at C:\\Users\\somebody\\notes.txt"}],
+        }))
+        .unwrap()
+    }
+
+    fn bound(role: &str, mut value: Value) -> FactRecord {
+        value["role"] = json!(role);
+        fact("binding", &format!("visual::{role}"), value)
+    }
+
+    fn global(key: &str, rva: u64) -> FactRecord {
+        let address = json!({"kind": "module_rva", "module": "Game-Win64.exe", "rva": rva});
+        fact("binding", key, json!({ "address": address }))
+    }
+
+    fn from(kind: &str, key: &str, ty: &str) -> Value {
+        json!({"source": {"kind": kind, "key": key}, "ty": ty})
+    }
+
+    /// One recipe with every role that can be converted.
+    fn recipe() -> Vec<FactRecord> {
+        vec![
+            global("matrix", 0x1000),
+            bound("view_matrix", from("binding", "matrix", "f32[16]")),
+            global("list", 0x2000),
+            bound("entity_list", from("binding", "list", "ptr")),
+            bound("list_stride", json!({"stride": 24})),
+            global("player", 0x3000),
+            bound("local_player", from("binding", "player", "ptr")),
+            fact("field", "Mesh::visible", json!({"offset": 0x18})),
+            bound("visibility", from("field", "Mesh::visible", "bool")),
+            fact("field", "Mesh::bones", json!({"offset": 0x40})),
+            bound("skeleton_root", from("field", "Mesh::bones", "ptr")),
+            bound("bone_links", json!({"links": [[0, 1], [1, 2]]})),
+        ]
+    }
+
+    fn signature() -> FactRecord {
+        fact(
+            "signature",
+            "camera::update",
+            json!({"bytes": "488b05aabbccdd", "mask": "ffffff00000000",
+                   "module_hint": "game-win64.exe", "anchor_rva": 0x500}),
+        )
+    }
+
+    fn at<'a>(facts: &'a mut [FactRecord], key: &str) -> &'a mut FactRecord {
+        facts.iter_mut().find(|f| f.key == key).unwrap()
+    }
+
+    fn convert(facts: &[FactRecord], role: ArtifactRole) -> Result<Value, ConversionError> {
+        let artifact = visual_artifact(&context(&binary()), facts, role)?;
+        // What was made is what a reader accepts.
+        let text = serde_json::to_string(&artifact).unwrap();
+        assert_eq!(ArtifactEnvelope::from_json(&text).unwrap(), artifact);
+        Ok(serde_json::to_value(artifact.artifact_value).unwrap())
+    }
+
+    const CONVERTIBLE: [ArtifactRole; 5] = [
+        ArtifactRole::Camera,
+        ArtifactRole::EntityList,
+        ArtifactRole::LocalPlayer,
+        ArtifactRole::Visibility,
+        ArtifactRole::BoneLink,
+    ];
+
+    #[test]
+    fn every_convertible_role_has_its_exact_value() {
+        let values = [
+            json!({"offset": 0x1000, "rows": 4, "columns": 4}),
+            json!({"offset": 0x2000, "offsets": [0], "stride": 24}),
+            json!({"offset": 0x3000, "offsets": [0]}),
+            json!({"offset": 0x18}),
+            json!({"links": [[0, 1], [1, 2]]}),
+        ];
+        for (role, value) in CONVERTIBLE.into_iter().zip(values) {
+            assert_eq!(convert(&recipe(), role), Ok(value), "{role}");
+        }
+    }
+
+    #[test]
+    fn paths_keep_every_step() {
+        let mut facts = recipe();
+        at(&mut facts, "visual::view_matrix").value = from("finding", "found", "f32[16]");
+        at(&mut facts, "visual::view_matrix").value["role"] = json!("view_matrix");
+        let base = json!({"kind": "module_rva", "module": "Game-Win64.exe", "rva": 0x5000});
+        let path = json!({"pointer_path": {"base": base, "offsets": [0xb8, 8]}});
+        facts.push(fact("finding", "found", path));
+        assert_eq!(
+            convert(&facts, ArtifactRole::Camera),
+            Ok(json!({"offset": 0x5000, "offsets": [0xb8, 8], "rows": 4, "columns": 4}))
+        );
+        at(&mut facts, "visual::entity_list").value["ty"] = json!("inline");
+        assert_eq!(
+            convert(&facts, ArtifactRole::EntityList),
+            Ok(json!({"offset": 0x2000, "stride": 24}))
+        );
+        at(&mut facts, "visual::visibility").value["path"] = json!([0x30, 0x18]);
+        assert_eq!(
+            convert(&facts, ArtifactRole::Visibility),
+            Ok(json!({"offset": 0x30, "offsets": [0x18]}))
+        );
+        at(&mut facts, "found").value["pointer_path"]["offsets"] = json!([u64::MAX]);
+        assert_eq!(
+            convert(&facts, ArtifactRole::Camera),
+            Err(ConversionError::InvalidFact("view_matrix"))
+        );
+    }
+
+    #[test]
+    fn a_signature_keeps_its_wildcards() {
+        let binary = binary();
+        let artifact = signature_artifact(&context(&binary), &signature()).unwrap();
+        assert_eq!(artifact.artifact_key, "signature/camera::update");
+        assert_eq!(
+            serde_json::to_value(&artifact.artifact_value).unwrap(),
+            json!({"bytes": [0x48, 0x8b, 5, null, null, null, null]})
+        );
+    }
+
+    #[test]
+    fn the_envelope_has_only_what_the_caller_and_the_value_say() {
+        let binary = binary();
+        let context = ArtifactContext {
+            revision: 3,
+            readiness: Readiness::Validated,
+            ..context(&binary)
+        };
+        let artifact = visual_artifact(&context, &recipe(), ArtifactRole::Camera).unwrap();
+        assert_eq!(
+            serde_json::to_value(&artifact).unwrap(),
+            with(json!({
+                "arch": "x64", "artifact_value": {"offset": 0x1000, "rows": 4, "columns": 4},
+                "evidence_digest": DIGEST, "revision": 3, "supersedes": 2,
+            }))
+        );
+    }
+
+    #[test]
+    fn untrusted_facts_are_rejected() {
+        type Change = fn(&mut FactRecord);
+        let cases: [(Change, ConversionError); 6] = [
+            (|f| f.stale = true, ConversionError::Stale),
+            (|f| f.status = FactStatus::Refuted, ConversionError::Refuted),
+            (
+                |f| f.status = FactStatus::Observed,
+                ConversionError::Unconfirmed,
+            ),
+            (
+                |f| f.status = FactStatus::Inferred,
+                ConversionError::Unconfirmed,
+            ),
+            (|f| f.sources.clear(), ConversionError::NoSource),
+            (
+                |f| f.binary_id = "b".repeat(64),
+                ConversionError::BinaryMismatch,
+            ),
+        ];
+        // The role itself, the fact that locates it, and the other role it depends on.
+        let depends = [
+            (ArtifactRole::Camera, "visual::view_matrix"),
+            (ArtifactRole::Camera, "matrix"),
+            (ArtifactRole::EntityList, "visual::entity_list"),
+            (ArtifactRole::EntityList, "list"),
+            (ArtifactRole::EntityList, "visual::list_stride"),
+            (ArtifactRole::LocalPlayer, "visual::local_player"),
+            (ArtifactRole::LocalPlayer, "player"),
+            (ArtifactRole::Visibility, "visual::visibility"),
+            (ArtifactRole::Visibility, "Mesh::visible"),
+            (ArtifactRole::BoneLink, "visual::bone_links"),
+            (ArtifactRole::BoneLink, "visual::skeleton_root"),
+            (ArtifactRole::BoneLink, "Mesh::bones"),
+        ];
+        let binary = binary();
+        for (change, error) in cases {
+            for (role, key) in depends {
+                let mut facts = recipe();
+                change(at(&mut facts, key));
+                assert_eq!(convert(&facts, role), Err(error), "{role} {key}");
+            }
+            let mut signature = signature();
+            change(&mut signature);
+            let result = signature_artifact(&context(&binary), &signature);
+            assert_eq!(result, Err(error));
+        }
+    }
+
+    #[test]
+    fn private_provenance_is_left_out_and_changes_nothing() {
+        fn make_private(fact: &mut FactRecord) {
+            let source = &mut fact.sources[0];
+            source.command = Some("private-command C:\\private-path\\game.exe".into());
+            source.run_id = Some("private-run".into());
+            source.session_id = Some("private-session".into());
+            source.evidence = Some("private-evidence C:\\private-path\\dump.txt".into());
+        }
+        #[track_caller]
+        fn assert_same(private: ArtifactEnvelope, plain: ArtifactEnvelope) {
+            assert_eq!(private, plain);
+            assert_eq!(private.evidence_digest, DIGEST);
+            let text = serde_json::to_string(&private).unwrap();
+            assert!(!text.contains("private") && !text.contains("somebody"));
+        }
+        let binary = binary();
+        let context = context(&binary);
+        let mut facts = recipe();
+        facts.iter_mut().for_each(make_private);
+        for role in CONVERTIBLE {
+            assert_same(
+                visual_artifact(&context, &facts, role).unwrap(),
+                visual_artifact(&context, &recipe(), role).unwrap(),
+            );
+        }
+        let mut private = signature();
+        make_private(&mut private);
+        assert_same(
+            signature_artifact(&context, &private).unwrap(),
+            signature_artifact(&context, &signature()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn facts_of_another_module_are_rejected() {
+        for (role, key) in [
+            (ArtifactRole::Camera, "matrix"),
+            (ArtifactRole::EntityList, "list"),
+            (ArtifactRole::LocalPlayer, "player"),
+        ] {
+            let mut facts = recipe();
+            at(&mut facts, key).value["address"]["module"] = json!("other.dll");
+            assert_eq!(convert(&facts, role), Err(ConversionError::ModuleMismatch));
+        }
+        let mut signature = signature();
+        signature.value["module_hint"] = json!("other.dll");
+        assert_eq!(
+            signature_artifact(&context(&binary()), &signature),
+            Err(ConversionError::ModuleMismatch)
+        );
+    }
+
+    #[test]
+    fn malformed_role_values_are_rejected() {
+        use ArtifactRole as R;
+        for (role, key, value, name) in [
+            (
+                R::Camera,
+                "matrix",
+                json!({"address": "0x10"}),
+                "view_matrix",
+            ),
+            (R::Camera, "matrix", json!("run this"), "view_matrix"),
+            (R::LocalPlayer, "player", json!({}), "local_player"),
+            (
+                R::Visibility,
+                "Mesh::visible",
+                json!({"offset": "0x18"}),
+                "visibility",
+            ),
+            (
+                R::Visibility,
+                "Mesh::visible",
+                json!({"offset": -8}),
+                "visibility",
+            ),
+            (
+                R::EntityList,
+                "visual::list_stride",
+                json!({"role": "list_stride", "stride": 0}),
+                "list_stride",
+            ),
+            (
+                R::EntityList,
+                "visual::list_stride",
+                json!({"role": "list_stride", "stride": "24"}),
+                "list_stride",
+            ),
+            (
+                R::BoneLink,
+                "visual::bone_links",
+                json!({"role": "bone_links", "links": [[0, MAX_BONE + 1]]}),
+                "bone_links",
+            ),
+        ] {
+            let mut facts = recipe();
+            at(&mut facts, key).value = value;
+            assert_eq!(
+                convert(&facts, role),
+                Err(ConversionError::InvalidFact(name))
+            );
+        }
+        let mut facts = recipe();
+        facts.push(global("matrix", 0x9000));
+        assert_eq!(
+            convert(&facts, R::Camera),
+            Err(ConversionError::InvalidFact("view_matrix"))
+        );
+        assert_eq!(
+            convert(&[], R::Camera),
+            Err(ConversionError::MissingFact("view_matrix"))
+        );
+    }
+
+    #[test]
+    fn malformed_signatures_are_rejected() {
+        let binary = binary();
+        for (field, bad) in [
+            ("bytes", json!("488b")),
+            ("bytes", json!("not hexadecimal")),
+            ("bytes", json!([0x48])),
+            ("mask", json!("ffffff0000000f")),
+            ("mask", json!(null)),
+            ("anchor_rva", json!(0)),
+            ("anchor_rva", json!("0x500")),
+            ("module_hint", json!(null)),
+        ] {
+            let mut signature = signature();
+            signature.value[field] = bad;
+            assert_eq!(
+                signature_artifact(&context(&binary), &signature),
+                Err(ConversionError::InvalidFact("signature")),
+                "{field}"
+            );
+        }
+        let mut wild = signature();
+        wild.value["mask"] = json!("00".repeat(7));
+        assert_eq!(
+            signature_artifact(&context(&binary), &wild),
+            Err(RestMemoryError::InvalidValue("bytes").into())
+        );
+        for key in ["Camera", "c:/users/somebody/game.exe", "run this", ""] {
+            let mut signature = signature();
+            signature.key = key.into();
+            assert_eq!(
+                signature_artifact(&context(&binary), &signature),
+                Err(RestMemoryError::InvalidField("artifact_key").into()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_value_cannot_say_is_unsupported() {
+        #[track_caller]
+        fn assert_unsupported(facts: &[FactRecord], role: ArtifactRole) {
+            let result = convert(facts, role);
+            assert!(
+                matches!(result, Err(ConversionError::Unsupported { role: r, .. }) if r == role),
+                "{role}: {result:?}"
+            );
+        }
+        for role in [
+            ArtifactRole::RootTransform,
+            ArtifactRole::BoneTransform,
+            ArtifactRole::ActiveBufferSelector,
+            ArtifactRole::TransformComposition,
+            ArtifactRole::Signature,
+        ] {
+            assert_unsupported(&recipe(), role);
+        }
+        for (role, key, field, value) in [
+            (
+                ArtifactRole::Camera,
+                "visual::view_matrix",
+                "ty",
+                json!("f64[16]"),
+            ),
+            (
+                ArtifactRole::EntityList,
+                "visual::entity_list",
+                "sparse",
+                json!(true),
+            ),
+            (
+                ArtifactRole::Visibility,
+                "visual::visibility",
+                "ty",
+                json!("u32"),
+            ),
+        ] {
+            let mut facts = recipe();
+            at(&mut facts, key).value[field] = value;
+            assert_unsupported(&facts, role);
+        }
+        // The masked operand of a carried signature has the bytes of the old binary.
+        let mut facts = recipe();
+        let mut signature = signature();
+        signature.carried_from = Some("b".repeat(64));
+        facts.push(signature);
+        let mut camera = from("signature", "camera::update", "f32[16]");
+        camera["operand"] = json!(3);
+        camera["next"] = json!(7);
+        camera["role"] = json!("view_matrix");
+        at(&mut facts, "visual::view_matrix").value = camera;
+        assert_unsupported(&facts, ArtifactRole::Camera);
+    }
+
+    #[test]
+    fn incomplete_metadata_is_rejected() {
+        type Change = fn(&mut BinaryRow);
+        let cases: [(Change, &str); 5] = [
+            (|b| b.path.clear(), "module_name"),
+            (|b| b.size = 0, "byte_size"),
+            (|b| b.arch = None, "arch"),
+            (|b| b.engine = Some("Unity".into()), "engine"),
+            (|b| b.engine = Some("dotnet".into()), "engine"),
+        ];
+        for (change, field) in cases {
+            let mut binary = binary();
+            change(&mut binary);
+            // A visibility has no module of its own that would be compared first.
+            let result = visual_artifact(&context(&binary), &recipe(), ArtifactRole::Visibility);
+            assert_eq!(result, Err(RestMemoryError::InvalidField(field).into()));
+        }
+        let binary = binary();
+        let bad = ArtifactContext {
+            revision: 0,
+            ..context(&binary)
+        };
+        assert_eq!(
+            visual_artifact(&bad, &recipe(), ArtifactRole::Camera),
+            Err(RestMemoryError::InvalidRevision.into())
+        );
+        let bad = ArtifactContext {
+            evidence_digest: "raw text",
+            ..context(&binary)
+        };
+        assert_eq!(
+            visual_artifact(&bad, &recipe(), ArtifactRole::Camera),
+            Err(RestMemoryError::InvalidField("evidence_digest").into())
+        );
     }
 }
