@@ -25,7 +25,7 @@ export function isDrivePath(path: string): boolean {
 
 export function newRunView(app: App): HTMLElement {
   const d = loadDraft();
-  const save = () => localStorage.setItem("draft2", JSON.stringify({ ...d, picked: [], workdir: undefined, goalImages: undefined }));
+  const save = () => localStorage.setItem("draft2", JSON.stringify({ ...d, picked: [], workdir: undefined, goalImages: undefined, multiModel: undefined }));
   let providers: Provider[] = [];
   let defaults: Defaults | null = null;
   let starting = false;
@@ -51,19 +51,20 @@ export function newRunView(app: App): HTMLElement {
   const executorPick = modelPicker({
     value: d.executor,
     emptyLabel: () => defaults?.executor
-      ? `Use my default executor (${describe(defaults.executor, providers).name})`
-      : "None, one model does all the work",
+      ? `Use my saved executor (${describe(defaults.executor, providers).name})`
+      : "Choose an executor",
     providers: () => providers,
     suggestions: () => suggestions,
     extra: () => [defaults?.executor, d.executor],
-    onChange: (spec) => { d.executor = spec; save(); showExecutorHint(); },
+    onChange: (spec) => { d.executor = spec; save(); showExecutor(); },
   });
-  function showExecutorHint() {
-    const spec = d.moreOpen && d.oneModel ? "" : (d.moreOpen && d.executor) || defaults?.executor || "";
-    executorHint.textContent = spec
-      ? keyProblem(spec, providers) || "The model above plans and checks; this one does the hands-on work."
-      : "";
+  const executorBox = h("div", executorPick.el, executorHint);
+  function showExecutor() {
+    executorBox.hidden = !d.multiModel;
+    const spec = d.executor || defaults?.executor || "";
+    executorHint.textContent = (spec && keyProblem(spec, providers)) || "The model above plans and checks; this one does the hands-on work.";
   }
+  showExecutor();
 
   function describeDefaults() {
     clear(summary, defaults?.model ? null : h("span.err", "Choose a model in Settings or Options."));
@@ -77,13 +78,13 @@ export function newRunView(app: App): HTMLElement {
     modelPick.update();
     executorPick.update();
     showModelHint();
-    showExecutorHint();
+    showExecutor();
     describeDefaults();
     renderModeHint();
     renderGameOptions();
     renderPaired();
     if ([d.model, d.executor, def.model, def.executor].some((spec) => spec && providerOf(spec) === CLAUDE)) {
-      api.claudeStatus().then(() => { modelPick.update(); executorPick.update(); showModelHint(); showExecutorHint(); }).catch(() => {});
+      api.claudeStatus().then(() => { modelPick.update(); executorPick.update(); showModelHint(); showExecutor(); }).catch(() => {});
     }
   }).catch((e) => clear(summary, h("span.err", errorText(e))));
 
@@ -100,7 +101,8 @@ export function newRunView(app: App): HTMLElement {
       || (request.remote_game_dir && !isDrivePath(request.remote_game_dir)
         ? "Game folder on paired PC needs a full path on that PC, such as C:\\Games\\Demo." : "")
       || keyProblem(request.model || defaults?.model || "", providers)
-      || (request.no_executor ? "" : keyProblem(request.executor || defaults?.executor || "", providers));
+      || (d.moreOpen && d.multiModel && !request.executor ? "Choose an executor for Multi-model, or turn it off." : "")
+      || keyProblem(request.executor || "", providers);
     if (problem) { clear(errorBox, h("div.notice.err", problem)); return; }
     starting = true;
     startBtn.setAttribute("disabled", "");
@@ -432,13 +434,14 @@ export function newRunView(app: App): HTMLElement {
 
   const more = h("details.more", {
       open: d.moreOpen,
-      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); showExecutorHint(); renderPaired(); },
+      ontoggle: (e: Event) => { d.moreOpen = (e.target as HTMLDetailsElement).open; save(); showModelHint(); renderPaired(); },
     },
     h("summary", "Options"),
     h("div.stack.more-body", { style: "gap:calc(20px * var(--space))" },
       h("div.field", h("div.label", "Model"), modelPick.el, modelHint),
-      h("div.field", h("div.label", "Executor"), executorPick.el, executorHint,
-        sw("One model does all the work this time", () => d.oneModel, (v) => { d.oneModel = v; showExecutorHint(); })),
+      h("div.field", h("div.label", "Multi-model"),
+        sw("Hand the work to a second model this time", () => d.multiModel, (v) => { d.multiModel = v; showExecutor(); }),
+        executorBox),
       h("div.field", h("div.label", "Mouse and keyboard"), controlSeg, controlNote),
       h("div.field", h("div.label", "Monitor"), monitorPicker(true, () => d.monitor, (v) => { d.monitor = v; save(); }).element),
       h("div.field", h("div.label", "Extra checks for this run"), checksBox,

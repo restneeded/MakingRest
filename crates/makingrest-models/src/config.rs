@@ -151,16 +151,17 @@ pub struct ReSection {
     pub log_dirs: Vec<std::path::PathBuf>,
 }
 
-/// Models for a run split between a planner and an executor. With an executor set, the
+/// Models for a run split between a planner and an executor. Given an executor, the
 /// run's model plans: it looks around, writes a plan, and hands each piece of work to the
 /// executor, which runs it as a run of its own and reports back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RolesSection {
-    /// The planner, as a spec. Used when `--model` is not given, before `default_model`.
+    /// The planner, as a spec. Used when a run has an executor and `--model` is not given,
+    /// before `default_model`.
     pub planner: Option<String>,
-    /// The executor, as a spec. Setting it turns planning on for every run, unless the
-    /// run is started with `--no-executor`.
+    /// The executor the app offers for a Multi-model run, as a spec. It does not turn
+    /// planning on: a run is split only when started with `--executor`.
     pub executor: Option<String>,
     /// Effort for the run's model, the planner when the run hands work off. It wins over
     /// the effort in the provider and model entries.

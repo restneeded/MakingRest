@@ -18,12 +18,12 @@ const paths = { remoteTarget: " C:\\Games\\Demo\\demo.exe ", remoteGameDir: " C:
 
 /** Every option set, as an open Options panel leaves them. */
 const options: Partial<Draft> = {
-  model: "fake", executor: "venice:qwen-4-max", control: "on", picked: ["tool.exe"], extraChecks: [" npm test ", " "],
+  model: "fake", multiModel: true, executor: "venice:qwen-4-max", control: "on", picked: ["tool.exe"], extraChecks: [" npm test ", " "],
   skipDefaultChecks: true, maxSteps: "40", maxTime: " 30m ", monitor: "2",
 };
 /** What a run sends when no option is changed. */
 const unchanged = {
-  model: undefined, executor: undefined, no_executor: false, verify: [], visual: [], windows: [], processes: [],
+  model: undefined, executor: undefined, no_executor: true, verify: [], visual: [], windows: [], processes: [],
   full_screen: false, allow_control: false, no_allow_control: false, no_default_checks: false,
   max_steps: undefined, max_time: undefined, git_checkpoints: false, monitor: undefined, overlay_provider: "nvidia", runtime_driver: undefined,
 };
@@ -113,7 +113,7 @@ test("closed Options sends none of its options, and keeps the rest of the draft"
     ...unpaired, goal: "Build it", goal_file: undefined, workdir: "C:\\Work", game_dir: "D:\\Game",
     mode: "internal", overlay_provider: undefined, runtime_driver: undefined, menu_template: undefined, game_id: "none", goal_images: ["a.png"],
   };
-  assert.deepEqual(startRequest(draft({ ...kept, ...options, oneModel: true }), def), { ...unchanged, ...base });
+  assert.deepEqual(startRequest(draft({ ...kept, ...options }), { ...def, executor: "saved:executor" }), { ...unchanged, ...base });
   assert.deepEqual(startRequest(draft({ ...kept, ...options, moreOpen: true }), def), {
     ...base, model: "fake", executor: "venice:qwen-4-max", no_executor: false, verify: ["npm test"], visual: [],
     windows: [], processes: ["game.exe", "tool.exe"], full_screen: false, allow_control: true, no_allow_control: false,
@@ -143,12 +143,12 @@ test("extra checks and approved apps are sent with the defaults they add to", ()
   assert.deepEqual([off.processes, off.windows, off.full_screen, off.no_allow_control], [[], [], false, true]);
 });
 
-test("a saved draft comes back as it was, but for its work folder", () => {
+test("a saved draft comes back as it was, but for its work folder and Multi-model", () => {
   const saved = draft({
     ...options, ...paths, goal: "Build it", workdir: "C:\\Work", gameDir: "D:\\Game", mode: "dma", menuTemplate: "", gameId: "none",
-    localDesktop: true, oneModel: true, goalFile: "C:\\goal.json", useFile: true, moreOpen: true,
+    localDesktop: true, goalFile: "C:\\goal.json", useFile: true, moreOpen: true,
   });
-  assert.deepEqual(parseDraft(JSON.stringify(saved)), { ...saved, workdir: "" });
+  assert.deepEqual(parseDraft(JSON.stringify(saved)), { ...saved, workdir: "", multiModel: false });
   assert.deepEqual(parseDraft('{"workdir":"C:\\\\Work"}'), blankDraft());
 });
 
@@ -170,7 +170,27 @@ test("fields an older draft lacks, or holds as another type, get their defaults"
   assert.deepEqual(parseDraft(JSON.stringify(wrong)), blankDraft());
 });
 
-test("one model alone sends no executor", () => {
-  const request = startRequest(draft({ moreOpen: true, executor: "fake", oneModel: true }), defaults());
-  assert.deepEqual([request.executor, request.no_executor], [undefined, true]);
+test("a run has one model unless Multi-model is on, whatever executor is saved", () => {
+  const def = defaults({ executor: "saved:executor" });
+  const sent = (over: Partial<Draft>, from: Defaults | null = def) => {
+    const request = startRequest(draft(over), from);
+    return [request.executor, request.no_executor];
+  };
+  assert.deepEqual(sent({}), [undefined, true]);
+  assert.deepEqual(sent({ moreOpen: true }), [undefined, true]);
+  assert.deepEqual(sent({ moreOpen: true, executor: "fake" }), [undefined, true]);
+  assert.deepEqual(sent({ moreOpen: true, multiModel: true }), ["saved:executor", false]);
+  assert.deepEqual(sent({ moreOpen: true, multiModel: true, executor: "fake" }), ["fake", false]);
+  // Closed Options, or no executor to use, leaves one model.
+  assert.deepEqual(sent({ multiModel: true, executor: "fake" }), [undefined, true]);
+  assert.deepEqual(sent({ moreOpen: true, multiModel: true }, null), [undefined, true]);
+});
+
+test("a saved draft never turns Multi-model on again", () => {
+  for (const old of [{ oneModel: false }, { oneModel: true }, { multiModel: true }]) {
+    const parsed = parseDraft(JSON.stringify({ ...old, executor: "fake", moreOpen: true }));
+    assert.deepEqual(parsed, draft({ executor: "fake", moreOpen: true }), JSON.stringify(old));
+    const request = startRequest(parsed, defaults({ executor: "saved:executor" }));
+    assert.deepEqual([request.executor, request.no_executor], [undefined, true]);
+  }
 });

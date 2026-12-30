@@ -568,6 +568,75 @@ fn a_stopped_run_resumes_with_the_executor_it_was_changed_to() {
     assert!(!unknown.status.success());
 }
 
+/// Runs and then resumes with `[roles]` naming a planner and an executor, and returns the
+/// executor stored after each. The saved planner cannot be loaded, so using it would fail.
+fn stored_executors(explicit: bool) -> [Value; 2] {
+    let [work, scripts, state] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let script = |name: &str, replies: Value| {
+        let path = scripts.path().join(name);
+        fs::write(&path, replies.to_string()).unwrap();
+        format!("fake:{}", path.display())
+    };
+    let model = script(
+        "model.json",
+        json!([
+            call("finish", json!({"summary": "started"})),
+            {"text": "nothing to add"},
+            call("finish", json!({"summary": "resumed"})),
+        ]),
+    );
+    let given = script("given.json", json!([]));
+    let config = scripts.path().join("config.toml");
+    let missing = scripts.path().join("missing.json");
+    fs::write(
+        &config,
+        format!(
+            "default_model = '{model}'\n[roles]\nplanner = 'fake:{0}'\nexecutor = 'fake:{0}'\n",
+            missing.display()
+        ),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let mut args = vec![
+        "run",
+        "--goal",
+        "look around",
+        "--config",
+        config,
+        "--workdir",
+        work.path().to_str().unwrap(),
+    ];
+    if explicit {
+        args.extend(["--model", &model, "--executor", &given]);
+    }
+    let out = makingrest(&args, state.path());
+    // It has no checks, so the person has the last word.
+    assert_eq!(out.status.code(), Some(8), "{}", shown(&out));
+    let run = only_run_id(state.path());
+    let stored = || {
+        let tasks = makingrest_goal::TaskStore::open(&state.path().join("goals.db")).unwrap();
+        tasks.run(&run).unwrap().unwrap().settings["executor_spec"].clone()
+    };
+    let first = stored();
+    let out = makingrest(&["resume", "--run", &run, "--config", config], state.path());
+    assert_eq!(out.status.code(), Some(8), "{}", shown(&out));
+    let expected = if explicit { json!(given) } else { Value::Null };
+    assert_eq!(first, expected);
+    [first, stored()]
+}
+
+#[test]
+fn an_old_saved_executor_does_not_split_a_new_run_or_its_resume() {
+    assert_eq!(stored_executors(false), [Value::Null, Value::Null]);
+}
+
+#[test]
+fn a_run_given_an_executor_keeps_it_on_resume_whatever_the_config_names() {
+    let [started, resumed] = stored_executors(true);
+    assert!(started.is_string());
+    assert_eq!(started, resumed);
+}
+
 /// The planner's run id, beside the runs of executors in processes of their own.
 fn planner_run_id(state: &Path) -> String {
     fs::read_dir(state.join("runs"))

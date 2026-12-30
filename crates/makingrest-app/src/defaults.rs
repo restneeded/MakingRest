@@ -19,8 +19,8 @@ const BUDGET_LEVELS: [(&str, f64); 3] = [("low", 0.5), ("normal", 1.0), ("high",
 #[serde(default)]
 pub struct Defaults {
     pub model: Option<String>,
-    /// A cheaper model the run's model hands the work to, from `[roles] executor`. Set,
-    /// the default model plans and this one does the hands-on work.
+    /// The executor a Multi-model run starts with, from `[roles] executor`. Only a saved
+    /// choice: a run uses one model unless it asks for Multi-model.
     pub executor: Option<String>,
     /// How hard the run's model thinks, from `[roles] planner_effort`: low, medium, high,
     /// xhigh, or max. None leaves it to the model and provider entries.
@@ -616,6 +616,40 @@ path = \"mem.db\"",
             ..Default::default()
         };
         assert!(apply("", &bad).unwrap_err().contains("extreme"));
+    }
+
+    #[test]
+    fn a_saved_executor_is_kept_when_other_settings_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw =
+            "[roles]\nexecutor = \"venice:venice-uncensored-1-2\"\nplanner_effort = \"high\"\n";
+        fs::write(config_path(dir.path()).0, raw).unwrap();
+        let old = read(dir.path()).unwrap();
+        assert_eq!(
+            old.executor.as_deref(),
+            Some("venice:venice-uncensored-1-2")
+        );
+        let saved = save(
+            dir.path(),
+            &Defaults {
+                max_steps: Some(20),
+                ..old.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.executor, old.executor);
+        assert_eq!(saved.effort.as_deref(), Some("high"));
+        // The effort is for the run's model, so it stays when the executor goes.
+        let alone = save(
+            dir.path(),
+            &Defaults {
+                executor: None,
+                ..saved
+            },
+        )
+        .unwrap();
+        assert_eq!(alone.executor, None);
+        assert_eq!(alone.effort.as_deref(), Some("high"));
     }
 
     #[test]

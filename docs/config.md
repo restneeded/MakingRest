@@ -32,7 +32,7 @@ keep_runs = 0                      # newest run folders to keep; 0 keeps all
 
 [roles]
 # planner = "venice:qwen-4-max"
-# executor = "venice:venice-uncensored-1-2"   # turns on planning for every run
+# executor = "venice:venice-uncensored-1-2"   # offered when Multi-model is on in the app
 executor_max_steps = 60            # 60 is also the least
 
 [compaction]
@@ -141,7 +141,7 @@ The first one that is set wins.
 | Setting | Order |
 | --- | --- |
 | Model | `--model`, `[roles] planner` when there is an executor, `default_model` |
-| Executor | `--no-executor`, `--executor`, `[roles] executor` |
+| Executor | `--executor`, or Multi-model in the app. Otherwise one model does all the work, even with `[roles] executor` set |
 | Effort | `[roles] planner_effort` or `executor_effort`, the model, the provider |
 | Base URL | `--base-url`, `<PROVIDER>_BASE_URL` (Azure: `AZURE_OPENAI_ENDPOINT`), `base_url`, built in |
 | Key variable | `--api-key-env`, `api_key_env`, built in |

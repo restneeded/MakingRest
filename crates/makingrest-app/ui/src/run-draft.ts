@@ -8,8 +8,9 @@ export interface Draft {
   goal: string; workdir: string; gameDir: string;
   // Options, all optional.
   model: string; control: Control; picked: string[]; extraChecks: string[];
-  // An executor for this run, empty for the default, and a switch for one model only.
-  executor: string; oneModel: boolean;
+  // Multi-model splits this run between a planner and an executor. Not remembered between
+  // visits, so every run starts with one model. The executor is, empty for the saved one.
+  multiModel: boolean; executor: string;
   skipDefaultChecks: boolean; maxSteps: string; maxTime: string; goalFile: string; useFile: boolean;
   // Empty means the default monitor.
   monitor: string;
@@ -32,7 +33,7 @@ export interface Draft {
 export function blankDraft(): Draft {
   return {
     goalImages: [],
-    goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", executor: "", oneModel: false,
+    goal: "", workdir: "", gameDir: "", model: "", control: "default", picked: [], monitor: "", multiModel: false, executor: "",
     mode: "external", menuTemplate: "default", gameId: "", overlayProvider: "nvidia", runtimeDriver: "",
     remoteTarget: "", remoteGameDir: "", localDesktop: false,
     extraChecks: [], skipDefaultChecks: false, maxSteps: "", maxTime: "", goalFile: "", useFile: false, moreOpen: false,
@@ -41,10 +42,11 @@ export function blankDraft(): Draft {
 
 /** The draft a saved text stands for, or a blank one when there is none or it is corrupted. */
 export function parseDraft(raw: string | null): Draft {
-  // The work folder is never remembered: it starts empty and means the Desktop.
+  // The work folder is never remembered: it starts empty and means the Desktop. Neither is
+  // Multi-model, nor the switch older drafts had for one model only.
   let saved: Partial<Draft> = {};
   try {
-    const { workdir: _old, ...rest } = JSON.parse(raw || "{}");
+    const { workdir: _old, multiModel: _multi, oneModel: _one, ...rest } = JSON.parse(raw || "{}");
     saved = rest;
   } catch { /* Start with a clean draft after corrupted local storage. */ }
   const draft: Draft = { ...blankDraft(), ...saved };
@@ -77,6 +79,8 @@ export function startRequest(d: Draft, defaults: Defaults | null): StartRequest 
   const picked = o.control === "off" ? [] : o.picked;
   // The paired PC's game goes only with the run that shows its fields, and never hidden.
   const paired = pairedScreen(d, defaults);
+  // A saved executor is used only by a run that asks for Multi-model.
+  const executor = (o.multiModel && (o.executor || def.executor)) || undefined;
   const onPaired = paired && !d.localDesktop;
   const remoteTarget = onPaired ? d.remoteTarget.trim() : "";
   const remoteGameDir = onPaired ? d.remoteGameDir.trim() : "";
@@ -101,8 +105,8 @@ export function startRequest(d: Draft, defaults: Defaults | null): StartRequest 
     git_checkpoints: false,
     monitor: o.monitor || undefined,
     goal_images: d.goalImages,
-    executor: o.oneModel ? undefined : o.executor || undefined,
-    no_executor: o.oneModel,
+    executor,
+    no_executor: !executor,
     mode: d.mode || "external",
     overlay_provider: d.mode === "external" && d.overlayProvider ? d.overlayProvider : undefined,
     runtime_driver: d.mode === "external" && d.runtimeDriver ? d.runtimeDriver : undefined,

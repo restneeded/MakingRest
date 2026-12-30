@@ -48,6 +48,8 @@ async function open(view: View, storage: Record<string, string> = {}, executor =
     } else {
       await until(() => document.querySelectorAll(".picker").length === 2);
       for (const more of document.querySelectorAll("details")) more.open = true;
+      // The executor's list shows only with Multi-model on.
+      if (view === "New run") click("label.switch", "Hand the work to a second model this time");
     }
   }, view, executor);
 }

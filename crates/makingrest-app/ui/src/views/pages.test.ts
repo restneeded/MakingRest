@@ -391,6 +391,34 @@ test("first-run setup leads to the model keys and is not shown again", () => {
   assert.equal(body.all("onboard-overlay").length, 0);
 });
 
+test("New run uses one model until Multi-model is turned on for it", async () => {
+  const defaults = await preview("get_defaults");
+  const kept = local.values.draft2;
+  local.values.draft2 = JSON.stringify({ goal: "Build it", mode: "internal", moreOpen: true, oneModel: false, executor: "" });
+  const start = async (executor: string | null, on: boolean) => {
+    answers = { get_defaults: () => ({ ...defaults, model: "fake", executor }), start_run: () => "r1" };
+    const v = await open(newRunView);
+    const field = v.page.all("field").find((f) => f.children[0].textContent === "Multi-model")!;
+    const box = field.querySelector("input")! as any;
+    assert.ok(!box.checked, "it starts off");
+    assert.ok(field.children.at(-1)!.hidden);
+    if (on) {
+      box.checked = true;
+      box.fire("change");
+      assert.ok(!field.children.at(-1)!.hidden);
+    }
+    await v.press("Start");
+    return { v, sent: asked("start_run").map(({ request }) => [request.executor, request.no_executor]) };
+  };
+  assert.deepEqual((await start("openrouter:saved", false)).sent, [[undefined, true]]);
+  assert.deepEqual((await start("openrouter:saved", true)).sent, [["openrouter:saved", false]]);
+  assert.deepEqual((await start("openrouter:saved", false)).sent, [[undefined, true]], "the next run is not split");
+  const none = await start(null, true);
+  assert.deepEqual(none.sent, []);
+  assert.match(none.v.text("err"), /Choose an executor/);
+  if (kept === undefined) delete local.values.draft2; else local.values.draft2 = kept;
+});
+
 // ----- settings -----
 
 async function settingsTab(tab: string) {
@@ -573,37 +601,24 @@ test("editing a driver keeps its id and adapter, and removing it closes its form
     assert.equal(v.rows().length, 1);
   }
 });
-test("diagnostic logs are exported to the file chosen in the Save dialog", async () => {
-  const path = "D:\\Reports\\logs.zip";
-  const saved = later<{ path: string; runs: number; events: number }>();
-  answers = { "plugin:dialog|save": () => path, export_diagnostics: () => saved.promise };
+
+test("the System page has no diagnostic logs export", async () => {
+  answers = {};
   const v = await settingsTab("system");
-  const card = () => v.page.all("diagnostics-card")[0];
-  assert.deepEqual(asked("plugin:dialog|save"), [], "nothing is asked before the click");
-  await v.press("Export diagnostic logs");
-  const [{ options }] = asked("plugin:dialog|save");
-  assert.match(options.defaultPath, /^makingrest-diagnostics-\d{4}-\d\d-\d\d\.zip$/);
-  assert.deepEqual(options.filters, [{ name: "ZIP archive", extensions: ["zip"] }]);
-  assert.deepEqual(asked("export_diagnostics"), [{ path }]);
-  const button = card().querySelectorAll("button")[0] as any;
-  assert.ok(button.disabled, "a second export waits for the first");
-  await saved.give({ path, runs: 3, events: 120 });
-  assert.ok(!button.disabled);
-  assert.ok(card().textContent.includes(`Saved 120 events from 3 runs to ${path}`));
+  assert.ok(v.page.all("ready-card").length > 0);
+  assert.doesNotMatch(v.page.textContent, /diagnostic/i);
 });
 
-test("closing the Save dialog exports nothing, and a failed export says why", async () => {
-  answers = { "plugin:dialog|save": () => null, export_diagnostics: fail("the disk is full") };
-  const v = await settingsTab("system");
-  const card = () => v.page.all("diagnostics-card")[0];
-  await v.press("Export diagnostic logs");
-  assert.deepEqual(asked("export_diagnostics"), []);
-  assert.equal(card().all("err").length, 0);
-
-  answers["plugin:dialog|save"] = () => "D:\\logs.zip";
-  await v.press("Export diagnostic logs");
-  assert.equal(card().all("err")[0].textContent, "the disk is full");
-  assert.ok(!(card().querySelectorAll("button")[0] as any).disabled);
+test("the executor is under a closed Multi-model part of Model, and effort is not", async () => {
+  answers = {};
+  const v = await settingsTab("model");
+  const titles = (el: FakeElement) => el.all("set-title").map((t) => t.textContent);
+  const multi = fold(v.page, "Multi-model");
+  assert.ok(!(multi as any).open);
+  assert.deepEqual(titles(multi), ["Executor", "Executor effort"]);
+  const model = v.page.querySelectorAll("section").filter((s) => !s.hidden).at(-1)!;
+  assert.deepEqual(titles(model), ["Default model", "Effort", "Executor", "Executor effort"]);
+  assert.equal((await settingsTab("behavior")).page.all("settings-fold").some((f) => f.children[0].textContent === "Multi-model"), false);
 });
 
 // ----- DMA helper -----

@@ -1,4 +1,3 @@
-import { save } from "@tauri-apps/plugin-dialog";
 import { api, Defaults, Provider, Settings } from "../api";
 import { h, clear, toast, errorText, applyDisplay } from "../dom";
 import { CLAUDE, LOCAL } from "../models";
@@ -11,8 +10,8 @@ import { runtimeDriversTab } from "./runtime-drivers";
 import type { App } from "../main";
 
 // Model and Behavior hold what every run starts with, in plain words. Keys holds the model
-// keys. Drivers holds personal External runtime names. System has the app's update, readiness, the
-// DMA helper, and the diagnostics export.
+// keys. Drivers holds personal External runtime names. System has the app's update, readiness, and
+// the DMA helper.
 // Advanced keeps the raw config file and the paths.
 
 type Tab = "model" | "behavior" | "keys" | "drivers" | "system" | "advanced";
@@ -134,7 +133,7 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
   }).el;
   const executor = modelPicker({
     value: d.executor || "",
-    emptyLabel: () => "None, one model does all the work",
+    emptyLabel: () => "None, choose one for each run",
     providers: () => providers,
     suggestions: () => suggestions,
     onChange: (spec) => { d.executor = spec || null; },
@@ -243,9 +242,11 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
     h("section",
       h("div.section-title", h("span.num", "I"), h("h2", "Model")),
       row("Default model", "The model a run uses unless you pick another one for that run. Models that still need a key say so.", model),
-      row("Effort", "How hard the model above thinks on each step. With an executor set, this is the planner's effort. Higher effort is slower and costs more. Models without an effort setting ignore it, and OpenAI style providers stop at high.", effort),
-      row("Executor", "A cheaper model to hand the hands-on work to. With one set, the model above plans: it looks around, writes a plan, and delegates each piece to this one, then checks the result.", executor),
-      row("Executor effort", "How hard the executor thinks on each step. Used only when an executor is set.", executorEffort)),
+      row("Effort", "How hard the model above thinks on each step. In a Multi-model run, this is the planner's effort. Higher effort is slower and costs more. Models without an effort setting ignore it, and OpenAI style providers stop at high.", effort),
+      h("details.settings-fold", h("summary", "Multi-model"),
+        h("div.hint", "Runs use one model. These apply only to a run started with Multi-model on, under Options in New run."),
+        row("Executor", "A cheaper model to hand the hands-on work to. The model above plans: it looks around, writes a plan, and delegates each piece to this one, then checks the result.", executor),
+        row("Executor effort", "How hard the executor thinks on each step.", executorEffort))),
     h("section",
       h("div.section-title", h("span.num", "II"), h("h2", "Your computer")),
       row("Let it use the mouse and keyboard", "Off means it can look at the screen but never clicks or types. On, it acts only inside the apps below. Ctrl+Alt+Backspace stops it at any time.",
@@ -316,33 +317,7 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
 function systemTab(app: App): HTMLElement {
   const readyCard = readinessCard();
   const dmaCard = dmaHelperCard(() => readyCard.refresh());
-  return h("div.stack", updateCard(app.overview.version), readyCard.el, dmaCard, diagnosticsCard());
-}
-
-function diagnosticsCard(): HTMLElement {
-  const result = h("div.hint");
-  const button = h("button.btn.btn-line", { type: "button", onclick: async () => {
-    button.disabled = true;
-    clear(result);
-    try {
-      const day = new Date().toISOString().slice(0, 10);
-      const path = await save({
-        title: "Export diagnostic logs",
-        defaultPath: `makingrest-diagnostics-${day}.zip`,
-        filters: [{ name: "ZIP archive", extensions: ["zip"] }],
-      });
-      if (!path) return;
-      const out = await api.exportDiagnostics(path);
-      clear(result, `Saved ${out.events} events from ${out.runs} runs to ${out.path}`);
-      toast("Saved the diagnostic logs");
-    } catch (e) {
-      clear(result, h("span.err", errorText(e)));
-    } finally { button.disabled = false; }
-  } }, "Export diagnostic logs") as HTMLButtonElement;
-  return h("div.ready-card.diagnostics-card",
-    h("div.ready-title", h("h3", "Diagnostic logs"),
-      h("div.hint", "Saves a ZIP on this computer with times, outcomes, tool names, and short errors from recent runs. Goals, messages, code, screenshots, memory, and settings are left out, and paths, names, addresses, and keys are removed from errors. Nothing is sent. Look through it before you share it.")),
-    h("div.ready-actions", button), result);
+  return h("div.stack", updateCard(app.overview.version), readyCard.el, dmaCard);
 }
 
 function sourceText(p: Provider, store: string): { text: string; cls: string } {

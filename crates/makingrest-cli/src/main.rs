@@ -280,10 +280,10 @@ struct RunArgs {
     model: Option<String>,
     /// A cheaper model to hand the hands-on work to, as `<provider>:<model>`. The run's
     /// model then plans: it looks around, writes a plan, and delegates each piece to this
-    /// one. Defaults to [roles] executor in the config file.
+    /// one. Without it one model does all the work, even if [roles] executor is set.
     #[arg(long, conflicts_with = "no_executor")]
     executor: Option<String>,
-    /// Let one model do all the work, even if [roles] executor is set.
+    /// Let one model do all the work. This is the default.
     #[arg(long)]
     no_executor: bool,
     /// Base URL for the provider, overriding the config file and the built in default.
@@ -1714,18 +1714,19 @@ fn spent_budget_refusal(
     ))
 }
 
+/// The executor of a new run: only the one it is given. `[roles] executor` is a saved choice
+/// the app offers, and never splits a run by itself. A resume uses the run's stored one.
+fn new_run_executor(args: &RunArgs) -> Option<String> {
+    args.executor
+        .clone()
+        .filter(|spec| !args.no_executor && !spec.trim().is_empty())
+}
+
 fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let state_dir = state_dir_or_default(args.state_dir.clone())?;
     let (config, config_file) = load_config(args.config.clone(), &state_dir)?;
     apply_run_defaults(&mut args, &config.run)?;
-    let executor_spec = if args.no_executor {
-        None
-    } else {
-        args.executor
-            .clone()
-            .or_else(|| config.roles.executor.clone())
-            .filter(|s| !s.trim().is_empty())
-    };
+    let executor_spec = new_run_executor(&args);
     let planning = executor_spec.is_some();
     let spec = args
         .model
@@ -3692,6 +3693,22 @@ mod tests {
         assert!(correct_config(&dir.path().join("missing.toml")).is_none());
         let (config, _) = load_config(Some(path), dir.path()).unwrap();
         assert_eq!(config.roles.executor_max_steps, Some(60));
+    }
+
+    #[test]
+    fn a_new_run_has_an_executor_only_when_it_is_given_one() {
+        let executor = |more: &[&str]| {
+            let words = ["makingrest", "run", "--goal", "x"];
+            let cli = Cli::try_parse_from(words.iter().chain(more)).unwrap();
+            let Command::Run(args) = cli.command else {
+                panic!("not a run")
+            };
+            new_run_executor(&args)
+        };
+        assert_eq!(executor(&[]), None);
+        assert_eq!(executor(&["--no-executor"]), None);
+        assert_eq!(executor(&["--executor", " "]), None);
+        assert_eq!(executor(&["--executor", "x:y"]).as_deref(), Some("x:y"));
     }
 
     #[test]

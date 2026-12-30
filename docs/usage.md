@@ -24,8 +24,6 @@
 
 **App update**, under System, checks the latest release when you press Check for updates. It downloads the installer, compares it with the release's checksum, and installs it when you press Install and restart. MakingRest then closes, the installer works without showing a window, and MakingRest opens again by itself and says how it went. If the update did not finish, the card says why and names the log, `install.log` or `last-install.log` in `%LOCALAPPDATA%\MakingRest\cache\updates`. The DMA helper on the game PC is updated with its own installer.
 
-**Export diagnostic logs**, under System, saves a ZIP of recent run times, outcomes, and cleaned errors on this computer. Nothing is sent. Look through it before you share it.
-
 ## Command line
 
 ```
@@ -58,7 +56,7 @@ Models and keys: [providers.md](providers.md). Settings, environment variables, 
 
 ## A planner and an executor
 
-Add `--executor <provider>:<model>` to let a cheaper model do the work while `--model` plans.
+A run uses one model. Add `--executor <provider>:<model>` to let a cheaper model do the work while `--model` plans. In the app, turn on **Multi-model** under Options in New run. It applies to that run only. An executor saved in Settings or `config.toml` is only the suggested choice, and a resumed run keeps the models it was started with.
 
 ## Tools
 
