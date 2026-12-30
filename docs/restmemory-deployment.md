@@ -1,0 +1,173 @@
+# Deploying the RestMemory server
+
+The deployment has three containers: PostgreSQL 17, `makingrest-restmemory-server` and an nginx
+HTTPS proxy. There is no AI or embedding service. What the server stores and promises is in
+[restmemory-contract.md](restmemory-contract.md).
+
+```text
+internet  --> public address:443 --> proxy --> server:8080 --> db
+Tailscale --> 100.x.y.z:8481 ----------------> server:8081
+```
+
+- The proxy only passes on `/v1/` and `/healthz`. `/v1/admin` and all other paths return 404.
+- The admin listener has its own network, which the proxy is not in. Its port is published on the
+  Tailscale address only.
+- PostgreSQL has no published port and is in a network without internet access.
+- The proxy has no access log, and it removes the headers that identify a client. It keeps
+  addresses in memory only, to count requests for the rate limits.
+
+## What the server has to provide
+
+These files were written before the server. It has to match this list, or the list and the files
+have to change together.
+
+| Item | Expected |
+| --- | --- |
+| Binary | `makingrest-restmemory-server` in the crate `makingrest-restmemory` |
+| `serve` | Runs both listeners. Does not migrate, and refuses a database version it does not know |
+| `migrate` | Migrates as the owner of the tables, then exits. Changes everything or nothing |
+| `healthcheck` | Exits with 0 if the running server and its database work. The image has no shell or curl |
+| `RESTMEMORY_DATABASE_URL` | PostgreSQL URL, for `serve` and `migrate` |
+| `RESTMEMORY_TOKEN_HASH_KEY` | 32 bytes as hexadecimal digits, for `serve` |
+| `RESTMEMORY_MASTER_SIGNING_KEY` | 32-byte Ed25519 seed as hexadecimal digits, for `serve` |
+| `RESTMEMORY_PUBLIC_BIND`, `RESTMEMORY_ADMIN_BIND` | Address and port of each listener |
+| `RESTMEMORY_MAX_BODY_BYTES` | Largest request body, 81920. The proxy has the same limit |
+| `GET /healthz` | 200 on both listeners, without a token |
+| `POST /v1/artifacts` | 401 without a valid token, whatever the body is |
+| Admin routes | On the admin listener only |
+| Logs | No client addresses, tokens, requests or bodies |
+
+`migrate` gets only the database URL. The proxy passes on responses of any size, so signed
+snapshots fit.
+
+A migration that adds a table also has to add its rights to `deploy/restmemory/grants.sql`. If it
+does not, the update stops and names the table.
+
+## Secrets
+
+`generate-secrets.sh` creates them in `.env`, which only root can read.
+
+| Secret | Purpose | If it is lost or replaced |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD` | Owner of the database, for migrations | Can be replaced; `update.sh` sets it |
+| `RESTMEMORY_APP_PASSWORD` | Restricted role of the running server | Can be replaced; `update.sh` sets it |
+| `RESTMEMORY_TOKEN_HASH_KEY` | Hashes of installation tokens | All tokens stop working |
+| `RESTMEMORY_MASTER_SIGNING_KEY` | Signs snapshots | Clients reject new snapshots |
+
+The second password exists because the server must not own its tables: an owner could switch off the
+triggers that keep the history append-only.
+
+**Backups do not contain the secrets.** Keep an encrypted copy of `.env` outside the server.
+Anyone who can use Docker on the host can read the secrets from the containers.
+
+## Requirements
+
+- A Linux host with Docker Engine 28 or newer, the Compose plugin, Git, curl, OpenSSL and certbot.
+- Tailscale, connected. Its ACLs decide who can use the admin API, because the admin listener has
+  no token of its own. Allow the admin port only for the administrators.
+- A DNS record for the host name. Port 443 must be open, and port 80 for certbot.
+- The files committed, including `.env.example`. `.gitignore` ignores that one, so it needs
+  `git add -f .env.example`.
+
+Docker publishes ports past ufw, so ufw rules do not protect them. Here only the addresses in
+`docker-compose.yml` count.
+
+Docker cannot publish the admin port before Tailscale has its address. Make it wait after a reboot:
+
+```ini
+# /etc/systemd/system/docker.service.d/tailscale.conf
+[Unit]
+After=tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do tailscale ip -4 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 0'
+```
+
+Then run `systemctl daemon-reload`. The file works from the next start of Docker.
+
+## First installation
+
+Run everything as root, in a checkout of the commit to install.
+
+```bash
+cd deploy/restmemory
+bash generate-secrets.sh RESTMEMORY_DOMAIN=api.example.org
+certbot certonly --standalone -d api.example.org \
+    --deploy-hook "bash $PWD/install-tls.sh"
+bash install-tls.sh
+bash update.sh
+```
+
+Certbot runs the hook again after every renewal.
+
+## Operation
+
+| Command | What it does |
+| --- | --- |
+| `health.sh` | Quick check of containers, HTTPS and the admin listener, for monitoring |
+| `smoke.sh` | Also checks tokens, limits, private routes, published ports and logs. Stores nothing |
+| `backup.sh` | Makes a backup while the server runs, and prints its directory |
+| `restore.sh --verify <backup>` | Restores into a temporary database and checks it |
+| `restore.sh --replace <backup>` | Makes the backup the live database |
+| `update.sh` | Installs the commit that is checked out |
+| `rollback.sh` | Goes back to the previous release |
+| `compose.sh <arguments>` | Runs `docker compose` with the checked settings. `config` prints secrets |
+
+The scripts stop at the first error and say what to do next. They never delete backups or replaced
+databases, so watch the disk space.
+
+### Backups
+
+They are in `/var/lib/restmemory/backups`. Copy them to another machine, and run
+`restore.sh --verify` regularly. This runs a backup every night:
+
+```cron
+# /etc/cron.d/restmemory
+17 3 * * * root bash /opt/makingrest/deploy/restmemory/backup.sh >/dev/null
+```
+
+### Restore
+
+`--replace` refuses a backup that lacks data of the live database. Without that data, retracted
+values and revoked installations could return, and clients reject snapshot numbers they have seen.
+`--discard-newer` accepts the loss. The replaced database stays as `restmemory_before_<time>`.
+
+On a new host, copy back `.env` and the backup, correct the Tailscale address, and do the first
+installation without `generate-secrets.sh`. Then run `restore.sh --replace`.
+
+### Update
+
+```bash
+git fetch && git checkout --detach <commit>
+bash deploy/restmemory/update.sh
+```
+
+It builds the image, stops the API, makes a backup, migrates, starts and runs the smoke test. If the
+smoke test fails, the public API stays stopped.
+
+### Rollback
+
+Check out the previous commit, then run `rollback.sh`. If you run it from another commit, it prints
+the right one. After an update that changed the tables, it refuses and asks for the backup:
+
+```bash
+bash deploy/restmemory/rollback.sh --restore /var/lib/restmemory/backups/<time>
+```
+
+## A second deployment for tests
+
+Tests that write do not belong in production, where the history cannot be deleted. Give a test
+deployment its own settings file:
+
+```bash
+export RESTMEMORY_ENV_FILE=/etc/restmemory/test.env
+bash generate-secrets.sh RESTMEMORY_DOMAIN=api.example.org RESTMEMORY_PROJECT=restmemory-test \
+    RESTMEMORY_STATE_DIR=/var/lib/restmemory-test RESTMEMORY_ADMIN_NET=172.31.251 \
+    RESTMEMORY_PUBLIC_IP=127.0.0.1 RESTMEMORY_PUBLIC_PORT=8444 RESTMEMORY_ADMIN_PORT=8482
+bash install-tls.sh /etc/letsencrypt/live/api.example.org
+bash update.sh
+```
+
+All scripts use it while `RESTMEMORY_ENV_FILE` is set. `compose.sh down --volumes` then deletes the
+test database, and does the same to production if the variable is not set.

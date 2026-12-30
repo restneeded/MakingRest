@@ -1,0 +1,159 @@
+# RestMemory: PostgreSQL, the server and an HTTPS proxy. See docs/restmemory-deployment.md.
+#
+# Use deploy/restmemory/compose.sh instead of plain `docker compose`. It checks the settings
+# first and chooses the image of the current release.
+name: ${RESTMEMORY_PROJECT:?}
+
+x-hardening: &hardening
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options:
+      max-size: 5m
+      max-file: "2"
+
+services:
+  db:
+    <<: *hardening
+    image: postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    user: "999:999"
+    # Failed statements are not logged, because they can contain submitted data.
+    command: [postgres, -c, log_min_error_statement=panic, -c, log_connections=off]
+    environment:
+      POSTGRES_USER: restmemory_owner
+      POSTGRES_DB: restmemory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+      - /var/run/postgresql:uid=999,gid=999,mode=0775,size=1m
+    shm_size: 128m
+    networks: [db]
+    mem_limit: 1g
+    pids_limit: 200
+    stop_grace_period: 1m
+    healthcheck:
+      # Over TCP, because the temporary server of the first start only has a socket.
+      test: [CMD, pg_isready, -q, -h, 127.0.0.1, -U, restmemory_owner, -d, restmemory]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 1m
+
+  # Runs once as the owner of the tables: `docker compose run --rm migrate`.
+  migrate:
+    <<: *hardening
+    image: makingrest-restmemory:${RESTMEMORY_IMAGE_TAG:?}
+    pull_policy: never
+    profiles: [ops]
+    restart: "no"
+    command: [migrate]
+    environment:
+      RESTMEMORY_DATABASE_URL: postgres://restmemory_owner:${POSTGRES_PASSWORD:?}@db:5432/restmemory
+    networks: [db]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  server:
+    <<: *hardening
+    image: makingrest-restmemory:${RESTMEMORY_IMAGE_TAG:?}
+    pull_policy: never
+    build:
+      context: .
+    command: [serve]
+    environment:
+      # This role cannot change or delete artifacts, nor switch off the triggers that forbid it.
+      RESTMEMORY_DATABASE_URL: postgres://restmemory_app:${RESTMEMORY_APP_PASSWORD:?}@db:5432/restmemory
+      RESTMEMORY_TOKEN_HASH_KEY: ${RESTMEMORY_TOKEN_HASH_KEY:?}
+      RESTMEMORY_MASTER_SIGNING_KEY: ${RESTMEMORY_MASTER_SIGNING_KEY:?}
+      RESTMEMORY_PUBLIC_BIND: 0.0.0.0:8080
+      # Only the address in the admin network, so that the proxy cannot connect to it.
+      RESTMEMORY_ADMIN_BIND: ${RESTMEMORY_ADMIN_NET:?}.2:8081
+      RESTMEMORY_MAX_BODY_BYTES: "81920"
+    networks:
+      db:
+      edge:
+      admin:
+        ipv4_address: ${RESTMEMORY_ADMIN_NET:?}.2
+    ports:
+      - name: admin
+        host_ip: ${RESTMEMORY_TAILSCALE_IP:?}
+        published: ${RESTMEMORY_ADMIN_PORT:?}
+        target: 8081
+        protocol: tcp
+    mem_limit: 512m
+    pids_limit: 200
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /usr/local/bin/makingrest-restmemory-server, healthcheck]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+
+  proxy:
+    <<: *hardening
+    image: nginx/nginx-unprivileged:1.30.9-alpine@sha256:b9d79d7aac95e04034fa9db151ec63d82bf3f9dd5fdeca24407901e1e9ff8509
+    user: "101:101"
+    environment:
+      RESTMEMORY_DOMAIN: ${RESTMEMORY_DOMAIN:?}
+      NGINX_ENVSUBST_FILTER: ^RESTMEMORY_
+      NGINX_ENTRYPOINT_QUIET_LOGS: "1"
+    volumes:
+      - ./deploy/restmemory/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/restmemory/nginx/restmemory.conf.template:/etc/nginx/templates/restmemory.conf.template:ro
+      - type: bind
+        source: ${RESTMEMORY_STATE_DIR:?}/tls
+        target: /etc/nginx/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:uid=101,gid=101,mode=0700,size=64m
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0700,size=1m
+    networks: [public, edge]
+    ports:
+      - name: https
+        host_ip: ${RESTMEMORY_PUBLIC_IP:?}
+        published: ${RESTMEMORY_PUBLIC_PORT:?}
+        target: 8443
+        protocol: tcp
+    mem_limit: 128m
+    pids_limit: 100
+    depends_on:
+      server:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8082/"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 10s
+
+volumes:
+  db-data:
+
+networks:
+  # Only for the published HTTPS port.
+  public:
+  edge:
+    internal: true
+  db:
+    internal: true
+  # A port can only be published from a network that is not internal. Without masquerading,
+  # connections that the server opens through it get no answer from the internet.
+  admin:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: ${RESTMEMORY_ADMIN_NET:?}.0/29

@@ -1,0 +1,72 @@
+# The start of the container replaces RESTMEMORY_DOMAIN.
+
+# For the health check of the container only.
+server {
+    listen 127.0.0.1:8082;
+    location = / {
+        return 204;
+    }
+}
+
+# Requests for any other host name.
+server {
+    listen 8443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+
+server {
+    listen 8443 ssl;
+    server_name ${RESTMEMORY_DOMAIN};
+
+    ssl_certificate /etc/nginx/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Cache-Control no-store always;
+
+    limit_req zone=address burst=20 nodelay;
+    limit_req zone=write burst=10 nodelay;
+    limit_req zone=total burst=200 nodelay;
+    limit_conn connections 10;
+
+    # A name that is looked up again after the server gets a new address.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $restmemory http://server:8080;
+
+    proxy_http_version 1.1;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 15s;
+    proxy_read_timeout 30s;
+    proxy_next_upstream off;
+    # Nothing that identifies a client reaches the server, except its token.
+    proxy_set_header Host $server_name;
+    proxy_set_header Connection "";
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header X-Real-IP "";
+    proxy_set_header Forwarded "";
+    proxy_set_header User-Agent "";
+    proxy_set_header Referer "";
+    proxy_set_header Cookie "";
+
+    # Everything that is not listed here is refused, and the admin API is not listed.
+    location / {
+        return 404;
+    }
+    location ^~ /v1/admin {
+        return 404;
+    }
+    location /v1/ {
+        proxy_pass $restmemory;
+    }
+    location = /healthz {
+        limit_except GET {
+            deny all;
+        }
+        proxy_pass $restmemory;
+    }
+}

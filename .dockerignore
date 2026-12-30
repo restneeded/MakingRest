@@ -1,0 +1,13 @@
+# Only what the build of the RestMemory server reads. Secrets and local state stay out.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!payload
+**/target
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+**/*.db
+**/*.sqlite
