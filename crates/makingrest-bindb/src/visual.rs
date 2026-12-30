@@ -5,6 +5,7 @@
 //! its data and copies no address, so it is checked against the current facts every time.
 
 use crate::facts::{FactRecord, FactWrite, facts_for, find_fact, record_facts};
+use crate::projection;
 use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::unhex;
 use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure, ValueType};
@@ -435,6 +436,21 @@ fn stored_role(fact: &FactRecord) -> Option<&'static Role> {
         .flatten()
 }
 
+/// The role that the fact binds.
+pub(crate) fn role_name(fact: &FactRecord) -> Option<&'static str> {
+    stored_role(fact).map(|role| role.name)
+}
+
+/// Whether the role is valid with these facts, apart from the other roles it needs.
+pub(crate) fn accepts(name: &str, facts: &[FactRecord]) -> bool {
+    stores(facts).iter().all(|(role, stored)| {
+        let binding = stored.binding.as_ref();
+        role_named(role)
+            .zip(binding.ok())
+            .is_some_and(|(role, binding)| check(role, binding, stored, facts).is_ok())
+    }) && role_named(name).is_some()
+}
+
 fn stores(facts: &[FactRecord]) -> Stores {
     facts
         .iter()
@@ -473,7 +489,7 @@ pub fn visual_status(
     binary_id: &str,
     feature: Feature,
 ) -> Result<VisualStatus, TypedFailure> {
-    let facts = facts_for(conn, binary_id)?;
+    let facts = projection::facts(conn, binary_id, None)?;
     Ok(evaluate(&stores(&facts), &facts, feature))
 }
 
@@ -1076,7 +1092,7 @@ pub fn bind_roles(
             "see `makingrest-wb goal visual-status` and `makingrest-wb db find` for the facts of this binary",
         )
     };
-    let facts = facts_for(conn, binary_id)?;
+    let facts = projection::facts(conn, binary_id, None)?;
     let before = stores(&facts);
     let mut after = before.clone();
     let mut writes = Vec::with_capacity(bindings.len());
@@ -1195,11 +1211,20 @@ pub(crate) fn carry_roles(
     to: &str,
     source: &Source,
 ) -> Result<Vec<String>, TypedFailure> {
-    let old = stores(&facts_for(conn, from)?);
+    // A shared role is of `from` only, and must not hide the local one that can follow. One
+    // that was withdrawn does not follow.
+    let mut old = stores(&facts_for(conn, from)?);
+    for fact in projection::facts(conn, from, Some(KIND))? {
+        if let Some(name) = role_name(&fact)
+            && projection::is_withdrawn(&fact)
+        {
+            old.remove(name);
+        }
+    }
     if old.is_empty() {
         return Ok(Vec::new());
     }
-    let facts = facts_for(conn, to)?;
+    let facts = projection::facts(conn, to, None)?;
     let mut merged = stores(&facts);
     let mut candidates: Vec<(&'static Role, RoleBinding)> = Vec::new();
     for role in &ROLES {

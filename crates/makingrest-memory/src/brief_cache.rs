@@ -62,6 +62,13 @@ pub(crate) const BINARY_TABLES: &[Watched] = &[
     all_of("facts"),
     all_of("fact_revisions"),
     all_of("fact_sources"),
+    // Shared artifacts are shown as facts of the binary they fit.
+    all_of("shared_artifacts"),
+    all_of("shared_retractions"),
+    Watched {
+        table: "binaries",
+        columns: &["path", "size", "arch"],
+    },
 ];
 
 /// Every column of `records` except `shown`, `misled`, and `last_used_at`. Showing a brief

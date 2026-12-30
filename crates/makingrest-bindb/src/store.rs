@@ -1,6 +1,7 @@
 //! The SQLite store handle and high-level operations.
 
 use crate::facts;
+use crate::projection;
 use crate::restmemory::{ArtifactEnvelope, ArtifactRole};
 use crate::schema;
 use makingrest_wbcore::TypedFailure;
@@ -80,16 +81,20 @@ impl BinaryDb {
         facts::record_facts(&mut self.conn, writes)
     }
 
+    /// The current facts of a binary, with the usable shared artifacts of the cached snapshot
+    /// as confirmed facts. Those have a negative id and no source, and are not stored. A local
+    /// fact is replaced by the shared one, and is stale when that is withdrawn.
     pub fn facts(&self, binary_id: &str) -> Result<Vec<facts::FactRecord>, TypedFailure> {
-        facts::facts_for(&self.conn, binary_id)
+        projection::facts(&self.conn, binary_id, None)
     }
 
+    /// Those of [`Self::facts`] that are of one kind.
     pub fn facts_of_kind(
         &self,
         binary_id: &str,
         kind: &str,
     ) -> Result<Vec<facts::FactRecord>, TypedFailure> {
-        facts::facts_of_kind(&self.conn, binary_id, kind)
+        projection::facts(&self.conn, binary_id, Some(kind))
     }
 
     /// The newest revision `run_id` wrote of each fact, even when a later revision is
@@ -255,7 +260,7 @@ impl BinaryDb {
     }
 
     /// What a carry from `binary_id` would bring now. It is another one after any write to
-    /// that binary's facts.
+    /// that binary's facts, or when other signatures of it are shared.
     pub fn carry_mark(&self, binary_id: &str) -> Result<String, TypedFailure> {
         let revision: i64 = self
             .conn
@@ -266,7 +271,9 @@ impl BinaryDb {
                 |r| r.get(0),
             )
             .map_err(facts::db_err("read carry mark"))?;
-        Ok(format!("{binary_id}:{revision}"))
+        let shared = projection::signature_mark(&self.conn, binary_id)?;
+        let shared = shared.map(|mark| format!(":{mark}")).unwrap_or_default();
+        Ok(format!("{binary_id}:{revision}{shared}"))
     }
 
     /// The mark of the last carry to `binary_id` that ran to its end. A carry that failed

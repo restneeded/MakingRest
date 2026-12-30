@@ -5,6 +5,7 @@ use crate::{
 };
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::facts::{BinaryRow, FactWrite};
+use makingrest_bindb::restmemory::ArtifactEnvelope;
 use makingrest_bindb::survival::carry_from_signatures;
 use makingrest_wbcore::source::{Provenance, Source};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -521,6 +522,23 @@ fn every_change_to_the_binary_db_is_seen() {
         .unwrap();
         assert_eq!(report.carried.len(), 1);
     });
+    for (sequence, readiness) in [(1, "validated"), (2, "retracted")] {
+        rig.shows(&format!("a {readiness} shared artifact"), |r| {
+            let artifact = serde_json::json!({
+                "schema_version": 1, "game_slug": "alpha", "binary_sha256": hash(DLL),
+                "module_name": "client.dll", "arch": "x64", "byte_size": 10,
+                "engine": "unknown", "artifact_role": "camera",
+                "artifact_key": "camera/view_matrix", "artifact_value": {"offset": 4096},
+                "evidence_digest": hash("c1"), "revision": sequence,
+                "supersedes": (sequence > 1).then_some(sequence - 1), "readiness": readiness,
+                "valid_from": null, "valid_until": null,
+            });
+            let artifact = ArtifactEnvelope::from_json(&artifact.to_string()).unwrap();
+            r.db()
+                .replace_shared_snapshot(sequence, &[artifact])
+                .unwrap();
+        });
+    }
     rig.shows("a deleted binary", |r| {
         r.db().delete_binary(&hash(DLL)).unwrap();
     });

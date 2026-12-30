@@ -29,13 +29,14 @@ struct ShareConfig {
     restmemory: RestMemorySection,
 }
 
-/// The server to share with. `Ok(None)` when sharing is off or not set up, and an error when
-/// the config cannot be read, since then nobody knows whether it is off.
-fn share_target(
+const INVALID: &str = "invalid_config";
+
+/// The part of the config about RestMemory. `Ok(None)` when there is none or it is off, and an
+/// error when it cannot be read, since then nobody knows whether it is off.
+pub(super) fn restmemory_config(
     state_dir: &Path,
     named: Option<OsString>,
-) -> Result<Option<RemoteRestMemory>, &'static str> {
-    const INVALID: &str = "invalid_config";
+) -> Result<Option<RestMemorySection>, &'static str> {
     let named = named.filter(|v| !v.is_empty());
     let required = named.is_some();
     let path = named.map_or_else(|| state_dir.join(CONFIG_FILE_NAME), PathBuf::from);
@@ -45,9 +46,11 @@ fn share_target(
         Err(_) => return Err(INVALID),
     }
     .restmemory;
-    if config.enabled == Some(false) || config.share == Some(false) {
-        return Ok(None);
-    }
+    Ok((config.enabled != Some(false)).then_some(config))
+}
+
+/// The server that the config names, or `Ok(None)` when it is not set up.
+pub(super) fn remote(config: RestMemorySection) -> Result<Option<RemoteRestMemory>, &'static str> {
     let (Some(endpoint), Some(key)) = (config.endpoint, config.public_key) else {
         return Ok(None);
     };
@@ -55,6 +58,17 @@ fn share_target(
     RemoteRestMemory::new(&endpoint, PublicKey(*key.as_bytes()), TIMEOUTS)
         .map(Some)
         .map_err(|_| INVALID)
+}
+
+/// The server to share with. `Ok(None)` when sharing is off or not set up.
+fn share_target(
+    state_dir: &Path,
+    named: Option<OsString>,
+) -> Result<Option<RemoteRestMemory>, &'static str> {
+    match restmemory_config(state_dir, named)? {
+        Some(config) if config.share != Some(false) => remote(config),
+        _ => Ok(None),
+    }
 }
 
 /// What a run has to share.
@@ -95,7 +109,8 @@ pub(super) fn prepare(
         let Some(binary) = binary_row(target, stored) else {
             continue;
         };
-        let facts = db.facts(id)?;
+        // Only the local facts: what was shared is no evidence or discovery of this machine.
+        let facts = makingrest_bindb::facts::facts_for(db.conn(), id)?;
         let digest = evidence_digest(id, &facts);
         let context = ArtifactContext {
             game_slug: &target.game_id,

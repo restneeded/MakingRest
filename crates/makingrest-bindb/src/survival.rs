@@ -1,6 +1,7 @@
 //! Carry old knowledge across a game update: signatures relocate, class layouts diff.
 
 use crate::facts::{BinaryRow, FactWrite, find_fact};
+use crate::projection;
 use makingrest_wbcore::{FactStatus, Source, TypedFailure};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -82,7 +83,7 @@ where
         ));
     }
     let facts: Vec<crate::facts::FactRecord> =
-        crate::facts::facts_of_kind(conn, from_binary, "signature")?;
+        projection::facts(conn, from_binary, Some("signature"))?;
     if facts.is_empty() {
         return Err(TypedFailure::new(
             "NoOldFacts",
@@ -110,8 +111,11 @@ where
         to: to_binary.to_string(),
         ..CarryReport::default()
     };
+    let existing = projection::facts(conn, to_binary, Some("signature"))?;
     for fact in &facts {
-        if keep_existing && find_fact(conn, to_binary, "signature", &fact.key)?.is_some() {
+        if projection::is_withdrawn(fact)
+            || (keep_existing && existing.iter().any(|f| f.key == fact.key))
+        {
             continue;
         }
         let bytes = decode_hex(
@@ -162,6 +166,8 @@ where
                         .map(|s| format!("{}@{}", s.tool, s.version)),
                 });
             }
+            // There is no stored fact to mark.
+            0 if projection::is_shared(fact) => report.missing.push(fact.key.clone()),
             0 => {
                 crate::facts::mark_stale(
                     conn,

@@ -269,8 +269,8 @@ fn supported_engine(engine: String) -> String {
 /// The hash of the confirmed facts of the binary, which are the evidence its artifacts have.
 /// The same facts always give the same hash. The text of their sources is not in it.
 fn evidence_digest(db: &BinaryDb, binary_id: &str) -> Result<String, TypedFailure> {
-    let mut facts: Vec<String> = db
-        .facts(binary_id)?
+    // Shared artifacts are no evidence of this machine.
+    let mut facts: Vec<String> = makingrest_bindb::facts::facts_for(db.conn(), binary_id)?
         .iter()
         .filter(|f| f.status == makingrest_wbcore::FactStatus::Confirmed && !f.stale)
         .map(|f| json!([f.kind, f.key, f.value]).to_string())

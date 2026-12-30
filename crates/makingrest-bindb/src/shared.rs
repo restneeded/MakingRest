@@ -55,7 +55,7 @@ fn corrupt(what: &str) -> TypedFailure {
 }
 
 /// Makes several reads see one state. It is `None` when a transaction already does.
-fn read_transaction(conn: &Connection) -> Result<Option<Transaction<'_>>, TypedFailure> {
+pub(crate) fn read_transaction(conn: &Connection) -> Result<Option<Transaction<'_>>, TypedFailure> {
     conn.is_autocommit()
         .then(|| conn.unchecked_transaction())
         .transpose()

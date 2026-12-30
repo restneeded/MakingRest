@@ -1,6 +1,7 @@
 //! Compact, prioritized briefs for a binary and a goal.
 
-use crate::facts::{FactRecord, facts_for};
+use crate::facts::FactRecord;
+use crate::projection;
 use makingrest_wbcore::TypedFailure;
 use rusqlite::Connection;
 
@@ -16,7 +17,7 @@ pub fn brief(
     let Some(binary_id) = binary_id else {
         return Ok("Known: none\n".into());
     };
-    let mut facts = facts_for(conn, binary_id)?;
+    let mut facts = projection::facts(conn, binary_id, None)?;
     if facts.is_empty() {
         return Ok(format!("Known: none for {binary_id}\n"));
     }
@@ -84,7 +85,10 @@ fn render_line(fact: &FactRecord) -> String {
         .sources
         .first()
         .map(|s| format!("{}@{}", s.tool, s.version))
-        .unwrap_or_else(|| "unknown-source".into());
+        .unwrap_or_else(|| match projection::is_shared(fact) {
+            true => "shared".into(),
+            false => "unknown-source".into(),
+        });
     let stale = if fact.stale {
         format!(
             " [stale: {}]",

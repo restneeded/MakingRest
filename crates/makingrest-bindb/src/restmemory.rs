@@ -881,8 +881,11 @@ fn local_artifacts_at(
     }
 
     let facts = match role {
-        Some(ArtifactRole::Signature) => db.facts_of_kind(&binary.binary_id, "signature")?,
-        _ => db.facts(&binary.binary_id)?,
+        // The local ones only: what is shared is joined below, as the artifacts it is.
+        Some(ArtifactRole::Signature) => {
+            crate::facts::facts_of_kind(db.conn(), &binary.binary_id, "signature")?
+        }
+        _ => crate::facts::facts_for(db.conn(), &binary.binary_id)?,
     };
     let mut shared = crate::shared::heads(db.conn(), &binary.binary_id, role)?;
     let module = context.module_name();
@@ -897,7 +900,7 @@ fn local_artifacts_at(
         let mut add = |fact_id, result: Result<ArtifactEnvelope, ConversionError>| {
             let head = |a: &ArtifactEnvelope| shared.iter().find(|s| s.same_slot(a));
             let reason = match result {
-                Ok(artifact) => match head(&artifact).map(|s| check_shared(s, binary, now)) {
+                Ok(artifact) => match head(&artifact).map(|s| check_shared(s, binary.size, now)) {
                     None => return hits.push(artifact),
                     // It is added below.
                     Some(Ok(())) => return,
@@ -924,7 +927,7 @@ fn local_artifacts_at(
         }
         let usable = shared
             .iter()
-            .filter(|s| s.artifact_role == role && check_shared(s, binary, now).is_ok());
+            .filter(|s| s.artifact_role == role && check_shared(s, binary.size, now).is_ok());
         hits.extend(usable.cloned());
         hits.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
         if !hits.is_empty() {
@@ -937,10 +940,11 @@ fn local_artifacts_at(
     Ok(found)
 }
 
-/// Whether the current shared revision of a slot can be used for `binary` at `now`.
-fn check_shared(
+/// Whether the current shared revision of a slot can be used at `now` for its binary, which
+/// has `size` bytes.
+pub(crate) fn check_shared(
     artifact: &ArtifactEnvelope,
-    binary: &BinaryRow,
+    size: u64,
     now: i64,
 ) -> Result<(), RestMemoryError> {
     match artifact.readiness {
@@ -949,7 +953,7 @@ fn check_shared(
             return Err(RestMemoryError::NotValidated(artifact.readiness));
         }
     }
-    if artifact.byte_size != binary.size {
+    if artifact.byte_size != size {
         return Err(RestMemoryError::BinaryMismatch);
     }
     artifact.check_validity(now)
@@ -1014,7 +1018,7 @@ fn layout(
 }
 
 /// The last part of a path, in lowercase.
-fn file_name(path: &str) -> String {
+pub(crate) fn file_name(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next();
     name.unwrap_or_default().to_ascii_lowercase()
 }

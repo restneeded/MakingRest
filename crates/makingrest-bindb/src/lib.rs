@@ -9,6 +9,7 @@ pub mod diff;
 pub mod export;
 pub mod facts;
 pub mod game_link;
+mod projection;
 pub mod query;
 pub mod restmemory;
 pub mod schema;
