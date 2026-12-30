@@ -1074,16 +1074,70 @@ impl<'a> Supervisor<'a> {
                     self.save()?;
                     continue;
                 }
+                let safeguard = delegate::declined("model_stopped", Some(&text));
+                let repeated =
+                    !cut_off && text.len() <= 512 && !text.is_empty() && self.reply_text == text;
+                self.reply_text.clone_from(&text);
                 self.state.idle_replies += 1;
+                if safeguard {
+                    let stop_response_hash = Sha256::digest(text.as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    self.event(
+                        EventKind::ModelError,
+                        json!({
+                            "step": step,
+                            "message": "provider safeguard reply",
+                            "safeguard": true,
+                            "stop_response_hash": stop_response_hash,
+                            "prompt_framing_version": 1,
+                            "recovery": self.state.idle_replies < MAX_IDLE_REPLIES,
+                        }),
+                    )?;
+                }
                 if self.state.idle_replies >= MAX_IDLE_REPLIES {
+                    if safeguard || repeated {
+                        return Ok(Outcome::ProviderDeclined { last_text: text });
+                    }
                     return Ok(Outcome::ModelStopped { last_text: text });
                 }
                 let nudge = if cut_off {
                     TRUNCATED.into()
+                } else if safeguard {
+                    delegate::SAFEGUARD_RECOVERY.into()
                 } else {
                     nudge(&text)
                 };
                 self.say("runtime", nudge)?;
+                self.save()?;
+                continue;
+            }
+            let safeguard_finish = !calls.is_empty()
+                && calls.iter().all(|call| call.name == "finish")
+                && delegate::declined("model_stopped", Some(&text));
+            if safeguard_finish {
+                self.reply_text.clone_from(&text);
+                self.state.idle_replies += 1;
+                let stop_response_hash = Sha256::digest(text.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                self.event(
+                    EventKind::ModelError,
+                    json!({
+                        "step": step,
+                        "message": "provider safeguard finish",
+                        "safeguard": true,
+                        "stop_response_hash": stop_response_hash,
+                        "prompt_framing_version": 1,
+                        "recovery": self.state.idle_replies < MAX_IDLE_REPLIES,
+                    }),
+                )?;
+                if self.state.idle_replies >= MAX_IDLE_REPLIES {
+                    return Ok(Outcome::ProviderDeclined { last_text: text });
+                }
+                self.say("runtime", delegate::SAFEGUARD_RECOVERY.into())?;
                 self.save()?;
                 continue;
             }

@@ -1654,6 +1654,13 @@ fn print_outcome(
             }
             EXIT_STOPPED
         }
+        Outcome::ProviderDeclined { last_text } => {
+            println!("stopped: the provider declined after one targeted recovery at {steps} steps");
+            if !last_text.is_empty() {
+                println!("{last_text}");
+            }
+            EXIT_MODEL_FAILED
+        }
         Outcome::ContextExhausted { detail, .. } => {
             println!("stopped: {detail}");
             EXIT_STOPPED

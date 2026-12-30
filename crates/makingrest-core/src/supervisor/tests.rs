@@ -4276,12 +4276,13 @@ fn analysis_guidance_is_always_on_and_workbench_guidance_follows_the_profile() {
         assert!(system.contains(label), "{system}");
         assert!(system.contains(needle), "{system}");
         assert!(!system.contains(forbidden), "{system}");
-        let cheat = system.find("Game-cheat workbench").unwrap();
+        let visualization = system.find("Local visualization workbench").unwrap();
         let analysis = system.find("Binary analysis tools").unwrap();
         assert!(
-            cheat < analysis,
-            "cheat workflow must precede analysis guidance: {system}"
+            visualization < analysis,
+            "visualization workflow must precede analysis guidance: {system}"
         );
+        assert!(!system.contains("Game-cheat workbench"), "{system}");
         assert!(
             system.contains("Do not use web_search or web_fetch"),
             "{system}"
@@ -5336,6 +5337,45 @@ fn an_exhausted_length_recovery_goes_back_to_the_loop_without_a_token_error() {
         matches!(&report.outcome, Outcome::ModelStopped { last_text } if last_text == "Half of it"),
         "{report:?}"
     );
+}
+
+#[test]
+fn a_safeguard_reply_gets_one_targeted_recovery_then_a_typed_stop() {
+    let declined = json!({"text": "I'm declining this one because it harms other players."});
+    let mut h = Harness::new();
+    let mut model = script(json!([declined.clone(), declined]));
+    let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+    assert!(
+        matches!(report.outcome, Outcome::ProviderDeclined { .. }),
+        "{report:?}"
+    );
+    assert!(
+        user_texts(&model, 1)
+            .iter()
+            .any(|text| text == delegate::SAFEGUARD_RECOVERY)
+    );
+    let errors = h.events(EventKind::ModelError);
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().all(|event| {
+        event["safeguard"] == true
+            && event["prompt_framing_version"] == 1
+            && event["stop_response_hash"]
+                .as_str()
+                .is_some_and(|hash| hash.len() == 64)
+    }));
+    assert_eq!(errors[0]["recovery"], true);
+    assert_eq!(errors[1]["recovery"], false);
+
+    let mut declined_finish = call("finish", json!({"summary": "declined"}));
+    declined_finish["text"] = json!("I'm not going to do this one on ethical grounds.");
+    let mut h = Harness::new();
+    let mut model = script(json!([declined_finish.clone(), declined_finish]));
+    let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+    assert!(
+        matches!(report.outcome, Outcome::ProviderDeclined { .. }),
+        "{report:?}"
+    );
+    assert!(h.events(EventKind::Verification).is_empty());
 }
 
 #[test]

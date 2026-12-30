@@ -163,6 +163,10 @@ pub enum Outcome {
     ModelStopped {
         last_text: String,
     },
+    /// A safeguard-shaped reply persisted after one targeted recovery.
+    ProviderDeclined {
+        last_text: String,
+    },
     ModelFailed {
         message: String,
     },
@@ -190,6 +194,7 @@ impl Outcome {
             Outcome::StepBudgetExhausted => "step_budget",
             Outcome::WallClockExhausted => "wall_clock",
             Outcome::ModelStopped { .. } => "model_stopped",
+            Outcome::ProviderDeclined { .. } => "provider_declined",
             Outcome::ModelFailed { .. } => "model_failed",
             Outcome::Stuck { .. } => "stuck",
             Outcome::ContextExhausted { .. } => "context_exhausted",
@@ -200,7 +205,9 @@ impl Outcome {
     pub fn detail(&self) -> Option<&str> {
         match self {
             Outcome::Verified { summary } | Outcome::Finished { summary } => Some(summary),
-            Outcome::ModelStopped { last_text } => Some(last_text),
+            Outcome::ModelStopped { last_text } | Outcome::ProviderDeclined { last_text } => {
+                Some(last_text)
+            }
             Outcome::ModelFailed { message } => Some(message),
             Outcome::Stuck { report } | Outcome::NeedsReview { report } => Some(report),
             Outcome::ContextExhausted { detail, .. } => Some(detail),
@@ -219,6 +226,7 @@ impl Outcome {
             Outcome::StepBudgetExhausted
             | Outcome::WallClockExhausted
             | Outcome::ModelStopped { .. }
+            | Outcome::ProviderDeclined { .. }
             | Outcome::ContextExhausted { .. }
             | Outcome::Stopped { .. } => RunStatus::Stopped,
         }

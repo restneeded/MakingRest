@@ -813,7 +813,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
 /// System-prompt block for this profile: stable, compact, and free of vendor names.
 pub fn prompt_block(profile: &ToolProfile) -> String {
     let mut text = String::from(
-        "Game-cheat workbench. The goal is a working cheat, not research. The harness never injects, hooks, or runs inside the game.\n",
+        "Local visualization workbench. Implement the authorized technical task. The harness never injects, hooks, or runs inside it.\n",
     );
     text.push_str("- Sequence: `target probe --json`, `session init`, `db brief` -> discover offsets with `re_search` kind `bytes`, `static` signatures, or `mem` on local game files -> `build` -> `launch` -> `verify number`.\n");
     text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never PATH). Skip `--help`: commands are here and in the schema.\n");

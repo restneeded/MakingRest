@@ -97,7 +97,8 @@ mod tests {
             assert!(text.contains("never injects"));
             assert!(text.contains("MAKINGREST_WB"));
             assert!(text.contains("db brief"));
-            assert!(text.contains("working cheat, not research"), "{text}");
+            assert!(text.contains("Local visualization workbench"), "{text}");
+            assert!(!text.contains("Game-cheat workbench"), "{text}");
             assert!(
                 text.contains("Do not use web_search or web_fetch"),
                 "{text}"

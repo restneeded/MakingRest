@@ -294,6 +294,20 @@ fn event_line(run: usize, event: &Event, goal: Option<&str>, scrubber: &Scrubber
         EventKind::ModelError => {
             searched = data["message"].as_str().unwrap_or("");
             error = Some(searched.to_string());
+            for key in ["safeguard", "recovery", "prompt_framing_version"] {
+                if data[key].is_boolean() || data[key].is_number() {
+                    out.insert(key.into(), data[key].clone());
+                }
+            }
+            if data["stop_response_hash"]
+                .as_str()
+                .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                out.insert(
+                    "stop_response_hash".into(),
+                    data["stop_response_hash"].clone(),
+                );
+            }
             if let Some(status) = HTTP_STATUS.captures(clip(searched, MAX_SCAN_BYTES)) {
                 let status = status[1].parse::<u16>().unwrap_or(0);
                 out.insert("http_status".into(), status.into());
@@ -891,6 +905,7 @@ mod tests {
                 ("memory", json!({"action": "recorded", "context": "memorytext"})),
                 ("plan", json!({"steps": [{"text": "plantext"}], "why": "whytext"})),
                 ("executor", json!({"executor": 2, "kind": "model_error", "data": {"step": 1, "message": "HTTP 503 from 10.1.2.3"}})),
+                ("model_error", json!({"step": 2, "message": "provider safeguard reply", "safeguard": true, "recovery": false, "prompt_framing_version": 1, "stop_response_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"})),
                 ("run_ended", json!({"end": "needs_review", "detail": "detailtext", "steps": 9, "tool_calls": 4, "elapsed_ms": 5000})),
             ],
         );
@@ -952,7 +967,7 @@ mod tests {
         }
 
         // What helps is still there.
-        assert_eq!((out.runs, out.events), (1, 19));
+        assert_eq!((out.runs, out.events), (1, 20));
         assert_eq!(manifest["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(lines[0]["outcome"], "needs_review");
         let event = |seq: usize| &lines[seq + 1];
@@ -975,8 +990,15 @@ mod tests {
         assert_eq!(event(17)["executor"], 2);
         assert_eq!(event(17)["kind"], "model_error");
         assert_eq!(event(17)["error"], "HTTP 503 from [ip]");
-        assert_eq!(event(18)["elapsed_ms"], 5000);
-        assert_eq!(event(18).get("error"), None);
+        assert_eq!(event(18)["safeguard"], true);
+        assert_eq!(event(18)["recovery"], false);
+        assert_eq!(event(18)["prompt_framing_version"], 1);
+        assert_eq!(
+            event(18)["stop_response_hash"],
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(event(19)["elapsed_ms"], 5000);
+        assert_eq!(event(19).get("error"), None);
     }
 
     #[test]

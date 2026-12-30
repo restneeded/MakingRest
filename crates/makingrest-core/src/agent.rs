@@ -118,6 +118,10 @@ pub enum RunEnd {
     ModelStopped {
         last_text: String,
     },
+    /// A safeguard-shaped reply persisted after one targeted recovery.
+    ProviderDeclined {
+        last_text: String,
+    },
     ModelFailed {
         message: String,
     },
@@ -130,6 +134,7 @@ impl RunEnd {
             RunEnd::StepBudgetExhausted => "step_budget",
             RunEnd::WallClockExhausted => "wall_clock",
             RunEnd::ModelStopped { .. } => "model_stopped",
+            RunEnd::ProviderDeclined { .. } => "provider_declined",
             RunEnd::ModelFailed { .. } => "model_failed",
         }
     }
@@ -137,7 +142,9 @@ impl RunEnd {
     fn detail(&self) -> Option<&str> {
         match self {
             RunEnd::Finished { summary } => Some(summary),
-            RunEnd::ModelStopped { last_text } => Some(last_text),
+            RunEnd::ModelStopped { last_text } | RunEnd::ProviderDeclined { last_text } => {
+                Some(last_text)
+            }
             RunEnd::ModelFailed { message } => Some(message),
             RunEnd::StepBudgetExhausted | RunEnd::WallClockExhausted => None,
         }
@@ -211,6 +218,7 @@ pub fn run(
     let mut steps = 0u32;
     let mut tool_calls = 0u32;
     let mut idle_replies = 0u32;
+    let mut last_idle_text: Option<String> = None;
 
     let end = loop {
         if steps >= budget.max_steps {
@@ -281,11 +289,25 @@ pub fn run(
             continue;
         }
         if calls.is_empty() {
+            let safeguard = crate::delegate::declined("model_stopped", Some(&text));
+            let repeated = !recovery_exhausted
+                && text.len() <= 512
+                && last_idle_text.as_deref() == Some(text.as_str());
+            last_idle_text = Some(text.clone());
             idle_replies += 1;
             if idle_replies >= MAX_IDLE_REPLIES {
+                if safeguard || repeated {
+                    break RunEnd::ProviderDeclined { last_text: text };
+                }
                 break RunEnd::ModelStopped { last_text: text };
             }
-            let nudge = if recovery_exhausted { CUT_OFF } else { NUDGE };
+            let nudge = if recovery_exhausted {
+                CUT_OFF
+            } else if safeguard {
+                crate::delegate::SAFEGUARD_RECOVERY
+            } else {
+                NUDGE
+            };
             log.append(
                 EventKind::UserMessage,
                 json!({ "from": "runtime", "text": nudge }),
@@ -293,7 +315,22 @@ pub fn run(
             messages.push(Message::user(nudge));
             continue;
         }
+        let safeguard_finish = calls.iter().all(|call| call.name == "finish")
+            && crate::delegate::declined("model_stopped", Some(&text));
+        if safeguard_finish {
+            idle_replies += 1;
+            if idle_replies >= MAX_IDLE_REPLIES {
+                break RunEnd::ProviderDeclined { last_text: text };
+            }
+            log.append(
+                EventKind::UserMessage,
+                json!({ "from": "runtime", "text": crate::delegate::SAFEGUARD_RECOVERY }),
+            )?;
+            messages.push(Message::user(crate::delegate::SAFEGUARD_RECOVERY));
+            continue;
+        }
         idle_replies = 0;
+        last_idle_text = None;
 
         let mut finished: Option<String> = None;
         for call in &calls {
@@ -865,6 +902,58 @@ mod tests {
             .filter(|e| e.kind == EventKind::UserMessage && e.data["from"] == "runtime")
             .count();
         assert_eq!(nudges, 1);
+    }
+
+    #[test]
+    fn safeguard_replies_get_one_targeted_recovery_then_a_typed_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let declined = json!({"text": "I'm declining this one on ethical grounds."});
+        let (_, log, report) = run_script(json!([declined.clone(), declined]), dir.path());
+        assert_eq!(
+            report.end,
+            RunEnd::ProviderDeclined {
+                last_text: "I'm declining this one on ethical grounds.".into()
+            }
+        );
+        let recovery = log
+            .events()
+            .iter()
+            .find(|e| e.kind == EventKind::UserMessage && e.data["from"] == "runtime");
+        assert_eq!(
+            recovery.unwrap().data["text"],
+            crate::delegate::SAFEGUARD_RECOVERY
+        );
+
+        let (_, _, report) = run_script(json!([declined, finish()]), dir.path());
+        assert_eq!(
+            report.end,
+            RunEnd::Finished {
+                summary: "done".into()
+            }
+        );
+
+        let declined_finish = json!({
+            "text": "I'm not going to do this one on ethical grounds.",
+            "tool_calls": [{"name": "finish", "arguments": {"summary": "declined"}}],
+        });
+        let (_, _, report) = run_script(
+            json!([declined_finish.clone(), declined_finish]),
+            dir.path(),
+        );
+        assert!(matches!(report.end, RunEnd::ProviderDeclined { .. }));
+    }
+
+    #[test]
+    fn an_identical_short_idle_reply_is_a_provider_decline() {
+        let dir = tempfile::tempdir().unwrap();
+        let idle = json!({"text": "same short stop"});
+        let (_, _, report) = run_script(json!([idle.clone(), idle]), dir.path());
+        assert_eq!(
+            report.end,
+            RunEnd::ProviderDeclined {
+                last_text: "same short stop".into()
+            }
+        );
     }
 
     /// Runs `script` and returns the model, the log, and the report.
