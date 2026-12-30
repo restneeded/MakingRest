@@ -23,6 +23,8 @@ makingrest-remote.workspace = true
 makingrest-dma.workspace = true
 makingrest-control.workspace = true
 makingrest-perception.workspace = true
+makingrest-memory.workspace = true
+makingrest-restmemory.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,3 +37,4 @@ features = ["Win32_Foundation"]
 
 [dev-dependencies]
 tempfile.workspace = true
+tiny_http = "0.12"

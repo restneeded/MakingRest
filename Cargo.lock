@@ -2417,13 +2417,17 @@ name = "makingrest-memory"
 version = "2.1.7"
 dependencies = [
  "makingrest-bindb",
+ "makingrest-restmemory",
  "makingrest-wbcore",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tiny_http",
+ "ureq",
 ]
 
 [[package]]
@@ -2582,9 +2586,11 @@ dependencies = [
  "makingrest-control",
  "makingrest-dma",
  "makingrest-dump",
+ "makingrest-memory",
  "makingrest-payload",
  "makingrest-perception",
  "makingrest-remote",
+ "makingrest-restmemory",
  "makingrest-static",
  "makingrest-target",
  "makingrest-wbcore",
@@ -2592,6 +2598,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tiny_http",
  "toml 0.9.12+spec-1.1.0",
  "windows 0.101.0",
 ]

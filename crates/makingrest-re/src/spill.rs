@@ -237,7 +237,7 @@ pub fn evidence_ids(text: &str) -> Vec<String> {
         let digits = &bytes[start + 3..];
         let run = digits
             .iter()
-            .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(*b))
             .count();
         let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
         if run == 64 && before_ok {

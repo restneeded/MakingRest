@@ -7,6 +7,8 @@ use makingrest_wbcore::TypedFailure;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+const INSTALLATION_KEY: &str = "shared_installation";
+
 /// The binary DB. Cheap to open; migrations run on open.
 pub struct BinaryDb {
     conn: Connection,
@@ -205,6 +207,31 @@ impl BinaryDb {
         role: Option<ArtifactRole>,
     ) -> Result<Vec<ArtifactEnvelope>, TypedFailure> {
         crate::shared::artifacts(&self.conn, binary_sha256, role)
+    }
+
+    /// The text that [`Self::set_shared_installation`] stored. It has a secret, so it must not
+    /// be shown or logged. No export has it.
+    pub fn shared_installation(&self) -> Result<Option<String>, TypedFailure> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![INSTALLATION_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(facts::db_err("read shared installation"))
+    }
+
+    /// Stores the credentials of this installation for the shared memory, in place of the ones
+    /// before. What the text looks like is up to the client that sends them.
+    pub fn set_shared_installation(&mut self, text: &str) -> Result<(), TypedFailure> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![INSTALLATION_KEY, text],
+            )
+            .map_err(facts::db_err("write shared installation"))?;
+        Ok(())
     }
 
     pub fn stats(&self) -> Result<crate::stats::DbStats, TypedFailure> {

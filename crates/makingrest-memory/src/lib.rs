@@ -16,6 +16,8 @@
 //! * `feedback`, which measures whether a record's advice actually helped.
 //! * `improve`, which writes what a run learned back into memory and proposes changes to
 //!   the project for a person to review.
+//! * `RemoteRestMemory`, which keeps the cached artifacts of a central RestMemory server up
+//!   to date and submits new ones to it.
 //! * `render_briefing`, which turns a briefing into text within a token budget.
 //!
 //! `Embedder` is an optional retrieval term. Nothing implements it, so it is off.
@@ -43,6 +45,7 @@ mod patterns;
 mod project;
 mod redact;
 mod reflect;
+mod remote;
 mod retrieve;
 mod scan;
 mod signals;
@@ -102,6 +105,7 @@ pub use reflect::{
     REFLECT_WEAK_CANDIDATES, Reflection, ReflectionPlan, ReflectionReport, Reflector,
     looks_like_directive,
 };
+pub use remote::{RemoteError, RemoteRestMemory, Submitted, SyncOutcome, Timeouts};
 pub use retrieve::{
     BM25_WEIGHT, DIVERSITY_SIMILARITY, EMBEDDING_WEIGHT, Embedder, GAME_SCOPE_WEIGHT,
     GLOBAL_SCOPE_WEIGHT, MAX_USEFULNESS, PATH_WEIGHT, RetrievalTuning, SCORE_FLOOR, Scored,

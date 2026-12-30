@@ -9,14 +9,18 @@ publish.workspace = true
 
 [dependencies]
 makingrest-bindb.workspace = true
+makingrest-restmemory.workspace = true
+ring = "0.17"
 rusqlite.workspace = true
 sha2.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 makingrest-wbcore.workspace = true
 # `trace` counts the statements a cached brief saves.
 rusqlite = { workspace = true, features = ["trace"] }
 tempfile.workspace = true
+tiny_http = "0.12"
