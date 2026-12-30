@@ -97,11 +97,36 @@ pub fn migrate(conn: &Connection) -> Result<(), TypedFailure> {
             )
         })?;
     } else if found > SCHEMA_VERSION {
-        return Err(TypedFailure::new(
-            "DbSchemaTooNew",
-            format!("binary DB schema {found} is newer than supported {SCHEMA_VERSION}"),
-            "update MakingRest; older builds will not open this DB",
-        ));
+        return Err(too_new(found));
     }
     Ok(())
+}
+
+/// Checks the schema version without writing.
+pub(crate) fn check(conn: &Connection) -> Result<(), TypedFailure> {
+    let found: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| {
+            TypedFailure::new(
+                "DbSchemaFailed",
+                format!("could not read the binary DB schema version: {e}"),
+                "check that the DB file is a MakingRest binary DB and not corrupt",
+            )
+        })?;
+    match found.parse::<i64>() {
+        Ok(found) if found > SCHEMA_VERSION => Err(too_new(found)),
+        _ => Ok(()),
+    }
+}
+
+fn too_new(found: i64) -> TypedFailure {
+    TypedFailure::new(
+        "DbSchemaTooNew",
+        format!("binary DB schema {found} is newer than supported {SCHEMA_VERSION}"),
+        "update MakingRest; older builds will not open this DB",
+    )
 }

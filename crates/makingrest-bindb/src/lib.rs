@@ -8,6 +8,7 @@ pub mod brief;
 pub mod diff;
 pub mod export;
 pub mod facts;
+pub mod game_link;
 pub mod query;
 pub mod restmemory;
 pub mod schema;

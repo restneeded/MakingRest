@@ -22,6 +22,16 @@ impl BinaryDb {
         })
     }
 
+    /// Opens an existing DB for reading only, or gives `None` when there is none at `path`.
+    /// It never creates or migrates one, so a DB without a schema is a failure.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>, TypedFailure> {
+        let Some(conn) = facts::open_read_only(path)? else {
+            return Ok(None);
+        };
+        schema::check(&conn)?;
+        Ok(Some(Self { conn }))
+    }
+
     pub fn open_in_memory() -> Result<Self, TypedFailure> {
         let conn = Connection::open_in_memory().map_err(|e| {
             TypedFailure::new(

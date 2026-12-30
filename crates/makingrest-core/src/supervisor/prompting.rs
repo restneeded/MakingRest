@@ -647,7 +647,11 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
         command.as_slice(),
         ["target", "probe", ..]
             | ["session", "show", ..]
-            | ["db", "brief" | "find" | "explain" | "stats" | "stale", ..]
+            | [
+                "db",
+                "brief" | "find" | "explain" | "stats" | "stale" | "artifacts",
+                ..
+            ]
             | ["static", "inspect" | "disasm" | "xrefs", ..]
             | ["static", "sig", "find", ..]
             | ["dump", "show" | "refs", ..]

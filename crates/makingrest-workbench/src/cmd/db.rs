@@ -1,13 +1,17 @@
-//! `makingrest-wb db ...`: brief, find, explain, export/import, stats, carry, stale.
+//! `makingrest-wb db ...`: brief, find, explain, export/import, stats, carry, stale, artifacts.
 
 use crate::common;
 use crate::remote_target::local_copy;
 use clap::Subcommand;
-use makingrest_bindb::carry_from_signatures;
+use makingrest_bindb::restmemory::{
+    ArtifactContext, ArtifactRole, LocalArtifacts, LocalQueryError, Readiness, local_artifacts,
+};
+use makingrest_bindb::{BinaryDb, BinaryRow, carry_from_signatures};
 use makingrest_static::PeFile;
 use makingrest_wbcore::TypedFailure;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -68,6 +72,133 @@ pub enum DbCmd {
         #[arg(long)]
         binary: Option<String>,
     },
+    /// Count the artifacts the session binary's facts make, by role, or show those of one
+    /// role. Only reads.
+    Artifacts {
+        #[arg(long, value_parser = parse_role)]
+        role: Option<ArtifactRole>,
+    },
+}
+
+fn parse_role(text: &str) -> Result<ArtifactRole, String> {
+    let known = ArtifactRole::ALL.iter().find(|r| r.as_str() == text);
+    known.copied().ok_or_else(|| {
+        let names: Vec<_> = ArtifactRole::ALL.iter().map(|r| r.as_str()).collect();
+        format!("use one of {}", names.join(", "))
+    })
+}
+
+/// Set by the harness for every helper call of a run that has a game.
+const GAME_ID_ENV: &str = "MAKINGREST_GAME_ID";
+
+/// Answers `db artifacts` for the session's exact binary, without writing anything.
+fn artifacts(role: Option<ArtifactRole>) -> Result<Value, TypedFailure> {
+    let game_id = std::env::var(GAME_ID_ENV)
+        .ok()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            TypedFailure::new(
+                "GameMissing",
+                "this run has no current game",
+                "start the run with a game selected",
+            )
+        })?;
+    let session = common::require_session()?;
+    let info = session.binary.ok_or_else(|| {
+        TypedFailure::new(
+            "SessionNoBinary",
+            "the session has no binary",
+            "run `makingrest-wb session init --binary <path>` first",
+        )
+    })?;
+    let binary_id = info.binary_id().0;
+    let memory = makingrest_wbcore::state_dir().join("memory.db");
+    let game = makingrest_bindb::game_link::linked_game(&memory, &game_id, &binary_id)?
+        .ok_or_else(|| {
+            TypedFailure::new(
+                "GameBinaryNotLinked",
+                format!("the current game is not linked to binary {binary_id}"),
+                "start the session on a binary of the current game, and run `re_probe` on it to link it",
+            )
+        })?;
+
+    // Without a DB there are no facts, so an empty one makes every role a miss.
+    let db = match BinaryDb::open_read_only(&common::db_path())? {
+        Some(db) => db,
+        None => BinaryDb::open_in_memory()?,
+    };
+    let stored = db
+        .binaries()?
+        .into_iter()
+        .find(|b| b.binary_id == binary_id);
+    let (arch, engine) = stored.map(|b| (b.arch, b.engine)).unwrap_or_default();
+    let binary = BinaryRow {
+        binary_id,
+        path: info.path,
+        size: info.size,
+        arch: info.arch.or(arch),
+        image_base: None,
+        pe_timestamp: None,
+        engine: engine.map(supported_engine),
+        anti_cheat: None,
+        first_seen: 0,
+        updated_at: 0,
+    };
+    let context = ArtifactContext {
+        game_slug: &game,
+        binary: &binary,
+        evidence_digest: &evidence_digest(&db, &binary.binary_id)?,
+        revision: 1,
+        readiness: Readiness::ImplementedButLiveUnverified,
+    };
+    let found = local_artifacts(&db, &context, role).map_err(|e| match e {
+        LocalQueryError::Database(failure) => failure,
+        LocalQueryError::Context(error) => TypedFailure::new(
+            "ArtifactContextInvalid",
+            format!("the session binary cannot be described in an artifact: {error}"),
+            "run `makingrest-wb session init` again on the game's binary",
+        ),
+    })?;
+    Ok(artifacts_answer(&found))
+}
+
+/// Misses are only counted: a reason or a fact id is of no use outside this machine.
+fn artifacts_answer(found: &LocalArtifacts) -> Value {
+    if found.requested.is_some() {
+        return json!({"binary_sha256": found.binary_sha256, "artifacts": found.artifacts});
+    }
+    let roles: Map<String, Value> = ArtifactRole::ALL
+        .iter()
+        .map(|&role| {
+            let hits = found.artifacts.iter().filter(|a| a.artifact_role == role);
+            let misses = found.misses.iter().filter(|m| m.role == role);
+            let counts = json!({"hits": hits.count(), "misses": misses.count()});
+            (role.to_string(), counts)
+        })
+        .collect();
+    json!({"binary_sha256": found.binary_sha256, "roles": roles})
+}
+
+/// Artifacts name only some engines. Any other is unknown to them.
+fn supported_engine(engine: String) -> String {
+    match engine.as_str() {
+        "unity_mono" | "unity_il2cpp" | "source" | "unreal" | "proprietary" => engine,
+        _ => "unknown".into(),
+    }
+}
+
+/// The hash of the confirmed facts of the binary, which are the evidence its artifacts have.
+/// The same facts always give the same hash. The text of their sources is not in it.
+fn evidence_digest(db: &BinaryDb, binary_id: &str) -> Result<String, TypedFailure> {
+    let mut facts: Vec<String> = db
+        .facts(binary_id)?
+        .iter()
+        .filter(|f| f.status == makingrest_wbcore::FactStatus::Confirmed && !f.stale)
+        .map(|f| json!([f.kind, f.key, f.value]).to_string())
+        .collect();
+    facts.sort();
+    let digest = Sha256::digest(json!([binary_id, facts]).to_string());
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// One search of a `db find` batch. A field left out means what it does for a single find.
@@ -388,6 +519,10 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
                 .filter(|f| id.as_deref().is_none_or(|id| f.binary_id == id))
                 .collect();
             common::print_json(&json!({"ok": true, "count": stale.len(), "facts": stale}))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        DbCmd::Artifacts { role } => {
+            println!("{}", artifacts(role)?);
             Ok(ExitCode::SUCCESS)
         }
     }

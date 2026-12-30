@@ -3,7 +3,7 @@
 use crate::schema;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Source, TypedFailure};
-use rusqlite::{Connection, Row, ToSql, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, Row, ToSql, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -179,6 +179,68 @@ pub fn open_conn(path: &std::path::Path) -> Result<Connection, TypedFailure> {
         .unwrap_or_default();
     schema::migrate(&conn)?;
     Ok(conn)
+}
+
+/// Opens the SQLite file at `path` for reading only, as one snapshot, or gives `None` when
+/// there is no such file. The file is never created, migrated, or changed.
+pub(crate) fn open_read_only(path: &std::path::Path) -> Result<Option<Connection>, TypedFailure> {
+    let failed = |message: String| {
+        TypedFailure::new(
+            "DbOpenFailed",
+            message,
+            "check that the DB file is readable and not corrupt",
+        )
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(failed(format!("{} is not a file", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(format!("could not read {}: {e}", path.display()))),
+    }
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::Path::new(&name).exists()
+    };
+    // Even a read-only connection makes `-wal` and `-shm` files for a DB in WAL mode, unless
+    // it is told that the file cannot change. With no log beside it, no one has it open.
+    let settled = !beside("-wal") && !beside("-journal");
+    let uri = file_uri(path, settled)
+        .ok_or_else(|| failed(format!("{} is not a Unicode path", path.display())))?;
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| failed(format!("could not open {}: {e}", path.display())))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(db_err("busy_timeout"))?;
+    // Never committed: it only makes every read see the same state.
+    conn.execute_batch("BEGIN").map_err(db_err("begin"))?;
+    Ok(Some(conn))
+}
+
+/// `path` as an SQLite URI, or `None` when it is not Unicode.
+fn file_uri(path: &std::path::Path, immutable: bool) -> Option<String> {
+    let path = path.to_str()?;
+    let mut uri = String::from("file:");
+    // What follows two slashes would be taken for a host.
+    if path.starts_with("//") {
+        uri.push_str("//");
+    }
+    for c in path.chars() {
+        match c {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            c => uri.push(c),
+        }
+    }
+    if immutable {
+        uri.push_str("?immutable=1");
+    }
+    Some(uri)
 }
 
 pub(crate) fn db_err(what: &str) -> impl Fn(rusqlite::Error) -> TypedFailure + '_ {

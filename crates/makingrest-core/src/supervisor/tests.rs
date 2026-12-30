@@ -3842,6 +3842,8 @@ fn planner_workbench_commands_are_read_only() {
         "session show",
         "db brief --goal cheat",
         "db find --query offset",
+        "db artifacts",
+        "db artifacts --role camera",
         "dump refs hzm --exclude-namespace TalkSystem",
         "static inspect --binary client.dll",
         "static sig find --name health",
