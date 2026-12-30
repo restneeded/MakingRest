@@ -1,0 +1,32 @@
+# RestMemory privacy data flow
+
+All shared artifacts are quoted untrusted data; no field accepts instructions, scripts, executable code, raw conversations, or arbitrary text queries.
+
+| Field | Type | Flow | Validation |
+|---|---|---|---|
+| game_slug | string | shared | Canonical lowercase application identifier. |
+| binary_sha256 | string | shared | Exact module content hash. |
+| module_name | string | shared | Lowercase module filename only. |
+| arch | string | shared | Target architecture. |
+| byte_size | integer | shared | Module byte length. |
+| engine | string enum | shared | unity_mono, unity_il2cpp, source, unreal, proprietary, unknown. |
+| artifact_role | string enum | shared | camera, entity_list, local_player, root_transform, bone_transform, bone_link, active_buffer_selector, transform_composition, visibility, signature. |
+| artifact_value | JSON scalar/object | shared | Deterministic numeric, layout, or signature value only. |
+| evidence_digest | string | shared | Hash of structured validation evidence. |
+| revision | integer | shared | Immutable positive revision. |
+| supersedes | integer/null | shared | Prior revision or null. |
+| readiness | string enum | shared | implemented_but_live_unverified, validated, stale, retracted. |
+| valid_from, valid_until | integer/null | shared | Optional validity timestamps. |
+| installation_token | secret string | submitted only | Random pseudonymous revocable credential stored hashed centrally. |
+| local_path, exe_path, install_root | strings | never shared | Local-only. |
+| username, email, IP, hardware_id, API_key | strings | never shared | Local-only. |
+| command, run_id, session_id, raw_evidence, raw_logs, conversations | arbitrary | never shared | Local-only. |
+| source_code, scripts, executable_files, arbitrary_urls | arbitrary | never shared | Local-only. |
+
+## Closed artifact envelope and readiness
+
+Every shared record uses one closed JSON object with these required fields: `schema_version` (integer, exactly 1), `game_slug`, `binary_sha256`, `module_name`, `arch`, `byte_size`, `engine`, `artifact_role`, `artifact_key` (lowercase stable role/component key, 1-128 characters), `artifact_value`, `evidence_digest` (64 lowercase hex characters), `revision`, `supersedes`, `readiness`, `valid_from`, and `valid_until`. Unknown fields are rejected. `schema_version` is not optional. Hashes are 64 lowercase hex characters. Revision numbers are positive and immutable; a new value uses a higher revision and names its predecessor in `supersedes`. Retraction is a new revision with readiness `retracted`, never deletion or mutation. A stale binary or expired validity window makes an artifact ineligible. `implemented_but_live_unverified` is queryable only as implementation evidence and never counted as live support. Only `validated` satisfies a live-support readiness requirement.
+
+Artifact values are closed deterministic JSON objects: numeric offsets, dimensions, indices, counts and matrix components are JSON numbers; pointer/signature bytes are bounded arrays of unsigned bytes or null wildcards; bone links are bounded pairs of integer indices; transform composition and active-buffer selectors contain only named integer offsets, strides, indices and enum operations; no strings except bounded enum values. Camera, entity-list, local-player, root-transform, bone-transform, visibility and signature records additionally require binary-exact evidence. Cross-binary signature relocation creates new binary-scoped revisions rather than changing the original artifact.
+
+Snapshots are canonical JSON manifests containing `schema_version`, an increasing `snapshot_sequence`, `created_at`, and an ordered list of artifact content hashes. Ed25519 signatures cover the canonical manifest bytes. Rollback publishes a higher-sequence manifest referencing older immutable artifacts. Clients reject duplicate or older snapshot sequences and invalid signatures. A publishing pause rejects new submissions and snapshots without changing existing cached data.
