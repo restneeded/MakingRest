@@ -83,7 +83,7 @@ impl ArtifactSlot {
         }
     }
 
-    fn parts(&self) -> [&str; 6] {
+    pub(crate) fn parts(&self) -> [&str; 6] {
         [
             &self.game_slug,
             &self.binary_sha256,

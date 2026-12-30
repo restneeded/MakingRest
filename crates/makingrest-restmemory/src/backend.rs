@@ -114,7 +114,7 @@ impl State {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryStore(Arc<RwLock<State>>);
 
-/// Keeps everything in memory, for tests and until there is a database.
+/// Keeps everything in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryBackend(MemoryStore);
 

@@ -1,0 +1,370 @@
+//! Storage in PostgreSQL. The tables and their rules are in `migrations/`.
+//!
+//! Every write first locks the one row of `restmemory_control`, in the transaction that
+//! stores. Submissions share that lock. A pause and a snapshot take it alone, so they wait for
+//! the submissions that are under way, and later ones wait for them.
+
+use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
+use crate::backend::{Append, AppendSnapshot, ArtifactBackend, BackendError, SnapshotSource};
+use crate::snapshot::SignedSnapshot;
+use makingrest_bindb::restmemory::ArtifactEnvelope;
+use postgres::types::ToSql;
+use postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// The version of a migration is its index plus 1.
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_artifact_ledger.sql")];
+
+/// Lets one process at a time migrate. The number only has to be the same everywhere.
+const LOCK_MIGRATIONS: &str = "SELECT pg_advisory_xact_lock(7236542098113)";
+const CREATE_MIGRATIONS: &str = "CREATE TABLE IF NOT EXISTS restmemory_migrations \
+     (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())";
+const MIGRATED_VERSION: &str = "SELECT coalesce(max(version), 0) FROM restmemory_migrations";
+const INSERT_MIGRATION: &str = "INSERT INTO restmemory_migrations (version) VALUES ($1)";
+
+const PAUSED: &str = "SELECT publishing_paused FROM restmemory_control";
+/// For a submission. After waiting for a pause it returns what that pause stored.
+const PAUSED_FOR_SHARE: &str = "SELECT publishing_paused FROM restmemory_control FOR SHARE";
+/// Comes before [`PAUSED_FOR_UPDATE`]. New `FOR SHARE` locks can overtake one that waits for
+/// `FOR UPDATE`, so steady submissions could hold up a pause without end. Table locks queue,
+/// and this one conflicts with that of `FOR SHARE` but not with plain reading.
+const LOCK_CONTROL: &str = "LOCK TABLE restmemory_control IN EXCLUSIVE MODE";
+const PAUSED_FOR_UPDATE: &str = "SELECT publishing_paused FROM restmemory_control FOR UPDATE";
+const SET_PAUSED: &str = "UPDATE restmemory_control SET publishing_paused = $1";
+
+const HISTORY: &str = "SELECT content_hash, envelope FROM restmemory_artifacts \
+     WHERE game_slug = $1 AND binary_sha256 = $2 AND module_name = $3 AND arch = $4 \
+     AND artifact_role = $5 AND artifact_key = $6 ORDER BY revision";
+const HEAD: &str = "SELECT content_hash, envelope FROM restmemory_artifacts \
+     WHERE game_slug = $1 AND binary_sha256 = $2 AND module_name = $3 AND arch = $4 \
+     AND artifact_role = $5 AND artifact_key = $6 ORDER BY revision DESC LIMIT 1";
+const HEADS: &str = "SELECT content_hash, envelope FROM restmemory_heads \
+     WHERE binary_sha256 = $1 AND ($2::text IS NULL OR artifact_role = $2) \
+     ORDER BY game_slug, binary_sha256, module_name, arch, artifact_role, artifact_key";
+const ALL_HEADS: &str = "SELECT content_hash, envelope FROM restmemory_heads \
+     ORDER BY game_slug, binary_sha256, module_name, arch, artifact_role, artifact_key";
+const RETRACTIONS: &str = "SELECT content_hash, envelope FROM restmemory_current_retractions \
+     ORDER BY game_slug, binary_sha256, module_name, arch, artifact_role, artifact_key";
+const ARTIFACT: &str =
+    "SELECT content_hash, envelope FROM restmemory_artifacts WHERE content_hash = $1";
+/// Waits for a simultaneous insert of the same revision, and then stores nothing.
+const INSERT_ARTIFACT: &str = "INSERT INTO restmemory_artifacts \
+     (game_slug, binary_sha256, module_name, arch, artifact_role, artifact_key, \
+     revision, supersedes, readiness, content_hash, envelope) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING";
+
+/// Rows are only ever added, so their number changes with each. The highest of some counter
+/// would not do: transactions can commit in another order than they took their numbers in.
+const VERSION: &str = "SELECT (SELECT count(*) FROM restmemory_artifacts) \
+     + (SELECT count(*) FROM restmemory_snapshots)";
+const LATEST_SEQUENCE: &str = "SELECT coalesce(max(sequence), 0) FROM restmemory_snapshots";
+const SNAPSHOT: &str = "SELECT manifest, signature FROM restmemory_snapshots WHERE sequence = $1";
+const INSERT_SNAPSHOT: &str = "INSERT INTO restmemory_snapshots \
+     (sequence, previous_sequence, manifest, signature) \
+     VALUES ($1::bigint, nullif($1::bigint - 1, 0), $2, $3)";
+
+impl From<postgres::Error> for BackendError {
+    fn from(error: postgres::Error) -> Self {
+        Self(Box::new(error))
+    }
+}
+
+fn corrupt(what: &'static str) -> BackendError {
+    BackendError(what.into())
+}
+
+/// Keeps everything in PostgreSQL.
+///
+/// It has one connection, which its calls take in turn; open several for more. A lost
+/// connection stays lost, and every call fails until there is a new backend. If it is lost
+/// during a write, that write may still have been stored: submitting the artifact again then
+/// is a conflict whose head is that artifact, and a pause can simply be repeated.
+///
+/// The calls block, and must not be made on a thread that runs async tasks.
+pub struct PostgresBackend(Mutex<Client>);
+
+impl PostgresBackend {
+    /// `client` needs a database that [`Self::migrate`] was run on. How it connects, and
+    /// whether with TLS, is up to the caller.
+    pub fn new(client: Client) -> Self {
+        Self(Mutex::new(client))
+    }
+
+    /// Creates or updates the tables, all or nothing. It does nothing when they are current,
+    /// and fails when they are from a newer version than this.
+    pub fn migrate(client: &mut Client) -> Result<(), BackendError> {
+        let mut tx = begin_write(client)?;
+        tx.batch_execute(LOCK_MIGRATIONS)?;
+        tx.batch_execute(CREATE_MIGRATIONS)?;
+        let applied: i32 = tx.query_one(MIGRATED_VERSION, &[])?.try_get(0)?;
+        let applied = usize::try_from(applied).ok();
+        let pending = applied.and_then(|applied| Some((applied, MIGRATIONS.get(applied..)?)));
+        let (applied, pending) = pending.ok_or(corrupt("unknown database version"))?;
+        for (version, migration) in (applied as i32 + 1..).zip(pending) {
+            tx.batch_execute(migration)?;
+            tx.execute(INSERT_MIGRATION, &[&version])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    // A transaction that a panic leaves behind is rolled back, so the connection is still good.
+    fn client(&self) -> MutexGuard<'_, Client> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Each statement has to see what was committed while it waited for the lock before it, so
+/// this does not depend on the default isolation of the database.
+fn begin_write(client: &mut Client) -> Result<Transaction<'_>, BackendError> {
+    let builder = client.build_transaction();
+    let builder = builder.isolation_level(IsolationLevel::ReadCommitted);
+    Ok(builder.read_only(false).start()?)
+}
+
+/// Without its row this is an error, so that a broken database does not count as not paused.
+fn paused(client: &mut impl GenericClient, sql: &str) -> Result<bool, BackendError> {
+    Ok(client.query_one(sql, &[])?.try_get(0)?)
+}
+
+fn paused_alone(tx: &mut Transaction<'_>) -> Result<bool, BackendError> {
+    tx.batch_execute(LOCK_CONTROL)?;
+    paused(tx, PAUSED_FOR_UPDATE)
+}
+
+fn number(client: &mut impl GenericClient, sql: &str) -> Result<u64, BackendError> {
+    let number: i64 = client.query_one(sql, &[])?.try_get(0)?;
+    u64::try_from(number).map_err(|_| corrupt("stored number is negative"))
+}
+
+/// Stored artifacts are validated like any other, and have to be what their hash says.
+fn artifact(row: &Row) -> Result<SealedArtifact, BackendError> {
+    let envelope = ArtifactEnvelope::from_json(row.try_get("envelope")?);
+    let sealed = envelope.and_then(SealedArtifact::seal);
+    let sealed = sealed.map_err(|error| BackendError(Box::new(error)))?;
+    if ContentHash::parse(row.try_get("content_hash")?) != Some(sealed.hash()) {
+        return Err(corrupt("stored artifact does not match its hash"));
+    }
+    Ok(sealed)
+}
+
+fn artifacts(
+    client: &mut impl GenericClient,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Vec<SealedArtifact>, BackendError> {
+    client.query(sql, params)?.iter().map(artifact).collect()
+}
+
+fn of_slot(
+    client: &mut impl GenericClient,
+    sql: &str,
+    slot: &ArtifactSlot,
+) -> Result<Vec<SealedArtifact>, BackendError> {
+    let [game, binary, module, arch, role, key] = slot.parts();
+    artifacts(client, sql, &[&game, &binary, &module, &arch, &role, &key])
+}
+
+impl ArtifactBackend for PostgresBackend {
+    fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError> {
+        of_slot(&mut *self.client(), HISTORY, slot)
+    }
+
+    fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError> {
+        let role = query.role().map(|role| role.as_str());
+        let params: [&(dyn ToSql + Sync); 2] = [&query.binary_sha256(), &role];
+        artifacts(&mut *self.client(), HEADS, &params)
+    }
+
+    fn artifact(&self, hash: &ContentHash) -> Result<Option<SealedArtifact>, BackendError> {
+        let found = artifacts(&mut *self.client(), ARTIFACT, &[&hash.to_string()]);
+        Ok(found?.pop())
+    }
+
+    fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError> {
+        let mut client = self.client();
+        let mut tx = begin_write(&mut client)?;
+        if paused(&mut tx, PAUSED_FOR_SHARE)? {
+            return Ok(Append::Paused);
+        }
+        let slot = artifact.slot();
+        let current = of_slot(&mut tx, HEAD, &slot)?.pop();
+        let revision = current.as_ref().map_or(0, |head| head.envelope().revision);
+        if artifact.envelope().revision.checked_sub(1) != Some(revision) {
+            return Ok(Append::Conflict(current.map(Box::new)));
+        }
+        let signed = |n: u64| i64::try_from(n).map_err(|_| corrupt("revision is too high"));
+        let [game, binary, module, arch, role, key] = slot.parts();
+        let stored = tx.execute(
+            INSERT_ARTIFACT,
+            &[
+                &game,
+                &binary,
+                &module,
+                &arch,
+                &role,
+                &key,
+                &signed(artifact.envelope().revision)?,
+                &artifact.envelope().supersedes.map(signed).transpose()?,
+                &artifact.envelope().readiness.as_str(),
+                &artifact.hash().to_string(),
+                &artifact.canonical_json(),
+            ],
+        )?;
+        if stored == 0 {
+            // Another submission of this revision was first, and is committed by now.
+            let head = of_slot(&mut tx, HEAD, &slot)?.pop();
+            return Ok(Append::Conflict(head.map(Box::new)));
+        }
+        tx.commit()?;
+        Ok(Append::Stored)
+    }
+
+    fn snapshot_source(&self) -> Result<SnapshotSource, BackendError> {
+        let mut client = self.client();
+        // All statements see the same moment.
+        let builder = client.build_transaction().read_only(true);
+        let mut tx = builder
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()?;
+        let source = SnapshotSource {
+            version: number(&mut tx, VERSION)?,
+            latest_sequence: number(&mut tx, LATEST_SEQUENCE)?,
+            heads: artifacts(&mut tx, ALL_HEADS, &[])?,
+            retractions: artifacts(&mut tx, RETRACTIONS, &[])?,
+        };
+        tx.commit()?;
+        Ok(source)
+    }
+
+    fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError> {
+        let Ok(sequence) = i64::try_from(sequence) else {
+            return Ok(None);
+        };
+        let row = self.client().query_opt(SNAPSHOT, &[&sequence])?;
+        let read = |row: Row| {
+            let signature: &[u8] = row.try_get("signature")?;
+            let signature = signature.try_into();
+            Ok(SignedSnapshot {
+                manifest: row.try_get("manifest")?,
+                signature: signature.map_err(|_| corrupt("stored signature has a wrong size"))?,
+            })
+        };
+        row.map(read).transpose()
+    }
+
+    fn append_snapshot(
+        &self,
+        snapshot: &SignedSnapshot,
+        sequence: u64,
+        version: u64,
+    ) -> Result<AppendSnapshot, BackendError> {
+        let mut client = self.client();
+        let mut tx = begin_write(&mut client)?;
+        if paused_alone(&mut tx)? {
+            return Ok(AppendSnapshot::Paused);
+        }
+        // Nothing else can be stored until this commits, so what is read here stays true.
+        let next = number(&mut tx, LATEST_SEQUENCE)? + 1;
+        if number(&mut tx, VERSION)? != version || sequence != next {
+            return Ok(AppendSnapshot::Conflict);
+        }
+        let sequence = i64::try_from(sequence).map_err(|_| corrupt("sequence is too high"))?;
+        let signature = snapshot.signature.as_slice();
+        tx.execute(
+            INSERT_SNAPSHOT,
+            &[&sequence, &snapshot.manifest, &signature],
+        )?;
+        tx.commit()?;
+        Ok(AppendSnapshot::Stored)
+    }
+
+    fn publishing_paused(&self) -> Result<bool, BackendError> {
+        paused(&mut *self.client(), PAUSED)
+    }
+
+    fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
+        let mut client = self.client();
+        let mut tx = begin_write(&mut client)?;
+        paused_alone(&mut tx)?;
+        tx.execute(SET_PAUSED, &[&paused])?;
+        Ok(tx.commit()?)
+    }
+}
+
+/// These need no database. What the statements do is tested in `tests/postgres.rs`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makingrest_bindb::restmemory::{ArtifactRole, MAX_ARTIFACT_BYTES, Readiness};
+
+    /// The migrations without comments and with single spaces.
+    fn schema() -> String {
+        let lines = MIGRATIONS.iter().flat_map(|sql| sql.lines());
+        let code = lines.map(|line| line.split("--").next().unwrap());
+        let code: Vec<_> = code.flat_map(str::split_whitespace).collect();
+        code.join(" ")
+    }
+
+    /// The quoted values of `column IN (...)`.
+    fn listed(column: &str) -> Vec<String> {
+        let schema = schema();
+        let (_, list) = schema.split_once(&format!("{column} IN (")).unwrap();
+        let (list, _) = list.split_once(')').unwrap();
+        let values = list.split(',').map(|value| value.trim().trim_matches('\''));
+        values.map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_schema_has_the_values_of_the_contract() {
+        let roles: Vec<_> = ArtifactRole::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(listed("artifact_role"), roles);
+        let readiness: Vec<_> = Readiness::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(listed("readiness"), readiness);
+        let size = format!("octet_length(envelope) <= {MAX_ARTIFACT_BYTES}");
+        assert!(schema().contains(&size));
+    }
+
+    #[test]
+    fn histories_are_protected_and_never_changed() {
+        let schema = schema();
+        for table in ["restmemory_artifacts", "restmemory_snapshots"] {
+            for expected in [
+                format!(
+                    "BEFORE UPDATE OR DELETE OR TRUNCATE ON {table} FOR EACH STATEMENT \
+                     EXECUTE FUNCTION restmemory_reject_change()"
+                ),
+                format!("ALTER TABLE {table} ENABLE ALWAYS TRIGGER restmemory_append_only"),
+            ] {
+                assert!(schema.contains(&expected), "{expected}");
+            }
+        }
+        let writes = [INSERT_ARTIFACT, INSERT_SNAPSHOT, INSERT_MIGRATION];
+        assert!(writes.iter().all(|sql| !sql.contains("DO UPDATE")));
+        assert!(SET_PAUSED.starts_with("UPDATE restmemory_control "));
+    }
+
+    #[test]
+    fn writes_lock_the_pause_and_reads_do_not() {
+        assert!(PAUSED_FOR_SHARE.ends_with(" FOR SHARE"));
+        assert!(PAUSED_FOR_UPDATE.ends_with(" FOR UPDATE"));
+        for sql in [
+            PAUSED,
+            HISTORY,
+            HEAD,
+            HEADS,
+            ALL_HEADS,
+            RETRACTIONS,
+            ARTIFACT,
+            VERSION,
+            LATEST_SEQUENCE,
+            SNAPSHOT,
+        ] {
+            assert!(
+                sql.starts_with("SELECT ") && !sql.contains(" FOR "),
+                "{sql}"
+            );
+        }
+        // Current revisions are chosen before anyone looks at their readiness.
+        assert!(!HEADS.contains("readiness") && !HEAD.contains("readiness"));
+    }
+}

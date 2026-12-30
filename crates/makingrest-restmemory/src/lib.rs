@@ -2,13 +2,15 @@
 //!
 //! It keeps append-only histories of artifacts and makes signed snapshots of them. Artifacts
 //! are untrusted data, and what a valid one is stays the rule of
-//! [`makingrest_bindb::restmemory`]. There is no server or database here: storage is behind
-//! [`ArtifactBackend`].
+//! [`makingrest_bindb::restmemory`]. There is no server here. Storage is behind
+//! [`ArtifactBackend`]: in memory, or in PostgreSQL with [`PostgresBackend`].
 
 mod artifact;
 mod backend;
+mod postgres;
 mod snapshot;
 
+pub use self::postgres::PostgresBackend;
 pub use artifact::{ArtifactQuery, ArtifactSlot, ContentHash, Purpose, SealedArtifact};
 pub use backend::{
     Append, AppendSnapshot, ArtifactBackend, BackendError, MemoryBackend, MemoryStore,

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 makingrest-bindb.workspace = true
+postgres = "0.19"
 ring = "0.17"
 serde.workspace = true
 # Content hashes cover matrix components, so a float has to survive being written and read.
