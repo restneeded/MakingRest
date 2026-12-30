@@ -1,14 +1,15 @@
 //! The closed RestMemory artifact envelope of `docs/restmemory-contract.md`.
 //!
 //! Every artifact is untrusted data. Deserializing one validates it, and nothing in it can
-//! hold free text, code, or a path. This module checks artifacts and makes them from facts:
-//! it stores and sends nothing.
+//! hold free text, code, or a path. This module checks artifacts and makes them from facts,
+//! also from those a local binary DB already has: it stores and sends nothing.
 
+use crate::BinaryDb;
 use crate::facts::{BinaryRow, FactRecord};
 use crate::visual::{self, Location, ReadyRole, RoleBinding};
-use makingrest_wbcore::FactStatus;
 use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::ids::unhex;
+use makingrest_wbcore::{FactStatus, TypedFailure};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -109,6 +110,8 @@ macro_rules! string_enum {
         pub enum $name { $($variant),+ }
 
         impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
             }
@@ -572,8 +575,20 @@ impl ArtifactContext<'_> {
     }
 
     fn module_name(&self) -> String {
-        let name = self.binary.path.rsplit(['/', '\\']).next();
-        name.unwrap_or_default().to_ascii_lowercase()
+        file_name(&self.binary.path)
+    }
+
+    /// How the row the DB has of the binary disagrees with the one of the caller. The DB does
+    /// not know every field of every binary.
+    fn contradiction(&self, stored: &BinaryRow) -> Option<ConversionError> {
+        let binary = self.binary;
+        if (stored.size != 0 && stored.size != binary.size)
+            || (stored.arch.is_some() && stored.arch != binary.arch)
+        {
+            return Some(ConversionError::BinaryMismatch);
+        }
+        let renamed = !stored.path.is_empty() && file_name(&stored.path) != self.module_name();
+        renamed.then_some(ConversionError::ModuleMismatch)
     }
 
     fn check_module(&self, module: &str) -> Result<(), ConversionError> {
@@ -744,6 +759,133 @@ pub fn signature_artifact(
     context.envelope(ArtifactRole::Signature, &fact.key, value)
 }
 
+/// Why the local facts could not be asked for artifacts at all. It is never a miss, so that
+/// a wrong call does not look like a binary nothing is known of.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalQueryError {
+    /// No artifact could be made with this context, whatever the facts are.
+    Context(ConversionError),
+    Database(TypedFailure),
+}
+
+impl fmt::Display for LocalQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Context(error) => error.fmt(f),
+            Self::Database(failure) => f.write_str(&failure.message),
+        }
+    }
+}
+
+impl std::error::Error for LocalQueryError {}
+
+impl From<TypedFailure> for LocalQueryError {
+    fn from(failure: TypedFailure) -> Self {
+        Self::Database(failure)
+    }
+}
+
+/// A role, or one signature, that the local facts make no artifact of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactMiss {
+    pub role: ArtifactRole,
+    /// The local id of the signature fact that was refused. Its key is not here, because it
+    /// can be private text. `None` when the miss is of the whole role.
+    pub fact_id: Option<i64>,
+    pub reason: ConversionError,
+}
+
+/// What the local facts of one exact binary answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalArtifacts {
+    pub binary_sha256: String,
+    /// The one role that was asked for, or `None` for all of them.
+    pub requested: Option<ArtifactRole>,
+    /// The hits, in the order of [`ArtifactRole::ALL`] and then of the signature keys.
+    pub artifacts: Vec<ArtifactEnvelope>,
+    /// Every role that was asked for has a hit or a miss. Only signatures can have both.
+    pub misses: Vec<ArtifactMiss>,
+}
+
+impl LocalArtifacts {
+    pub fn hits(&self) -> usize {
+        self.artifacts.len()
+    }
+
+    /// Whether there is an artifact of `role`.
+    pub fn is_hit(&self, role: ArtifactRole) -> bool {
+        self.artifacts.iter().any(|a| a.artifact_role == role)
+    }
+}
+
+/// Makes every artifact, or those of `role`, that the current confirmed facts in `db` have for
+/// exactly the binary of `context`. It only reads, so the same facts always answer the same.
+///
+/// Which revision of a fact is current is the rule of [`BinaryDb::facts`]. When the DB knows
+/// the binary under another module name, size, or architecture, every role is a miss.
+pub fn local_artifacts(
+    db: &BinaryDb,
+    context: &ArtifactContext<'_>,
+    role: Option<ArtifactRole>,
+) -> Result<LocalArtifacts, LocalQueryError> {
+    let binary = context.binary;
+    let probe = ArtifactValue::Layout(LayoutValue {
+        offset: Some(0),
+        ..Default::default()
+    });
+    context
+        .envelope(ArtifactRole::Camera, "probe", probe)
+        .map_err(LocalQueryError::Context)?;
+
+    let mut found = LocalArtifacts {
+        binary_sha256: binary.binary_id.clone(),
+        requested: role,
+        artifacts: Vec::new(),
+        misses: Vec::new(),
+    };
+    let roles = match &role {
+        Some(role) => std::slice::from_ref(role),
+        None => ArtifactRole::ALL,
+    };
+    let stored = db.binaries()?;
+    let stored = stored.iter().find(|b| b.binary_id == binary.binary_id);
+    if let Some(reason) = stored.and_then(|stored| context.contradiction(stored)) {
+        found.misses.extend(roles.iter().map(|&role| ArtifactMiss {
+            role,
+            fact_id: None,
+            reason,
+        }));
+        return Ok(found);
+    }
+
+    let facts = match role {
+        Some(ArtifactRole::Signature) => db.facts_of_kind(&binary.binary_id, "signature")?,
+        _ => db.facts(&binary.binary_id)?,
+    };
+    for &role in roles {
+        let mut add = |fact_id, result| match result {
+            Ok(artifact) => found.artifacts.push(artifact),
+            Err(reason) => found.misses.push(ArtifactMiss {
+                role,
+                fact_id,
+                reason,
+            }),
+        };
+        if role != ArtifactRole::Signature {
+            add(None, visual_artifact(context, &facts, role));
+            continue;
+        }
+        let mut signatures = facts.iter().filter(|f| f.kind == "signature").peekable();
+        if signatures.peek().is_none() {
+            add(None, Err(ConversionError::MissingFact("signature")));
+        }
+        for fact in signatures {
+            add(Some(fact.id), signature_artifact(context, fact));
+        }
+    }
+    Ok(found)
+}
+
 /// The fact with this kind and key. Two of them would leave open which one is current.
 fn only_fact<'a>(
     facts: &'a [FactRecord],
@@ -800,6 +942,12 @@ fn layout(
         offsets: (!rest.is_empty()).then_some(rest),
         ..Default::default()
     })
+}
+
+/// The last part of a path, in lowercase.
+fn file_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next();
+    name.unwrap_or_default().to_ascii_lowercase()
 }
 
 fn is_sha256(text: &str) -> bool {
@@ -902,6 +1050,9 @@ impl Serialize for ArtifactEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::FactWrite;
+    use makingrest_wbcore::Source;
+    use makingrest_wbcore::source::Provenance;
     use serde_json::{Value, json};
 
     fn sample() -> Value {
@@ -1756,5 +1907,279 @@ mod tests {
             visual_artifact(&bad, &recipe(), ArtifactRole::Camera),
             Err(RestMemoryError::InvalidField("evidence_digest").into())
         );
+    }
+
+    /// Stores `facts` for `binary`, each with a source full of private text.
+    fn store(db: &mut BinaryDb, binary: &BinaryRow, facts: Vec<FactRecord>) {
+        db.upsert_binary(binary).unwrap();
+        let writes: Vec<FactWrite> = facts
+            .into_iter()
+            .map(|fact| {
+                let mut source = Source::new("private-tool", "1", Provenance::StaticTool);
+                source.command = Some("private-command C:\\private-path\\game.exe".into());
+                source.run_id = Some("private-run".into());
+                source.session_id = Some("private-session".into());
+                FactWrite {
+                    binary_id: binary.binary_id.clone(),
+                    kind: fact.kind,
+                    key: fact.key,
+                    value: fact.value,
+                    status: fact.status,
+                    confidence: fact.confidence,
+                    source,
+                    evidence: Some("private-evidence C:\\private-path\\dump.txt".into()),
+                    carried_from: None,
+                }
+            })
+            .collect();
+        db.record_facts(&writes).unwrap();
+    }
+
+    fn stored() -> BinaryDb {
+        let mut db = BinaryDb::open_in_memory().unwrap();
+        let mut facts = recipe();
+        facts.push(signature());
+        store(&mut db, &binary(), facts);
+        db
+    }
+
+    fn query(db: &BinaryDb, binary: &BinaryRow, role: Option<ArtifactRole>) -> LocalArtifacts {
+        local_artifacts(db, &context(binary), role).unwrap()
+    }
+
+    fn fact_id(db: &BinaryDb, kind: &str, key: &str) -> i64 {
+        let fact = db.find_fact(&"a".repeat(64), kind, key).unwrap();
+        fact.unwrap().id
+    }
+
+    #[track_caller]
+    fn assert_miss(
+        db: &BinaryDb,
+        role: ArtifactRole,
+        fact_id: Option<i64>,
+        reason: ConversionError,
+    ) {
+        let miss = ArtifactMiss {
+            role,
+            fact_id,
+            reason,
+        };
+        let narrow = query(db, &binary(), Some(role));
+        assert_eq!((narrow.hits(), narrow.misses), (0, vec![miss]));
+        let all = query(db, &binary(), None);
+        assert!(!all.is_hit(role) && all.misses.contains(&miss));
+    }
+
+    #[test]
+    fn a_second_query_reuses_the_stored_facts_without_a_write() {
+        let db = stored();
+        let changes = || -> i64 {
+            let sql = "SELECT total_changes()";
+            db.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let before = (db.export_jsonl().unwrap(), changes());
+        // From here on SQLite refuses any write.
+        db.conn().pragma_update(None, "query_only", true).unwrap();
+        let first = query(&db, &binary(), None);
+        let second = query(&db, &binary(), None);
+        assert_eq!(first, second);
+        assert_eq!((db.export_jsonl().unwrap(), changes()), before);
+
+        assert_eq!(first.binary_sha256, binary().binary_id);
+        assert_eq!(first.hits(), CONVERTIBLE.len() + 1);
+        for role in CONVERTIBLE.into_iter().chain([ArtifactRole::Signature]) {
+            assert!(first.is_hit(role), "{role}");
+            let narrow = query(&db, &binary(), Some(role));
+            assert_eq!(narrow.requested, Some(role));
+            assert_eq!((narrow.hits(), narrow.misses.len()), (1, 0), "{role}");
+            assert!(first.artifacts.contains(&narrow.artifacts[0]));
+        }
+        // The other roles are the misses.
+        assert_eq!(
+            first.hits() + first.misses.len(),
+            ArtifactRole::ALL.len(),
+            "{:?}",
+            first.misses
+        );
+        for miss in first.misses {
+            assert!(matches!(miss.reason, ConversionError::Unsupported { .. }));
+            assert_miss(&db, miss.role, None, miss.reason);
+        }
+    }
+
+    #[test]
+    fn only_the_exact_binary_is_a_hit() {
+        let mut db = stored();
+        let other = BinaryRow {
+            binary_id: "b".repeat(64),
+            ..binary()
+        };
+        let nothing = query(&db, &other, None);
+        assert_eq!(nothing.hits(), 0);
+        assert_eq!(nothing.misses.len(), ArtifactRole::ALL.len());
+        let missing = |role| {
+            let found = query(&db, &other, Some(role));
+            assert_eq!(found.misses.len(), 1);
+            found.misses[0].reason
+        };
+        assert_eq!(
+            missing(ArtifactRole::Camera),
+            ConversionError::MissingFact("view_matrix")
+        );
+        assert_eq!(
+            missing(ArtifactRole::Signature),
+            ConversionError::MissingFact("signature")
+        );
+
+        let mut facts = recipe();
+        at(&mut facts, "matrix").value["address"]["rva"] = json!(0x7000);
+        store(&mut db, &other, facts);
+        for (binary, offset) in [(binary(), 0x1000), (other, 0x7000)] {
+            let found = query(&db, &binary, Some(ArtifactRole::Camera));
+            let artifact = serde_json::to_value(&found.artifacts[0]).unwrap();
+            assert_eq!(artifact["binary_sha256"], json!(binary.binary_id));
+            assert_eq!(artifact["artifact_value"]["offset"], json!(offset));
+        }
+    }
+
+    #[test]
+    fn a_row_that_contradicts_the_stored_one_is_a_miss() {
+        type Change = fn(&mut BinaryRow);
+        let cases: [(Change, ConversionError); 3] = [
+            (
+                |b| b.path = "C:\\other.dll".into(),
+                ConversionError::ModuleMismatch,
+            ),
+            (|b| b.size = 8192, ConversionError::BinaryMismatch),
+            (
+                |b| b.arch = Some("x86".into()),
+                ConversionError::BinaryMismatch,
+            ),
+        ];
+        let db = stored();
+        for (change, reason) in cases {
+            let mut binary = binary();
+            change(&mut binary);
+            let found = query(&db, &binary, None);
+            assert_eq!(found.hits(), 0);
+            assert_eq!(found.misses.len(), ArtifactRole::ALL.len());
+            assert!(found.misses.iter().all(|m| m.reason == reason));
+        }
+        // The folder of the binary is not a part of what it is.
+        let mut moved = binary();
+        moved.path = "D:\\elsewhere\\game-win64.exe".into();
+        assert_eq!(query(&db, &moved, None), query(&db, &binary(), None));
+    }
+
+    #[test]
+    fn a_fact_of_another_module_is_a_miss() {
+        let mut db = BinaryDb::open_in_memory().unwrap();
+        let mut facts = recipe();
+        at(&mut facts, "matrix").value["address"]["module"] = json!("other.dll");
+        store(&mut db, &binary(), facts);
+        assert_miss(
+            &db,
+            ArtifactRole::Camera,
+            None,
+            ConversionError::ModuleMismatch,
+        );
+        assert!(query(&db, &binary(), None).is_hit(ArtifactRole::LocalPlayer));
+    }
+
+    #[test]
+    fn facts_that_are_not_current_and_confirmed_are_misses() {
+        let mut db = stored();
+        db.mark_stale(fact_id(&db, "binding", "matrix"), "private-reason")
+            .unwrap();
+        db.update_fact_status(fact_id(&db, "binding", "player"), "refute")
+            .unwrap();
+        let mut unconfirmed = fact("field", "Mesh::other", json!({"offset": 0x20}));
+        unconfirmed.status = FactStatus::Observed;
+        let visibility = bound("visibility", from("field", "Mesh::other", "bool"));
+        let list = bound("entity_list", from("binding", "player", "ptr"));
+        store(&mut db, &binary(), vec![unconfirmed, visibility, list]);
+
+        use ArtifactRole as R;
+        for (role, reason) in [
+            (R::Camera, ConversionError::Stale),
+            (R::LocalPlayer, ConversionError::Refuted),
+            (R::EntityList, ConversionError::Refuted),
+            (R::Visibility, ConversionError::Unconfirmed),
+        ] {
+            assert_miss(&db, role, None, reason);
+        }
+        let all = query(&db, &binary(), None);
+        assert!(all.is_hit(R::BoneLink) && all.is_hit(R::Signature));
+        assert_eq!(all.hits(), 2);
+        assert!(!format!("{all:?}").contains("private"));
+    }
+
+    #[test]
+    fn roles_at_the_same_place_conflict() {
+        let mut db = stored();
+        let camera = bound("view_matrix", from("binding", "list", "f32[16]"));
+        store(&mut db, &binary(), vec![camera]);
+        // The role that is checked second is the one that is refused.
+        assert_miss(
+            &db,
+            ArtifactRole::EntityList,
+            None,
+            ConversionError::InvalidFact("entity_list"),
+        );
+    }
+
+    #[test]
+    fn every_signature_is_a_hit_or_a_miss_of_its_own() {
+        let mut db = stored();
+        let mut second = signature();
+        second.key = "actor::tick".into();
+        let mut private = signature();
+        private.key = "c:/private-path/game.exe".into();
+        store(&mut db, &binary(), vec![second, private]);
+        let found = query(&db, &binary(), Some(ArtifactRole::Signature));
+        let keys: Vec<_> = found.artifacts.iter().map(|a| &*a.artifact_key).collect();
+        assert_eq!(keys, ["signature/actor::tick", "signature/camera::update"]);
+        assert_eq!(
+            found.misses,
+            [ArtifactMiss {
+                role: ArtifactRole::Signature,
+                fact_id: Some(fact_id(&db, "signature", "c:/private-path/game.exe")),
+                reason: RestMemoryError::InvalidField("artifact_key").into(),
+            }]
+        );
+        assert!(!format!("{found:?}").contains("private"));
+    }
+
+    #[test]
+    fn a_local_result_has_no_private_provenance() {
+        let found = query(&stored(), &binary(), None);
+        assert_eq!(found.hits(), CONVERTIBLE.len() + 1);
+        let mut text = format!("{found:?}");
+        for artifact in &found.artifacts {
+            assert_eq!(artifact.evidence_digest, DIGEST);
+            text.push_str(&serde_json::to_string(artifact).unwrap());
+        }
+        for miss in &found.misses {
+            text.push_str(&miss.reason.to_string());
+        }
+        for private in ["private", "somebody", "Users"] {
+            assert!(!text.contains(private), "{private}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_context_is_an_error_and_not_a_miss() {
+        let binary = binary();
+        let bad = ArtifactContext {
+            evidence_digest: "raw text",
+            ..context(&binary)
+        };
+        let error = RestMemoryError::InvalidField("evidence_digest").into();
+        for role in [None, Some(ArtifactRole::Camera)] {
+            assert_eq!(
+                local_artifacts(&stored(), &bad, role),
+                Err(LocalQueryError::Context(error))
+            );
+        }
     }
 }
