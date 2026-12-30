@@ -3,17 +3,27 @@
 //! Every write first locks the one row of `restmemory_control`, in the transaction that
 //! stores. Submissions share that lock. A pause and a snapshot take it alone, so they wait for
 //! the submissions that are under way, and later ones wait for them.
+//!
+//! Installations are apart from that. What one of them does locks its own row, so its requests
+//! are admitted one after the other and those of others do not wait.
 
 use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
 use crate::backend::{Append, AppendSnapshot, ArtifactBackend, BackendError, SnapshotSource};
+use crate::installation::{
+    Admission, DAY, Denied, Installation, InstallationBackend, MINUTE, TokenHash, Usage,
+};
 use crate::snapshot::SignedSnapshot;
 use makingrest_bindb::restmemory::ArtifactEnvelope;
 use postgres::types::ToSql;
 use postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use uuid::Uuid;
 
 /// The version of a migration is its index plus 1.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_artifact_ledger.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_artifact_ledger.sql"),
+    include_str!("../migrations/0002_installations.sql"),
+];
 
 /// Lets one process at a time migrate. The number only has to be the same everywhere.
 const LOCK_MIGRATIONS: &str = "SELECT pg_advisory_xact_lock(7236542098113)";
@@ -62,6 +72,23 @@ const SNAPSHOT: &str = "SELECT manifest, signature FROM restmemory_snapshots WHE
 const INSERT_SNAPSHOT: &str = "INSERT INTO restmemory_snapshots \
      (sequence, previous_sequence, manifest, signature) \
      VALUES ($1::bigint, nullif($1::bigint - 1, 0), $2, $3)";
+
+const INSERT_INSTALLATION: &str =
+    "INSERT INTO restmemory_installations (installation_id, token_hash) VALUES ($1, $2)";
+const REVOKE: &str =
+    "UPDATE restmemory_installations SET revoked = true WHERE installation_id = $1";
+const INSTALLATION: &str =
+    "SELECT token_hash, revoked FROM restmemory_installations WHERE installation_id = $1";
+/// After waiting for a revocation it returns that.
+const INSTALLATION_FOR_UPDATE: &str = "SELECT token_hash, revoked FROM restmemory_installations \
+     WHERE installation_id = $1 FOR UPDATE";
+const USAGE: &str = "SELECT coalesce(bool_or(nonce = $2), false), \
+     count(*) FILTER (WHERE admitted_at > $3), count(*) FILTER (WHERE admitted_at > $4) \
+     FROM restmemory_admissions WHERE installation_id = $1";
+const DELETE_EXPIRED: &str =
+    "DELETE FROM restmemory_admissions WHERE installation_id = $1 AND admitted_at <= $2";
+const INSERT_ADMISSION: &str = "INSERT INTO restmemory_admissions \
+     (installation_id, nonce, admitted_at) VALUES ($1, $2, $3)";
 
 impl From<postgres::Error> for BackendError {
     fn from(error: postgres::Error) -> Self {
@@ -134,6 +161,23 @@ fn paused_alone(tx: &mut Transaction<'_>) -> Result<bool, BackendError> {
 fn number(client: &mut impl GenericClient, sql: &str) -> Result<u64, BackendError> {
     let number: i64 = client.query_one(sql, &[])?.try_get(0)?;
     u64::try_from(number).map_err(|_| corrupt("stored number is negative"))
+}
+
+fn installation(
+    tx: &mut Transaction<'_>,
+    sql: &str,
+    id: Uuid,
+) -> Result<Option<Installation>, BackendError> {
+    let read = |row: Row| {
+        let hash: &[u8] = row.try_get("token_hash")?;
+        let hash = hash.try_into();
+        let hash = hash.map_err(|_| corrupt("stored token hash has a wrong size"))?;
+        Ok(Installation {
+            token_hash: TokenHash::from_bytes(hash),
+            revoked: row.try_get("revoked")?,
+        })
+    };
+    tx.query_opt(sql, &[&id])?.map(read).transpose()
 }
 
 /// Stored artifacts are validated like any other, and have to be what their hash says.
@@ -288,6 +332,57 @@ impl ArtifactBackend for PostgresBackend {
         paused_alone(&mut tx)?;
         tx.execute(SET_PAUSED, &[&paused])?;
         Ok(tx.commit()?)
+    }
+}
+
+impl InstallationBackend for PostgresBackend {
+    fn enrol(&self, installation_id: Uuid, token_hash: &TokenHash) -> Result<(), BackendError> {
+        let hash = token_hash.as_bytes().as_slice();
+        self.client()
+            .execute(INSERT_INSTALLATION, &[&installation_id, &hash])?;
+        Ok(())
+    }
+
+    fn revoke(&self, installation_id: Uuid) -> Result<bool, BackendError> {
+        let mut client = self.client();
+        let mut tx = begin_write(&mut client)?;
+        let found = tx.execute(REVOKE, &[&installation_id])? != 0;
+        tx.commit()?;
+        Ok(found)
+    }
+
+    fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
+        let id = admission.installation_id;
+        let mut client = self.client();
+        let mut tx = begin_write(&mut client)?;
+        // Once without a lock, so that wrong tokens cannot hold up the installation, and once
+        // with it, because it can have been revoked in between.
+        for sql in [INSTALLATION, INSTALLATION_FOR_UPDATE] {
+            let stored = installation(&mut tx, sql, id)?;
+            if let Err(denied) = admission.authenticate(stored.as_ref()) {
+                return Ok(Err(denied));
+            }
+        }
+        let nonce = admission.nonce.as_slice();
+        let minute = admission.now.saturating_sub(MINUTE);
+        let day = admission.now.saturating_sub(DAY);
+        let row = tx.query_one(USAGE, &[&id, &nonce, &minute, &day])?;
+        let count = |index: usize| -> Result<u64, BackendError> {
+            let count: i64 = row.try_get(index)?;
+            u64::try_from(count).map_err(|_| corrupt("a count is negative"))
+        };
+        let usage = Usage {
+            nonce_used: row.try_get(0)?,
+            last_minute: count(1)?,
+            last_day: count(2)?,
+        };
+        if let Err(denied) = admission.check_usage(&usage) {
+            return Ok(Err(denied));
+        }
+        tx.execute(DELETE_EXPIRED, &[&id, &day])?;
+        tx.execute(INSERT_ADMISSION, &[&id, &nonce, &admission.now])?;
+        tx.commit()?;
+        Ok(Ok(()))
     }
 }
 

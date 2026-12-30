@@ -18,6 +18,9 @@ All shared artifacts are quoted untrusted data; no field accepts instructions, s
 | readiness | string enum | shared | implemented_but_live_unverified, validated, stale, retracted. |
 | valid_from, valid_until | integer/null | shared | Optional validity timestamps. |
 | installation_token | secret string | submitted only | Random pseudonymous revocable credential stored hashed centrally. |
+| installation_id | UUID | submitted only | Random identifier of the installation, assigned at enrolment. |
+| nonce | 16 bytes | submitted only | Random, used for one submission. Stored for at least a day, then deleted with the next admitted submission. |
+| timestamp | integer | submitted only | Time of the submission in Unix seconds. Not stored. |
 | local_path, exe_path, install_root | strings | never shared | Local-only. |
 | username, email, IP, hardware_id, API_key | strings | never shared | Local-only. |
 | command, run_id, session_id, raw_evidence, raw_logs, conversations | arbitrary | never shared | Local-only. |
@@ -32,6 +35,12 @@ Artifact values are closed deterministic JSON objects: numeric offsets, dimensio
 Snapshots are canonical JSON manifests containing `schema_version`, an increasing `snapshot_sequence`, `created_at`, and an ordered list of artifact content hashes. Ed25519 signatures cover the canonical manifest bytes. Rollback publishes a higher-sequence manifest referencing older immutable artifacts. Clients reject duplicate or older snapshot sequences and invalid signatures. A publishing pause rejects new submissions and snapshots without changing existing cached data.
 
 The artifact slot is `(game_slug, binary_sha256, module_name, arch, artifact_role, artifact_key)`. Revisions within a slot are contiguous: revision 1 has no predecessor and each later revision names `revision - 1`. Submissions include `expected_revision`; the server inserts exactly `expected_revision + 1` or returns a conflict with the current head, never automatically retrying with a different expectation. Current state is derived from the highest revision before readiness or validity filtering, so an older validated value never reappears after retraction. Storage rejects update, delete, and truncate operations on artifact history. Every signed snapshot manifest includes all current retractions as well as artifact hashes; clients apply retractions before artifacts, including during rollback, so a rollback can never restore a known-retracted value.
+
+## Installations
+
+Enrolment is public and creates a random `installation_id` and a random `installation_token`, which is returned once. Only the id, the SHA-256 of the token, and whether it is revoked are stored. Nothing about the user, network, or machine is asked for or stored. Revocation is permanent.
+
+Every submission carries the id, the token, a `nonce` and a `timestamp`. It is admitted only if the token is right and not revoked, the timestamp is at most 300 seconds from the time of the server, the installation has not used the nonce before, and its limits per minute and per day are not reached. A submission that is not admitted reaches no artifact storage and leaves nothing behind. One that is admitted counts, and its nonce is used up, even if its artifact is then rejected. The reasons are `unauthorized`, `revoked`, `timestamp_out_of_window`, `replayed`, `rate_limited` and `quota_exceeded`; an unknown installation and a wrong token are both `unauthorized`. No reason, error, or log contains a token.
 
 ## Layout offsets and addresses
 

@@ -1,10 +1,14 @@
 //! The storage RestMemory needs, and one that is only in memory.
 
 use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
+use crate::installation::{
+    Admission, DAY, Denied, Installation, InstallationBackend, MINUTE, TokenHash, Usage,
+};
 use crate::snapshot::SignedSnapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use uuid::Uuid;
 
 /// The storage failed. This is never used for a conflict.
 #[derive(Debug)]
@@ -101,7 +105,11 @@ struct State {
     /// The sequence of a snapshot is its index plus 1.
     snapshots: Vec<SignedSnapshot>,
     publishing_paused: bool,
+    installations: HashMap<Uuid, (Installation, Admissions)>,
 }
+
+/// When each nonce was admitted.
+type Admissions = HashMap<[u8; 16], i64>;
 
 impl State {
     fn version(&self) -> u64 {
@@ -209,5 +217,56 @@ impl ArtifactBackend for MemoryBackend {
     fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
         self.write().publishing_paused = paused;
         Ok(())
+    }
+}
+
+impl InstallationBackend for MemoryBackend {
+    fn enrol(&self, installation_id: Uuid, token_hash: &TokenHash) -> Result<(), BackendError> {
+        let mut state = self.write();
+        if state.installations.contains_key(&installation_id) {
+            return Err(BackendError("the installation exists".into()));
+        }
+        let installation = Installation {
+            token_hash: token_hash.clone(),
+            revoked: false,
+        };
+        let new = (installation, Admissions::new());
+        state.installations.insert(installation_id, new);
+        Ok(())
+    }
+
+    fn revoke(&self, installation_id: Uuid) -> Result<bool, BackendError> {
+        let mut state = self.write();
+        let found = state.installations.get_mut(&installation_id);
+        Ok(found
+            .map(|(installation, _)| installation.revoked = true)
+            .is_some())
+    }
+
+    fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
+        let mut state = self.write();
+        let found = state.installations.get_mut(&admission.installation_id);
+        if let Err(denied) = admission.authenticate(found.as_ref().map(|found| &found.0)) {
+            return Ok(Err(denied));
+        }
+        let Some((_, admissions)) = found else {
+            return Ok(Err(Denied::Unauthorized));
+        };
+        let since = |seconds| {
+            let start = admission.now.saturating_sub(seconds);
+            admissions.values().filter(|at| **at > start).count() as u64
+        };
+        let usage = Usage {
+            nonce_used: admissions.contains_key(&admission.nonce),
+            last_minute: since(MINUTE),
+            last_day: since(DAY),
+        };
+        if let Err(denied) = admission.check_usage(&usage) {
+            return Ok(Err(denied));
+        }
+        let expired = admission.now.saturating_sub(DAY);
+        admissions.retain(|_, at| *at > expired);
+        admissions.insert(admission.nonce, admission.now);
+        Ok(Ok(()))
     }
 }

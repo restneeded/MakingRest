@@ -4,9 +4,13 @@
 //! are untrusted data, and what a valid one is stays the rule of
 //! [`makingrest_bindb::restmemory`]. There is no server here. Storage is behind
 //! [`ArtifactBackend`]: in memory, or in PostgreSQL with [`PostgresBackend`].
+//!
+//! [`RestMemory`] trusts its caller. Submissions from outside go through
+//! [`InstallationRegistry::submit_json`], which first checks who sends them and how often.
 
 mod artifact;
 mod backend;
+mod installation;
 mod postgres;
 mod snapshot;
 
@@ -16,17 +20,22 @@ pub use backend::{
     Append, AppendSnapshot, ArtifactBackend, BackendError, MemoryBackend, MemoryStore,
     SnapshotSource,
 };
+pub use installation::{
+    Admission, Denied, Enrolment, InstallationBackend, InstallationRegistry, InstallationToken,
+    Limits, SubmissionRequest, TIMESTAMP_WINDOW, TokenHash,
+};
 pub use snapshot::{
     MAX_MANIFEST_BYTES, PublicKey, SignedSnapshot, SnapshotClient, SnapshotError, SnapshotManifest,
     SnapshotSigner,
 };
+pub use uuid::Uuid;
 
 use makingrest_bindb::restmemory::{
     ArtifactEnvelope, Readiness, RestMemoryError, validate_history,
 };
 use std::fmt;
 
-/// Why nothing was stored or answered. No message repeats text of an artifact.
+/// Why nothing was stored or answered. No message repeats text of an artifact or a token.
 #[derive(Debug)]
 pub enum Error {
     /// The artifact breaks the contract.
@@ -54,6 +63,10 @@ pub enum Error {
     SnapshotConflict,
     /// An administrator paused publishing. Nothing is stored until it is resumed.
     PublishingPaused,
+    /// The request of an installation was not admitted.
+    Denied(Denied),
+    /// The system has no secure random bytes.
+    NoRandomness,
     Backend(BackendError),
 }
 
@@ -84,6 +97,8 @@ impl fmt::Display for Error {
             Self::UnknownSnapshot(sequence) => write!(f, "there is no snapshot {sequence}"),
             Self::SnapshotConflict => f.write_str("artifacts changed while the snapshot was made"),
             Self::PublishingPaused => f.write_str("publishing is paused"),
+            Self::Denied(denied) => write!(f, "submission denied: {denied}"),
+            Self::NoRandomness => f.write_str("no secure random bytes"),
             Self::Backend(error) => error.fmt(f),
         }
     }

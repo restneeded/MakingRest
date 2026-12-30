@@ -2494,6 +2494,8 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "subtle",
+ "uuid",
 ]
 
 [[package]]
@@ -3386,6 +3388,7 @@ dependencies = [
  "bytes",
  "fallible-iterator 0.2.0",
  "postgres-protocol",
+ "uuid",
 ]
 
 [[package]]
