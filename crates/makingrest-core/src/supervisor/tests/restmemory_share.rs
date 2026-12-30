@@ -10,9 +10,10 @@ use makingrest_restmemory::{Limits, MemoryBackend, SnapshotSigner, TokenHashKey}
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-const ENROL: &str = "POST /v1/installations";
+pub(super) const ENROL: &str = "POST /v1/installations";
 const SUBMIT: &str = "POST /v1/artifacts";
 pub(super) const LIST: &str = "POST /v1/diagnostics/list";
+pub(super) const PRESENCE: &str = "POST /v1/presence";
 
 fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
@@ -62,6 +63,7 @@ impl Server {
                         method: &method,
                         target: &target,
                         content_type: content_type.as_deref(),
+                        cookie: None,
                         content_length: Some(body.len()),
                         body: &mut body.as_bytes(),
                     },
@@ -89,6 +91,7 @@ impl Server {
             method,
             target,
             content_type: Some("application/json"),
+            cookie: None,
             content_length: Some(body.len()),
             body: &mut body.as_bytes(),
         };
@@ -209,8 +212,8 @@ fn a_run_shares_what_it_confirmed_and_says_only_how_much() {
 
     let seen = server.seen();
     let lines: Vec<_> = seen.iter().map(|(line, _)| line.as_str()).collect();
-    assert_eq!(lines, [ENROL, SUBMIT]);
-    let body = &seen[1].1;
+    assert_eq!(lines, [ENROL, PRESENCE, PRESENCE, LIST, SUBMIT]);
+    let body = &seen[4].1;
     assert!(body.contains("camera/view_matrix") && body.contains(&hash));
     for private in ["somebody", "secret-tool", "notes.txt", "run-1", "Games"] {
         assert!(!body.contains(private), "{private}: {body}");
@@ -231,21 +234,19 @@ fn a_run_shares_what_it_confirmed_and_says_only_how_much() {
     let events = finish(&mut h, Some(&game));
     assert_eq!(events[0]["conflicts"], 1, "{events:?}");
     assert_eq!(events[0]["outcome"], "done");
-    assert_eq!(server.lines(), [LIST, SUBMIT]);
+    assert_eq!(server.lines(), [PRESENCE, LIST, SUBMIT]);
 }
 
 #[test]
-fn nothing_is_sent_when_sharing_is_off_or_not_set_up() {
+fn nothing_is_shared_when_sharing_is_off_or_not_set_up() {
     let mut h = Harness::new();
     let server = Server::new();
     let (game, hash) = game_with_a_fact(&mut h);
     camera(&h, &hash, "run-1", "confirmed", 0x1000);
 
     assert!(finish(&mut h, Some(&game)).is_empty(), "no config");
-    for off in ["share = false", "enabled = false"] {
-        configure(&h, &server.endpoint, off);
-        assert!(finish(&mut h, Some(&game)).is_empty(), "{off}");
-    }
+    configure(&h, &server.endpoint, "enabled = false");
+    assert!(finish(&mut h, Some(&game)).is_empty(), "off");
     let endpoint = format!("[restmemory]\nendpoint = \"{}\"\n", server.endpoint);
     std::fs::write(h.path("config.toml"), endpoint).unwrap();
     assert!(finish(&mut h, Some(&game)).is_empty(), "no key");
@@ -253,21 +254,32 @@ fn nothing_is_sent_when_sharing_is_off_or_not_set_up() {
     configure(&h, &server.endpoint, "shares = false");
     let events = finish(&mut h, Some(&game));
     assert_eq!(events[0]["outcome"], "invalid_config");
+    assert_eq!(server.lines(), Vec::<String>::new());
+    assert_eq!(open(&h).shared_installation().unwrap(), None);
 
+    // Diagnostics still go on, but no artifact is sent.
+    configure(&h, &server.endpoint, "share = false");
+    assert!(finish(&mut h, Some(&game)).is_empty(), "share");
     configure(&h, &server.endpoint, "");
     assert!(finish(&mut h, None).is_empty(), "no game");
     assert!(finish(&mut h, Some("none")).is_empty(), "game disabled");
-    assert_eq!(server.lines(), Vec::<String>::new());
-    assert_eq!(open(&h).shared_installation().unwrap(), None);
+    let lines = server.lines();
+    assert!(lines.iter().any(|line| line == PRESENCE), "{lines:?}");
+    assert!(lines.iter().all(|line| line != SUBMIT), "{lines:?}");
 }
 
 #[test]
-fn a_run_without_a_binary_store_makes_none() {
+fn a_run_without_a_binary_store_shares_nothing() {
     let mut h = Harness::new();
-    configure(&h, "http://127.0.0.1:9", "");
     let (game, _) = game_with_a_fact(&mut h);
+    configure(&h, "http://127.0.0.1:9", "enabled = false");
     assert!(finish(&mut h, Some(&game)).is_empty());
     assert!(!h.path("binary.db").exists());
+
+    // The start of the run makes one to keep its installation in.
+    configure(&h, "http://127.0.0.1:9", "");
+    assert!(finish(&mut h, Some(&game)).is_empty());
+    assert_eq!(open(&h).shared_installation().unwrap(), None);
 }
 
 #[test]

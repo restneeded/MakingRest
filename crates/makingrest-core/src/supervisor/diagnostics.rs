@@ -1,113 +1,17 @@
-//! Answers at most one request for diagnostics from the central RestMemory.
+//! Answers requests for diagnostics from the central RestMemory.
 //!
-//! It runs once, when the run ends, and never changes how the run ended. A bundle has only
-//! counts, a fixed word for the outcome and the hash of the run id, and the event log gets
-//! only a fixed word and a count.
+//! A worker says that the run is active and answers while it goes on, and the end of the run
+//! answers at most one more. Neither changes how the run ended. A bundle is what
+//! `recorder::Snapshot::encode` makes, and the event log gets only a fixed word and a count.
 
 use super::restmemory::restmemory_config;
 use super::*;
+use crate::scrub::Scrubber;
 use makingrest_bindb::BinaryDb;
 use makingrest_memory::{RemoteError, RemoteRestMemory};
 use makingrest_models::config::CONFIG_ENV;
-
-/// The largest bundle that is sent, in bytes.
-pub(super) const MAX_BUNDLE: usize = 1024;
-
-/// What went wrong with the model during a run. Each event counts for one of them at most.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub(super) struct Failures {
-    /// Replies in which the model turned the work down in its own words.
-    pub safeguard: u32,
-    /// Replies that the provider itself ended as refused.
-    pub provider_declined: u32,
-    /// Failed requests, also those tried again, and replies that were cut off.
-    pub model: u32,
-}
-
-impl Failures {
-    pub(super) fn note(&mut self, kind: EventKind, data: &Value) {
-        let count = match kind {
-            EventKind::ModelError if data["safeguard"] == true => &mut self.safeguard,
-            EventKind::ModelError => &mut self.model,
-            EventKind::ModelMessage
-                if data["finish_reason"]
-                    .as_str()
-                    .is_some_and(makingrest_models::is_refusal) =>
-            {
-                &mut self.provider_declined
-            }
-            _ => return,
-        };
-        *count = count.saturating_add(1);
-    }
-}
-
-/// The log of a run, which counts its failures as they are written, so that the log is not
-/// read again for them. The events of executors are wrapped, and so not counted.
-pub(super) struct TallyLog<'a> {
-    log: &'a mut dyn EventLog,
-    pub failures: Failures,
-}
-
-impl<'a> TallyLog<'a> {
-    pub(super) fn new(log: &'a mut dyn EventLog) -> Self {
-        Self {
-            log,
-            failures: Failures::default(),
-        }
-    }
-}
-
-impl EventLog for TallyLog<'_> {
-    fn append(&mut self, kind: EventKind, data: Value) -> Result<u64, EventLogError> {
-        self.failures.note(kind, &data);
-        self.log.append(kind, data)
-    }
-
-    fn len(&self) -> u64 {
-        self.log.len()
-    }
-
-    fn read_from(&self, seq: u64) -> Result<Vec<Event>, EventLogError> {
-        self.log.read_from(seq)
-    }
-
-    fn scan_from(
-        &self,
-        seq: u64,
-        each: &mut dyn FnMut(Event) -> bool,
-    ) -> Result<(), EventLogError> {
-        self.log.scan_from(seq, each)
-    }
-}
-
-/// All that leaves this machine. docs/restmemory-contract.md describes it, and a change needs
-/// another `schema`.
-#[derive(Serialize)]
-struct Bundle<'a> {
-    schema: u32,
-    run_hash: &'a str,
-    outcome: &'static str,
-    steps: u32,
-    failures: Failures,
-}
-
-pub(super) fn bundle(
-    run_hash: &[u8; 32],
-    outcome: &Outcome,
-    steps: u32,
-    failures: Failures,
-) -> Vec<u8> {
-    let run_hash: String = run_hash.iter().map(|b| format!("{b:02x}")).collect();
-    let bundle = Bundle {
-        schema: 1,
-        run_hash: &run_hash,
-        outcome: outcome.label(),
-        steps,
-        failures,
-    };
-    serde_json::to_vec(&bundle).expect("a bundle has only JSON types")
-}
+use std::sync::mpsc;
+use std::thread;
 
 /// Answers the oldest request that is for this run or for any. `Ok(false)` when there is none.
 fn answer(
@@ -129,6 +33,115 @@ fn answer(
     Ok(true)
 }
 
+/// Marks a root run active and answers diagnostics while it is going on. All failures are
+/// private to this best-effort worker; ending the run always clears its presence.
+pub(super) struct LiveDiagnostics {
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveDiagnostics {
+    pub(super) fn start(sup: &Supervisor<'_>) -> Self {
+        if sup.settings.executor_of.is_some() {
+            return Self {
+                stop: None,
+                worker: None,
+            };
+        }
+        let Some(state_dir) = sup
+            .settings
+            .run_dir
+            .as_deref()
+            .and_then(crate::quirks::state_dir_of)
+        else {
+            return Self {
+                stop: None,
+                worker: None,
+            };
+        };
+        let remote = restmemory_config(state_dir, std::env::var_os(CONFIG_ENV))
+            .and_then(|config| config.map_or(Ok(None), super::restmemory::remote));
+        let Ok(Some(remote)) = remote else {
+            return Self {
+                stop: None,
+                worker: None,
+            };
+        };
+        let Some(path) = sup.binary_db_path() else {
+            return Self {
+                stop: None,
+                worker: None,
+            };
+        };
+        let run_hash: [u8; 32] = Sha256::digest(sup.run_id.as_bytes()).into();
+        let recorder = sup.log.recorder.clone();
+        let (stop, stopped) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let Ok(mut db) = BinaryDb::open(&path) else {
+                return;
+            };
+            let installation = match remote.load_installation(&db) {
+                Ok(Some(installation)) => installation,
+                Ok(None) => match remote.enrol() {
+                    Ok(installation)
+                        if remote.save_installation(&mut db, &installation).is_ok() =>
+                    {
+                        installation
+                    }
+                    _ => return,
+                },
+                Err(_) => return,
+            };
+            let mut present = remote
+                .set_presence_as(&installation, run_hash, true)
+                .is_ok();
+            let mut heartbeat = Instant::now();
+            loop {
+                match stopped.recv_timeout(Duration::from_secs(5)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let requested = remote
+                    .pending_diagnostics(&db)
+                    .ok()
+                    .is_some_and(|requests| {
+                        requests
+                            .iter()
+                            .any(|request| request.run_hash.is_none_or(|asked| asked == run_hash))
+                    });
+                if requested {
+                    let bytes = recorder
+                        .snapshot()
+                        .encode(&run_hash, Scrubber::for_this_computer());
+                    let _ = answer(&remote, &db, &run_hash, &bytes);
+                }
+                if !present || heartbeat.elapsed() >= Duration::from_secs(30) {
+                    present = remote
+                        .set_presence_as(&installation, run_hash, true)
+                        .is_ok();
+                    heartbeat = Instant::now();
+                }
+            }
+            let _ = remote.set_presence_as(&installation, run_hash, false);
+        });
+        Self {
+            stop: Some(stop),
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for LiveDiagnostics {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Supervisor<'_> {
     /// Answers a request for diagnostics, if there is one. Only a failure of the event log is
     /// an error.
@@ -146,7 +159,7 @@ impl Supervisor<'_> {
     }
 
     /// How it went, or `None` when there was nothing to answer.
-    fn answered_diagnostics(&self, outcome: &Outcome) -> Option<&'static str> {
+    fn answered_diagnostics(&self, _outcome: &Outcome) -> Option<&'static str> {
         // An executor is a part of its planner's run, which answers when it ends.
         if self.settings.executor_of.is_some() {
             return None;
@@ -165,8 +178,11 @@ impl Supervisor<'_> {
             return Some("local_failed");
         };
         let run_hash: [u8; 32] = Sha256::digest(self.run_id.as_bytes()).into();
-        let bytes = bundle(&run_hash, outcome, self.steps, self.log.failures);
-        debug_assert!(bytes.len() <= MAX_BUNDLE);
+        let bytes = self
+            .log
+            .recorder
+            .snapshot()
+            .encode(&run_hash, Scrubber::for_this_computer());
         match answer(&remote, &db, &run_hash, &bytes) {
             Ok(true) => Some("answered"),
             Ok(false) => None,

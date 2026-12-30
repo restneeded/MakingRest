@@ -51,6 +51,7 @@ mod memory_tools;
 mod planning;
 mod prompting;
 mod read_only;
+mod recorder;
 mod repeats;
 mod restmemory;
 mod session;
@@ -709,7 +710,7 @@ struct Supervisor<'a> {
     step_screen: Option<String>,
     tools: &'a Toolbox,
     ctx: &'a ToolContext,
-    log: diagnostics::TallyLog<'a>,
+    log: recorder::RecordedLog<'a>,
     tasks: &'a mut TaskStore,
     memory: &'a mut SqliteStore,
     run_id: String,
@@ -806,6 +807,7 @@ impl<'a> Supervisor<'a> {
         }
         self.debrief()?;
         self.settle_plan(&outcome)?;
+        self.log.recorder.end(&outcome, self.steps);
         // First, since an installation that sharing makes now cannot have been asked.
         self.answer_diagnostics(&outcome)?;
         self.share_artifacts()?;
@@ -839,6 +841,7 @@ impl<'a> Supervisor<'a> {
     }
 
     fn drive(&mut self) -> Result<Outcome, SupervisorError> {
+        let _live_diagnostics = diagnostics::LiveDiagnostics::start(self);
         // Set when the provider refused a request and the same step goes again.
         let mut same_step_retry = false;
         // Replies in a row cut off at the output token limit. Not saved, so a resumed run

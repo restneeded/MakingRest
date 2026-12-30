@@ -1,14 +1,16 @@
-//! What the end of a run answers to a request for diagnostics, against the routes of the real
-//! server on a loopback port.
+//! What a run answers to a request for diagnostics while it goes on and when it ends, against
+//! the routes of the real server on a loopback port.
 
-use super::diagnostics::{Failures, MAX_BUNDLE, bundle};
-use super::restmemory_share::{LIST, Server, configure, open};
+use super::diagnostics_events::unzip;
+use super::restmemory_share::{ENROL, LIST, PRESENCE, Server, configure, open};
 use super::*;
 use makingrest_memory::{RemoteRestMemory, Timeouts};
+use makingrest_models::{ModelError, ModelResponse};
 use makingrest_restmemory::PublicKey;
 
 const RESPOND: &str = "POST /v1/diagnostics/respond";
 const NOTHING: [&str; 0] = [];
+const GOAL: &str = "Fix the greeting in C:\\Users\\somebody\\game\\hello.txt";
 
 fn hash_of(run: &str) -> String {
     let digest = Sha256::digest(run.as_bytes());
@@ -41,8 +43,8 @@ fn ask(server: &Server, installation: &str, run_hash: Option<String>) -> String 
     made["request_id"].as_str().unwrap().to_string()
 }
 
-/// The bundle that answered the request, or `None` when nothing did.
-fn answer(server: &Server, request: &str) -> Option<String> {
+/// The lines of the bundle that answered the request, or `None` when nothing did.
+fn answer(server: &Server, request: &str) -> Option<Vec<Value>> {
     let target = format!("/v1/admin/diagnostics/{request}");
     let (status, found) = server.admin("GET", &target, "");
     if status != 200 {
@@ -51,8 +53,57 @@ fn answer(server: &Server, request: &str) -> Option<String> {
     }
     let hex = found["bundle_hex"].as_str().unwrap();
     let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
-    let bytes = (0..hex.len()).step_by(2).map(byte).collect();
-    Some(String::from_utf8(bytes).unwrap())
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
+    let text = unzip(&bytes);
+    let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+    Some(lines.collect())
+}
+
+/// The runs that the server has as active.
+fn active(server: &Server) -> Vec<Value> {
+    let (status, found) = server.admin("GET", "/v1/admin/presence", "");
+    assert_eq!(status, 200, "{found}");
+    found["runs"].as_array().unwrap().clone()
+}
+
+/// Waits for what the worker of a run does.
+#[track_caller]
+fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A model that holds its second reply back until a request made meanwhile is answered.
+struct Paused<'a> {
+    inner: FakeModel,
+    server: &'a Server,
+    requests: u32,
+    installation: String,
+    answered: Vec<Value>,
+}
+
+impl ModelProvider for Paused<'_> {
+    fn name(&self) -> &str {
+        "paused"
+    }
+
+    fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        self.requests += 1;
+        if self.requests == 2 {
+            let run = wait_for("no presence", || active(self.server).pop());
+            assert_eq!(run["run_hash"], hash_of("run-1"));
+            self.installation = run["installation_id"].as_str().unwrap().into();
+            let asked = ask(self.server, &self.installation, Some(hash_of("run-1")));
+            self.answered = wait_for("no answer", || answer(self.server, &asked));
+        }
+        self.inner.complete(request)
+    }
 }
 
 fn in_state_dir(h: &Harness) -> SupervisorSettings {
@@ -67,7 +118,7 @@ fn in_state_dir(h: &Harness) -> SupervisorSettings {
 fn run(h: &mut Harness, steps: Value, s: SupervisorSettings) -> (SupervisedReport, Vec<Value>) {
     h.log = InMemoryEventLog::new();
     h.tasks = TaskStore::in_memory().unwrap();
-    let goal = GoalContract::new("private-goal", 5, 60);
+    let goal = GoalContract::new(GOAL, 5, 60);
     let report = h.start(&mut script(steps), goal, s);
     let ended = h.events(EventKind::RunEnded);
     assert_eq!(ended.len(), 1);
@@ -95,29 +146,72 @@ fn event(outcome: &str, answered: u32) -> Value {
 }
 
 #[test]
-fn a_bundle_has_the_public_schema_and_nothing_else() {
-    let failures = Failures {
-        safeguard: 1,
-        provider_declined: 2,
-        model: 3,
+fn a_run_answers_while_it_goes_on() {
+    let mut h = Harness::new();
+    let server = Server::new();
+    configure(&h, &server.endpoint, "");
+    let s = in_state_dir(&h);
+    inbox::push(s.run_dir.as_deref().unwrap(), "keep it friendly").unwrap();
+    let mut model = Paused {
+        inner: script(json!([
+            {
+                "text": "Writing the greeting.",
+                "tool_calls": [{
+                    "name": "write_file",
+                    "arguments": {"path": "hello.txt", "content": "hello there"},
+                }],
+            },
+            call("finish", json!({"summary": "looked"})),
+        ])),
+        server: &server,
+        requests: 0,
+        installation: String::new(),
+        answered: Vec::new(),
     };
-    let private = "private-text".to_string();
-    let outcome = Outcome::ModelFailed { message: private };
-    let bytes = bundle(&[0xab; 32], &outcome, 4, failures);
-    let expected = format!(
-        r#"{{"schema":1,"run_hash":"{}","outcome":"model_failed","steps":4,"failures":{{"safeguard":1,"provider_declined":2,"model":3}}}}"#,
-        "ab".repeat(32)
-    );
-    assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+    let report = h.start(&mut model, GoalContract::new(GOAL, 5, 60), s);
+    assert_needs_review(&report, "looked");
 
-    let most = Failures {
-        safeguard: u32::MAX,
-        provider_declined: u32::MAX,
-        model: u32::MAX,
-    };
-    let last_text = "x".repeat(5000);
-    let outcome = Outcome::ProviderDeclined { last_text };
-    assert!(bundle(&[0xff; 32], &outcome, u32::MAX, most).len() <= MAX_BUNDLE);
+    let sent = &model.answered;
+    let kinds: Vec<_> = sent.iter().map(|l| l["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "summary",
+            "goal",
+            // The first is how the goal is put to the model.
+            "user",
+            "user",
+            "model",
+            "tool_call",
+            "tool_result"
+        ],
+        "{sent:?}"
+    );
+    assert_eq!(sent[0]["outcome"], "running");
+    assert_eq!(sent[0]["run_hash"], hash_of("run-1"));
+    let goal = sent[1]["text"].as_str().unwrap();
+    assert!(goal.starts_with("Fix the greeting in "), "{goal}");
+    assert_eq!(sent[3]["text"], "keep it friendly");
+    assert_eq!(sent[4]["text"], "Writing the greeting.");
+    assert_eq!(sent[5]["name"], "write_file");
+    let arguments = sent[5]["arguments"].as_str().unwrap();
+    assert!(arguments.contains("hello there"), "{arguments}");
+
+    // It enrolled by itself, and was active until it ended.
+    assert!(active(&server).is_empty());
+    let saved = open(&h).shared_installation().unwrap().unwrap();
+    assert!(saved.contains(&model.installation));
+    let seen = server.seen();
+    assert_eq!(seen[0].0, ENROL);
+    assert_eq!(seen[1].0, PRESENCE);
+    let said: Vec<Value> = seen
+        .iter()
+        .filter(|(line, _)| line == PRESENCE)
+        .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap()["active"].take())
+        .collect();
+    assert_eq!(said, [true, false]);
+    let responses = seen.iter().filter(|(line, _)| line == RESPOND);
+    assert_eq!(responses.count(), 1);
 }
 
 #[test]
@@ -130,17 +224,24 @@ fn a_run_answers_one_request_for_it_or_for_any_run_and_only_once() {
     let ours = ask(&server, &installation, Some(hash_of("run-1")));
 
     assert_eq!(finish(&mut h), [event("answered", 1)]);
-    assert_eq!(server.lines(), [LIST, RESPOND]);
-    let expected = format!(
-        r#"{{"schema":1,"run_hash":"{}","outcome":"needs_review","steps":1,"failures":{{"safeguard":0,"provider_declined":0,"model":0}}}}"#,
-        hash_of("run-1")
-    );
-    assert_eq!(answer(&server, &ours), Some(expected));
+    assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST, RESPOND]);
+    let sent = answer(&server, &ours).unwrap();
+    let summary = json!({
+        "kind": "summary", "schema": 2, "run_hash": hash_of("run-1"),
+        "outcome": "needs_review", "steps": 1,
+        "failures": {"safeguard": 0, "provider_declined": 0, "model": 0},
+    });
+    assert_eq!(sent[0], summary);
+    assert_eq!(sent[1]["kind"], "goal");
+    let end = sent.last().unwrap();
+    assert_eq!(end["kind"], "finish");
+    assert!(end["text"].as_str().unwrap().contains("looked"), "{end}");
     assert_eq!(answer(&server, &other), None);
 
-    // What is left is for another run.
+    // What is left is for another run. The server has this one as ended, so it is not active
+    // again.
     assert!(finish(&mut h).is_empty());
-    assert_eq!(server.lines(), [LIST]);
+    assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST]);
 
     // Of two for any run, each end of a run answers one.
     let any = [
@@ -154,7 +255,7 @@ fn a_run_answers_one_request_for_it_or_for_any_run_and_only_once() {
     };
     for count in 1..=2 {
         assert_eq!(finish(&mut h), [event("answered", 1)]);
-        assert_eq!(server.lines(), [LIST, RESPOND]);
+        assert_eq!(server.lines(), [PRESENCE, LIST, RESPOND]);
         assert_eq!(answered(), count);
     }
     assert_eq!(answer(&server, &other), None);
@@ -170,10 +271,13 @@ fn nothing_private_is_sent_or_logged() {
     let steps = json!([
         call(
             "write_file",
-            json!({"path": "private-path.txt", "content": "private-content"})
+            json!({"path": "notes.txt", "content": "hello there"})
         ),
-        call("shell", json!({"command": "echo private-command"})),
-        call("finish", json!({"summary": "private-summary"})),
+        call(
+            "shell",
+            json!({"command": "echo 'greeted friend@private.example from 203.0.113.77'"})
+        ),
+        call("finish", json!({"summary": "the greeting is fixed"})),
     ]);
     let s = in_state_dir(&h);
     let (_, said) = run(&mut h, steps, s);
@@ -182,14 +286,27 @@ fn nothing_private_is_sent_or_logged() {
     let saved = open(&h).shared_installation().unwrap().unwrap();
     let saved: Value = serde_json::from_str(&saved).unwrap();
     let token = saved["installation_token"].as_str().unwrap();
-    let sent = answer(&server, &request).unwrap();
-    for private in [
-        "private",
-        "run-1",
+    let sent = json!(answer(&server, &request).unwrap()).to_string();
+    for kept in [
+        "Fix the greeting",
+        "hello.txt",
         "write_file",
-        "shell",
+        "notes.txt",
+        "hello there",
         "echo",
-        "fake",
+        "greeted",
+        "the greeting is fixed",
+    ] {
+        assert!(sent.contains(kept), "{kept}: {sent}");
+    }
+    let folder = h.dir.path().file_name().unwrap().to_str().unwrap();
+    for private in [
+        "somebody",
+        "friend@",
+        "private.example",
+        "203.0.113.77",
+        folder,
+        "run-1",
         token,
         &installation,
         &request,
@@ -231,7 +348,7 @@ fn the_failures_of_the_run_are_counted_by_their_kind() {
         let (report, said) = run(&mut h, steps, s);
         assert_eq!(report.outcome.label(), outcome);
         assert_eq!(said.len(), 1);
-        let sent: Value = serde_json::from_str(&answer(&server, &request).unwrap()).unwrap();
+        let sent = answer(&server, &request).unwrap().remove(0);
         assert_eq!(sent["outcome"], outcome);
         assert_eq!(sent["steps"], report.steps);
         let [safeguard, provider_declined, model] = failures;
@@ -243,17 +360,55 @@ fn the_failures_of_the_run_are_counted_by_their_kind() {
 }
 
 #[test]
-fn a_run_without_an_installation_makes_none() {
+fn a_resumed_run_also_counts_what_failed_before() {
+    let mut h = Harness::new();
+    let server = Server::new();
+    configure(&h, &server.endpoint, "");
+    let installation = enrol(&h, &server);
+    let s = in_state_dir(&h);
+    // A script that is used up is a failed request.
+    let (report, said) = run(&mut h, json!([]), s.clone());
+    assert_eq!(report.outcome.label(), "model_failed");
+    assert!(said.is_empty());
+
+    let request = ask(&server, &installation, None);
+    let events = h.log.events().to_vec();
+    let mut model = script(json!([call("finish", json!({"summary": "looked"}))]));
+    let services = Services {
+        model: &mut model,
+        tools: &h.tools,
+        ctx: &h.ctx,
+        log: &mut h.log,
+        tasks: &mut h.tasks,
+        memory: &mut h.memory,
+        desktop: None,
+        judge: None,
+        reflector: None,
+        stop: None,
+        executor: None,
+        planner: None,
+        launcher: None,
+    };
+    let report = resume_run(services, "run-1", &events, s, None, None).unwrap();
+    assert_needs_review(&report, "looked");
+    let sent = answer(&server, &request).unwrap().remove(0);
+    assert_eq!(sent["outcome"], "needs_review");
+    assert_eq!(sent["failures"]["model"], 1);
+}
+
+#[test]
+fn a_run_enrols_once_when_it_starts() {
     let mut h = Harness::new();
     let server = Server::new();
     configure(&h, &server.endpoint, "");
     assert!(finish(&mut h).is_empty());
-    assert!(!h.path("binary.db").exists());
+    assert_eq!(server.lines(), [ENROL, PRESENCE, PRESENCE, LIST]);
+    let saved = open(&h).shared_installation().unwrap();
+    assert!(saved.is_some());
 
-    drop(open(&h));
     assert!(finish(&mut h).is_empty());
-    assert_eq!(open(&h).shared_installation().unwrap(), None);
-    assert_eq!(server.lines(), NOTHING);
+    assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST]);
+    assert_eq!(open(&h).shared_installation().unwrap(), saved);
 }
 
 #[test]
@@ -301,7 +456,7 @@ fn a_failure_does_not_change_the_end_of_a_run_and_is_not_tried_again() {
     let (status, _) = server.admin("POST", &target, "");
     assert!(status < 300, "{status}");
     assert_eq!(finish(&mut h), [event("refused", 0)]);
-    assert_eq!(server.lines(), [LIST]);
+    assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST]);
 
     drop(server);
     assert_eq!(finish(&mut h), [event("unreachable", 0)]);

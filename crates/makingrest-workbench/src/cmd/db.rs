@@ -120,9 +120,8 @@ impl SyncSection {
     fn with_official(mut self) -> Self {
         if self.endpoint.is_none() && self.public_key.is_none() {
             self.endpoint = Some("https://memory.rest.ac".into());
-            self.public_key = Some(
-                "3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616".into(),
-            );
+            self.public_key =
+                Some("3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616".into());
         }
         self
     }

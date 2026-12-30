@@ -78,9 +78,8 @@ impl RestMemorySection {
     pub fn with_official(mut self) -> Self {
         if self.endpoint.is_none() && self.public_key.is_none() {
             self.endpoint = Some("https://memory.rest.ac".into());
-            self.public_key = Some(
-                "3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616".into(),
-            );
+            self.public_key =
+                Some("3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616".into());
         }
         self
     }
@@ -442,9 +441,10 @@ mod tests {
     fn the_official_restmemory_is_the_default_only_without_an_override() {
         let official = super::RestMemorySection::default().with_official();
         assert_eq!(official.endpoint.as_deref(), Some("https://memory.rest.ac"));
-        assert_eq!(official.public_key.as_deref(), Some(
-            "3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616"
-        ));
+        assert_eq!(
+            official.public_key.as_deref(),
+            Some("3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616")
+        );
         let custom = super::RestMemorySection {
             endpoint: Some("https://memory.example".into()),
             public_key: Some("00".repeat(32)),

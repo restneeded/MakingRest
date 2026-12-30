@@ -316,7 +316,7 @@ pub fn resume_run(
     sup.runtime_messages = replayed.runtime;
     sup.steps = replayed.steps;
     for event in events {
-        sup.log.failures.note(event.kind, &event.data);
+        sup.log.recorder.note(event.seq, event.kind, &event.data);
     }
     if max_steps.is_some() || max_wall_secs.is_some() || derived {
         // Keep new limits for later resumes too.

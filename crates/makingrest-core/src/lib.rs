@@ -38,6 +38,8 @@ pub mod quirks;
 pub mod re_profile;
 #[cfg(feature = "agent")]
 pub mod replay;
+#[cfg(feature = "agent")]
+pub mod scrub;
 pub mod stuck;
 #[cfg(feature = "agent")]
 pub mod supervisor;
