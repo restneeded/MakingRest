@@ -853,3 +853,307 @@ fn a_damaged_installation_is_an_error_without_its_token() {
         }
     }
 }
+
+const LIST: &str = "/v1/diagnostics/list";
+const RESPOND: &str = "/v1/diagnostics/respond";
+
+/// A DB with a new installation of the server.
+fn enrolled(server: &Server) -> (BinaryDb, Enrolment) {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let client = server.client();
+    let installation = client.enrol().unwrap();
+    client.save_installation(&mut db, &installation).unwrap();
+    server.seen();
+    (db, installation)
+}
+
+fn mailbox(server: &Server) -> DiagnosticsMailbox<Arc<MemoryBackend>> {
+    DiagnosticsMailbox::new(Arc::clone(&server.backend))
+}
+
+#[track_caller]
+fn assert_refused(error: &RemoteError, expected: (u16, Option<&str>)) {
+    match error {
+        RemoteError::Refused { status, code } => {
+            assert_eq!((*status, code.as_deref()), expected);
+        }
+        error => panic!("{error:?}"),
+    }
+}
+
+fn fields(body: &Value) -> HashSet<&str> {
+    body.as_object().unwrap().keys().map(|k| &**k).collect()
+}
+
+#[test]
+fn diagnostics_are_listed_and_answered_with_the_saved_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bin.db");
+    let server = Server::new();
+    let client = server.client();
+    let mut db = BinaryDb::open(&path).unwrap();
+    let installation = client.enrol().unwrap();
+    client.save_installation(&mut db, &installation).unwrap();
+    drop(db);
+    server.seen();
+    let db = BinaryDb::open(&path).unwrap();
+    assert_eq!(client.pending_diagnostics(&db).unwrap(), []);
+
+    let mailbox = mailbox(&server);
+    let id = installation.installation_id;
+    let first = mailbox.create(id, Some([0xab; 32]), 60, now() - 1).unwrap();
+    let second = mailbox.create(id, None, 900, now()).unwrap();
+    let pending = client.pending_diagnostics(&db).unwrap();
+    assert_eq!(pending, [first.clone(), second.clone()]);
+    assert_eq!(server.lines(), vec![format!("POST {LIST}"); 2]);
+
+    // The largest bundle, with every byte.
+    let bundle: Vec<u8> = (0..=255).cycle().take(32 * 1024).collect();
+    let responded_at = client
+        .respond_diagnostics(&db, first.request_id, &bundle)
+        .unwrap();
+    assert_eq!(server.lines(), [format!("POST {RESPOND}")]);
+    let stored = mailbox.fetch(first.request_id, now()).unwrap();
+    assert_eq!(stored.responded_at, responded_at);
+    assert_eq!(stored.bundle.bytes(), bundle);
+    assert_eq!(client.pending_diagnostics(&db).unwrap(), [second]);
+}
+
+#[test]
+fn diagnostics_send_only_what_the_contract_has() {
+    let server = Server::new();
+    let (db, installation) = enrolled(&server);
+    let id = installation.installation_id;
+    let request = mailbox(&server).create(id, None, 60, now()).unwrap();
+    let client = server.client();
+    client.pending_diagnostics(&db).unwrap();
+    client
+        .respond_diagnostics(&db, request.request_id, b"abc")
+        .unwrap();
+    let [list, respond] = &server.seen()[..] else {
+        panic!("two requests")
+    };
+    let token = installation.token.expose();
+    for seen in [list, respond] {
+        assert_plain_headers(seen);
+        assert!(!format!("{} {:?}", seen.line, seen.headers).contains(token));
+    }
+    let credentials = json!({"installation_id": id.to_string(), "installation_token": token});
+    assert_eq!(
+        serde_json::from_str::<Value>(&list.body).unwrap(),
+        credentials
+    );
+    let body: Value = serde_json::from_str(&respond.body).unwrap();
+    let expected = HashSet::from([
+        "installation_id",
+        "installation_token",
+        "nonce",
+        "timestamp",
+        "request_id",
+        "bundle_hex",
+        "bundle_sha256",
+    ]);
+    assert_eq!(fields(&body), expected);
+    assert_eq!(body["installation_id"], credentials["installation_id"]);
+    assert_eq!(body["installation_token"], token);
+    assert_eq!(body["request_id"], request.request_id.to_string());
+    assert_eq!(body["bundle_hex"], "616263");
+    let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(body["bundle_sha256"], sha256);
+    assert_eq!(body["nonce"].as_str().unwrap().len(), 32);
+    assert!(body["timestamp"].as_i64().unwrap().abs_diff(now()) < 60);
+}
+
+#[test]
+fn diagnostics_without_a_saved_installation_send_nothing() {
+    let server = Server::new();
+    let client = server.client();
+    let mut elsewhere = BinaryDb::open_in_memory().unwrap();
+    let installation = Enrolment {
+        installation_id: Uuid::from_u128(1),
+        token: InstallationToken::new("secret"),
+    };
+    self::client("https://memory.example")
+        .save_installation(&mut elsewhere, &installation)
+        .unwrap();
+    for db in [BinaryDb::open_in_memory().unwrap(), elsewhere] {
+        let error = client.pending_diagnostics(&db).unwrap_err();
+        assert!(matches!(error, RemoteError::NotEnrolled), "{error:?}");
+        let error = client.respond_diagnostics(&db, Uuid::from_u128(2), b"x");
+        assert!(matches!(error, Err(RemoteError::NotEnrolled)), "{error:?}");
+    }
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn diagnostics_are_only_for_the_right_installation() {
+    let server = Server::new();
+    let client = server.client();
+    let (mut db, installation) = enrolled(&server);
+    let (other, _) = enrolled(&server);
+    let mailbox = mailbox(&server);
+    let id = installation.installation_id;
+    let request = mailbox.create(id, None, 60, now()).unwrap();
+
+    assert_eq!(client.pending_diagnostics(&other).unwrap(), []);
+    let respond = |db: &BinaryDb| {
+        client
+            .respond_diagnostics(db, request.request_id, b"private")
+            .unwrap_err()
+    };
+    assert_refused(&respond(&other), (404, Some("request_not_found")));
+
+    let wrong = Enrolment {
+        installation_id: id,
+        token: InstallationToken::new("secret"),
+    };
+    client.save_installation(&mut db, &wrong).unwrap();
+    for error in [client.pending_diagnostics(&db).unwrap_err(), respond(&db)] {
+        assert_refused(&error, (401, Some("unauthorized")));
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("secret") && !text.contains("private"));
+    }
+
+    client.save_installation(&mut db, &installation).unwrap();
+    let pending = client.pending_diagnostics(&db).unwrap();
+    assert_eq!(pending, std::slice::from_ref(&request));
+    let registry = InstallationRegistry::new(Arc::clone(&server.backend), LIMITS, token_key());
+    assert!(registry.revoke(id).unwrap());
+    for error in [client.pending_diagnostics(&db).unwrap_err(), respond(&db)] {
+        assert_refused(&error, (403, Some("revoked")));
+    }
+    // None of that enrolled again.
+    let lines = server.lines();
+    assert!(!lines.iter().any(|line| line.contains("installations")));
+}
+
+#[test]
+fn diagnostics_are_answered_once_and_cannot_be_replayed() {
+    let server = Server::new();
+    let client = server.client();
+    let (db, installation) = enrolled(&server);
+    let mailbox = mailbox(&server);
+    let id = installation.installation_id;
+    let request = mailbox.create(id, None, 60, now()).unwrap();
+    let respond = |bytes: &[u8]| client.respond_diagnostics(&db, request.request_id, bytes);
+    respond(b"first").unwrap();
+    let first = server.seen().remove(0).body;
+
+    // Someone who has the bytes of the request sends them again.
+    let replay = ureq::post(&format!("{}{RESPOND}", server.endpoint))
+        .set("Content-Type", "application/json")
+        .send_string(&first);
+    match replay {
+        Err(ureq::Error::Status(409, response)) => {
+            let body: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+            assert_eq!(body["error"], "replayed");
+        }
+        other => panic!("{other:?}"),
+    }
+    server.seen();
+
+    // The client sends a new nonce, so this is another answer and not a replay.
+    let error = respond(b"second").unwrap_err();
+    assert_refused(&error, (409, Some("already_responded")));
+    let [second] = &server.seen()[..] else {
+        panic!("one request")
+    };
+    let nonce = |body: &str| serde_json::from_str::<Value>(body).unwrap()["nonce"].clone();
+    assert_ne!(nonce(&first), nonce(&second.body));
+    let stored = mailbox.fetch(request.request_id, now()).unwrap();
+    assert_eq!(stored.bundle.bytes(), b"first");
+}
+
+#[test]
+fn expired_diagnostics_are_not_listed_or_answered() {
+    let server = Server::new();
+    let client = server.client();
+    let (db, installation) = enrolled(&server);
+    let id = installation.installation_id;
+    let request = mailbox(&server).create(id, None, 60, now() - 60).unwrap();
+    assert_eq!(client.pending_diagnostics(&db).unwrap(), []);
+    let error = client.respond_diagnostics(&db, request.request_id, b"private");
+    assert_refused(&error.unwrap_err(), (410, Some("expired")));
+}
+
+#[test]
+fn an_empty_or_oversized_bundle_is_not_sent() {
+    let server = Server::new();
+    let client = server.client();
+    let (db, installation) = enrolled(&server);
+    let id = installation.installation_id;
+    let request = mailbox(&server).create(id, None, 60, now()).unwrap();
+    for size in [0, 32 * 1024 + 1] {
+        let error = client.respond_diagnostics(&db, request.request_id, &vec![b'x'; size]);
+        let error = error.unwrap_err();
+        assert!(matches!(error, RemoteError::InvalidBundleSize), "{error:?}");
+        assert!(!format!("{error} {error:?}").contains("xx"));
+    }
+    assert!(server.seen().is_empty());
+    assert_eq!(client.pending_diagnostics(&db).unwrap(), [request]);
+}
+
+#[test]
+fn answers_of_the_diagnostics_routes_are_checked_and_not_repeated() {
+    let server = Server::new();
+    let client = server.client();
+    let (db, installation) = enrolled(&server);
+    let request_id = Uuid::from_u128(5);
+    let respond = || client.respond_diagnostics(&db, request_id, b"private");
+    let good = json!({
+        "request_id": request_id.to_string(),
+        "installation_id": installation.installation_id.to_string(),
+        "run_hash": null,
+        "created_at": 100,
+        "expires_at": 1000,
+    });
+    server.fake(LIST, 200, json!({"requests": [good]}).to_string());
+    assert_eq!(client.pending_diagnostics(&db).unwrap().len(), 1);
+    for (field, value) in [
+        ("request_id", json!("private")),
+        ("installation_id", json!(request_id.to_string())),
+        ("run_hash", json!("private")),
+        ("run_hash", json!("AB".repeat(32))),
+        ("expires_at", json!(100)),
+        ("expires_at", json!(1001)),
+        ("created_at", json!(i64::MIN)),
+        ("command", json!("private")),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        let body = json!({"requests": [good, bad]}).to_string();
+        server.fake(LIST, 200, body);
+        let error = client.pending_diagnostics(&db).unwrap_err();
+        assert!(matches!(error, RemoteError::MalformedResponse), "{field}");
+    }
+    for body in [
+        "private".to_string(),
+        json!({"request_id": Uuid::from_u128(6).to_string(), "responded_at": 1}).to_string(),
+        json!({"request_id": request_id.to_string()}).to_string(),
+    ] {
+        server.fake(RESPOND, 201, body);
+        let error = respond().unwrap_err();
+        assert!(matches!(error, RemoteError::MalformedResponse), "{error:?}");
+    }
+
+    // Text of the server is not even shown when it looks like a reason.
+    for code in ["private", "Private Text"] {
+        let body = json!({"error": code, "message": "private"}).to_string();
+        for target in [LIST, RESPOND] {
+            server.fake(target, 500, body.clone());
+        }
+        for error in [
+            client.pending_diagnostics(&db).unwrap_err(),
+            respond().unwrap_err(),
+        ] {
+            assert_refused(&error, (500, None));
+            assert!(!format!("{error} {error:?}").contains("rivate"));
+        }
+    }
+    server.seen();
+    let failure = json!({"error": "unavailable", "message": ""}).to_string();
+    server.fake(RESPOND, 503, failure);
+    assert_refused(&respond().unwrap_err(), (503, Some("unavailable")));
+    // It is not tried again.
+    assert_eq!(server.lines(), [format!("POST {RESPOND}")]);
+}

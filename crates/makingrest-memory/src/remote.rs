@@ -2,17 +2,21 @@
 //!
 //! [`RemoteRestMemory::sync`] brings the cache in a [`BinaryDb`] up to the latest snapshot that
 //! the pinned key signed, or leaves it exactly as it was. The other calls enrol an installation
-//! and submit artifacts for it. Nothing runs by itself, and nothing is tried twice.
+//! and submit artifacts for it, or list the requests for diagnostics and answer one. Nothing
+//! runs by itself, and nothing is tried twice.
 //!
-//! What is sent is fixed here: no call takes a URL, a header or free text. No error repeats
-//! text of a response, an artifact or a token.
+//! What is sent is fixed here: no call takes a URL or a header, and only a bundle of
+//! diagnostics is free content. No error repeats text of a response, an artifact, a bundle or
+//! a token.
 
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::restmemory::{ArtifactEnvelope, MAX_ARTIFACT_BYTES};
+use makingrest_restmemory::server::MAX_BUNDLE_HEX_BYTES;
 use makingrest_restmemory::{
-    ContentHash, Enrolment, InstallationToken, MAX_MANIFEST_BYTES, PublicKey, SealedArtifact,
-    SignedSnapshot, SnapshotClient, Uuid,
+    ContentHash, DiagnosticsRequest, Enrolment, InstallationToken, MAX_DIAGNOSTICS_TTL,
+    MAX_MANIFEST_BYTES, PublicKey, SealedArtifact, SignedSnapshot, SnapshotClient, Uuid,
 };
+use ring::digest::{SHA256, digest};
 use ring::rand::{SystemRandom, generate};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -27,6 +31,27 @@ const MAX_RESPONSE: usize = MAX_ARTIFACT_BYTES + 4096;
 const MAX_TOKEN: usize = 256;
 /// The code of the failure of a damaged cache, which storing a snapshot repairs.
 const CORRUPT_CACHE: &str = "SharedCacheCorrupt";
+/// The reasons that the diagnostics routes give. Another one is not repeated, because the
+/// server has just been sent a token and private data.
+const DIAGNOSTICS_CODES: [&str; 17] = [
+    "already_responded",
+    "body_too_large",
+    "expired",
+    "hash_mismatch",
+    "internal",
+    "invalid_request",
+    "invalid_size",
+    "method_not_allowed",
+    "not_found",
+    "quota_exceeded",
+    "rate_limited",
+    "replayed",
+    "request_not_found",
+    "revoked",
+    "timestamp_out_of_window",
+    "unauthorized",
+    "unavailable",
+];
 
 /// Why a call failed. The cache is then as it was before.
 #[derive(Debug)]
@@ -45,6 +70,10 @@ pub enum RemoteError {
     WrongArtifact(ContentHash),
     /// A snapshot or an artifact breaks the rules of RestMemory.
     Invalid(makingrest_restmemory::Error),
+    /// No installation is saved for this server.
+    NotEnrolled,
+    /// The bundle of diagnostics is empty or over 32 KiB. Nothing was sent.
+    InvalidBundleSize,
     /// The system has no secure random bytes.
     NoRandomness,
     /// The local DB failed.
@@ -69,6 +98,10 @@ impl fmt::Display for RemoteError {
             Self::MalformedResponse => f.write_str("RestMemory sent a malformed response"),
             Self::WrongArtifact(hash) => write!(f, "what was sent is not artifact {hash}"),
             Self::Invalid(error) => error.fmt(f),
+            Self::NotEnrolled => f.write_str("no installation is saved for this RestMemory"),
+            Self::InvalidBundleSize => {
+                write!(f, "a bundle has 1 to {MAX_BUNDLE_HEX_BYTES} bytes")
+            }
             Self::NoRandomness => f.write_str("no secure random bytes"),
             Self::Local { code, message } => write!(f, "{code}: {message}"),
         }
@@ -156,6 +189,68 @@ struct SubmissionResponse {
 #[derive(Deserialize)]
 struct ConflictResponse {
     head: Option<Box<ArtifactEnvelope>>,
+}
+
+#[derive(Serialize)]
+struct DiagnosticsList<'a> {
+    installation_id: String,
+    installation_token: &'a str,
+}
+
+/// Unknown fields are refused, because a request can ask for nothing but a bundle.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticsMetadata {
+    request_id: String,
+    installation_id: String,
+    run_hash: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+}
+
+impl DiagnosticsMetadata {
+    /// The request, if it is a valid one for this installation.
+    fn check(self, installation_id: Uuid) -> Option<DiagnosticsRequest> {
+        let run_hash = match self.run_hash {
+            Some(text) => Some(*ContentHash::parse(&text)?.as_bytes()),
+            None => None,
+        };
+        let ttl = self.expires_at.checked_sub(self.created_at)?;
+        let valid = uuid(&self.installation_id)? == installation_id
+            && (1..=i64::from(MAX_DIAGNOSTICS_TTL)).contains(&ttl);
+        let request_id = uuid(&self.request_id)?;
+        valid.then_some(DiagnosticsRequest {
+            request_id,
+            installation_id,
+            run_hash,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticsListResponse {
+    requests: Vec<DiagnosticsMetadata>,
+}
+
+#[derive(Serialize)]
+struct DiagnosticsAnswer<'a> {
+    installation_id: String,
+    installation_token: &'a str,
+    nonce: String,
+    timestamp: i64,
+    request_id: String,
+    bundle_hex: String,
+    bundle_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticsAnswerResponse {
+    request_id: String,
+    responded_at: i64,
 }
 
 /// How an installation is stored in the binary DB.
@@ -318,15 +413,11 @@ impl RemoteRestMemory {
         artifact: &ArtifactEnvelope,
     ) -> Result<Submitted, RemoteError> {
         let artifact = SealedArtifact::seal(artifact.clone())?;
-        let nonce: [u8; 16] = generate(&SystemRandom::new())
-            .map_err(|_| RemoteError::NoRandomness)?
-            .expose();
-        let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let submission = Submission {
             installation_id: installation.installation_id.to_string(),
             installation_token: installation.token.expose(),
-            nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
-            timestamp: since.map_or(0, |since| since.as_secs() as i64),
+            nonce: nonce()?,
+            timestamp: unix_now(),
             expected_revision,
             artifact: artifact.envelope(),
         };
@@ -354,6 +445,68 @@ impl RemoteRestMemory {
         };
         same.then_some(submitted)
             .ok_or(RemoteError::MalformedResponse)
+    }
+
+    /// The requests for diagnostics that the saved installation can answer now, oldest first.
+    /// Each is only a request: whether to answer it, and with what, is up to the caller.
+    pub fn pending_diagnostics(
+        &self,
+        db: &BinaryDb,
+    ) -> Result<Vec<DiagnosticsRequest>, RemoteError> {
+        let installation = self.saved_installation(db)?;
+        let list = DiagnosticsList {
+            installation_id: installation.installation_id.to_string(),
+            installation_token: installation.token.expose(),
+        };
+        let (status, body) = self.post("/v1/diagnostics/list", &json(&list))?;
+        if status != 200 {
+            return Err(refused_diagnostics(status, &body));
+        }
+        let response: DiagnosticsListResponse = parse(&body)?;
+        let requests = response.requests.into_iter();
+        requests
+            .map(|request| request.check(installation.installation_id))
+            .collect::<Option<_>>()
+            .ok_or(RemoteError::MalformedResponse)
+    }
+
+    /// Sends the one answer to a request, of 1 to 32768 bytes, for the saved installation.
+    /// Returns when the server stored it, in its Unix seconds.
+    ///
+    /// The bytes are sent as they are, so the caller has to remove what is private. If no
+    /// valid response arrived they may have been stored all the same; another call is then
+    /// refused with `already_responded`.
+    pub fn respond_diagnostics(
+        &self,
+        db: &BinaryDb,
+        request_id: Uuid,
+        bytes: &[u8],
+    ) -> Result<i64, RemoteError> {
+        if !(1..=MAX_BUNDLE_HEX_BYTES).contains(&bytes.len()) {
+            return Err(RemoteError::InvalidBundleSize);
+        }
+        let installation = self.saved_installation(db)?;
+        let answer = DiagnosticsAnswer {
+            installation_id: installation.installation_id.to_string(),
+            installation_token: installation.token.expose(),
+            nonce: nonce()?,
+            timestamp: unix_now(),
+            request_id: request_id.to_string(),
+            bundle_hex: hex(bytes),
+            bundle_sha256: hex(digest(&SHA256, bytes).as_ref()),
+        };
+        let (status, body) = self.post("/v1/diagnostics/respond", &json(&answer))?;
+        if status != 201 {
+            return Err(refused_diagnostics(status, &body));
+        }
+        let stored: DiagnosticsAnswerResponse = parse(&body)?;
+        (stored.request_id == answer.request_id)
+            .then_some(stored.responded_at)
+            .ok_or(RemoteError::MalformedResponse)
+    }
+
+    fn saved_installation(&self, db: &BinaryDb) -> Result<Enrolment, RemoteError> {
+        self.load_installation(db)?.ok_or(RemoteError::NotEnrolled)
     }
 
     fn url(&self, path: &str) -> String {
@@ -414,6 +567,33 @@ fn refused(status: u16, body: &str) -> RemoteError {
     RemoteError::Refused { status, code }
 }
 
+fn refused_diagnostics(status: u16, body: &str) -> RemoteError {
+    let code = error_code(body).filter(|code| DIAGNOSTICS_CODES.contains(&code.as_str()));
+    RemoteError::Refused { status, code }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A new one for every request that the server admits only once.
+fn nonce() -> Result<String, RemoteError> {
+    let nonce = generate::<[u8; 16]>(&SystemRandom::new());
+    let nonce = nonce.map_err(|_| RemoteError::NoRandomness)?;
+    Ok(hex(&nonce.expose()))
+}
+
+fn unix_now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs() as i64)
+}
+
+/// Only the usual form with hyphens and lowercase letters.
+fn uuid(text: &str) -> Option<Uuid> {
+    let id = Uuid::try_parse(text).ok()?;
+    (id.to_string() == text).then_some(id)
+}
+
 /// Parses exactly 128 lowercase hex characters.
 fn signature(text: &str) -> Option<[u8; 64]> {
     let (first, second) = text.split_at_checked(64)?;
@@ -423,10 +603,9 @@ fn signature(text: &str) -> Option<[u8; 64]> {
 }
 
 fn installation(id: &str, token: String) -> Option<Enrolment> {
-    let installation_id = Uuid::try_parse(id).ok()?;
-    let valid = installation_id.to_string() == id
-        && (1..=MAX_TOKEN).contains(&token.len())
-        && token.bytes().all(|byte| byte.is_ascii_graphic());
+    let installation_id = uuid(id)?;
+    let valid =
+        (1..=MAX_TOKEN).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic());
     valid.then(|| Enrolment {
         installation_id,
         token: InstallationToken::new(token),

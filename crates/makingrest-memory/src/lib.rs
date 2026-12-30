@@ -93,6 +93,7 @@ pub use improve::{
     Debrief, DebriefInput, Insight, Proposal, analyse, save as save_debrief, write_back,
     written_ids,
 };
+pub use makingrest_restmemory::DiagnosticsRequest;
 pub use manage::{PurgeReport, Tombstone};
 pub use patterns::{
     NO_PROGRESS_MIN, NOTHING_MOVES_MIN, Pattern, SAME_FAILURE_MIN, advice as pattern_advice,
