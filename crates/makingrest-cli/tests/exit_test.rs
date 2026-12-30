@@ -262,6 +262,84 @@ fn a_config_with_retired_backend_keys_still_starts_and_resumes_a_run() {
 }
 
 #[test]
+fn a_run_and_its_resume_name_their_config_file_to_what_they_start() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let place = tempfile::tempdir().unwrap();
+    // An empty file is a valid config. The one in the state folder is not the run's.
+    for name in ["first.toml", "second.toml"] {
+        fs::write(place.path().join(name), "").unwrap();
+    }
+    fs::write(state.path().join("config.toml"), "").unwrap();
+    let look = if cfg!(windows) {
+        "Get-Content env:MAKINGREST_CONFIG"
+    } else {
+        "printenv MAKINGREST_CONFIG"
+    };
+    let step =
+        serde_json::json!({"tool_calls": [{"name": "shell", "arguments": {"command": look}}]});
+    let script = work.path().join("look.json");
+    fs::write(&script, serde_json::json!([step, step, step]).to_string()).unwrap();
+    let model = format!("fake:{}", script.display());
+    let makingrest = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_makingrest"))
+            .args(args)
+            .arg("--state-dir")
+            .arg(state.path())
+            .current_dir(place.path())
+            .env("MAKINGREST_KEY_STORE", "none")
+            .env_remove("MAKINGREST_CONFIG")
+            .env_remove("MAKINGREST_HOME")
+            .output()
+            .expect("the makingrest binary runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{said}");
+    };
+    makingrest(&[
+        "run",
+        "--runtime-driver",
+        "ironshield",
+        "--goal",
+        "look",
+        "--model",
+        &model,
+        "--max-steps",
+        "1",
+        "--quiet",
+        "--config",
+        "first.toml",
+        "--workdir",
+        work.path().to_str().unwrap(),
+    ]);
+    let run_id = only_run_id(state.path());
+    makingrest(&[
+        "resume",
+        "--run",
+        &run_id,
+        "--max-steps",
+        "2",
+        "--quiet",
+        "--config",
+        "second.toml",
+    ]);
+
+    let log = state.path().join("runs").join(&run_id).join("events.jsonl");
+    let log = fs::read_to_string(log).unwrap();
+    let seen: Vec<String> = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["kind"] == "tool_result")
+        .map(|event| event["data"]["content"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for (seen, name) in seen.iter().zip(["first.toml", "second.toml"]) {
+        // The whole path, since the run works in another folder.
+        let folder = place.path().file_name().unwrap().to_str().unwrap();
+        let path = Path::new(folder).join(name);
+        assert!(seen.contains(path.to_str().unwrap()), "{seen}");
+    }
+}
+#[test]
 fn openrouter_without_a_key_fails_before_creating_a_run() {
     let work = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();

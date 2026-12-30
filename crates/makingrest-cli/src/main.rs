@@ -818,6 +818,18 @@ fn load_config(flag: Option<PathBuf>, state_dir: &Path) -> Result<(Config, PathB
     Ok((config, path))
 }
 
+/// Names the `--config` file to the rest of the run, which reads `MAKINGREST_CONFIG`. Without
+/// it, what that file turns off would count only here.
+fn export_config(flag: Option<&Path>) -> Result<(), String> {
+    if let Some(path) = flag {
+        // Children may start in another folder.
+        let path = std::path::absolute(path)
+            .map_err(|e| format!("could not resolve {}: {e}", path.display()))?;
+        unsafe { std::env::set_var(CONFIG_ENV, path) };
+    }
+    Ok(())
+}
+
 /// Raises an `executor_max_steps` below the default in the config file to the default.
 /// A handoff gets at least that many steps, so a smaller number only cut every executor
 /// short. The rest of the file, comments included, stays as it was written. Returns what
@@ -1732,6 +1744,7 @@ fn new_run_executor(args: &RunArgs) -> Option<String> {
 fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let state_dir = state_dir_or_default(args.state_dir.clone())?;
     let (config, config_file) = load_config(args.config.clone(), &state_dir)?;
+    export_config(args.config.as_deref())?;
     apply_run_defaults(&mut args, &config.run)?;
     let executor_spec = new_run_executor(&args);
     let planning = executor_spec.is_some();
@@ -2625,6 +2638,7 @@ fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
     }
     let state_dir = state_dir_or_default(args.state_dir.clone())?;
     let (config, config_file) = load_config(args.config.clone(), &state_dir)?;
+    export_config(args.config.as_deref())?;
     let log_path = paths::events_path(&state_dir, &args.run);
     if !log_path.exists() {
         return Err(format!(

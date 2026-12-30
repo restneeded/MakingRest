@@ -51,6 +51,7 @@ mod planning;
 mod prompting;
 mod read_only;
 mod repeats;
+mod restmemory;
 mod session;
 mod tool_dispatch;
 mod types;
@@ -804,6 +805,7 @@ impl<'a> Supervisor<'a> {
         }
         self.debrief()?;
         self.settle_plan(&outcome)?;
+        self.share_artifacts()?;
         self.capture_at_end(&outcome)?;
         self.save()?;
         let elapsed = self.elapsed();

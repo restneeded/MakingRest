@@ -2359,6 +2359,7 @@ dependencies = [
  "makingrest-memory",
  "makingrest-models",
  "makingrest-perception",
+ "makingrest-restmemory",
  "makingrest-static",
  "makingrest-tools",
  "makingrest-wbcore",
@@ -2366,6 +2367,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tiny_http",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
