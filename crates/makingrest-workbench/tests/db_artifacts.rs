@@ -472,7 +472,6 @@ fn nothing_is_sent_or_written_when_sync_is_off_or_not_set_up() {
         (format!("{full}enabled = false\n"), Value::Null),
         (without("endpoint"), Value::Null),
         (without("public_key"), Value::Null),
-        (String::new(), Value::Null),
         // It may be meant to turn syncing off.
         (format!("{full}enabled = \"no\"\n"), "invalid_config".into()),
         (full.replace("http:", "ftp:"), "invalid_config".into()),

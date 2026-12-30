@@ -45,7 +45,8 @@ pub(super) fn restmemory_config(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
         Err(_) => return Err(INVALID),
     }
-    .restmemory;
+    .restmemory
+    .with_official();
     Ok((config.enabled != Some(false)).then_some(config))
 }
 

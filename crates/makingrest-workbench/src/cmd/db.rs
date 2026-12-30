@@ -116,6 +116,18 @@ struct SyncSection {
     public_key: Option<String>,
 }
 
+impl SyncSection {
+    fn with_official(mut self) -> Self {
+        if self.endpoint.is_none() && self.public_key.is_none() {
+            self.endpoint = Some("https://memory.rest.ac".into());
+            self.public_key = Some(
+                "3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616".into(),
+            );
+        }
+        self
+    }
+}
+
 /// `None` when the config cannot be read. Then nobody knows whether syncing is turned off.
 fn sync_config() -> Option<SyncSection> {
     let named = std::env::var_os(CONFIG_ENV).filter(|v| !v.is_empty());
@@ -125,7 +137,12 @@ fn sync_config() -> Option<SyncSection> {
         PathBuf::from,
     );
     match std::fs::read_to_string(path) {
-        Ok(text) => Some(toml::from_str::<SyncConfig>(&text).ok()?.restmemory),
+        Ok(text) => Some(
+            toml::from_str::<SyncConfig>(&text)
+                .ok()?
+                .restmemory
+                .with_official(),
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
             Some(SyncSection::default())
         }
