@@ -7,9 +7,13 @@
 //!
 //! [`RestMemory`] trusts its caller. Submissions from outside go through
 //! [`InstallationRegistry::submit_json`], which first checks who sends them and how often.
+//!
+//! Apart from all that, [`DiagnosticsMailbox`] lets an administrator ask an installation for
+//! diagnostics.
 
 mod artifact;
 mod backend;
+mod diagnostics;
 mod installation;
 mod postgres;
 pub mod server;
@@ -20,6 +24,11 @@ pub use artifact::{ArtifactQuery, ArtifactSlot, ContentHash, Purpose, SealedArti
 pub use backend::{
     Append, AppendSnapshot, ArtifactBackend, BackendError, MemoryBackend, MemoryStore,
     SnapshotSource,
+};
+pub use diagnostics::{
+    DIAGNOSTICS_RETENTION, DiagnosticsBackend, DiagnosticsBundle, DiagnosticsError,
+    DiagnosticsMailbox, DiagnosticsRefusal, DiagnosticsRequest, DiagnosticsResponse,
+    MAX_DIAGNOSTICS_BYTES, MAX_DIAGNOSTICS_TTL,
 };
 pub use installation::{
     Admission, Denied, Enrolment, InstallationBackend, InstallationRegistry, InstallationToken,

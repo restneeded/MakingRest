@@ -44,6 +44,12 @@ Enrolment is public and creates a random `installation_id` and a random `install
 
 Every submission carries the id, the token, a `nonce` and a `timestamp`. It is admitted only if the token is right and not revoked, the timestamp is at most 300 seconds from the time of the server, the installation has not used the nonce before, and its limits per minute and per day are not reached. A submission that is not admitted reaches no artifact storage and leaves nothing behind. One that is admitted counts, and its nonce is used up, even if its artifact is then rejected. The reasons are `unauthorized`, `revoked`, `timestamp_out_of_window`, `replayed`, `rate_limited` and `quota_exceeded`; an unknown installation and a wrong token are both `unauthorized`. No reason, error, or log contains a token.
 
+## Diagnostics mailbox
+
+Diagnostics are apart from artifacts and are never shared with other installations. An administrator creates a request for one `installation_id`, optionally with a 32-byte `run_hash`; it gets a random `request_id` and can be answered for at most 15 minutes. A request can ask for nothing but a bundle: it carries no command, path, or text. An installation sees only its own requests that are still open, and may answer each once with 1 to 262144 bytes and their SHA-256. Of simultaneous answers one is stored. The server does not look into a bundle, treats it as untrusted, and gives it only to an administrator.
+
+Stored are the ids, the run hash, the times of creation, expiry and answer, the bundle and its SHA-256, and nothing from inside the bundle. A bundle is deleted 7 days after it was received, and a request without one 7 days after it expired. The first mailbox operation after that time deletes them, whichever installation it is for; until then they are stored but no longer returned. The reasons for a refusal are `invalid_ttl`, `installation_not_found` (also when it is revoked), `request_not_found`, `response_not_found`, `expired`, `already_responded`, `invalid_size` and `hash_mismatch`; a request of another installation is `request_not_found`.
+
 ## Layout offsets and addresses
 
 A layout made from visual facts starts at `offset`. What `offset` is relative to follows from `artifact_role`:

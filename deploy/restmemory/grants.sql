@@ -15,6 +15,8 @@ GRANT SELECT, INSERT ON restmemory_artifacts, restmemory_snapshots TO restmemory
 GRANT SELECT, UPDATE ON restmemory_control TO restmemory_app;
 GRANT SELECT, INSERT, UPDATE (revoked) ON restmemory_installations TO restmemory_app;
 GRANT SELECT, INSERT, DELETE ON restmemory_admissions TO restmemory_app;
+GRANT SELECT, INSERT, DELETE, UPDATE (responded_at, bundle, bundle_sha256)
+    ON restmemory_diagnostics TO restmemory_app;
 
 DO $$
 DECLARE

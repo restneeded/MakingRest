@@ -1,6 +1,10 @@
 //! The storage RestMemory needs, and one that is only in memory.
 
 use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
+use crate::diagnostics::{
+    DiagnosticsBackend, DiagnosticsBundle, DiagnosticsRefusal, DiagnosticsRequest,
+    DiagnosticsResponse, StoredRequest,
+};
 use crate::installation::{
     Admission, DAY, Denied, Installation, InstallationBackend, MINUTE, TokenHash, Usage,
 };
@@ -175,6 +179,7 @@ struct State {
     snapshots: Vec<SignedSnapshot>,
     publishing_paused: bool,
     installations: HashMap<Uuid, (Installation, Admissions)>,
+    diagnostics: HashMap<Uuid, (StoredRequest, Option<DiagnosticsBundle>)>,
 }
 
 /// When each nonce was admitted.
@@ -183,6 +188,11 @@ type Admissions = HashMap<[u8; 16], i64>;
 impl State {
     fn version(&self) -> u64 {
         (self.by_hash.len() + self.snapshots.len()) as u64
+    }
+
+    fn delete_old_diagnostics(&mut self, now: i64) {
+        self.diagnostics
+            .retain(|_, (stored, _)| stored.is_kept(now));
     }
 }
 
@@ -354,5 +364,85 @@ impl InstallationBackend for MemoryBackend {
         admissions.retain(|_, at| *at > expired);
         admissions.insert(admission.nonce, admission.now);
         Ok(Ok(()))
+    }
+}
+
+impl DiagnosticsBackend for MemoryBackend {
+    fn create_diagnostics(
+        &self,
+        request: &DiagnosticsRequest,
+    ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
+        let mut state = self.write();
+        state.delete_old_diagnostics(request.created_at);
+        let installation = state.installations.get(&request.installation_id);
+        if installation.is_none_or(|(installation, _)| installation.revoked) {
+            return Ok(Err(DiagnosticsRefusal::InstallationNotFound));
+        }
+        if state.diagnostics.contains_key(&request.request_id) {
+            return Err(BackendError("the diagnostics request exists".into()));
+        }
+        let stored = StoredRequest {
+            request: request.clone(),
+            responded_at: None,
+        };
+        state.diagnostics.insert(request.request_id, (stored, None));
+        Ok(Ok(()))
+    }
+
+    fn pending_diagnostics(
+        &self,
+        installation_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<DiagnosticsRequest>, BackendError> {
+        let mut state = self.write();
+        state.delete_old_diagnostics(now);
+        let stored = state.diagnostics.values().map(|(stored, _)| stored);
+        let mut pending: Vec<_> = stored
+            .filter(|s| s.request.installation_id == installation_id && s.is_pending(now))
+            .map(|stored| stored.request.clone())
+            .collect();
+        pending.sort_by_key(|request| (request.created_at, request.request_id));
+        Ok(pending)
+    }
+
+    fn respond_diagnostics(
+        &self,
+        installation_id: Uuid,
+        request_id: Uuid,
+        bundle: &DiagnosticsBundle,
+        now: i64,
+    ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
+        let mut state = self.write();
+        state.delete_old_diagnostics(now);
+        let found = state.diagnostics.get_mut(&request_id);
+        let stored = found.as_ref().map(|found| &found.0);
+        let checked = StoredRequest::check_respond(stored, installation_id, now);
+        if let (Ok(()), Some((stored, stored_bundle))) = (checked, found) {
+            stored.responded_at = Some(now);
+            *stored_bundle = Some(bundle.clone());
+        }
+        Ok(checked)
+    }
+
+    fn diagnostics_response(
+        &self,
+        request_id: Uuid,
+        now: i64,
+    ) -> Result<Result<DiagnosticsResponse, DiagnosticsRefusal>, BackendError> {
+        let mut state = self.write();
+        state.delete_old_diagnostics(now);
+        let found = state.diagnostics.get(&request_id);
+        let responded_at = match StoredRequest::check_fetch(found.map(|found| &found.0), now) {
+            Ok(responded_at) => responded_at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some((stored, Some(bundle))) = found else {
+            return Err(BackendError("an answered request has no bundle".into()));
+        };
+        Ok(Ok(DiagnosticsResponse {
+            request: stored.request.clone(),
+            responded_at,
+            bundle: bundle.clone(),
+        }))
     }
 }

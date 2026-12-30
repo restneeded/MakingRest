@@ -6,9 +6,15 @@
 //!
 //! Installations are apart from that. What one of them does locks its own row, so its requests
 //! are admitted one after the other and those of others do not wait.
+//!
+//! An answer to a diagnostics request locks the row of that request.
 
 use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
 use crate::backend::{Append, AppendSnapshot, ArtifactBackend, BackendError, SnapshotSource};
+use crate::diagnostics::{
+    DiagnosticsBackend, DiagnosticsBundle, DiagnosticsRefusal, DiagnosticsRequest,
+    DiagnosticsResponse, StoredRequest, deleted_until,
+};
 use crate::installation::{
     Admission, DAY, Denied, Installation, InstallationBackend, MINUTE, TokenHash, Usage,
 };
@@ -23,6 +29,7 @@ use uuid::Uuid;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_artifact_ledger.sql"),
     include_str!("../migrations/0002_installations.sql"),
+    include_str!("../migrations/0003_diagnostics.sql"),
 ];
 
 /// Lets one process at a time migrate. The number only has to be the same everywhere.
@@ -93,6 +100,26 @@ const DELETE_EXPIRED: &str =
 const INSERT_ADMISSION: &str = "INSERT INTO restmemory_admissions \
      (installation_id, nonce, admitted_at) VALUES ($1, $2, $3)";
 
+/// Leaves out rows that are locked, because another call is deleting them. So two calls never
+/// wait for each other here, and what they read after it has to be checked for its age.
+const DELETE_OLD_DIAGNOSTICS: &str = "DELETE FROM restmemory_diagnostics WHERE request_id IN \
+     (SELECT request_id FROM restmemory_diagnostics \
+     WHERE coalesce(responded_at, expires_at) <= $1 FOR UPDATE SKIP LOCKED)";
+const INSERT_DIAGNOSTICS: &str = "INSERT INTO restmemory_diagnostics \
+     (request_id, installation_id, run_hash, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)";
+const PENDING_DIAGNOSTICS: &str = "SELECT request_id, installation_id, run_hash, created_at, \
+     expires_at, responded_at FROM restmemory_diagnostics \
+     WHERE installation_id = $1 AND responded_at IS NULL AND expires_at > $2 \
+     ORDER BY created_at, request_id";
+/// After waiting for another answer it returns that.
+const DIAGNOSTICS_FOR_UPDATE: &str = "SELECT request_id, installation_id, run_hash, created_at, \
+     expires_at, responded_at FROM restmemory_diagnostics WHERE request_id = $1 FOR UPDATE";
+const DIAGNOSTICS_RESPONSE: &str = "SELECT request_id, installation_id, run_hash, created_at, \
+     expires_at, responded_at, bundle, bundle_sha256 FROM restmemory_diagnostics \
+     WHERE request_id = $1";
+const RESPOND: &str = "UPDATE restmemory_diagnostics \
+     SET responded_at = $2, bundle = $3, bundle_sha256 = $4 WHERE request_id = $1";
+
 impl From<postgres::Error> for BackendError {
     fn from(error: postgres::Error) -> Self {
         Self(Box::new(error))
@@ -162,6 +189,21 @@ impl PostgresBackend {
         }
         Ok(client)
     }
+
+    /// Runs `operation` after deleting what is too old, in one transaction. A refusal is a
+    /// result like any other, so the deletion is committed with it.
+    fn diagnostics<T>(
+        &self,
+        now: i64,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let mut client = self.client()?;
+        let mut tx = begin_write(&mut client)?;
+        tx.execute(DELETE_OLD_DIAGNOSTICS, &[&deleted_until(now)])?;
+        let result = operation(&mut tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
 }
 
 /// This only reads, so a role without the right to change the tables can do it.
@@ -218,6 +260,21 @@ fn installation(
         })
     };
     client.query_opt(sql, &[&id])?.map(read).transpose()
+}
+
+fn stored_request(row: &Row) -> Result<StoredRequest, BackendError> {
+    let run_hash: Option<&[u8]> = row.try_get("run_hash")?;
+    let run_hash = run_hash.map(|hash| hash.try_into()).transpose();
+    Ok(StoredRequest {
+        request: DiagnosticsRequest {
+            request_id: row.try_get("request_id")?,
+            installation_id: row.try_get("installation_id")?,
+            run_hash: run_hash.map_err(|_| corrupt("stored run hash has a wrong size"))?,
+            created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
+        },
+        responded_at: row.try_get("responded_at")?,
+    })
 }
 
 fn snapshot(row: Row) -> Result<SignedSnapshot, BackendError> {
@@ -441,10 +498,98 @@ impl InstallationBackend for PostgresBackend {
     }
 }
 
+impl DiagnosticsBackend for PostgresBackend {
+    fn create_diagnostics(
+        &self,
+        request: &DiagnosticsRequest,
+    ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
+        self.diagnostics(request.created_at, |tx| {
+            // The lock makes this wait for a revocation that is under way.
+            let found = installation(tx, INSTALLATION_FOR_UPDATE, request.installation_id)?;
+            if found.is_none_or(|installation| installation.revoked) {
+                return Ok(Err(DiagnosticsRefusal::InstallationNotFound));
+            }
+            let run_hash = request.run_hash.as_ref().map(|hash| hash.as_slice());
+            tx.execute(
+                INSERT_DIAGNOSTICS,
+                &[
+                    &request.request_id,
+                    &request.installation_id,
+                    &run_hash,
+                    &request.created_at,
+                    &request.expires_at,
+                ],
+            )?;
+            Ok(Ok(()))
+        })
+    }
+
+    fn pending_diagnostics(
+        &self,
+        installation_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<DiagnosticsRequest>, BackendError> {
+        self.diagnostics(now, |tx| {
+            let rows = tx.query(PENDING_DIAGNOSTICS, &[&installation_id, &now])?;
+            let request = |row| Ok(stored_request(row)?.request);
+            rows.iter().map(request).collect()
+        })
+    }
+
+    fn respond_diagnostics(
+        &self,
+        installation_id: Uuid,
+        request_id: Uuid,
+        bundle: &DiagnosticsBundle,
+        now: i64,
+    ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
+        self.diagnostics(now, |tx| {
+            let row = tx.query_opt(DIAGNOSTICS_FOR_UPDATE, &[&request_id])?;
+            let stored = row.as_ref().map(stored_request).transpose()?;
+            let checked = StoredRequest::check_respond(stored.as_ref(), installation_id, now);
+            if checked.is_ok() {
+                let hash = bundle.sha256().as_slice();
+                tx.execute(RESPOND, &[&request_id, &now, &bundle.bytes(), &hash])?;
+            }
+            Ok(checked)
+        })
+    }
+
+    fn diagnostics_response(
+        &self,
+        request_id: Uuid,
+        now: i64,
+    ) -> Result<Result<DiagnosticsResponse, DiagnosticsRefusal>, BackendError> {
+        self.diagnostics(now, |tx| {
+            let row = tx.query_opt(DIAGNOSTICS_RESPONSE, &[&request_id])?;
+            let stored = row.as_ref().map(stored_request).transpose()?;
+            let responded_at = match StoredRequest::check_fetch(stored.as_ref(), now) {
+                Ok(responded_at) => responded_at,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let (Some(row), Some(stored)) = (row, stored) else {
+                return Ok(Err(DiagnosticsRefusal::RequestNotFound));
+            };
+            let hash: &[u8] = row.try_get("bundle_sha256")?;
+            let bundle = hash.try_into().ok().map(|hash| {
+                let bytes = row.try_get("bundle")?;
+                Ok::<_, BackendError>(DiagnosticsBundle::new(bytes, hash).ok())
+            });
+            let bundle = bundle.transpose()?.flatten();
+            Ok(Ok(DiagnosticsResponse {
+                request: stored.request,
+                responded_at,
+                bundle: bundle.ok_or(corrupt("stored bundle does not match its hash"))?,
+            }))
+        })
+    }
+}
+
 /// These need no database. What the statements do is tested in `tests/postgres.rs`.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{MAX_DIAGNOSTICS_BYTES, MAX_DIAGNOSTICS_TTL};
     use makingrest_bindb::restmemory::{ArtifactRole, MAX_ARTIFACT_BYTES, Readiness};
 
     /// The migrations without comments and with single spaces.
@@ -472,6 +617,13 @@ mod tests {
         assert_eq!(listed("readiness"), readiness);
         let size = format!("octet_length(envelope) <= {MAX_ARTIFACT_BYTES}");
         assert!(schema().contains(&size));
+    }
+
+    #[test]
+    fn the_schema_has_the_limits_of_diagnostics() {
+        let size = format!("octet_length(bundle) BETWEEN 1 AND {MAX_DIAGNOSTICS_BYTES}");
+        let ttl = format!("expires_at - created_at <= {MAX_DIAGNOSTICS_TTL}");
+        assert!(schema().contains(&size) && schema().contains(&ttl));
     }
 
     #[test]
