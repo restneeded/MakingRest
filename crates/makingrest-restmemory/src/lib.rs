@@ -10,7 +10,10 @@ mod backend;
 mod snapshot;
 
 pub use artifact::{ArtifactQuery, ArtifactSlot, ContentHash, Purpose, SealedArtifact};
-pub use backend::{Append, ArtifactBackend, BackendError, MemoryBackend, SnapshotSource};
+pub use backend::{
+    Append, AppendSnapshot, ArtifactBackend, BackendError, MemoryBackend, MemoryStore,
+    SnapshotSource,
+};
 pub use snapshot::{
     MAX_MANIFEST_BYTES, PublicKey, SignedSnapshot, SnapshotClient, SnapshotError, SnapshotManifest,
     SnapshotSigner,
@@ -47,6 +50,8 @@ pub enum Error {
     UnknownSnapshot(u64),
     /// Something was stored while the snapshot was made, so it could lack a retraction.
     SnapshotConflict,
+    /// An administrator paused publishing. Nothing is stored until it is resumed.
+    PublishingPaused,
     Backend(BackendError),
 }
 
@@ -76,6 +81,7 @@ impl fmt::Display for Error {
             Self::Snapshot(error) => error.fmt(f),
             Self::UnknownSnapshot(sequence) => write!(f, "there is no snapshot {sequence}"),
             Self::SnapshotConflict => f.write_str("artifacts changed while the snapshot was made"),
+            Self::PublishingPaused => f.write_str("publishing is paused"),
             Self::Backend(error) => error.fmt(f),
         }
     }
@@ -119,8 +125,33 @@ impl<B: ArtifactBackend> RestMemory<B> {
         Self { backend }
     }
 
+    /// Stops all submissions, retractions, snapshots and rollbacks. Once this returns, nothing
+    /// is stored until [`Self::resume_publishing`], also after a restart. Reading goes on.
+    ///
+    /// Only an administrator may pause and resume, which the caller has to check.
+    pub fn pause_publishing(&self) -> Result<(), Error> {
+        Ok(self.backend.set_publishing_paused(true)?)
+    }
+
+    pub fn resume_publishing(&self) -> Result<(), Error> {
+        Ok(self.backend.set_publishing_paused(false)?)
+    }
+
+    pub fn is_publishing_paused(&self) -> Result<bool, Error> {
+        Ok(self.backend.publishing_paused()?)
+    }
+
+    /// Lets a pause be reported before any other error. It is the backend that enforces it.
+    fn check_not_paused(&self) -> Result<(), Error> {
+        match self.is_publishing_paused()? {
+            true => Err(Error::PublishingPaused),
+            false => Ok(()),
+        }
+    }
+
     /// Parses an untrusted artifact and submits it.
     pub fn submit_json(&self, expected_revision: u64, text: &str) -> Result<SealedArtifact, Error> {
+        self.check_not_paused()?;
         self.submit(expected_revision, ArtifactEnvelope::from_json(text)?)
     }
 
@@ -132,6 +163,7 @@ impl<B: ArtifactBackend> RestMemory<B> {
         expected_revision: u64,
         artifact: ArtifactEnvelope,
     ) -> Result<SealedArtifact, Error> {
+        self.check_not_paused()?;
         let artifact = SealedArtifact::seal(artifact)?;
         let revision = artifact.envelope().revision;
         if expected_revision.checked_add(1) != Some(revision) {
@@ -153,6 +185,7 @@ impl<B: ArtifactBackend> RestMemory<B> {
         match self.backend.append(&artifact)? {
             Append::Stored => Ok(artifact),
             Append::Conflict(head) => Err(conflict(head)),
+            Append::Paused => Err(Error::PublishingPaused),
         }
     }
 
@@ -202,6 +235,7 @@ impl<B: ArtifactBackend> RestMemory<B> {
         signer: &SnapshotSigner,
         created_at: i64,
     ) -> Result<SignedSnapshot, Error> {
+        self.check_not_paused()?;
         let mut source = self.backend.snapshot_source()?;
         source.heads.retain(|head| !head.is_retraction());
         let artifacts = std::mem::take(&mut source.heads);
@@ -218,6 +252,7 @@ impl<B: ArtifactBackend> RestMemory<B> {
         target: u64,
         created_at: i64,
     ) -> Result<SignedSnapshot, Error> {
+        self.check_not_paused()?;
         let snapshot = self.backend.snapshot(target)?;
         let snapshot = snapshot.ok_or(Error::UnknownSnapshot(target))?;
         let manifest = snapshot.verify(&signer.public_key())?;
@@ -249,10 +284,14 @@ impl<B: ArtifactBackend> RestMemory<B> {
         let retractions = &source.retractions;
         let manifest = SnapshotManifest::new(sequence, created_at, artifacts, retractions);
         let snapshot = signer.sign(&manifest)?;
-        let stored = self
+        match self
             .backend
-            .append_snapshot(&snapshot, sequence, source.version)?;
-        stored.then_some(snapshot).ok_or(Error::SnapshotConflict)
+            .append_snapshot(&snapshot, sequence, source.version)?
+        {
+            AppendSnapshot::Stored => Ok(snapshot),
+            AppendSnapshot::Conflict => Err(Error::SnapshotConflict),
+            AppendSnapshot::Paused => Err(Error::PublishingPaused),
+        }
     }
 }
 

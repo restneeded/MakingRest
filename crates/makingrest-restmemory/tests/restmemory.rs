@@ -705,16 +705,27 @@ fn only_canonical_bounded_manifests_are_accepted() {
     assert_eq!(verify(huge), Err(SnapshotError::TooLarge));
 }
 
-/// Stores one artifact right after a snapshot source is read, once it is armed.
+/// Runs `race` once after a history or a snapshot source is read, when it is armed. That is
+/// between the checks of the core and its write.
 struct Racing<'a> {
     inner: MemoryBackend,
-    late: SealedArtifact,
+    race: &'a dyn Fn(),
     armed: &'a AtomicBool,
+}
+
+impl Racing<'_> {
+    fn race(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            (self.race)();
+        }
+    }
 }
 
 impl ArtifactBackend for Racing<'_> {
     fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError> {
-        self.inner.history(slot)
+        let history = self.inner.history(slot);
+        self.race();
+        history
     }
 
     fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError> {
@@ -731,9 +742,7 @@ impl ArtifactBackend for Racing<'_> {
 
     fn snapshot_source(&self) -> Result<SnapshotSource, BackendError> {
         let source = self.inner.snapshot_source();
-        if self.armed.swap(false, Ordering::SeqCst) {
-            assert_eq!(self.inner.append(&self.late)?, Append::Stored);
-        }
+        self.race();
         source
     }
 
@@ -746,24 +755,35 @@ impl ArtifactBackend for Racing<'_> {
         snapshot: &SignedSnapshot,
         sequence: u64,
         version: u64,
-    ) -> Result<bool, BackendError> {
+    ) -> Result<AppendSnapshot, BackendError> {
         self.inner.append_snapshot(snapshot, sequence, version)
+    }
+
+    fn publishing_paused(&self) -> Result<bool, BackendError> {
+        self.inner.publishing_paused()
+    }
+
+    fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
+        self.inner.set_publishing_paused(paused)
     }
 }
 
 #[test]
 fn a_retraction_during_a_snapshot_is_never_missed() {
     for rollback in [false, true] {
-        let inner = MemoryBackend::default();
-        let seal = |artifact: Value| SealedArtifact::seal(envelope(&artifact)).unwrap();
-        inner.append(&seal(camera(1, "validated"))).unwrap();
-        let late = seal(camera(2, "retracted"));
+        let store = MemoryStore::default();
+        let late = SealedArtifact::seal(envelope(&camera(2, "retracted"))).unwrap();
+        let race = || {
+            let stored = MemoryBackend::open(&store).append(&late).unwrap();
+            assert_eq!(stored, Append::Stored);
+        };
         let armed = AtomicBool::new(false);
         let memory = RestMemory::new(Racing {
-            inner,
-            late: late.clone(),
+            inner: MemoryBackend::open(&store),
+            race: &race,
             armed: &armed,
         });
+        submit(&memory, camera(1, "validated")).unwrap();
         memory.publish(&signer(), 0).unwrap();
         armed.store(true, Ordering::SeqCst);
         let make = || match rollback {
@@ -776,6 +796,210 @@ fn a_retraction_during_a_snapshot_is_never_missed() {
         assert_eq!(made.snapshot_sequence, 2);
         assert!(made.artifacts.is_empty());
         assert_eq!(made.retractions, [late.hash()]);
+    }
+}
+
+fn open(store: &MemoryStore) -> RestMemory<MemoryBackend> {
+    RestMemory::new(MemoryBackend::open(store))
+}
+
+/// All heads and retractions, and a version that counts everything that is stored.
+fn stored(store: &MemoryStore) -> SnapshotSource {
+    MemoryBackend::open(store).snapshot_source().unwrap()
+}
+
+#[track_caller]
+fn assert_paused<T: std::fmt::Debug>(result: Result<T, Error>) {
+    assert!(matches!(result, Err(Error::PublishingPaused)), "{result:?}");
+}
+
+/// Tries everything that publishes, on a store that has `camera` 1 and snapshot 1.
+#[track_caller]
+fn assert_nothing_is_published(store: &MemoryStore) {
+    let memory = open(store);
+    assert!(memory.is_publishing_paused().unwrap());
+    let before = stored(store);
+    assert_paused(submit(&memory, player(1, "validated")));
+    assert_paused(submit(&memory, camera(2, "validated")));
+    assert_paused(submit(&memory, camera(2, "retracted")));
+    assert_paused(memory.publish(&signer(), 9));
+    assert_paused(memory.rollback(&signer(), 1, 9));
+    // The pause is reported even if the call would have failed anyway.
+    assert_paused(submit(&memory, camera(1, "validated")));
+    assert_paused(memory.submit(5, envelope(&camera(2, "validated"))));
+    assert_paused(memory.submit_json(0, "not an artifact"));
+    assert_paused(memory.rollback(&signer(), 7, 9));
+    // The backend refuses on its own, and also reports the pause before a conflict.
+    let backend = MemoryBackend::open(store);
+    for revision in [1, 2] {
+        let artifact = SealedArtifact::seal(envelope(&camera(revision, "validated"))).unwrap();
+        assert_eq!(backend.append(&artifact).unwrap(), Append::Paused);
+    }
+    let snapshot = memory.snapshot(1).unwrap().unwrap();
+    for sequence in [before.latest_sequence, before.latest_sequence + 1] {
+        let result = backend.append_snapshot(&snapshot, sequence, before.version);
+        assert_eq!(result.unwrap(), AppendSnapshot::Paused);
+    }
+    assert_eq!(stored(store), before);
+    assert_eq!(revisions(&memory, &slot(&camera(1, "validated"))), [1]);
+    assert!(revisions(&memory, &slot(&player(1, "validated"))).is_empty());
+}
+
+#[test]
+fn a_pause_survives_reconstruction_until_it_is_resumed() {
+    let store = MemoryStore::default();
+    let memory = open(&store);
+    assert!(!memory.is_publishing_paused().unwrap());
+    submit(&memory, camera(1, "validated")).unwrap();
+    memory.publish(&signer(), 1).unwrap();
+
+    memory.pause_publishing().unwrap();
+    assert_nothing_is_published(&store);
+    memory.pause_publishing().unwrap();
+    drop(memory);
+    assert_nothing_is_published(&store);
+
+    // One resume is enough, however often it was paused, and it survives too.
+    open(&store).resume_publishing().unwrap();
+    let memory = open(&store);
+    assert!(!memory.is_publishing_paused().unwrap());
+    memory.resume_publishing().unwrap();
+    submit(&memory, camera(2, "validated")).unwrap();
+    let retraction = submit(&memory, camera(3, "retracted")).unwrap();
+    let second = memory.publish(&signer(), 2).unwrap();
+    let third = memory.rollback(&signer(), 1, 3).unwrap();
+    // The refused snapshots used up no sequence.
+    for (snapshot, sequence) in [(second, 2), (third, 3)] {
+        let manifest = manifest(&snapshot);
+        assert_eq!(manifest.snapshot_sequence, sequence);
+        assert!(manifest.artifacts.is_empty());
+        assert_eq!(manifest.retractions, [retraction.hash()]);
+    }
+}
+
+#[test]
+fn reading_goes_on_during_a_pause() {
+    let store = MemoryStore::default();
+    let memory = open(&store);
+    submit(&memory, camera(1, "validated")).unwrap();
+    submit(&memory, player(1, UNVERIFIED)).unwrap();
+    let first = memory.publish(&signer(), 1).unwrap();
+    let mut cached = client();
+    cached.apply(&first, contents(&memory, &first)).unwrap();
+    memory.pause_publishing().unwrap();
+
+    for memory in [memory, open(&store)] {
+        let camera_1 = [("camera".to_string(), 1)];
+        assert_eq!(found(&memory, Purpose::LiveSupport), camera_1);
+        assert_eq!(found(&memory, Purpose::Implementation).len(), 2);
+        assert_eq!(live(&cached), camera_1);
+        // A new client can still fetch and apply the snapshot there is.
+        let snapshot = memory.snapshot(1).unwrap().unwrap();
+        assert_eq!(snapshot, first);
+        let mut new = client();
+        new.apply(&snapshot, contents(&memory, &snapshot)).unwrap();
+        assert_eq!(live(&new), camera_1);
+    }
+}
+
+#[test]
+fn a_pause_between_the_checks_and_the_write_stores_nothing() {
+    type Write = fn(&RestMemory<Racing>) -> Result<(), Error>;
+    let writes: [Write; 4] = [
+        |memory| submit(memory, camera(2, "validated")).map(drop),
+        |memory| submit(memory, camera(2, "retracted")).map(drop),
+        |memory| memory.publish(&signer(), 2).map(drop),
+        |memory| memory.rollback(&signer(), 1, 2).map(drop),
+    ];
+    for write in writes {
+        let store = MemoryStore::default();
+        let race = || open(&store).pause_publishing().unwrap();
+        let armed = AtomicBool::new(false);
+        let memory = RestMemory::new(Racing {
+            inner: MemoryBackend::open(&store),
+            race: &race,
+            armed: &armed,
+        });
+        submit(&memory, camera(1, "validated")).unwrap();
+        memory.publish(&signer(), 1).unwrap();
+        let before = stored(&store);
+        armed.store(true, Ordering::SeqCst);
+        assert_paused(write(&memory));
+        assert!(!armed.load(Ordering::SeqCst), "the race did not happen");
+        assert_eq!(stored(&store), before);
+        memory.resume_publishing().unwrap();
+        write(&memory).unwrap();
+        assert_eq!(stored(&store).version, before.version + 1);
+    }
+}
+
+#[test]
+fn nothing_is_stored_after_a_simultaneous_pause_returns() {
+    const WRITERS: u64 = 6;
+    const PUBLISHERS: u64 = 2;
+    for _ in 0..10 {
+        let store = MemoryStore::default();
+        let barrier = Barrier::new((WRITERS + PUBLISHERS + 1) as usize);
+        let keyed = |writer: u64, revision| {
+            let key = json!({"artifact_key": format!("camera/{writer}")});
+            with(camera(revision, "validated"), key)
+        };
+        let (at_pause, successes) = std::thread::scope(|scope| {
+            // Each thread has a backend of its own, as separate processes would.
+            let mut threads = Vec::new();
+            for writer in 0..WRITERS {
+                let (store, barrier, keyed) = (&store, &barrier, &keyed);
+                threads.push(scope.spawn(move || {
+                    let memory = open(store);
+                    submit(&memory, keyed(writer, 1)).unwrap();
+                    barrier.wait();
+                    for revision in 2.. {
+                        match submit(&memory, keyed(writer, revision)) {
+                            Ok(_) => {}
+                            Err(Error::PublishingPaused) => return revision - 1,
+                            Err(error) => panic!("{error}"),
+                        }
+                    }
+                    unreachable!()
+                }));
+            }
+            for _ in 0..PUBLISHERS {
+                let (store, barrier) = (&store, &barrier);
+                threads.push(scope.spawn(move || {
+                    let memory = open(store);
+                    barrier.wait();
+                    let mut published = 0;
+                    loop {
+                        match memory.publish(&signer(), 0) {
+                            Ok(_) => published += 1,
+                            Err(Error::SnapshotConflict) => {}
+                            Err(Error::PublishingPaused) => return published,
+                            Err(error) => panic!("{error}"),
+                        }
+                    }
+                }));
+            }
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            open(&store).pause_publishing().unwrap();
+            let at_pause = stored(&store);
+            let successes: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            (at_pause, successes)
+        });
+        // What was reported as stored is stored, and all of it was before the pause.
+        assert_eq!(stored(&store), at_pause);
+        assert_eq!(at_pause.version, successes);
+
+        let memory = open(&store);
+        memory.resume_publishing().unwrap();
+        for head in &at_pause.heads {
+            let history = revisions(&memory, &head.slot());
+            let expected: Vec<u64> = (1..=head.envelope().revision).collect();
+            assert_eq!(history, expected);
+        }
+        let next = manifest(&memory.publish(&signer(), 1).unwrap());
+        assert_eq!(next.snapshot_sequence, at_pause.latest_sequence + 1);
+        assert_eq!(next.artifacts.len() as u64, WRITERS);
     }
 }
 

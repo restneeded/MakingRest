@@ -4,7 +4,7 @@ use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
 use crate::snapshot::SignedSnapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The storage failed. This is never used for a conflict.
 #[derive(Debug)]
@@ -27,6 +27,17 @@ pub enum Append {
     Stored,
     /// Nothing was stored, because the head of the slot is not the predecessor.
     Conflict(Option<Box<SealedArtifact>>),
+    /// Nothing was stored, because publishing is paused.
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendSnapshot {
+    Stored,
+    /// Nothing was stored, because the sequence or the version is not the current one.
+    Conflict,
+    /// Nothing was stored, because publishing is paused.
+    Paused,
 }
 
 /// What a snapshot is made from, all read at one moment.
@@ -42,10 +53,11 @@ pub struct SnapshotSource {
     pub retractions: Vec<SealedArtifact>,
 }
 
-/// Append-only storage. It has no way to change or remove what is stored.
+/// Append-only storage. It has no way to change or remove an artifact or a snapshot.
 ///
-/// Each method is atomic. The two that write compare and store in one step, and their rules
-/// are all that a backend decides: everything else is up to [`crate::RestMemory`].
+/// Each method is atomic. The two that append check the pause, compare and store in one step,
+/// and their rules are all that a backend decides: everything else is up to
+/// [`crate::RestMemory`]. A pause comes before a conflict.
 pub trait ArtifactBackend {
     /// All revisions of a slot, oldest first.
     fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError>;
@@ -65,13 +77,20 @@ pub trait ArtifactBackend {
     fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError>;
 
     /// Stores the snapshot as `sequence` only if that is the next one and the version is still
-    /// `version`. Returns whether it was stored.
+    /// `version`.
     fn append_snapshot(
         &self,
         snapshot: &SignedSnapshot,
         sequence: u64,
         version: u64,
-    ) -> Result<bool, BackendError>;
+    ) -> Result<AppendSnapshot, BackendError>;
+
+    fn publishing_paused(&self) -> Result<bool, BackendError>;
+
+    /// Stores whether publishing is paused, as durably as the artifacts. Once this returns
+    /// with `true`, no append may store anything until it is called with `false`, whichever
+    /// process or backend the append comes from.
+    fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError>;
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +100,7 @@ struct State {
     by_hash: HashMap<ContentHash, SealedArtifact>,
     /// The sequence of a snapshot is its index plus 1.
     snapshots: Vec<SignedSnapshot>,
+    publishing_paused: bool,
 }
 
 impl State {
@@ -89,18 +109,28 @@ impl State {
     }
 }
 
+/// What a [`MemoryBackend`] stores. It outlives the backend as a database would, but not the
+/// process. Clones are the same store.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryStore(Arc<RwLock<State>>);
+
 /// Keeps everything in memory, for tests and until there is a database.
 #[derive(Debug, Default)]
-pub struct MemoryBackend(RwLock<State>);
+pub struct MemoryBackend(MemoryStore);
 
 impl MemoryBackend {
+    /// A backend with all that is in `store`. Several can be open at once.
+    pub fn open(store: &MemoryStore) -> Self {
+        Self(store.clone())
+    }
+
     // Nothing panics between two related writes, so a poisoned state is still consistent.
     fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
+        self.0.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, State> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
+        self.0.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -121,6 +151,9 @@ impl ArtifactBackend for MemoryBackend {
 
     fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError> {
         let mut state = self.write();
+        if state.publishing_paused {
+            return Ok(Append::Paused);
+        }
         let slot = artifact.slot();
         let head = state.slots.get(&slot).and_then(|history| history.last());
         let revision = head.map_or(0, |head| head.envelope().revision);
@@ -157,12 +190,24 @@ impl ArtifactBackend for MemoryBackend {
         snapshot: &SignedSnapshot,
         sequence: u64,
         version: u64,
-    ) -> Result<bool, BackendError> {
+    ) -> Result<AppendSnapshot, BackendError> {
         let mut state = self.write();
+        if state.publishing_paused {
+            return Ok(AppendSnapshot::Paused);
+        }
         if state.version() != version || sequence != state.snapshots.len() as u64 + 1 {
-            return Ok(false);
+            return Ok(AppendSnapshot::Conflict);
         }
         state.snapshots.push(snapshot.clone());
-        Ok(true)
+        Ok(AppendSnapshot::Stored)
+    }
+
+    fn publishing_paused(&self) -> Result<bool, BackendError> {
+        Ok(self.read().publishing_paused)
+    }
+
+    fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
+        self.write().publishing_paused = paused;
+        Ok(())
     }
 }
