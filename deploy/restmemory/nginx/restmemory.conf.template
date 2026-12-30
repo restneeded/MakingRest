@@ -43,6 +43,9 @@ server {
     proxy_send_timeout 15s;
     proxy_read_timeout 30s;
     proxy_next_upstream off;
+    # The proxy sets these itself.
+    proxy_hide_header Cache-Control;
+    proxy_hide_header X-Content-Type-Options;
     # Nothing that identifies a client reaches the server, except its token.
     proxy_set_header Host $server_name;
     proxy_set_header Connection "";
@@ -59,6 +62,13 @@ server {
     }
     location ^~ /v1/admin {
         return 404;
+    }
+    location = /v1/installations {
+        # Limits here replace those of the server block, so they are repeated.
+        limit_req zone=enrol burst=10 nodelay;
+        limit_req zone=address burst=20 nodelay;
+        limit_req zone=total burst=200 nodelay;
+        proxy_pass $restmemory;
     }
     location /v1/ {
         proxy_pass $restmemory;
