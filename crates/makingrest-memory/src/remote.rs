@@ -11,10 +11,10 @@
 
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::restmemory::{ArtifactEnvelope, MAX_ARTIFACT_BYTES};
-use makingrest_restmemory::server::MAX_BUNDLE_HEX_BYTES;
 use makingrest_restmemory::{
-    ContentHash, DiagnosticsRequest, Enrolment, InstallationToken, MAX_DIAGNOSTICS_TTL,
-    MAX_MANIFEST_BYTES, PublicKey, SealedArtifact, SignedSnapshot, SnapshotClient, Uuid,
+    ContentHash, DiagnosticsRequest, Enrolment, InstallationToken, MAX_DIAGNOSTICS_BYTES,
+    MAX_DIAGNOSTICS_TTL, MAX_MANIFEST_BYTES, PublicKey, SealedArtifact, SignedSnapshot,
+    SnapshotClient, Uuid,
 };
 use ring::digest::{SHA256, digest};
 use ring::rand::{SystemRandom, generate};
@@ -72,7 +72,7 @@ pub enum RemoteError {
     Invalid(makingrest_restmemory::Error),
     /// No installation is saved for this server.
     NotEnrolled,
-    /// The bundle of diagnostics is empty or over 32 KiB. Nothing was sent.
+    /// The bundle of diagnostics is empty or over 256 KiB. Nothing was sent.
     InvalidBundleSize,
     /// The system has no secure random bytes.
     NoRandomness,
@@ -100,7 +100,7 @@ impl fmt::Display for RemoteError {
             Self::Invalid(error) => error.fmt(f),
             Self::NotEnrolled => f.write_str("no installation is saved for this RestMemory"),
             Self::InvalidBundleSize => {
-                write!(f, "a bundle has 1 to {MAX_BUNDLE_HEX_BYTES} bytes")
+                write!(f, "a bundle has 1 to {MAX_DIAGNOSTICS_BYTES} bytes")
             }
             Self::NoRandomness => f.write_str("no secure random bytes"),
             Self::Local { code, message } => write!(f, "{code}: {message}"),
@@ -470,7 +470,7 @@ impl RemoteRestMemory {
             .ok_or(RemoteError::MalformedResponse)
     }
 
-    /// Sends the one answer to a request, of 1 to 32768 bytes, for the saved installation.
+    /// Sends the one answer to a request, of 1 to 262144 bytes, for the saved installation.
     /// Returns when the server stored it, in its Unix seconds.
     ///
     /// The bytes are sent as they are, so the caller has to remove what is private. If no
@@ -482,7 +482,7 @@ impl RemoteRestMemory {
         request_id: Uuid,
         bytes: &[u8],
     ) -> Result<i64, RemoteError> {
-        if !(1..=MAX_BUNDLE_HEX_BYTES).contains(&bytes.len()) {
+        if !(1..=MAX_DIAGNOSTICS_BYTES).contains(&bytes.len()) {
             return Err(RemoteError::InvalidBundleSize);
         }
         let installation = self.saved_installation(db)?;

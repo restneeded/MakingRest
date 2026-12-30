@@ -907,7 +907,7 @@ fn diagnostics_are_listed_and_answered_with_the_saved_installation() {
     assert_eq!(pending, [first.clone(), second.clone()]);
     assert_eq!(server.lines(), vec![format!("POST {LIST}"); 2]);
 
-    // The largest bundle, with every byte.
+    // Every byte is stored as it was sent.
     let bundle: Vec<u8> = (0..=255).cycle().take(32 * 1024).collect();
     let responded_at = client
         .respond_diagnostics(&db, first.request_id, &bundle)
@@ -1076,6 +1076,31 @@ fn expired_diagnostics_are_not_listed_or_answered() {
     assert_refused(&error.unwrap_err(), (410, Some("expired")));
 }
 
+/// The answer is a fake, so this does not depend on the limit of the server's route.
+#[test]
+fn the_largest_bundle_is_sent_whole_and_once() {
+    let server = Server::new();
+    let (db, _) = enrolled(&server);
+    let request_id = Uuid::from_u128(5);
+    let stored = json!({"request_id": request_id.to_string(), "responded_at": 7});
+    server.fake(RESPOND, 201, stored.to_string());
+    let bundle: Vec<u8> = (0..=255).cycle().take(256 * 1024).collect();
+    let client = server.client();
+    let responded_at = client.respond_diagnostics(&db, request_id, &bundle);
+    assert_eq!(responded_at.unwrap(), 7);
+    let [seen] = &server.seen()[..] else {
+        panic!("one request")
+    };
+    assert_eq!(seen.line, format!("POST {RESPOND}"));
+    assert!(seen.body.len() <= 600 * 1024);
+    let body: Value = serde_json::from_str(&seen.body).unwrap();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // Not assert_eq, which would print all of it.
+    assert!(body["bundle_hex"] == hex(&bundle));
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bundle);
+    assert_eq!(body["bundle_sha256"], hex(sha256.as_ref()));
+}
+
 #[test]
 fn an_empty_or_oversized_bundle_is_not_sent() {
     let server = Server::new();
@@ -1083,7 +1108,7 @@ fn an_empty_or_oversized_bundle_is_not_sent() {
     let (db, installation) = enrolled(&server);
     let id = installation.installation_id;
     let request = mailbox(&server).create(id, None, 60, now()).unwrap();
-    for size in [0, 32 * 1024 + 1] {
+    for size in [0, 256 * 1024 + 1] {
         let error = client.respond_diagnostics(&db, request.request_id, &vec![b'x'; size]);
         let error = error.unwrap_err();
         assert!(matches!(error, RemoteError::InvalidBundleSize), "{error:?}");
