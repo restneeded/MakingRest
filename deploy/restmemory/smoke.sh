@@ -19,7 +19,7 @@ expect() {
 }
 
 main() {
-    local base json path host ports logs codes
+    local base json unknown path host ports logs codes
     (($# == 0)) || die "usage: smoke.sh"
     bash "$HERE/health.sh"
     need docker curl
@@ -30,8 +30,8 @@ main() {
     json='Content-Type: application/json'
 
     expect 401 "no token is refused" -X POST -H "$json" --data '{}' "$base$PROTECTED"
-    expect 401 "an unknown token is refused" -X POST -H "$json" \
-        -H 'Authorization: Bearer not-a-token' --data '{}' "$base$PROTECTED"
+    unknown='{"installation_id":"00000000-0000-4000-8000-000000000000","installation_token":"not-a-token"}'
+    expect 401 "an unknown token is refused" -X POST -H "$json" --data "$unknown" "$base$PROTECTED"
     head -c 90000 /dev/zero |
         expect 413 "a body over 80 KiB is refused" -X POST -H "$json" --data-binary @- "$base$PROTECTED"
     for path in / /admin /v1/admin /v1/admin/pause /v1/x/%2e%2e/admin/pause /metrics; do

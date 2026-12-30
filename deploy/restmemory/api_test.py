@@ -1,0 +1,279 @@
+"""The requests of api-test.sh, which checks the settings and starts this.
+
+It prints only the names of checks and status codes, never a token, address or response.
+"""
+
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+DOMAIN = os.environ["RESTMEMORY_DOMAIN"]
+PUBLIC_IP = os.environ["RESTMEMORY_PUBLIC_IP"].replace("0.0.0.0", "127.0.0.1")
+PUBLIC = (PUBLIC_IP, int(os.environ["RESTMEMORY_PUBLIC_PORT"]))
+ADMIN = (os.environ["RESTMEMORY_TAILSCALE_IP"], int(os.environ["RESTMEMORY_ADMIN_PORT"]))
+STATE = pathlib.Path(os.environ["RESTMEMORY_STATE_DIR"], "api-test.json")
+TLS = ssl.create_default_context()
+
+
+class Failed(Exception):
+    pass
+
+
+def expect(what, good, detail=""):
+    if not good:
+        raise Failed(f"{what} {detail}".strip())
+    print(f"ok: {what}", flush=True)
+
+
+def request(listener, method, path, body=None):
+    """Returns the status and the text of the response."""
+    # Slower than the limits of the proxy: 1 write per second.
+    time.sleep(1.1 if method == "POST" else 0.15)
+    if isinstance(body, dict):
+        body = json.dumps(body)
+    connection = http.client.HTTPConnection(DOMAIN, timeout=30)
+    connection.sock = socket.create_connection(listener, timeout=30)
+    if listener is PUBLIC:
+        connection.sock = TLS.wrap_socket(connection.sock, server_hostname=DOMAIN)
+    try:
+        headers = {"Content-Type": "application/json"} if method == "POST" else {}
+        connection.request(method, path, body, headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode()
+    finally:
+        connection.close()
+
+
+def answer(what, wanted, listener, method, path, body=None, error=None):
+    status, text = request(listener, method, path, body)
+    expect(what, status == wanted, f"(expected {wanted}, got {status})")
+    if error is not None:
+        found = json.loads(text)["error"]
+        expect(f"{what}: {error}", found == error, "(the response has another reason)")
+    return text
+
+
+def enrol():
+    text = answer("an installation registers", 201, PUBLIC, "POST", "/v1/installations", {})
+    found = json.loads(text)
+    return {name: found[name] for name in ("installation_id", "installation_token")}
+
+
+def envelope(binary, key, revision, readiness="validated"):
+    return {
+        "schema_version": 1,
+        "game_slug": "deployment-test",
+        "binary_sha256": binary,
+        "module_name": "test.exe",
+        "arch": "x86_64",
+        "byte_size": 4096,
+        "engine": "unreal",
+        "artifact_role": "camera",
+        "artifact_key": key,
+        "artifact_value": {"offset": revision * 16, "rows": 4, "columns": 4},
+        "evidence_digest": f"{revision:064x}",
+        "revision": revision,
+        "supersedes": revision - 1 or None,
+        "readiness": readiness,
+        "valid_from": None,
+        "valid_until": None,
+    }
+
+
+def submission(credentials, artifact, **changes):
+    return {
+        **credentials,
+        "nonce": secrets.token_hex(16),
+        "timestamp": int(time.time()),
+        "expected_revision": artifact["revision"] - 1,
+        "artifact": artifact,
+        **changes,
+    }
+
+
+def submit(what, wanted, body, error=None):
+    return answer(what, wanted, PUBLIC, "POST", "/v1/artifacts", body, error)
+
+
+def store(what, credentials, artifact):
+    return json.loads(submit(what, 201, submission(credentials, artifact)))["content_hash"]
+
+
+def current(binary):
+    path = f"/v1/artifacts?binary_sha256={binary}&purpose=live_support"
+    text = answer("the current artifacts can be read", 200, PUBLIC, "GET", path)
+    return json.loads(text)["artifacts"]
+
+
+def stored(what, digest, artifact=None):
+    text = answer(what, 200, PUBLIC, "GET", f"/v1/artifacts/{digest}")
+    expect(f"{what}: its hash is right", hashlib.sha256(text.encode()).hexdigest() == digest)
+    if artifact is not None:
+        expect(f"{what}: it is unchanged", json.loads(text) == artifact)
+
+
+def manifest(text):
+    """Checks the signature before anything else, like a client."""
+    snapshot = json.loads(text)
+    with tempfile.TemporaryDirectory() as directory:
+        key, data, signature = (pathlib.Path(directory, name) for name in ("k", "d", "s"))
+        # The fixed start of an Ed25519 public key in DER.
+        prefix = "302a300506032b6570032100"
+        key.write_bytes(bytes.fromhex(prefix + os.environ["RESTMEMORY_PUBLIC_KEY"]))
+        data.write_bytes(snapshot["manifest"].encode())
+        signature.write_bytes(bytes.fromhex(snapshot["signature"]))
+        command = ["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", key]
+        command += ["-rawin", "-in", data, "-sigfile", signature]
+        valid = subprocess.run(command, capture_output=True).returncode == 0
+        expect("the signature of the snapshot is valid", valid)
+        data.write_bytes(snapshot["manifest"].encode() + b" ")
+        valid = subprocess.run(command, capture_output=True).returncode == 0
+        expect("the signature of a changed snapshot is not", not valid)
+    return json.loads(snapshot["manifest"])
+
+
+def admin(what, wanted, action, body=None, error=None):
+    return answer(what, wanted, ADMIN, "POST", f"/v1/admin/{action}", body or {}, error)
+
+
+def write():
+    binary = secrets.token_hex(32)
+    ours, revoked = enrol(), enrol()
+    first, second = envelope(binary, "camera/a", 1), envelope(binary, "camera/a", 2)
+    retraction = envelope(binary, "camera/a", 3, "retracted")
+    kept = envelope(binary, "camera/kept", 1)
+
+    # Authentication
+    submit("no token is refused", 401, {}, "unauthorized")
+    wrong = {**ours, "installation_token": "0" * 64}
+    submit("a wrong token is refused", 401, submission(wrong, first), "unauthorized")
+    mixed = {**ours, "installation_token": revoked["installation_token"]}
+    submit("the token of another is refused", 401, submission(mixed, first), "unauthorized")
+    path = f"installations/{revoked['installation_id']}/revoke"
+    admin("an installation is revoked", 200, path)
+    submit("a revoked installation is refused", 403, submission(revoked, first), "revoked")
+
+    # Protocol
+    old = submission(ours, first, timestamp=int(time.time()) - 3600)
+    submit("an old request is refused", 400, old, "timestamp_out_of_window")
+    submit("wrong JSON is refused", 401, "{", "unauthorized")
+    extra = submission(ours, first, extra=1)
+    submit("an unknown field is refused", 400, extra, "invalid_request")
+    extra = submission(ours, {**first, "extra": 1})
+    submit("an unknown artifact field is refused", 422, extra, "invalid_artifact")
+    path = submission(ours, {**first, "module_name": "C:\\games\\test.exe"})
+    submit("a local path is refused", 422, path, "invalid_artifact")
+    skipped = submission(ours, second, expected_revision=0)
+    submit("a wrong revision is refused", 422, skipped, "revision_mismatch")
+    submit("a missing predecessor is a conflict", 409, submission(ours, second), "conflict")
+    submit("a body over 80 KiB is refused", 413, " " * 81921)
+    expect("refused requests stored nothing", current(binary) == [])
+
+    # Memory
+    body = submission(ours, first)
+    one = json.loads(submit("an artifact is stored", 201, body))["content_hash"]
+    submit("the same request again is refused", 409, body, "replayed")
+    stored("the artifact can be read", one, first)
+    expect("the artifact is current", current(binary) == [first])
+    two = store("a new revision is stored", ours, second)
+    expect("only the new revision is current", current(binary) == [second])
+    before = manifest(admin("a snapshot is published", 201, "publish"))
+    expect("the snapshot has the new revision", two in before["artifacts"])
+    three = store("a retraction is stored", ours, retraction)
+    expect("the retracted artifact is not current", current(binary) == [])
+    for number, digest in enumerate((one, two, three), 1):
+        stored(f"revision {number} is in the history", digest)
+    last = store("another artifact is stored", ours, kept)
+
+    # Snapshots
+    after = manifest(admin("another snapshot is published", 201, "publish"))
+    number = "snapshot_sequence"
+    expect("its number is the next", after[number] == before[number] + 1)
+    expect("it has the retraction", three in after["retractions"])
+    expect("it lacks the retracted artifact", two not in after["artifacts"])
+    target = {"target": before[number]}
+    back = manifest(admin("a snapshot is rolled back", 201, "rollback", target))
+    expect("the rollback has a new number", back[number] == after[number] + 1)
+    expect("the rollback keeps the retraction", three in back["retractions"])
+    expect("the rollback lacks the retracted artifact", two not in back["artifacts"])
+    text = answer("clients get the snapshot", 200, PUBLIC, "GET", "/v1/snapshots/latest")
+    expect("it is the last one", manifest(text) == back)
+    admin("publishing is paused", 200, "pause")
+    try:
+        body = submission(ours, envelope(binary, "camera/paused", 1))
+        submit("a paused server stores nothing", 503, body, "publishing_paused")
+        admin("a paused server signs nothing", 503, "publish", error="publishing_paused")
+        expect("a paused server can be read", current(binary) == [kept])
+    finally:
+        admin("publishing is resumed", 200, "resume")
+    answer("the admin API is not public", 404, PUBLIC, "POST", "/v1/admin/publish", {})
+
+    state = {
+        "ours": ours,
+        "revoked": revoked,
+        "binary": binary,
+        "hashes": [one, two, three, last],
+        "sequence": back[number],
+    }
+    save(state)
+
+
+def save(state):
+    new = STATE.with_suffix(".new")
+    new.unlink(missing_ok=True)
+    # It has tokens of the test deployment.
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        json.dump(state, file)
+    new.replace(STATE)
+
+
+def check(state):
+    for number, digest in enumerate(state["hashes"], 1):
+        stored(f"artifact {number} is still there", digest)
+    kept = envelope(state["binary"], "camera/kept", 1)
+    expect("the current artifact is still current", kept in current(state["binary"]))
+    text = answer("the snapshot is still there", 200, PUBLIC, "GET", "/v1/snapshots/latest")
+    expect("its number is the same", manifest(text)["snapshot_sequence"] == state["sequence"])
+    # The conflict comes after the token was accepted, and nothing is stored.
+    submit("the token still works", 409, submission(state["ours"], kept), "conflict")
+    submit("the revocation still holds", 403, submission(state["revoked"], kept), "revoked")
+
+
+def main(command):
+    if command == "write":
+        write()
+        return
+    if not STATE.exists():
+        raise Failed("run api-test.sh write first")
+    state = json.loads(STATE.read_text())
+    if command == "extra":
+        artifact = envelope(state["binary"], "camera/extra", 1)
+        state["extra"] = store("one more artifact is stored", state["ours"], artifact)
+        save(state)
+        return
+    if command == "gone":
+        if "extra" not in state:
+            raise Failed("run api-test.sh extra first")
+        path = f"/v1/artifacts/{state['extra']}"
+        answer("the extra artifact is gone", 404, PUBLIC, "GET", path)
+    check(state)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except Failed as failure:
+        sys.exit(f"failed: {failure}")
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as failure:
+        # Its text could have an address or a part of a response.
+        sys.exit(f"failed: {type(failure).__name__}")
+    print("API test passed")
