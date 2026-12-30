@@ -4,6 +4,8 @@
 *.db
 *.db-journal
 *.sqlite
+__pycache__/
+*.pyc
 .env
 .env.*
 .idea/
