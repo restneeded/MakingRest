@@ -51,9 +51,10 @@ status codes. Do not write your own requests with tokens.
    root with mode 600.
 2. **Migration:** `update.sh` succeeds. Run it again; that has to succeed too.
 3. **Health:** `health.sh` and `smoke.sh` pass.
-4. **Authentication, memory and protocol:** `api-test.sh write` passes. It covers wrong, missing and
-   revoked tokens, repeated and old requests, wrong bodies, revisions, retractions, signed snapshots,
-   rollback of a snapshot, and the publishing pause.
+4. **Authentication, memory, diagnostics and protocol:** `api-test.sh write` passes. It covers wrong,
+   missing and revoked tokens, repeated and old requests, wrong bodies, revisions, retractions,
+   signed snapshots, rollback of a snapshot, the publishing pause, and a one-time diagnostics
+   request/answer that only the administrator can read.
 5. **Persistence:** run `compose.sh down` without `--volumes`. Then run `update.sh`, which starts the
    same release again, and `api-test.sh check`.
 6. **Backup:** `backup.sh`, then `restore.sh --verify` with the directory it printed.

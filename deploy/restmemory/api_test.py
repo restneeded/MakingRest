@@ -164,6 +164,37 @@ def write():
     submit("a wrong token is refused", 401, submission(wrong, first), "unauthorized")
     mixed = {**ours, "installation_token": revoked["installation_token"]}
     submit("the token of another is refused", 401, submission(mixed, first), "unauthorized")
+
+    # Diagnostics: one administrator request, one answer, and one private administrator read.
+    run_hash = secrets.token_hex(32)
+    requested = json.loads(admin(
+        "diagnostics are requested", 201, "diagnostics",
+        {"installation_id": ours["installation_id"], "run_hash": run_hash, "ttl_seconds": 900},
+    ))
+    request_id = requested["request_id"]
+    answer("diagnostics need a token", 401, PUBLIC, "POST", "/v1/diagnostics/list", {}, "unauthorized")
+    pending = json.loads(answer(
+        "diagnostics are listed for their installation", 200, PUBLIC, "POST",
+        "/v1/diagnostics/list", ours,
+    ))
+    expect("only the new diagnostics request is pending", pending == {"requests": [requested]})
+    bundle = b'{"schema":1,"outcome":"test"}'
+    response = {
+        **ours, "nonce": secrets.token_hex(16), "timestamp": int(time.time()),
+        "request_id": request_id, "bundle_hex": bundle.hex(),
+        "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
+    }
+    answer("diagnostics are answered", 201, PUBLIC, "POST", "/v1/diagnostics/respond", response)
+    response["nonce"] = secrets.token_hex(16)
+    answer("diagnostics are answered once", 409, PUBLIC, "POST", "/v1/diagnostics/respond", response, "already_responded")
+    fetched = json.loads(answer(
+        "the administrator reads diagnostics", 200, ADMIN, "GET",
+        f"/v1/admin/diagnostics/{request_id}",
+    ))
+    expect("the diagnostics bundle is unchanged", fetched["bundle_hex"] == bundle.hex())
+    expect("the diagnostics hash is unchanged", fetched["bundle_sha256"] == hashlib.sha256(bundle).hexdigest())
+    answer("diagnostics are not public", 404, PUBLIC, "GET", f"/v1/admin/diagnostics/{request_id}")
+
     path = f"installations/{revoked['installation_id']}/revoke"
     admin("an installation is revoked", 200, path)
     submit("a revoked installation is refused", 403, submission(revoked, first), "revoked")
@@ -232,6 +263,8 @@ def write():
         "binary": binary,
         "hashes": [one, two, three, last],
         "sequence": back[number],
+        "diagnostics": request_id,
+        "diagnostics_sha256": hashlib.sha256(bundle).hexdigest(),
     }
     save(state)
 
@@ -245,7 +278,13 @@ def save(state):
     new.replace(STATE)
 
 
-def check(state):
+def check(state, diagnostics=True):
+    if diagnostics:
+        fetched = json.loads(answer(
+            "diagnostics survive a restart", 200, ADMIN, "GET",
+            f"/v1/admin/diagnostics/{state['diagnostics']}",
+        ))
+        expect("the saved diagnostics hash is unchanged", fetched["bundle_sha256"] == state["diagnostics_sha256"])
     for number, digest in enumerate(state["hashes"], 1):
         stored(f"artifact {number} is still there", digest)
     kept = envelope(state["binary"], "camera/kept", 1)
@@ -273,6 +312,9 @@ def main(command):
             raise Failed("run api-test.sh extra first")
         path = f"/v1/artifacts/{state['extra']}"
         answer("the extra artifact is gone", 404, PUBLIC, "GET", path)
+        answer("diagnostics are not kept in backups", 404, ADMIN, "GET", f"/v1/admin/diagnostics/{state['diagnostics']}")
+        check(state, diagnostics=False)
+        return
     check(state)
 
 
