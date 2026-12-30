@@ -438,6 +438,11 @@ impl ArtifactEnvelope {
         if self.binary_sha256 != binary_sha256 {
             return Err(RestMemoryError::BinaryMismatch);
         }
+        self.check_validity(now)
+    }
+
+    /// Checks only that `now` is in the validity window. It says nothing of live support.
+    pub fn check_validity(&self, now: i64) -> Result<(), RestMemoryError> {
         if self.valid_from.is_some_and(|from| now < from)
             || self.valid_until.is_some_and(|until| now >= until)
         {

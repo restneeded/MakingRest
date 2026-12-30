@@ -1,0 +1,15 @@
+[package]
+name = "makingrest-restmemory"
+description = "Central RestMemory domain core: append-only artifact histories and signed snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+makingrest-bindb.workspace = true
+ring = "0.17"
+serde.workspace = true
+# Content hashes cover matrix components, so a float has to survive being written and read.
+serde_json = { workspace = true, features = ["float_roundtrip"] }

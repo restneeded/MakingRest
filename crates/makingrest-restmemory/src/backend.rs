@@ -1,0 +1,168 @@
+//! The storage RestMemory needs, and one that is only in memory.
+
+use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
+use crate::snapshot::SignedSnapshot;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// The storage failed. This is never used for a conflict.
+#[derive(Debug)]
+pub struct BackendError(pub Box<dyn std::error::Error + Send + Sync>);
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("artifact storage failed")
+    }
+}
+
+impl std::error::Error for BackendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Append {
+    Stored,
+    /// Nothing was stored, because the head of the slot is not the predecessor.
+    Conflict(Option<Box<SealedArtifact>>),
+}
+
+/// What a snapshot is made from, all read at one moment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotSource {
+    /// Changes with every artifact and snapshot that is stored.
+    pub version: u64,
+    /// 0 when there is no snapshot yet.
+    pub latest_sequence: u64,
+    /// The highest revision of every slot, whatever its readiness is.
+    pub heads: Vec<SealedArtifact>,
+    /// The latest retraction of every slot that has one, also when a newer revision follows.
+    pub retractions: Vec<SealedArtifact>,
+}
+
+/// Append-only storage. It has no way to change or remove what is stored.
+///
+/// Each method is atomic. The two that write compare and store in one step, and their rules
+/// are all that a backend decides: everything else is up to [`crate::RestMemory`].
+pub trait ArtifactBackend {
+    /// All revisions of a slot, oldest first.
+    fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError>;
+
+    /// The highest revision of every slot that matches, in slot order. A backend must not
+    /// filter by readiness or validity, because that could bring back an older revision.
+    fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError>;
+
+    fn artifact(&self, hash: &ContentHash) -> Result<Option<SealedArtifact>, BackendError>;
+
+    /// Stores the artifact only if its revision is one more than that of the head of its slot,
+    /// or 1 in an empty slot.
+    fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError>;
+
+    fn snapshot_source(&self) -> Result<SnapshotSource, BackendError>;
+
+    fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError>;
+
+    /// Stores the snapshot as `sequence` only if that is the next one and the version is still
+    /// `version`. Returns whether it was stored.
+    fn append_snapshot(
+        &self,
+        snapshot: &SignedSnapshot,
+        sequence: u64,
+        version: u64,
+    ) -> Result<bool, BackendError>;
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The revision of an artifact is its index plus 1.
+    slots: BTreeMap<ArtifactSlot, Vec<SealedArtifact>>,
+    by_hash: HashMap<ContentHash, SealedArtifact>,
+    /// The sequence of a snapshot is its index plus 1.
+    snapshots: Vec<SignedSnapshot>,
+}
+
+impl State {
+    fn version(&self) -> u64 {
+        (self.by_hash.len() + self.snapshots.len()) as u64
+    }
+}
+
+/// Keeps everything in memory, for tests and until there is a database.
+#[derive(Debug, Default)]
+pub struct MemoryBackend(RwLock<State>);
+
+impl MemoryBackend {
+    // Nothing panics between two related writes, so a poisoned state is still consistent.
+    fn read(&self) -> RwLockReadGuard<'_, State> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, State> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ArtifactBackend for MemoryBackend {
+    fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError> {
+        Ok(self.read().slots.get(slot).cloned().unwrap_or_default())
+    }
+
+    fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError> {
+        let state = self.read();
+        let matching = state.slots.iter().filter(|(slot, _)| query.matches(slot));
+        Ok(matching.filter_map(|(_, h)| h.last().cloned()).collect())
+    }
+
+    fn artifact(&self, hash: &ContentHash) -> Result<Option<SealedArtifact>, BackendError> {
+        Ok(self.read().by_hash.get(hash).cloned())
+    }
+
+    fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError> {
+        let mut state = self.write();
+        let slot = artifact.slot();
+        let head = state.slots.get(&slot).and_then(|history| history.last());
+        let revision = head.map_or(0, |head| head.envelope().revision);
+        if artifact.envelope().revision.checked_sub(1) != Some(revision) {
+            return Ok(Append::Conflict(head.cloned().map(Box::new)));
+        }
+        state.by_hash.insert(artifact.hash(), artifact.clone());
+        state.slots.entry(slot).or_default().push(artifact.clone());
+        Ok(Append::Stored)
+    }
+
+    fn snapshot_source(&self) -> Result<SnapshotSource, BackendError> {
+        let state = self.read();
+        let histories = || state.slots.values();
+        Ok(SnapshotSource {
+            version: state.version(),
+            latest_sequence: state.snapshots.len() as u64,
+            heads: histories().filter_map(|h| h.last().cloned()).collect(),
+            retractions: histories()
+                .filter_map(|h| h.iter().rev().find(|a| a.is_retraction()).cloned())
+                .collect(),
+        })
+    }
+
+    fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError> {
+        let index = sequence
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok());
+        Ok(index.and_then(|index| self.read().snapshots.get(index).cloned()))
+    }
+
+    fn append_snapshot(
+        &self,
+        snapshot: &SignedSnapshot,
+        sequence: u64,
+        version: u64,
+    ) -> Result<bool, BackendError> {
+        let mut state = self.write();
+        if state.version() != version || sequence != state.snapshots.len() as u64 + 1 {
+            return Ok(false);
+        }
+        state.snapshots.push(snapshot.clone());
+        Ok(true)
+    }
+}
