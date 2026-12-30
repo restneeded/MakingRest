@@ -7,6 +7,8 @@ use makingrest_bindb::restmemory::{
     ArtifactContext, ArtifactRole, LocalArtifacts, LocalQueryError, Readiness, local_artifacts,
 };
 use makingrest_bindb::{BinaryDb, BinaryRow, carry_from_signatures};
+use makingrest_memory::{RemoteRestMemory, SyncOutcome, Timeouts};
+use makingrest_restmemory::{ContentHash, PublicKey};
 use makingrest_static::PeFile;
 use makingrest_wbcore::TypedFailure;
 use serde::Deserialize;
@@ -14,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Subcommand)]
 pub enum DbCmd {
@@ -73,7 +76,7 @@ pub enum DbCmd {
         binary: Option<String>,
     },
     /// Count the artifacts the session binary's facts make, by role, or show those of one
-    /// role. Only reads.
+    /// role. With a RestMemory server in the config, its cached artifacts are updated first.
     Artifacts {
         #[arg(long, value_parser = parse_role)]
         role: Option<ArtifactRole>,
@@ -91,7 +94,78 @@ fn parse_role(text: &str) -> Result<ArtifactRole, String> {
 /// Set by the harness for every helper call of a run that has a game.
 const GAME_ID_ENV: &str = "MAKINGREST_GAME_ID";
 
-/// Answers `db artifacts` for the session's exact binary, without writing anything.
+/// Points at a config file outside the state folder, as for the CLI and the app.
+const CONFIG_ENV: &str = "MAKINGREST_CONFIG";
+
+const SYNC_TIMEOUTS: Timeouts = Timeouts {
+    connect: Duration::from_secs(2),
+    request: Duration::from_secs(10),
+};
+
+/// The part of the config file that is read here. The CLI and the app check all of it.
+#[derive(Default, Deserialize)]
+struct SyncConfig {
+    #[serde(default)]
+    restmemory: SyncSection,
+}
+
+#[derive(Default, Deserialize)]
+struct SyncSection {
+    enabled: Option<bool>,
+    endpoint: Option<String>,
+    public_key: Option<String>,
+}
+
+/// `None` when the config cannot be read. Then nobody knows whether syncing is turned off.
+fn sync_config() -> Option<SyncSection> {
+    let named = std::env::var_os(CONFIG_ENV).filter(|v| !v.is_empty());
+    let required = named.is_some();
+    let path = named.map_or_else(
+        || makingrest_wbcore::state_dir().join("config.toml"),
+        PathBuf::from,
+    );
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(toml::from_str::<SyncConfig>(&text).ok()?.restmemory),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+            Some(SyncSection::default())
+        }
+        Err(_) => None,
+    }
+}
+
+/// Updates the cached shared artifacts once, if the config has a server and its key, and says
+/// how that went. It is `None`, with nothing sent or written, when syncing is off.
+///
+/// A failure keeps the cache as it was. Its cause is left out, because the answer goes to a
+/// model and must not have text of a server or a path.
+fn sync_shared() -> Option<&'static str> {
+    const INVALID: Option<&str> = Some("invalid_config");
+    let Some(config) = sync_config() else {
+        return INVALID;
+    };
+    if config.enabled == Some(false) {
+        return None;
+    }
+    let (endpoint, key) = (config.endpoint?, config.public_key?);
+    let Some(key) = ContentHash::parse(&key) else {
+        return INVALID;
+    };
+    let key = PublicKey(*key.as_bytes());
+    let Ok(remote) = RemoteRestMemory::new(&endpoint, key, SYNC_TIMEOUTS) else {
+        return INVALID;
+    };
+    let Ok(mut db) = common::open_db() else {
+        return Some("failed");
+    };
+    Some(match remote.sync(&mut db) {
+        Ok(SyncOutcome::Updated { .. }) => "updated",
+        Ok(SyncOutcome::Unchanged) => "unchanged",
+        Ok(SyncOutcome::Older { .. }) => "older",
+        Err(_) => "failed",
+    })
+}
+
+/// Answers `db artifacts` for the session's exact binary. Only [`sync_shared`] can write.
 fn artifacts(role: Option<ArtifactRole>) -> Result<Value, TypedFailure> {
     let game_id = std::env::var(GAME_ID_ENV)
         .ok()
@@ -122,6 +196,7 @@ fn artifacts(role: Option<ArtifactRole>) -> Result<Value, TypedFailure> {
             )
         })?;
 
+    let sync = sync_shared();
     // Without a DB there are no facts, so an empty one makes every role a miss.
     let db = match BinaryDb::open_read_only(&common::db_path())? {
         Some(db) => db,
@@ -159,7 +234,11 @@ fn artifacts(role: Option<ArtifactRole>) -> Result<Value, TypedFailure> {
             "run `makingrest-wb session init` again on the game's binary",
         ),
     })?;
-    Ok(artifacts_answer(&found))
+    let mut answer = artifacts_answer(&found);
+    if let (None, Some(sync)) = (role, sync) {
+        answer["sync"] = json!(sync);
+    }
+    Ok(answer)
 }
 
 /// Misses are only counted: a reason or a fact id is of no use outside this machine.

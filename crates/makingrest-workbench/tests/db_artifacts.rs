@@ -1,12 +1,18 @@
-//! `db artifacts`: what it answers, what it keeps to itself, and that it only reads.
+//! `db artifacts`: what it answers, what it keeps to itself, and that it only writes what it
+//! syncs from the RestMemory server of the config.
 
+use makingrest_bindb::restmemory::ArtifactEnvelope;
 use makingrest_bindb::{BinaryDb, BinaryRow, FactWrite};
+use makingrest_restmemory::server::{Listener, Request, Service};
+use makingrest_restmemory::{Limits, MemoryBackend, RestMemory, SnapshotSigner, TokenHashKey};
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{BinaryInfo, Confidence, FactStatus, Mode, Source, WorkbenchSession};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 const GAME: &str = "example-game";
 
@@ -100,7 +106,7 @@ impl Env {
         }
     }
 
-    fn run(&self, game: Option<&str>, args: &[&str]) -> (i32, String) {
+    fn command(&self, game: Option<&str>, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_makingrest-wb"));
         command
             .args(["db", "artifacts"])
@@ -108,12 +114,20 @@ impl Env {
             .env("MAKINGREST_HOME", self.dir.path())
             .env("MAKINGREST_WORKBENCH_DIR", self.dir.path())
             .env("MAKINGREST_DB", self.path("binary.db"))
+            .env_remove("MAKINGREST_CONFIG")
             .env_remove("MAKINGREST_GAME_ID");
         if let Some(game) = game {
             command.env("MAKINGREST_GAME_ID", game);
         }
-        let out = command.output().unwrap();
+        command
+    }
+
+    fn run(&self, game: Option<&str>, args: &[&str]) -> (i32, String) {
+        let out = self.command(game, args).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
+        if out.status.success() {
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        }
         (out.status.code().unwrap(), text)
     }
 
@@ -262,4 +276,268 @@ fn a_role_is_one_of_the_known_names() {
     }
     let (_, text) = env.run(Some(GAME), &["--role", "all"]);
     assert!(text.contains("active_buffer_selector"), "{text}");
+}
+
+fn signer() -> SnapshotSigner {
+    SnapshotSigner::from_seed(&[7; 32])
+}
+
+/// The public routes of the real server on a loopback port, with a record of what is asked.
+struct Server {
+    http: Arc<tiny_http::Server>,
+    worker: Option<JoinHandle<()>>,
+    endpoint: String,
+    memory: RestMemory<Arc<MemoryBackend>>,
+    seen: Arc<Mutex<Vec<String>>>,
+    /// Answers every request instead of the service.
+    fake: Arc<Mutex<Option<(u16, String)>>>,
+}
+
+impl Server {
+    fn new() -> Self {
+        let backend = Arc::new(MemoryBackend::default());
+        let limits = Limits {
+            per_minute: 100,
+            per_day: 100,
+        };
+        let key = TokenHashKey::from_bytes(&[9; 32]);
+        let service = Service::new(Arc::clone(&backend), limits, key, signer(), 100_000);
+        let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", http.server_addr().to_ip().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fake = Arc::new(Mutex::new(None::<(u16, String)>));
+        let (server, log, other) = (Arc::clone(&http), Arc::clone(&seen), Arc::clone(&fake));
+        let worker = thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let (method, target) = (request.method().to_string(), request.url().to_string());
+                log.lock().unwrap().push(format!("{method} {target}"));
+                for header in request.headers() {
+                    let text = header.to_string().to_lowercase();
+                    for private in ["somebody", GAME, &"a".repeat(64)] {
+                        assert!(!text.contains(private), "{text}");
+                    }
+                }
+                let fake = other.lock().unwrap().clone();
+                let (status, body) = fake.unwrap_or_else(|| {
+                    let request = Request {
+                        method: &method,
+                        target: &target,
+                        content_type: None,
+                        content_length: Some(0),
+                        body: &mut std::io::empty(),
+                    };
+                    let response = service.handle(Listener::Public, request, 1);
+                    (response.status, response.body)
+                });
+                let response = tiny_http::Response::from_string(body).with_status_code(status);
+                // The client may have left.
+                let _ = request.respond(response);
+            }
+        });
+        Self {
+            http,
+            worker: Some(worker),
+            endpoint,
+            memory: RestMemory::new(backend),
+            seen,
+            fake,
+        }
+    }
+
+    /// Publishes a first revision of an entity list for `binary`.
+    fn publish(&self, binary: &str) {
+        let artifact = json!({
+            "schema_version": 1, "game_slug": GAME, "binary_sha256": binary,
+            "module_name": "game.exe", "arch": "x64", "byte_size": 4096, "engine": "unreal",
+            "artifact_role": "entity_list", "artifact_key": "entity_list/main",
+            "artifact_value": {"offset": 0x2000}, "evidence_digest": "e".repeat(64),
+            "revision": 1, "supersedes": null, "readiness": "validated",
+            "valid_from": null, "valid_until": null,
+        });
+        let artifact = ArtifactEnvelope::from_json(&artifact.to_string()).unwrap();
+        self.memory.submit(0, artifact).unwrap();
+        self.memory.publish(&signer(), 1).unwrap();
+    }
+
+    /// The requests since the last call.
+    fn seen(&self) -> Vec<String> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.http.unblock();
+        let ended = self.worker.take().unwrap().join();
+        if !thread::panicking() {
+            ended.unwrap();
+        }
+    }
+}
+
+const LATEST: &str = "GET /v1/snapshots/latest";
+
+/// The `[restmemory]` section for the server, and `more` lines in it.
+fn section(endpoint: &str, signer: &SnapshotSigner, more: &str) -> String {
+    let key = signer.public_key().0.map(|b| format!("{b:02x}")).concat();
+    format!("[restmemory]\nendpoint = \"{endpoint}\"\npublic_key = \"{key}\"\n{more}\n")
+}
+
+/// A linked binary with its facts, and a server that has an entity list for it.
+fn shared() -> (Env, Server) {
+    let env = Env::new();
+    env.link(GAME, &env.id);
+    env.facts("unreal");
+    let server = Server::new();
+    server.publish(&env.id);
+    env.configure(&section(&server.endpoint, &signer(), ""));
+    (env, server)
+}
+
+impl Env {
+    fn configure(&self, text: &str) {
+        std::fs::write(self.path("config.toml"), text).unwrap();
+    }
+
+    fn cached(&self) -> u64 {
+        let db = BinaryDb::open_read_only(&self.path("binary.db")).unwrap();
+        db.unwrap().load_shared_snapshot().unwrap().0
+    }
+
+    /// The status of the sync, after checking whether the shared entity list was found. The
+    /// local camera always is.
+    #[track_caller]
+    fn sync(&self, shared: bool) -> Value {
+        let all = self.ok(GAME, &[]);
+        assert_eq!(all["roles"]["camera"]["hits"], 1);
+        let entities = json!({"hits": u8::from(shared), "misses": u8::from(!shared)});
+        assert_eq!(all["roles"]["entity_list"], entities);
+        all["sync"].clone()
+    }
+}
+
+#[test]
+fn a_remote_artifact_fills_a_missing_role_also_offline() {
+    let (env, server) = shared();
+    let found = env.ok(GAME, &["--role", "entity_list"]);
+    assert_eq!(found.as_object().unwrap().len(), 2, "{found}");
+    assert_eq!(found["artifacts"][0]["artifact_value"]["offset"], 0x2000);
+    assert_eq!(found["artifacts"][0]["readiness"], "validated");
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], LATEST);
+    assert!(seen[1].starts_with("GET /v1/artifacts/"), "{seen:?}");
+
+    // The cached snapshot is the latest, so its artifacts are not fetched again.
+    assert_eq!(env.sync(true), "unchanged");
+    assert_eq!(server.seen(), [LATEST]);
+
+    drop(server);
+    assert_eq!(env.sync(true), "failed");
+    assert_eq!(env.cached(), 1);
+}
+
+#[test]
+fn a_sync_makes_the_db_when_there_is_none() {
+    let env = Env::new();
+    env.link(GAME, &env.id);
+    let server = Server::new();
+    server.publish(&env.id);
+    env.configure(&section(&server.endpoint, &signer(), "enabled = true"));
+    let all = env.ok(GAME, &[]);
+    assert_eq!(all["sync"], "updated");
+    assert_eq!(all["roles"]["entity_list"]["hits"], 1);
+}
+
+#[test]
+fn an_artifact_of_another_binary_is_not_used() {
+    let env = Env::new();
+    env.link(GAME, &env.id);
+    env.facts("unreal");
+    let server = Server::new();
+    server.publish(&"b".repeat(64));
+    env.configure(&section(&server.endpoint, &signer(), ""));
+    assert_eq!(env.sync(false), "updated");
+}
+
+#[test]
+fn nothing_is_sent_or_written_when_sync_is_off_or_not_set_up() {
+    let (env, server) = shared();
+    let full = section(&server.endpoint, &signer(), "");
+    let without = |key: &str| -> String {
+        let lines = full.lines().filter(|line| !line.starts_with(key));
+        lines.map(|line| format!("{line}\n")).collect()
+    };
+    for (config, status) in [
+        (format!("{full}enabled = false\n"), Value::Null),
+        (without("endpoint"), Value::Null),
+        (without("public_key"), Value::Null),
+        (String::new(), Value::Null),
+        // It may be meant to turn syncing off.
+        (format!("{full}enabled = \"no\"\n"), "invalid_config".into()),
+        (full.replace("http:", "ftp:"), "invalid_config".into()),
+        (
+            full.replace("public_key = \"", "public_key = \"0"),
+            "invalid_config".into(),
+        ),
+    ] {
+        env.configure(&config);
+        let before = files(env.dir.path());
+        assert_eq!(env.sync(false), status, "{config}");
+        assert!(files(env.dir.path()) == before, "a file changed: {config}");
+    }
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn a_config_file_named_by_the_environment_decides() {
+    let (env, server) = shared();
+    let off = env.path("off.toml");
+    std::fs::write(
+        &off,
+        section(&server.endpoint, &signer(), "enabled = false"),
+    )
+    .unwrap();
+    for (config, status) in [
+        (off, None),
+        (env.path("missing.toml"), Some("invalid_config")),
+    ] {
+        let mut command = env.command(Some(GAME), &[]);
+        let out = command.env("MAKINGREST_CONFIG", config).output().unwrap();
+        assert!(out.status.success());
+        let all: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(all.get("sync").and_then(Value::as_str), status);
+    }
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn nothing_is_synced_before_the_binary_is_verified() {
+    let (env, server) = shared();
+    env.refused(Some("other-game"), "GameBinaryNotLinked");
+    env.refused(None, "GameMissing");
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn a_snapshot_of_another_key_is_not_used() {
+    let (env, server) = shared();
+    let stranger = SnapshotSigner::from_seed(&[8; 32]);
+    env.configure(&section(&server.endpoint, &stranger, ""));
+    assert_eq!(env.sync(false), "failed");
+    assert_eq!(server.seen(), [LATEST]);
+    assert_eq!(env.cached(), 0);
+}
+
+#[test]
+fn text_of_the_server_is_never_shown() {
+    let (env, server) = shared();
+    assert_eq!(env.sync(true), "updated");
+    let private = json!({"error": "somebody", "message": "Private notes"}).to_string();
+    for status in [200, 404, 500] {
+        *server.fake.lock().unwrap() = Some((status, private.clone()));
+        // `ok` checks the output for the private words.
+        assert_eq!(env.sync(true), "failed");
+        env.ok(GAME, &["--role", "entity_list"]);
+    }
 }
