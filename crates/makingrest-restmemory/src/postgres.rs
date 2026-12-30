@@ -15,7 +15,7 @@ use crate::installation::{
 use crate::snapshot::SignedSnapshot;
 use makingrest_bindb::restmemory::ArtifactEnvelope;
 use postgres::types::ToSql;
-use postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
+use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Row, Transaction};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
 
@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
 
 /// Lets one process at a time migrate. The number only has to be the same everywhere.
 const LOCK_MIGRATIONS: &str = "SELECT pg_advisory_xact_lock(7236542098113)";
+const HAS_MIGRATIONS: &str = "SELECT to_regclass('restmemory_migrations') IS NOT NULL";
 const CREATE_MIGRATIONS: &str = "CREATE TABLE IF NOT EXISTS restmemory_migrations \
      (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())";
 const MIGRATED_VERSION: &str = "SELECT coalesce(max(version), 0) FROM restmemory_migrations";
@@ -69,6 +70,8 @@ const VERSION: &str = "SELECT (SELECT count(*) FROM restmemory_artifacts) \
      + (SELECT count(*) FROM restmemory_snapshots)";
 const LATEST_SEQUENCE: &str = "SELECT coalesce(max(sequence), 0) FROM restmemory_snapshots";
 const SNAPSHOT: &str = "SELECT manifest, signature FROM restmemory_snapshots WHERE sequence = $1";
+const LATEST_SNAPSHOT: &str =
+    "SELECT manifest, signature FROM restmemory_snapshots ORDER BY sequence DESC LIMIT 1";
 const INSERT_SNAPSHOT: &str = "INSERT INTO restmemory_snapshots \
      (sequence, previous_sequence, manifest, signature) \
      VALUES ($1::bigint, nullif($1::bigint - 1, 0), $2, $3)";
@@ -102,23 +105,40 @@ fn corrupt(what: &'static str) -> BackendError {
 
 /// Keeps everything in PostgreSQL.
 ///
-/// It has one connection, which its calls take in turn; open several for more. A lost
-/// connection stays lost, and every call fails until there is a new backend. If it is lost
-/// during a write, that write may still have been stored: submitting the artifact again then
-/// is a conflict whose head is that artifact, and a pause can simply be repeated.
+/// It has one connection, which its calls take in turn; open several for more. When it is lost,
+/// the call that notices fails. After that a backend from [`Self::connect`] connects again, and
+/// every call on one from [`Self::new`] fails. If it is lost during a write, that write may
+/// still have been stored: submitting the artifact again then is a conflict whose head is that
+/// artifact, and a pause can simply be repeated.
 ///
 /// The calls block, and must not be made on a thread that runs async tasks.
-pub struct PostgresBackend(Mutex<Client>);
+pub struct PostgresBackend {
+    client: Mutex<Client>,
+    /// How to connect again.
+    config: Option<Config>,
+}
 
 impl PostgresBackend {
     /// `client` needs a database that [`Self::migrate`] was run on. How it connects, and
     /// whether with TLS, is up to the caller.
     pub fn new(client: Client) -> Self {
-        Self(Mutex::new(client))
+        Self {
+            client: Mutex::new(client),
+            config: None,
+        }
     }
 
-    /// Creates or updates the tables, all or nothing. It does nothing when they are current,
-    /// and fails when they are from a newer version than this.
+    /// Connects without TLS, so only over a network that is trusted. It changes no tables, and
+    /// every connection it makes fails unless they are exactly of the version of this program.
+    pub fn connect(config: Config) -> Result<Self, BackendError> {
+        Ok(Self {
+            client: Mutex::new(connect_migrated(&config)?),
+            config: Some(config),
+        })
+    }
+
+    /// Creates or updates the tables, all or nothing. The role has to own them. It fails when
+    /// they are from a newer version than this.
     pub fn migrate(client: &mut Client) -> Result<(), BackendError> {
         let mut tx = begin_write(client)?;
         tx.batch_execute(LOCK_MIGRATIONS)?;
@@ -135,8 +155,28 @@ impl PostgresBackend {
     }
 
     // A transaction that a panic leaves behind is rolled back, so the connection is still good.
-    fn client(&self) -> MutexGuard<'_, Client> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn client(&self) -> Result<MutexGuard<'_, Client>, BackendError> {
+        let mut client = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(config) = self.config.as_ref().filter(|_| client.is_closed()) {
+            *client = connect_migrated(config)?;
+        }
+        Ok(client)
+    }
+}
+
+/// This only reads, so a role without the right to change the tables can do it.
+fn connect_migrated(config: &Config) -> Result<Client, BackendError> {
+    let mut client = config.connect(NoTls)?;
+    if !client.query_one(HAS_MIGRATIONS, &[])?.try_get(0)? {
+        return Err(corrupt("the database was not migrated"));
+    }
+    let applied: i32 = client.query_one(MIGRATED_VERSION, &[])?.try_get(0)?;
+    match usize::try_from(applied) {
+        Ok(applied) if applied == MIGRATIONS.len() => Ok(client),
+        Ok(applied) if applied < MIGRATIONS.len() => {
+            Err(corrupt("the database needs a migration to this version"))
+        }
+        _ => Err(corrupt("unknown database version")),
     }
 }
 
@@ -164,7 +204,7 @@ fn number(client: &mut impl GenericClient, sql: &str) -> Result<u64, BackendErro
 }
 
 fn installation(
-    tx: &mut Transaction<'_>,
+    client: &mut impl GenericClient,
     sql: &str,
     id: Uuid,
 ) -> Result<Option<Installation>, BackendError> {
@@ -177,7 +217,16 @@ fn installation(
             revoked: row.try_get("revoked")?,
         })
     };
-    tx.query_opt(sql, &[&id])?.map(read).transpose()
+    client.query_opt(sql, &[&id])?.map(read).transpose()
+}
+
+fn snapshot(row: Row) -> Result<SignedSnapshot, BackendError> {
+    let signature: &[u8] = row.try_get("signature")?;
+    let signature = signature.try_into();
+    Ok(SignedSnapshot {
+        manifest: row.try_get("manifest")?,
+        signature: signature.map_err(|_| corrupt("stored signature has a wrong size"))?,
+    })
 }
 
 /// Stored artifacts are validated like any other, and have to be what their hash says.
@@ -210,22 +259,22 @@ fn of_slot(
 
 impl ArtifactBackend for PostgresBackend {
     fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError> {
-        of_slot(&mut *self.client(), HISTORY, slot)
+        of_slot(&mut *self.client()?, HISTORY, slot)
     }
 
     fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError> {
         let role = query.role().map(|role| role.as_str());
         let params: [&(dyn ToSql + Sync); 2] = [&query.binary_sha256(), &role];
-        artifacts(&mut *self.client(), HEADS, &params)
+        artifacts(&mut *self.client()?, HEADS, &params)
     }
 
     fn artifact(&self, hash: &ContentHash) -> Result<Option<SealedArtifact>, BackendError> {
-        let found = artifacts(&mut *self.client(), ARTIFACT, &[&hash.to_string()]);
+        let found = artifacts(&mut *self.client()?, ARTIFACT, &[&hash.to_string()]);
         Ok(found?.pop())
     }
 
     fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError> {
-        let mut client = self.client();
+        let mut client = self.client()?;
         let mut tx = begin_write(&mut client)?;
         if paused(&mut tx, PAUSED_FOR_SHARE)? {
             return Ok(Append::Paused);
@@ -264,7 +313,7 @@ impl ArtifactBackend for PostgresBackend {
     }
 
     fn snapshot_source(&self) -> Result<SnapshotSource, BackendError> {
-        let mut client = self.client();
+        let mut client = self.client()?;
         // All statements see the same moment.
         let builder = client.build_transaction().read_only(true);
         let mut tx = builder
@@ -284,16 +333,13 @@ impl ArtifactBackend for PostgresBackend {
         let Ok(sequence) = i64::try_from(sequence) else {
             return Ok(None);
         };
-        let row = self.client().query_opt(SNAPSHOT, &[&sequence])?;
-        let read = |row: Row| {
-            let signature: &[u8] = row.try_get("signature")?;
-            let signature = signature.try_into();
-            Ok(SignedSnapshot {
-                manifest: row.try_get("manifest")?,
-                signature: signature.map_err(|_| corrupt("stored signature has a wrong size"))?,
-            })
-        };
-        row.map(read).transpose()
+        let row = self.client()?.query_opt(SNAPSHOT, &[&sequence])?;
+        row.map(snapshot).transpose()
+    }
+
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError> {
+        let row = self.client()?.query_opt(LATEST_SNAPSHOT, &[])?;
+        row.map(snapshot).transpose()
     }
 
     fn append_snapshot(
@@ -302,7 +348,7 @@ impl ArtifactBackend for PostgresBackend {
         sequence: u64,
         version: u64,
     ) -> Result<AppendSnapshot, BackendError> {
-        let mut client = self.client();
+        let mut client = self.client()?;
         let mut tx = begin_write(&mut client)?;
         if paused_alone(&mut tx)? {
             return Ok(AppendSnapshot::Paused);
@@ -323,11 +369,11 @@ impl ArtifactBackend for PostgresBackend {
     }
 
     fn publishing_paused(&self) -> Result<bool, BackendError> {
-        paused(&mut *self.client(), PAUSED)
+        paused(&mut *self.client()?, PAUSED)
     }
 
     fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
-        let mut client = self.client();
+        let mut client = self.client()?;
         let mut tx = begin_write(&mut client)?;
         paused_alone(&mut tx)?;
         tx.execute(SET_PAUSED, &[&paused])?;
@@ -338,28 +384,37 @@ impl ArtifactBackend for PostgresBackend {
 impl InstallationBackend for PostgresBackend {
     fn enrol(&self, installation_id: Uuid, token_hash: &TokenHash) -> Result<(), BackendError> {
         let hash = token_hash.as_bytes().as_slice();
-        self.client()
+        self.client()?
             .execute(INSERT_INSTALLATION, &[&installation_id, &hash])?;
         Ok(())
     }
 
     fn revoke(&self, installation_id: Uuid) -> Result<bool, BackendError> {
-        let mut client = self.client();
+        let mut client = self.client()?;
         let mut tx = begin_write(&mut client)?;
         let found = tx.execute(REVOKE, &[&installation_id])? != 0;
         tx.commit()?;
         Ok(found)
     }
 
+    fn authenticate(
+        &self,
+        installation_id: Uuid,
+        token_hash: &TokenHash,
+    ) -> Result<Result<(), Denied>, BackendError> {
+        let stored = installation(&mut *self.client()?, INSTALLATION, installation_id)?;
+        Ok(token_hash.authenticate(stored.as_ref()))
+    }
+
     fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
         let id = admission.installation_id;
-        let mut client = self.client();
+        let mut client = self.client()?;
         let mut tx = begin_write(&mut client)?;
         // Once without a lock, so that wrong tokens cannot hold up the installation, and once
         // with it, because it can have been revoked in between.
         for sql in [INSTALLATION, INSTALLATION_FOR_UPDATE] {
             let stored = installation(&mut tx, sql, id)?;
-            if let Err(denied) = admission.authenticate(stored.as_ref()) {
+            if let Err(denied) = admission.token_hash.authenticate(stored.as_ref()) {
                 return Ok(Err(denied));
             }
         }
@@ -453,6 +508,7 @@ mod tests {
             VERSION,
             LATEST_SEQUENCE,
             SNAPSHOT,
+            LATEST_SNAPSHOT,
         ] {
             assert!(
                 sql.starts_with("SELECT ") && !sql.contains(" FOR "),

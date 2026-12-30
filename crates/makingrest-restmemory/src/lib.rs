@@ -2,8 +2,8 @@
 //!
 //! It keeps append-only histories of artifacts and makes signed snapshots of them. Artifacts
 //! are untrusted data, and what a valid one is stays the rule of
-//! [`makingrest_bindb::restmemory`]. There is no server here. Storage is behind
-//! [`ArtifactBackend`]: in memory, or in PostgreSQL with [`PostgresBackend`].
+//! [`makingrest_bindb::restmemory`]. Storage is behind [`ArtifactBackend`]: in memory, or in
+//! PostgreSQL with [`PostgresBackend`]. The HTTP server is in [`server`].
 //!
 //! [`RestMemory`] trusts its caller. Submissions from outside go through
 //! [`InstallationRegistry::submit_json`], which first checks who sends them and how often.
@@ -12,6 +12,7 @@ mod artifact;
 mod backend;
 mod installation;
 mod postgres;
+pub mod server;
 mod snapshot;
 
 pub use self::postgres::PostgresBackend;
@@ -22,7 +23,7 @@ pub use backend::{
 };
 pub use installation::{
     Admission, Denied, Enrolment, InstallationBackend, InstallationRegistry, InstallationToken,
-    Limits, SubmissionRequest, TIMESTAMP_WINDOW, TokenHash,
+    Limits, SubmissionRequest, TIMESTAMP_WINDOW, TokenHash, TokenHashKey,
 };
 pub use snapshot::{
     MAX_MANIFEST_BYTES, PublicKey, SignedSnapshot, SnapshotClient, SnapshotError, SnapshotManifest,
@@ -244,6 +245,11 @@ impl<B: ArtifactBackend> RestMemory<B> {
 
     pub fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, Error> {
         Ok(self.backend.snapshot(sequence)?)
+    }
+
+    /// The snapshot with the highest sequence, or `None` when nothing was published yet.
+    pub fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, Error> {
+        Ok(self.backend.latest_snapshot()?)
     }
 
     /// Signs and stores a snapshot of the current state.

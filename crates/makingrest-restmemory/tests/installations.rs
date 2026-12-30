@@ -40,6 +40,8 @@ macro_rules! on_both {
 
 on_both! {
     an_enrolment_is_random_and_survives_reopening,
+    a_token_only_works_with_the_key_it_was_hashed_with,
+    authenticating_admits_nothing,
     a_wrong_token_is_denied_and_uses_nothing_up,
     a_revocation_is_permanent_and_only_for_one,
     a_nonce_works_once_for_as_long_as_its_time_is_accepted,
@@ -59,8 +61,12 @@ const MANY: Limits = Limits {
     per_day: 1_000_000,
 };
 
+fn key() -> TokenHashKey {
+    TokenHashKey::from_bytes(&[7; 32])
+}
+
 fn registry<B: Backend>(backend: B) -> InstallationRegistry<B> {
-    InstallationRegistry::new(backend, MANY)
+    InstallationRegistry::new(backend, MANY, key())
 }
 
 /// A request at [`NOW`] with a nonce that no other has.
@@ -137,12 +143,49 @@ fn an_enrolment_is_random_and_survives_reopening<B: Backend>(open: impl Fn() -> 
     assert_eq!(outcome(after), Ok(()));
 }
 
+fn a_token_only_works_with_the_key_it_was_hashed_with<B: Backend>(open: impl Fn() -> B) {
+    let one = registry(open()).enrol().unwrap();
+    let other = TokenHashKey::from_hex(&"08".repeat(32)).unwrap();
+    let other = InstallationRegistry::new(open(), MANY, other);
+    let result = other.admit(&request(&one), NOW);
+    assert_eq!(outcome(result), Err(Denied::Unauthorized));
+    let same = TokenHashKey::from_hex(&"07".repeat(32)).unwrap();
+    let same = InstallationRegistry::new(open(), MANY, same);
+    assert_eq!(outcome(same.admit(&request(&one), NOW)), Ok(()));
+    assert_eq!(format!("{:?}", key()), "TokenHashKey(redacted)");
+    for bad in ["", "07", &"0".repeat(63), &"0".repeat(65), &"A".repeat(64)] {
+        assert!(TokenHashKey::from_hex(bad).is_none(), "{bad}");
+    }
+}
+
+fn authenticating_admits_nothing<B: Backend>(open: impl Fn() -> B) {
+    let limits = Limits {
+        per_minute: 1,
+        per_day: 1,
+    };
+    let registry = InstallationRegistry::new(open(), limits, key());
+    let one = registry.enrol().unwrap();
+    let id = one.installation_id;
+    let wrong = InstallationToken::new("x");
+    for _ in 0..3 {
+        assert_eq!(outcome(registry.authenticate(id, &one.token)), Ok(()));
+        let unauthorized = Err(Denied::Unauthorized);
+        assert_eq!(outcome(registry.authenticate(id, &wrong)), unauthorized);
+        let unknown = registry.authenticate(Uuid::from_u128(1), &one.token);
+        assert_eq!(outcome(unknown), unauthorized);
+    }
+    assert_eq!(outcome(registry.admit(&request(&one), NOW)), Ok(()));
+    registry.revoke(id).unwrap();
+    let revoked = registry.authenticate(id, &one.token);
+    assert_eq!(outcome(revoked), Err(Denied::Revoked));
+}
+
 fn a_wrong_token_is_denied_and_uses_nothing_up<B: Backend>(open: impl Fn() -> B) {
     let limits = Limits {
         per_minute: 1,
         per_day: 1,
     };
-    let registry = InstallationRegistry::new(open(), limits);
+    let registry = InstallationRegistry::new(open(), limits, key());
     let (one, other) = (registry.enrol().unwrap(), registry.enrol().unwrap());
     let right = request(&one);
     let token = one.token.expose();
@@ -181,7 +224,7 @@ fn a_revocation_is_permanent_and_only_for_one<B: Backend>(open: impl Fn() -> B) 
     assert_eq!(outcome(registry.admit(&request(&one), NOW)), Ok(()));
     assert!(registry.revoke(one.installation_id).unwrap());
     assert!(registry.revoke(one.installation_id).unwrap());
-    let reopened = InstallationRegistry::new(open(), MANY);
+    let reopened = InstallationRegistry::new(open(), MANY, key());
     for registry in [&registry, &reopened] {
         let result = registry.admit(&request(&one), NOW);
         assert_eq!(outcome(result), Err(Denied::Revoked));
@@ -254,7 +297,7 @@ fn the_limits_look_back_from_now<B: Backend>(open: impl Fn() -> B) {
         per_minute: 3,
         per_day: 5,
     };
-    let registry = InstallationRegistry::new(open(), limits);
+    let registry = InstallationRegistry::new(open(), limits, key());
     let (one, other) = (registry.enrol().unwrap(), registry.enrol().unwrap());
     let admit = |now| outcome(registry.admit(&at(request(&one), now), now));
     for second in [0, 10, 20] {
@@ -266,7 +309,7 @@ fn the_limits_look_back_from_now<B: Backend>(open: impl Fn() -> B) {
     // Others have limits of their own, and another backend sees the same counts.
     let others = at(request(&other), NOW + 59);
     assert_eq!(outcome(registry.admit(&others, NOW + 59)), Ok(()));
-    let reopened = InstallationRegistry::new(open(), limits);
+    let reopened = InstallationRegistry::new(open(), limits, key());
     assert_eq!(outcome(reopened.admit(&refused, NOW + 59)), limited);
     // The first is a minute old now. What was refused did not count and can be sent again.
     assert_eq!(outcome(registry.admit(&refused, NOW + 60)), Ok(()));
@@ -303,6 +346,9 @@ impl ArtifactBackend for Untouchable {
     fn snapshot(&self, _: u64) -> Result<Option<SignedSnapshot>, BackendError> {
         panic!("artifacts were used")
     }
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError> {
+        panic!("artifacts were used")
+    }
     fn append_snapshot(
         &self,
         _: &SignedSnapshot,
@@ -325,7 +371,7 @@ fn a_denied_submission_reaches_no_artifacts<B: Backend>(open: impl Fn() -> B) {
             per_minute,
             per_day,
         };
-        InstallationRegistry::new(open(), limits)
+        InstallationRegistry::new(open(), limits, key())
     };
     let registry = registry(open());
     let (one, revoked) = (registry.enrol().unwrap(), registry.enrol().unwrap());
@@ -364,7 +410,7 @@ fn an_admitted_submission_counts_even_if_it_is_rejected<B: Backend>(open: impl F
         per_minute: 5,
         per_day: 5,
     };
-    let registry = InstallationRegistry::new(open(), limits);
+    let registry = InstallationRegistry::new(open(), limits, key());
     let memory = RestMemory::new(open());
     let one = registry.enrol().unwrap();
     let submit = |expected: u64, text: &str| {
@@ -396,7 +442,7 @@ fn simultaneous_requests_cannot_share_a_nonce_or_exceed_a_limit<B: Backend>(
                 .map(|request| {
                     let (open, barrier) = (&open, &barrier);
                     scope.spawn(move || {
-                        let registry = InstallationRegistry::new(open(), limits);
+                        let registry = InstallationRegistry::new(open(), limits, key());
                         barrier.wait();
                         outcome(registry.admit(request, NOW))
                     })
@@ -440,7 +486,7 @@ fn nothing_is_admitted_after_a_simultaneous_revocation_returns<B: Backend>(
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
-                    let registry = InstallationRegistry::new(open(), MANY);
+                    let registry = InstallationRegistry::new(open(), MANY, key());
                     let mut admitted = 0;
                     // Before the barrier, so that some are admitted for sure.
                     for round in 0.. {
@@ -508,10 +554,19 @@ fn only_the_hash_of_a_token_is_stored() {
     registry.admit(&request(&one), NOW).unwrap();
     let mut client = database.connect();
     let token = one.token.expose();
-    let sql = "SELECT token_hash = sha256(convert_to($1, 'UTF8')) FROM restmemory_installations \
-               WHERE installation_id = $2";
-    let row = client.query_one(sql, &[&token, &one.installation_id]);
-    assert!(row.unwrap().get::<_, bool>(0));
+    // HMAC-SHA256 as RFC 2104 defines it, so that a copy of the table is not enough to add a
+    // token to another one.
+    let pad = |byte: u8| {
+        let mut block = [byte; 64];
+        block[..32].iter_mut().for_each(|b| *b ^= 7);
+        block.to_vec()
+    };
+    let sql = "SELECT token_hash = sha256($3 || sha256($2 || convert_to($1, 'UTF8'))), \
+               token_hash = sha256(convert_to($1, 'UTF8')) \
+               FROM restmemory_installations WHERE installation_id = $4";
+    let row = client.query_one(sql, &[&token, &pad(0x36), &pad(0x5c), &one.installation_id]);
+    let row = row.unwrap();
+    assert_eq!((row.get(0), row.get(1)), (true, false));
 
     // These are all the columns, so there is no other place for it or for personal data.
     let sql = "SELECT table_name || '.' || column_name FROM information_schema.columns \
@@ -600,7 +655,7 @@ fn a_request_that_waited_for_a_revocation_is_denied() {
     revoking.execute(sql, &[&one.installation_id]).unwrap();
     scope(|scope| {
         let waiting = scope.spawn(|| {
-            let registry = InstallationRegistry::new(database.backend(), MANY);
+            let registry = InstallationRegistry::new(database.backend(), MANY, key());
             outcome(registry.admit(&request(&one), NOW))
         });
         database.wait_for_blocked(1);

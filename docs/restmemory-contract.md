@@ -38,7 +38,7 @@ The artifact slot is `(game_slug, binary_sha256, module_name, arch, artifact_rol
 
 ## Installations
 
-Enrolment is public and creates a random `installation_id` and a random `installation_token`, which is returned once. Only the id, the SHA-256 of the token, and whether it is revoked are stored. Nothing about the user, network, or machine is asked for or stored. Revocation is permanent.
+Enrolment is public and creates a random `installation_id` and a random `installation_token`, which is returned once. Only the id, the HMAC-SHA256 of the token with a secret key of the server, and whether it is revoked are stored. Nothing about the user, network, or machine is asked for or stored. Revocation is permanent.
 
 Every submission carries the id, the token, a `nonce` and a `timestamp`. It is admitted only if the token is right and not revoked, the timestamp is at most 300 seconds from the time of the server, the installation has not used the nonce before, and its limits per minute and per day are not reached. A submission that is not admitted reaches no artifact storage and leaves nothing behind. One that is admitted counts, and its nonce is used up, even if its artifact is then rejected. The reasons are `unauthorized`, `revoked`, `timestamp_out_of_window`, `replayed`, `rate_limited` and `quota_exceeded`; an unknown installation and a wrong token are both `unauthorized`. No reason, error, or log contains a token.
 

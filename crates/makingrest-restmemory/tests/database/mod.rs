@@ -60,6 +60,18 @@ impl Database {
         client.expect("the server of RESTMEMORY_DATABASE_URL cannot be used")
     }
 
+    pub fn config(&self) -> Config {
+        self.config.clone()
+    }
+
+    /// The URL of the server with the schema of this test, for another process.
+    pub fn url(&self) -> String {
+        let url = std::env::var(URL).unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let schema = &self.schema;
+        format!("{url}{separator}options=-c%20search_path%3D{schema}")
+    }
+
     pub fn backend(&self) -> PostgresBackend {
         PostgresBackend::new(self.connect())
     }

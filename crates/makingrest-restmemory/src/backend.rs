@@ -20,6 +20,24 @@ impl fmt::Display for BackendError {
     }
 }
 
+impl BackendError {
+    /// What failed, for logs. An error of PostgreSQL is only its code or kind, because its
+    /// message can have addresses or stored values.
+    pub fn reason(&self) -> String {
+        let Some(error) = self.0.downcast_ref::<postgres::Error>() else {
+            return self.0.to_string();
+        };
+        if let Some(code) = error.code() {
+            return format!("SQLSTATE {}", code.code());
+        }
+        let cause = std::error::Error::source(error);
+        match cause.and_then(|cause| cause.downcast_ref::<std::io::Error>()) {
+            Some(io) => format!("connection failed: {}", io.kind()),
+            None => "connection failed".into(),
+        }
+    }
+}
+
 impl std::error::Error for BackendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref())
@@ -80,6 +98,9 @@ pub trait ArtifactBackend {
 
     fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError>;
 
+    /// The snapshot with the highest sequence.
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError>;
+
     /// Stores the snapshot as `sequence` only if that is the next one and the version is still
     /// `version`.
     fn append_snapshot(
@@ -95,6 +116,54 @@ pub trait ArtifactBackend {
     /// with `true`, no append may store anything until it is called with `false`, whichever
     /// process or backend the append comes from.
     fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError>;
+}
+
+/// Lets artifacts and installations share one backend.
+impl<B: ArtifactBackend> ArtifactBackend for Arc<B> {
+    fn history(&self, slot: &ArtifactSlot) -> Result<Vec<SealedArtifact>, BackendError> {
+        (**self).history(slot)
+    }
+
+    fn heads(&self, query: &ArtifactQuery) -> Result<Vec<SealedArtifact>, BackendError> {
+        (**self).heads(query)
+    }
+
+    fn artifact(&self, hash: &ContentHash) -> Result<Option<SealedArtifact>, BackendError> {
+        (**self).artifact(hash)
+    }
+
+    fn append(&self, artifact: &SealedArtifact) -> Result<Append, BackendError> {
+        (**self).append(artifact)
+    }
+
+    fn snapshot_source(&self) -> Result<SnapshotSource, BackendError> {
+        (**self).snapshot_source()
+    }
+
+    fn snapshot(&self, sequence: u64) -> Result<Option<SignedSnapshot>, BackendError> {
+        (**self).snapshot(sequence)
+    }
+
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError> {
+        (**self).latest_snapshot()
+    }
+
+    fn append_snapshot(
+        &self,
+        snapshot: &SignedSnapshot,
+        sequence: u64,
+        version: u64,
+    ) -> Result<AppendSnapshot, BackendError> {
+        (**self).append_snapshot(snapshot, sequence, version)
+    }
+
+    fn publishing_paused(&self) -> Result<bool, BackendError> {
+        (**self).publishing_paused()
+    }
+
+    fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
+        (**self).set_publishing_paused(paused)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +262,10 @@ impl ArtifactBackend for MemoryBackend {
         Ok(index.and_then(|index| self.read().snapshots.get(index).cloned()))
     }
 
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError> {
+        Ok(self.read().snapshots.last().cloned())
+    }
+
     fn append_snapshot(
         &self,
         snapshot: &SignedSnapshot,
@@ -243,10 +316,23 @@ impl InstallationBackend for MemoryBackend {
             .is_some())
     }
 
+    fn authenticate(
+        &self,
+        installation_id: Uuid,
+        token_hash: &TokenHash,
+    ) -> Result<Result<(), Denied>, BackendError> {
+        let state = self.read();
+        let found = state.installations.get(&installation_id);
+        Ok(token_hash.authenticate(found.map(|found| &found.0)))
+    }
+
     fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
         let mut state = self.write();
         let found = state.installations.get_mut(&admission.installation_id);
-        if let Err(denied) = admission.authenticate(found.as_ref().map(|found| &found.0)) {
+        if let Err(denied) = admission
+            .token_hash
+            .authenticate(found.as_ref().map(|found| &found.0))
+        {
             return Ok(Err(denied));
         }
         let Some((_, admissions)) = found else {

@@ -7,10 +7,12 @@
 use crate::Error;
 use crate::RestMemory;
 use crate::artifact::SealedArtifact;
+use crate::artifact::unhex;
 use crate::backend::{ArtifactBackend, BackendError};
-use ring::digest::{SHA256, digest};
+use ring::hmac;
 use ring::rand::{SystemRandom, generate};
 use std::fmt;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -39,9 +41,31 @@ impl InstallationToken {
         &self.0
     }
 
-    pub(crate) fn hash(&self) -> TokenHash {
-        let digest = digest(&SHA256, self.0.as_bytes());
-        TokenHash(digest.as_ref().try_into().expect("SHA-256 has 32 bytes"))
+    pub(crate) fn hash(&self, key: &TokenHashKey) -> TokenHash {
+        let tag = hmac::sign(&key.0, self.0.as_bytes());
+        TokenHash(tag.as_ref().try_into().expect("HMAC-SHA256 has 32 bytes"))
+    }
+}
+
+/// The secret that token hashes are made with, so that whoever can only write to the database
+/// cannot make an installation. With another key, all tokens that exist are wrong.
+#[derive(Clone)]
+pub struct TokenHashKey(hmac::Key);
+
+impl TokenHashKey {
+    pub fn from_bytes(key: &[u8; 32]) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, key))
+    }
+
+    /// [`Self::from_bytes`] with the key as exactly 64 lowercase hex characters.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        Some(Self::from_bytes(&unhex(text)?))
+    }
+}
+
+impl fmt::Debug for TokenHashKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenHashKey(redacted)")
     }
 }
 
@@ -51,7 +75,7 @@ impl fmt::Debug for InstallationToken {
     }
 }
 
-/// The SHA-256 of the text of a token. It has no `==`, which would not take constant time.
+/// The HMAC-SHA256 of the text of a token with a [`TokenHashKey`]. It has no `==`, which would not take constant time.
 #[derive(Clone)]
 pub struct TokenHash([u8; 32]);
 
@@ -62,6 +86,18 @@ impl TokenHash {
 
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// Whether this is the token of the stored installation and that may still submit.
+    pub(crate) fn authenticate(&self, stored: Option<&Installation>) -> Result<(), Denied> {
+        // An unknown installation takes a comparison too.
+        let hash = stored.map_or(&[0; 32], |stored| stored.token_hash.as_bytes());
+        let equal = bool::from(self.0.ct_eq(hash));
+        match stored {
+            Some(stored) if equal && stored.revoked => Err(Denied::Revoked),
+            Some(_) if equal => Ok(()),
+            _ => Err(Denied::Unauthorized),
+        }
     }
 }
 
@@ -159,18 +195,6 @@ pub(crate) struct Usage {
 }
 
 impl Admission {
-    /// Whether the request is from this installation and that may still submit.
-    pub(crate) fn authenticate(&self, stored: Option<&Installation>) -> Result<(), Denied> {
-        // An unknown installation takes a comparison too.
-        let hash = stored.map_or(&[0; 32], |stored| stored.token_hash.as_bytes());
-        let equal = bool::from(self.token_hash.0.ct_eq(hash));
-        match stored {
-            Some(stored) if equal && stored.revoked => Err(Denied::Revoked),
-            Some(_) if equal => Ok(()),
-            _ => Err(Denied::Unauthorized),
-        }
-    }
-
     /// Whether an authenticated request can be admitted.
     pub(crate) fn check_usage(&self, usage: &Usage) -> Result<(), Denied> {
         if self.now.abs_diff(self.timestamp) > TIMESTAMP_WINDOW as u64 {
@@ -196,8 +220,37 @@ pub trait InstallationBackend {
     /// none of its requests is admitted, whichever process or backend it comes from.
     fn revoke(&self, installation_id: Uuid) -> Result<bool, BackendError>;
 
+    /// Checks a token and stores nothing.
+    fn authenticate(
+        &self,
+        installation_id: Uuid,
+        token_hash: &TokenHash,
+    ) -> Result<Result<(), Denied>, BackendError>;
+
     /// Checks a request and, only if it is admitted, stores its nonce and that it counts.
     fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError>;
+}
+
+impl<B: InstallationBackend> InstallationBackend for Arc<B> {
+    fn enrol(&self, installation_id: Uuid, token_hash: &TokenHash) -> Result<(), BackendError> {
+        (**self).enrol(installation_id, token_hash)
+    }
+
+    fn revoke(&self, installation_id: Uuid) -> Result<bool, BackendError> {
+        (**self).revoke(installation_id)
+    }
+
+    fn authenticate(
+        &self,
+        installation_id: Uuid,
+        token_hash: &TokenHash,
+    ) -> Result<Result<(), Denied>, BackendError> {
+        (**self).authenticate(installation_id, token_hash)
+    }
+
+    fn admit(&self, admission: &Admission) -> Result<Result<(), Denied>, BackendError> {
+        (**self).admit(admission)
+    }
 }
 
 /// The installations, and the way for them to submit.
@@ -205,11 +258,17 @@ pub trait InstallationBackend {
 pub struct InstallationRegistry<B> {
     backend: B,
     limits: Limits,
+    key: TokenHashKey,
 }
 
 impl<B: InstallationBackend> InstallationRegistry<B> {
-    pub fn new(backend: B, limits: Limits) -> Self {
-        Self { backend, limits }
+    /// `key` has to be the same for as long as the installations are used.
+    pub fn new(backend: B, limits: Limits, key: TokenHashKey) -> Self {
+        Self {
+            backend,
+            limits,
+            key,
+        }
     }
 
     /// Creates an installation. Anyone may do this, so how often is up to the caller to limit.
@@ -222,7 +281,7 @@ impl<B: InstallationBackend> InstallationRegistry<B> {
             installation_id: uuid::Builder::from_random_bytes(id).into_uuid(),
             token: InstallationToken(text),
         };
-        let hash = enrolment.token.hash();
+        let hash = enrolment.token.hash(&self.key);
         self.backend.enrol(enrolment.installation_id, &hash)?;
         Ok(enrolment)
     }
@@ -235,13 +294,26 @@ impl<B: InstallationBackend> InstallationRegistry<B> {
         Ok(self.backend.revoke(installation_id)?)
     }
 
+    /// Whether the token is right and not revoked, or [`Error::Denied`]. It admits nothing: this
+    /// only decides what someone may be told about a request that cannot be admitted.
+    pub fn authenticate(
+        &self,
+        installation_id: Uuid,
+        token: &InstallationToken,
+    ) -> Result<(), Error> {
+        let result = self
+            .backend
+            .authenticate(installation_id, &token.hash(&self.key))?;
+        result.map_err(Error::Denied)
+    }
+
     /// Admits a request or fails with [`Error::Denied`]. `now` is the time of the server in
     /// Unix seconds. An admitted request counts and its nonce is used up, whatever becomes of
     /// its artifact. A denied one leaves nothing behind.
     pub fn admit(&self, request: &SubmissionRequest, now: i64) -> Result<(), Error> {
         let admission = Admission {
             installation_id: request.installation_id,
-            token_hash: request.token.hash(),
+            token_hash: request.token.hash(&self.key),
             nonce: request.nonce,
             timestamp: request.timestamp,
             now,

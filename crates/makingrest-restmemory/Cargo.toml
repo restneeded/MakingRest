@@ -1,6 +1,6 @@
 [package]
 name = "makingrest-restmemory"
-description = "Central RestMemory domain core: append-only artifact histories and signed snapshots"
+description = "Central RestMemory: append-only artifact histories, signed snapshots and their HTTP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ postgres = { version = "0.19", features = ["with-uuid-1"] }
 ring = "0.17"
 serde.workspace = true
 # Content hashes cover matrix components, so a float has to survive being written and read.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 subtle = "2.6"
+tiny_http = "0.12"
 uuid = "1"

@@ -111,6 +111,46 @@ fn migrating_is_repeatable_and_simultaneous() {
     assert!(PostgresBackend::migrate(&mut client).is_err());
 }
 
+#[test]
+fn connecting_needs_exactly_the_current_version() {
+    let database = database!(empty, "connecting_needs_exactly_the_current_version");
+    let refused = |reason: &str| {
+        let error = PostgresBackend::connect(database.config()).err().unwrap();
+        assert!(error.reason().contains(reason), "{}", error.reason());
+    };
+    refused("was not migrated");
+    let mut client = database.connect();
+    let tables = "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema()";
+    let count: i64 = client.query_one(tables, &[]).unwrap().get(0);
+    assert_eq!(count, 0, "a refused connection made tables");
+
+    PostgresBackend::migrate(&mut client).unwrap();
+    assert!(PostgresBackend::connect(database.config()).is_ok());
+    let newer = "INSERT INTO restmemory_migrations (version) VALUES (1000)";
+    client.batch_execute(newer).unwrap();
+    refused("unknown database version");
+    let older = "DELETE FROM restmemory_migrations WHERE version > 1";
+    client.batch_execute(older).unwrap();
+    refused("needs a migration");
+}
+
+#[test]
+fn a_lost_connection_is_replaced() {
+    let database = database!(migrated, "a_lost_connection_is_replaced");
+    let memory = RestMemory::new(PostgresBackend::connect(database.config()).unwrap());
+    submit(&memory, &camera(1, "validated")).unwrap();
+    let kill = "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity \
+                WHERE application_name = current_setting('application_name') \
+                AND pid <> pg_backend_pid()";
+    let killed: i64 = database.connect().query_one(kill, &[]).unwrap().get(0);
+    assert_eq!(killed, 1);
+    // The first use may be the one that notices it.
+    let _ = memory.is_publishing_paused();
+    submit(&memory, &camera(2, "validated")).unwrap();
+    let slot = ArtifactSlot::of(seal(&camera(1, "validated")).envelope());
+    assert_eq!(revisions(&memory, &slot), [1, 2]);
+}
+
 /// Uses everything there is, and returns all the results as text.
 fn exercise<B: ArtifactBackend>(open: impl Fn() -> B) -> Vec<String> {
     let memory = RestMemory::new(open());

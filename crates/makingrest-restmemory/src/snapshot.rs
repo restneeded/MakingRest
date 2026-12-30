@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::artifact::{
-    ArtifactQuery, ArtifactSlot, ContentHash, Purpose, SealedArtifact, eligible,
+    ArtifactQuery, ArtifactSlot, ContentHash, Purpose, SealedArtifact, eligible, unhex,
 };
 use makingrest_bindb::restmemory::{ArtifactEnvelope, SCHEMA_VERSION};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
@@ -110,6 +110,11 @@ impl SnapshotSigner {
     /// `seed` is the secret key and has to come from a secure random source.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         Self(Ed25519KeyPair::from_seed_unchecked(seed).expect("a seed has 32 bytes"))
+    }
+
+    /// [`Self::from_seed`] with the seed as exactly 64 lowercase hex characters.
+    pub fn from_hex_seed(text: &str) -> Option<Self> {
+        Some(Self::from_seed(&unhex(text)?))
     }
 
     pub fn public_key(&self) -> PublicKey {

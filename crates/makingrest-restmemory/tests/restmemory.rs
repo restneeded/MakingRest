@@ -750,6 +750,10 @@ impl ArtifactBackend for Racing<'_> {
         self.inner.snapshot(sequence)
     }
 
+    fn latest_snapshot(&self) -> Result<Option<SignedSnapshot>, BackendError> {
+        self.inner.latest_snapshot()
+    }
+
     fn append_snapshot(
         &self,
         snapshot: &SignedSnapshot,
