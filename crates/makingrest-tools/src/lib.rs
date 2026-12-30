@@ -107,6 +107,9 @@ pub struct ToolContext {
     /// The run that facts found through this context are recorded under, when it is not
     /// the one this process was started for: an executor run inside its planner's process.
     pub run_id: Option<String>,
+    /// The game this call is scoped to, passed to the workbench helper. None when no game is
+    /// active.
+    pub game_id: Option<String>,
     /// What each step of the run changed, kept by the toolbox for `diff_since` and for
     /// `read_file` with `since`.
     pub steps: StepHistory,
@@ -129,6 +132,7 @@ impl ToolContext {
             run_dir: None,
             state_dir: None,
             run_id: None,
+            game_id: None,
             steps: StepHistory::default(),
             jobs: Jobs::default(),
         }

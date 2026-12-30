@@ -254,7 +254,12 @@ impl<'a> Supervisor<'a> {
         } else {
             let result = match self.prefetched.remove(&call.id) {
                 Some(result) => result,
-                None => self.tools.call(self.ctx, &call.name, &call.arguments),
+                None => {
+                    // The active game can change during the run, so each call gets the current one.
+                    let mut call_ctx = self.ctx.clone();
+                    call_ctx.game_id = self.state.game_id.clone();
+                    self.tools.call(&call_ctx, &call.name, &call.arguments)
+                }
             };
             (result, None, json!({}))
         };

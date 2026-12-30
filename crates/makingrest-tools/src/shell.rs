@@ -363,10 +363,31 @@ pub fn run_program(
     output_cap: usize,
     cancel: Option<&Cancel>,
 ) -> io::Result<ShellOutput> {
+    let envs: Vec<_> = envs
+        .iter()
+        .map(|&(key, value)| (key, Some(value)))
+        .collect();
+    run_program_with_env(program, args, &envs, cwd, timeout, output_cap, cancel)
+}
+
+/// `run_program`, where a variable without a value is removed from the environment the
+/// program would otherwise inherit.
+pub(crate) fn run_program_with_env(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, Option<&str>)],
+    cwd: &Path,
+    timeout: Duration,
+    output_cap: usize,
+    cancel: Option<&Cancel>,
+) -> io::Result<ShellOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     for (key, value) in envs {
-        cmd.env(key, value);
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
     }
     run_prepared(&mut cmd, cwd, timeout, output_cap, cancel)
 }

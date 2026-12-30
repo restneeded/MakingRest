@@ -403,7 +403,9 @@ impl<'a> Supervisor<'a> {
         if reads.len() < 2 {
             return;
         }
-        let (tools, ctx) = (self.tools, self.ctx);
+        let mut call_ctx = self.ctx.clone();
+        call_ctx.game_id = self.state.game_id.clone();
+        let (tools, ctx) = (self.tools, &call_ctx);
         let results: Vec<(String, makingrest_tools::ToolResult)> = std::thread::scope(|scope| {
             let running: Vec<_> = reads
                 .iter()

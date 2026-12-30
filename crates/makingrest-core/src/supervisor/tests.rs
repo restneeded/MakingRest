@@ -13636,6 +13636,52 @@ fn switching_games_mid_run_swaps_the_game_brief() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn sequential_workbench_calls_carry_the_game_active_at_each_call() {
+    let probe = || call("workbench", json!({"command": "target probe"}));
+    for has_game in [true, false] {
+        let mut h = Harness::new();
+        let Targets { demo, mut settings } = seed_targets(&h);
+        let profile = makingrest_wbcore::resolve(&Default::default());
+        h.tools = h.tools.with_workbench(&profile);
+        let helper = h.path("fake-wb.bat");
+        std::fs::write(&helper, "@echo off\r\necho game=[%MAKINGREST_GAME_ID%]\r\n").unwrap();
+        h.ctx.workbench = Some(makingrest_tools::workbench::context_for(
+            helper,
+            h.path("state"),
+            h.path("wb"),
+            None,
+            profile,
+        ));
+        // The run's own context is never the source of the id.
+        h.ctx.game_id = Some("stale".into());
+        let (replies, expected) = if has_game {
+            let other = h.memory.game_for_target(&OTHER.0.repeat(32)).unwrap();
+            (
+                json!([probe(), opens(OTHER), probe()]),
+                vec![demo, other.unwrap().id],
+            )
+        } else {
+            settings.game_id = None;
+            settings.workbench = None;
+            (json!([probe()]), vec![String::new()])
+        };
+        let mut replies = replies.as_array().unwrap().clone();
+        replies.push(call("finish", json!({"summary": "done"})));
+        let goal = GoalContract::new("draw a bar", 8, 600);
+        h.start(&mut script(Value::Array(replies)), goal, settings);
+        let seen: Vec<String> = h
+            .events(EventKind::ToolResult)
+            .into_iter()
+            .filter(|e| e["name"] == "workbench")
+            .map(|e| e["content"].as_str().unwrap().trim().to_string())
+            .collect();
+        let expected: Vec<String> = expected.iter().map(|id| format!("game=[{id}]")).collect();
+        assert_eq!(seen, expected);
+    }
+}
+
 #[test]
 fn switching_modules_mid_run_puts_the_active_one_first_and_keeps_the_others() {
     for compacted in [false, true] {

@@ -12,13 +12,16 @@ use crate::guard::{needed_text, state_failure};
 use crate::state::StateGuard;
 use crate::{
     DEFAULT_OUTPUT_CAP, DEFAULT_WORKBENCH_CAP, Tool, ToolContext, ToolResult, Toolbox,
-    object_schema, parse_cap, shell::run_program,
+    object_schema, parse_cap, shell::run_program_with_env,
 };
 use makingrest_models::ToolSpec;
 use makingrest_wbcore::{Mode, ToolProfile, now_ms};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Names the game a helper command is scoped to.
+const GAME_ID_ENV: &str = "MAKINGREST_GAME_ID";
 
 const PREVIEW_ENTRIES: usize = 10;
 const PREVIEW_CHARS: usize = 400;
@@ -483,9 +486,13 @@ impl Tool for WorkbenchTool {
         if let Some(run_id) = &ctx.run_id {
             envs.push((crate::shell::RUN_ID_ENV.into(), run_id.clone()));
         }
-        let env_refs: Vec<(&str, &str)> =
-            envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let output = match run_program(
+        let mut env_refs: Vec<(&str, Option<&str>)> = envs
+            .iter()
+            .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+            .collect();
+        // Without a game, one this process inherited must not reach the helper.
+        env_refs.push((GAME_ID_ENV, ctx.game_id.as_deref()));
+        let output = match run_program_with_env(
             &helper,
             &arg_refs,
             &env_refs,
@@ -1051,6 +1058,46 @@ mod tests {
             out.content
         );
         assert!(out.content.contains("bad thing"), "{}", out.content);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn each_call_carries_its_own_game_id_and_none_clears_an_inherited_one() {
+        const TEST: &str =
+            "workbench::tests::each_call_carries_its_own_game_id_and_none_clears_an_inherited_one";
+        // Runs again in a process that has the variable set, so there is one to inherit.
+        if std::env::var(GAME_ID_ENV).as_deref() != Ok("inherited") {
+            let again = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([TEST, "--exact", "--nocapture"])
+                .env(GAME_ID_ENV, "inherited")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&again.stdout);
+            assert!(again.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(Mode::External);
+        let tools = Toolbox::standard().with_workbench(&profile);
+        let mut ctx = ToolContext::new(dir.path());
+        ctx.workbench = Some(context_for(
+            fake_helper(dir.path(), "echo game=[%MAKINGREST_GAME_ID%]"),
+            dir.path().join("state"),
+            dir.path().join("wb"),
+            None,
+            profile,
+        ));
+        for (game_id, expected) in [
+            (Some("game-a"), "game=[game-a]"),
+            (Some("game-b"), "game=[game-b]"),
+            (None, "game=[]"),
+        ] {
+            ctx.game_id = game_id.map(str::to_string);
+            let out = tools.call(&ctx, "workbench", r#"{"command": "target probe"}"#);
+            assert!(out.ok, "{}", out.content);
+            assert_eq!(out.content.trim(), expected);
+        }
     }
 
     #[cfg(windows)]
