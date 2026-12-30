@@ -141,6 +141,11 @@ def manifest(text):
     return json.loads(snapshot["manifest"])
 
 
+def latest():
+    path = "/v1/snapshots/latest"
+    return manifest(answer("the latest snapshot can be read", 200, PUBLIC, "GET", path))
+
+
 def admin(what, wanted, action, body=None, error=None):
     return answer(what, wanted, ADMIN, "POST", f"/v1/admin/{action}", body or {}, error)
 
@@ -151,6 +156,7 @@ def write():
     first, second = envelope(binary, "camera/a", 1), envelope(binary, "camera/a", 2)
     retraction = envelope(binary, "camera/a", 3, "retracted")
     kept = envelope(binary, "camera/kept", 1)
+    number = "snapshot_sequence"
 
     # Authentication
     submit("no token is refused", 401, {}, "unauthorized")
@@ -186,18 +192,22 @@ def write():
     expect("the artifact is current", current(binary) == [first])
     two = store("a new revision is stored", ours, second)
     expect("only the new revision is current", current(binary) == [second])
-    before = manifest(admin("a snapshot is published", 201, "publish"))
-    expect("the snapshot has the new revision", two in before["artifacts"])
+    before = latest()
+    expect("the snapshot has the new revision at once", two in before["artifacts"])
+    expect("it lacks the superseded one", one not in before["artifacts"])
     three = store("a retraction is stored", ours, retraction)
+    retracted = latest()
+    expect("the snapshot has the retraction at once", three in retracted["retractions"])
+    expect("a submission makes one snapshot", retracted[number] == before[number] + 1)
     expect("the retracted artifact is not current", current(binary) == [])
-    for number, digest in enumerate((one, two, three), 1):
-        stored(f"revision {number} is in the history", digest)
+    for revision, digest in enumerate((one, two, three), 1):
+        stored(f"revision {revision} is in the history", digest)
     last = store("another artifact is stored", ours, kept)
 
     # Snapshots
+    submitted = latest()
     after = manifest(admin("another snapshot is published", 201, "publish"))
-    number = "snapshot_sequence"
-    expect("its number is the next", after[number] == before[number] + 1)
+    expect("its number is the next", after[number] == submitted[number] + 1)
     expect("it has the retraction", three in after["retractions"])
     expect("it lacks the retracted artifact", two not in after["artifacts"])
     target = {"target": before[number]}
@@ -205,8 +215,7 @@ def write():
     expect("the rollback has a new number", back[number] == after[number] + 1)
     expect("the rollback keeps the retraction", three in back["retractions"])
     expect("the rollback lacks the retracted artifact", two not in back["artifacts"])
-    text = answer("clients get the snapshot", 200, PUBLIC, "GET", "/v1/snapshots/latest")
-    expect("it is the last one", manifest(text) == back)
+    expect("clients get the rollback", latest() == back)
     admin("publishing is paused", 200, "pause")
     try:
         body = submission(ours, envelope(binary, "camera/paused", 1))
@@ -241,8 +250,7 @@ def check(state):
         stored(f"artifact {number} is still there", digest)
     kept = envelope(state["binary"], "camera/kept", 1)
     expect("the current artifact is still current", kept in current(state["binary"]))
-    text = answer("the snapshot is still there", 200, PUBLIC, "GET", "/v1/snapshots/latest")
-    expect("its number is the same", manifest(text)["snapshot_sequence"] == state["sequence"])
+    expect("its number is the same", latest()["snapshot_sequence"] == state["sequence"])
     # The conflict comes after the token was accepted, and nothing is stored.
     submit("the token still works", 409, submission(state["ours"], kept), "conflict")
     submit("the revocation still holds", 403, submission(state["revoked"], kept), "revoked")
