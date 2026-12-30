@@ -323,6 +323,7 @@ impl Server {
                         method: &method,
                         target: &target,
                         content_type: None,
+                        cookie: None,
                         content_length: Some(0),
                         body: &mut std::io::empty(),
                     };

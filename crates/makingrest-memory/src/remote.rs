@@ -2,8 +2,8 @@
 //!
 //! [`RemoteRestMemory::sync`] brings the cache in a [`BinaryDb`] up to the latest snapshot that
 //! the pinned key signed, or leaves it exactly as it was. The other calls enrol an installation
-//! and submit artifacts for it, or list the requests for diagnostics and answer one. Nothing
-//! runs by itself, and nothing is tried twice.
+//! and submit artifacts for it, list the requests for diagnostics and answer one, or say
+//! whether a run is active. Nothing runs by itself, and nothing is tried twice.
 //!
 //! What is sent is fixed here: no call takes a URL or a header, and only a bundle of
 //! diagnostics is free content. No error repeats text of a response, an artifact, a bundle or
@@ -31,13 +31,14 @@ const MAX_RESPONSE: usize = MAX_ARTIFACT_BYTES + 4096;
 const MAX_TOKEN: usize = 256;
 /// The code of the failure of a damaged cache, which storing a snapshot repairs.
 const CORRUPT_CACHE: &str = "SharedCacheCorrupt";
-/// The reasons that the diagnostics routes give. Another one is not repeated, because the
-/// server has just been sent a token and private data.
-const DIAGNOSTICS_CODES: [&str; 17] = [
+/// The reasons that the routes for diagnostics and presence give. Another one is not repeated,
+/// because the server has just been sent a token and private data.
+const PRIVATE_ROUTE_CODES: [&str; 20] = [
     "already_responded",
     "body_too_large",
     "expired",
     "hash_mismatch",
+    "installation_not_found",
     "internal",
     "invalid_request",
     "invalid_size",
@@ -48,6 +49,8 @@ const DIAGNOSTICS_CODES: [&str; 17] = [
     "replayed",
     "request_not_found",
     "revoked",
+    "run_ended",
+    "run_not_current",
     "timestamp_out_of_window",
     "unauthorized",
     "unavailable",
@@ -251,6 +254,23 @@ struct DiagnosticsAnswer<'a> {
 struct DiagnosticsAnswerResponse {
     request_id: String,
     responded_at: i64,
+}
+
+#[derive(Serialize)]
+struct Presence<'a> {
+    installation_id: String,
+    installation_token: &'a str,
+    nonce: String,
+    timestamp: i64,
+    run_hash: String,
+    active: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresenceResponse {
+    run_hash: String,
+    active: bool,
 }
 
 /// How an installation is stored in the binary DB.
@@ -460,7 +480,7 @@ impl RemoteRestMemory {
         };
         let (status, body) = self.post("/v1/diagnostics/list", &json(&list))?;
         if status != 200 {
-            return Err(refused_diagnostics(status, &body));
+            return Err(refused_private(status, &body));
         }
         let response: DiagnosticsListResponse = parse(&body)?;
         let requests = response.requests.into_iter();
@@ -497,11 +517,55 @@ impl RemoteRestMemory {
         };
         let (status, body) = self.post("/v1/diagnostics/respond", &json(&answer))?;
         if status != 201 {
-            return Err(refused_diagnostics(status, &body));
+            return Err(refused_private(status, &body));
         }
         let stored: DiagnosticsAnswerResponse = parse(&body)?;
         (stored.request_id == answer.request_id)
             .then_some(stored.responded_at)
+            .ok_or(RemoteError::MalformedResponse)
+    }
+
+    /// Says for the saved installation that the run is going on, or with `active` false that it
+    /// ended. See [`Self::set_presence_as`].
+    pub fn set_presence(
+        &self,
+        db: &BinaryDb,
+        run_hash: [u8; 32],
+        active: bool,
+    ) -> Result<(), RemoteError> {
+        self.set_presence_as(&self.saved_installation(db)?, run_hash, active)
+    }
+
+    /// [`Self::set_presence`] without the DB, for a worker that loaded the installation once
+    /// with [`Self::load_installation`]. It has to be an installation of this server, which
+    /// gets its token.
+    ///
+    /// A run is active for [`makingrest_restmemory::PRESENCE_TTL`] seconds after each call, so
+    /// it has to be repeated more often than that. A run that ended is refused with
+    /// `run_ended`, and the end of one that is not the current run with `run_not_current`. If
+    /// no valid response arrived the server may have done it all the same; both calls can be
+    /// repeated.
+    pub fn set_presence_as(
+        &self,
+        installation: &Enrolment,
+        run_hash: [u8; 32],
+        active: bool,
+    ) -> Result<(), RemoteError> {
+        let presence = Presence {
+            installation_id: installation.installation_id.to_string(),
+            installation_token: installation.token.expose(),
+            nonce: nonce()?,
+            timestamp: unix_now(),
+            run_hash: hex(&run_hash),
+            active,
+        };
+        let (status, body) = self.post("/v1/presence", &json(&presence))?;
+        if status != 200 {
+            return Err(refused_private(status, &body));
+        }
+        let set: PresenceResponse = parse(&body)?;
+        (set.run_hash == presence.run_hash && set.active == active)
+            .then_some(())
             .ok_or(RemoteError::MalformedResponse)
     }
 
@@ -567,8 +631,8 @@ fn refused(status: u16, body: &str) -> RemoteError {
     RemoteError::Refused { status, code }
 }
 
-fn refused_diagnostics(status: u16, body: &str) -> RemoteError {
-    let code = error_code(body).filter(|code| DIAGNOSTICS_CODES.contains(&code.as_str()));
+fn refused_private(status: u16, body: &str) -> RemoteError {
+    let code = error_code(body).filter(|code| PRIVATE_ROUTE_CODES.contains(&code.as_str()));
     RemoteError::Refused { status, code }
 }
 

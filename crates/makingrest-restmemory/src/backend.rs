@@ -8,7 +8,9 @@ use crate::diagnostics::{
 use crate::installation::{
     Admission, DAY, Denied, Installation, InstallationBackend, MINUTE, TokenHash, Usage,
 };
+use crate::presence::{PresenceBackend, PresenceRefusal, RunPresence, StoredPresence};
 use crate::snapshot::SignedSnapshot;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -180,6 +182,8 @@ struct State {
     publishing_paused: bool,
     installations: HashMap<Uuid, (Installation, Admissions)>,
     diagnostics: HashMap<Uuid, (StoredRequest, Option<DiagnosticsBundle>)>,
+    /// By installation.
+    presence: HashMap<Uuid, StoredPresence>,
 }
 
 /// When each nonce was admitted.
@@ -193,6 +197,15 @@ impl State {
     fn delete_old_diagnostics(&mut self, now: i64) {
         self.diagnostics
             .retain(|_, (stored, _)| stored.is_kept(now));
+    }
+
+    fn delete_old_presence(&mut self, now: i64) {
+        self.presence.retain(|_, stored| stored.is_kept(now));
+    }
+
+    fn is_enrolled(&self, installation_id: Uuid) -> bool {
+        let found = self.installations.get(&installation_id);
+        found.is_some_and(|(installation, _)| !installation.revoked)
     }
 }
 
@@ -374,8 +387,7 @@ impl DiagnosticsBackend for MemoryBackend {
     ) -> Result<Result<(), DiagnosticsRefusal>, BackendError> {
         let mut state = self.write();
         state.delete_old_diagnostics(request.created_at);
-        let installation = state.installations.get(&request.installation_id);
-        if installation.is_none_or(|(installation, _)| installation.revoked) {
+        if !state.is_enrolled(request.installation_id) {
             return Ok(Err(DiagnosticsRefusal::InstallationNotFound));
         }
         if state.diagnostics.contains_key(&request.request_id) {
@@ -444,5 +456,57 @@ impl DiagnosticsBackend for MemoryBackend {
             responded_at,
             bundle: bundle.clone(),
         }))
+    }
+}
+
+impl PresenceBackend for MemoryBackend {
+    fn heartbeat(
+        &self,
+        presence: &RunPresence,
+    ) -> Result<Result<(), PresenceRefusal>, BackendError> {
+        let now = presence.last_seen;
+        let mut state = self.write();
+        state.delete_old_presence(now);
+        if !state.is_enrolled(presence.installation_id) {
+            return Ok(Err(PresenceRefusal::InstallationNotFound));
+        }
+        let found = state.presence.get(&presence.installation_id);
+        let checked = StoredPresence::check_heartbeat(found, &presence.run_hash, now);
+        if checked.is_ok() {
+            let stored = StoredPresence {
+                presence: presence.clone(),
+                ended_at: None,
+            };
+            state.presence.insert(presence.installation_id, stored);
+        }
+        Ok(checked)
+    }
+
+    fn end_run(
+        &self,
+        installation_id: Uuid,
+        run_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<Result<(), PresenceRefusal>, BackendError> {
+        let mut state = self.write();
+        state.delete_old_presence(now);
+        let found = state.presence.get_mut(&installation_id);
+        let checked = StoredPresence::check_end(found.as_deref(), run_hash, now);
+        if let (Ok(()), Some(stored)) = (checked, found) {
+            stored.ended_at.get_or_insert(now);
+        }
+        Ok(checked)
+    }
+
+    fn active_runs(&self, now: i64) -> Result<Vec<RunPresence>, BackendError> {
+        let mut state = self.write();
+        state.delete_old_presence(now);
+        let stored = state.presence.values();
+        let mut active: Vec<_> = stored
+            .filter(|s| s.is_active(now) && state.is_enrolled(s.presence.installation_id))
+            .map(|stored| stored.presence.clone())
+            .collect();
+        active.sort_by_key(|run| (Reverse(run.last_seen), run.installation_id));
+        Ok(active)
     }
 }

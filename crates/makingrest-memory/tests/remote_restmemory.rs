@@ -146,6 +146,7 @@ impl Server {
                             method: &method,
                             target: &target,
                             content_type: content_type.map(|(_, value)| &**value),
+                            cookie: None,
                             content_length: Some(body.len()),
                             body: &mut body.as_bytes(),
                         },
@@ -1181,4 +1182,234 @@ fn answers_of_the_diagnostics_routes_are_checked_and_not_repeated() {
     assert_refused(&respond().unwrap_err(), (503, Some("unavailable")));
     // It is not tried again.
     assert_eq!(server.lines(), [format!("POST {RESPOND}")]);
+}
+
+const PRESENCE: &str = "/v1/presence";
+const RUN: [u8; 32] = [0xab; 32];
+
+fn runs(server: &Server) -> ActiveRuns<Arc<MemoryBackend>> {
+    ActiveRuns::new(Arc::clone(&server.backend))
+}
+
+fn active(server: &Server) -> Vec<(Uuid, [u8; 32])> {
+    let active = runs(server).active(now()).unwrap();
+    let runs = active.iter().map(|run| (run.installation_id, run.run_hash));
+    runs.collect()
+}
+
+/// The status and the reason that the route gives for this body.
+fn post_presence(server: &Server, body: &str) -> (u16, String) {
+    let request = ureq::post(&format!("{}{PRESENCE}", server.endpoint));
+    let request = request.set("Content-Type", "application/json");
+    match request.send_string(body) {
+        Err(ureq::Error::Status(status, response)) => {
+            let body: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+            (status, body["error"].as_str().unwrap().into())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_run_is_active_from_its_heartbeat_to_its_end() {
+    let server = Server::new();
+    let client = server.client();
+    let (db, installation) = enrolled(&server);
+    let id = installation.installation_id;
+    client.set_presence(&db, RUN, true).unwrap();
+    assert_eq!(active(&server), [(id, RUN)]);
+    // A worker needs no DB for the next ones.
+    client.set_presence_as(&installation, RUN, true).unwrap();
+    assert_eq!(active(&server), [(id, RUN)]);
+    client.set_presence_as(&installation, RUN, false).unwrap();
+    assert_eq!(active(&server), []);
+    client.set_presence(&db, RUN, false).unwrap();
+
+    let seen = server.seen();
+    assert_eq!(seen.len(), 4);
+    let token = installation.token.expose();
+    let mut nonces = HashSet::new();
+    for (seen, active) in seen.iter().zip([true, true, false, false]) {
+        assert_eq!(seen.line, format!("POST {PRESENCE}"));
+        assert_plain_headers(seen);
+        assert!(!format!("{:?}", seen.headers).contains(token));
+        let body: Value = serde_json::from_str(&seen.body).unwrap();
+        let expected = HashSet::from([
+            "installation_id",
+            "installation_token",
+            "nonce",
+            "timestamp",
+            "run_hash",
+            "active",
+        ]);
+        assert_eq!(fields(&body), expected);
+        assert_eq!(body["installation_id"], id.to_string());
+        assert_eq!(body["installation_token"], token);
+        assert_eq!(body["run_hash"], "ab".repeat(32));
+        assert_eq!(body["active"], active);
+        assert!(body["timestamp"].as_i64().unwrap().abs_diff(now()) < 60);
+        let nonce = body["nonce"].as_str().unwrap().to_string();
+        assert_eq!(nonce.len(), 32);
+        assert!(nonces.insert(nonce));
+    }
+}
+
+#[test]
+fn presence_without_a_saved_installation_sends_nothing() {
+    let server = Server::new();
+    let db = BinaryDb::open_in_memory().unwrap();
+    let error = server.client().set_presence(&db, RUN, true).unwrap_err();
+    assert!(matches!(error, RemoteError::NotEnrolled), "{error:?}");
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn presence_needs_the_right_token_and_does_not_enrol_again() {
+    let server = Server::new();
+    let client = server.client();
+    let (mut db, installation) = enrolled(&server);
+    let id = installation.installation_id;
+    let wrong = Enrolment {
+        installation_id: id,
+        token: InstallationToken::new("secret"),
+    };
+    client.save_installation(&mut db, &wrong).unwrap();
+    for error in [
+        client.set_presence(&db, RUN, true).unwrap_err(),
+        client.set_presence_as(&wrong, RUN, false).unwrap_err(),
+    ] {
+        assert_refused(&error, (401, Some("unauthorized")));
+        assert!(!format!("{error} {error:?}").contains("secret"));
+    }
+    assert_eq!(active(&server), []);
+
+    let registry = InstallationRegistry::new(Arc::clone(&server.backend), LIMITS, token_key());
+    assert!(registry.revoke(id).unwrap());
+    let error = client.set_presence_as(&installation, RUN, true);
+    assert_refused(&error.unwrap_err(), (403, Some("revoked")));
+    assert_eq!(server.lines(), vec![format!("POST {PRESENCE}"); 3]);
+}
+
+#[test]
+fn presence_cannot_be_replayed() {
+    let server = Server::new();
+    let client = server.client();
+    let (_, installation) = enrolled(&server);
+    let set = |run, active| client.set_presence_as(&installation, run, active);
+    set(RUN, true).unwrap();
+    let heartbeat = server.seen().remove(0).body;
+    // Another run is the current one now, and the old heartbeat would take its place.
+    let other = [1; 32];
+    set(other, true).unwrap();
+    let replayed = (409, "replayed".to_string());
+    assert_eq!(post_presence(&server, &heartbeat), replayed);
+    assert_eq!(active(&server), [(installation.installation_id, other)]);
+
+    // The time is checked too, for when the nonce is forgotten.
+    let mut old: Value = serde_json::from_str(&heartbeat).unwrap();
+    old["nonce"] = json!("0".repeat(32));
+    old["timestamp"] = json!(now() - 2 * TIMESTAMP_WINDOW);
+    let late = (400, "timestamp_out_of_window".to_string());
+    assert_eq!(post_presence(&server, &old.to_string()), late);
+    assert_eq!(active(&server), [(installation.installation_id, other)]);
+}
+
+#[test]
+fn an_ended_run_stays_ended_and_a_stale_one_can_end() {
+    let server = Server::new();
+    let client = server.client();
+    let (_, installation) = enrolled(&server);
+    let id = installation.installation_id;
+    let set = |run, active| client.set_presence_as(&installation, run, active);
+    let unknown = set(RUN, false).unwrap_err();
+    assert_refused(&unknown, (409, Some("run_not_current")));
+
+    set(RUN, true).unwrap();
+    set(RUN, false).unwrap();
+    server.seen();
+    let late = set(RUN, true).unwrap_err();
+    assert_refused(&late, (409, Some("run_ended")));
+    // It is not tried again.
+    assert_eq!(server.lines(), [format!("POST {PRESENCE}")]);
+    assert_eq!(active(&server), []);
+
+    let (stale, next) = ([1; 32], [2; 32]);
+    let long_ago = now() - PRESENCE_TTL - 1;
+    runs(&server).heartbeat(id, stale, long_ago).unwrap();
+    assert_eq!(active(&server), []);
+    set(stale, false).unwrap();
+    assert_refused(&set(stale, true).unwrap_err(), (409, Some("run_ended")));
+
+    // The end of a run that was replaced does not end the one in its place.
+    set(next, true).unwrap();
+    let replaced = set(stale, false).unwrap_err();
+    assert_refused(&replaced, (409, Some("run_not_current")));
+    assert_eq!(active(&server), [(id, next)]);
+}
+
+#[test]
+fn a_malformed_presence_changes_nothing() {
+    let server = Server::new();
+    let (_, installation) = enrolled(&server);
+    let good = json!({
+        "installation_id": installation.installation_id.to_string(),
+        "installation_token": installation.token.expose(),
+        "nonce": "0".repeat(32),
+        "timestamp": now(),
+        "run_hash": "ab".repeat(32),
+        "active": true,
+    });
+    let mut bodies = Vec::new();
+    for (field, value) in [
+        ("nonce", json!("0")),
+        ("timestamp", json!("now")),
+        ("run_hash", json!("AB".repeat(32))),
+        ("run_hash", json!("ab")),
+        ("active", json!("true")),
+        ("goal", json!("private")),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        bodies.push(bad);
+    }
+    for field in ["nonce", "timestamp", "run_hash", "active"] {
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        bodies.push(bad);
+    }
+    for mut body in bodies {
+        let answer = post_presence(&server, &body.to_string());
+        body["installation_token"] = json!("");
+        assert_eq!(answer, (400, "invalid_request".into()), "{body}");
+    }
+    assert_eq!(active(&server), []);
+}
+
+#[test]
+fn answers_of_the_presence_route_are_checked_and_not_repeated() {
+    let server = Server::new();
+    let client = server.client();
+    let (db, _) = enrolled(&server);
+    let hash = "ab".repeat(32);
+    for body in [
+        "private".to_string(),
+        json!({"run_hash": hash}).to_string(),
+        json!({"run_hash": hash, "active": false}).to_string(),
+        json!({"run_hash": "private", "active": true}).to_string(),
+        json!({"run_hash": hash, "active": true, "command": "private"}).to_string(),
+    ] {
+        server.fake(PRESENCE, 200, body);
+        let error = client.set_presence(&db, RUN, true).unwrap_err();
+        assert!(matches!(error, RemoteError::MalformedResponse), "{error:?}");
+        assert!(!format!("{error} {error:?}").contains("private"));
+    }
+    server.seen();
+    for (code, expected) in [("private", None), ("unavailable", Some("unavailable"))] {
+        let body = json!({"error": code, "message": "private"}).to_string();
+        server.fake(PRESENCE, 503, body);
+        let error = client.set_presence(&db, RUN, true).unwrap_err();
+        assert_refused(&error, (503, expected));
+        assert!(!format!("{error} {error:?}").contains("private"));
+        assert_eq!(server.lines(), [format!("POST {PRESENCE}")]);
+    }
 }

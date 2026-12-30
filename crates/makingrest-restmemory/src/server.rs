@@ -1,8 +1,9 @@
 //! The HTTP interface of RestMemory, with one listener for everyone and one for administrators.
 //!
 //! [`Service::handle`] has all routes and knows nothing of sockets. [`serve`] connects it to
-//! them. The administrative routes have no login: whoever reaches that listener may use them, so
-//! the deployment has to make it unreachable for everyone else.
+//! them. The administrative routes under `/v1/admin` have no login: whoever reaches that listener
+//! may use them, so the deployment has to make it unreachable for everyone else. Only the web
+//! pages for administrators, which [`Service::with_portal`] turns on, ask for a password.
 //!
 //! The listeners have no timeouts, so the public one has to be behind a proxy that reads whole
 //! requests before it passes them on, and that limits how often an address may enrol.
@@ -14,12 +15,14 @@ use crate::artifact::{ArtifactQuery, ContentHash, Purpose, SealedArtifact, unhex
 use crate::backend::ArtifactBackend;
 use crate::diagnostics::{
     DiagnosticsBackend, DiagnosticsError, DiagnosticsMailbox, DiagnosticsRefusal,
-    DiagnosticsRequest, MAX_DIAGNOSTICS_TTL,
+    DiagnosticsRequest, MAX_DIAGNOSTICS_BYTES, MAX_DIAGNOSTICS_TTL,
 };
 use crate::installation::{
     Denied, InstallationBackend, InstallationRegistry, InstallationToken, Limits,
     SubmissionRequest, TokenHashKey,
 };
+use crate::portal::Portal;
+use crate::presence::{ActiveRuns, PresenceBackend, PresenceError, PresenceRefusal, RunPresence};
 use crate::snapshot::{SignedSnapshot, SnapshotSigner};
 use crate::{Error, RestMemory};
 use makingrest_bindb::restmemory::{ArtifactEnvelope, ArtifactRole};
@@ -41,9 +44,10 @@ const WORKERS: usize = 16;
 /// publish, so more tries are only used up by other processes.
 const PUBLISH_ATTEMPTS: usize = 2 * WORKERS;
 
-/// The largest bundle of diagnostics that can be sent as hex in JSON. The mailbox takes larger
-/// ones, but twice this has to fit in a body with everything else.
-pub const MAX_BUNDLE_HEX_BYTES: usize = 32 * 1024;
+/// The largest body of an answer to a diagnostics request, whatever the limit of the other
+/// routes is. The hex of the largest bundle fits in it with everything else.
+pub const MAX_DIAGNOSTICS_BODY_BYTES: usize = 600 * 1024;
+const _: () = assert!(2 * MAX_DIAGNOSTICS_BYTES < MAX_DIAGNOSTICS_BODY_BYTES);
 
 /// Which routes a request can reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,24 +62,36 @@ pub struct Request<'a> {
     /// The path and the query, as they were sent.
     pub target: &'a str,
     pub content_type: Option<&'a str>,
+    /// Only the web pages for administrators look at it.
+    pub cookie: Option<&'a str>,
     /// The length of the body, if the client said it.
     pub content_length: Option<usize>,
     /// Only read when the route takes a body, and never much further than the limit.
     pub body: &'a mut dyn Read,
 }
 
-/// A JSON response.
+/// A response, which is JSON for all routes but the web pages for administrators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
+    pub content_type: &'static str,
+    /// Headers besides those that every response has.
+    pub headers: Vec<(&'static str, String)>,
     pub body: String,
 }
 
 impl Response {
     fn json(status: u16, body: &impl Serialize) -> Self {
+        let body = serde_json::to_string(body).expect("responses have only JSON types");
+        Self::json_text(status, body)
+    }
+
+    fn json_text(status: u16, body: String) -> Self {
         Self {
             status,
-            body: serde_json::to_string(body).expect("responses have only JSON types"),
+            content_type: "application/json",
+            headers: Vec::new(),
+            body,
         }
     }
 
@@ -200,6 +216,23 @@ impl From<DiagnosticsError> for Response {
     }
 }
 
+impl From<PresenceError> for Response {
+    fn from(error: PresenceError) -> Self {
+        let refusal = match error {
+            PresenceError::Refused(refusal) => refusal,
+            PresenceError::Backend(error) => return Self::internal(503, &error.reason()),
+        };
+        let (status, message) = match refusal {
+            PresenceRefusal::InstallationNotFound => {
+                (404, "there is no such installation, or it was revoked")
+            }
+            PresenceRefusal::RunEnded => (409, "the run has ended"),
+            PresenceRefusal::RunNotCurrent => (409, "this is not the current run"),
+        };
+        Self::error(status, refusal.as_str(), message)
+    }
+}
+
 /// What has to be known before anything else about a submission is said. Other fields are
 /// ignored here.
 #[derive(Deserialize)]
@@ -256,6 +289,19 @@ struct DiagnosticsAnswer {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NewPresence {
+    #[serde(rename = "installation_id")]
+    _installation_id: String,
+    #[serde(rename = "installation_token")]
+    _installation_token: String,
+    nonce: String,
+    timestamp: i64,
+    run_hash: String,
+    active: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Rollback {
     target: u64,
 }
@@ -288,16 +334,20 @@ fn nothing(body: &[u8]) -> Result<(), Response> {
 }
 
 /// Only the usual form with hyphens and lowercase letters.
-fn uuid(text: &str) -> Option<Uuid> {
+pub(crate) fn uuid(text: &str) -> Option<Uuid> {
     let id = Uuid::try_parse(text).ok()?;
     (id.to_string() == text).then_some(id)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
     digits
         .map(|digit| char::from(b"0123456789abcdef"[usize::from(digit)]))
         .collect()
+}
+
+fn run_hash(text: &str) -> Result<[u8; 32], Response> {
+    unhex(text).ok_or_else(|| Response::invalid("run_hash is not 64 lowercase hex characters"))
 }
 
 fn nonce(text: &str) -> Result<[u8; 16], Response> {
@@ -319,13 +369,20 @@ pub struct Service<B> {
     memory: RestMemory<Arc<B>>,
     installations: InstallationRegistry<Arc<B>>,
     diagnostics: DiagnosticsMailbox<Arc<B>>,
+    presence: ActiveRuns<Arc<B>>,
+    /// The web pages for administrators, if they are turned on.
+    portal: Option<Portal>,
     signer: SnapshotSigner,
     /// Held while a snapshot is made, because of two at the same time one fails.
     publishing: Mutex<()>,
+    /// For all routes but the one with [`MAX_DIAGNOSTICS_BODY_BYTES`].
     max_body_bytes: usize,
 }
 
-impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
+impl<B> Service<B>
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
+{
     pub fn new(
         backend: Arc<B>,
         limits: Limits,
@@ -336,11 +393,20 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
         Self {
             memory: RestMemory::new(Arc::clone(&backend)),
             diagnostics: DiagnosticsMailbox::new(Arc::clone(&backend)),
+            presence: ActiveRuns::new(Arc::clone(&backend)),
+            portal: None,
             installations: InstallationRegistry::new(backend, limits, token_key),
             signer,
             publishing: Mutex::new(()),
             max_body_bytes,
         }
+    }
+
+    /// Turns on the web pages for administrators at `/portal`, on their listener only. Whoever
+    /// knows the password can see the active runs there and ask them for diagnostics.
+    pub fn with_portal(mut self, password: &str) -> Self {
+        self.portal = Some(Portal::new(password));
+        self
     }
 
     /// Answers a request. `now` is the time of the server in Unix seconds.
@@ -391,18 +457,29 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
                 Ok(Response::json(201, &body))
             }
             ["v1", "artifacts"] if request.method == "POST" => {
-                let (body, installation_id, token) = self.authenticated(&mut request, query)?;
+                let limit = self.max_body_bytes;
+                let (body, installation_id, token) =
+                    self.authenticated(&mut request, query, limit)?;
                 self.submit(installation_id, token, &body, now)
             }
+            ["v1", "presence"] => {
+                let limit = self.max_body_bytes;
+                let (body, installation_id, token) =
+                    self.authenticated(&mut request, query, limit)?;
+                self.set_presence(installation_id, token, &body, now)
+            }
             ["v1", "diagnostics", "list"] => {
-                let (body, installation_id, _) = self.authenticated(&mut request, query)?;
+                let limit = self.max_body_bytes;
+                let (body, installation_id, _) = self.authenticated(&mut request, query, limit)?;
                 let _: OnlyCredentials = object(&body)?;
                 let pending = self.diagnostics.pending(installation_id, now)?;
                 let requests: Vec<_> = pending.iter().map(diagnostics_metadata).collect();
                 Ok(Response::json(200, &json!({ "requests": requests })))
             }
             ["v1", "diagnostics", "respond"] => {
-                let (body, installation_id, token) = self.authenticated(&mut request, query)?;
+                let limit = MAX_DIAGNOSTICS_BODY_BYTES;
+                let (body, installation_id, token) =
+                    self.authenticated(&mut request, query, limit)?;
                 self.respond(installation_id, token, &body, now)
             }
             ["v1", "artifacts"] => {
@@ -415,10 +492,7 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
                     .ok_or_else(|| Response::invalid("not a content hash"))?;
                 match self.memory.artifact(&hash)? {
                     // The bytes that the hash is of.
-                    Some(artifact) => Ok(Response {
-                        status: 200,
-                        body: artifact.canonical_json(),
-                    }),
+                    Some(artifact) => Ok(Response::json_text(200, artifact.canonical_json())),
                     None => Err(Response::not_found("there is no such artifact")),
                 }
             }
@@ -450,6 +524,10 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
         mut request: Request<'_>,
         now: i64,
     ) -> Result<Response, Response> {
+        if let (["portal", path @ ..], Some(portal)) = (path, &self.portal) {
+            let (presence, diagnostics) = (&self.presence, &self.diagnostics);
+            return Ok(portal.handle(presence, diagnostics, path, query, &mut request, now));
+        }
         let ["v1", "admin", path @ ..] = path else {
             return Err(Response::not_found("there is no such route"));
         };
@@ -475,6 +553,19 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
                     false => self.memory.resume_publishing()?,
                 }
                 Ok(Response::json(200, &json!({ "publishing_paused": pause })))
+            }
+            ["presence"] => {
+                self.expect_get(&request, query)?;
+                let active = self.presence.active(now)?;
+                let run = |run: &RunPresence| {
+                    json!({
+                        "installation_id": run.installation_id.to_string(),
+                        "run_hash": hex(&run.run_hash),
+                        "last_seen": run.last_seen,
+                    })
+                };
+                let runs: Vec<_> = active.iter().map(run).collect();
+                Ok(Response::json(200, &json!({ "runs": runs })))
             }
             ["diagnostics"] => {
                 let body = self.body(&mut request, query)?;
@@ -508,9 +599,10 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
         &self,
         request: &mut Request<'_>,
         query: Option<&str>,
+        limit: usize,
     ) -> Result<(Vec<u8>, Uuid, InstallationToken), Response> {
         self.expect_method(request, "POST")?;
-        let body = self.read(request)?;
+        let body = read(request, limit)?;
         let (installation_id, token) = self.authenticate(&body)?;
         self.expect_no_query(query)?;
         expect_json(request)?;
@@ -520,13 +612,7 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
     fn request_diagnostics(&self, new: NewDiagnostics, now: i64) -> Result<Response, Response> {
         let id = uuid(&new.installation_id);
         let id = id.ok_or_else(|| Response::invalid("not an installation id"))?;
-        let run_hash =
-            match new.run_hash {
-                Some(text) => Some(unhex(&text).ok_or_else(|| {
-                    Response::invalid("run_hash is not 64 lowercase hex characters")
-                })?),
-                None => None,
-            };
+        let run_hash = new.run_hash.as_deref().map(run_hash).transpose()?;
         let ttl = new.ttl_seconds.unwrap_or(MAX_DIAGNOSTICS_TTL);
         let request = self.diagnostics.create(id, run_hash, ttl, now)?;
         Ok(Response::json(201, &diagnostics_metadata(&request)))
@@ -552,7 +638,7 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
             uuid(&answer.request_id).ok_or_else(|| Response::invalid("not a request id"))?;
         let sha256 = unhex(&answer.bundle_sha256)
             .ok_or_else(|| Response::invalid("bundle_sha256 is not 64 lowercase hex characters"))?;
-        if answer.bundle_hex.is_empty() || answer.bundle_hex.len() > 2 * MAX_BUNDLE_HEX_BYTES {
+        if answer.bundle_hex.is_empty() || answer.bundle_hex.len() > 2 * MAX_DIAGNOSTICS_BYTES {
             return Err(DiagnosticsRefusal::InvalidSize.into());
         }
         let bundle = unhex_all(&answer.bundle_hex)
@@ -563,6 +649,31 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
             .respond(installation_id, request_id, bundle, sha256, now)?;
         let body = json!({ "request_id": request_id.to_string(), "responded_at": now });
         Ok(Response::json(201, &body))
+    }
+
+    /// Admitted like a submission, so that an old heartbeat cannot be sent again.
+    fn set_presence(
+        &self,
+        installation_id: Uuid,
+        token: InstallationToken,
+        body: &[u8],
+        now: i64,
+    ) -> Result<Response, Response> {
+        let new: NewPresence = object(body)?;
+        let admission = SubmissionRequest {
+            installation_id,
+            token,
+            nonce: nonce(&new.nonce)?,
+            timestamp: new.timestamp,
+        };
+        let run_hash = run_hash(&new.run_hash)?;
+        self.installations.admit(&admission, now)?;
+        match new.active {
+            true => self.presence.heartbeat(installation_id, run_hash, now)?,
+            false => self.presence.end(installation_id, run_hash, now)?,
+        }
+        let body = json!({ "run_hash": new.run_hash, "active": new.active });
+        Ok(Response::json(200, &body))
     }
 
     fn authenticate(&self, body: &[u8]) -> Result<(Uuid, InstallationToken), Response> {
@@ -688,30 +799,28 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Service<B> {
         self.expect_method(request, "POST")?;
         self.expect_no_query(query)?;
         expect_json(request)?;
-        self.read(request)
+        read(request, self.max_body_bytes)
     }
+}
 
-    fn read(&self, request: &mut Request<'_>) -> Result<Vec<u8>, Response> {
-        let too_large = || {
-            let message = format!("the body is over {} bytes", self.max_body_bytes);
-            Response::error(413, "body_too_large", &message)
-        };
-        if request
-            .content_length
-            .is_some_and(|length| length > self.max_body_bytes)
-        {
-            return Err(too_large());
-        }
-        let mut body = Vec::new();
-        let mut limited = request.body.take(self.max_body_bytes as u64 + 1);
-        if limited.read_to_end(&mut body).is_err() {
-            return Err(Response::invalid("the body could not be read"));
-        }
-        if body.len() > self.max_body_bytes {
-            return Err(too_large());
-        }
-        Ok(body)
+/// The body of a request, if it has at most `limit` bytes.
+pub(crate) fn read(request: &mut Request<'_>, limit: usize) -> Result<Vec<u8>, Response> {
+    let too_large = || {
+        let message = format!("the body is over {limit} bytes");
+        Response::error(413, "body_too_large", &message)
+    };
+    if request.content_length.is_some_and(|length| length > limit) {
+        return Err(too_large());
     }
+    let mut body = Vec::new();
+    let mut limited = request.body.take(limit as u64 + 1);
+    if limited.read_to_end(&mut body).is_err() {
+        return Err(Response::invalid("the body could not be read"));
+    }
+    if body.len() > limit {
+        return Err(too_large());
+    }
+    Ok(body)
 }
 
 /// Also for requests without a body: a web page that an administrator visits can send other
@@ -742,21 +851,23 @@ fn unix_now() -> i64 {
 
 fn answer<B>(service: &Service<B>, listener: Listener, mut request: tiny_http::Request)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let method = request.method().to_string();
     let target = request.url().to_string();
-    let headers = request.headers().iter();
-    let content_type = headers
-        .filter(|header| header.field.equiv("Content-Type"))
-        .map(|header| header.value.to_string())
-        .next();
+    let header = |name: &'static str| {
+        let mut headers = request.headers().iter();
+        let header = headers.find(|header| header.field.equiv(name));
+        header.map(|header| header.value.to_string())
+    };
+    let (content_type, cookie) = (header("Content-Type"), header("Cookie"));
     let content_length = request.body_length();
     let handled = catch_unwind(AssertUnwindSafe(|| {
         let request = Request {
             method: &method,
             target: &target,
             content_type: content_type.as_deref(),
+            cookie: cookie.as_deref(),
             content_length,
             body: &mut Body(&mut request),
         };
@@ -765,11 +876,14 @@ where
     let response = handled.unwrap_or_else(|_| Response::internal(500, "a handler panicked"));
     let mut http = tiny_http::Response::from_string(response.body);
     http = http.with_status_code(response.status);
-    for (name, value) in [
-        ("Content-Type", "application/json"),
+    let headers = [
+        ("Content-Type", response.content_type),
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
-    ] {
+    ];
+    let more = response.headers.iter();
+    let more = more.map(|(name, value)| (*name, value.as_str()));
+    for (name, value) in headers.into_iter().chain(more) {
         let header = tiny_http::Header::from_bytes(name, value);
         http.add_header(header.expect("these headers are valid"));
     }
@@ -785,7 +899,13 @@ pub fn serve<B>(
     admin: tiny_http::Server,
 ) -> io::Error
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + Send + Sync + 'static,
+    B: ArtifactBackend
+        + InstallationBackend
+        + DiagnosticsBackend
+        + PresenceBackend
+        + Send
+        + Sync
+        + 'static,
 {
     let service = Arc::new(service);
     let (failed, failure) = mpsc::channel();

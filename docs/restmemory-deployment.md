@@ -10,7 +10,8 @@ internet  --> public address:443 --> proxy --> server:8080 --> db
 Tailscale --> 100.x.y.z:8481 ----------------> server:8081
 ```
 
-- The proxy only passes on `/v1/` and `/healthz`. `/v1/admin` and all other paths return 404.
+- The proxy only passes on `/v1/` and `/healthz`. `/v1/admin`, `/portal` and all other paths return
+  404.
 - The admin listener has its own network, which the proxy is not in. Its port is published on the
   Tailscale address only.
 - PostgreSQL has no published port and is in a network without internet access.
@@ -30,11 +31,12 @@ If one of these changes, the deployment files have to change with it.
 | `RESTMEMORY_DATABASE_URL` | PostgreSQL URL, for `serve` and `migrate` |
 | `RESTMEMORY_TOKEN_HASH_KEY` | Key of the HMAC of installation tokens, 64 lowercase hexadecimal digits, for `serve` |
 | `RESTMEMORY_MASTER_SIGNING_KEY` | Ed25519 seed, 64 lowercase hexadecimal digits, for `serve` |
+| `RESTMEMORY_ADMIN_PASSWORD` | Optional password of the [portal](#portal), for `serve`. Without it, or if it is empty, every `/portal` path returns 404 |
 | `RESTMEMORY_PUBLIC_BIND`, `RESTMEMORY_ADMIN_BIND` | Address and port of each listener |
-| `RESTMEMORY_MAX_BODY_BYTES` | Largest request body, 81920. The proxy has the same limit |
+| `RESTMEMORY_MAX_BODY_BYTES` | Largest request body, 81920, on all routes but `POST /v1/diagnostics/respond`, which takes 614400. The proxy lets 600 KiB through on every route, and the server refuses the rest |
 | `GET /healthz` | 200 on both listeners, without a token |
 | `POST /v1/artifacts` | 401 without a valid `installation_id` and `installation_token` in the JSON body, whatever else it has |
-| Admin routes | On the admin listener only |
+| Admin routes and `/portal` | On the admin listener only |
 | Logs | No client addresses, tokens, requests or bodies |
 
 `migrate` gets only the database URL. The proxy passes on responses of any size, so signed
@@ -54,6 +56,8 @@ does not, the update stops and names the table.
 | `RESTMEMORY_TOKEN_HASH_KEY` | Hashes of installation tokens | All tokens stop working |
 | `RESTMEMORY_MASTER_SIGNING_KEY` | Signs snapshots | Clients reject new snapshots |
 
+`RESTMEMORY_ADMIN_PASSWORD` is optional and not generated; see [Portal](#portal).
+
 The second password exists because the server must not own its tables: an owner could switch off the
 triggers that keep the history append-only.
 
@@ -65,7 +69,8 @@ Anyone who can use Docker on the host can read the secrets from the containers.
 - A Linux host with Docker Engine 28 or newer, the Compose plugin, Git, curl, OpenSSL and certbot.
   `api-test.sh` also needs Python 3.
 - Tailscale, connected. Its ACLs decide who can use the admin API, because the admin listener has
-  no token of its own. Allow the admin port only for the administrators.
+  no token of its own. Allow the admin port only for the administrators. The password of the portal
+  protects only the portal, not the admin API on the same port.
 - A DNS record for the host name. Port 443 must be open, and port 80 for certbot.
 - The files committed, including `.env.example`. `.gitignore` ignores that one, so it needs
   `git add -f .env.example`.
@@ -119,6 +124,30 @@ Certbot runs the hook again after every renewal.
 The scripts stop at the first error and say what to do next. They never delete backups or replaced
 databases, so watch the disk space.
 
+### Portal
+
+Web pages that show which installations have a run right now, and ask one of them for its
+diagnostics. They can do nothing else. They are off until `.env` has a password, which is at least 16
+characters long:
+
+```bash
+printf 'RESTMEMORY_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" >>/opt/makingrest/.env
+bash /opt/makingrest/deploy/restmemory/compose.sh up -d server
+```
+
+Then open `http://<Tailscale address>:8481/portal` on a device in the tailnet. The address is `http`
+because Tailscale encrypts the connection; do not publish the port in any other way.
+
+- "Request diagnostics" asks the installation for a bundle, which it can send for 15 minutes. The page
+  of the request waits for it, and unpacks it in the browser. A bundle comes from the installation, so
+  do not trust what it says.
+- A session ends after 8 hours, when you log out, or when the server restarts. The list of requests of
+  a session ends with it; the bundles stay for 7 days.
+- After 10 wrong passwords within a minute nobody can log in until that minute is over. Sessions that
+  are open go on.
+- To replace the password, change it in `.env` and run the last command again. To turn the pages off,
+  delete the line and do the same.
+
 ### Backups
 
 They are in `/var/lib/restmemory/backups`. Copy them to another machine, and run
@@ -129,8 +158,8 @@ They are in `/var/lib/restmemory/backups`. Copy them to another machine, and run
 17 3 * * * root bash /opt/makingrest/deploy/restmemory/backup.sh >/dev/null
 ```
 
-They have no diagnostics, because those have to be deleted after 7 days. A restore therefore empties
-the diagnostics mailbox, also in the database that it replaces.
+They have no diagnostics, because those have to be deleted after 7 days, and no active runs. A restore
+therefore empties both, also in the database that it replaces.
 
 ### Restore
 

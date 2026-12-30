@@ -73,6 +73,8 @@ services:
       RESTMEMORY_DATABASE_URL: postgres://restmemory_app:${RESTMEMORY_APP_PASSWORD:?}@db:5432/restmemory
       RESTMEMORY_TOKEN_HASH_KEY: ${RESTMEMORY_TOKEN_HASH_KEY:?}
       RESTMEMORY_MASTER_SIGNING_KEY: ${RESTMEMORY_MASTER_SIGNING_KEY:?}
+      # Without it, or if it is empty, there are no web pages for administrators.
+      RESTMEMORY_ADMIN_PASSWORD: ${RESTMEMORY_ADMIN_PASSWORD:-}
       RESTMEMORY_PUBLIC_BIND: 0.0.0.0:8080
       # Only the address in the admin network, so that the proxy cannot connect to it.
       RESTMEMORY_ADMIN_BIND: ${RESTMEMORY_ADMIN_NET:?}.2:8081

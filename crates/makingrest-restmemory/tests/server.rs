@@ -18,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NOW: i64 = 1_800_000_000;
 const MAX_BODY: usize = 81_920;
+const MAX_RESPOND_BODY: usize = 614_400;
+const MAX_BUNDLE: usize = 262_144;
 const JSON: Option<&str> = Some("application/json");
 const MANY: Limits = Limits {
     per_minute: 1000,
@@ -34,7 +36,7 @@ fn service(limits: Limits) -> Service<MemoryBackend> {
 
 fn service_on<B>(backend: B, limits: Limits) -> Service<B>
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let backend = Arc::new(backend);
     let key = TokenHashKey::from_bytes(&[9; 32]);
@@ -50,7 +52,7 @@ impl Api {
     }
 }
 
-impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Api<B> {
+impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend> Api<B> {
     /// The latest snapshot as everyone gets it, with its signature checked.
     #[track_caller]
     fn latest(&self) -> SnapshotManifest {
@@ -83,6 +85,7 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Api<B> {
             method,
             target,
             content_type,
+            cookie: None,
             content_length: Some(body.len()),
             body: &mut body,
         };
@@ -386,7 +389,7 @@ fn a_rollback_lasts_until_the_next_submission() {
 /// Everybody submits at the same time, and finds the artifact in the latest snapshot at once.
 fn simultaneous_submissions_are_all_published<B>(backend: B)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + Send + Sync,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend + Send + Sync,
 {
     let api = Api(service_on(backend, MANY));
     let one = api.enrol();
@@ -490,6 +493,34 @@ impl ArtifactBackend for Unpublishing {
 
     fn set_publishing_paused(&self, paused: bool) -> Result<(), BackendError> {
         self.inner.set_publishing_paused(paused)
+    }
+}
+
+impl PresenceBackend for Unpublishing {
+    fn heartbeat(
+        &self,
+        presence: &RunPresence,
+    ) -> Result<Result<(), PresenceRefusal>, BackendError> {
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(BackendError("PRIVATE".into()));
+        }
+        self.inner.heartbeat(presence)
+    }
+
+    fn end_run(
+        &self,
+        id: Uuid,
+        run_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<Result<(), PresenceRefusal>, BackendError> {
+        self.inner.end_run(id, run_hash, now)
+    }
+
+    fn active_runs(&self, now: i64) -> Result<Vec<RunPresence>, BackendError> {
+        if self.fails.load(Ordering::Relaxed) {
+            return Err(BackendError("PRIVATE".into()));
+        }
+        self.inner.active_runs(now)
     }
 }
 
@@ -876,19 +907,31 @@ fn bodies_are_bounded_with_and_without_a_length() {
             method: "POST",
             target,
             content_type: JSON,
+            cookie: None,
             content_length,
             body: &mut Endless(allowed),
         };
         parsed(&api.0.handle(listener, request, NOW))
     };
-    let routes = ["/v1/installations", "/v1/artifacts", LIST, RESPOND];
+    let routes = [
+        "/v1/installations",
+        "/v1/artifacts",
+        LIST,
+        RESPOND,
+        PRESENCE,
+    ];
     let routes = routes.map(|route| (Listener::Public, route));
     let admin = ADMIN_ROUTES.map(|route| (Listener::Admin, route));
     for (listener, target) in routes.into_iter().chain(admin) {
+        // Only the route that takes bundles has a larger limit.
+        let limit = match target {
+            RESPOND => MAX_RESPOND_BODY,
+            _ => MAX_BODY,
+        };
         // Nothing is read when the length already says it.
-        let result = send(listener, target, Some(MAX_BODY + 1), 0);
+        let result = send(listener, target, Some(limit + 1), 0);
         assert_error(result, 413, "body_too_large");
-        let result = send(listener, target, None, MAX_BODY + 1);
+        let result = send(listener, target, None, limit + 1);
         assert_error(result, 413, "body_too_large");
     }
     let one = api.enrol();
@@ -902,17 +945,17 @@ fn bodies_are_bounded_with_and_without_a_length() {
     assert_eq!(api.post("/v1/artifacts", &body).0, 201);
 }
 
-/// The routes of the diagnostics mailbox, in memory and in PostgreSQL.
-macro_rules! diagnostics_on_both {
+/// The routes of diagnostics and presence, in memory and in PostgreSQL.
+macro_rules! routes_on_both {
     ($($scenario:ident,)+) => {
-        mod diagnostics_in_memory {
+        mod in_memory {
             use super::*;
             $(#[test]
             fn $scenario() {
                 super::$scenario(&Api::new());
             })+
         }
-        mod diagnostics_in_postgres {
+        mod in_postgres {
             use super::*;
             $(#[test]
             fn $scenario() {
@@ -924,13 +967,15 @@ macro_rules! diagnostics_on_both {
     };
 }
 
-diagnostics_on_both! {
+routes_on_both! {
     diagnostics_go_from_a_request_to_an_administrator,
     diagnostics_need_the_credentials_of_the_installation,
     diagnostics_are_answered_once,
     diagnostics_expire,
     diagnostics_are_checked_for_size_and_hash,
     diagnostics_requests_have_exactly_the_expected_fields,
+    presence_goes_from_a_run_to_an_administrator,
+    presence_is_admitted_like_a_submission,
 }
 
 const DIAGNOSTICS: &str = "/v1/admin/diagnostics";
@@ -964,7 +1009,7 @@ fn answer(enrolment: &Value, request: &Value, bundle: &[u8]) -> Value {
     answer_at(enrolment, request, bundle, NOW)
 }
 
-impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Api<B> {
+impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend> Api<B> {
     #[track_caller]
     fn request(&self, enrolment: &Value) -> Value {
         let body = json!({ "installation_id": enrolment["installation_id"] });
@@ -1009,7 +1054,7 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend> Api<B> {
 
 fn diagnostics_go_from_a_request_to_an_administrator<B>(api: &Api<B>)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let one = api.enrol();
     let run_hash = "0f".repeat(32);
@@ -1041,7 +1086,7 @@ where
     assert_error(api.fetch(&first), 404, "response_not_found");
 
     // The largest bundle, with every byte.
-    let bundle: Vec<u8> = (0..=255).cycle().take(32 * 1024).collect();
+    let bundle: Vec<u8> = (0..=255).cycle().take(MAX_BUNDLE).collect();
     let result = api.respond(&answer(&one, &first, &bundle));
     let expected = json!({ "request_id": first["request_id"], "responded_at": NOW });
     assert_eq!(result, (201, expected));
@@ -1056,7 +1101,7 @@ where
 
 fn diagnostics_need_the_credentials_of_the_installation<B>(api: &Api<B>)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let (one, two) = (api.enrol(), api.enrol());
     let request = api.request(&one);
@@ -1116,7 +1161,7 @@ where
 
 fn diagnostics_are_answered_once<B>(api: &Api<B>)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let one = api.enrol();
     let (first, second) = (api.request(&one), api.request(&one));
@@ -1145,7 +1190,7 @@ where
 
 fn diagnostics_expire<B>(api: &Api<B>)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let one = api.enrol();
     let new = json!({ "installation_id": one["installation_id"] });
@@ -1171,11 +1216,11 @@ where
 
 fn diagnostics_are_checked_for_size_and_hash<B>(api: &Api<B>)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let one = api.enrol();
     let request = api.request(&one);
-    for size in [0, 32 * 1024 + 1] {
+    for size in [0, MAX_BUNDLE + 1] {
         let result = api.respond(&answer(&one, &request, &vec![7; size]));
         assert_error(result, 422, "invalid_size");
     }
@@ -1206,7 +1251,7 @@ where
 
 fn diagnostics_requests_have_exactly_the_expected_fields<B>(api: &Api<B>)
 where
-    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend,
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
 {
     let one = api.enrol();
     let new = json!({ "installation_id": one["installation_id"] });
@@ -1316,9 +1361,21 @@ fn diagnostics_smoke(public: SocketAddr, admin: SocketAddr) -> Vec<String> {
     assert_error(list(&wrong), 401, "unauthorized");
 
     // The largest bundle fits in a body.
-    let bundle = b"C:\\PRIVATE\\".repeat(32 * 1024 / 11);
-    let bundle = [bundle, vec![0; 32 * 1024 % 11]].concat();
+    let bundle = b"C:\\PRIVATE\\".repeat(MAX_BUNDLE / 11);
+    let bundle = [bundle, vec![0; MAX_BUNDLE % 11]].concat();
     let respond = |answer: &Value| http(public, "POST", RESPOND, &answer.to_string());
+    let larger = [&bundle[..], b"x"].concat();
+    let larger = answer_at(&one, &request, &larger, unix_now());
+    assert_error(respond(&larger), 422, "invalid_size");
+    let padded = " ".repeat(MAX_RESPOND_BODY + 1);
+    let result = http(public, "POST", RESPOND, &padded);
+    assert_error(result, 413, "body_too_large");
+    // No other route takes a body of that size.
+    let full = answer_at(&one, &request, &bundle, unix_now()).to_string();
+    for target in ["/v1/artifacts", LIST, PRESENCE, "/v1/installations"] {
+        let result = http(public, "POST", target, &full);
+        assert_error(result, 413, "body_too_large");
+    }
     let foreign = answer_at(&two, &request, &bundle, unix_now());
     assert_error(respond(&foreign), 404, "request_not_found");
     let mismatch = answer_at(&one, &request, &bundle, unix_now());
@@ -1348,6 +1405,133 @@ fn diagnostics_smoke(public: SocketAddr, admin: SocketAddr) -> Vec<String> {
         hex(b"PRIVATE"),
         "PRIVATE".into(),
     ]
+}
+
+const PRESENCE: &str = "/v1/presence";
+const ACTIVE: &str = "/v1/admin/presence";
+
+/// A change of presence with a nonce that no other has.
+fn presence_at(enrolment: &Value, run_hash: &str, active: bool, now: i64) -> Value {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    json!({
+        "installation_id": enrolment["installation_id"],
+        "installation_token": enrolment["installation_token"],
+        "nonce": format!("e{:031x}", NEXT.fetch_add(1, Ordering::Relaxed)),
+        "timestamp": now,
+        "run_hash": run_hash,
+        "active": active,
+    })
+}
+
+impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend> Api<B> {
+    fn set_presence(&self, presence: &Value) -> (u16, Value) {
+        let now = presence["timestamp"].as_i64().unwrap_or(NOW);
+        let body = presence.to_string();
+        let public = Listener::Public;
+        parsed(&self.send_at(public, "POST", PRESENCE, JSON, body.as_bytes(), now))
+    }
+
+    fn active_at(&self, now: i64) -> (u16, Value) {
+        parsed(&self.send_at(Listener::Admin, "GET", ACTIVE, None, b"", now))
+    }
+}
+
+fn presence_goes_from_a_run_to_an_administrator<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
+{
+    let (one, run, next) = (api.enrol(), "0f".repeat(32), "1e".repeat(32));
+    let set = |run: &str, active, now| api.set_presence(&presence_at(&one, run, active, now));
+    let runs = |run: &str, seen: i64| {
+        let id = &one["installation_id"];
+        let run = json!({ "installation_id": id, "run_hash": run, "last_seen": seen });
+        (200, json!({ "runs": [run] }))
+    };
+    let none = (200, json!({ "runs": [] }));
+    let changed = |run: &str, active: bool| (200, json!({ "run_hash": run, "active": active }));
+    assert_eq!(api.active_at(NOW), none);
+    assert_error(set(&run, false, NOW), 409, "run_not_current");
+    assert_eq!(set(&run, true, NOW), changed(&run, true));
+    assert_eq!(api.active_at(NOW + 89), runs(&run, NOW));
+    assert_eq!(api.active_at(NOW + 90), none);
+    assert_eq!(set(&next, true, NOW + 100), changed(&next, true));
+    assert_error(set(&run, false, NOW + 101), 409, "run_not_current");
+    assert_eq!(api.active_at(NOW + 101), runs(&next, NOW + 100));
+    for _ in 0..2 {
+        assert_eq!(set(&next, false, NOW + 102), changed(&next, false));
+    }
+    assert_eq!(api.active_at(NOW + 102), none);
+    assert_error(set(&next, true, NOW + 103), 409, "run_ended");
+}
+
+fn presence_is_admitted_like_a_submission<B>(api: &Api<B>)
+where
+    B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBackend,
+{
+    let (one, run) = (api.enrol(), "0f".repeat(32));
+    let valid = || presence_at(&one, &run, true, NOW);
+    let wrong = with(valid(), "installation_token", json!("PRIVATE"));
+    assert_error(api.set_presence(&wrong), 401, "unauthorized");
+    for (field, value) in [
+        ("nonce", json!("PRIVATE")),
+        ("timestamp", json!("PRIVATE")),
+        ("run_hash", json!("PRIVATE")),
+        ("run_hash", json!("AB".repeat(32))),
+        ("active", json!(1)),
+        ("PRIVATE", json!(1)),
+    ] {
+        let result = api.set_presence(&with(valid(), field, value));
+        assert!(!result.1.to_string().contains("PRIVATE"), "{}", result.1);
+        assert_error(result, 400, "invalid_request");
+    }
+    let old = presence_at(&one, &run, true, NOW - 301).to_string();
+    assert_error(api.post(PRESENCE, &old), 400, "timestamp_out_of_window");
+    assert_eq!(api.active_at(NOW), (200, json!({ "runs": [] })));
+
+    let sent = valid();
+    assert_eq!(api.set_presence(&sent).0, 200);
+    assert_error(api.set_presence(&sent), 409, "replayed");
+    let id = one["installation_id"].as_str().unwrap();
+    let revoke = format!("/v1/admin/installations/{id}/revoke");
+    assert_eq!(api.admin(&revoke, "").0, 200);
+    assert_error(api.set_presence(&valid()), 403, "revoked");
+    assert_eq!(api.active_at(NOW), (200, json!({ "runs": [] })));
+}
+
+#[test]
+fn presence_routes_are_only_on_their_listener() {
+    let api = Api::new();
+    let body = presence_at(&api.enrol(), &"0f".repeat(32), true, NOW).to_string();
+    for method in ["GET", "POST", "PUT", "DELETE", "OPTIONS"] {
+        for (listener, target) in [(Listener::Public, ACTIVE), (Listener::Admin, PRESENCE)] {
+            let response = api.send(listener, method, target, JSON, body.as_bytes());
+            assert_error(parsed(&response), 404, "not_found");
+        }
+    }
+    for (listener, method, target) in [
+        (Listener::Public, "GET", PRESENCE),
+        (Listener::Admin, "POST", ACTIVE),
+    ] {
+        let response = api.send(listener, method, target, JSON, b"");
+        assert_error(parsed(&response), 405, "method_not_allowed");
+    }
+    let response = api.send(Listener::Public, "POST", PRESENCE, None, body.as_bytes());
+    assert_error(parsed(&response), 415, "unsupported_media_type");
+    assert_eq!(api.active_at(NOW), (200, json!({ "runs": [] })));
+}
+
+#[test]
+fn presence_without_its_storage_is_unavailable() {
+    let backend = Unpublishing {
+        fails: true.into(),
+        ..Unpublishing::default()
+    };
+    let api = Api(service_on(backend, MANY));
+    let presence = presence_at(&api.enrol(), &"0f".repeat(32), true, NOW);
+    for result in [api.set_presence(&presence), api.active_at(NOW)] {
+        assert!(!result.1.to_string().contains("PRIVATE"));
+        assert_error(result, 503, "unavailable");
+    }
 }
 
 /// Sends the text of a request and returns the status and the whole response.
@@ -1471,6 +1655,7 @@ fn program(command: &str, variables: &[(&str, &str)]) -> Command {
         "DATABASE_URL",
         "TOKEN_HASH_KEY",
         "MASTER_SIGNING_KEY",
+        "ADMIN_PASSWORD",
         "PUBLIC_BIND",
         "ADMIN_BIND",
         "MAX_BODY_BYTES",

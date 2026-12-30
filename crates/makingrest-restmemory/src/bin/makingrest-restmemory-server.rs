@@ -19,13 +19,17 @@ const USAGE: &str = "usage: makingrest-restmemory-server serve | migrate | healt
 RESTMEMORY_DATABASE_URL        postgres:// URL (serve, migrate)
 RESTMEMORY_TOKEN_HASH_KEY      secret key of token hashes, 64 lowercase hex characters (serve)
 RESTMEMORY_MASTER_SIGNING_KEY  secret Ed25519 seed, 64 lowercase hex characters (serve)
+RESTMEMORY_ADMIN_PASSWORD      turns on the web pages at /portal on the listener for
+                               administrators, which ask for it (serve, optional)
 RESTMEMORY_PUBLIC_BIND         address and port for everyone (default 127.0.0.1:8480)
 RESTMEMORY_ADMIN_BIND          address and port for administrators (default 127.0.0.1:8481)
-RESTMEMORY_MAX_BODY_BYTES      largest request body (default 81920)";
+RESTMEMORY_MAX_BODY_BYTES      largest request body (default 81920), except for answers to
+                               diagnostics requests, which may always have 614400 bytes";
 
 const DATABASE_URL: &str = "RESTMEMORY_DATABASE_URL";
 const SIGNING_KEY: &str = "RESTMEMORY_MASTER_SIGNING_KEY";
 const TOKEN_KEY: &str = "RESTMEMORY_TOKEN_HASH_KEY";
+const ADMIN_PASSWORD: &str = "RESTMEMORY_ADMIN_PASSWORD";
 const PUBLIC_BIND: &str = "RESTMEMORY_PUBLIC_BIND";
 const ADMIN_BIND: &str = "RESTMEMORY_ADMIN_BIND";
 const MAX_BODY_BYTES: &str = "RESTMEMORY_MAX_BODY_BYTES";
@@ -33,7 +37,8 @@ const MAX_BODY_BYTES: &str = "RESTMEMORY_MAX_BODY_BYTES";
 /// What one installation may submit.
 const LIMITS: Limits = Limits {
     per_minute: 30,
-    per_day: 1000,
+    // Presence heartbeats share replay protection with submissions; leave room for long runs.
+    per_day: 10000,
 };
 
 fn main() -> ExitCode {
@@ -141,6 +146,7 @@ fn run_server() -> Result<(), String> {
         return Err(format!("{PUBLIC_BIND} and {ADMIN_BIND} are the same"));
     }
     let max_body_bytes = max_body_bytes()?;
+    let password = variable(ADMIN_PASSWORD)?;
 
     // All requests share the connection, so none may hold it for long.
     let options = config.get_options().unwrap_or_default();
@@ -148,7 +154,10 @@ fn run_server() -> Result<(), String> {
     config.tcp_user_timeout(Duration::from_secs(10));
     let backend = PostgresBackend::connect(config).map_err(storage)?;
     let key = signer.public_key().0;
-    let service = Service::new(Arc::new(backend), LIMITS, token_key, signer, max_body_bytes);
+    let mut service = Service::new(Arc::new(backend), LIMITS, token_key, signer, max_body_bytes);
+    if let Some(password) = password {
+        service = service.with_portal(&password);
+    }
 
     let (public, admin) = (listen(PUBLIC_BIND, public)?, listen(ADMIN_BIND, admin)?);
     println!("public listener: {}", public.server_addr());

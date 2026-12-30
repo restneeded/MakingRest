@@ -34,7 +34,7 @@ main() {
     expect 401 "an unknown token is refused" -X POST -H "$json" --data "$unknown" "$base$PROTECTED"
     head -c 90000 /dev/zero |
         expect 413 "a body over 80 KiB is refused" -X POST -H "$json" --data-binary @- "$base$PROTECTED"
-    for path in / /admin /v1/admin /v1/admin/pause /v1/x/%2e%2e/admin/pause /metrics; do
+    for path in / /admin /v1/admin /v1/admin/pause /v1/x/%2e%2e/admin/pause /portal /metrics; do
         expect 404 "no public route $path" --path-as-is "$base$path"
     done
 

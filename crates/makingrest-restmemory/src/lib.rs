@@ -9,13 +9,15 @@
 //! [`InstallationRegistry::submit_json`], which first checks who sends them and how often.
 //!
 //! Apart from all that, [`DiagnosticsMailbox`] lets an administrator ask an installation for
-//! diagnostics.
+//! diagnostics, and [`ActiveRuns`] says which installations have a run right now.
 
 mod artifact;
 mod backend;
 mod diagnostics;
 mod installation;
+mod portal;
 mod postgres;
+mod presence;
 pub mod server;
 mod snapshot;
 
@@ -33,6 +35,10 @@ pub use diagnostics::{
 pub use installation::{
     Admission, Denied, Enrolment, InstallationBackend, InstallationRegistry, InstallationToken,
     Limits, SubmissionRequest, TIMESTAMP_WINDOW, TokenHash, TokenHashKey,
+};
+pub use presence::{
+    ActiveRuns, PRESENCE_RETENTION, PRESENCE_TTL, PresenceBackend, PresenceError, PresenceRefusal,
+    RunPresence,
 };
 pub use snapshot::{
     MAX_MANIFEST_BYTES, PublicKey, SignedSnapshot, SnapshotClient, SnapshotError, SnapshotManifest,

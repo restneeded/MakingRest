@@ -8,6 +8,10 @@
 //! are admitted one after the other and those of others do not wait.
 //!
 //! An answer to a diagnostics request locks the row of that request.
+//!
+//! A heartbeat locks its installation and then the presence of that, and an end only the
+//! latter. What is too old is deleted after that and without waiting, so that a transaction
+//! that has locked the presence of others never waits for anything.
 
 use crate::artifact::{ArtifactQuery, ArtifactSlot, ContentHash, SealedArtifact};
 use crate::backend::{Append, AppendSnapshot, ArtifactBackend, BackendError, SnapshotSource};
@@ -17,6 +21,10 @@ use crate::diagnostics::{
 };
 use crate::installation::{
     Admission, DAY, Denied, Installation, InstallationBackend, MINUTE, TokenHash, Usage,
+};
+use crate::presence::{
+    PresenceBackend, PresenceRefusal, RunPresence, StoredPresence, presence_deleted_until,
+    stale_until,
 };
 use crate::snapshot::SignedSnapshot;
 use makingrest_bindb::restmemory::ArtifactEnvelope;
@@ -30,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_artifact_ledger.sql"),
     include_str!("../migrations/0002_installations.sql"),
     include_str!("../migrations/0003_diagnostics.sql"),
+    include_str!("../migrations/0004_presence.sql"),
 ];
 
 /// Lets one process at a time migrate. The number only has to be the same everywhere.
@@ -120,6 +129,23 @@ const DIAGNOSTICS_RESPONSE: &str = "SELECT request_id, installation_id, run_hash
 const RESPOND: &str = "UPDATE restmemory_diagnostics \
      SET responded_at = $2, bundle = $3, bundle_sha256 = $4 WHERE request_id = $1";
 
+/// Leaves out rows that are locked, because another call is deleting or renewing them.
+const DELETE_OLD_PRESENCE: &str = "DELETE FROM restmemory_presence WHERE installation_id IN \
+     (SELECT installation_id FROM restmemory_presence \
+     WHERE coalesce(ended_at, last_seen) <= $1 FOR UPDATE SKIP LOCKED)";
+const PRESENCE_FOR_UPDATE: &str = "SELECT installation_id, run_hash, last_seen, ended_at \
+     FROM restmemory_presence WHERE installation_id = $1 FOR UPDATE";
+const UPSERT_PRESENCE: &str = "INSERT INTO restmemory_presence \
+     (installation_id, run_hash, last_seen) VALUES ($1, $2, $3) \
+     ON CONFLICT (installation_id) DO UPDATE \
+     SET run_hash = excluded.run_hash, last_seen = excluded.last_seen, ended_at = NULL";
+const END_RUN: &str = "UPDATE restmemory_presence SET ended_at = coalesce(ended_at, $2) \
+     WHERE installation_id = $1";
+const ACTIVE_RUNS: &str = "SELECT installation_id, run_hash, last_seen, ended_at \
+     FROM restmemory_presence JOIN restmemory_installations USING (installation_id) \
+     WHERE ended_at IS NULL AND last_seen > $1 AND NOT revoked \
+     ORDER BY last_seen DESC, installation_id";
+
 impl From<postgres::Error> for BackendError {
     fn from(error: postgres::Error) -> Self {
         Self(Box::new(error))
@@ -204,6 +230,21 @@ impl PostgresBackend {
         tx.commit()?;
         Ok(result)
     }
+
+    /// Like [`Self::diagnostics`], but the deletion comes last. It locks rows of other
+    /// installations, and `operation` can wait, so the other order could deadlock.
+    fn presence<T>(
+        &self,
+        now: i64,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let mut client = self.client()?;
+        let mut tx = begin_write(&mut client)?;
+        let result = operation(&mut tx)?;
+        tx.execute(DELETE_OLD_PRESENCE, &[&presence_deleted_until(now)])?;
+        tx.commit()?;
+        Ok(result)
+    }
 }
 
 /// This only reads, so a role without the right to change the tables can do it.
@@ -274,6 +315,19 @@ fn stored_request(row: &Row) -> Result<StoredRequest, BackendError> {
             expires_at: row.try_get("expires_at")?,
         },
         responded_at: row.try_get("responded_at")?,
+    })
+}
+
+fn stored_presence(row: &Row) -> Result<StoredPresence, BackendError> {
+    let run_hash: &[u8] = row.try_get("run_hash")?;
+    let run_hash = run_hash.try_into();
+    Ok(StoredPresence {
+        presence: RunPresence {
+            installation_id: row.try_get("installation_id")?,
+            run_hash: run_hash.map_err(|_| corrupt("stored run hash has a wrong size"))?,
+            last_seen: row.try_get("last_seen")?,
+        },
+        ended_at: row.try_get("ended_at")?,
     })
 }
 
@@ -581,6 +635,55 @@ impl DiagnosticsBackend for PostgresBackend {
                 responded_at,
                 bundle: bundle.ok_or(corrupt("stored bundle does not match its hash"))?,
             }))
+        })
+    }
+}
+
+impl PresenceBackend for PostgresBackend {
+    fn heartbeat(
+        &self,
+        presence: &RunPresence,
+    ) -> Result<Result<(), PresenceRefusal>, BackendError> {
+        let (id, now) = (presence.installation_id, presence.last_seen);
+        self.presence(now, |tx| {
+            // The lock makes this wait for a revocation that is under way, and heartbeats of
+            // one installation for each other, also when nothing is stored for it yet.
+            let found = installation(tx, INSTALLATION_FOR_UPDATE, id)?;
+            if found.is_none_or(|installation| installation.revoked) {
+                return Ok(Err(PresenceRefusal::InstallationNotFound));
+            }
+            let row = tx.query_opt(PRESENCE_FOR_UPDATE, &[&id])?;
+            let stored = row.as_ref().map(stored_presence).transpose()?;
+            let checked = StoredPresence::check_heartbeat(stored.as_ref(), &presence.run_hash, now);
+            if checked.is_ok() {
+                tx.execute(UPSERT_PRESENCE, &[&id, &presence.run_hash.as_slice(), &now])?;
+            }
+            Ok(checked)
+        })
+    }
+
+    fn end_run(
+        &self,
+        installation_id: Uuid,
+        run_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<Result<(), PresenceRefusal>, BackendError> {
+        self.presence(now, |tx| {
+            let row = tx.query_opt(PRESENCE_FOR_UPDATE, &[&installation_id])?;
+            let stored = row.as_ref().map(stored_presence).transpose()?;
+            let checked = StoredPresence::check_end(stored.as_ref(), run_hash, now);
+            if checked.is_ok() {
+                tx.execute(END_RUN, &[&installation_id, &now])?;
+            }
+            Ok(checked)
+        })
+    }
+
+    fn active_runs(&self, now: i64) -> Result<Vec<RunPresence>, BackendError> {
+        self.presence(now, |tx| {
+            let rows = tx.query(ACTIVE_RUNS, &[&stale_until(now)])?;
+            let presence = |row| Ok(stored_presence(row)?.presence);
+            rows.iter().map(presence).collect()
         })
     }
 }

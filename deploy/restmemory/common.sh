@@ -4,6 +4,8 @@ set -Eeuo pipefail
 umask 077
 export LC_ALL=C
 unset COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_FILE COMPOSE_ENV_FILES
+# Only the settings file can turn on the portal.
+unset RESTMEMORY_ADMIN_PASSWORD
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 ROOT=$(cd -- "$HERE/../.." && pwd -P)
@@ -83,7 +85,9 @@ load_settings() {
         [[ $line =~ ^([A-Z][A-Z0-9_]*)=([A-Za-z0-9_./:-]+)$ ]] ||
             die "$ENV_FILE line $number is not NAME=value, is empty, or has a character that is not allowed"
         name=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
-        is_setting "$name" || die "$ENV_FILE line $number: $name is not a known setting"
+        # The password of the portal is the only setting that may be missing.
+        is_setting "$name" || [[ $name == RESTMEMORY_ADMIN_PASSWORD ]] ||
+            die "$ENV_FILE line $number: $name is not a known setting"
         [[ -z ${seen[$name]:-} ]] || die "$ENV_FILE line $number: $name is there twice"
         seen[$name]=1
         export "$name=$value"
@@ -104,6 +108,12 @@ check_settings() {
         [[ -z ${used[${!name}]:-} ]] || die "$name is the same as ${used[${!name}]}"
         used[${!name}]=$name
     done
+    if [[ -n ${RESTMEMORY_ADMIN_PASSWORD:-} ]]; then
+        ((${#RESTMEMORY_ADMIN_PASSWORD} >= 16)) ||
+            die "RESTMEMORY_ADMIN_PASSWORD has fewer than 16 characters"
+        name=${used[$RESTMEMORY_ADMIN_PASSWORD]:-}
+        [[ -z $name ]] || die "RESTMEMORY_ADMIN_PASSWORD is the same as $name"
+    fi
     [[ $RESTMEMORY_DOMAIN =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$ ]] ||
         die "RESTMEMORY_DOMAIN is not a lowercase host name"
     [[ $RESTMEMORY_DOMAIN != *example.com ]] || die "RESTMEMORY_DOMAIN is still the example"
@@ -265,7 +275,7 @@ make_backup() {
     mkdir -- "$partial"
     # Diagnostics have to be deleted after some days, and backups are kept.
     dc exec -T db pg_dump -U "$OWNER" -d "$DATABASE" --format=custom --no-owner --no-privileges \
-        --exclude-table-data=public.restmemory_diagnostics >"$partial/database.dump" || die "pg_dump failed; $partial is incomplete"
+        --exclude-table-data=public.restmemory_diagnostics --exclude-table-data=public.restmemory_presence >"$partial/database.dump" || die "pg_dump failed; $partial is incomplete"
     dc exec -T db pg_restore --list <"$partial/database.dump" >/dev/null ||
         die "the dump cannot be read; $partial is not usable"
     hash=$(sha256sum <"$partial/database.dump")
@@ -325,6 +335,8 @@ SQL
     sql "$old" <<'SQL'
 SELECT 'TRUNCATE public.restmemory_diagnostics'
     WHERE to_regclass('public.restmemory_diagnostics') IS NOT NULL \gexec
+SELECT 'TRUNCATE public.restmemory_presence'
+    WHERE to_regclass('public.restmemory_presence') IS NOT NULL \gexec
 SQL
     say "the replaced database is kept as $old"
 }

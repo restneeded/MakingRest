@@ -57,27 +57,25 @@ Stored are the ids, the run hash, the times of creation, expiry and answer, the 
 | `POST /v1/diagnostics/list` | public | `installation_id`, `installation_token` | 200 with `requests`, a list of the open requests, oldest first |
 | `POST /v1/diagnostics/respond` | public | `installation_id`, `installation_token`, `nonce`, `timestamp`, `request_id`, `bundle_hex`, `bundle_sha256` | 201 with `request_id` and `responded_at` |
 
-Over JSON a bundle has at most 32768 bytes, so that its hex fits in a body. Listing only checks the token; it uses no nonce and does not count. An answer is admitted like a submission and counts for the same limits. One that is admitted but then refused, or that the storage could not take, has used up its nonce but not the request, so it can be sent again with a new nonce. If the answer of the server was lost, `already_responded` for a new nonce says that the bundle was stored.
+The body of an answer has at most 600 KiB, so that the hex of the largest bundle fits in it; every other route keeps the limit for artifacts, 80 KiB. Listing only checks the token; it uses no nonce and does not count. An answer is admitted like a submission and counts for the same limits. One that is admitted but then refused, or that the storage could not take, has used up its nonce but not the request, so it can be sent again with a new nonce. If the answer of the server was lost, `already_responded` for a new nonce says that the bundle was stored.
 
 The statuses are 400 for `invalid_ttl`, 404 for the three that are not found, 409 for `already_responded`, 410 for `expired`, and 422 for `invalid_size` and `hash_mismatch`.
 
 ### What a run answers
 
-When a run ends, it answers at most one open request, the oldest whose `run_hash` is absent or is the SHA-256 of its run id. It does this once and does not try again. A run that is an executor of another run does not answer. Only an installation that was saved before answers; none is made for this. `enabled = false` in `[restmemory]` turns it off. `share = false` does not: that is only about artifacts.
+While a root run is active, its diagnostics worker checks for requests every 5 seconds and answers the oldest whose `run_hash` is absent or is the SHA-256 of its run id. At the end it answers one new matching request with the final outcome. It does not retry a failed answer. Executor runs are represented by their planner. A root run enrols its installation when necessary so it can publish presence and answer; `enabled = false` in `[restmemory]` turns this off, while `share = false` only disables artifacts.
 
-The bundle is one JSON object of at most 1024 bytes, with these fields in this order and no others:
+The bundle is deterministic gzip of JSON Lines, at most 262144 compressed bytes. Its first line is a summary with `schema: 2`, `run_hash`, `outcome` (`running` or the final outcome), `steps`, and the three failure counters. The goal is retained first. Subsequent lines contain only user and model messages, tool names and arguments, tool results, verification output, model/stuck errors, and the finish detail, with numeric sequence/step fields where available. Executor events are unwrapped into the same allowed records, but their steps and failure counts are not added to the root run. A `truncated` line states how many older events were omitted; the goal and newest events are preferred.
 
-| Field | Type | Meaning |
-|---|---|---|
-| schema | integer | 1. |
-| run_hash | string | SHA-256 of the run id, 64 lowercase hex characters. |
-| outcome | string enum | verified, finished, needs_review, step_budget, wall_clock, model_stopped, provider_declined, model_failed, stuck, context_exhausted, stopped. |
-| steps | integer | Steps of the run. |
-| failures.safeguard | integer | Replies in which the model turned the work down in its own words. |
-| failures.provider_declined | integer | Replies that the provider itself ended as refused. |
-| failures.model | integer | Failed model requests, also those tried again, and replies that were cut off. |
+Only these explicitly allowed event fields are recorded. Timestamps, settings, model names, tokens, hardware, images, screenshots, memory-tool contents, and all other event fields are excluded. Before compression, a deterministic scrubber masks Windows and Unix paths (retaining only a useful filename suffix), the current and discovered user/login/host names, URLs, emails, IP and MAC addresses, long tokens, common secret forms, secret environment values, and text typed into desktop windows. Redaction is best effort rather than a guarantee for an unmarked novel identifier.
 
-It has no goal, message, path, command, tool, time, model name, hardware, network address, token, or error text. The counts leave out executors.
+## Active runs
+
+An installation has at most one current run: the one it was last heard from with, so of several runs at once the last heartbeat counts. The run is active until it ends or 90 seconds have passed since that heartbeat, and only an administrator can list the active runs. A run that ended does not come back with a late heartbeat, as long as no other run took its place. Ending a run can be repeated, and never ends another run that took its place. Runs of a revoked installation are not listed.
+
+Stored are the `installation_id`, the 32-byte `run_hash`, the time of the last heartbeat and that of the end, and nothing else. The first operation 24 hours after the end, or after the last heartbeat of a run that did not end, deletes them, whichever installation it is for. Presence is excluded from backups and restored databases. The reasons for a refusal are `installation_not_found` (also when it is revoked), `run_ended` for a late heartbeat, and `run_not_current` for the end of any other run.
+
+`POST /v1/presence` on the public listener takes installation credentials, a fresh nonce and timestamp, `run_hash`, and `active`; true is a heartbeat and false ends the run. It is admitted like a submission. `GET /v1/admin/presence` returns only currently active runs. Root clients heartbeat every 30 seconds and end presence when the run stops. The Tailscale-only `/portal` listener also provides the authenticated active-run list and diagnostics-request button; it has no arbitrary command action. It is only there if the server has a password for it, uses the same diagnostics mailbox and stores nothing more; see [restmemory-deployment.md](restmemory-deployment.md#portal).
 
 ## Layout offsets and addresses
 

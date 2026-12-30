@@ -1,0 +1,8 @@
+:root { color-scheme: light dark; }
+body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 75rem; padding: 0 1rem; }
+header { align-items: center; display: flex; justify-content: space-between; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border-bottom: 1px solid #8886; padding: .5rem; text-align: left; }
+code, pre { font-family: ui-monospace, monospace; font-size: .85rem; overflow-wrap: anywhere; }
+pre { border: 1px solid #8886; padding: 1rem; white-space: pre-wrap; }
+button, input { font: inherit; padding: .3rem .8rem; }
