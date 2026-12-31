@@ -9,6 +9,7 @@ use crate::RestMemory;
 use crate::artifact::SealedArtifact;
 use crate::artifact::unhex;
 use crate::backend::{ArtifactBackend, BackendError};
+use makingrest_bindb::restmemory::{ArtifactEnvelope, Readiness};
 use ring::hmac;
 use ring::rand::{SystemRandom, generate};
 use std::fmt;
@@ -324,6 +325,10 @@ impl<B: InstallationBackend> InstallationRegistry<B> {
 
     /// [`RestMemory::submit_json`] for an installation. Nothing of `memory` is used, and `text`
     /// is not looked at, unless the request is admitted.
+    ///
+    /// An installation can only submit unverified artifacts. Any other readiness is
+    /// [`Error::UnsupportedReadiness`], before the histories are read: to validate, to make
+    /// stale and to retract is up to trusted callers of [`RestMemory::submit`].
     pub fn submit_json<A: ArtifactBackend>(
         &self,
         memory: &RestMemory<A>,
@@ -333,6 +338,11 @@ impl<B: InstallationBackend> InstallationRegistry<B> {
         text: &str,
     ) -> Result<SealedArtifact, Error> {
         self.admit(request, now)?;
-        memory.submit_json(expected_revision, text)
+        memory.check_not_paused()?;
+        let artifact = ArtifactEnvelope::from_json(text)?;
+        if artifact.readiness != Readiness::ImplementedButLiveUnverified {
+            return Err(Error::UnsupportedReadiness(artifact.readiness));
+        }
+        memory.submit(expected_revision, artifact)
     }
 }

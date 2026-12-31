@@ -62,6 +62,9 @@ fn keyed(key: &str, revision: u64, readiness: &str) -> ArtifactEnvelope {
     ArtifactEnvelope::from_json(&artifact.to_string()).unwrap()
 }
 
+/// The only readiness that the public route takes.
+const UNVERIFIED: &str = "implemented_but_live_unverified";
+
 fn revision(number: u64, readiness: &str) -> ArtifactEnvelope {
     keyed("camera/view_matrix", number, readiness)
 }
@@ -590,7 +593,7 @@ fn enrolment_and_submission_send_only_what_the_contract_has() {
 
     let mut nonces = HashSet::new();
     for number in 1..=3 {
-        let artifact = revision(number, "validated");
+        let artifact = revision(number, UNVERIFIED);
         let stored = client.submit(&installation, number - 1, &artifact).unwrap();
         let content_hash = hash(&artifact);
         let expected = Submitted {
@@ -639,7 +642,7 @@ fn a_conflict_gives_the_current_revision_and_is_not_tried_again() {
     let server = Server::new();
     let client = server.client();
     let installation = client.enrol().unwrap();
-    let current = revision(1, "validated");
+    let current = revision(1, UNVERIFIED);
     server.store(&current);
     server.seen();
     match client.submit(&installation, 0, &current).unwrap_err() {
@@ -647,7 +650,7 @@ fn a_conflict_gives_the_current_revision_and_is_not_tried_again() {
         error => panic!("{error:?}"),
     }
     assert_eq!(server.lines(), ["POST /v1/artifacts"]);
-    let third = revision(3, "validated");
+    let third = revision(3, UNVERIFIED);
     let error = client.submit(&installation, 2, &third).unwrap_err();
     assert!(matches!(error, RemoteError::Conflict { head: Some(_) }));
 }
@@ -762,9 +765,7 @@ fn a_saved_installation_submits_after_a_restart_without_enrolling() {
     let client = server.client();
     let loaded = client.load_installation(&db).unwrap().unwrap();
     assert_eq!(loaded.installation_id, enrolled.installation_id);
-    client
-        .submit(&loaded, 0, &revision(1, "validated"))
-        .unwrap();
+    client.submit(&loaded, 0, &revision(1, UNVERIFIED)).unwrap();
     server.publish();
     client.sync(&mut db).unwrap();
     let lines = server.lines();
@@ -796,7 +797,7 @@ fn a_revoked_installation_can_be_replaced() {
     let registry = InstallationRegistry::new(Arc::clone(&server.backend), LIMITS, token_key());
     assert!(registry.revoke(first.installation_id).unwrap());
 
-    let artifact = revision(1, "validated");
+    let artifact = revision(1, UNVERIFIED);
     let error = client.submit(&first, 0, &artifact).unwrap_err();
     assert!(!format!("{error} {error:?}").contains(first.token.expose()));
     match error {

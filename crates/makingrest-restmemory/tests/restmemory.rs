@@ -313,7 +313,8 @@ fn an_older_validated_revision_never_comes_back() {
 fn unverified_artifacts_are_only_implementation_evidence() {
     let memory = memory();
     submit(&memory, camera(1, "validated")).unwrap();
-    submit(&memory, camera(2, UNVERIFIED)).unwrap();
+    submit(&memory, camera(2, "stale")).unwrap();
+    submit(&memory, camera(3, UNVERIFIED)).unwrap();
     assert!(found(&memory, Purpose::LiveSupport).is_empty());
     let found = memory.query(&query(None), Purpose::Implementation, 0);
     let [artifact] = &found.unwrap()[..] else {
@@ -324,17 +325,80 @@ fn unverified_artifacts_are_only_implementation_evidence() {
         Readiness::ImplementedButLiveUnverified
     );
     let window = json!({"valid_until": 20});
-    submit(&memory, with(camera(3, UNVERIFIED), window)).unwrap();
+    submit(&memory, with(camera(4, UNVERIFIED), window)).unwrap();
     let expired = memory.query(&query(None), Purpose::Implementation, 20);
     assert!(expired.unwrap().is_empty());
 }
 
 #[test]
+fn an_unverified_revision_never_replaces_a_validated_one() {
+    let memory = memory();
+    let slot = slot(&camera(1, "validated"));
+    // The value and evidence that revision `of` has, in another revision.
+    let same = |of: u64, revision: u64, readiness: &str| {
+        let old = camera(of, readiness);
+        let kept = json!({
+            "artifact_value": old["artifact_value"],
+            "evidence_digest": old["evidence_digest"],
+        });
+        with(camera(revision, readiness), kept)
+    };
+    let new_evidence = json!({"evidence_digest": "f".repeat(64)});
+    let refuses = |head: u64| {
+        let history = memory.history(&slot).unwrap();
+        let source = memory.publish(&signer(), 1).unwrap();
+        for unverified in [
+            camera(head + 1, UNVERIFIED),
+            same(head, head + 1, UNVERIFIED),
+            with(same(head, head + 1, UNVERIFIED), new_evidence.clone()),
+        ] {
+            let result = submit(&memory, unverified);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::UnsupportedReadiness(
+                        Readiness::ImplementedButLiveUnverified
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(memory.history(&slot).unwrap(), history);
+        let live = [("camera".to_string(), head)];
+        assert_eq!(found(&memory, Purpose::LiveSupport), live);
+        let after = memory.publish(&signer(), 1).unwrap();
+        assert_eq!(manifest(&after).artifacts, manifest(&source).artifacts);
+    };
+
+    // It may be validated later, and from then on it stays.
+    submit(&memory, camera(1, UNVERIFIED)).unwrap();
+    submit(&memory, camera(2, "validated")).unwrap();
+    refuses(2);
+    // A validated revision with new evidence still replaces it, and stays as well.
+    submit(&memory, camera(3, "validated")).unwrap();
+    refuses(3);
+
+    // Only a trusted change of the readiness makes room for unverified artifacts.
+    submit(&memory, camera(4, "stale")).unwrap();
+    assert!(found(&memory, Purpose::LiveSupport).is_empty());
+    submit(&memory, camera(5, UNVERIFIED)).unwrap();
+    submit(&memory, camera(6, "validated")).unwrap();
+    submit(&memory, camera(7, "retracted")).unwrap();
+    submit(&memory, camera(8, UNVERIFIED)).unwrap();
+    assert!(found(&memory, Purpose::LiveSupport).is_empty());
+    assert_eq!(revisions(&memory, &slot), [1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
 fn validated_needs_evidence_of_its_own() {
     let evidence = |revision: u64| json!({"evidence_digest": format!("{revision:064x}")});
-    for between in [UNVERIFIED, "stale", "retracted"] {
+    for (first, between) in [
+        (UNVERIFIED, UNVERIFIED),
+        ("validated", "stale"),
+        ("validated", "retracted"),
+    ] {
         let memory = memory();
-        submit(&memory, camera(1, "validated")).unwrap();
+        submit(&memory, camera(1, first)).unwrap();
         submit(&memory, camera(2, between)).unwrap();
         // Neither the evidence of the head nor that of an older revision will do.
         for old in [1, 2] {
@@ -447,7 +511,7 @@ fn content_hashes_are_deterministic_and_cover_every_field() {
 #[test]
 fn a_snapshot_has_current_artifacts_and_retractions() {
     let memory = memory();
-    submit(&memory, camera(1, "validated")).unwrap();
+    submit(&memory, camera(1, UNVERIFIED)).unwrap();
     let camera_2 = submit(&memory, camera(2, UNVERIFIED)).unwrap();
     submit(&memory, player(1, "validated")).unwrap();
     let player_2 = submit(&memory, player(2, "retracted")).unwrap();

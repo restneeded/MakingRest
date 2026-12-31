@@ -255,6 +255,16 @@ struct Submission<'a> {
     artifact: &'a RawValue,
 }
 
+/// A submission of an administrator.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedSubmission<'a> {
+    expected_revision: u64,
+    /// Unparsed, as in [`Submission`].
+    #[serde(borrow)]
+    artifact: &'a RawValue,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewDiagnostics {
@@ -531,6 +541,10 @@ where
             return Err(Response::not_found("there is no such route"));
         };
         match path {
+            ["artifacts"] => {
+                let body = self.body(&mut request, query)?;
+                self.submit_trusted(&body, now)
+            }
             ["publish"] => {
                 nothing(&self.body(&mut request, query)?)?;
                 let _turn = self.publishing_turn();
@@ -706,6 +720,20 @@ where
             submission.expected_revision,
             submission.artifact.get(),
         )?;
+        self.published(&stored, now)
+    }
+
+    /// Stores an artifact of any readiness for an administrator, who needs no installation.
+    fn submit_trusted(&self, body: &[u8], now: i64) -> Result<Response, Response> {
+        let submission: TrustedSubmission = object(body)?;
+        let stored = self
+            .memory
+            .submit_json(submission.expected_revision, submission.artifact.get())?;
+        self.published(&stored, now)
+    }
+
+    /// The answer to a submission that was stored, after a snapshot that has it.
+    fn published(&self, stored: &SealedArtifact, now: i64) -> Result<Response, Response> {
         let (hash, revision) = (stored.hash(), stored.envelope().revision);
         if let Err(error) = self.publish_stored(now) {
             return Err(Response::unpublished(&hash, revision, &error));

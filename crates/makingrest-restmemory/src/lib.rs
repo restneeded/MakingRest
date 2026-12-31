@@ -6,7 +6,8 @@
 //! PostgreSQL with [`PostgresBackend`]. The HTTP server is in [`server`].
 //!
 //! [`RestMemory`] trusts its caller. Submissions from outside go through
-//! [`InstallationRegistry::submit_json`], which first checks who sends them and how often.
+//! [`InstallationRegistry::submit_json`], which first checks who sends them and how often, and
+//! takes only unverified artifacts.
 //!
 //! Apart from all that, [`DiagnosticsMailbox`] lets an administrator ask an installation for
 //! diagnostics, and [`ActiveRuns`] says which installations have a run right now.
@@ -67,8 +68,11 @@ pub enum Error {
         expected_revision: u64,
         head: Option<Box<SealedArtifact>>,
     },
-    /// The artifact claims to be validated with evidence the slot already had, and that
-    /// evidence does not currently stand for this value.
+    /// The artifact may not have this readiness, for one of these reasons:
+    /// - It claims to be validated with evidence the slot already had, and that evidence does
+    ///   not currently stand for this value.
+    /// - It is unverified and would replace a validated head.
+    /// - An installation submitted it, and it is not unverified.
     UnsupportedReadiness(Readiness),
     InvalidQuery,
     /// What the storage returned is not a history of the slot.
@@ -105,7 +109,7 @@ impl fmt::Display for Error {
                 )
             }
             Self::UnsupportedReadiness(readiness) => {
-                write!(f, "readiness {readiness} needs new evidence")
+                write!(f, "readiness {readiness} is not supported here")
             }
             Self::InvalidQuery => f.write_str("binary_sha256 is not a lowercase SHA-256"),
             Self::CorruptHistory(error) => write!(f, "stored history is not valid: {error}"),
@@ -338,15 +342,26 @@ use artifact::eligible;
 /// A validated revision needs evidence that is new to its slot. Only the value that is
 /// validated now can keep its evidence, for example to change its validity window. This also
 /// keeps a retracted value from coming back with the evidence it had before.
+///
+/// An unverified revision never follows a validated one, whatever its value is, because it
+/// would take the live support away. Only a validated, stale or retracted revision may do that.
 fn check_readiness(history: &[SealedArtifact], new: &ArtifactEnvelope) -> Result<(), Error> {
     let same_evidence = |a: &SealedArtifact| a.envelope().evidence_digest == new.evidence_digest;
-    let still_stands = history.last().is_some_and(|head| {
-        same_evidence(head)
-            && head.envelope().readiness == Readiness::Validated
-            && head.envelope().artifact_value == new.artifact_value
-    });
-    if new.readiness == Readiness::Validated && !still_stands && history.iter().any(same_evidence) {
-        return Err(Error::UnsupportedReadiness(new.readiness));
+    let validated_head = history
+        .last()
+        .filter(|head| head.envelope().readiness == Readiness::Validated);
+    let supported = match new.readiness {
+        Readiness::ImplementedButLiveUnverified => validated_head.is_none(),
+        Readiness::Validated => {
+            let still_stands = validated_head.is_some_and(|head| {
+                same_evidence(head) && head.envelope().artifact_value == new.artifact_value
+            });
+            still_stands || !history.iter().any(same_evidence)
+        }
+        Readiness::Stale | Readiness::Retracted => true,
+    };
+    match supported {
+        true => Ok(()),
+        false => Err(Error::UnsupportedReadiness(new.readiness)),
     }
-    Ok(())
 }

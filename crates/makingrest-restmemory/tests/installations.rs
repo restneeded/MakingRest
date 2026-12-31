@@ -49,6 +49,7 @@ on_both! {
     the_limits_look_back_from_now,
     a_denied_submission_reaches_no_artifacts,
     an_admitted_submission_counts_even_if_it_is_rejected,
+    only_unverified_artifacts_reach_the_ledger,
     simultaneous_requests_cannot_share_a_nonce_or_exceed_a_limit,
     nothing_is_admitted_after_a_simultaneous_revocation_returns,
     nothing_that_can_be_logged_has_the_token,
@@ -115,7 +116,7 @@ fn artifact(revision: u64) -> String {
         "evidence_digest": format!("{revision:064x}"),
         "revision": revision,
         "supersedes": (revision > 1).then(|| revision - 1),
-        "readiness": "validated",
+        "readiness": "implemented_but_live_unverified",
         "valid_from": null,
         "valid_until": null,
     })
@@ -428,6 +429,31 @@ fn an_admitted_submission_counts_even_if_it_is_rejected<B: Backend>(open: impl F
     submit(1, &artifact(2)).unwrap();
     let last = submit(2, &artifact(3));
     assert_eq!(outcome(last.map(drop)), Err(Denied::RateLimited));
+}
+
+fn only_unverified_artifacts_reach_the_ledger<B: Backend>(open: impl Fn() -> B) {
+    let registry = registry(open());
+    let memory = RestMemory::new(open());
+    let one = registry.enrol().unwrap();
+    let submit = |text: &str| registry.submit_json(&memory, &request(&one), NOW, 1, text);
+    let with = |readiness: &str| artifact(2).replace("implemented_but_live_unverified", readiness);
+    memory.submit_json(0, &artifact(1)).unwrap();
+    let before = open().snapshot_source().unwrap();
+    for readiness in ["validated", "stale", "retracted"] {
+        let result = submit(&with(readiness));
+        assert!(
+            matches!(&result, Err(Error::UnsupportedReadiness(r)) if r.as_str() == readiness),
+            "{result:?}"
+        );
+        assert_eq!(open().snapshot_source().unwrap(), before);
+    }
+    // A pause is reported first.
+    memory.pause_publishing().unwrap();
+    let paused = submit(&with("validated"));
+    assert!(matches!(paused, Err(Error::PublishingPaused)));
+    memory.resume_publishing().unwrap();
+    // The same artifact is stored for a trusted caller.
+    memory.submit_json(1, &with("validated")).unwrap();
 }
 
 fn simultaneous_requests_cannot_share_a_nonce_or_exceed_a_limit<B: Backend>(

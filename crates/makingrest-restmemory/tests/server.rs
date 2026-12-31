@@ -21,6 +21,8 @@ const MAX_BODY: usize = 81_920;
 const MAX_RESPOND_BODY: usize = 614_400;
 const MAX_BUNDLE: usize = 262_144;
 const JSON: Option<&str> = Some("application/json");
+/// The only readiness that an installation can submit.
+const UNVERIFIED: &str = "implemented_but_live_unverified";
 const MANY: Limits = Limits {
     per_minute: 1000,
     per_day: 1000,
@@ -114,6 +116,11 @@ impl<B: ArtifactBackend + InstallationBackend + DiagnosticsBackend + PresenceBac
         self.post("/v1/artifacts", &submission.to_string())
     }
 
+    /// Submits as the administrator.
+    fn submit_trusted(&self, artifact: &Value) -> (u16, Value) {
+        self.admin(TRUSTED, &trusted_submission(artifact).to_string())
+    }
+
     fn found(&self, purpose: &str) -> Vec<Value> {
         let sha = "a".repeat(64);
         let target = format!("/v1/artifacts?binary_sha256={sha}&purpose={purpose}");
@@ -175,6 +182,15 @@ fn submission(enrolment: &Value, artifact: &Value) -> Value {
     submission_at(enrolment, artifact, NOW)
 }
 
+const TRUSTED: &str = "/v1/admin/artifacts";
+
+fn trusted_submission(artifact: &Value) -> Value {
+    json!({
+        "expected_revision": artifact["revision"].as_u64().unwrap() - 1,
+        "artifact": artifact,
+    })
+}
+
 fn with(mut object: Value, field: &str, value: Value) -> Value {
     object[field] = value;
     object
@@ -198,14 +214,14 @@ fn an_artifact_goes_from_enrolment_to_a_verified_snapshot() {
     assert_eq!(fields, ["installation_id", "installation_token"]);
     assert_eq!(api.post("/v1/installations", "{}").0, 201);
 
-    let camera = artifact(1, "validated");
+    let camera = artifact(1, UNVERIFIED);
     let (status, stored) = api.submit(&submission(&one, &camera));
     assert_eq!((status, &stored["revision"]), (201, &json!(1)));
     let hash = stored["content_hash"].as_str().unwrap();
 
     let (status, body) = api.get(&format!("/v1/artifacts/{hash}"));
     assert_eq!((status, &body), (200, &camera));
-    assert_eq!(api.found("live_support"), [camera]);
+    assert_eq!(api.found("implementation"), [camera]);
 
     let (status, published) = api.admin("/v1/admin/publish", "");
     assert_eq!(status, 201);
@@ -222,7 +238,7 @@ fn an_artifact_goes_from_enrolment_to_a_verified_snapshot() {
 fn queries_filter_by_role_and_purpose() {
     let api = Api::new();
     let one = api.enrol();
-    let unverified = artifact(1, "implemented_but_live_unverified");
+    let unverified = artifact(1, UNVERIFIED);
     assert_eq!(api.submit(&submission(&one, &unverified)).0, 201);
     assert!(api.found("live_support").is_empty());
     assert_eq!(api.found("implementation"), [unverified]);
@@ -288,7 +304,7 @@ fn the_latest_snapshot_is_the_newest_also_after_a_rollback() {
     let one = api.enrol();
     let mut published = Vec::new();
     for revision in 1..=2 {
-        let next = submission(&one, &artifact(revision, "validated"));
+        let next = submission(&one, &artifact(revision, UNVERIFIED));
         assert_eq!(api.submit(&next).0, 201);
         published.push(api.admin("/v1/admin/publish", "{}").1);
         assert_eq!(
@@ -323,7 +339,7 @@ fn hash_of(stored: &(u16, Value)) -> ContentHash {
 fn a_submission_alone_updates_the_latest_snapshot() {
     let api = Api::new();
     let one = api.enrol();
-    let first = hash_of(&api.submit(&submission(&one, &artifact(1, "validated"))));
+    let first = hash_of(&api.submit(&submission(&one, &artifact(1, UNVERIFIED))));
     let latest = api.latest();
     assert_eq!((latest.snapshot_sequence, latest.created_at), (1, NOW));
     assert_eq!(
@@ -331,23 +347,24 @@ fn a_submission_alone_updates_the_latest_snapshot() {
         (vec![first], vec![])
     );
 
-    let second = submission(&one, &artifact(2, "validated"));
+    let second = submission(&one, &artifact(2, UNVERIFIED));
     let second_hash = hash_of(&api.submit(&second));
     assert_eq!(api.latest().artifacts, [second_hash]);
 
     // What stores nothing publishes nothing.
     let before = api.latest();
     assert_eq!(api.submit(&second).0, 409);
-    let taken = submission(&one, &artifact(1, "validated"));
+    let taken = submission(&one, &artifact(1, UNVERIFIED));
     assert_error(api.submit(&taken), 409, "conflict");
-    let invalid = with(artifact(3, "validated"), "username", json!("x"));
+    let invalid = with(artifact(3, UNVERIFIED), "username", json!("x"));
     assert_eq!(api.submit(&submission(&one, &invalid)).0, 422);
-    let wrong = submission(&one, &artifact(3, "validated"));
+    let wrong = submission(&one, &artifact(3, UNVERIFIED));
     let wrong = with(wrong, "installation_token", json!("x"));
     assert_eq!(api.submit(&wrong).0, 401);
     assert_eq!(api.latest(), before);
 
-    let retraction = hash_of(&api.submit(&submission(&one, &artifact(3, "retracted"))));
+    // Neither does a retraction, which is up to the administrator, need another request.
+    let retraction = hash_of(&api.submit_trusted(&artifact(3, "retracted")));
     let latest = api.latest();
     assert_eq!(latest.snapshot_sequence, 3);
     assert_eq!(
@@ -367,16 +384,165 @@ fn a_submission_alone_updates_the_latest_snapshot() {
     }
 }
 
+/// A service, and trusted access to the same histories.
+fn with_trusted(limits: Limits) -> (Api<Arc<MemoryBackend>>, RestMemory<Arc<MemoryBackend>>) {
+    let backend = Arc::new(MemoryBackend::default());
+    let api = Api(service_on(Arc::clone(&backend), limits));
+    (api, RestMemory::new(backend))
+}
+
+#[test]
+fn an_installation_cannot_validate_make_stale_or_retract() {
+    // As many as are admitted below.
+    let limits = Limits {
+        per_minute: 5,
+        per_day: 1000,
+    };
+    let (api, trusted) = with_trusted(limits);
+    let one = api.enrol();
+    let validated = artifact(1, "validated");
+    let slot = trusted.submit_json(0, &validated.to_string());
+    let slot = slot.unwrap().slot();
+    assert_eq!(api.admin("/v1/admin/publish", "").0, 201);
+
+    let state = || {
+        (
+            trusted.history(&slot).unwrap(),
+            api.get("/v1/snapshots/latest"),
+            api.found("live_support"),
+        )
+    };
+    let before = state();
+    assert_eq!((before.0.len(), &before.2), (1, &vec![validated]));
+    let elsewhere = with(
+        artifact(1, "validated"),
+        "artifact_key",
+        json!("camera/other"),
+    );
+    for refused in [
+        artifact(2, "validated"),
+        artifact(2, "stale"),
+        artifact(2, "retracted"),
+        // Not even in an empty slot.
+        elsewhere,
+        // This one would only take the live support away.
+        artifact(2, UNVERIFIED),
+    ] {
+        let refused = submission(&one, &refused);
+        assert_error(api.submit(&refused), 422, "unsupported_readiness");
+        // It was admitted, so its nonce is used up.
+        assert_error(api.submit(&refused), 409, Denied::Replayed.as_str());
+        assert_eq!(state(), before);
+    }
+    // And all of them counted.
+    let limited = api.submit(&submission(&one, &artifact(2, "retracted")));
+    assert_error(limited, 429, Denied::RateLimited.as_str());
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn an_administrator_validates_makes_stale_and_retracts() {
+    let api = Api::new();
+    let one = api.enrol();
+    assert_eq!(
+        api.submit(&submission(&one, &artifact(1, UNVERIFIED))).0,
+        201
+    );
+    assert!(api.found("live_support").is_empty());
+
+    // Each is in a snapshot of its own before it is answered.
+    for (revision, readiness) in [
+        (2, "validated"),
+        (3, "stale"),
+        (4, "validated"),
+        (5, "retracted"),
+    ] {
+        let new = artifact(revision, readiness);
+        let stored = api.submit_trusted(&new);
+        assert_eq!(stored.1["revision"], json!(revision));
+        let hash = hash_of(&stored);
+        let latest = api.latest();
+        assert_eq!(
+            (latest.snapshot_sequence, latest.created_at),
+            (revision, NOW)
+        );
+        let retracted = readiness == "retracted";
+        let lists = (latest.artifacts, latest.retractions);
+        match retracted {
+            true => assert_eq!(lists, (vec![], vec![hash])),
+            false => assert_eq!(lists, (vec![hash], vec![])),
+        }
+        let live = api.found("live_support");
+        match readiness {
+            "validated" => assert_eq!(live, [new]),
+            _ => assert!(live.is_empty()),
+        }
+    }
+}
+
+#[test]
+fn a_refused_trusted_submission_changes_nothing() {
+    let api = Api::new();
+    let one = api.enrol();
+    let validated = artifact(1, "validated");
+    assert_eq!(api.submit_trusted(&validated).0, 201);
+    let before = api.latest();
+
+    // The rules of the histories are the same for an administrator.
+    let unverified = api.submit_trusted(&artifact(2, UNVERIFIED));
+    assert_error(unverified, 422, "unsupported_readiness");
+    assert_error(api.submit_trusted(&validated), 409, "conflict");
+    let body = trusted_submission(&artifact(2, "retracted"));
+    for wrong in [
+        // This route has no use for credentials.
+        submission(&one, &artifact(2, "retracted")),
+        with(body.clone(), "PRIVATE", json!(1)),
+        json!({ "artifact": body["artifact"] }),
+        json!({ "expected_revision": 1 }),
+        json!([1, body["artifact"]]),
+    ] {
+        let result = api.admin(TRUSTED, &wrong.to_string());
+        assert!(!result.1.to_string().contains("PRIVATE"), "{result:?}");
+        assert_error(result, 400, "invalid_request");
+    }
+    // Without credentials, the public route does not take it.
+    let public = api.post("/v1/artifacts", &body.to_string());
+    assert_error(public, 401, Denied::Unauthorized.as_str());
+    assert_eq!(api.admin("/v1/admin/pause", "").0, 200);
+    let paused = api.submit_trusted(&artifact(2, "retracted"));
+    assert_error(paused, 503, "publishing_paused");
+
+    assert_eq!(api.latest(), before);
+    assert_eq!(api.found("live_support"), [validated]);
+}
+
+#[test]
+fn a_trusted_submission_that_could_not_be_published_is_reported_as_stored() {
+    let backend = Arc::new(Unpublishing::default());
+    let api = Api(service_on(Arc::clone(&backend), MANY));
+    backend.fails.store(true, Ordering::Relaxed);
+    let (status, body) = api.submit_trusted(&artifact(1, "validated"));
+    let hash = body["content_hash"].as_str().unwrap().to_string();
+    assert_eq!(body["revision"], json!(1));
+    assert_error((status, body), 503, "stored_not_published");
+    assert_eq!(api.get(&format!("/v1/artifacts/{hash}")).0, 200);
+    assert_eq!(api.get("/v1/snapshots/latest").0, 404);
+
+    backend.fails.store(false, Ordering::Relaxed);
+    assert_eq!(api.admin("/v1/admin/publish", "").0, 201);
+    assert_eq!(json!(api.latest().artifacts), json!([hash]));
+}
+
 #[test]
 fn a_rollback_lasts_until_the_next_submission() {
     let api = Api::new();
     let one = api.enrol();
-    let first = hash_of(&api.submit(&submission(&one, &artifact(1, "validated"))));
-    let second = hash_of(&api.submit(&submission(&one, &artifact(2, "validated"))));
+    let first = hash_of(&api.submit(&submission(&one, &artifact(1, UNVERIFIED))));
+    let second = hash_of(&api.submit(&submission(&one, &artifact(2, UNVERIFIED))));
     assert_eq!(api.admin("/v1/admin/rollback", r#"{"target":1}"#).0, 201);
     assert_eq!(api.latest().artifacts, [first]);
     let other = with(
-        artifact(1, "validated"),
+        artifact(1, UNVERIFIED),
         "artifact_key",
         json!("camera/other"),
     );
@@ -401,7 +567,7 @@ where
                 barrier.wait();
                 for number in 0..3 {
                     let key = json!(format!("camera/{writer}_{number}"));
-                    let artifact = with(artifact(1, "validated"), "artifact_key", key);
+                    let artifact = with(artifact(1, UNVERIFIED), "artifact_key", key);
                     let hash = hash_of(&api.submit(&submission(one, &artifact)));
                     assert!(api.latest().artifacts.contains(&hash));
                 }
@@ -614,7 +780,7 @@ fn an_artifact_that_could_not_be_published_is_reported_as_stored() {
         let api = Api(service_on(Arc::clone(&backend), MANY));
         let one = api.enrol();
         change(&backend);
-        let first = submission(&one, &artifact(1, "validated"));
+        let first = submission(&one, &artifact(1, UNVERIFIED));
         let (status, body) = api.submit(&first);
         assert!(!body.to_string().contains("PRIVATE"), "{body}");
         let hash = body["content_hash"].as_str().unwrap().to_string();
@@ -630,7 +796,7 @@ fn an_artifact_that_could_not_be_published_is_reported_as_stored() {
         assert_eq!(api.admin("/v1/admin/resume", "").0, 200);
         assert_error(api.submit(&first), 409, Denied::Replayed.as_str());
         let other = with(
-            artifact(1, "validated"),
+            artifact(1, UNVERIFIED),
             "artifact_key",
             json!("camera/other"),
         );
@@ -647,7 +813,7 @@ fn a_snapshot_that_was_too_late_is_made_again() {
     let api = Api(service_on(Arc::clone(&backend), MANY));
     let one = api.enrol();
     backend.conflicts.store(5, Ordering::Relaxed);
-    let hash = hash_of(&api.submit(&submission(&one, &artifact(1, "validated"))));
+    let hash = hash_of(&api.submit(&submission(&one, &artifact(1, UNVERIFIED))));
     assert_eq!(api.latest().artifacts, [hash]);
 }
 
@@ -655,7 +821,7 @@ fn a_snapshot_that_was_too_late_is_made_again() {
 fn a_submission_without_valid_credentials_only_learns_that() {
     let api = Api::new();
     let (one, two) = (api.enrol(), api.enrol());
-    let valid = submission(&one, &artifact(1, "validated"));
+    let valid = submission(&one, &artifact(1, UNVERIFIED));
     let other_token = two["installation_token"].clone();
     let unknown = json!("00000000-0000-4000-8000-000000000000");
     let upper = one["installation_id"].as_str().unwrap().to_uppercase();
@@ -690,7 +856,7 @@ fn a_submission_without_valid_credentials_only_learns_that() {
 fn a_submission_has_exactly_the_expected_fields() {
     let api = Api::new();
     let one = api.enrol();
-    let valid = submission(&one, &artifact(1, "validated"));
+    let valid = submission(&one, &artifact(1, UNVERIFIED));
     for field in ["nonce", "timestamp", "expected_revision", "artifact"] {
         let mut missing = valid.clone();
         missing.as_object_mut().unwrap().remove(field);
@@ -733,7 +899,7 @@ fn a_submission_has_exactly_the_expected_fields() {
 fn denied_and_rejected_submissions_have_their_own_errors() {
     let api = Api::new();
     let one = api.enrol();
-    let first = submission(&one, &artifact(1, "validated"));
+    let first = submission(&one, &artifact(1, UNVERIFIED));
     let late = with(first.clone(), "timestamp", json!(NOW - 100_000));
     let (status, body) = api.submit(&late);
     assert_eq!(
@@ -743,18 +909,18 @@ fn denied_and_rejected_submissions_have_their_own_errors() {
     assert_eq!(api.submit(&first).0, 201);
     assert_error(api.submit(&first), 409, Denied::Replayed.as_str());
 
-    let (status, conflict) = api.submit(&submission(&one, &artifact(1, "validated")));
-    assert_eq!(conflict["head"], artifact(1, "validated"));
+    let (status, conflict) = api.submit(&submission(&one, &artifact(1, UNVERIFIED)));
+    assert_eq!(conflict["head"], artifact(1, UNVERIFIED));
     assert_error((status, conflict), 409, "conflict");
 
-    let next = artifact(2, "validated");
+    let next = artifact(2, UNVERIFIED);
     let mismatch = with(submission(&one, &next), "expected_revision", json!(0));
     assert_error(api.submit(&mismatch), 422, "revision_mismatch");
     let private = with(next, "username", json!("PRIVATE"));
     let (status, body) = api.submit(&submission(&one, &private));
     assert!(!body.to_string().contains("PRIVATE"), "{body}");
     assert_error((status, body), 422, "invalid_artifact");
-    assert_eq!(api.found("implementation"), [artifact(1, "validated")]);
+    assert_eq!(api.found("implementation"), [artifact(1, UNVERIFIED)]);
 }
 
 #[test]
@@ -766,10 +932,10 @@ fn the_limits_and_revocations_apply_over_http() {
     let api = Api(service(limits));
     let (one, two) = (api.enrol(), api.enrol());
     assert_eq!(
-        api.submit(&submission(&one, &artifact(1, "validated"))).0,
+        api.submit(&submission(&one, &artifact(1, UNVERIFIED))).0,
         201
     );
-    let limited = api.submit(&submission(&one, &artifact(2, "validated")));
+    let limited = api.submit(&submission(&one, &artifact(2, UNVERIFIED)));
     assert_error(limited, 429, Denied::RateLimited.as_str());
 
     let revoke = |id: &str| api.admin(&format!("/v1/admin/installations/{id}/revoke"), "");
@@ -777,7 +943,7 @@ fn the_limits_and_revocations_apply_over_http() {
     for _ in 0..2 {
         assert_eq!(revoke(id), (200, json!({ "revoked": true })));
     }
-    let revoked = api.submit(&submission(&two, &artifact(2, "validated")));
+    let revoked = api.submit(&submission(&two, &artifact(2, UNVERIFIED)));
     assert_error(revoked, 403, Denied::Revoked.as_str());
     assert_error(
         revoke("00000000-0000-4000-8000-000000000000"),
@@ -798,20 +964,21 @@ fn a_pause_stops_writes_but_not_reads() {
     let one = api.enrol();
     let paused = |paused: bool| (200, json!({ "publishing_paused": paused }));
     assert_eq!(api.admin("/v1/admin/pause", ""), paused(true));
-    let result = api.submit(&submission(&one, &artifact(1, "validated")));
+    let result = api.submit(&submission(&one, &artifact(1, UNVERIFIED)));
     assert_error(result, 503, "publishing_paused");
     assert_error(api.admin("/v1/admin/publish", ""), 503, "publishing_paused");
     assert!(api.found("implementation").is_empty());
     assert_eq!(api.get("/healthz").0, 200);
     assert_eq!(api.admin("/v1/admin/resume", "{}"), paused(false));
     assert_eq!(
-        api.submit(&submission(&one, &artifact(1, "validated"))).0,
+        api.submit(&submission(&one, &artifact(1, UNVERIFIED))).0,
         201
     );
 }
 
-const ADMIN_ROUTES: [&str; 6] = [
+const ADMIN_ROUTES: [&str; 7] = [
     DIAGNOSTICS,
+    TRUSTED,
     "/v1/admin/publish",
     "/v1/admin/rollback",
     "/v1/admin/pause",
@@ -935,7 +1102,7 @@ fn bodies_are_bounded_with_and_without_a_length() {
         assert_error(result, 413, "body_too_large");
     }
     let one = api.enrol();
-    let mut body = submission(&one, &artifact(1, "validated")).to_string();
+    let mut body = submission(&one, &artifact(1, UNVERIFIED)).to_string();
     body.push_str(&" ".repeat(MAX_BODY - body.len()));
     assert_error(
         api.post("/v1/artifacts", &format!("{body} ")),
@@ -1172,7 +1339,7 @@ where
     assert_error(api.respond(&sent), 409, "replayed");
     let moved = with(sent.clone(), "request_id", second["request_id"].clone());
     assert_error(api.respond(&moved), 409, "replayed");
-    let artifact = submission(&one, &artifact(1, "validated"));
+    let artifact = submission(&one, &artifact(1, UNVERIFIED));
     let artifact = with(artifact, "nonce", sent["nonce"].clone());
     assert_error(api.submit(&artifact), 409, "replayed");
     // A new nonce does not make a second answer possible.
@@ -1620,7 +1787,7 @@ fn smoke(public: SocketAddr, admin: SocketAddr) -> Value {
 
     let (status, one) = http(public, "POST", "/v1/installations", "");
     assert_eq!(status, 201);
-    let first = submission_at(&one, &artifact(1, "validated"), unix_now()).to_string();
+    let first = submission_at(&one, &artifact(1, UNVERIFIED), unix_now()).to_string();
     let stored = http(public, "POST", "/v1/artifacts", &first);
     let (status, latest) = http(public, "GET", "/v1/snapshots/latest", "");
     assert_eq!(status, 200);

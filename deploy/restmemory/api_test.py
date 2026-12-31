@@ -22,6 +22,8 @@ PUBLIC = (PUBLIC_IP, int(os.environ["RESTMEMORY_PUBLIC_PORT"]))
 ADMIN = (os.environ["RESTMEMORY_TAILSCALE_IP"], int(os.environ["RESTMEMORY_ADMIN_PORT"]))
 STATE = pathlib.Path(os.environ["RESTMEMORY_STATE_DIR"], "api-test.json")
 TLS = ssl.create_default_context()
+# The only readiness that an installation can submit.
+UNVERIFIED = "implemented_but_live_unverified"
 
 
 class Failed(Exception):
@@ -68,7 +70,7 @@ def enrol():
     return {name: found[name] for name in ("installation_id", "installation_token")}
 
 
-def envelope(binary, key, revision, readiness="validated"):
+def envelope(binary, key, revision, readiness=UNVERIFIED):
     return {
         "schema_version": 1,
         "game_slug": "deployment-test",
@@ -108,8 +110,17 @@ def store(what, credentials, artifact):
     return json.loads(submit(what, 201, submission(credentials, artifact)))["content_hash"]
 
 
-def current(binary):
-    path = f"/v1/artifacts?binary_sha256={binary}&purpose=live_support"
+def trusted(artifact, **changes):
+    """The body of an administrator, who has no credentials."""
+    return {"expected_revision": artifact["revision"] - 1, "artifact": artifact, **changes}
+
+
+def transition(what, artifact):
+    return json.loads(admin(what, 201, "artifacts", trusted(artifact)))["content_hash"]
+
+
+def current(binary, purpose="live_support"):
+    path = f"/v1/artifacts?binary_sha256={binary}&purpose={purpose}"
     text = answer("the current artifacts can be read", 200, PUBLIC, "GET", path)
     return json.loads(text)["artifacts"]
 
@@ -154,8 +165,9 @@ def write():
     binary = secrets.token_hex(32)
     ours, revoked = enrol(), enrol()
     first, second = envelope(binary, "camera/a", 1), envelope(binary, "camera/a", 2)
-    retraction = envelope(binary, "camera/a", 3, "retracted")
-    kept = envelope(binary, "camera/kept", 1)
+    validated = envelope(binary, "camera/a", 3, "validated")
+    retraction = envelope(binary, "camera/a", 4, "retracted")
+    kept = envelope(binary, "camera/kept", 1, "validated")
     number = "snapshot_sequence"
 
     # Authentication
@@ -213,44 +225,85 @@ def write():
     submit("a wrong revision is refused", 422, skipped, "revision_mismatch")
     submit("a missing predecessor is a conflict", 409, submission(ours, second), "conflict")
     submit("a body over 80 KiB is refused", 413, " " * 81921)
-    expect("refused requests stored nothing", current(binary) == [])
+    body = submission(ours, kept)
+    submit("a public validated artifact is refused", 422, body, "unsupported_readiness")
+
+    # The route of trusted transitions
+    body = trusted(kept)
+    answer("trusted transitions are not public", 404, PUBLIC, "POST", "/v1/admin/artifacts", body)
+    body = submission(ours, kept)
+    answer("a token does not make them public", 404, PUBLIC, "POST", "/v1/admin/artifacts", body)
+    answer("the admin listener has no public submissions", 404, ADMIN, "POST", "/v1/artifacts", body, "not_found")
+    admin("a transition with credentials is refused", 400, "artifacts", body, "invalid_request")
+    body = trusted(validated, expected_revision=0)
+    admin("a transition with a wrong revision is refused", 422, "artifacts", body, "revision_mismatch")
+    admin("a transition without a predecessor is a conflict", 409, "artifacts", trusted(validated), "conflict")
+    for purpose in ("live_support", "implementation"):
+        expect(f"refused requests stored nothing for {purpose}", current(binary, purpose) == [])
 
     # Memory
     body = submission(ours, first)
     one = json.loads(submit("an artifact is stored", 201, body))["content_hash"]
     submit("the same request again is refused", 409, body, "replayed")
     stored("the artifact can be read", one, first)
-    expect("the artifact is current", current(binary) == [first])
+    expect("the artifact is current", current(binary, "implementation") == [first])
+    expect("unverified evidence is no live support", current(binary) == [])
+    initial = latest()
+    expect("the snapshot has the artifact at once", one in initial["artifacts"])
     two = store("a new revision is stored", ours, second)
-    expect("only the new revision is current", current(binary) == [second])
+    expect("only the new revision is current", current(binary, "implementation") == [second])
+    replaced = latest()
+    expect("the snapshot has the new revision at once", two in replaced["artifacts"])
+    expect("it lacks the superseded one", one not in replaced["artifacts"])
+    expect("a submission makes one snapshot", replaced[number] == initial[number] + 1)
+
+    # Trusted transitions
+    three = transition("an administrator validates the artifact", validated)
+    stored("the validated revision can be read", three, validated)
+    expect("the validated revision is live", current(binary) == [validated])
     before = latest()
-    expect("the snapshot has the new revision at once", two in before["artifacts"])
-    expect("it lacks the superseded one", one not in before["artifacts"])
-    three = store("a retraction is stored", ours, retraction)
+    expect("the snapshot has the validated revision at once", three in before["artifacts"])
+    expect("it lacks the unverified one", two not in before["artifacts"])
+    expect("a transition makes one snapshot", before[number] == replaced[number] + 1)
+    for readiness in ("validated", "stale", "retracted", UNVERIFIED):
+        body = submission(ours, envelope(binary, "camera/a", 4, readiness))
+        what = f"a public {readiness} successor of a validated head is refused"
+        submit(what, 422, body, "unsupported_readiness")
+    body = trusted(envelope(binary, "camera/a", 4))
+    what = "a trusted unverified successor of a validated head is refused"
+    admin(what, 422, "artifacts", body, "unsupported_readiness")
+    expect("the validated revision is still live", current(binary) == [validated])
+    expect("refused successors make no snapshot", latest() == before)
+    four = transition("an administrator retracts the artifact", retraction)
     retracted = latest()
-    expect("the snapshot has the retraction at once", three in retracted["retractions"])
-    expect("a submission makes one snapshot", retracted[number] == before[number] + 1)
-    expect("the retracted artifact is not current", current(binary) == [])
-    for revision, digest in enumerate((one, two, three), 1):
-        stored(f"revision {revision} is in the history", digest)
-    last = store("another artifact is stored", ours, kept)
+    expect("the snapshot has the retraction at once", four in retracted["retractions"])
+    expect("it lacks the artifact that was retracted", three not in retracted["artifacts"])
+    expect("a retraction makes one snapshot", retracted[number] == before[number] + 1)
+    for purpose in ("live_support", "implementation"):
+        expect(f"the retracted artifact is not current for {purpose}", current(binary, purpose) == [])
+    history = zip((one, two, three, four), (first, second, validated, retraction))
+    for revision, (digest, artifact) in enumerate(history, 1):
+        stored(f"revision {revision} is in the history", digest, artifact)
+    last = transition("another artifact is validated", kept)
 
     # Snapshots
     submitted = latest()
     after = manifest(admin("another snapshot is published", 201, "publish"))
     expect("its number is the next", after[number] == submitted[number] + 1)
-    expect("it has the retraction", three in after["retractions"])
-    expect("it lacks the retracted artifact", two not in after["artifacts"])
+    expect("it has the retraction", four in after["retractions"])
+    expect("it lacks the retracted artifact", three not in after["artifacts"])
     target = {"target": before[number]}
     back = manifest(admin("a snapshot is rolled back", 201, "rollback", target))
     expect("the rollback has a new number", back[number] == after[number] + 1)
-    expect("the rollback keeps the retraction", three in back["retractions"])
-    expect("the rollback lacks the retracted artifact", two not in back["artifacts"])
+    expect("the rollback keeps the retraction", four in back["retractions"])
+    expect("the rollback lacks the retracted artifact", three not in back["artifacts"])
     expect("clients get the rollback", latest() == back)
     admin("publishing is paused", 200, "pause")
     try:
         body = submission(ours, envelope(binary, "camera/paused", 1))
         submit("a paused server stores nothing", 503, body, "publishing_paused")
+        body = trusted(envelope(binary, "camera/paused", 1, "validated"))
+        admin("a paused server takes no transition", 503, "artifacts", body, "publishing_paused")
         admin("a paused server signs nothing", 503, "publish", error="publishing_paused")
         expect("a paused server can be read", current(binary) == [kept])
     finally:
@@ -261,7 +314,7 @@ def write():
         "ours": ours,
         "revoked": revoked,
         "binary": binary,
-        "hashes": [one, two, three, last],
+        "hashes": [one, two, three, four, last],
         "sequence": back[number],
         "diagnostics": request_id,
         "diagnostics_sha256": hashlib.sha256(bundle).hexdigest(),
@@ -287,12 +340,14 @@ def check(state, diagnostics=True):
         expect("the saved diagnostics hash is unchanged", fetched["bundle_sha256"] == state["diagnostics_sha256"])
     for number, digest in enumerate(state["hashes"], 1):
         stored(f"artifact {number} is still there", digest)
-    kept = envelope(state["binary"], "camera/kept", 1)
+    kept = envelope(state["binary"], "camera/kept", 1, "validated")
     expect("the current artifact is still current", kept in current(state["binary"]))
     expect("its number is the same", latest()["snapshot_sequence"] == state["sequence"])
-    # The conflict comes after the token was accepted, and nothing is stored.
-    submit("the token still works", 409, submission(state["ours"], kept), "conflict")
-    submit("the revocation still holds", 403, submission(state["revoked"], kept), "revoked")
+    # The conflict comes after the token was accepted, and nothing is stored. Only an unverified
+    # artifact gets that far.
+    taken = envelope(state["binary"], "camera/kept", 1)
+    submit("the token still works", 409, submission(state["ours"], taken), "conflict")
+    submit("the revocation still holds", 403, submission(state["revoked"], taken), "revoked")
 
 
 def main(command):
