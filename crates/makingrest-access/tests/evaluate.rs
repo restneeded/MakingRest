@@ -1170,6 +1170,20 @@ fn pixels(point: Option<scene::ScreenPoint>) -> Option<(f32, f32)> {
 }
 
 #[test]
+fn a_scene_does_not_draw_the_local_player() {
+    let mut root = scene_root(&[(SHOWN, FARTHER), (FARTHER, SHOWN)]);
+    put_pointer(&mut root, BASE + 0x30, entity(0));
+    let mut visual = visual();
+    visual
+        .roles
+        .push(named("local_player", global(0x30, "ptr")));
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    assert_eq!(frame.errors, []);
+    assert_eq!(frame.entities.len(), 1);
+    assert_eq!(frame.entities[0].entity, entity(1));
+}
+
+#[test]
 fn a_scene_has_the_camera_and_every_entity() {
     let root = scene_root(&[(SHOWN, FARTHER), (FARTHER, SHOWN)]);
     let frame = evaluate_scene(&root, &visual(), 800, 400, 10).unwrap();

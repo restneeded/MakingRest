@@ -284,8 +284,21 @@ pub fn evaluate_scene_at(
         Some(ROBRUN_CAMERA) => robrun_camera(root, view_matrix, width, height)?,
         _ => evaluate_role(root, view_matrix)?,
     };
-    // Without entities nothing else would refuse a camera of the wrong type.
+    // Without entities nothing else would reject a camera of the wrong type.
     let matrix = decode_matrix(&camera)?;
+    let local_player = find("local_player")
+        .map(|role| evaluate_role(root, role))
+        .transpose()?
+        .map(|local| {
+            let bytes: [u8; 8] = local.bytes.as_slice().try_into().map_err(|_| {
+                TypedFailure::invalid_argument(
+                    "local_player is not one pointer",
+                    "bind local_player as a pointer to the local entity",
+                )
+            })?;
+            Ok::<_, TypedFailure>(u64::from_le_bytes(bytes))
+        })
+        .transpose()?;
     let listed = evaluate_entity_list(root, entity_list, list_stride, maximum)?;
     let project = |role: &EvaluatedRole| {
         project_role(&camera, role, width, height).map(|projected| match projected {
@@ -296,6 +309,9 @@ pub fn evaluate_scene_at(
     let mut entities = Vec::new();
     let mut errors = Vec::new();
     for entity in listed {
+        if local_player == Some(entity) {
+            continue;
+        }
         let read = |role: &ReadyRole| {
             evaluate_entity_role(root, entity, role).map_err(|error| (role.role, error))
         };
@@ -632,11 +648,10 @@ fn check_type(role: &ReadyRole, types: &[&str]) -> WbResult<()> {
 /// that is larger than the root allows.
 pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<EvaluatedRole> {
     if ready.ty.as_deref() == Some(ROBRUN_LOCAL_PLAYER) {
-        let address = robrun_battle(root, ready, &[0x4a0, 0x88, 0x20])?;
-        let entity = read_u64(root, address)?;
+        let entity = robrun_battle(root, ready, &[0x4a0, 0x88, 0x20])?;
         return Ok(EvaluatedRole {
             role: ready.role,
-            address,
+            address: entity,
             ty: "ptr".into(),
             bytes: entity.to_le_bytes().to_vec(),
         });
