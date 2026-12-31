@@ -407,6 +407,9 @@ pub fn evaluate_scene_at_cached(
             .and_then(|world| Ok((world, head_position.map(read).transpose()?)));
         match positions {
             Ok((world, head)) => {
+                // A per-entity fallback may have resolved a transform that changed during play.
+                // Refresh its cache entry so later frames return to the fast batched path.
+                cache.world_addresses.insert(entity, world.address);
                 let head = head.or_else(|| {
                     (entity_list.ty.as_deref() == Some(ROBRUN_ENTITIES))
                         .then(|| robrun_head(&world))

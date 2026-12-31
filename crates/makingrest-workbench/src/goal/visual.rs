@@ -325,7 +325,7 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
             sequence: sequence.into(),
             timestamp_ms: started_ms + started.elapsed().as_millis() as u64,
         };
-        evaluate_scene_at_cached(
+        let frame = evaluate_scene_at_cached(
             root.as_ref(),
             &visual,
             width,
@@ -333,7 +333,24 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
             maximum,
             stamp,
             &mut cache,
-        )
+        );
+        if stream && frame.is_err() {
+            // Live games can replace an object whose pointer was stable for earlier frames.
+            // Retry one frame with every cached address refreshed instead of ending the overlay's
+            // stream. A real provider or recipe failure is still returned after this retry.
+            cache = SceneEvaluationCache::default();
+            evaluate_scene_at_cached(
+                root.as_ref(),
+                &visual,
+                width,
+                height,
+                maximum,
+                stamp,
+                &mut cache,
+            )
+        } else {
+            frame
+        }
     };
     if frames == 1 {
         common::print_json(&evaluate(0)?)?;

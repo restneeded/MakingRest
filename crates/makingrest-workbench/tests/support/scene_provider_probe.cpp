@@ -542,7 +542,7 @@ static constexpr int kStallAge = 400;
 static int fake_workbench(int argc, char** argv) {
     std::string arguments;
     for (int at = 1; at < argc; ++at) arguments += std::string(at > 1 ? " " : "") + argv[at];
-    if (arguments != "goal visual-check --stream --frames 4294967295 --interval-ms 0 --width 1920 "
+    if (arguments != "goal visual-check --stream --frames 4294967295 --interval-ms 8 --width 1920 "
                      "--height 1080") {
         return 9;
     }
