@@ -203,9 +203,9 @@ mod windows_imp {
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
-        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        PAGE_WRITECOPY, VirtualAlloc, VirtualFree, VirtualProtect,
+        PAGE_WRITECOPY, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQueryEx,
     };
     use windows::Win32::System::Services::{
         CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW, SC_HANDLE,
@@ -213,8 +213,8 @@ mod windows_imp {
         SERVICE_KERNEL_DRIVER, SERVICE_QUERY_STATUS, SERVICE_START, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        CreateThread, GetCurrentProcessId, INFINITE, THREAD_CREATE_RUN_IMMEDIATELY,
-        WaitForSingleObject,
+        CreateThread, GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_ALL_ACCESS,
+        THREAD_CREATE_RUN_IMMEDIATELY, WaitForSingleObject,
     };
     use windows::core::PCWSTR;
 
@@ -285,14 +285,6 @@ mod windows_imp {
             process_information: *mut c_void,
             process_information_length: u32,
             return_length: *mut u32,
-        ) -> NtStatus;
-        fn NtQueryVirtualMemory(
-            process_handle: Handle,
-            base_address: *const c_void,
-            memory_information_class: u32,
-            memory_information: *mut c_void,
-            memory_information_length: usize,
-            return_length: *mut usize,
         ) -> NtStatus;
     }
 
@@ -703,6 +695,17 @@ mod windows_imp {
         device: Device,
         wbcc: [u8; WBCC_LEN],
         process: u64,
+        query_process: HANDLE,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if !self.query_process.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.query_process);
+                }
+            }
+        }
     }
 
     impl Session {
@@ -735,10 +738,13 @@ mod windows_imp {
                     "xhunter2 could not open process {pid}: NTSTATUS {status:#010x}"
                 ));
             }
+            let query_process =
+                unsafe { OpenProcess(PROCESS_ALL_ACCESS, false, pid).unwrap_or_default() };
             Ok(Self {
                 device,
                 wbcc,
                 process,
+                query_process,
             })
         }
 
@@ -862,18 +868,15 @@ mod windows_imp {
             let mut address = 0u64;
             loop {
                 let mut info = MEMORY_BASIC_INFORMATION::default();
-                let mut returned = 0usize;
-                let status = unsafe {
-                    NtQueryVirtualMemory(
-                        self.process as Handle,
-                        address as *const c_void,
-                        0,
-                        &mut info as *mut MEMORY_BASIC_INFORMATION as *mut c_void,
+                let returned = unsafe {
+                    VirtualQueryEx(
+                        self.query_process,
+                        Some(address as *const c_void),
+                        &mut info,
                         std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                        &mut returned,
                     )
                 };
-                if status != 0 {
+                if returned == 0 {
                     break;
                 }
                 let base = info.BaseAddress as usize as u64;
@@ -918,7 +921,7 @@ mod windows_imp {
         // Match the process provider: PAGE_GUARD is a modifier, not a base permission.
         // In particular, a guard-only region is `noaccess+guard`, never bare `+guard`.
         let guard = protection.contains(PAGE_GUARD);
-        let base = protection.0 & !PAGE_GUARD.0;
+        let base = protection.0 & 0xff;
         let mut name = if base == 0 || base == PAGE_NOACCESS.0 {
             "noaccess".to_string()
         } else if base == PAGE_READONLY.0 {
@@ -927,6 +930,8 @@ mod windows_imp {
             "rw".into()
         } else if base == PAGE_WRITECOPY.0 {
             "rwc".into()
+        } else if base == PAGE_EXECUTE.0 {
+            "x".into()
         } else if base == PAGE_EXECUTE_READ.0 {
             "rx".into()
         } else if base == PAGE_EXECUTE_READWRITE.0 {
@@ -949,13 +954,15 @@ mod tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
     use windows::Win32::System::Memory::{
-        PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY,
+        PAGE_EXECUTE, PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY,
     };
     use windows_imp::protection_name;
 
     #[test]
     fn guard_regions_have_a_base_permission() {
         assert_eq!(protection_name(PAGE_GUARD), "noaccess+guard");
+        assert_eq!(protection_name(PAGE_EXECUTE), "x");
+        assert_eq!(protection_name(PAGE_PROTECTION_FLAGS(0x404)), "rw");
         assert_eq!(
             protection_name(PAGE_PROTECTION_FLAGS(PAGE_GUARD.0 | PAGE_NOACCESS.0)),
             "noaccess+guard"

@@ -4,7 +4,8 @@ use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
 use makingrest_bindb::visual::{
     BONE_FLAGS, FLAGS, IL2CPP_DICTIONARY, Location, ROBRUN_CAMERA, ROBRUN_ENTITIES,
-    ROBRUN_LOCAL_PLAYER, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, UNITY_CAMERA, VisualStatus,
+    ROBRUN_LOCAL_PLAYER, ROBRUN_RIG, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, UNITY_CAMERA,
+    VisualStatus,
 };
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
@@ -249,8 +250,27 @@ pub fn evaluate_scene_at(
 pub struct SceneEvaluationCache {
     world_addresses: HashMap<u64, u64>,
     robrun_battle: Option<u64>,
-    robrun_dictionary: Option<u64>,
+    robrun_battle_refresh_at: u64,
+    robrun_battle_scan_at: u64,
+    robrun_character_class: Option<u64>,
+    robrun_views: Option<u64>,
     robrun_local: Option<u64>,
+    robrun_rigs: HashMap<u64, RobRunRig>,
+}
+
+#[derive(Debug, Clone)]
+struct RobRunRig {
+    hierarchy: u64,
+    transforms: u64,
+    parents: u64,
+    first: usize,
+    joints: [i32; 22],
+}
+
+struct RobRunPose {
+    world: EvaluatedRole,
+    head: EvaluatedRole,
+    bones: Vec<SceneBone>,
 }
 
 /// Like [`evaluate_scene_at`], retaining stable transform pointers between frames of one stream.
@@ -311,11 +331,11 @@ pub fn evaluate_scene_at_cached(
         .map(BoneVisibility::new)
         .transpose()?;
 
-    let robrun_battle = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
+    let mut robrun_battle = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
         match cache.robrun_battle {
             Some(battle) => Some(battle),
             None => {
-                let battle = robrun_battle(root, view_matrix, &[])?;
+                let battle = robrun_battle_root(root, view_matrix, &[])?;
                 cache.robrun_battle = Some(battle);
                 Some(battle)
             }
@@ -323,6 +343,42 @@ pub fn evaluate_scene_at_cached(
     } else {
         None
     };
+    if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
+        let now = now_ms();
+        if now.saturating_sub(cache.robrun_battle_refresh_at) >= 1_000 {
+            cache.robrun_battle_refresh_at = now;
+            let current = robrun_battle_root(root, view_matrix, &[])?;
+            if robrun_battle != Some(current) {
+                cache.robrun_battle = Some(current);
+                cache.robrun_local = None;
+                cache.robrun_views = None;
+                cache.robrun_rigs.clear();
+                cache.world_addresses.clear();
+                robrun_battle = Some(current);
+            }
+        }
+    }
+    let mut robrun_heap_entities = None;
+    if let Some(battle) = robrun_battle
+        && robrun_dictionary_entities(root, battle, maximum)
+            .is_ok_and(|entities| entities.is_empty())
+    {
+        let now = now_ms();
+        if now.saturating_sub(cache.robrun_battle_scan_at) >= 15_000 {
+            cache.robrun_battle_scan_at = now;
+            cache.robrun_views = None;
+            cache.robrun_rigs.clear();
+            if let Some(live) = robrun_find_live_battle(root, battle) {
+                cache.robrun_battle = Some(live);
+                cache.robrun_local = None;
+                cache.robrun_rigs.clear();
+                cache.world_addresses.clear();
+                robrun_battle = Some(live);
+            } else {
+                robrun_heap_entities = robrun_heap_characters(root, cache, maximum);
+            }
+        }
+    }
     // ROB RUN's roster can be large. Sample its camera after the roster positions below, not
     // before every entity read, so a fast turn is projected with the newest possible camera.
     let mut camera = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
@@ -352,20 +408,18 @@ pub fn evaluate_scene_at_cached(
             Ok::<_, TypedFailure>(u64::from_le_bytes(bytes))
         })
         .transpose()?;
-    let listed =
-        if let (Some(battle), Some(ROBRUN_ENTITIES)) = (robrun_battle, entity_list.ty.as_deref()) {
-            let dictionary = match cache.robrun_dictionary {
-                Some(dictionary) => dictionary,
-                None => {
-                    let dictionary = robrun_battle_tail(root, entity_list, battle, &[0x518, 0x18])?;
-                    cache.robrun_dictionary = Some(dictionary);
-                    dictionary
-                }
-            };
-            il2cpp_dictionary_entities(root, dictionary, maximum)?
-        } else {
-            evaluate_entity_list(root, entity_list, list_stride, maximum)?
-        };
+    let listed = if let Some(entities) = robrun_heap_entities {
+        entities
+    } else if let (Some(battle), Some(ROBRUN_ENTITIES)) = (robrun_battle, entity_list.ty.as_deref())
+    {
+        let entities = robrun_dictionary_entities(root, battle, maximum)?;
+        if let Some(&entity) = entities.first() {
+            cache.robrun_character_class = read_u64(root, entity).ok();
+        }
+        entities
+    } else {
+        evaluate_entity_list(root, entity_list, list_stride, maximum)?
+    };
     let mut batched_world = evaluate_entity_vectors(
         root,
         &listed,
@@ -373,6 +427,18 @@ pub fn evaluate_scene_at_cached(
         world_position,
         &mut cache.world_addresses,
     );
+    let mut robrun_poses = if entity_list.ty.as_deref() == Some(ROBRUN_ENTITIES) {
+        evaluate_robrun_rigs(
+            root,
+            entity_list,
+            robrun_battle.unwrap(),
+            &listed,
+            local_player,
+            cache,
+        )
+    } else {
+        HashMap::new()
+    };
     if camera.is_none() {
         camera = Some(robrun_camera_at(
             root,
@@ -419,13 +485,18 @@ pub fn evaluate_scene_at_cached(
             .unwrap_or_else(|| read(world_position))
             .and_then(|world| Ok((world, head_position.map(read).transpose()?)));
         match positions {
-            Ok((world, head)) => {
+            Ok((mut world, mut head)) => {
                 // A per-entity fallback may have resolved a transform that changed during play.
                 // Refresh its cache entry so later frames return to the fast batched path.
                 cache.world_addresses.insert(entity, world.address);
+                let rig = robrun_poses.remove(&entity);
+                if let Some(pose) = &rig {
+                    world = pose.world.clone();
+                    head = Some(pose.head.clone());
+                }
                 let head = head.or_else(|| {
                     (entity_list.ty.as_deref() == Some(ROBRUN_ENTITIES))
-                        .then(|| robrun_head(&world))
+                        .then(|| robrun_head(root, entity, &world))
                 });
                 let (world_screen, world_status) = project(&world)?;
                 let projected = head.as_ref().map(project).transpose()?;
@@ -454,8 +525,14 @@ pub fn evaluate_scene_at_cached(
                     }
                     _ => None,
                 };
-                let mut bones = Vec::new();
-                if let Some(skeleton) = &skeleton {
+                let mut bones = rig
+                    .as_ref()
+                    .map(|pose| pose.bones.clone())
+                    .unwrap_or_default();
+                if bones.is_empty()
+                    && entity_list.ty.as_deref() != Some(ROBRUN_ENTITIES)
+                    && let Some(skeleton) = &skeleton
+                {
                     let role = skeleton.root.role;
                     let base = match skeleton.base(root, entity) {
                         Ok(base) => base,
@@ -512,6 +589,14 @@ pub fn evaluate_scene_at_cached(
                             status: projected.err().unwrap_or(ProjectionStatus::OnScreen),
                             visibility,
                         });
+                    }
+                }
+                for bone in &mut bones {
+                    if let Some(raw) = &bone.raw {
+                        let projected =
+                            scene::project_with_status(&matrix, decode_vector(raw)?, width, height);
+                        bone.screen = projected.ok();
+                        bone.status = projected.err().unwrap_or(ProjectionStatus::OnScreen);
                     }
                 }
                 entities.push(SceneEntity {
@@ -713,7 +798,7 @@ fn array_base(
 /// Whether an array role is a pointer to the array, and not the array itself.
 fn is_pointed(role: &ReadyRole) -> WbResult<bool> {
     match role.ty.as_deref() {
-        Some("ptr") | Some(SOURCE2_BONES) => Ok(true),
+        Some("ptr") | Some(SOURCE2_BONES) | Some(ROBRUN_RIG) => Ok(true),
         Some("inline") => Ok(false),
         ty => Err(TypedFailure::unsupported(
             format!(
@@ -765,7 +850,7 @@ fn evaluate_robrun_local(
 /// that is larger than the root allows.
 pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<EvaluatedRole> {
     if ready.ty.as_deref() == Some(ROBRUN_LOCAL_PLAYER) {
-        let entity = robrun_battle(root, ready, &[0x4a0, 0x88, 0x20])?;
+        let entity = robrun_battle_root(root, ready, &[0x4a0, 0x88, 0x20])?;
         return Ok(EvaluatedRole {
             role: ready.role,
             address: entity,
@@ -970,7 +1055,7 @@ pub fn evaluate_entity_list(
         }
     };
     if entity_list_role.ty.as_deref() == Some(ROBRUN_ENTITIES) {
-        let dictionary = robrun_battle(root, entity_list_role, &[0x518, 0x18])?;
+        let dictionary = robrun_battle_root(root, entity_list_role, &[0x518, 0x18])?;
         return il2cpp_dictionary_entities(root, dictionary, maximum);
     }
     let paged = entity_list_role.ty.as_deref() == Some(SOURCE2_PAGED);
@@ -1054,6 +1139,27 @@ pub fn evaluate_entity_list(
 }
 
 /// Reads the occupied values in an IL2CPP `Dictionary<Int32, entity>` in slot order.
+fn robrun_dictionary_entities(
+    root: &dyn MemoryAccess,
+    battle: u64,
+    maximum: usize,
+) -> WbResult<Vec<u64>> {
+    if let Ok(world) = read_u64(root, battle + 0x60)
+        && let Ok(dictionary) = read_u64(root, world + 0x18)
+        && let Ok(entities) = il2cpp_dictionary_entities(root, dictionary, maximum)
+        && !entities.is_empty()
+    {
+        return Ok(entities);
+    }
+    if let Ok(models) = read_u64(root, battle + 0x518)
+        && let Ok(dictionary) = read_u64(root, models + 0x18)
+        && let Ok(entities) = il2cpp_dictionary_entities(root, dictionary, maximum)
+    {
+        return Ok(entities);
+    }
+    Ok(Vec::new())
+}
+
 fn il2cpp_dictionary_entities(
     root: &dyn MemoryAccess,
     dictionary: u64,
@@ -1160,6 +1266,446 @@ fn project_role(
     Ok(scene::project_with_status(&matrix, position, width, height))
 }
 
+const ROBRUN_JOINT_NAMES: [&str; 22] = [
+    "M_spine_1_jnt",
+    "M_spine_2_jnt",
+    "M_spine_3_jnt",
+    "M_neck_jnt",
+    "M_head_1_jnt",
+    "M_head_2_jnt",
+    "L_arm_0_jnt",
+    "L_arm_1_jnt",
+    "L_arm_2_jnt",
+    "L_arm_3_jnt",
+    "R_arm_0_jnt",
+    "R_arm_1_jnt",
+    "R_arm_2_jnt",
+    "R_arm_3_jnt",
+    "L_leg_1_jnt",
+    "L_leg_2_jnt",
+    "L_leg_3_jnt",
+    "R_leg_1_jnt",
+    "R_leg_2_jnt",
+    "R_leg_3_jnt",
+    "L_foot_1_jnt",
+    "R_foot_1_jnt",
+];
+
+fn robrun_class_named(root: &dyn MemoryAccess, object: u64, wanted: &str) -> bool {
+    let Ok(class) = read_u64(root, object) else {
+        return false;
+    };
+    let Ok(name) = read_u64(root, class + 0x10) else {
+        return false;
+    };
+    let Ok(bytes) = root.read_exact(name, wanted.len() + 1) else {
+        return false;
+    };
+    bytes.get(wanted.len()) == Some(&0) && &bytes[..wanted.len()] == wanted.as_bytes()
+}
+
+fn robrun_views_updater(
+    root: &dyn MemoryAccess,
+    updater: u64,
+    battle_entities: u64,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<u64> {
+    if updater == 0 || depth == 0 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let valid = |updater| {
+        read_u64(root, updater + 0x150).ok() == Some(battle_entities)
+            && read_u64(root, updater + 0xe8).is_ok_and(|dictionary| {
+                read_i32(root, dictionary + DICTIONARY_COUNT)
+                    .is_ok_and(|count| (0..=4096).contains(&count))
+            })
+    };
+    if valid(updater) {
+        return Some(updater);
+    }
+    if robrun_class_named(root, updater, "zet") {
+        let views = read_u64(root, updater + 0x208).ok()?;
+        return valid(views).then_some(views);
+    }
+    if robrun_class_named(root, updater, "zex") {
+        return robrun_views_updater(
+            root,
+            read_u64(root, updater + 0x20).ok()?,
+            battle_entities,
+            depth - 1,
+            budget,
+        );
+    }
+    let list_offset = if robrun_class_named(root, updater, "zeg") {
+        0x38
+    } else if robrun_class_named(root, updater, "vri") {
+        0x10
+    } else {
+        return None;
+    };
+    let list = read_u64(root, updater + list_offset).ok()?;
+    let items = read_u64(root, list + 0x10).ok()?;
+    let count = read_i32(root, list + 0x18).ok()?;
+    for index in 0..count.clamp(0, 128) {
+        let child = read_u64(root, items + 0x20 + index as u64 * 8).ok()?;
+        if let Some(found) = robrun_views_updater(root, child, battle_entities, depth - 1, budget) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn robrun_find_view_dictionary(
+    root: &dyn MemoryAccess,
+    role: &ReadyRole,
+    battle: u64,
+) -> Option<u64> {
+    let battle_entities = read_u64(root, battle + 0xc0).ok()?;
+    if let Ok(game) = robrun_root(root, role, &[0x28])
+        && let Ok(processor) = read_u64(root, game + 0x88)
+        && let Ok(manager) = read_u64(root, processor + 0x50)
+        && let Ok(updater) = read_u64(root, manager + 0x58)
+        && let Some(updater) = robrun_views_updater(root, updater, battle_entities, 8, &mut 128)
+    {
+        return read_u64(root, updater + 0xe8).ok();
+    }
+    None
+}
+
+fn evaluate_robrun_rigs(
+    root: &dyn MemoryAccess,
+    role: &ReadyRole,
+    battle: u64,
+    listed: &[u64],
+    local: Option<u64>,
+    cache: &mut SceneEvaluationCache,
+) -> HashMap<u64, RobRunPose> {
+    let mut poses = HashMap::new();
+    if listed.is_empty() || std::env::var_os("MAKINGREST_ROBRUN_NO_RIGS").is_some() {
+        return poses;
+    }
+    let dictionary = match cache.robrun_views {
+        Some(dictionary) => dictionary,
+        None => {
+            let dictionary = robrun_find_view_dictionary(root, role, battle).unwrap_or(0);
+            cache.robrun_views = Some(dictionary);
+            dictionary
+        }
+    };
+    if dictionary == 0 {
+        return poses;
+    }
+    let Ok(count) = read_i32(root, dictionary + DICTIONARY_COUNT) else {
+        return poses;
+    };
+    if !(0..=4096).contains(&count) {
+        return poses;
+    }
+    let Ok(entries) = read_u64(root, dictionary + DICTIONARY_ENTRIES) else {
+        return poses;
+    };
+    let Ok(bytes) = root.read_exact(entries, count as usize * DICTIONARY_ENTRY_SIZE as usize)
+    else {
+        return poses;
+    };
+    let mut views = HashMap::new();
+    for entry in bytes.as_chunks::<{ DICTIONARY_ENTRY_SIZE as usize }>().0 {
+        let id = i32::from_le_bytes(entry[8..12].try_into().unwrap());
+        let view = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+        if view != 0 {
+            views.insert(id, view);
+        }
+    }
+    for &entity in listed {
+        if local == Some(entity) {
+            continue;
+        }
+        if let Some(rig) = cache.robrun_rigs.get(&entity) {
+            if let Some(pose) = robrun_sample_rig(root, rig) {
+                poses.insert(entity, pose);
+            }
+            continue;
+        }
+        let Ok(id) = read_i32(root, entity + 0x38) else {
+            continue;
+        };
+        let Some(&view) = views.get(&id) else {
+            continue;
+        };
+        let Some(rig) = robrun_map_rig(root, view) else {
+            continue;
+        };
+        if let Some(pose) = robrun_sample_rig(root, &rig) {
+            poses.insert(entity, pose);
+        }
+        cache.robrun_rigs.insert(entity, rig);
+    }
+    poses
+}
+
+fn robrun_descendant(parents: &[i32], mut index: i32, ancestor: i32) -> bool {
+    for _ in 0..128 {
+        if index == ancestor {
+            return true;
+        }
+        if index < 0 || index as usize >= parents.len() {
+            return false;
+        }
+        index = parents[index as usize];
+    }
+    false
+}
+
+fn robrun_map_rig(root: &dyn MemoryAccess, view: u64) -> Option<RobRunRig> {
+    let movement = read_u64(root, view + 0x20).ok()?;
+    let transform = read_u64(root, movement + 0x20).ok()?;
+    let native = read_u64(root, transform + 0x10).ok()?;
+    robrun_scene_debug(&format!(
+        "view={view:x} movement={movement:x} transform={transform:x} native={native:x}"
+    ));
+    robrun_map_native_rig(root, native)
+}
+
+fn robrun_map_native_rig(root: &dyn MemoryAccess, native: u64) -> Option<RobRunRig> {
+    let hierarchy = read_u64(root, native + 0x28).ok()?;
+    let root_index = read_i32(root, native + 0x30).ok()?;
+    let header = root.read_exact(hierarchy + 0x10, 0x28).ok()?;
+    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
+    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    robrun_scene_debug(&format!(
+        "native={native:x} hierarchy={hierarchy:x} root={root_index} count={count} transforms={transforms:x} parents={parents_address:x} pointers={pointers:x}"
+    ));
+    if count <= 0 || count > 2048 || root_index < 0 || root_index >= count {
+        return None;
+    }
+    let parent_bytes = root.read_exact(parents_address, count as usize * 4).ok()?;
+    let parents: Vec<i32> = parent_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| i32::from_le_bytes(*bytes))
+        .collect();
+    let pointer_bytes = root.read_exact(pointers, count as usize * 8).ok()?;
+    if u64::from_le_bytes(
+        pointer_bytes[root_index as usize * 8..root_index as usize * 8 + 8]
+            .try_into()
+            .unwrap(),
+    ) != native
+    {
+        return None;
+    }
+    let mut candidate = root_index;
+    for _ in 0..10 {
+        let mut joints = [-1i32; 22];
+        let mut ambiguous = false;
+        for index in 0..count {
+            if !robrun_descendant(&parents, index, candidate) {
+                continue;
+            }
+            let native = u64::from_le_bytes(
+                pointer_bytes[index as usize * 8..index as usize * 8 + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            if native == 0 {
+                continue;
+            }
+            let Ok(object) = read_u64(root, native + 0x20) else {
+                continue;
+            };
+            let Ok(name) = read_u64(root, object + 0x50) else {
+                continue;
+            };
+            let Ok(bytes) = root.read_exact(name, 32) else {
+                continue;
+            };
+            let length = bytes
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(bytes.len());
+            let Ok(name) = std::str::from_utf8(&bytes[..length]) else {
+                continue;
+            };
+            if let Some(joint) = ROBRUN_JOINT_NAMES.iter().position(|wanted| *wanted == name) {
+                if joints[joint] >= 0 && joint != 5 {
+                    ambiguous = true;
+                    break;
+                }
+                joints[joint] = index;
+            }
+        }
+        robrun_scene_debug(&format!(
+            "hierarchy={hierarchy:x} candidate={candidate} ambiguous={ambiguous} joints={joints:?}"
+        ));
+        if !ambiguous
+            && joints
+                .iter()
+                .enumerate()
+                .all(|(index, joint)| *joint >= 0 || index == 5)
+        {
+            let mut first = count;
+            for &index in &joints {
+                let mut index = index;
+                for _ in 0..128 {
+                    if index < 0 || index >= count {
+                        return None;
+                    }
+                    first = first.min(index);
+                    index = parents[index as usize];
+                }
+            }
+            return Some(RobRunRig {
+                hierarchy,
+                transforms,
+                parents: parents_address,
+                first: first as usize,
+                joints,
+            });
+        }
+        candidate = parents[candidate as usize];
+        if candidate < 0 || candidate >= count {
+            break;
+        }
+    }
+    None
+}
+
+fn robrun_mesh_point(
+    transforms: &[u8],
+    parents: &[i32],
+    first: usize,
+    index: i32,
+) -> Option<[f32; 3]> {
+    let local = index as usize - first;
+    let float = |index: usize, offset: usize| {
+        f32::from_le_bytes(
+            transforms[index * 48 + offset..index * 48 + offset + 4]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let mut value = [float(local, 0), float(local, 4), float(local, 8)];
+    let mut parent = parents[local];
+    for _ in 0..128 {
+        if parent == -1 {
+            return value.iter().all(|value| value.is_finite()).then_some(value);
+        }
+        if parent < 0 || (parent as usize) < first || parent as usize >= first + parents.len() {
+            return None;
+        }
+        let index = parent as usize - first;
+        let x = value[0] * float(index, 28);
+        let y = value[1] * float(index, 32);
+        let z = value[2] * float(index, 36);
+        let q = [
+            float(index, 12),
+            float(index, 16),
+            float(index, 20),
+            float(index, 24),
+        ];
+        let t = [
+            2.0 * (q[1] * z - q[2] * y),
+            2.0 * (q[2] * x - q[0] * z),
+            2.0 * (q[0] * y - q[1] * x),
+        ];
+        value = [
+            float(index, 0) + x + q[3] * t[0] + q[1] * t[2] - q[2] * t[1],
+            float(index, 4) + y + q[3] * t[1] + q[2] * t[0] - q[0] * t[2],
+            float(index, 8) + z + q[3] * t[2] + q[0] * t[1] - q[1] * t[0],
+        ];
+        parent = parents[index];
+    }
+    None
+}
+
+fn robrun_sample_rig(root: &dyn MemoryAccess, rig: &RobRunRig) -> Option<RobRunPose> {
+    let last = rig.joints.iter().copied().max()? as usize;
+    let count = last.checked_sub(rig.first)? + 1;
+    if count > 2048 {
+        return None;
+    }
+    let transforms = root
+        .read_exact(rig.transforms + rig.first as u64 * 48, count * 48)
+        .ok()?;
+    let parent_bytes = root
+        .read_exact(rig.parents + rig.first as u64 * 4, count * 4)
+        .ok()?;
+    let parents: Vec<i32> = parent_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| i32::from_le_bytes(*bytes))
+        .collect();
+    let mut points = [[0.0f32; 3]; 22];
+    for (joint, &index) in rig.joints.iter().enumerate() {
+        if index >= 0 {
+            points[joint] = robrun_mesh_point(&transforms, &parents, rig.first, index)?;
+        }
+    }
+    let role = |point: [f32; 3], address: u64| EvaluatedRole {
+        role: "world_position",
+        address,
+        ty: BONE_TYPE.into(),
+        bytes: point.into_iter().flat_map(f32::to_le_bytes).collect(),
+    };
+    let world_point = [
+        (points[20][0] + points[21][0]) * 0.5,
+        (points[20][1] + points[21][1]) * 0.5,
+        (points[20][2] + points[21][2]) * 0.5,
+    ];
+    let head_point = if rig.joints[5] >= 0 {
+        let delta = [
+            points[5][0] - points[4][0],
+            points[5][1] - points[4][1],
+            points[5][2] - points[4][2],
+        ];
+        if delta.iter().map(|value| value * value).sum::<f32>() >= 0.09 {
+            points[4]
+        } else {
+            [
+                points[4][0] + delta[0] * 0.5,
+                points[4][1] + delta[1] * 0.5,
+                points[4][2] + delta[2] * 0.5,
+            ]
+        }
+    } else {
+        points[4]
+    };
+    let bones = rig
+        .joints
+        .iter()
+        .enumerate()
+        .filter(|(_, index)| **index >= 0)
+        .map(|(index, native)| SceneBone {
+            index: index as u32,
+            raw: Some(EvaluatedRole {
+                role: "skeleton_root",
+                address: rig.transforms + *native as u64 * 48,
+                ty: BONE_TYPE.into(),
+                bytes: points[index]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            }),
+            screen: None,
+            status: ProjectionStatus::ReadFailed,
+            visibility: Visibility::Visible,
+        })
+        .collect();
+    Some(RobRunPose {
+        world: role(world_point, rig.hierarchy),
+        head: EvaluatedRole {
+            role: "head_position",
+            ..role(head_point, rig.hierarchy)
+        },
+        bones,
+    })
+}
+
 /// Resolves ROB RUN's UnityEntry and follows its current battle-model chain.
 fn robrun_root(root: &dyn MemoryAccess, role: &ReadyRole, offsets: &[u64]) -> WbResult<u64> {
     if !matches!(
@@ -1195,16 +1741,24 @@ fn robrun_root(root: &dyn MemoryAccess, role: &ReadyRole, offsets: &[u64]) -> Wb
                     let count =
                         u32::from_le_bytes(root.read_exact(object + 0x30, 4)?.try_into().unwrap());
                     for index in 0..count.min(256) {
-                        let native = read_u64(root, components + u64::from(index) * 0x10 + 8)?;
-                        let handle = read_u64(root, native + 0x18)? & !7;
-                        if handle == 0 {
-                            continue;
+                        let address = (|| {
+                            let native = read_u64(root, components + u64::from(index) * 0x10 + 8)?;
+                            let handle = read_u64(root, native + 0x18)? & !7;
+                            if handle == 0 {
+                                return Ok(0);
+                            }
+                            let mut address = read_u64(root, handle)?;
+                            for &offset in offsets {
+                                address = read_u64(root, address + offset)?;
+                            }
+                            Ok::<_, TypedFailure>(address)
+                        })();
+                        if let Ok(address) = address
+                            && address != 0
+                            && (offsets != [0x28] || robrun_class_named(root, address, "ago"))
+                        {
+                            return Ok(Some(address));
                         }
-                        let mut address = read_u64(root, handle)?;
-                        for &offset in offsets {
-                            address = read_u64(root, address + offset)?;
-                        }
-                        return Ok(Some(address));
                     }
                 }
                 let next = read_u64(root, node + 8)?;
@@ -1226,7 +1780,7 @@ fn robrun_root(root: &dyn MemoryAccess, role: &ReadyRole, offsets: &[u64]) -> Wb
     ))
 }
 
-fn robrun_battle(root: &dyn MemoryAccess, role: &ReadyRole, tail: &[u64]) -> WbResult<u64> {
+fn robrun_battle_root(root: &dyn MemoryAccess, role: &ReadyRole, tail: &[u64]) -> WbResult<u64> {
     robrun_root(
         root,
         role,
@@ -1235,6 +1789,166 @@ fn robrun_battle(root: &dyn MemoryAccess, role: &ReadyRole, tail: &[u64]) -> WbR
             .chain(tail.iter().copied())
             .collect::<Vec<_>>(),
     )
+}
+
+fn robrun_heap_search<T>(
+    root: &dyn MemoryAccess,
+    mut search: impl FnMut(u64, &[u8]) -> Option<T>,
+) -> Option<T> {
+    for region in root.regions().ok()? {
+        if !region.readable() || !region.writable() || region.size < 0x1000 {
+            continue;
+        }
+        let lo = region.base & !7;
+        let hi = region.base.saturating_add(region.size);
+        for address in (lo..hi).step_by(0x10000) {
+            let size = (hi - address).min(0x10000) as usize;
+            let Ok(bytes) = root.read_exact(address, size) else {
+                continue;
+            };
+            if let Some(found) = search(address, &bytes) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn robrun_character_class(root: &dyn MemoryAccess) -> Option<u64> {
+    let mut names = Vec::new();
+    robrun_heap_search(root, |address, bytes| {
+        for (index, window) in bytes.windows(4).enumerate() {
+            if window == b"ilb\0" {
+                names.push(address + index as u64);
+                if names.len() == 32 {
+                    return Some(());
+                }
+            }
+        }
+        None
+    });
+    robrun_heap_search(root, |address, bytes| {
+        for (index, value) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            let value = u64::from_le_bytes(*value);
+            if names.contains(&value) {
+                return (address + index as u64 * 8).checked_sub(0x10);
+            }
+        }
+        None
+    })
+}
+
+fn robrun_scene_debug(message: &str) {
+    if std::env::var_os("MAKINGREST_DEBUG_ROBRUN_SCENE").is_some() {
+        eprintln!("ROBRUN scene: {message}");
+    }
+}
+
+fn robrun_heap_characters(
+    root: &dyn MemoryAccess,
+    cache: &mut SceneEvaluationCache,
+    maximum: usize,
+) -> Option<Vec<u64>> {
+    let class = match cache.robrun_character_class {
+        Some(class) => class,
+        None => {
+            let class = robrun_character_class(root);
+            robrun_scene_debug(&format!("discovered class={class:?}"));
+            let class = class?;
+            cache.robrun_character_class = Some(class);
+            class
+        }
+    };
+    robrun_scene_debug(&format!("character class={class:x}"));
+    let mut entities = Vec::new();
+    robrun_heap_search(root, |address, bytes| {
+        for (index, value) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            if u64::from_le_bytes(*value) != class {
+                continue;
+            }
+            let entity = address + index as u64 * 8;
+            let Ok(transform) = read_u64(root, entity + 0x58) else {
+                continue;
+            };
+            let Ok(position) = root.read_exact(transform + 0x10, 12) else {
+                continue;
+            };
+            if !position.as_chunks::<4>().0.iter().all(|bytes| {
+                let value = f32::from_le_bytes(*bytes);
+                value.is_finite() && value.abs() < 1_000_000.0
+            }) {
+                continue;
+            }
+            let local = read_u64(root, entity + 0x260).is_ok_and(|value| value != 0);
+            if local {
+                continue;
+            }
+            let replicated = read_u64(root, entity + 0x40)
+                .and_then(|data| read_u64(root, data + 0x20))
+                .and_then(|common| read_u64(root, common + 0x20))
+                .and_then(|role| read_u64(root, role + 0x18))
+                .and_then(|description| read_u64(root, description + 0x10))
+                .is_ok_and(|name| name != 0);
+            if replicated && !entities.contains(&entity) {
+                entities.push(entity);
+                if entities.len() == maximum {
+                    return Some(());
+                }
+            }
+        }
+        None
+    });
+    robrun_scene_debug(&format!("heap characters={}", entities.len()));
+    (!entities.is_empty()).then_some(entities)
+}
+
+fn robrun_find_live_battle(root: &dyn MemoryAccess, battle: u64) -> Option<u64> {
+    let class = read_u64(root, battle).ok()?;
+    let lo = battle.saturating_sub(0x0800_0000) & !7;
+    let hi = battle.saturating_add(0x0800_0000);
+    robrun_find_battle_range(root, battle, class, lo, hi).or_else(|| {
+        let regions = root.regions().ok()?;
+        for region in regions {
+            if region.readable() && region.writable() && region.size >= 0x1000 {
+                let lo = region.base & !7;
+                let hi = region.base.saturating_add(region.size);
+                if let Some(found) = robrun_find_battle_range(root, battle, class, lo, hi) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    })
+}
+
+fn robrun_find_battle_range(
+    root: &dyn MemoryAccess,
+    battle: u64,
+    class: u64,
+    lo: u64,
+    hi: u64,
+) -> Option<u64> {
+    for address in (lo..hi).step_by(0x10000) {
+        let size = (hi - address).min(0x10000) as usize;
+        let Ok(bytes) = root.read_exact(address, size) else {
+            continue;
+        };
+        for (index, value) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            if u64::from_le_bytes(*value) != class {
+                continue;
+            }
+            let candidate = address + index as u64 * 8;
+            if candidate == battle {
+                continue;
+            }
+            if robrun_dictionary_entities(root, candidate, 4096)
+                .is_ok_and(|entities| !entities.is_empty())
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn robrun_battle_tail(
@@ -1247,13 +1961,18 @@ fn robrun_battle_tail(
         .try_fold(battle, |address, &offset| read_u64(root, address + offset))
 }
 
-/// ROB RUN has no separate head recipe. Its researched character ESP uses 1.75 m above the
-/// feet for a standing character, which also gives the overlay a perspective-scaled box height.
-fn robrun_head(world: &EvaluatedRole) -> EvaluatedRole {
+/// ROB RUN has no separate head recipe. Use its standing estimate only when no rendered pose is
+/// available, and the shorter seated estimate when InVehicleModel names a current vehicle.
+fn robrun_head(root: &dyn MemoryAccess, entity: u64, world: &EvaluatedRole) -> EvaluatedRole {
+    let seated = read_u64(root, entity + 0x1d0)
+        .and_then(|model| read_u64(root, model + 0x10))
+        .and_then(|id| read_i32(root, id + 0x18))
+        .is_ok_and(|id| id >= 0);
     let mut head = world.clone();
     head.role = "head_position";
     if let Some(bytes) = head.bytes.get_mut(4..8) {
-        let height = f32::from_le_bytes(bytes.try_into().unwrap()) + 1.75;
+        let height =
+            f32::from_le_bytes(bytes.try_into().unwrap()) + if seated { 1.05 } else { 1.75 };
         bytes.copy_from_slice(&height.to_le_bytes());
     }
     head
@@ -1442,6 +2161,12 @@ fn read_u64(root: &dyn MemoryAccess, address: u64) -> WbResult<u64> {
     let mut bytes = [0; POINTER_SIZE];
     bytes.copy_from_slice(&root.read_exact(address, POINTER_SIZE)?);
     Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_i32(root: &dyn MemoryAccess, address: u64) -> WbResult<i32> {
+    Ok(i32::from_le_bytes(
+        root.read_exact(address, 4)?.try_into().unwrap(),
+    ))
 }
 
 /// Reads the pointer to the next component. A null one stops the path.

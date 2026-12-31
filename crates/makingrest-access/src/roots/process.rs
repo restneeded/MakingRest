@@ -12,9 +12,9 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 #[cfg(windows)]
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx,
+    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx,
 };
 #[cfg(windows)]
 use windows::Win32::System::ProcessStatus::{
@@ -364,7 +364,7 @@ impl MemoryAccess for ProcessRoot {
 #[cfg(windows)]
 fn protection_name(protect: windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS) -> String {
     let guard = (protect.0 & PAGE_GUARD.0) != 0;
-    let base = protect.0 & !PAGE_GUARD.0;
+    let base = protect.0 & 0xff;
     let mut name = if protect.0 == PAGE_NOACCESS.0 || base == 0 {
         "noaccess".to_string()
     } else if base == PAGE_READONLY.0 {
@@ -373,6 +373,8 @@ fn protection_name(protect: windows::Win32::System::Memory::PAGE_PROTECTION_FLAG
         "rw".into()
     } else if base == PAGE_WRITECOPY.0 {
         "rwc".into()
+    } else if base == PAGE_EXECUTE.0 {
+        "x".into()
     } else if base == PAGE_EXECUTE_READ.0 {
         "rx".into()
     } else if base == PAGE_EXECUTE_READWRITE.0 {

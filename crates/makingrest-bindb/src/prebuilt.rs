@@ -196,7 +196,18 @@ fn apply_robrun(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
         evidence: Some("robrun-27459479-render-position".into()),
         carried_from: None,
     };
-    db.record_facts(&[position])?;
+    let rig = FactWrite {
+        binary_id: binary_id.into(),
+        kind: "binding".into(),
+        key: "robrun_native_rig".into(),
+        value: json!({"offset": 0}),
+        status: FactStatus::Confirmed,
+        confidence: Confidence::High,
+        source: source.clone(),
+        evidence: Some("robrun-27459479-native-rig".into()),
+        carried_from: None,
+    };
+    db.record_facts(&[position, rig])?;
     roles.push((
         RoleBinding {
             role: "world_position".into(),
@@ -211,14 +222,52 @@ fn apply_robrun(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
         },
         true,
     ));
-    for role in [
-        "head_position",
-        "health",
-        "armor",
-        "team",
-        "name",
-        "skeleton_root",
-    ] {
+    roles.push((
+        RoleBinding {
+            role: "skeleton_root".into(),
+            source: Some(FactKey {
+                kind: "binding".into(),
+                key: "robrun_native_rig".into(),
+            }),
+            ty: Some("robrun_rig".into()),
+            path: vec![],
+            evidence: vec!["robrun-27459479-native-rig".into()],
+            ..Default::default()
+        },
+        true,
+    ));
+    roles.push((
+        RoleBinding {
+            role: "bone_links".into(),
+            links: Some(vec![
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 4),
+                (4, 5),
+                (3, 6),
+                (6, 7),
+                (7, 8),
+                (8, 9),
+                (3, 10),
+                (10, 11),
+                (11, 12),
+                (12, 13),
+                (0, 14),
+                (14, 15),
+                (15, 16),
+                (16, 20),
+                (0, 17),
+                (17, 18),
+                (18, 19),
+                (19, 21),
+            ]),
+            evidence: vec!["robrun-27459479-native-rig".into()],
+            ..Default::default()
+        },
+        true,
+    ));
+    for role in ["head_position", "health", "armor", "team", "name"] {
         roles.push((
             RoleBinding {
                 role: role.into(),

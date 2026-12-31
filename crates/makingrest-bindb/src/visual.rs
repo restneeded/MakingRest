@@ -41,7 +41,8 @@ const ANGLES: &[&str] = &["f32[2]", "f32[3]", "f64[2]", "f64[3]"];
 const CROSSHAIRS: &[&str] = &["u32", "i32", "ptr", "f32[2]"];
 /// Source2 world bones have a position at the start of each 32-byte record.
 pub const SOURCE2_BONES: &str = "source2_bones";
-const BONE_ARRAYS: &[&str] = &["ptr", "inline", SOURCE2_BONES];
+pub const ROBRUN_RIG: &str = "robrun_rig";
+const BONE_ARRAYS: &[&str] = &["ptr", "inline", SOURCE2_BONES, ROBRUN_RIG];
 /// A Unity camera behind its managed object, with separate view and projection matrices.
 pub const UNITY_CAMERA: &str = "unity_camera";
 /// An IL2CPP `Dictionary<Int32, entity>` with 24-byte sparse entries.
@@ -816,6 +817,7 @@ fn canonical(ty: &str) -> Option<String> {
         "inline"
             | SOURCE2_PAGED
             | SOURCE2_BONES
+            | ROBRUN_RIG
             | UNITY_CAMERA
             | IL2CPP_DICTIONARY
             | ROBRUN_CAMERA
@@ -861,6 +863,7 @@ fn role_type(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<St
                 "ptr"
                     | SOURCE2_PAGED
                     | SOURCE2_BONES
+                    | ROBRUN_RIG
                     | UNITY_CAMERA
                     | IL2CPP_DICTIONARY
                     | ROBRUN_CAMERA
@@ -870,6 +873,7 @@ fn role_type(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<St
             ) | (
                 SOURCE2_PAGED
                     | SOURCE2_BONES
+                    | ROBRUN_RIG
                     | UNITY_CAMERA
                     | IL2CPP_DICTIONARY
                     | ROBRUN_CAMERA
