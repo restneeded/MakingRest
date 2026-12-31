@@ -157,6 +157,14 @@ public:
     Host& operator=(const Host&) = delete;
 
     ~Host() {
+        // A borrowed NVIDIA/SteelSeries window outlives this cheat. Present one transparent
+        // frame before restoring it, or its compositor can retain the last boxes on screen.
+        if (borrowed_window_ && context_ && target_view_ && swap_chain_) {
+            const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            context_->OMSetRenderTargets(1, &target_view_, nullptr);
+            context_->ClearRenderTargetView(target_view_, clear);
+            swap_chain_->Present(0, 0);
+        }
         if (dx11_ready_) ImGui_ImplDX11_Shutdown();
         if (win32_ready_) ImGui_ImplWin32_Shutdown();
         if (imgui_) ImGui::DestroyContext(imgui_);
@@ -272,10 +280,12 @@ public:
         keep_windows_on_screen();
         ImGui::Render();
         set_click_through(!(makingrest_overlay_menu_visible() && ImGui::GetIO().WantCaptureMouse));
-        if (!shown_) {
+        if (!shown_ && !kBorrowTrustedWindow && !kDiscordFramebuffer) {
             Sleep(16);
             return true;
         }
+        // Trusted hosts still need transparent frames while the target has no visible area;
+        // otherwise they retain the last scene even though this overlay is logically hidden.
         if (!resize_buffers()) return false;
         const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         context_->OMSetRenderTargets(1, &target_view_, nullptr);
