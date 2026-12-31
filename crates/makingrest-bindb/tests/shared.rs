@@ -79,6 +79,35 @@ fn a_snapshot_is_there_after_a_restart() {
 }
 
 #[test]
+fn a_cache_can_mix_artifact_versions() {
+    let v2 = |changes: Value| {
+        let mut all = json!({
+            "schema_version": 2, "provenance": "static_tool", "learned_at": 1_700_000_000_123u64,
+        });
+        let changes = changes.as_object().unwrap().clone();
+        all.as_object_mut().unwrap().extend(changes);
+        artifact(all)
+    };
+    let list = json!({"artifact_role": "entity_list", "artifact_key": "entity_list/a"});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bin.db");
+    for (sequence, snapshot) in [
+        (1, [revision(1, "validated"), v2(list.clone())]),
+        (
+            2,
+            [v2(json!({"revision": 2, "supersedes": 1})), artifact(list)],
+        ),
+    ] {
+        let mut db = BinaryDb::open(&path).unwrap();
+        db.replace_shared_snapshot(sequence, &snapshot).unwrap();
+        drop(db);
+        let (found, mut envelopes) = read_only(&path).load_shared_snapshot().unwrap();
+        envelopes.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+        assert_eq!((found, &envelopes[..]), (sequence, &snapshot[..]));
+    }
+}
+
+#[test]
 fn a_retraction_holds_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bin.db");

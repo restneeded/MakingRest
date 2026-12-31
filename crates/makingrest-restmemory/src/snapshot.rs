@@ -4,12 +4,14 @@ use crate::Error;
 use crate::artifact::{
     ArtifactQuery, ArtifactSlot, ContentHash, Purpose, SealedArtifact, eligible, unhex,
 };
-use makingrest_bindb::restmemory::{ArtifactEnvelope, SCHEMA_VERSION};
+use makingrest_bindb::restmemory::ArtifactEnvelope;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+/// The version of the manifest, which has nothing to do with that of the artifacts it names.
+const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// The largest manifest that is signed or parsed, which is over 200,000 hashes.
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
@@ -77,7 +79,7 @@ impl SnapshotManifest {
             hashes
         };
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: MANIFEST_SCHEMA_VERSION,
             snapshot_sequence,
             created_at,
             artifacts: hashes(artifacts),
@@ -91,7 +93,7 @@ impl SnapshotManifest {
 
     fn is_valid(&self) -> bool {
         let ordered = |hashes: &[ContentHash]| hashes.is_sorted_by(|a, b| a < b);
-        self.schema_version == SCHEMA_VERSION
+        self.schema_version == MANIFEST_SCHEMA_VERSION
             && self.snapshot_sequence > 0
             && ordered(&self.artifacts)
             && ordered(&self.retractions)

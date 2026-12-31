@@ -508,6 +508,75 @@ fn content_hashes_are_deterministic_and_cover_every_field() {
     assert_eq!(ContentHash::parse(&text.to_uppercase()), None);
 }
 
+/// `artifact` in version 2.
+fn v2(artifact: Value) -> Value {
+    let learned = json!({
+        "schema_version": 2, "provenance": "static_tool", "learned_at": 1_700_000_000_123u64,
+    });
+    with(artifact, learned)
+}
+
+#[test]
+fn version_1_artifacts_and_manifests_keep_their_text_and_hash() {
+    let seal = |artifact: Value| SealedArtifact::seal(envelope(&artifact)).unwrap();
+    // Both literals are from before version 2.
+    let text = r#"{"schema_version":1,"game_slug":"example-game","binary_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","module_name":"game-win64.exe","arch":"x86_64","byte_size":4096,"engine":"unreal","artifact_role":"camera","artifact_key":"camera/view_matrix","artifact_value":{"offset":16,"rows":4,"columns":4},"evidence_digest":"0000000000000000000000000000000000000000000000000000000000000001","revision":1,"supersedes":null,"readiness":"validated","valid_from":null,"valid_until":null}"#;
+    let old = SealedArtifact::seal(ArtifactEnvelope::from_json(text).unwrap()).unwrap();
+    assert_eq!(old.canonical_json(), text);
+    assert_eq!(
+        old.hash().to_string(),
+        "de52cb1322757672033aeac09dfdc167956165d53c12bc97a42baea7f875a25d"
+    );
+
+    // The hash of version 2 covers the new fields.
+    let new = seal(v2(camera(1, "validated")));
+    for change in [json!({"provenance": "human"}), json!({"learned_at": 1})] {
+        let other = seal(with(v2(camera(1, "validated")), change));
+        assert_ne!(other.hash(), new.hash());
+    }
+
+    // The manifest is of version 1, whatever the artifacts are.
+    for artifact in [camera(1, "validated"), v2(camera(1, "validated"))] {
+        let memory = memory();
+        let hash = submit(&memory, artifact).unwrap().hash();
+        let snapshot = memory.publish(&signer(), 100).unwrap();
+        let expected = format!(
+            r#"{{"schema_version":1,"snapshot_sequence":1,"created_at":100,"artifacts":["{hash}"],"retractions":[]}}"#
+        );
+        assert_eq!(snapshot.manifest, expected);
+    }
+}
+
+#[test]
+fn histories_and_snapshots_can_mix_artifact_versions() {
+    let memory = memory();
+    let mut client = client();
+    submit(&memory, camera(1, "validated")).unwrap();
+    submit(&memory, player(1, "validated")).unwrap();
+    let old = memory.publish(&signer(), 1).unwrap();
+    client.apply(&old, contents(&memory, &old)).unwrap();
+
+    let camera_2 = submit(&memory, v2(camera(2, "validated"))).unwrap();
+    let mixed = memory.publish(&signer(), 2).unwrap();
+    client.apply(&mixed, contents(&memory, &mixed)).unwrap();
+    let both = [("camera".to_string(), 2), ("local_player".to_string(), 1)];
+    assert_eq!(live(&client), both);
+    assert_eq!(memory.artifact(&camera_2.hash()).unwrap(), Some(camera_2));
+
+    // A retraction of either version takes back values of both, also in a rollback.
+    submit(&memory, camera(3, "retracted")).unwrap();
+    submit(&memory, v2(player(2, "retracted"))).unwrap();
+    for target in [1, 2] {
+        let rollback = memory.rollback(&signer(), target, 3).unwrap();
+        client
+            .apply(&rollback, contents(&memory, &rollback))
+            .unwrap();
+        assert!(live(&client).is_empty());
+    }
+    let slot = slot(&camera(1, "validated"));
+    assert_eq!(revisions(&memory, &slot), [1, 2, 3]);
+}
+
 #[test]
 fn a_snapshot_has_current_artifacts_and_retractions() {
     let memory = memory();

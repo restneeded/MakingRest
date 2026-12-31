@@ -10,14 +10,19 @@ use crate::facts::{BinaryRow, FactRecord};
 use crate::visual::{self, Location, ReadyRole, RoleBinding};
 use makingrest_wbcore::address::AddressRef;
 use makingrest_wbcore::ids::unhex;
+use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{FactStatus, TypedFailure};
-use serde::de::value::MapAccessDeserializer;
+use serde::de::value::{Error as ValueError, MapAccessDeserializer, StrDeserializer};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::marker::PhantomData;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// The version of the artifacts that are made here. Those of [`FIRST_SCHEMA_VERSION`] are
+/// still read, and written again exactly as they were.
+pub const SCHEMA_VERSION: u32 = 2;
+/// The version from before artifacts had `provenance` and `learned_at`.
+pub const FIRST_SCHEMA_VERSION: u32 = 1;
 /// The largest JSON text of one artifact that is parsed.
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024;
 pub const MAX_KEY: usize = 128;
@@ -69,10 +74,13 @@ impl fmt::Display for RestMemoryError {
             Self::TooLarge => write!(f, "artifact is over {MAX_ARTIFACT_BYTES} bytes"),
             Self::Malformed { line, column } => write!(
                 f,
-                "artifact is not a closed schema {SCHEMA_VERSION} object (line {line}, column {column})"
+                "artifact is not a closed schema {FIRST_SCHEMA_VERSION} or {SCHEMA_VERSION} object (line {line}, column {column})"
             ),
             Self::UnsupportedVersion(version) => {
-                write!(f, "schema_version {version} is not {SCHEMA_VERSION}")
+                write!(
+                    f,
+                    "schema_version {version} is not {FIRST_SCHEMA_VERSION} or {SCHEMA_VERSION}"
+                )
             }
             Self::InvalidField(field) => write!(f, "invalid {field}"),
             Self::ValueRoleMismatch(role) => {
@@ -354,6 +362,16 @@ pub struct ArtifactEnvelope {
     pub valid_from: Option<i64>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub valid_until: Option<i64>,
+    // Version 1 has neither of these and version 2 has both, which `validate` checks. They are
+    // left out when absent, so that the text and hash of version 1 never change.
+    /// How the primary fact of the artifact was learned.
+    #[serde(default, deserialize_with = "provenance")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    /// When the primary fact was last updated, in Unix milliseconds.
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned_at: Option<u64>,
 }
 
 impl ArtifactEnvelope {
@@ -375,9 +393,11 @@ impl ArtifactEnvelope {
 
     /// Checks everything the contract says of a single record.
     pub fn validate(&self) -> Result<(), RestMemoryError> {
-        if self.schema_version != SCHEMA_VERSION {
-            return Err(RestMemoryError::UnsupportedVersion(self.schema_version));
-        }
+        let learned = match self.schema_version {
+            FIRST_SCHEMA_VERSION => false,
+            SCHEMA_VERSION => true,
+            version => return Err(RestMemoryError::UnsupportedVersion(version)),
+        };
         let window = match (self.valid_from, self.valid_until) {
             (Some(from), Some(until)) => from < until,
             _ => true,
@@ -394,6 +414,8 @@ impl ArtifactEnvelope {
             ),
             (is_sha256(&self.evidence_digest), "evidence_digest"),
             (window, "valid_until"),
+            (self.provenance.is_some() == learned, "provenance"),
+            (self.learned_at.is_some() == learned, "learned_at"),
         ] {
             if !ok {
                 return Err(RestMemoryError::InvalidField(field));
@@ -528,8 +550,8 @@ impl From<RestMemoryError> for ConversionError {
     }
 }
 
-/// What an artifact says besides its role and value. Facts have none of it, so the caller
-/// gives all of it.
+/// What an artifact says besides its role, its value, and how and when that was learned. Facts
+/// have none of it, so the caller gives all of it.
 #[derive(Debug, Clone, Copy)]
 pub struct ArtifactContext<'a> {
     pub game_slug: &'a str,
@@ -541,12 +563,20 @@ pub struct ArtifactContext<'a> {
     pub readiness: Readiness,
 }
 
+/// How and when a fact was learned, which is all an artifact says of where it is from.
+#[derive(Debug, Clone, Copy)]
+struct Learned {
+    provenance: Provenance,
+    at: u64,
+}
+
 impl ArtifactContext<'_> {
     fn envelope(
         &self,
         role: ArtifactRole,
         name: &str,
         value: ArtifactValue,
+        learned: Learned,
     ) -> Result<ArtifactEnvelope, ConversionError> {
         let binary = self.binary;
         let engine = match binary.engine.as_deref() {
@@ -575,6 +605,8 @@ impl ArtifactContext<'_> {
             readiness: self.readiness,
             valid_from: None,
             valid_until: None,
+            provenance: Some(learned.provenance),
+            learned_at: Some(learned.at),
         };
         artifact.validate()?;
         Ok(artifact)
@@ -604,11 +636,12 @@ impl ArtifactContext<'_> {
         }
     }
 
-    /// Checks that `fact` is a current, confirmed fact of the binary, and has a source.
+    /// Checks that `fact` is a current, confirmed fact of the binary, and has a source. The
+    /// newest source says how it was learned, and of several at one time the last one.
     ///
-    /// What a source says is local-only and is never copied: the evidence digest of the caller
-    /// is what refers to the evidence.
-    fn check_fact(&self, fact: &FactRecord) -> Result<(), ConversionError> {
+    /// Everything else a source says is local-only and is never copied: the evidence digest of
+    /// the caller is what refers to the evidence.
+    fn check_fact(&self, fact: &FactRecord) -> Result<Learned, ConversionError> {
         if fact.binary_id != self.binary.binary_id {
             return Err(ConversionError::BinaryMismatch);
         }
@@ -622,15 +655,17 @@ impl ArtifactContext<'_> {
                 return Err(ConversionError::Unconfirmed);
             }
         }
-        if fact.sources.is_empty() {
-            return Err(ConversionError::NoSource);
-        }
-        Ok(())
+        let newest = fact.sources.iter().max_by_key(|source| source.at);
+        Ok(Learned {
+            provenance: newest.ok_or(ConversionError::NoSource)?.provenance,
+            at: fact.updated_at,
+        })
     }
 }
 
 /// Makes the artifact of `role` from the visual roles in `facts`, which are the current facts
-/// of the binary. Every fact the artifact depends on has to be confirmed.
+/// of the binary. Every fact the artifact depends on has to be confirmed. The binding of the
+/// role itself is the primary one, whose provenance and time the artifact has.
 ///
 /// A layout starts at `offset`, an RVA in the module or for visibility an offset into the
 /// entity. For each of `offsets` the pointer there is read and the offset is added to it. That
@@ -670,8 +705,10 @@ pub fn visual_artifact(
     {
         return Err(ConversionError::BinaryMismatch);
     }
+    let binding = |name| only_fact(facts, "binding", &format!("visual::{name}"), name);
+    let learned = context.check_fact(binding(name)?)?;
     for name in [Some(name), other].into_iter().flatten() {
-        let fact = only_fact(facts, "binding", &format!("visual::{name}"), name)?;
+        let fact = binding(name)?;
         context.check_fact(fact)?;
         let binding: RoleBinding = serde_json::from_value(fact.value.clone())
             .map_err(|_| ConversionError::InvalidFact(name))?;
@@ -723,7 +760,7 @@ pub fn visual_artifact(
         }
         _ => ArtifactValue::Layout(layout(context, role, main)?),
     };
-    context.envelope(role, name, value)
+    context.envelope(role, name, value, learned)
 }
 
 /// Makes the artifact of a confirmed `signature` fact. Its key becomes a part of the artifact
@@ -733,7 +770,7 @@ pub fn signature_artifact(
     fact: &FactRecord,
 ) -> Result<ArtifactEnvelope, ConversionError> {
     const INVALID: ConversionError = ConversionError::InvalidFact("signature");
-    context.check_fact(fact)?;
+    let learned = context.check_fact(fact)?;
     if fact.kind != "signature" {
         return Err(INVALID);
     }
@@ -765,7 +802,7 @@ pub fn signature_artifact(
         bytes,
         offset: None,
     });
-    context.envelope(ArtifactRole::Signature, &fact.key, value)
+    context.envelope(ArtifactRole::Signature, &fact.key, value, learned)
 }
 
 /// Why the local facts could not be asked for artifacts at all. It is never a miss, so that
@@ -858,8 +895,12 @@ fn local_artifacts_at(
         offset: Some(0),
         ..Default::default()
     });
+    let learned = Learned {
+        provenance: Provenance::default(),
+        at: 0,
+    };
     context
-        .envelope(ArtifactRole::Camera, "probe", probe)
+        .envelope(ArtifactRole::Camera, "probe", probe, learned)
         .map_err(LocalQueryError::Context)?;
 
     let mut found = LocalArtifacts {
@@ -1052,6 +1093,15 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
+/// Like [`present`], and only a string. The derived enum also accepts `{"variant": null}`.
+fn provenance<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Provenance>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    let known = Provenance::deserialize(StrDeserializer::<ValueError>::new(&text));
+    known
+        .map(Some)
+        .map_err(|_| D::Error::custom("unknown provenance"))
+}
+
 /// A type that is only read from a JSON object. Derived structs also accept an array.
 trait FromObject: Sized {
     fn from_object<'de, A: MapAccess<'de>>(map: A) -> Result<Self, A::Error>;
@@ -1128,7 +1178,6 @@ mod tests {
     use super::*;
     use crate::facts::FactWrite;
     use makingrest_wbcore::Source;
-    use makingrest_wbcore::source::Provenance;
     use serde_json::{Value, json};
 
     fn sample() -> Value {
@@ -1150,6 +1199,13 @@ mod tests {
             "valid_from": null,
             "valid_until": null,
         })
+    }
+
+    /// The same artifact in the version that is made now.
+    fn sample_v2() -> Value {
+        with(json!({
+            "schema_version": 2, "provenance": "static_tool", "learned_at": 1_700_000_000_123u64,
+        }))
     }
 
     fn with(changes: Value) -> Value {
@@ -1194,6 +1250,83 @@ mod tests {
     fn a_valid_artifact_round_trips() {
         let artifact = parse(&sample()).unwrap();
         assert_eq!(serde_json::to_value(&artifact).unwrap(), sample());
+    }
+
+    #[test]
+    fn version_1_has_neither_new_field() {
+        let artifact = parse(&sample()).unwrap();
+        assert_eq!((artifact.provenance, artifact.learned_at), (None, None));
+        assert_eq!(serde_json::to_value(&artifact).unwrap(), sample());
+        for (field, value) in [("provenance", json!("human")), ("learned_at", json!(1))] {
+            let mut artifact = sample();
+            artifact[field] = value;
+            assert_eq!(parse(&artifact), Err(RestMemoryError::InvalidField(field)));
+        }
+    }
+
+    #[test]
+    fn version_2_requires_both_new_fields() {
+        let artifact = parse(&sample_v2()).unwrap();
+        assert_eq!(artifact.provenance, Some(Provenance::StaticTool));
+        assert_eq!(artifact.learned_at, Some(1_700_000_000_123));
+        assert_eq!(serde_json::to_value(&artifact).unwrap(), sample_v2());
+        for field in ["provenance", "learned_at"] {
+            let mut missing = sample_v2();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_eq!(parse(&missing), Err(RestMemoryError::InvalidField(field)));
+        }
+
+        let v2 = |field: &str, value: Value| {
+            let mut artifact = sample_v2();
+            artifact[field] = value;
+            parse(&artifact)
+        };
+        for known in [
+            "runtime_read",
+            "static_tool",
+            "reflection",
+            "derived",
+            "human",
+        ] {
+            let artifact = v2("provenance", json!(known)).unwrap();
+            assert_eq!(serde_json::to_value(artifact.provenance).unwrap(), known);
+        }
+        for bad in [
+            json!("private-tool"),
+            json!({"human": null}),
+            json!(null),
+            json!(1),
+        ] {
+            assert_malformed(v2("provenance", bad));
+        }
+        for bad in [json!("1"), json!(-1), json!(1.5), json!(null)] {
+            assert_malformed(v2("learned_at", bad));
+        }
+    }
+
+    #[test]
+    fn a_history_can_mix_versions() {
+        let v2 = |number: u64, readiness: &str| {
+            let mut artifact = sample_v2();
+            artifact["revision"] = json!(number);
+            artifact["supersedes"] = json!((number > 1).then(|| number - 1));
+            artifact["readiness"] = json!(readiness);
+            parse(&artifact).unwrap()
+        };
+        for history in [
+            [
+                revision(1, "validated"),
+                v2(2, "validated"),
+                revision(3, "stale"),
+            ],
+            [
+                v2(1, "validated"),
+                revision(2, "validated"),
+                v2(3, "retracted"),
+            ],
+        ] {
+            assert_eq!(validate_history(&history), Ok(&history[2]));
+        }
     }
 
     #[test]
@@ -1296,11 +1429,14 @@ mod tests {
 
     #[test]
     fn unsupported_versions_are_rejected() {
-        for version in [0, 2] {
-            assert_eq!(
-                parse(&with(json!({"schema_version": version}))),
-                Err(RestMemoryError::UnsupportedVersion(version))
-            );
+        for version in [0, 3, u32::MAX] {
+            for mut artifact in [sample(), sample_v2()] {
+                artifact["schema_version"] = json!(version);
+                assert_eq!(
+                    parse(&artifact),
+                    Err(RestMemoryError::UnsupportedVersion(version))
+                );
+            }
         }
         for bad in [json!("1"), json!(1.0), json!(-1), json!(null)] {
             assert_malformed(parse(&with(json!({"schema_version": bad}))));
@@ -1674,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn the_envelope_has_only_what_the_caller_and_the_value_say() {
+    fn the_envelope_has_only_what_the_caller_and_the_facts_say() {
         let binary = binary();
         let context = ArtifactContext {
             revision: 3,
@@ -1687,8 +1823,68 @@ mod tests {
             with(json!({
                 "arch": "x64", "artifact_value": {"offset": 0x1000, "rows": 4, "columns": 4},
                 "evidence_digest": DIGEST, "revision": 3, "supersedes": 2,
+                "schema_version": 2, "provenance": "runtime_read", "learned_at": 1,
             }))
         );
+    }
+
+    #[test]
+    fn provenance_and_time_are_those_of_the_primary_fact() {
+        /// Learned at 500, with a newest source that is neither the first nor the last.
+        fn learn(fact: &mut FactRecord) {
+            fact.updated_at = 500;
+            let of = |provenance, at| {
+                let mut source = fact.sources[0].clone();
+                (source.provenance, source.at) = (provenance, at);
+                source.tool = "private-tool".into();
+                source.version = "private-version".into();
+                source
+            };
+            fact.sources = vec![
+                of(Provenance::Human, 10),
+                of(Provenance::Reflection, 30),
+                of(Provenance::StaticTool, 20),
+            ];
+        }
+        #[track_caller]
+        fn assert_learned(artifact: &ArtifactEnvelope, provenance: Provenance, at: u64) {
+            assert_eq!(artifact.schema_version, 2);
+            assert_eq!(artifact.provenance, Some(provenance));
+            assert_eq!(artifact.learned_at, Some(at));
+            let text = serde_json::to_string(artifact).unwrap();
+            assert!(!text.contains("private") && !text.contains("somebody"));
+        }
+        let binary = binary();
+        let context = context(&binary);
+        for (role, name) in CONVERTIBLE.into_iter().zip([
+            "view_matrix",
+            "entity_list",
+            "local_player",
+            "visibility",
+            "bone_links",
+        ]) {
+            let primary = format!("visual::{name}");
+            let mut facts = recipe();
+            learn(at(&mut facts, &primary));
+            let artifact = visual_artifact(&context, &facts, role).unwrap();
+            assert_learned(&artifact, Provenance::Reflection, 500);
+            // The facts it only depends on do not count.
+            let mut facts = recipe();
+            facts
+                .iter_mut()
+                .filter(|f| f.key != primary)
+                .for_each(learn);
+            let artifact = visual_artifact(&context, &facts, role).unwrap();
+            assert_learned(&artifact, Provenance::RuntimeRead, 1);
+        }
+        let mut signature = signature();
+        learn(&mut signature);
+        let artifact = signature_artifact(&context, &signature).unwrap();
+        assert_learned(&artifact, Provenance::Reflection, 500);
+        // Of sources at the same time the one that was recorded last is the newest.
+        signature.sources.iter_mut().for_each(|s| s.at = 30);
+        let artifact = signature_artifact(&context, &signature).unwrap();
+        assert_learned(&artifact, Provenance::StaticTool, 500);
     }
 
     #[test]
