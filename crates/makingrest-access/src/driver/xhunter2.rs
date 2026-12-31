@@ -286,6 +286,13 @@ mod windows_imp {
             process_information_length: u32,
             return_length: *mut u32,
         ) -> NtStatus;
+        fn NtReadVirtualMemory(
+            process_handle: Handle,
+            base_address: *const c_void,
+            buffer: *mut c_void,
+            number_of_bytes_to_read: usize,
+            number_of_bytes_read: *mut usize,
+        ) -> NtStatus;
         fn NtQueryVirtualMemory(
             process_handle: Handle,
             base_address: *const c_void,
@@ -750,6 +757,22 @@ mod windows_imp {
                 return Err("the requested address range is invalid".into());
             }
             let mut output = vec![0u8; len];
+            // CMD_OPEN_PROC returns a full-access handle in this process. Reading through it avoids
+            // one encrypted driver round trip for every small field in a streamed scene. Keep the
+            // driver read as the compatibility path if a handle does not permit virtual reads.
+            let mut direct = 0usize;
+            let status = unsafe {
+                NtReadVirtualMemory(
+                    self.process as Handle,
+                    address as *const c_void,
+                    output.as_mut_ptr() as *mut c_void,
+                    len,
+                    &mut direct,
+                )
+            };
+            if status == 0 && direct == len {
+                return Ok(output);
+            }
             let mut offset = 0usize;
             while offset < len {
                 let chunk = (len - offset).min(0x1000);
