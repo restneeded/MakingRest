@@ -321,6 +321,119 @@ fn an_artifact_of_another_binary_module_or_architecture_changes_nothing() {
     assert_eq!(db.facts("not-a-hash").unwrap(), []);
 }
 
+fn skeleton_recipe() -> ArtifactEnvelope {
+    let value = json!({
+        "root": "spine_1",
+        "joints": ["spine_1", "spine_2", "neck", "head_1", "right_foot_1"],
+        "links": [["neck", "head_1"], ["right_foot_1", "spine_1"], ["spine_1", "spine_2"]],
+    });
+    changed(&snapshot()[3], json!({"artifact_value": value}))
+}
+
+/// A DB with numeric links and a skeleton of this type, or none.
+fn skeleton(ty: Option<&str>) -> BinaryDb {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    db.upsert_binary(&row(&id())).unwrap();
+    let bones = json!({"offset": 0x70, "ty": "ptr"});
+    record(&mut db, &id(), "field", "Entity::bones", bones);
+    if let Some(ty) = ty {
+        sourced(&mut db, "skeleton_root", "field", "Entity::bones", ty);
+    }
+    role(&mut db, "bone_links", json!({"links": [[5, 6]]}));
+    db
+}
+
+fn fact_id(db: &BinaryDb, kind: &str, key: &str) -> i64 {
+    db.find_fact(&id(), kind, key).unwrap().unwrap().id
+}
+
+#[track_caller]
+fn assert_kinds_agree(db: &BinaryDb) {
+    let all = db.facts(&id()).unwrap();
+    for kind in ["binding", "field", "signature"] {
+        let of_kind: Vec<_> = all.iter().filter(|f| f.kind == kind).cloned().collect();
+        assert_eq!(db.facts_of_kind(&id(), kind).unwrap(), of_kind, "{kind}");
+    }
+}
+
+#[test]
+fn a_skeleton_recipe_is_replayed_as_the_bone_indexes_of_a_rig() {
+    let mut db = skeleton(Some("robrun_rig"));
+    db.replace_shared_snapshot(1, &[skeleton_recipe()]).unwrap();
+    let facts = projected(&db);
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].key, "visual::bone_links");
+    assert_eq!(facts[0].value["links"], json!([[0, 1], [0, 21], [3, 4]]));
+    let all = db.facts(&id()).unwrap();
+    let bound = all.iter().filter(|f| f.key == "visual::bone_links");
+    assert_eq!(bound.count(), 1);
+    // The root is a binding that a field locates, so no kind alone has all of it.
+    assert_kinds_agree(&db);
+
+    for changes in [
+        json!({"revision": 2, "readiness": "retracted"}),
+        json!({"revision": 2, "valid_from": 1, "valid_until": 2}),
+    ] {
+        let mut db = skeleton(Some("robrun_rig"));
+        db.replace_shared_snapshot(1, &[changed(&skeleton_recipe(), changes)])
+            .unwrap();
+        assert_eq!(projected(&db), []);
+        let all = db.facts(&id()).unwrap();
+        let local = all.iter().find(|f| f.key == "visual::bone_links").unwrap();
+        assert!(local.stale);
+        assert_eq!(local.value["links"], json!([[5, 6]]));
+    }
+}
+
+#[test]
+fn a_skeleton_recipe_without_a_usable_rig_changes_nothing() {
+    let rig = || skeleton(Some("robrun_rig"));
+    let mut cases = vec![("missing", skeleton(None))];
+    for ty in ["ptr", "inline", "source2_bones"] {
+        cases.push((ty, skeleton(Some(ty))));
+    }
+    let mut absent = skeleton(None);
+    role(&mut absent, "skeleton_root", json!({"absent": true}));
+    cases.push(("absent", absent));
+    for (name, kind, key) in [
+        ("root", "binding", "visual::skeleton_root"),
+        ("source", "field", "Entity::bones"),
+    ] {
+        let stale = rig();
+        stale.mark_stale(fact_id(&stale, kind, key), "old").unwrap();
+        cases.push((name, stale));
+        let mut refuted = rig();
+        let fact = fact_id(&refuted, kind, key);
+        refuted.update_fact_status(fact, "refute").unwrap();
+        cases.push((name, refuted));
+    }
+    let mut observed = skeleton(None);
+    let root = json!({
+        "role": "skeleton_root", "source": {"kind": "field", "key": "Entity::bones"},
+        "ty": "robrun_rig",
+    });
+    let root = FactWrite {
+        binary_id: id(),
+        kind: "binding".into(),
+        key: "visual::skeleton_root".into(),
+        value: root,
+        status: FactStatus::Observed,
+        confidence: Confidence::Medium,
+        source: source(),
+        evidence: None,
+        carried_from: None,
+    };
+    observed.record_fact(&root).unwrap();
+    cases.push(("observed", observed));
+
+    for (name, mut db) in cases {
+        let before = db.facts(&id()).unwrap();
+        db.replace_shared_snapshot(1, &[skeleton_recipe()]).unwrap();
+        assert_eq!(db.facts(&id()).unwrap(), before, "{name}");
+        assert_kinds_agree(&db);
+    }
+}
+
 #[test]
 fn games_that_disagree_on_a_binary_give_no_value() {
     let shared = snapshot();

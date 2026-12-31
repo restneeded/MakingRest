@@ -197,7 +197,8 @@ string_enum!(
 
 string_enum!(
     /// A joint by what it is in a body, whatever a game calls it. The order here is the one
-    /// that joints are written in.
+    /// that joints are written in, and that of the bone indexes of a `robrun_rig`. It must
+    /// not change.
     #[derive(PartialOrd, Ord)]
     SemanticJoint {
         Spine1 = "spine_1",
@@ -781,6 +782,9 @@ impl ArtifactContext<'_> {
 /// leads to the data itself: the matrix, the first entry of the list, the local player, or the
 /// flag. The matrix is of f32, the entries are pointers to entities, and the flag is one byte
 /// that is not 0 when the entity is visible.
+///
+/// The bone links of a [`visual::ROBRUN_RIG`] become a skeleton recipe, and those of every
+/// other skeleton stay numeric.
 pub fn visual_artifact(
     context: &ArtifactContext<'_>,
     facts: &[FactRecord],
@@ -863,13 +867,30 @@ pub fn visual_artifact(
             let Location::Links { links } = &main.location else {
                 return Err(ConversionError::InvalidFact(name));
             };
-            ArtifactValue::BoneLinks(BoneLinksValue {
-                links: links.iter().map(|&(a, b)| [a, b]).collect(),
-            })
+            match ready("skeleton_root")?.ty.as_deref() {
+                Some(visual::ROBRUN_RIG) => ArtifactValue::SkeletonRecipe(
+                    skeleton_recipe(links).ok_or(ConversionError::InvalidFact(name))?,
+                ),
+                _ => ArtifactValue::BoneLinks(BoneLinksValue {
+                    links: links.iter().map(|&(a, b)| [a, b]).collect(),
+                }),
+            }
         }
         _ => ArtifactValue::Layout(layout(context, role, main)?),
     };
     context.envelope(role, name, value, learned)
+}
+
+/// The recipe of a [`visual::ROBRUN_RIG`], whose bone indexes are the places of the joints in
+/// [`SemanticJoint::ALL`]. `None` when a link has an index that is no joint.
+fn skeleton_recipe(links: &[(u32, u32)]) -> Option<SkeletonRecipeValue> {
+    let joint = |index: u32| SemanticJoint::ALL.get(index as usize).copied();
+    let links = links.iter().map(|&(a, b)| Some([joint(a)?, joint(b)?]));
+    Some(SkeletonRecipeValue {
+        root: SemanticJoint::Spine1,
+        joints: SemanticJoint::ALL.to_vec(),
+        links: sorted_links(&links.collect::<Option<Vec<_>>>()?),
+    })
 }
 
 /// Makes the artifact of a confirmed `signature` fact. Its key becomes a part of the artifact
@@ -1753,6 +1774,10 @@ mod tests {
     fn every_semantic_joint_is_accepted() {
         let names: Vec<&str> = SemanticJoint::ALL.iter().map(|j| j.as_str()).collect();
         assert_eq!(names, JOINTS);
+        // Replay casts a joint to its bone index.
+        for (index, joint) in SemanticJoint::ALL.iter().enumerate() {
+            assert_eq!(*joint as usize, index);
+        }
         for (at, joint) in JOINTS.into_iter().enumerate() {
             let other = JOINTS[(at + 1) % JOINTS.len()];
             let recipe =
@@ -2071,6 +2096,65 @@ mod tests {
         ];
         for (role, value) in CONVERTIBLE.into_iter().zip(values) {
             assert_eq!(convert(&recipe(), role), Ok(value), "{role}");
+        }
+    }
+
+    fn rig(links: Value) -> Vec<FactRecord> {
+        let mut facts = recipe();
+        at(&mut facts, "visual::skeleton_root").value["ty"] = json!(visual::ROBRUN_RIG);
+        at(&mut facts, "visual::bone_links").value["links"] = links;
+        facts
+    }
+
+    #[test]
+    fn the_bone_links_of_a_rig_are_a_skeleton_recipe() {
+        // The links and their ends are in the canonical order, whatever the local one is.
+        assert_eq!(
+            convert(
+                &rig(json!([[21, 19], [3, 4], [1, 0]])),
+                ArtifactRole::BoneLink
+            ),
+            Ok(json!({
+                "root": "spine_1",
+                "joints": JOINTS,
+                "links": [["spine_1", "spine_2"], ["neck", "head_1"],
+                          ["right_leg_3", "right_foot_1"]],
+            }))
+        );
+        // Each index is the place of its joint.
+        for (index, joint) in JOINTS.into_iter().enumerate().skip(1) {
+            let value = convert(&rig(json!([[0, index]])), ArtifactRole::BoneLink).unwrap();
+            assert_eq!(value["links"], json!([["spine_1", joint]]));
+        }
+    }
+
+    #[test]
+    fn a_rig_link_to_no_joint_is_rejected() {
+        for links in [
+            json!([[0, 22]]),
+            json!([[22, 0]]),
+            json!([[0, 1], [1, MAX_BONE]]),
+        ] {
+            assert_eq!(
+                convert(&rig(links), ArtifactRole::BoneLink),
+                Err(ConversionError::InvalidFact("bone_links"))
+            );
+        }
+    }
+
+    #[test]
+    fn the_bone_links_of_every_other_skeleton_stay_numeric() {
+        for ty in ["ptr", "inline", visual::SOURCE2_BONES] {
+            let mut facts = rig(json!([[7, 3], [1, 0], [22, 4095]]));
+            at(&mut facts, "visual::skeleton_root").value["ty"] = json!(ty);
+            let binary = binary();
+            let artifact =
+                visual_artifact(&context(&binary), &facts, ArtifactRole::BoneLink).unwrap();
+            assert_eq!(
+                serde_json::to_string(&artifact.artifact_value).unwrap(),
+                r#"{"links":[[7,3],[1,0],[22,4095]]}"#,
+                "{ty}"
+            );
         }
     }
 

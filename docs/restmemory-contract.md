@@ -121,7 +121,16 @@ All three fields are required and no other is accepted. A joint is one of these 
 
 The order of `joints`, of `links`, and of the two ends of a link has no meaning. The canonical text has the joints in the order of this table, the earlier end of each link first, and the links sorted by their first and then their second end. A reader accepts any order and writes the canonical one, so one skeleton has one content hash.
 
-The value has no native joint names, indices, addresses, entity indices, screen coordinates, free text, or executable values. Which native joint a semantic one is stays local. Artifacts of this form are not made from facts yet, and are not shown as facts. Programs from before this form reject it in either schema version, so servers and clients have to be updated before one is submitted.
+The value has no native joint names, indices, addresses, entity indices, screen coordinates, free text, or executable values. Which native joint a semantic one is stays local.
+
+Recipes are made from facts and shown as facts for one type of skeleton, `robrun_rig`. Its bone indices 0 to 21 are the joints in the order of the table above, and both directions use only that order:
+
+- **Extraction.** If the confirmed local `skeleton_root` is a `robrun_rig`, its `bone_links` become a recipe with the root `spine_1`, all 22 joints, and the local links. A link with an index over 21 makes no artifact. The same links always give the same canonical text.
+- **Replay.** A usable recipe with the key `bone_link/bone_links` is shown as a local `bone_links` binding with numeric links, in the canonical order, and takes the place of the local one. This needs a local `skeleton_root` that is confirmed, neither stale nor refuted, valid, and a `robrun_rig`. The owner of the skeleton is that of the local `skeleton_root`; `root` does not change it. Without such a `skeleton_root` a usable recipe leaves the local facts as they are.
+
+Every other type of skeleton (`ptr`, `inline`, `source2_bones`) still needs a mapping of its own: its links are shared as numeric ones, and it does not accept recipes. A recipe that is withdrawn, expired, or in conflict makes the local `bone_links` stale like any other artifact of the slot, whatever the type of the skeleton.
+
+Programs from before this form reject it in either schema version, so servers and clients have to be updated before one is submitted.
 
 ## Layout offsets and addresses
 

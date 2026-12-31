@@ -94,6 +94,12 @@ fn facts_at(
             }
             continue;
         }
+        // Its joints mean nothing without a local skeleton that has a bone index for each.
+        if matches!(artifact.artifact_value, ArtifactValue::SkeletonRecipe(_))
+            && !has_semantic_rig(conn, binary_id)?
+        {
+            continue;
+        }
         let mut made = Vec::new();
         for (kind, key, value) in projected(artifact, key).unwrap_or_default() {
             made.push(record(artifact, id, kind, key, value));
@@ -121,6 +127,18 @@ fn facts_at(
     }
     facts.sort_by_cached_key(|f| (f.kind.to_ascii_lowercase(), f.key.to_ascii_lowercase()));
     Ok(facts)
+}
+
+/// Whether the binary has a confirmed and usable local skeleton whose bone indexes are the
+/// places of the semantic joints. It reads the facts of every kind, because those that were
+/// asked for can lack the skeleton or the fact that locates it.
+fn has_semantic_rig(conn: &Connection, binary_id: &str) -> Result<bool, TypedFailure> {
+    let status = visual::status_of(&facts::facts_for(conn, binary_id)?);
+    Ok(status.roles.iter().any(|role| {
+        role.role == "skeleton_root"
+            && role.status == FactStatus::Confirmed
+            && role.ty.as_deref() == Some(visual::ROBRUN_RIG)
+    }))
 }
 
 /// Identifies what the snapshot changes of the signatures of a binary. `None` when it
@@ -222,16 +240,20 @@ fn projected(artifact: &ArtifactEnvelope, artifact_key: &str) -> Option<Parts> {
             parts.push((SIGNATURE, name.into(), value));
         }
         ArtifactValue::BoneLinks(value) => {
-            let links = value.links.iter().map(|&[a, b]| (a, b)).collect();
-            let links = Some(links);
-            bind(
-                &mut parts,
-                name,
-                RoleBinding {
-                    links,
-                    ..Default::default()
-                },
-            )?;
+            let binding = RoleBinding {
+                links: Some(value.links.iter().map(|&[a, b]| (a, b)).collect()),
+                ..Default::default()
+            };
+            bind(&mut parts, name, binding)?;
+        }
+        // The caller has checked that these are the bone indexes of the local skeleton.
+        ArtifactValue::SkeletonRecipe(recipe) => {
+            let links = recipe.links.iter().map(|&[a, b]| (a as u32, b as u32));
+            let binding = RoleBinding {
+                links: Some(links.collect()),
+                ..Default::default()
+            };
+            bind(&mut parts, name, binding)?;
         }
         ArtifactValue::Layout(layout) => {
             let (kind, value, ty, path) = located(artifact, layout)?;
@@ -256,9 +278,7 @@ fn projected(artifact: &ArtifactEnvelope, artifact_key: &str) -> Option<Parts> {
             };
             bind(&mut parts, name, binding)?;
         }
-        ArtifactValue::SkeletonRecipe(_)
-        | ArtifactValue::BufferSelector(_)
-        | ArtifactValue::Composition(_) => return None,
+        ArtifactValue::BufferSelector(_) | ArtifactValue::Composition(_) => return None,
     }
     Some(parts)
 }
