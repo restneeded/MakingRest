@@ -793,6 +793,27 @@ fn paged() -> ReadyRole {
 }
 
 #[test]
+fn an_il2cpp_int_dictionary_skips_its_empty_slots() {
+    let dictionary = BASE + 0x2000;
+    let entries = BASE + 0x3000;
+    let mut root = FakeRoot::new(&[(0x20, dictionary)]);
+    root.data.resize(0x4000, 0);
+    put_pointer(&mut root, dictionary + 0x18, entries);
+    root.data[(dictionary + 0x20 - BASE) as usize..][..4].copy_from_slice(&4u32.to_le_bytes());
+    for (index, entity) in [(0, 0xA0), (1, 0), (2, 0xB0), (3, 0xA0)] {
+        put_pointer(&mut root, entries + index * 0x18 + 0x10, entity);
+    }
+    let found = evaluate_entity_list(
+        &root,
+        &list(global(0x20, "il2cpp_dictionary_i32")),
+        &stride(8),
+        4,
+    )
+    .unwrap();
+    assert_eq!(found, [0xA0, 0xB0]);
+}
+
+#[test]
 fn a_paged_entity_list_is_read_through_its_pages() {
     // Both sides of a page boundary, gaps, a null page, and an entity that is there twice.
     let entities = [
@@ -1182,6 +1203,31 @@ fn a_scene_has_the_camera_and_every_entity() {
         reads.extend([(base + 0x8, 8), (base + 0x60, 12)]);
     }
     assert_eq!(root.reads(), reads);
+}
+
+#[test]
+fn a_unity_camera_combines_its_native_view_and_projection() {
+    let managed = BASE + 0x4000;
+    let native = BASE + 0x5000;
+    let mut root = scene_root(&[(SHOWN, SHOWN)]);
+    root.data.resize(0x6000, 0);
+    put_pointer(&mut root, CAMERA, managed);
+    put_pointer(&mut root, managed + 0x10, native);
+    let matrix = floats("view_matrix", "f32", &PERSPECTIVE).bytes;
+    let view = floats("view_matrix", "f32", &IDENTITY).bytes;
+    put(&mut root, native + 0x70, &view);
+    put(&mut root, native + 0xb0, &matrix);
+    let visual = visual_with(path(CAMERA - BASE, &[0], "unity_camera"));
+    let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+    let mut transposed = Vec::new();
+    for row in 0..4 {
+        for column in 0..4 {
+            let index = column * 4 + row;
+            transposed.extend_from_slice(&matrix[index * 4..index * 4 + 4]);
+        }
+    }
+    assert_eq!(frame.camera.bytes, transposed);
+    assert_eq!(pixels(frame.entities[0].world_screen), Some((600.0, 100.0)));
 }
 
 #[test]

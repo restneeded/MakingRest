@@ -178,12 +178,25 @@ fn a_game_can_be_without_the_optional_roles() {
     let binary = "b".repeat(64);
     discover(&mut db, &binary);
     let absent = |name: &str| role(json!({"role": name, "absent": true}));
-    let mut roles = required();
+    let mut roles: Vec<_> = required()
+        .into_iter()
+        .filter(|role| role.role != "health")
+        .collect();
     // Without a skeleton there are no links to bind.
-    roles.extend(["head_position", "armor", "team", "name", "skeleton_root"].map(absent));
+    roles.extend(
+        [
+            "head_position",
+            "health",
+            "armor",
+            "team",
+            "name",
+            "skeleton_root",
+        ]
+        .map(absent),
+    );
     let status = bind(&mut db, &binary, roles).unwrap();
     assert!(status.ready(), "{status:?}");
-    let error = bind(&mut db, &binary, vec![absent("health")]).unwrap_err();
+    let error = bind(&mut db, &binary, vec![absent("world_position")]).unwrap_err();
     assert!(error.contains("cannot be absent"), "{error}");
 }
 
@@ -862,6 +875,42 @@ fn only_a_skeleton_root_is_source2_bones() {
         ),
     ] {
         let error = bind(&mut db, &binary, vec![bad]).unwrap_err();
+        assert!(error.contains("is not one of"), "{error}");
+    }
+}
+
+#[test]
+fn unity_cameras_and_il2cpp_dictionaries_have_their_own_global_types() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "a".repeat(64);
+    discover(&mut db, &binary);
+    for (key, offset) in [("camera", 0x5600), ("entities", 0x5700)] {
+        let mut value = at(offset);
+        value["ty"] = json!("ptr");
+        record(&mut db, &binary, "binding", &format!("World::{key}"), value);
+    }
+    let roles = vec![
+        sourced("view_matrix", "binding", "World::camera", "unity_camera"),
+        sourced(
+            "entity_list",
+            "binding",
+            "World::entities",
+            "il2cpp_dictionary_i32",
+        ),
+    ];
+    let status = bind(&mut db, &binary, roles).unwrap();
+    assert_eq!(status.roles[0].ty.as_deref(), Some("unity_camera"));
+    assert_eq!(status.roles[1].ty.as_deref(), Some("il2cpp_dictionary_i32"));
+    for binding in [
+        sourced("local_player", "finding", "game.exe+0x5200", "unity_camera"),
+        sourced(
+            "world_position",
+            "field",
+            "Entity::health",
+            "il2cpp_dictionary_i32",
+        ),
+    ] {
+        let error = bind(&mut db, &binary, vec![binding]).unwrap_err();
         assert!(error.contains("is not one of"), "{error}");
     }
 }

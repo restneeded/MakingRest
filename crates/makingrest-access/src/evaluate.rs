@@ -3,7 +3,8 @@
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
 use makingrest_bindb::visual::{
-    BONE_FLAGS, FLAGS, Location, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, VisualStatus,
+    BONE_FLAGS, FLAGS, IL2CPP_DICTIONARY, Location, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED,
+    UNITY_CAMERA, VisualStatus,
 };
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
@@ -24,6 +25,15 @@ const SOURCE2_PAGE_TABLE: u64 = 0x78;
 /// to its entity.
 const SOURCE2_PAGE_ENTRIES: usize = 512;
 const SOURCE2_ENTRY_SIZE: u64 = 0x78;
+/// Unity keeps its managed camera's native object at +0x10, then view and projection at +0x70/+0xb0.
+const UNITY_NATIVE: u64 = 0x10;
+const UNITY_VIEW: u64 = 0x70;
+const UNITY_PROJECTION: u64 = 0xb0;
+/// IL2CPP dictionary entries, entry count, entry size and value offset.
+const DICTIONARY_ENTRIES: u64 = 0x18;
+const DICTIONARY_COUNT: u64 = 0x20;
+const DICTIONARY_ENTRY_SIZE: u64 = 0x18;
+const DICTIONARY_VALUE: u64 = 0x10;
 
 /// The bytes a role had when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -263,7 +273,11 @@ pub fn evaluate_scene_at(
         .map(BoneVisibility::new)
         .transpose()?;
 
-    let camera = evaluate_role(root, view_matrix)?;
+    let camera = if view_matrix.ty.as_deref() == Some(UNITY_CAMERA) {
+        unity_camera(root, view_matrix)?
+    } else {
+        evaluate_role(root, view_matrix)?
+    };
     // Without entities nothing else would refuse a camera of the wrong type.
     let matrix = decode_matrix(&camera)?;
     let listed = evaluate_entity_list(root, entity_list, list_stride, maximum)?;
@@ -739,8 +753,9 @@ pub fn evaluate_entity_list(
         }
     };
     let paged = entity_list_role.ty.as_deref() == Some(SOURCE2_PAGED);
+    let dictionary = entity_list_role.ty.as_deref() == Some(IL2CPP_DICTIONARY);
     let pointed = match entity_list_role.ty.as_deref() {
-        Some("ptr" | SOURCE2_PAGED) => true,
+        Some("ptr" | SOURCE2_PAGED | IL2CPP_DICTIONARY) => true,
         Some("inline") => false,
         ty => {
             return Err(TypedFailure::unsupported(
@@ -776,6 +791,9 @@ pub fn evaluate_entity_list(
     if paged {
         return source2_entities(root, entity_list_role, array_base, maximum);
     }
+    if dictionary {
+        return il2cpp_dictionary_entities(root, array_base, maximum);
+    }
     let sparse = entity_list_role.sparse;
     // Unless the list is sparse, the entry after the last allowed one must be the null that
     // ends it.
@@ -808,6 +826,36 @@ pub fn evaluate_entity_list(
             ));
         }
         if !entities.contains(&entity) {
+            entities.push(entity);
+        }
+    }
+    Ok(entities)
+}
+
+/// Reads the occupied values in an IL2CPP `Dictionary<Int32, entity>` in slot order.
+fn il2cpp_dictionary_entities(
+    root: &dyn MemoryAccess,
+    dictionary: u64,
+    maximum: usize,
+) -> WbResult<Vec<u64>> {
+    let count = u32::from_le_bytes(
+        root.read_exact(dictionary + DICTIONARY_COUNT, 4)?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if count > maximum {
+        return Err(TypedFailure::new(
+            "EntityListTooLong",
+            format!("the IL2CPP dictionary at 0x{dictionary:x} has more than {maximum} entries"),
+            "raise the maximum or check entity_list",
+        ));
+    }
+    let entries = read_u64(root, dictionary + DICTIONARY_ENTRIES)?;
+    let mut entities = Vec::new();
+    for index in 0..count {
+        let address = entries + index as u64 * DICTIONARY_ENTRY_SIZE + DICTIONARY_VALUE;
+        let entity = read_u64(root, address)?;
+        if entity != 0 && !entities.contains(&entity) {
             entities.push(entity);
         }
     }
@@ -882,6 +930,59 @@ fn project_role(
     let matrix = decode_matrix(matrix_role)?;
     let position = decode_vector(position_role)?;
     Ok(scene::project_with_status(&matrix, position, width, height))
+}
+
+/// Reads a Unity camera and transposes its combined projection*view into the scene convention.
+fn unity_camera(root: &dyn MemoryAccess, role: &ReadyRole) -> WbResult<EvaluatedRole> {
+    if !matches!(
+        role.location,
+        Location::Address { .. } | Location::PointerPath { .. }
+    ) {
+        return Err(unsupported_location(
+            role,
+            "at one address",
+            "evaluate only cameras located by an address or a pointer path",
+        ));
+    }
+    check_limit(root, role, 64)?;
+    let managed = resolve_global(root, role)?;
+    let native = read_u64(
+        root,
+        managed.checked_add(UNITY_NATIVE).ok_or_else(|| {
+            TypedFailure::invalid_argument("Unity camera address overflowed", "check view_matrix")
+        })?,
+    )?;
+    let matrix = |offset| {
+        let address = native.checked_add(offset).ok_or_else(|| {
+            TypedFailure::invalid_argument("Unity camera address overflowed", "check view_matrix")
+        })?;
+        let mut values = [0.0; 16];
+        let bytes = root.read_exact(address, 64)?;
+        let (chunks, []) = bytes.as_chunks::<4>() else {
+            unreachable!("a matrix is 16 floats")
+        };
+        for (value, bytes) in values.iter_mut().zip(chunks) {
+            *value = f32::from_le_bytes(*bytes).into();
+        }
+        Ok::<_, TypedFailure>(values)
+    };
+    let view = matrix(UNITY_VIEW)?;
+    let projection = matrix(UNITY_PROJECTION)?;
+    let mut bytes = Vec::with_capacity(64);
+    for row in 0..4 {
+        for column in 0..4 {
+            let value: f64 = (0..4)
+                .map(|index| projection[index * 4 + row] * view[column * 4 + index])
+                .sum();
+            bytes.extend_from_slice(&(value as f32).to_le_bytes());
+        }
+    }
+    Ok(EvaluatedRole {
+        role: role.role,
+        address: native,
+        ty: "f32[16]".into(),
+        bytes,
+    })
 }
 
 fn decode_vector(role: &EvaluatedRole) -> WbResult<Vector3> {
