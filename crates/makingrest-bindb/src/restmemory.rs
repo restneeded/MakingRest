@@ -698,6 +698,9 @@ pub fn visual_artifact(
         ArtifactRole::EntityList if main.sparse => {
             return unsupported("a layout cannot say that the list is sparse");
         }
+        ArtifactRole::EntityList if ty != Some("ptr") && ty != Some("inline") => {
+            return unsupported("Source2 paging is not a flat layout");
+        }
         ArtifactRole::EntityList => {
             let Location::Stride { stride } = ready("list_stride")?.location else {
                 return Err(ConversionError::InvalidFact("list_stride"));

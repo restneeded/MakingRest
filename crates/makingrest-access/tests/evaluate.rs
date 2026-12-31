@@ -738,6 +738,181 @@ fn a_sparse_entity_list_has_the_same_bounds_and_errors() {
     assert_eq!(found, [0xA0]);
 }
 
+/// The global in `paged_root` with the pointer to the entity system, the system, and what its
+/// pointer to the pages points to.
+const GLOBAL_AT: (u64, usize) = (BASE + 0x20, 8);
+const SYSTEM: u64 = BASE + 0x40;
+const PAGES: u64 = BASE + 0x100;
+const PAGES_AT: (u64, usize) = (SYSTEM + 0x10, 8);
+
+/// Where page `number` is in `paged_root`.
+fn page_at(number: u64) -> u64 {
+    BASE + 0x1000 + number * 0x10000
+}
+
+/// The read of the pointer to page `number`.
+fn slot(number: u64) -> (u64, usize) {
+    (PAGES + 0x78 + number * 8, 8)
+}
+
+/// The read of the entity at `index`.
+fn entry(index: u64) -> (u64, usize) {
+    (page_at(index / 512) + index % 512 * 0x78, 8)
+}
+
+fn put_pointer(root: &mut FakeRoot, address: u64, value: u64) {
+    let at = (address - BASE) as usize;
+    root.data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Six pages with `entities` at their indexes. A page without any is null, and everything that
+/// is not part of the layout is not null.
+fn paged_root(entities: &[(u64, u64)]) -> FakeRoot {
+    let mut root = FakeRoot::new(&[(0x8, GLOBAL_AT.0), (0x20, SYSTEM)]);
+    root.data.resize((page_at(6) - BASE) as usize, 0xFF);
+    put_pointer(&mut root, PAGES_AT.0, PAGES);
+    for number in 0..6 {
+        let used = entities.iter().any(|(index, _)| index / 512 == number);
+        put_pointer(
+            &mut root,
+            slot(number).0,
+            if used { page_at(number) } else { 0 },
+        );
+        for index in number * 512..(number + 1) * 512 {
+            put_pointer(&mut root, entry(index).0, 0);
+        }
+    }
+    for (index, entity) in entities {
+        put_pointer(&mut root, entry(*index).0, *entity);
+    }
+    root
+}
+
+fn paged() -> ReadyRole {
+    list(global(0x20, "source2_paged"))
+}
+
+#[test]
+fn a_paged_entity_list_is_read_through_its_pages() {
+    // Both sides of a page boundary, gaps, a null page, and an entity that is there twice.
+    let entities = [
+        (1, 0xA0),
+        (3, 0xB0),
+        (511, 0xC0),
+        (512, 0xD0),
+        (513, 0xA0),
+        (1536, 0xE0),
+        (1538, 0xF0),
+    ];
+    // The stride is not used, and neither is the setting for gaps.
+    for (role, step, first) in [
+        (paged(), 8, None),
+        (paged(), u64::MAX, None),
+        (sparse(global(0x20, "source2_paged")), 8, None),
+        (list(path(0x8, &[0], "source2_paged")), 8, Some((0x1008, 8))),
+    ] {
+        let root = paged_root(&entities);
+        let found = evaluate_entity_list(&root, &role, &stride(step), 1538).unwrap();
+        assert_eq!(found, [0xA0, 0xB0, 0xC0, 0xD0, 0xE0]);
+        let reads: Vec<_> = first
+            .into_iter()
+            .chain([GLOBAL_AT, PAGES_AT, slot(0)])
+            .chain((0..512).map(entry))
+            .chain([slot(1)])
+            .chain((512..1024).map(entry))
+            .chain([slot(2), slot(3), entry(1536), entry(1537)])
+            .collect();
+        assert_eq!(root.reads(), reads, "{role}");
+    }
+}
+
+#[test]
+fn a_paged_entity_list_is_bounded_by_the_maximum() {
+    let entities = [
+        (0, 0xA0),
+        (511, 0xB0),
+        (512, 0xC0),
+        (2999, 0xD0),
+        (3000, 0xE0),
+    ];
+    let root = paged_root(&entities);
+    for (maximum, wanted) in [
+        (1, &[0xA0][..]),
+        (511, &[0xA0]),
+        (512, &[0xA0, 0xB0]),
+        (513, &[0xA0, 0xB0, 0xC0]),
+        (2999, &[0xA0, 0xB0, 0xC0]),
+        (3000, &[0xA0, 0xB0, 0xC0, 0xD0]),
+    ] {
+        let found = evaluate_entity_list(&root, &paged(), &stride(8), maximum).unwrap();
+        assert_eq!(found, wanted, "{maximum}");
+    }
+    // A full page does not need the one after it.
+    let root = paged_root(&entities);
+    evaluate_entity_list(&root, &paged(), &stride(8), 512).unwrap();
+    assert!(!root.reads().contains(&slot(1)));
+
+    let root = paged_root(&entities).limited(7);
+    for (step, maximum) in [(8, 0), (8, 3001), (0, 10), (8, 10)] {
+        let err = evaluate_entity_list(&root, &paged(), &stride(step), maximum).unwrap_err();
+        assert_eq!(err.code, "InvalidArgument", "{step} {maximum}");
+    }
+    assert_eq!(root.reads(), []);
+}
+
+#[test]
+fn a_paged_entity_list_without_pages_has_no_entities() {
+    // There is no entity system yet.
+    let mut root = paged_root(&[(0, 0xA0)]);
+    put_pointer(&mut root, GLOBAL_AT.0, 0);
+    let found = evaluate_entity_list(&root, &paged(), &stride(8), 10).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    assert_eq!(root.reads(), [GLOBAL_AT]);
+
+    // Every page is null.
+    let root = paged_root(&[]);
+    let found = evaluate_entity_list(&root, &paged(), &stride(8), 3000).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    let reads: Vec<_> = [GLOBAL_AT, PAGES_AT]
+        .into_iter()
+        .chain((0..6).map(slot))
+        .collect();
+    assert_eq!(root.reads(), reads);
+
+    let mut root = paged_root(&[(0, 0xA0)]);
+    put_pointer(&mut root, PAGES_AT.0, 0);
+    let found = evaluate_entity_list(&root, &paged(), &stride(8), 10).unwrap();
+    assert_eq!(found, Vec::<u64>::new());
+    assert_eq!(root.reads(), [GLOBAL_AT, PAGES_AT]);
+}
+
+#[test]
+fn a_paged_entity_list_that_overflows_or_cannot_be_read_is_an_error() {
+    let evaluate = |root: &FakeRoot| {
+        evaluate_entity_list(root, &paged(), &stride(8), 1024)
+            .unwrap_err()
+            .code
+    };
+    // The pointer to the pages, and the table of the pages.
+    let mut root = paged_root(&[]);
+    put_pointer(&mut root, GLOBAL_AT.0, u64::MAX - 0xF);
+    assert_eq!(evaluate(&root), "InvalidArgument");
+    assert_eq!(root.reads(), [GLOBAL_AT]);
+    let mut root = paged_root(&[]);
+    put_pointer(&mut root, PAGES_AT.0, u64::MAX - 0x77);
+    assert_eq!(evaluate(&root), "InvalidArgument");
+    assert_eq!(root.reads(), [GLOBAL_AT, PAGES_AT]);
+
+    // A later page is not in memory, so what was found before it is not returned.
+    let mut root = paged_root(&[(0, 0xA0), (512, 0xB0)]);
+    put_pointer(&mut root, slot(1).0, 0x9000_0000);
+    assert_eq!(evaluate(&root), "ReadFailed");
+    // Memory ends inside an entry.
+    let mut root = paged_root(&[(0, 0xA0)]);
+    root.data.truncate((entry(1).0 - BASE) as usize + 4);
+    assert_eq!(evaluate(&root), "PartialRead");
+}
+
 /// A role with `values` as the bytes of an array of `float`, which is f32 or f64.
 fn floats(role: &'static str, float: &str, values: &[f64]) -> EvaluatedRole {
     let bytes = values

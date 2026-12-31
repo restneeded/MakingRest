@@ -41,6 +41,10 @@ const ANGLES: &[&str] = &["f32[2]", "f32[3]", "f64[2]", "f64[3]"];
 const CROSSHAIRS: &[&str] = &["u32", "i32", "ptr", "f32[2]"];
 /// `ptr`: the place holds a pointer to the array. `inline`: the array starts there.
 const ARRAYS: &[&str] = &["ptr", "inline"];
+/// The type of an `entity_list` whose place holds a pointer to a Source 2 `CGameEntitySystem`,
+/// which has its entities in pages. Such a list needs a `list_stride` too, but does not use it.
+pub const SOURCE2_PAGED: &str = "source2_paged";
+const ENTITY_LISTS: &[&str] = &["ptr", "inline", SOURCE2_PAGED];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -123,7 +127,7 @@ const fn role(
 /// Every role, in the order they are reported.
 const ROLES: [Role; 18] = [
     role("view_matrix", Shape::Global, &["f32[16]", "f64[16]"], false),
-    role("entity_list", Shape::Global, ARRAYS, false),
+    role("entity_list", Shape::Global, ENTITY_LISTS, false),
     role("list_stride", Shape::Stride, &[], false),
     role("local_player", Shape::Global, &["ptr"], false),
     role("world_position", Shape::Entity, VECTORS, false),
@@ -788,7 +792,7 @@ fn links(binding: &RoleBinding) -> Result<Vec<(u32, u32)>, String> {
 /// `float[3]` as `f32[3]`; `None` for a type that is not one of the workbench's.
 fn canonical(ty: &str) -> Option<String> {
     let ty = ty.trim();
-    if ty == "inline" {
+    if matches!(ty, "inline" | SOURCE2_PAGED) {
         return Some(ty.into());
     }
     let (element, count) = match ty.split_once('[') {
@@ -822,7 +826,10 @@ fn role_type(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<St
     if let Some(known) = known
         && ty != "inline"
         && element(&known) != element(&ty)
-        && (ty.as_str(), known.as_str()) != ("ptr", "u64")
+        && !matches!(
+            (ty.as_str(), known.as_str()),
+            ("ptr" | SOURCE2_PAGED, "u64") | (SOURCE2_PAGED, "ptr")
+        )
     {
         return Err(format!(
             "type `{ty}` does not agree with `{known}` of {} `{}`",

@@ -799,6 +799,47 @@ fn only_an_entity_list_is_sparse_and_an_old_one_is_not() {
 }
 
 #[test]
+fn only_an_entity_list_is_source2_paged_and_it_still_needs_a_stride() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "a".repeat(64);
+    discover(&mut db, &binary);
+    // The place holds a pointer, which is often stored as an integer.
+    for (key, ty) in [("system", "u64"), ("pointer", "ptr"), ("scale", "f32")] {
+        let mut value = at(0x5600);
+        value["ty"] = json!(ty);
+        record(&mut db, &binary, "binding", &format!("World::{key}"), value);
+    }
+    let paged = sourced("entity_list", "binding", "World::system", "source2_paged");
+    let pointer = sourced("entity_list", "binding", "World::pointer", "source2_paged");
+    bind(&mut db, &binary, vec![pointer]).unwrap();
+    let scale = sourced("entity_list", "binding", "World::scale", "source2_paged");
+    let error = bind(&mut db, &binary, vec![scale]).unwrap_err();
+    assert!(error.contains("does not agree"), "{error}");
+
+    let status = bind(&mut db, &binary, vec![paged.clone()]).unwrap();
+    assert!(status.missing.contains(&"list_stride"), "{status:?}");
+    let mut roles = required();
+    roles[1] = paged;
+    roles.extend(optional());
+    let status = bind(&mut db, &binary, roles).unwrap();
+    assert!(status.ready(), "{status:?}");
+    assert_eq!(
+        status.roles[1].to_string(),
+        "entity_list = game.exe+0x5600 source2_paged | binding `World::system`"
+    );
+
+    for bad in [
+        sourced("skeleton_root", "field", "Entity::bones", "source2_paged"),
+        sourced("local_player", "binding", "World::system", "source2_paged"),
+        sourced("entity_list", "binding", "World::system", "source2"),
+    ] {
+        let name = bad.role.clone();
+        let error = bind(&mut db, &binary, vec![bad]).unwrap_err();
+        assert!(error.contains("is not one of"), "{name}: {error}");
+    }
+}
+
+#[test]
 fn an_update_leaves_roles_and_signatures_of_the_new_binary_alone() {
     let mut db = BinaryDb::open_in_memory().unwrap();
     let (old, new) = ("5".repeat(64), "6".repeat(64));

@@ -169,7 +169,9 @@ pub fn status(
     session: Option<&WorkbenchSession>,
 ) -> WbResult<ExitCode> {
     let binary_id = target_binary(binary, session)?;
-    let visual = common::open_db()?.visual_status(&binary_id, feature)?;
+    let mut db = common::open_db()?;
+    makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
+    let visual = db.visual_status(&binary_id, feature)?;
     let mut out = json!({"ok": true, "binary_id": binary_id});
     if let (Value::Object(out), Value::Object(visual)) = (&mut out, json!(visual)) {
         out.extend(visual);
@@ -252,7 +254,9 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         ));
     }
     let binary_id = target_binary(binary.as_deref(), session)?;
-    let visual = common::open_db()?.visual_status(&binary_id, Feature::Overlay)?;
+    let mut db = common::open_db()?;
+    makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
+    let visual = db.visual_status(&binary_id, Feature::Overlay)?;
     if !visual.ready() {
         return Err(TypedFailure::invalid_argument(
             format!(

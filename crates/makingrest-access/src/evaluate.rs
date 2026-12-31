@@ -2,7 +2,9 @@
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
-use makingrest_bindb::visual::{BONE_FLAGS, FLAGS, Location, ReadyRole, VisualStatus};
+use makingrest_bindb::visual::{
+    BONE_FLAGS, FLAGS, Location, ReadyRole, SOURCE2_PAGED, VisualStatus,
+};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 
@@ -14,6 +16,14 @@ const MAX_BONES: usize = 128;
 /// A bone is three floats, and the next one is right after it.
 const BONE_TYPE: &str = "f32[3]";
 const BONE_SIZE: usize = 12;
+/// Where a Source 2 entity system has the pointer to its pages.
+const SOURCE2_PAGES: u64 = 0x10;
+/// Where the pointers to the single pages start from there.
+const SOURCE2_PAGE_TABLE: u64 = 0x78;
+/// The entries of one page, and the bytes from one to the next. An entry starts with the pointer
+/// to its entity.
+const SOURCE2_PAGE_ENTRIES: usize = 512;
+const SOURCE2_ENTRY_SIZE: u64 = 0x78;
 
 /// The bytes a role had when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -677,6 +687,10 @@ fn add_offset(role: &ReadyRole, base: u64, offset: u64) -> WbResult<u64> {
 /// A null ends the list, and one with more than `maximum` entries is an error and is never cut
 /// short. A sparse list has no end of its own: its first `maximum` entries are read, and the
 /// nulls among them are skipped.
+///
+/// If the type is [`SOURCE2_PAGED`], the address in the role is of the entity system. The first
+/// `maximum` indexes of it are read like those of a sparse list, and the stride must be valid but
+/// is not used.
 pub fn evaluate_entity_list(
     root: &dyn MemoryAccess,
     entity_list_role: &ReadyRole,
@@ -716,13 +730,17 @@ pub fn evaluate_entity_list(
             ));
         }
     };
+    let paged = entity_list_role.ty.as_deref() == Some(SOURCE2_PAGED);
     let pointed = match entity_list_role.ty.as_deref() {
-        Some("ptr") => true,
+        Some("ptr" | SOURCE2_PAGED) => true,
         Some("inline") => false,
         ty => {
             return Err(TypedFailure::unsupported(
                 format!("entity_list cannot have the type {}", ty.unwrap_or("none")),
-                "use ptr for a pointer to the list, or inline for the list itself",
+                format!(
+                    "use ptr for a pointer to the list, inline for the list itself, or \
+                     {SOURCE2_PAGED} for a pointer to a Source 2 entity system"
+                ),
             ));
         }
     };
@@ -746,6 +764,9 @@ pub fn evaluate_entity_list(
     let mut entities = Vec::new();
     if array_base == 0 {
         return Ok(entities);
+    }
+    if paged {
+        return source2_entities(root, entity_list_role, array_base, maximum);
     }
     let sparse = entity_list_role.sparse;
     // Unless the list is sparse, the entry after the last allowed one must be the null that
@@ -780,6 +801,37 @@ pub fn evaluate_entity_list(
         }
         if !entities.contains(&entity) {
             entities.push(entity);
+        }
+    }
+    Ok(entities)
+}
+
+/// Reads the distinct entities at the first `maximum` indexes of the Source 2 entity system at
+/// `system`, in order. A null page has no entities, and each page pointer is read once.
+fn source2_entities(
+    root: &dyn MemoryAccess,
+    role: &ReadyRole,
+    system: u64,
+    maximum: usize,
+) -> WbResult<Vec<u64>> {
+    let mut entities = Vec::new();
+    let pages = read_u64(root, add_offset(role, system, SOURCE2_PAGES)?)?;
+    if pages == 0 {
+        return Ok(entities);
+    }
+    let table = add_offset(role, pages, SOURCE2_PAGE_TABLE)?;
+    let maximum = maximum as u64;
+    for (number, first) in (0..maximum).step_by(SOURCE2_PAGE_ENTRIES).enumerate() {
+        let slot = add_offset(role, table, number as u64 * POINTER_SIZE as u64)?;
+        let page = read_u64(root, slot)?;
+        if page == 0 {
+            continue;
+        }
+        for index in 0..(maximum - first).min(SOURCE2_PAGE_ENTRIES as u64) {
+            let entity = read_u64(root, add_offset(role, page, index * SOURCE2_ENTRY_SIZE)?)?;
+            if entity != 0 && !entities.contains(&entity) {
+                entities.push(entity);
+            }
         }
     }
     Ok(entities)
