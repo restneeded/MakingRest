@@ -264,6 +264,8 @@ pub struct SceneEvaluationCache {
     robrun_local: Option<u64>,
     robrun_rigs: HashMap<u64, RobRunRig>,
     robrun_retries: HashMap<u64, RobRunRetry>,
+    robrun_native_rigs: Option<Vec<BoneHierarchy>>,
+    robrun_native_rigs_refresh_at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -368,6 +370,7 @@ pub fn evaluate_scene_at_cached(
                 cache.robrun_views = None;
                 cache.robrun_rigs.clear();
                 cache.robrun_retries.clear();
+                cache.robrun_native_rigs = None;
                 cache.world_addresses.clear();
                 robrun_battle = Some(current);
             }
@@ -384,6 +387,7 @@ pub fn evaluate_scene_at_cached(
             cache.robrun_views = None;
             cache.robrun_rigs.clear();
             cache.robrun_retries.clear();
+            cache.robrun_native_rigs = None;
             if let Some(live) = robrun_find_live_battle(root, battle) {
                 cache.robrun_battle = Some(live);
                 cache.robrun_local = None;
@@ -1769,13 +1773,35 @@ fn evaluate_robrun_rigs(
         }
     }
     if !mapped && let Some((_, entity, id)) = fallback {
-        let found = robrun_resolve_entity_rig(root, id, entity, &views)
+        let mut found = robrun_resolve_entity_rig(root, id, entity, &views)
             .filter(|rig| {
                 !cache.robrun_rigs.values().any(|other| {
                     other.bones.address == rig.bones.address && other.bones.bones == rig.bones.bones
                 })
             })
             .and_then(|rig| robrun_sample_rig(root, &rig).map(|pose| (rig, pose)));
+        if found.is_none() {
+            if cache.robrun_native_rigs.is_none() {
+                robrun_refresh_native_rigs(root, cache, now);
+            }
+            found = robrun_match_native_rig(
+                root,
+                id,
+                entity,
+                cache.robrun_native_rigs.as_deref().unwrap_or_default(),
+                &cache.robrun_rigs,
+            );
+            if found.is_none() && now.saturating_sub(cache.robrun_native_rigs_refresh_at) >= 2_000 {
+                robrun_refresh_native_rigs(root, cache, now);
+                found = robrun_match_native_rig(
+                    root,
+                    id,
+                    entity,
+                    cache.robrun_native_rigs.as_deref().unwrap_or_default(),
+                    &cache.robrun_rigs,
+                );
+            }
+        }
         if let Some((rig, pose)) = found {
             poses.insert(entity, pose);
             cache
@@ -1823,6 +1849,81 @@ fn robrun_resolve_entity_rig(
             .then(|| robrun_map_rig(root, id, object))
             .flatten()
     })
+}
+
+/// Refreshes the scene's character hierarchies once; individual entities are matched by position.
+fn robrun_refresh_native_rigs(root: &dyn MemoryAccess, cache: &mut SceneEvaluationCache, now: u64) {
+    cache.robrun_native_rigs_refresh_at = now;
+    let hierarchies = crate::roots::module_rva(
+        &root.modules().unwrap_or_default(),
+        "UnityPlayer.dll",
+        ROBRUN_GOM_RVA,
+    )
+    .ok()
+    .and_then(|slot| {
+        unity::find_bone_hierarchies(
+            root,
+            unity::GameObjectManager::PointedToBy(slot),
+            0x20,
+            &ROBRUN_JOINT_NAMES,
+            &ROBRUN_OPTIONAL_JOINTS,
+        )
+        .ok()
+    })
+    .unwrap_or_default();
+    robrun_scene_debug(&format!("native character rigs={}", hierarchies.len()));
+    cache.robrun_native_rigs = Some(hierarchies);
+}
+
+/// Matches a replicated entity to one unassigned hierarchy using its replicated and rendered feet.
+fn robrun_match_native_rig(
+    root: &dyn MemoryAccess,
+    id: i32,
+    entity: u64,
+    candidates: &[BoneHierarchy],
+    assigned: &HashMap<u64, RobRunRig>,
+) -> Option<(RobRunRig, RobRunPose)> {
+    let movement = read_u64(root, entity + 0x58).ok()?;
+    let position = root.read_exact(movement + 0x10, 12).ok()?;
+    let expected: Vec<f32> = position
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect();
+    for bones in candidates {
+        if assigned
+            .values()
+            .any(|rig| rig.bones.address == bones.address && rig.bones.bones == bones.bones)
+        {
+            continue;
+        }
+        let rig = RobRunRig {
+            id,
+            view: 0,
+            bones: bones.clone(),
+        };
+        let Some(pose) = robrun_sample_rig(root, &rig) else {
+            continue;
+        };
+        let actual: Vec<f32> = pose
+            .world
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect();
+        let distance_squared: f32 = expected
+            .iter()
+            .zip(&actual)
+            .map(|(expected, actual)| (expected - actual).powi(2))
+            .sum();
+        if distance_squared <= 4.0 {
+            return Some((rig, pose));
+        }
+    }
+    None
 }
 
 fn robrun_sample_rig(root: &dyn MemoryAccess, rig: &RobRunRig) -> Option<RobRunPose> {
@@ -2564,6 +2665,50 @@ mod robrun_rig_tests {
 
     fn entity(id: i32) -> u64 {
         ENTITY + id as u64 * 0x100
+    }
+
+    #[test]
+    fn native_rigs_are_matched_by_position_and_never_shared() {
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        memory.add_view(2);
+        let candidates: Vec<BoneHierarchy> = [1, 2]
+            .into_iter()
+            .map(|id| {
+                robrun_map_rig(&memory, id, RigMemory::view(id))
+                    .unwrap()
+                    .bones
+            })
+            .collect();
+        for id in [1, 2] {
+            memory.pointer(entity(id) + 0x58, entity(id) + 0x80);
+            memory.put(
+                entity(id) + 0x90,
+                &[2.0f32, 4.0, 6.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut assigned = HashMap::new();
+        let (rig, _) =
+            robrun_match_native_rig(&memory, 1, entity(1), &candidates, &assigned).unwrap();
+        assert_eq!(rig.bones.address, candidates[0].address);
+        assigned.insert(entity(1), rig);
+        let (rig, _) =
+            robrun_match_native_rig(&memory, 2, entity(2), &candidates, &assigned).unwrap();
+        assert_eq!(rig.bones.address, candidates[1].address);
+
+        memory.put(
+            entity(2) + 0x90,
+            &[12.0f32, 4.0, 6.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            robrun_match_native_rig(&memory, 2, entity(2), &candidates, &HashMap::new()).is_none()
+        );
     }
 
     #[test]
