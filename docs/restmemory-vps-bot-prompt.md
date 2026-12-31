@@ -16,8 +16,8 @@ scripts are in `deploy/restmemory`; run them with `bash`.
 
 ## Rules
 
-- Never print, log or report a secret, token, key, `.env` content or the Tailscale address. Do not
-  run `compose.sh config`, `docker inspect` on whole containers, or `set -x`.
+- Never print, log or report a secret, token, key, `.env` content, backup content or the Tailscale
+  address. Do not run `compose.sh config`, `docker inspect` on whole containers, or `set -x`.
 - If a check fails, stop and report it. Do not edit the repository, weaken a check, open a port,
   loosen a permission or use `--discard-newer` in production to get past it.
 - Do not change or delete anything on this host that is not part of RestMemory. If port 80, 443,
@@ -58,8 +58,12 @@ status codes. Do not write your own requests with tokens.
 5. **Persistence:** run `compose.sh down` without `--volumes`. Then run `update.sh`, which starts the
    same release again, and `api-test.sh check`.
 6. **Backup:** `backup.sh`, then `restore.sh --verify` with the directory it printed.
+   Check that the backup is encrypted, without printing any of it: in its directory,
+   `grep -qx format=2 info` and `head -c 8 database.dump | grep -q '^Salted__$'` both succeed. After
+   both scripts, `/var/lib/restmemory-test/plaintext.dump` does not exist.
 7. **Restore:** `api-test.sh extra`. Then `restore.sh --replace` with that backup has to refuse. With
-   `--discard-newer` it succeeds, and `api-test.sh gone` passes.
+   `--discard-newer` it succeeds, and `api-test.sh gone` passes. This proves that the data survives
+   encryption and decryption. `plaintext.dump` does not exist afterwards.
 8. **Release rollback:** run `rollback.sh`. Without an earlier release it has to refuse, and
    `health.sh` still passes.
 9. **Logs:** run `smoke.sh` again. It searches the logs for addresses and tokens.
@@ -73,14 +77,18 @@ Unset the variable.
 
 1. `update.sh`, then `health.sh`. Submit nothing.
 2. `backup.sh`, then `restore.sh --verify` with its directory.
-3. Set up the nightly backup from the document.
+3. Set up the nightly backup and its check from the document.
 4. From a machine outside Tailscale, or through the public address, check that port 8481 does not
    connect and that `https://<DOMAIN>/v1/admin` returns 404.
 5. From another device in the tailnet that is allowed to, check that `/healthz` on port 8481 returns
    200. If you have no such device, report the check as not done. Do not replace it with a request
    from this host.
-6. Ask the owner to confirm that the Tailscale ACLs allow port 8481 only for administrators, and that
-   a copy of `.env` is stored outside this server.
+6. Ask the owner to confirm each of these. Do not print a path, key or value when you ask:
+   - The Tailscale ACLs allow port 8481 only for administrators.
+   - A copy of the latest encrypted backup, both files, is stored outside this server, and new
+     backups will be copied too. At this point the latest is the one from step 2.
+   - An encrypted copy of `.env` is stored outside this server, in another place than the backups.
+     Without it no backup can be restored.
 
 ## Report
 
@@ -90,7 +98,7 @@ Report only this, without logs, addresses, paths or values:
 Endpoint: https://<DOMAIN>
 Status: LIVE | FAILED | BLOCKED
 Migration, health, authentication, memory, protocol, persistence, backup, restore, rollback,
-logs, admin only on Tailscale: PASS | FAIL | NOT DONE for each
+logs, admin only on Tailscale, backup copy off host, .env copy off host: PASS | FAIL | NOT DONE for each
 If not PASS: the step and the error message of the script, with secrets and addresses removed
 Owner has to: what is left from step 3.6
 ```

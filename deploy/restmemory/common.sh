@@ -23,6 +23,8 @@ SETTINGS=("${SECRETS[@]}" RESTMEMORY_DOMAIN RESTMEMORY_PUBLIC_IP RESTMEMORY_PUBL
 NEXT_STEP=
 # A database that is only being tried out, and is dropped at the end.
 SCRATCH=
+# A dump that is not encrypted. It only exists while a script needs it, and never in a backup.
+PLAINTEXT=
 
 say() { printf 'restmemory: %s\n' "$*"; }
 die() {
@@ -32,6 +34,8 @@ die() {
 finish() {
     local status=$?
     trap - EXIT ERR
+    # First, because the database may not answer.
+    remove_plaintext || say "$PLAINTEXT is not encrypted and could not be deleted" >&2
     if [[ -n $SCRATCH ]]; then
         drop_database "$SCRATCH" || say "database $SCRATCH could not be dropped" >&2
     fi
@@ -144,10 +148,12 @@ prepare_state() {
 
 # One change at a time.
 lock() {
-    need flock
+    need flock openssl
     prepare_state
     exec 9>"$STATE/lock"
     flock -w 300 9 || die "another RestMemory script has been running for 5 minutes"
+    # Left behind if the host or a script was killed.
+    rm -f -- "$STATE/plaintext.dump"
 }
 
 check_host() {
@@ -261,7 +267,25 @@ start_database() { dc up -d --no-build --wait --wait-timeout 120 db; }
 start_all() { dc up -d --no-build --wait --wait-timeout 180 db server proxy; }
 stop_public() { dc stop proxy server; }
 
-# Sets BACKUP to a new directory with a complete dump.
+# Starts a file for a dump that is not encrypted. The lock is held, and only root can read STATE.
+new_plaintext() {
+    PLAINTEXT=$STATE/plaintext.dump
+    rm -f -- "$PLAINTEXT"
+}
+
+remove_plaintext() {
+    [[ -n $PLAINTEXT ]] || return 0
+    rm -f -- "$PLAINTEXT" && PLAINTEXT=
+}
+
+# Encrypts stdin to stdout, or decrypts it with -d. Restoring needs the same options, so another
+# choice needs a new backup format. The key is in no list of processes.
+cipher() {
+    openssl enc "$@" -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
+        -pass env:RESTMEMORY_MASTER_SIGNING_KEY
+}
+
+# Sets BACKUP to a new directory with a complete, encrypted dump.
 make_backup() {
     local version size partial hash created
     version=$(schema_version "$DATABASE")
@@ -272,35 +296,57 @@ make_backup() {
     BACKUP=$BACKUPS/$created
     partial=$BACKUPS/.partial-$created
     [[ ! -e $BACKUP ]] || die "$BACKUP exists already"
-    mkdir -- "$partial"
+    new_plaintext
     # Diagnostics have to be deleted after some days, and backups are kept.
     dc exec -T db pg_dump -U "$OWNER" -d "$DATABASE" --format=custom --no-owner --no-privileges \
-        --exclude-table-data=public.restmemory_diagnostics --exclude-table-data=public.restmemory_presence >"$partial/database.dump" || die "pg_dump failed; $partial is incomplete"
-    dc exec -T db pg_restore --list <"$partial/database.dump" >/dev/null ||
-        die "the dump cannot be read; $partial is not usable"
+        --exclude-table-data=public.restmemory_diagnostics --exclude-table-data=public.restmemory_presence >"$PLAINTEXT" ||
+        die "pg_dump failed"
+    dc exec -T db pg_restore --list <"$PLAINTEXT" >/dev/null || die "the dump cannot be read"
+    hash=$(sha256sum <"$PLAINTEXT")
+    mkdir -- "$partial"
+    cipher <"$PLAINTEXT" >"$partial/database.dump" ||
+        die "the dump cannot be encrypted; $partial is incomplete"
+    remove_plaintext
+    [[ $(cipher -d <"$partial/database.dump" | sha256sum) == "$hash" ]] ||
+        die "the encrypted dump cannot be decrypted; $partial is not usable"
+    # Of the encrypted file, so a copy can be checked without the key.
     hash=$(sha256sum <"$partial/database.dump")
-    printf '%s\n' "format=1" "schema=$version" "size=$size" "sha256=${hash%% *}" >"$partial/info"
+    printf '%s\n' "format=2" "schema=$version" "size=$size" "sha256=${hash%% *}" >"$partial/info"
     sync -- "$partial/database.dump" "$partial/info"
     mv -- "$partial" "$BACKUP"
 }
 
 # Loads a backup into a new database, SCRATCH, and checks it. Sets BACKUP_SCHEMA.
+# Backups with format 1 are from before the encryption.
 load_backup() {
-    local directory=$1 info hash size triggers name expected
-    [[ -f $directory/info && -f $directory/database.dump ]] || die "$directory is not a backup"
+    local directory=$1 dump=$1/database.dump info format hash size triggers name expected
+    [[ -f $directory/info && -f $dump ]] || die "$directory is not a backup"
     info=$(tr '\n' ' ' <"$directory/info")
-    [[ $info =~ ^format=1\ schema=([0-9]+)\ size=([0-9]+(\ [0-9]+){4})\ sha256=([0-9a-f]{64})\ $ ]] ||
+    [[ $info =~ ^format=([12])\ schema=([0-9]+)\ size=([0-9]+(\ [0-9]+){4})\ sha256=([0-9a-f]{64})\ $ ]] ||
         die "$directory/info is not valid"
-    BACKUP_SCHEMA=${BASH_REMATCH[1]} size=${BASH_REMATCH[2]} expected=${BASH_REMATCH[4]}
-    hash=$(sha256sum <"$directory/database.dump")
+    format=${BASH_REMATCH[1]} BACKUP_SCHEMA=${BASH_REMATCH[2]}
+    size=${BASH_REMATCH[3]} expected=${BASH_REMATCH[5]}
+    hash=$(sha256sum <"$dump")
     [[ ${hash%% *} == "$expected" ]] || die "the dump does not match its SHA-256"
+    if [[ $format == 2 ]]; then
+        new_plaintext
+        cipher -d <"$dump" >"$PLAINTEXT" ||
+            die "the dump cannot be decrypted; it needs the RESTMEMORY_MASTER_SIGNING_KEY it was made with"
+        dump=$PLAINTEXT
+        # A wrong key is not always noticed by the decryption.
+        dc exec -T db pg_restore --list <"$dump" >/dev/null ||
+            die "the decrypted dump cannot be read; RESTMEMORY_MASTER_SIGNING_KEY may be a different one"
+    fi
 
     name=restmemory_restore_$(date -u +%Y%m%d%H%M%S)
     sql postgres <<<"CREATE DATABASE $name TEMPLATE template0"
     SCRATCH=$name
     # Checks every hash, revision and column again, because they are constraints.
-    dc exec -T db pg_restore -U "$OWNER" -d "$name" --exit-on-error --single-transaction \
-        --no-owner --no-privileges <"$directory/database.dump" || die "the dump cannot be restored"
+    # Its errors can quote rows of the backup, so they are neither shown nor logged by the database.
+    dc exec -T -e PGOPTIONS="-c log_min_messages=panic" db pg_restore -U "$OWNER" -d "$name" \
+        --exit-on-error --single-transaction --no-owner --no-privileges <"$dump" 2>/dev/null ||
+        die "the dump cannot be restored; the reason is hidden, because it can quote the backup"
+    remove_plaintext
     [[ $(schema_version "$name") == "$BACKUP_SCHEMA" ]] || die "the dump has another database version"
     expected=$size
     size=$(ledger_size "$name")

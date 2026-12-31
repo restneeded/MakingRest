@@ -54,14 +54,16 @@ does not, the update stops and names the table.
 | `POSTGRES_PASSWORD` | Owner of the database, for migrations | Can be replaced; `update.sh` sets it |
 | `RESTMEMORY_APP_PASSWORD` | Restricted role of the running server | Can be replaced; `update.sh` sets it |
 | `RESTMEMORY_TOKEN_HASH_KEY` | Hashes of installation tokens | All tokens stop working |
-| `RESTMEMORY_MASTER_SIGNING_KEY` | Signs snapshots | Clients reject new snapshots |
+| `RESTMEMORY_MASTER_SIGNING_KEY` | Signs snapshots and encrypts backups | Clients reject new snapshots, and backups made with the old key cannot be restored |
 
 `RESTMEMORY_ADMIN_PASSWORD` is optional and not generated; see [Portal](#portal).
 
 The second password exists because the server must not own its tables: an owner could switch off the
 triggers that keep the history append-only.
 
-**Backups do not contain the secrets.** Keep an encrypted copy of `.env` outside the server.
+**Backups do not contain the secrets, and cannot be restored without them.** Keep an encrypted copy of
+`.env` outside the server, and not in the same place as the backups: together they can be read. If
+you replace the signing key, keep the old `.env` for as long as you keep its backups.
 Anyone who can use Docker on the host can read the secrets from the containers.
 
 ## Requirements
@@ -150,13 +152,36 @@ because Tailscale encrypts the connection; do not publish the port in any other 
 
 ### Backups
 
-They are in `/var/lib/restmemory/backups`. Copy them to another machine, and run
-`restore.sh --verify` regularly. This runs a backup every night:
+They are in `/var/lib/restmemory/backups`, one directory each. Copy them to another machine. This makes
+a backup every night, and then tries to restore the newest one:
 
 ```cron
 # /etc/cron.d/restmemory
 17 3 * * * root bash /opt/makingrest/deploy/restmemory/backup.sh >/dev/null
+47 3 * * * root bash /opt/makingrest/deploy/restmemory/restore.sh --verify "$(ls -d /var/lib/restmemory/backups/2* | tail -n 1)" >/dev/null
 ```
+
+`restore.sh` takes the key from `.env`, so the nightly check needs nothing else.
+
+New backups are encrypted, so they are safe to copy off the host as they are. Never copy a decrypted
+dump. A backup has two files:
+
+- `database.dump`: the dump of `pg_dump`, encrypted by `openssl enc` with AES-256-CBC. The key comes
+  from `RESTMEMORY_MASTER_SIGNING_KEY` through PBKDF2 with SHA-256, 600000 iterations and a random salt.
+- `info`, not encrypted: `format=2`, the database version, the numbers of stored entries, and the
+  SHA-256 of the encrypted file. The checksum finds damage. It does not prove who made the backup, so
+  only restore backups from a place you trust.
+
+While a script makes or restores a backup, the decrypted dump is in `/var/lib/restmemory/plaintext.dump`,
+which only root can read. This needs free space for one more dump. The scripts delete the file on
+success and on errors. If the host loses power or a script is killed, the next script that takes the
+lock deletes it.
+
+If PostgreSQL refuses a dump, the script says only that it cannot be restored. The errors of
+`pg_restore` can quote stored rows, so they are neither shown nor written to the database log.
+
+Backups with `format=1` are from before the encryption. `restore.sh` and `rollback.sh` still read them.
+They are not encrypted, so do not copy them off the host without encrypting them.
 
 They have no diagnostics, because those have to be deleted after 7 days, and no active runs. A restore
 therefore empties both, also in the database that it replaces.
@@ -168,7 +193,8 @@ values and revoked installations could return, and clients reject snapshot numbe
 `--discard-newer` accepts the loss. The replaced database stays as `restmemory_before_<time>`.
 
 On a new host, copy back `.env` and the backup, correct the Tailscale address, and do the first
-installation without `generate-secrets.sh`. Then run `restore.sh --replace`.
+installation without `generate-secrets.sh`. Then run `restore.sh --replace`. `.env` has to be the one
+the backup was made with, or the backup cannot be decrypted.
 
 ### Update
 
@@ -188,6 +214,11 @@ the right one. After an update that changed the tables, it refuses and asks for 
 ```bash
 bash deploy/restmemory/rollback.sh --restore /var/lib/restmemory/backups/<time>
 ```
+
+The scripts of a release from before the encryption only read `format=1`, and `update.sh` makes a
+`format=2` backup. So before the first update to a release with encryption, while the old commit is
+still checked out, run `compose.sh stop proxy server` and `backup.sh`. Use that backup if you have to
+go back.
 
 ## A second deployment for tests
 
