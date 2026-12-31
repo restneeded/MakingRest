@@ -7,6 +7,7 @@ pub mod roots;
 pub mod scene;
 pub mod snapshot;
 pub mod trace;
+pub mod unity;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};

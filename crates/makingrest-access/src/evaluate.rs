@@ -2,6 +2,7 @@
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
+use crate::unity::{self, BoneHierarchy, read_i32, read_plausible_pointer, read_u64};
 use makingrest_bindb::visual::{
     BONE_FLAGS, FLAGS, IL2CPP_DICTIONARY, Location, ROBRUN_CAMERA, ROBRUN_ENTITIES,
     ROBRUN_LOCAL_PLAYER, ROBRUN_RIG, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, UNITY_CAMERA,
@@ -10,7 +11,7 @@ use makingrest_bindb::visual::{
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
 const POINTER_SIZE: usize = 8;
 /// The most entries an entity list can be asked for.
@@ -266,11 +267,8 @@ pub struct SceneEvaluationCache {
 struct RobRunRig {
     id: i32,
     view: u64,
-    hierarchy: u64,
-    transforms: u64,
-    parents: u64,
-    first: usize,
-    joints: [i32; 22],
+    /// The joints are in the order of `ROBRUN_JOINT_NAMES`.
+    bones: BoneHierarchy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1304,6 +1302,9 @@ const ROBRUN_JOINT_NAMES: [&str; 22] = [
     "R_foot_1_jnt",
 ];
 
+/// The end of the head, which some characters do not have.
+const ROBRUN_OPTIONAL_JOINTS: [&str; 1] = ["M_head_2_jnt"];
+
 fn unity_pointer(
     root: &dyn MemoryAccess,
     address: u64,
@@ -1956,8 +1957,8 @@ fn evaluate_robrun_rigs(
             // The dictionary is authoritative over a rig found through another entity's fields.
             cache.robrun_rigs.retain(|other, found| {
                 let stolen = found.view == 0
-                    && found.hierarchy == rig.hierarchy
-                    && found.joints == rig.joints;
+                    && found.bones.address == rig.bones.address
+                    && found.bones.bones == rig.bones.bones;
                 if stolen {
                     poses.remove(other);
                 }
@@ -1973,10 +1974,9 @@ fn evaluate_robrun_rigs(
     if !mapped && let Some((_, entity, id)) = fallback {
         let found = robrun_resolve_entity_rig(root, id, entity, &views)
             .filter(|rig| {
-                !cache
-                    .robrun_rigs
-                    .values()
-                    .any(|other| other.hierarchy == rig.hierarchy && other.joints == rig.joints)
+                !cache.robrun_rigs.values().any(|other| {
+                    other.bones.address == rig.bones.address && other.bones.bones == rig.bones.bones
+                })
             })
             .and_then(|rig| robrun_sample_rig(root, &rig).map(|pose| (rig, pose)));
         if let Some((rig, pose)) = found {
@@ -1992,92 +1992,21 @@ fn evaluate_robrun_rigs(
     poses
 }
 
-fn robrun_descendant(parents: &[i32], mut index: i32, ancestor: i32) -> bool {
-    for _ in 0..128 {
-        if index == ancestor {
-            return true;
-        }
-        if index < 0 || index as usize >= parents.len() {
-            return false;
-        }
-        index = parents[index as usize];
-    }
-    false
-}
-
 fn robrun_map_rig(root: &dyn MemoryAccess, id: i32, view: u64) -> Option<RobRunRig> {
-    let movement = robrun_pointer(root, view + 0x20)?;
-    let transform = robrun_pointer(root, movement + 0x20)?;
-    let native = robrun_pointer(root, transform + 0x10)?;
+    let movement = read_plausible_pointer(root, view + 0x20)?;
+    let transform = read_plausible_pointer(root, movement + 0x20)?;
+    let native = read_plausible_pointer(root, transform + 0x10)?;
     robrun_scene_debug(&format!(
         "view={view:x} movement={movement:x} transform={transform:x} native={native:x}"
     ));
-    robrun_map_native_rig(root, native).map(|rig| RobRunRig { id, view, ..rig })
-}
-
-fn robrun_plausible(pointer: u64) -> bool {
-    (0x1_0000..0x7fff_ffff_0000).contains(&pointer) && pointer.is_multiple_of(8)
-}
-
-fn robrun_pointer(root: &dyn MemoryAccess, address: u64) -> Option<u64> {
-    read_u64(root, address)
-        .ok()
-        .filter(|pointer| robrun_plausible(*pointer))
-}
-
-/// The pointer-aligned offsets of the fields that a managed class and its parents declare.
-///
-/// `None` when `class` is not a readable IL2CPP class, or is a system or engine type.
-fn robrun_field_offsets(root: &dyn MemoryAccess, class: u64) -> Option<Vec<u64>> {
-    const MAX_PARENTS: usize = 8;
-    const MAX_FIELDS: u16 = 512;
-    const FIELD_SIZE: usize = 0x28;
-    const MAX_OFFSET: u64 = 0x2000;
-
-    let text = |address: u64| {
-        let bytes = root.read(address, 64).ok()?;
-        let length = bytes.iter().position(|byte| *byte == 0)?;
-        let text = std::str::from_utf8(&bytes[..length]).ok()?;
-        (!text.chars().any(char::is_control)).then(|| text.to_owned())
-    };
-    let name = text(read_u64(root, class + 0x10).ok()?)?;
-    if name.is_empty() || name == "String" || name.ends_with("[]") {
-        return None;
-    }
-    let namespace = read_u64(root, class + 0x18).ok().and_then(text);
-    if namespace.is_some_and(|name| name.starts_with("System") || name.starts_with("UnityEngine")) {
-        return None;
-    }
-
-    let mut offsets = Vec::new();
-    let mut declaring = class;
-    for _ in 0..MAX_PARENTS {
-        let count = root.read_exact(declaring + 0x11a, 2).ok()?;
-        let count = u16::from_le_bytes(count.try_into().unwrap());
-        if count > MAX_FIELDS {
-            return None;
-        }
-        if count > 0 {
-            let fields = robrun_pointer(root, declaring + 0x80)?;
-            let fields = root.read_exact(fields, count as usize * FIELD_SIZE).ok()?;
-            for field in fields.as_chunks::<FIELD_SIZE>().0 {
-                if u64::from_le_bytes(field[0x10..0x18].try_into().unwrap()) != declaring {
-                    return None;
-                }
-                let offset = u32::from_le_bytes(field[0x18..0x1c].try_into().unwrap()) as u64;
-                if (0x10..MAX_OFFSET).contains(&offset) && offset.is_multiple_of(8) {
-                    offsets.push(offset);
-                }
-            }
-        }
-        let Some(parent) = robrun_pointer(root, declaring + 0x58) else {
-            break;
-        };
-        declaring = parent;
-    }
-    offsets.sort_unstable();
-    offsets.dedup();
-    (!offsets.is_empty()).then_some(offsets)
+    let bones = unity::map_bones(
+        root,
+        native,
+        &ROBRUN_JOINT_NAMES,
+        &ROBRUN_OPTIONAL_JOINTS,
+        robrun_scene_debug,
+    )?;
+    Some(RobRunRig { id, view, bones })
 }
 
 /// Finds an entity's rig through declared fields, nearest objects first.
@@ -2090,244 +2019,18 @@ fn robrun_resolve_entity_rig(
     entity: u64,
     views: &HashMap<i32, u64>,
 ) -> Option<RobRunRig> {
-    const MAX_DEPTH: usize = 3;
-    const MAX_NODES: usize = 64;
-
-    let mut objects: HashSet<u64> = views.values().copied().collect();
-    objects.insert(entity);
-    let entity_class = robrun_pointer(root, entity)?;
-    let mut classes = HashMap::new();
-    let mut queue = VecDeque::from([(entity, 0)]);
-    let mut nodes = 0;
-    while let Some((object, depth)) = queue.pop_front() {
-        let Some(class) = robrun_pointer(root, object) else {
-            continue;
-        };
-        if depth > 0 && class == entity_class {
-            continue;
-        }
-        let Some(offsets) = classes
-            .entry(class)
-            .or_insert_with(|| robrun_field_offsets(root, class))
-        else {
-            continue;
-        };
-        if depth > 0
-            && offsets.contains(&0x20)
-            && let Some(rig) = robrun_map_rig(root, id, object)
-        {
-            return Some(rig);
-        }
-        if depth == MAX_DEPTH {
-            continue;
-        }
-        // One read normally covers the object. A static field's offset can reach past its end.
-        let body = root
-            .read_exact(object, *offsets.last()? as usize + POINTER_SIZE)
-            .ok();
-        for &mut offset in offsets {
-            if nodes == MAX_NODES {
-                break;
-            }
-            let child = match &body {
-                Some(body) => {
-                    let at = offset as usize;
-                    u64::from_le_bytes(body[at..at + POINTER_SIZE].try_into().unwrap())
-                }
-                None => read_u64(root, object + offset).unwrap_or(0),
-            };
-            if robrun_plausible(child) && objects.insert(child) {
-                nodes += 1;
-                queue.push_back((child, depth + 1));
-            }
-        }
-    }
-    None
-}
-
-fn robrun_map_native_rig(root: &dyn MemoryAccess, native: u64) -> Option<RobRunRig> {
-    let hierarchy = robrun_pointer(root, native + 0x28)?;
-    let root_index = read_i32(root, native + 0x30).ok()?;
-    let header = root.read_exact(hierarchy + 0x10, 0x28).ok()?;
-    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
-    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    robrun_scene_debug(&format!(
-        "native={native:x} hierarchy={hierarchy:x} root={root_index} count={count} transforms={transforms:x} parents={parents_address:x} pointers={pointers:x}"
-    ));
-    if count <= 0 || count > 2048 || root_index < 0 || root_index >= count {
-        return None;
-    }
-    let parent_bytes = root.read_exact(parents_address, count as usize * 4).ok()?;
-    let parents: Vec<i32> = parent_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| i32::from_le_bytes(*bytes))
-        .collect();
-    let pointer_bytes = root.read_exact(pointers, count as usize * 8).ok()?;
-    if u64::from_le_bytes(
-        pointer_bytes[root_index as usize * 8..root_index as usize * 8 + 8]
-            .try_into()
-            .unwrap(),
-    ) != native
-    {
-        return None;
-    }
-    let mut candidate = root_index;
-    for _ in 0..10 {
-        let mut joints = [-1i32; 22];
-        let mut ambiguous = false;
-        for index in 0..count {
-            if !robrun_descendant(&parents, index, candidate) {
-                continue;
-            }
-            let native = u64::from_le_bytes(
-                pointer_bytes[index as usize * 8..index as usize * 8 + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            if native == 0 {
-                continue;
-            }
-            let Ok(object) = read_u64(root, native + 0x20) else {
-                continue;
-            };
-            let Ok(name) = read_u64(root, object + 0x50) else {
-                continue;
-            };
-            let Ok(bytes) = root.read_exact(name, 32) else {
-                continue;
-            };
-            let length = bytes
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(bytes.len());
-            let Ok(name) = std::str::from_utf8(&bytes[..length]) else {
-                continue;
-            };
-            if let Some(joint) = ROBRUN_JOINT_NAMES.iter().position(|wanted| *wanted == name) {
-                if joints[joint] >= 0 && joint != 5 {
-                    ambiguous = true;
-                    break;
-                }
-                joints[joint] = index;
-            }
-        }
-        robrun_scene_debug(&format!(
-            "hierarchy={hierarchy:x} candidate={candidate} ambiguous={ambiguous} joints={joints:?}"
-        ));
-        if !ambiguous
-            && joints
-                .iter()
-                .enumerate()
-                .all(|(index, joint)| *joint >= 0 || index == 5)
-        {
-            let mut first = count;
-            for &index in &joints {
-                let mut index = index;
-                for _ in 0..128 {
-                    if index < 0 {
-                        break;
-                    }
-                    if index >= count {
-                        return None;
-                    }
-                    first = first.min(index);
-                    index = parents[index as usize];
-                }
-            }
-            return Some(RobRunRig {
-                id: 0,
-                view: 0,
-                hierarchy,
-                transforms,
-                parents: parents_address,
-                first: first as usize,
-                joints,
-            });
-        }
-        candidate = parents[candidate as usize];
-        if candidate < 0 || candidate >= count {
-            break;
-        }
-    }
-    None
-}
-
-fn robrun_mesh_point(
-    transforms: &[u8],
-    parents: &[i32],
-    first: usize,
-    index: i32,
-) -> Option<[f32; 3]> {
-    let local = index as usize - first;
-    let float = |index: usize, offset: usize| {
-        f32::from_le_bytes(
-            transforms[index * 48 + offset..index * 48 + offset + 4]
-                .try_into()
-                .unwrap(),
-        )
-    };
-    let mut value = [float(local, 0), float(local, 4), float(local, 8)];
-    let mut parent = parents[local];
-    for _ in 0..128 {
-        if parent == -1 {
-            return value.iter().all(|value| value.is_finite()).then_some(value);
-        }
-        if parent < 0 || (parent as usize) < first || parent as usize >= first + parents.len() {
-            return None;
-        }
-        let index = parent as usize - first;
-        let x = value[0] * float(index, 28);
-        let y = value[1] * float(index, 32);
-        let z = value[2] * float(index, 36);
-        let q = [
-            float(index, 12),
-            float(index, 16),
-            float(index, 20),
-            float(index, 24),
-        ];
-        let t = [
-            2.0 * (q[1] * z - q[2] * y),
-            2.0 * (q[2] * x - q[0] * z),
-            2.0 * (q[0] * y - q[1] * x),
-        ];
-        value = [
-            float(index, 0) + x + q[3] * t[0] + q[1] * t[2] - q[2] * t[1],
-            float(index, 4) + y + q[3] * t[1] + q[2] * t[0] - q[0] * t[2],
-            float(index, 8) + z + q[3] * t[2] + q[0] * t[1] - q[1] * t[0],
-        ];
-        parent = parents[index];
-    }
-    None
+    unity::find_reference(root, entity, views.values().copied(), |object, offsets| {
+        // A character view declares its movement at 0x20.
+        offsets
+            .contains(&0x20)
+            .then(|| robrun_map_rig(root, id, object))
+            .flatten()
+    })
 }
 
 fn robrun_sample_rig(root: &dyn MemoryAccess, rig: &RobRunRig) -> Option<RobRunPose> {
-    let last = rig.joints.iter().copied().max()? as usize;
-    let count = last.checked_sub(rig.first)? + 1;
-    if count > 2048 {
-        return None;
-    }
-    let transforms = root
-        .read_exact(rig.transforms + rig.first as u64 * 48, count * 48)
-        .ok()?;
-    let parent_bytes = root
-        .read_exact(rig.parents + rig.first as u64 * 4, count * 4)
-        .ok()?;
-    let parents: Vec<i32> = parent_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| i32::from_le_bytes(*bytes))
-        .collect();
-    let mut points = [[0.0f32; 3]; 22];
-    for (joint, &index) in rig.joints.iter().enumerate() {
-        if index >= 0 {
-            points[joint] = robrun_mesh_point(&transforms, &parents, rig.first, index)?;
-        }
-    }
+    let points = unity::sample_bones(root, &rig.bones)?;
+    let (head, left_foot, right_foot) = (points[4]?, points[20]?, points[21]?);
     let role = |point: [f32; 3], address: u64| EvaluatedRole {
         role: "world_position",
         address,
@@ -2335,43 +2038,36 @@ fn robrun_sample_rig(root: &dyn MemoryAccess, rig: &RobRunRig) -> Option<RobRunP
         bytes: point.into_iter().flat_map(f32::to_le_bytes).collect(),
     };
     let world_point = [
-        (points[20][0] + points[21][0]) * 0.5,
-        (points[20][1] + points[21][1]) * 0.5,
-        (points[20][2] + points[21][2]) * 0.5,
+        (left_foot[0] + right_foot[0]) * 0.5,
+        (left_foot[1] + right_foot[1]) * 0.5,
+        (left_foot[2] + right_foot[2]) * 0.5,
     ];
-    let head_point = if rig.joints[5] >= 0 {
-        let delta = [
-            points[5][0] - points[4][0],
-            points[5][1] - points[4][1],
-            points[5][2] - points[4][2],
-        ];
+    let head_point = if let Some(end) = points[5] {
+        let delta = [end[0] - head[0], end[1] - head[1], end[2] - head[2]];
         if delta.iter().map(|value| value * value).sum::<f32>() >= 0.09 {
-            points[4]
+            head
         } else {
             [
-                points[4][0] + delta[0] * 0.5,
-                points[4][1] + delta[1] * 0.5,
-                points[4][2] + delta[2] * 0.5,
+                head[0] + delta[0] * 0.5,
+                head[1] + delta[1] * 0.5,
+                head[2] + delta[2] * 0.5,
             ]
         }
     } else {
-        points[4]
+        head
     };
-    let bones = rig
-        .joints
+    let bones = points
         .iter()
+        .zip(&rig.bones.bones)
         .enumerate()
-        .filter(|(_, index)| **index >= 0)
-        .map(|(index, native)| SceneBone {
+        .filter_map(|(index, (point, native))| Some((index, (*point)?, *native)))
+        .map(|(index, point, native)| SceneBone {
             index: index as u32,
             raw: Some(EvaluatedRole {
                 role: "skeleton_root",
-                address: rig.transforms + *native as u64 * 48,
+                address: rig.bones.transform_address(native as usize),
                 ty: BONE_TYPE.into(),
-                bytes: points[index]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect(),
+                bytes: point.into_iter().flat_map(f32::to_le_bytes).collect(),
             }),
             screen: None,
             status: ProjectionStatus::ReadFailed,
@@ -2379,10 +2075,10 @@ fn robrun_sample_rig(root: &dyn MemoryAccess, rig: &RobRunRig) -> Option<RobRunP
         })
         .collect();
     Some(RobRunPose {
-        world: role(world_point, rig.hierarchy),
+        world: role(world_point, rig.bones.address),
         head: EvaluatedRole {
             role: "head_position",
-            ..role(head_point, rig.hierarchy)
+            ..role(head_point, rig.bones.address)
         },
         bones,
     })
@@ -2836,18 +2532,6 @@ fn resolve_global(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<u64> {
         Location::Address { address } => resolve_address(root, address),
         _ => unreachable!("other locations are refused by the callers"),
     }
-}
-
-fn read_u64(root: &dyn MemoryAccess, address: u64) -> WbResult<u64> {
-    let mut bytes = [0; POINTER_SIZE];
-    bytes.copy_from_slice(&root.read_exact(address, POINTER_SIZE)?);
-    Ok(u64::from_le_bytes(bytes))
-}
-
-fn read_i32(root: &dyn MemoryAccess, address: u64) -> WbResult<i32> {
-    Ok(i32::from_le_bytes(
-        root.read_exact(address, 4)?.try_into().unwrap(),
-    ))
 }
 
 /// Reads the pointer to the next component. A null one stops the path.
