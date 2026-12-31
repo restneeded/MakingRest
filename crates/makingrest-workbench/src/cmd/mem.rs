@@ -7,6 +7,8 @@ use crate::remote_target::local_copy;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
+use makingrest_bindb::Feature;
+use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
 use makingrest_static::same_file;
 use makingrest_static::signature::find_all;
 use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
@@ -53,6 +55,12 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
+    /// Inspect live Unity battle objects, character views and their native transforms.
+    UnityObjects(MemUnityObjectsArgs),
+    /// Inspect one Unity character view and its native transform.
+    UnityObject(MemUnityObjectArgs),
+    /// Dump a Unity native Transform hierarchy with names, parents and local TRS.
+    UnityTransform(MemUnityTransformArgs),
     /// Scan for a typed value.
     Scan(MemScanArgs),
     /// Capture a snapshot of readable regions.
@@ -144,6 +152,38 @@ pub struct MemStructArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityObjectsArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Only objects whose native GameObject name contains this text.
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long, default_value_t = 64)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct MemUnityObjectArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Character-view address returned by `mem unity-objects`.
+    #[arg(long)]
+    pub addr: String,
+}
+
+#[derive(Args)]
+pub struct MemUnityTransformArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Native Transform, managed Transform, or character-view address.
+    #[arg(long)]
+    pub addr: String,
+    /// Maximum hierarchy nodes to return, up to 2048.
+    #[arg(long, default_value_t = 256)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
 pub struct MemScanArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -213,11 +253,85 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Modules(target) => modules(target),
         MemCmd::Ptr(args) => ptr(args),
         MemCmd::Struct(args) => read_struct(args),
+        MemCmd::UnityObjects(args) => unity_objects(args),
+        MemCmd::UnityObject(args) => unity_object(args),
+        MemCmd::UnityTransform(args) => unity_transform(args),
         MemCmd::Scan(args) => scan(args),
         MemCmd::Snap(args) => snap(args),
         MemCmd::Diff(args) => diff(args),
         MemCmd::TraceWriter(args) => trace_writer(args),
     }
+}
+
+fn unity_scene_role() -> WbResult<ReadyRole> {
+    let session = common::load_session()?;
+    let binary_id = common::binary_arg(None, session.as_ref())?.ok_or_else(|| {
+        TypedFailure::invalid_argument(
+            "the session has no binary for Unity scene inspection",
+            "run `session init` with the running Unity game first",
+        )
+    })?;
+    let mut db = common::open_db()?;
+    makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
+    let mut visual = db.visual_status(&binary_id, Feature::Overlay)?;
+    if !visual.ready()
+        && let Some(engine) = makingrest_bindb::prebuilt::prebuilt_engine_for_launcher(&binary_id)
+    {
+        makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, engine)?;
+        visual = db.visual_status(engine, Feature::Overlay)?;
+    }
+    visual
+        .roles
+        .into_iter()
+        .find(|role| role.ty.as_deref() == Some(ROBRUN_ENTITIES))
+        .ok_or_else(|| {
+            TypedFailure::unsupported(
+                "no supported live Unity entity scene is bound for this target",
+                "use a READY Unity scene recipe, or inspect a transform directly with `mem unity-transform`",
+            )
+        })
+}
+
+fn unity_objects(args: MemUnityObjectsArgs) -> Result<ExitCode, TypedFailure> {
+    if !(1..=256).contains(&args.limit) {
+        return Err(TypedFailure::invalid_argument(
+            format!("Unity object limit {} is outside 1..=256", args.limit),
+            "pass --limit from 1 to 256",
+        ));
+    }
+    let role = unity_scene_role()?;
+    let (_, root) = args.target.open()?;
+    let report = makingrest_access::evaluate::inspect_unity_objects(
+        root.as_ref(),
+        &role,
+        args.name.as_deref(),
+        args.limit,
+    )?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_object(args: MemUnityObjectArgs) -> Result<ExitCode, TypedFailure> {
+    let address = parse_num(&args.addr)?;
+    let (_, root) = args.target.open()?;
+    let report = makingrest_access::evaluate::inspect_unity_object(root.as_ref(), address)?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_transform(args: MemUnityTransformArgs) -> Result<ExitCode, TypedFailure> {
+    if args.limit > 2048 {
+        return Err(TypedFailure::invalid_argument(
+            format!("Unity Transform limit {} exceeds 2048", args.limit),
+            "pass --limit from 0 to 2048",
+        ));
+    }
+    let address = parse_num(&args.addr)?;
+    let (_, root) = args.target.open()?;
+    let report =
+        makingrest_access::evaluate::inspect_unity_transform(root.as_ref(), address, args.limit)?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn parse_type(text: &str) -> WbResult<ValueType> {

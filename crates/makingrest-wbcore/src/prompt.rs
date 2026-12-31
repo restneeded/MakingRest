@@ -198,6 +198,8 @@ mod tests {
         let text = prompt(&s);
         assert!(text.contains("DMA mode"), "{text}");
         assert!(text.contains("Unity IL2CPP"), "{text}");
+        assert!(text.contains("mem unity-objects"), "{text}");
+        assert!(text.contains("mem unity-transform"), "{text}");
         assert!(
             text.contains("Native and managed analysis tools remain available"),
             "{text}"

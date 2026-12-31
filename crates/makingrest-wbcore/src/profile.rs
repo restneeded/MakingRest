@@ -469,7 +469,7 @@ macro_rules! native_update {
 /// How both Unity runtimes acquire a rig: they share the native Transform hierarchy.
 macro_rules! unity_rigs {
     () => {
-        " Rigs: Transform-owned hierarchy index + nodeData/parentIndices; all ancestor TRS; cached named-bone topology with depth/count/cycle limits; coherent current samples; active enabled camera separately; typed metadata over whole-heap scans; discover version layouts/offsets, never hardcode."
+        " Live: `mem unity-objects`, `mem unity-object --addr <view>`, `mem unity-transform --addr <transform>`. Rigs: parent hierarchy + all ancestor TRS; cached named bones; coherent samples; active camera separately; typed metadata; discover layouts."
     };
 }
 
@@ -833,6 +833,19 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     for note in &profile.notes {
         text.push_str("- ");
         text.push_str(note);
+        text.push('\n');
+    }
+    // Runs that stored Unity guidance before live inspection was added still discover it.
+    if matches!(
+        profile.target_kind,
+        TargetKindHint::UnityMono | TargetKindHint::UnityIl2Cpp
+    ) && !profile
+        .notes
+        .iter()
+        .any(|note| note.contains("mem unity-objects"))
+    {
+        text.push_str("- Live Unity inspection: ");
+        text.push_str(unity_rigs!());
         text.push('\n');
     }
     // Profiles stored before this note existed get it here; their own notes stay as stored.
@@ -1345,6 +1358,15 @@ mod tests {
     }
 
     #[test]
+    fn stored_unity_guidance_gains_live_inspection() {
+        let mut profile = resolve(&inputs(Mode::External, Some(EngineFamily::UnityIl2Cpp)));
+        profile.notes = vec!["Unity IL2CPP target. Previously stored guidance.".into()];
+        let text = prompt_block(&profile);
+        assert!(text.contains("mem unity-objects"), "{text}");
+        assert!(text.contains("mem unity-transform"), "{text}");
+    }
+
+    #[test]
     fn a_hinted_engine_changes_only_guidance_in_every_mode() {
         use EngineFamily as E;
         use TargetKindHint as K;
@@ -1490,13 +1512,14 @@ mod tests {
     fn engines_direct_their_own_rig_acquisition_within_the_prompt_budget() {
         use EngineFamily as E;
         let unity = [
-            "Transform-owned hierarchy index + nodeData/parentIndices",
+            "`mem unity-objects`",
+            "`mem unity-transform --addr <transform>`",
             "all ancestor TRS",
-            "cached named-bone topology with depth/count/cycle limits",
-            "coherent current samples",
-            "active enabled camera separately",
-            "typed metadata over whole-heap scans",
-            "discover version layouts/offsets, never hardcode",
+            "cached named bones",
+            "coherent samples",
+            "active camera separately",
+            "typed metadata",
+            "discover layouts",
         ];
         let [a, b, c, d, e] = BONE_ARRAY_SAMPLING;
         let unreal = [UNREAL_RIG, a, b, c, d, e];
