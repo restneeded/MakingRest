@@ -4,11 +4,14 @@ use crate::cmd::backend;
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Subcommand;
+use makingrest_access::roots::process::{is_alive, list_processes, process_image_path};
 use makingrest_target::ProbeField;
+use makingrest_wbcore::runtime_driver::{self, RUNTIME_DRIVER_ENV};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Subcommand)]
 pub enum TargetCmd {
@@ -45,7 +48,35 @@ pub fn run(cmd: TargetCmd) -> Result<ExitCode, TypedFailure> {
 /// Steam must start the protected launcher: starting either game EXE directly loses its sign-in.
 fn start() -> Result<ExitCode, TypedFailure> {
     let game_dir = selected_game_dir()?;
-    if let Some(appid) = steam_app_id(&game_dir)? {
+    let ironshield = uses_ironshield()?;
+    let running = game_processes(&game_dir)?;
+    if ironshield {
+        close_game_processes(&running)?;
+        prepare_ironshield()?;
+    } else if let Some(process) = running.first() {
+        common::print_json(&json!({
+            "ok": true,
+            "status": "already_running",
+            "pid": process.pid,
+            "name": process.name,
+            "game_dir": game_dir,
+        }))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut launched = launch_selected_game(&game_dir)?;
+    if ironshield {
+        let process = wait_for_game(&game_dir, Duration::from_secs(120))?;
+        launched["pid"] = json!(process.pid);
+        launched["name"] = json!(process.name);
+        launched["driver"] = json!("ironshield");
+        launched["status"] = json!("started");
+    }
+    common::print_json(&launched)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn launch_selected_game(game_dir: &Path) -> Result<Value, TypedFailure> {
+    if let Some(appid) = steam_app_id(game_dir)? {
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
@@ -64,14 +95,13 @@ fn start() -> Result<ExitCode, TypedFailure> {
                     "start Steam, sign in, then run `makingrest-wb target start` again",
                 )
             })?;
-        common::print_json(&json!({
+        return Ok(json!({
             "ok": true,
             "provider": "steam",
             "appid": appid,
             "uri": uri,
             "game_dir": game_dir,
-        }))?;
-        return Ok(ExitCode::SUCCESS);
+        }));
     }
 
     // Non-Steam EAC games use their own bootstrapper. Steam installations never reach this
@@ -79,7 +109,7 @@ fn start() -> Result<ExitCode, TypedFailure> {
     let protected = game_dir.join("start_protected_game.exe");
     if protected.is_file() {
         let child = std::process::Command::new(&protected)
-            .current_dir(&game_dir)
+            .current_dir(game_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -91,13 +121,12 @@ fn start() -> Result<ExitCode, TypedFailure> {
                     "start the game from its own launcher, then attach to its process",
                 )
             })?;
-        common::print_json(&json!({
+        return Ok(json!({
             "ok": true,
             "provider": "protected_launcher",
             "pid": child.id(),
             "exe": protected,
-        }))?;
-        return Ok(ExitCode::SUCCESS);
+        }));
     }
     Err(TypedFailure::new(
         "GameLaunchUnavailable",
@@ -106,6 +135,216 @@ fn start() -> Result<ExitCode, TypedFailure> {
             game_dir.display()
         ),
         "start the game through its usual store or launcher, then attach to its process",
+    ))
+}
+
+#[derive(Debug)]
+struct GameProcess {
+    pid: u32,
+    name: String,
+}
+
+fn game_processes(game_dir: &Path) -> WbResult<Vec<GameProcess>> {
+    let game_dir = std::fs::canonicalize(game_dir).unwrap_or_else(|_| game_dir.to_path_buf());
+    let mut found = Vec::new();
+    for process in list_processes()? {
+        let Ok(image) = process_image_path(process.pid) else {
+            continue;
+        };
+        let image = std::fs::canonicalize(&image).unwrap_or_else(|_| PathBuf::from(&image));
+        if image.starts_with(&game_dir) && is_alive(process.pid) {
+            found.push(GameProcess {
+                pid: process.pid,
+                name: process.name,
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn close_game_processes(processes: &[GameProcess]) -> WbResult<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        for process in processes {
+            let handle =
+                unsafe { OpenProcess(PROCESS_TERMINATE, false, process.pid) }.map_err(|e| {
+                    TypedFailure::new(
+                        "GameCloseFailed",
+                        format!(
+                            "could not open {} ({}) to close it: {e}",
+                            process.name, process.pid
+                        ),
+                        "close the game and its launcher, then run `target start` again",
+                    )
+                })?;
+            unsafe {
+                let _ = TerminateProcess(handle, 0);
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while processes.iter().any(|process| is_alive(process.pid)) {
+        if Instant::now() >= deadline {
+            return Err(TypedFailure::new(
+                "GameCloseFailed",
+                "the selected game did not close",
+                "close the game and its anti-cheat launcher, then run `target start` again",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn wait_for_game(game_dir: &Path, timeout: Duration) -> WbResult<GameProcess> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(process) = game_processes(game_dir)?.into_iter().find(|process| {
+            !process
+                .name
+                .eq_ignore_ascii_case("start_protected_game.exe")
+        }) {
+            return Ok(process);
+        }
+        if Instant::now() >= deadline {
+            return Err(TypedFailure::new(
+                "GameStartTimedOut",
+                "Ironshield started, but the selected game did not reappear",
+                "check Steam and the game's launcher, then run `target start` again",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn uses_ironshield() -> WbResult<bool> {
+    let Ok(driver) = std::env::var(RUNTIME_DRIVER_ENV) else {
+        return Ok(false);
+    };
+    Ok(runtime_driver::resolve(&makingrest_wbcore::state_dir(), &driver)?.adapter == "ironshield")
+}
+
+#[cfg(windows)]
+fn prepare_ironshield() -> WbResult<()> {
+    let source = common::payload()?
+        .payload_dir()
+        .join("templates/external/ironshield/tvk.sys");
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            TypedFailure::new(
+                "DriverStageFailed",
+                "LOCALAPPDATA is not set",
+                "sign in to a normal Windows user account and try again",
+            )
+        })?;
+    let destination = local
+        .join("MakingRest")
+        .join("drivers")
+        .join("ironshield")
+        .join("tvk.sys");
+    // Stop and remove the old registration before replacing its file. The game may have
+    // installed a newer, incompatible tvk.sys since the previous run.
+    let _ = driver_command("sc.exe", &["stop", "TVK_1_1"]);
+    let _ = driver_command("sc.exe", &["delete", "TVK_1_1"]);
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            TypedFailure::new(
+                "DriverStageFailed",
+                format!("could not create {}: {e}", parent.display()),
+                "run MakingRest elevated so it can install Ironshield",
+            )
+        })?;
+    }
+    std::fs::copy(&source, &destination).map_err(|e| {
+        TypedFailure::new(
+            "DriverStageFailed",
+            format!(
+                "could not stage {} as {}: {e}",
+                source.display(),
+                destination.display()
+            ),
+            "reinstall MakingRest to restore its packaged Ironshield driver",
+        )
+    })?;
+    let service_path = format!(r"\??\{}", destination.display());
+    driver_command(
+        "sc.exe",
+        &[
+            "create",
+            "TVK_1_1",
+            "type=",
+            "kernel",
+            "start=",
+            "demand",
+            "binPath=",
+            &service_path,
+        ],
+    )?;
+    driver_command(
+        "reg.exe",
+        &[
+            "add",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\TVK_1_1",
+            "/v",
+            "Platform",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ],
+    )?;
+    driver_command(
+        "reg.exe",
+        &[
+            "add",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\TVK_1_1",
+            "/v",
+            "App",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ],
+    )?;
+    driver_command("sc.exe", &["start", "TVK_1_1"])?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn prepare_ironshield() -> WbResult<()> {
+    Err(TypedFailure::unsupported(
+        "Ironshield startup is only available on Windows",
+        "run the external cheat on Windows",
+    ))
+}
+
+#[cfg(windows)]
+fn driver_command(program: &str, args: &[&str]) -> WbResult<()> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            TypedFailure::new(
+                "DriverStartFailed",
+                format!("could not run {program}: {e}"),
+                "run MakingRest elevated so it can install and start Ironshield",
+            )
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Err(TypedFailure::new(
+        "DriverStartFailed",
+        format!("{program} {:?} failed: {detail}", args),
+        "run MakingRest elevated and close the game's anti-cheat before trying again",
     ))
 }
 

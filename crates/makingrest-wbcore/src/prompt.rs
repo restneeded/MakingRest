@@ -44,7 +44,7 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
     }
     if settings.runtime_driver.as_deref() == Some("ironshield") {
         text.push_str(
-            "- External runtime memory driver: Ironshield. For custom cheat sources, set `driver = \"ironshield\"` in cheat.toml, include `runtime_memory.hpp`, and use `makingrest_runtime::Memory` for every target read, write, query, and module-base lookup. Do not use OpenProcess or process-memory APIs as a fallback. For the standard streamed ESP, session init automatically selects the acquisition bridge; once the adapter is READY, build/launch directly without backend probe/select/start.\n",
+            "- External runtime memory driver: Ironshield. Always call `target start` first: it closes the game, loads Ironshield, and relaunches through the store. Use the existing desktop controls to enter gameplay. For custom sources, set `driver = \"ironshield\"`, include `runtime_memory.hpp`, and use `makingrest_runtime::Memory` for every target operation. Do not use OpenProcess or process-memory APIs. For streamed ESP, session init selects the acquisition bridge; once READY, build/launch without backend commands.\n",
         );
     } else if let Some(driver) = settings
         .runtime_driver
