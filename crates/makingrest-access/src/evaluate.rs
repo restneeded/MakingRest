@@ -2144,7 +2144,6 @@ fn robrun_root(root: &dyn MemoryAccess, role: &ReadyRole, offsets: &[u64]) -> Wb
                         })();
                         if let Ok(address) = address
                             && address != 0
-                            && (offsets != [0x28] || robrun_class_named(root, address, "ago"))
                         {
                             return Ok(Some(address));
                         }

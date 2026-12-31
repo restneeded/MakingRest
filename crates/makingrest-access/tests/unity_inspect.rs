@@ -258,6 +258,17 @@ fn view_entries_start_after_the_array_header() {
 }
 
 #[test]
+fn the_intermediate_game_class_name_is_not_a_scene_requirement() {
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    memory.put(BASE + 0x3020, b"zzz\0");
+    let report = memory.objects(None);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["objects"][0]["view"], format!("0x{VIEW:x}"));
+}
+
+#[test]
 fn a_failed_hop_keeps_the_hops_before_it() {
     for (address, stage, kept) in [
         (GAME + 0xd0, "battle_root", "game"),
