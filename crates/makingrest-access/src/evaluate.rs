@@ -31,11 +31,12 @@ const SOURCE2_ENTRY_SIZE: u64 = 0x78;
 const UNITY_NATIVE: u64 = 0x10;
 const UNITY_VIEW: u64 = 0x70;
 const UNITY_PROJECTION: u64 = 0xb0;
-/// IL2CPP dictionary entries, entry count, entry size and value offset.
+/// IL2CPP dictionary entries, entry count, entry size and first entry. The entries are a managed
+/// array, so the first one is after its header.
 const DICTIONARY_ENTRIES: u64 = 0x18;
 const DICTIONARY_COUNT: u64 = 0x20;
 const DICTIONARY_ENTRY_SIZE: u64 = 0x18;
-const DICTIONARY_VALUE: u64 = 0x20 + 0x10;
+const DICTIONARY_FIRST: u64 = 0x20;
 const ROBRUN_GOM_RVA: u64 = 0x2277bb8;
 const ROBRUN_UP: u64 = 0x30;
 const ROBRUN_FORWARD: u64 = 0x40;
@@ -1183,12 +1184,9 @@ fn il2cpp_dictionary_entities(
         return Ok(entities);
     }
     let stride = DICTIONARY_ENTRY_SIZE as usize;
-    let bytes = root.read_exact(
-        entries + DICTIONARY_VALUE,
-        (count - 1) * stride + POINTER_SIZE,
-    )?;
+    let bytes = root.read_exact(entries + DICTIONARY_FIRST, count * stride)?;
     for slot in bytes.chunks_exact(stride) {
-        let entity = u64::from_le_bytes(slot[..POINTER_SIZE].try_into().unwrap());
+        let entity = u64::from_le_bytes(slot[16..24].try_into().unwrap());
         if entity != 0 && !entities.contains(&entity) {
             entities.push(entity);
         }
@@ -1406,8 +1404,10 @@ fn evaluate_robrun_rigs(
     let Ok(entries) = read_u64(root, dictionary + DICTIONARY_ENTRIES) else {
         return poses;
     };
-    let Ok(bytes) = root.read_exact(entries, count as usize * DICTIONARY_ENTRY_SIZE as usize)
-    else {
+    let Ok(bytes) = root.read_exact(
+        entries + DICTIONARY_FIRST,
+        count as usize * DICTIONARY_ENTRY_SIZE as usize,
+    ) else {
         return poses;
     };
     let mut views = HashMap::new();

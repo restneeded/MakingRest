@@ -814,6 +814,28 @@ fn an_il2cpp_int_dictionary_skips_its_empty_slots() {
 }
 
 #[test]
+fn an_il2cpp_int_dictionary_includes_its_last_slot() {
+    let dictionary = BASE + 0x2000;
+    let entries = BASE + 0x3000;
+    for count in [1u32, 3] {
+        let mut root = FakeRoot::new(&[(0x20, dictionary)]);
+        root.data.resize(0x4000, 0);
+        put_pointer(&mut root, dictionary + 0x18, entries);
+        root.data[(dictionary + 0x20 - BASE) as usize..][..4].copy_from_slice(&count.to_le_bytes());
+        let last = entries + 0x20 + u64::from(count - 1) * 0x18;
+        put_pointer(&mut root, last + 0x10, 0xA0);
+        let found = evaluate_entity_list(
+            &root,
+            &list(global(0x20, "il2cpp_dictionary_i32")),
+            &stride(8),
+            4,
+        )
+        .unwrap();
+        assert_eq!(found, [0xA0], "{count} slots");
+    }
+}
+
+#[test]
 fn a_paged_entity_list_is_read_through_its_pages() {
     // Both sides of a page boundary, gaps, a null page, and an entity that is there twice.
     let entities = [
