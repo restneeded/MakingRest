@@ -135,7 +135,10 @@ struct FakeDrawList {
         calls.emplace_back(text);
     }
     void AddLine(Vec2 a, Vec2 b, std::uint32_t color) { add("line", a, b, color); }
-    void AddRect(Vec2 a, Vec2 b, std::uint32_t color) { add("rect", a, b, color); }
+    void AddRect(Vec2 a, Vec2 b, std::uint32_t color, float = 0.0f, int = 0,
+                 float = 1.0f) {
+        add("rect", a, b, color);
+    }
     void AddCircle(Vec2 center, float radius, std::uint32_t color) {
         add("circle", center, {radius, radius}, color);
     }
