@@ -1771,27 +1771,7 @@ fn robrun_find_view_dictionary(
             }
         }
     }
-    // The current-screen slot can be null while the view updater is still alive. Find its exact
-    // owner reference, then validate both the owner and dictionary before accepting it.
-    robrun_heap_search(root, |address, bytes| {
-        for (index, value) in bytes.as_chunks::<8>().0.iter().enumerate() {
-            if u64::from_le_bytes(*value) != battle_entities {
-                continue;
-            }
-            let Some(updater) = (address + index as u64 * 8).checked_sub(0x150) else {
-                continue;
-            };
-            let Ok(dictionary) = read_u64(root, updater + 0xe8) else {
-                continue;
-            };
-            if read_i32(root, dictionary + DICTIONARY_COUNT)
-                .is_ok_and(|count| (0..=4096).contains(&count))
-            {
-                return Some(dictionary);
-            }
-        }
-        None
-    })
+    None
 }
 
 fn evaluate_robrun_rigs(
