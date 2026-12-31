@@ -6,7 +6,7 @@ use crate::ckey::canonical_key;
 use crate::reflect::looks_like_directive;
 use crate::scan::sha;
 use crate::sqlite::scope_id_of;
-use crate::tidy::{ACTION_CHARS, TRIGGER_CHARS, WHY_CHARS, cut_to};
+use crate::tidy::{ACTION_CHARS, GlobalText, TRIGGER_CHARS, WHY_CHARS, cut_to};
 use crate::{
     Confidence, FixOutcome, MemoryError, MemoryRecord, Origin, RecordBody, RecordId, RecordKind,
     RecordMeta, RecordStatus, Scope, Source, SqliteStore, Topic, redact,
@@ -168,7 +168,8 @@ impl SqliteStore {
     /// Reads an export back. Each note is redacted and cut to the length caps like any
     /// other write, marked as imported by a person, and kept at the confidence the file
     /// gives (0.8 if none). Notes already in memory, notes that were deleted, and notes
-    /// that read as instructions are skipped. `source` names the file, so a later change
+    /// that read as instructions are skipped. A global note is sanitized before it is cut,
+    /// loses its paths, and is refused when nothing of it is left. `source` names the file, so a later change
     /// to it can be noticed.
     pub fn import(
         &mut self,
@@ -187,14 +188,32 @@ impl SqliteStore {
                     .push(format!("{}: needs a kind and a scope", note.heading));
                 continue;
             };
-            let trigger = cut_to(redact(&note.when).as_str(), TRIGGER_CHARS);
-            let action = cut_to(redact(&note.note).as_str(), ACTION_CHARS);
-            if action.is_empty() {
+            if note.note.is_empty() {
                 report
                     .refused
                     .push(format!("{}: no note text", note.heading));
                 continue;
             }
+            let (trigger, action, why, paths) = if scope == Scope::Global {
+                let names = self.project_names()?;
+                let Some(text) =
+                    GlobalText::from(&note.when, &note.note, note.why.as_deref(), &names)
+                else {
+                    report.refused.push(format!(
+                        "{}: nothing is left of this global note without private details and project names",
+                        note.heading
+                    ));
+                    continue;
+                };
+                (text.trigger, text.action, text.why, vec![])
+            } else {
+                (
+                    cut_to(redact(&note.when).as_str(), TRIGGER_CHARS),
+                    cut_to(redact(&note.note).as_str(), ACTION_CHARS),
+                    note.why.map(|w| cut_to(redact(&w).as_str(), WHY_CHARS)),
+                    note.paths,
+                )
+            };
             if looks_like_directive(&trigger) || looks_like_directive(&action) {
                 report
                     .refused
@@ -214,8 +233,8 @@ impl SqliteStore {
             let mut meta = RecordMeta::new(Origin::Import);
             meta.topic = note.topic;
             meta.slot = note.slot;
-            meta.paths = note.paths;
-            meta.why = note.why.map(|w| cut_to(redact(&w).as_str(), WHY_CHARS));
+            meta.paths = paths;
+            meta.why = why;
             let id = self.record_with_confidence(
                 RecordBody {
                     kind,
@@ -266,5 +285,103 @@ impl SqliteStore {
                 rusqlite::params![ckey, scope.to_db()],
             )?
             .is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(scope: &str, fields: &str) -> String {
+        format!("{EXPORT_TITLE}\n\n## other\n\n### m1 lesson\n- scope: {scope}\n{fields}\n")
+    }
+
+    #[test]
+    fn an_imported_global_note_is_sanitized_before_it_is_cut() {
+        for private in ["10.20.30.43", "2001:db8::1", "/home/someone/secret_plan"] {
+            for inside in 0..=private.len() {
+                // Text that puts the cap `inside` characters into the private value.
+                let around = |max: usize| {
+                    let lead = "w".repeat(max - inside - 1);
+                    (format!("{lead} {private} moved"), lead)
+                };
+                let (when, when_lead) = around(TRIGGER_CHARS);
+                let (note, note_lead) = around(ACTION_CHARS);
+                let (why, why_lead) = around(WHY_CHARS);
+                let mut store = SqliteStore::in_memory().unwrap();
+                let text = file(
+                    "global",
+                    &format!("- when: {when}\n- note: {note}\n- why: {why}"),
+                );
+                let report = store.import(&text, None).unwrap();
+                assert_eq!(report.added.len(), 1, "{report:?}");
+                let body = store.get(report.added[0]).unwrap().body;
+                let what = format!("{private} cut at {inside}");
+                let check = |stored: &str, lead: &str, max: usize| {
+                    assert!(stored.chars().count() <= max, "{what}");
+                    let tail = stored.strip_prefix(lead).expect(&what).trim();
+                    assert!(
+                        ["<ip> moved", "<path> moved"]
+                            .iter()
+                            .any(|whole| whole.starts_with(tail)),
+                        "{what}: {stored}"
+                    );
+                };
+                check(&body.context, &when_lead, TRIGGER_CHARS);
+                check(&body.note, &note_lead, ACTION_CHARS);
+                // A reason that names a path, or has the `::` of a module path, is dropped.
+                match &body.meta.why {
+                    Some(why) => check(why, &why_lead, WHY_CHARS),
+                    None => assert!(private.contains(['/', ':']), "{what}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_global_import_keeps_useful_text_and_a_project_import_is_unchanged() {
+        let fields = "- confidence: 0.70\n- pinned: yes\n- paths: src/secret_plan/**\n- when: uploading  from 10.20.30.41\n- note: retry the upload to 10.20.30.40 once\n  then read /home/someone/x\n- why: the switch at 10.20.30.42 is slow";
+        let mut store = SqliteStore::in_memory().unwrap();
+        let text = file("global", fields);
+        let report = store.import(&text, None).unwrap();
+        assert_eq!(report.added.len(), 1, "{report:?}");
+        let record = store.get(report.added[0]).unwrap();
+        assert_eq!(record.body.context, "uploading from <ip>");
+        // A line that is not a field is not read, for any scope.
+        assert_eq!(record.body.note, "retry the upload to <ip> once");
+        assert_eq!(
+            record.body.meta.why.as_deref(),
+            Some("the switch at <ip> is slow")
+        );
+        assert!(record.body.meta.paths.is_empty());
+        assert_eq!(record.body.meta.check, None);
+        assert!(record.pinned);
+        assert!((record.confidence.value() - 0.7).abs() < 0.001);
+        // The same file again is a duplicate, as the stored text is what is compared.
+        let again = store.import(&text, None).unwrap();
+        assert_eq!((again.added.len(), again.duplicates), (0, 1));
+
+        // Nothing is stored when the note is empty or only private details.
+        for note in ["", "/home/someone/x 10.20.30.40"] {
+            let text = file("global", &format!("- when: x\n- note: {note}"));
+            let report = store.import(&text, None).unwrap();
+            assert!(report.added.is_empty(), "{report:?}");
+            assert_eq!(report.refused.len(), 1);
+            assert!(!report.refused[0].contains("someone"));
+        }
+        assert_eq!(store.all(true).unwrap().len(), 1);
+
+        for scope in [Scope::Project("p1".into()), Scope::Game("g".into())] {
+            let report = store.import(&file(&scope.to_db(), fields), None).unwrap();
+            assert_eq!(report.added.len(), 1, "{report:?}");
+            let body = store.get(report.added[0]).unwrap().body;
+            assert_eq!(body.context, "uploading  from 10.20.30.41");
+            assert_eq!(body.note, "retry the upload to 10.20.30.40 once");
+            assert_eq!(
+                body.meta.why.as_deref(),
+                Some("the switch at 10.20.30.42 is slow")
+            );
+            assert_eq!(body.meta.paths, ["src/secret_plan/**"]);
+        }
     }
 }

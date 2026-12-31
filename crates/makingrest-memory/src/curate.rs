@@ -8,6 +8,7 @@
 
 use crate::candidates::{Candidate, CandidateState};
 use crate::sqlite::{backend, game_id_of, project_id_of};
+use crate::tidy::{GlobalText, nothing_left};
 use crate::{
     CheckKind, Confidence, Evidence, FixOutcome, MemoryError, MemoryStore, NEAR_DUPLICATE_JACCARD,
     Origin, PlatformTag, PredictionOutcome, RecordBody, RecordId, RecordKind, RecordMeta,
@@ -241,8 +242,24 @@ impl SqliteStore {
     }
 
     /// Writes a proposed record, or confirms the live record that already says the same
-    /// thing, or replaces the live record that holds another value for the same slot.
-    pub fn place(&mut self, proposed: Proposed) -> Result<Placed, MemoryError> {
+    /// thing, or replaces the live record that holds another value for the same slot. One
+    /// with neither a project nor a game is global, so it is sanitized first, as in
+    /// `set_scope`, and refused when nothing of its action is left.
+    pub fn place(&mut self, mut proposed: Proposed) -> Result<Placed, MemoryError> {
+        if proposed.project_id.is_none() && proposed.game_id.is_none() {
+            let text = GlobalText::from(
+                &proposed.trigger,
+                &proposed.action,
+                proposed.why.as_deref(),
+                &self.project_names()?,
+            )
+            .ok_or_else(nothing_left)?;
+            proposed.trigger = text.trigger;
+            proposed.action = text.action;
+            proposed.why = text.why;
+            proposed.paths.clear();
+            proposed.check = None;
+        }
         let ckey = crate::canonical_key(
             crate::redact(&proposed.trigger).as_str(),
             crate::redact(&proposed.action).as_str(),
@@ -601,7 +618,26 @@ impl SqliteStore {
             .into_iter()
             .filter(|c| c.state == CandidateState::New)
             .collect();
-        for candidate in candidates {
+        for mut candidate in candidates {
+            // A global candidate is compared, and quoted in history, in the form it would
+            // be stored in. One with nothing left is dropped, so the rest still get their
+            // turn.
+            if candidate.body.project_id.is_none() && candidate.body.game_id.is_none() {
+                let names = self.project_names()?;
+                let body = &mut candidate.body;
+                let Some(text) =
+                    GlobalText::from(&body.trigger, &body.action, body.why.as_deref(), &names)
+                else {
+                    self.set_candidate_state(candidate.id, CandidateState::Dropped)?;
+                    report.dropped.push(candidate.id);
+                    continue;
+                };
+                body.trigger = text.trigger;
+                body.action = text.action;
+                body.why = text.why;
+                body.paths.clear();
+                candidate.ckey = crate::canonical_key(&body.trigger, &body.action);
+            }
             let body = &candidate.body;
             let project = body.project_id.clone();
             let project = project.as_deref();
@@ -838,5 +874,216 @@ mod tests {
             store.get(first).unwrap().status,
             crate::RecordStatus::Superseded
         );
+    }
+
+    /// A proposed note with private details in every field that can hold them.
+    fn private(run: &str) -> Proposed {
+        Proposed {
+            run_id: run.into(),
+            project_id: None,
+            game_id: None,
+            target_hash: Some("abc123".into()),
+            kind: RecordKind::Lesson,
+            origin: Origin::Note,
+            topic: None,
+            slot: Some("cmd.upload".into()),
+            trigger: "uploading /home/someone/build.zip from 10.20.30.41".into(),
+            action: "retry the upload to 10.20.30.40 with password=hunter2x once".into(),
+            why: Some("the switch at 10.20.30.42 drops token=zq9Lm3Xp7 logins".into()),
+            paths: vec!["src/secret_plan/**".into()],
+            check: Some((CheckKind::PathExists, "docs/secret_plan.md".into())),
+            evidence: vec![],
+        }
+    }
+
+    fn plain(run: &str, trigger: &str, action: &str) -> Proposed {
+        Proposed {
+            slot: None,
+            trigger: trigger.into(),
+            action: action.into(),
+            why: None,
+            ..private(run)
+        }
+    }
+
+    fn add_projects(store: &SqliteStore, names: &[&str]) {
+        for name in names {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO projects (id, name, created_at) VALUES (?1, ?1, 0)",
+                    params![name],
+                )
+                .unwrap();
+        }
+    }
+
+    fn found(store: &SqliteStore, text: &str) -> Vec<crate::MemoryRecord> {
+        let query = crate::Query {
+            text: text.into(),
+            ..crate::Query::default()
+        };
+        let hits = store.search(&query).unwrap();
+        hits.into_iter().map(|(record, _)| record).collect()
+    }
+
+    fn record_count(store: &SqliteStore) -> i64 {
+        store
+            .conn
+            .query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_note_placed_as_global_is_stored_sanitized() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let placed = store.place(private("r1")).unwrap();
+        let id = placed.id();
+        assert_eq!(placed, Placed::New(id));
+        let record = store.get(id).unwrap();
+        let body = &record.body;
+        assert_eq!(body.scope, Scope::Global);
+        assert_eq!(body.context, "uploading <path> from <ip>");
+        assert_eq!(
+            body.note,
+            "retry the upload to <ip> with password=[redacted] once"
+        );
+        assert_eq!(
+            body.meta.why.as_deref(),
+            Some("the switch at <ip> drops token=[redacted] logins")
+        );
+        assert!(body.meta.paths.is_empty());
+        assert_eq!(body.meta.check, None);
+        assert_eq!(body.meta.slot.as_deref(), Some("cmd.upload"));
+        assert_eq!(body.meta.target_hash.as_deref(), Some("abc123"));
+
+        let indexed: String = store
+            .conn
+            .query_row(
+                "SELECT context || ' ' || note || ' ' || coalesce(why, '') FROM records_fts WHERE rowid = ?1",
+                params![id.0 as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut texts = vec![format!("{record:?}"), indexed];
+        for word in ["uploading", "retry", "switch"] {
+            let hits = found(&store, word);
+            assert_eq!(hits.len(), 1, "{word}");
+            texts.push(format!("{:?}", hits[0]));
+        }
+        for raw in [
+            "hunter2x",
+            "zq9Lm3Xp7",
+            "10.20.30",
+            "someone",
+            "secret_plan",
+        ] {
+            for text in &texts {
+                assert!(!text.contains(raw), "{raw} in {text}");
+            }
+        }
+        for word in ["hunter2x", "zq9Lm3Xp7", "someone", "secret_plan"] {
+            assert!(found(&store, word).is_empty(), "{word}");
+        }
+
+        // The same note from another machine is a repeat of the sanitized one.
+        let mut again = private("r2");
+        again.trigger = "uploading /srv/other/build.zip from 10.9.9.9".into();
+        again.action = "retry the upload to 10.9.9.8 with password=other77x once".into();
+        assert_eq!(store.place(again).unwrap(), Placed::Confirmed(id));
+        assert_eq!(store.get(id).unwrap().distinct_runs, 2);
+        assert_eq!(record_count(&store), 1);
+    }
+
+    #[test]
+    fn a_reason_with_a_path_is_dropped_from_a_global_note() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut note = private("r1");
+        note.why = Some("it is set in /home/someone/up.toml".into());
+        let id = store.place(note).unwrap().id();
+        assert_eq!(store.get(id).unwrap().body.meta.why, None);
+    }
+
+    #[test]
+    fn a_global_note_with_no_action_left_is_refused() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let empty = || plain("r1", "uploading a build", "/home/someone/x 10.20.30.40");
+        let refused = store.place(empty()).unwrap_err().to_string();
+        assert!(!refused.contains("someone") && !refused.contains("10.20"));
+        assert_eq!(record_count(&store), 0);
+
+        // A move to global is refused in the same words.
+        let local = Proposed {
+            project_id: Some("p".into()),
+            ..empty()
+        };
+        let id = store.place(local).unwrap().id();
+        let moved = store.set_scope(id, Scope::Global).unwrap_err().to_string();
+        assert_eq!(moved, refused);
+    }
+
+    #[test]
+    fn a_refused_global_candidate_does_not_stop_the_rest() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        for action in [
+            "/home/someone/x 10.20.30.40",
+            "retry the upload to 10.20.30.40",
+        ] {
+            let mut c = candidate("r1", RecordKind::Lesson, Origin::Note, action, 0.8);
+            c.project_id = None;
+            c.paths = vec!["src/secret_plan/**".into()];
+            store.stage_candidate(c).unwrap();
+        }
+        let report = store.promote_run_candidates("r1").unwrap();
+        assert_eq!(report.dropped.len(), 1, "{report:?}");
+        assert_eq!(report.promoted.len(), 1, "{report:?}");
+        let body = store.get(report.promoted[0].1).unwrap().body;
+        assert_eq!(body.note, "retry the upload to <ip>");
+        assert!(body.meta.paths.is_empty());
+        assert_eq!(record_count(&store), 1);
+    }
+
+    #[test]
+    fn ordinary_global_notes_keep_their_text() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        add_projects(&store, &["go", "Acme"]);
+        let mut note = plain("r1", "running go tests", "let go vet finish first");
+        note.why = Some("go caches the build".into());
+        let id = store.place(note.clone()).unwrap().id();
+        let body = store.get(id).unwrap().body;
+        assert_eq!(body.scope, Scope::Global);
+        assert_eq!(body.context, note.trigger);
+        assert_eq!(body.note, note.action);
+        assert_eq!(body.meta.why, note.why);
+        assert_eq!(found(&store, "vet").len(), 1);
+        note.run_id = "r2".into();
+        assert_eq!(store.place(note).unwrap(), Placed::Confirmed(id));
+
+        // A longer project name is masked.
+        let named = plain("r1", "building", "build Acme before its tests");
+        let id = store.place(named).unwrap().id();
+        assert_eq!(
+            store.get(id).unwrap().body.note,
+            "build <project> before its tests"
+        );
+    }
+
+    #[test]
+    fn project_and_game_notes_are_not_sanitized_as_global() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        for (project, game) in [(Some("p"), None), (None, Some("g"))] {
+            let mut note = plain("r1", "using /srv/up", "ping 10.20.30.40 first");
+            note.why = Some("it is set in /srv/up.toml".into());
+            note.project_id = project.map(String::from);
+            note.game_id = game.map(String::from);
+            let id = store.place(note.clone()).unwrap().id();
+            let body = store.get(id).unwrap().body;
+            assert_ne!(body.scope, Scope::Global);
+            assert_eq!(body.context, note.trigger);
+            assert_eq!(body.note, note.action);
+            assert_eq!(body.meta.why, note.why);
+            assert_eq!(body.meta.paths, note.paths);
+            assert_eq!(body.meta.check, note.check);
+        }
     }
 }

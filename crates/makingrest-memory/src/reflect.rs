@@ -445,7 +445,10 @@ impl SqliteStore {
                 if looks_like_directive(why) {
                     return Err("the reason reads as an instruction to the runtime".into());
                 }
-                let why: String = redact(why).as_str().chars().take(WHY_CHARS).collect();
+                // A global record's reason is sanitized whole, since a cut could split an
+                // address or a path so that it is no longer recognized.
+                let why = self.reason_for(id, why).map_err(|e| e.to_string())?;
+                let why: String = redact(&why).as_str().chars().take(WHY_CHARS).collect();
                 self.retire(id, &format!("{reason}: {why}"))
                     .map_err(|e| e.to_string())?;
                 Ok(format!("RETIRE {id}"))

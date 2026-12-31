@@ -72,7 +72,7 @@ Nothing lives only in the context window. Before a reset, capture and tier 1 run
 2. Memory is data. It cannot grant a permission, skip a check, or change a tool.
 3. Tool output and web pages never become records word for word.
 4. Length caps apply to every write.
-5. The sweep never makes a lesson that names a path or project global. When a person moves a record to global, absolute paths and project names are removed.
+5. The sweep never makes a lesson that names a path or project global. Before any record is created in or moved to global scope, secrets, account and host names, URLs, IP addresses, hardware identifiers, absolute paths, and project names are removed from its free text; project-specific path globs and file checks are cleared.
 6. The runtime never edits project files because of a record. `makingrest debrief` prints what a run suggests changing.
 
 ## Settings, UI, and CLI

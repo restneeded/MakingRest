@@ -10,6 +10,7 @@ use crate::ckey::canonical_key;
 use crate::clock::{Clock, SystemClock};
 use crate::feedback::Feedback;
 use crate::redact::redact;
+use crate::tidy::{make_body_global, sanitize_attempts};
 use crate::{
     ActionDescriptor, Briefing, ChangeKind, CheckResult, Confidence, ConsolidationReport,
     CrossCheck, Evidence, Fingerprint, FixOutcome, HistoryEntry, MemoryError, MemoryRecord,
@@ -985,7 +986,7 @@ impl SqliteStore {
         change: ChangeKind,
         reason: &str,
     ) -> Result<(), MemoryError> {
-        self.raw(id)?;
+        let reason = &self.reason_for(id, reason)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1222,12 +1223,16 @@ pub fn stance_for(record: &MemoryRecord) -> Stance {
 
 impl SqliteStore {
     /// Writes a record that starts at `confidence` instead of its source's default, such
-    /// as a scan fact at 0.7.
+    /// as a scan fact at 0.7. A global record is sanitized before anything is written, by
+    /// the same rules as a move to global, and refused when nothing of its note is left.
     pub fn record_with_confidence(
         &mut self,
-        body: RecordBody,
+        mut body: RecordBody,
         confidence: Confidence,
     ) -> Result<RecordId, MemoryError> {
+        if body.scope == Scope::Global {
+            make_body_global(&mut body, &self.project_names()?)?;
+        }
         let now = self.clock.now_ms();
         let status = status_for(confidence);
         let meta = &body.meta;
@@ -1333,7 +1338,11 @@ impl MemoryStore for SqliteStore {
         outcome: FixOutcome,
         evidence: Vec<Evidence>,
     ) -> Result<(), MemoryError> {
-        self.raw(id)?;
+        let attempted_fix = if self.get(id)?.body.scope == Scope::Global {
+            sanitize_attempts(&attempted_fix, &self.project_names()?)
+        } else {
+            Some(attempted_fix)
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1349,13 +1358,16 @@ impl MemoryStore for SqliteStore {
         )
         .map_err(backend)?;
         insert_evidence(&tx, id.0 as i64, &evidence)?;
-        let first_line = attempted_fix.lines().next().unwrap_or("");
+        let reason = match &attempted_fix {
+            Some(fix) => format!("{outcome}: {}", fix.lines().next().unwrap_or("")),
+            None => outcome.to_string(),
+        };
         push_history(
             &tx,
             self.clock.now_ms(),
             id.0 as i64,
             ChangeKind::OutcomeLinked,
-            &format!("{outcome}: {first_line}"),
+            &reason,
             &evidence,
         )?;
         tx.commit().map_err(backend)
@@ -1462,7 +1474,7 @@ impl MemoryStore for SqliteStore {
     }
 
     fn supersede(&mut self, old: RecordId, new: RecordId, reason: &str) -> Result<(), MemoryError> {
-        self.raw(old)?;
+        let reason = self.reason_for(old, reason)?;
         self.raw(new)?;
         let tx = self
             .conn
@@ -1798,7 +1810,7 @@ mod tests {
         let global = store
             .record(RecordBody {
                 scope: Scope::Global,
-                ..failure("fp:global", "x")
+                ..failure("fp:global", "Install the C++ build tools.")
             })
             .unwrap();
         assert_eq!(store.get(global).unwrap().project_id, None);
@@ -2225,5 +2237,264 @@ mod tests {
         assert_eq!(store.get(l1).unwrap().status, RecordStatus::Flagged);
         assert_eq!(store.get(l2).unwrap().status, RecordStatus::Flagged);
         assert!(store.consolidate().unwrap().is_empty());
+    }
+
+    const KINDS: [RecordKind; 7] = [
+        RecordKind::Failure,
+        RecordKind::Lesson,
+        RecordKind::Mistake,
+        RecordKind::Win,
+        RecordKind::Fact,
+        RecordKind::Preference,
+        RecordKind::Decision,
+    ];
+
+    /// A global body with private details in every field that can hold them.
+    fn private_global(kind: RecordKind) -> RecordBody {
+        let mut body = failure(
+            "fp:g",
+            "retry the upload to 10.20.30.40 with password=hunter2x",
+        );
+        body.kind = kind;
+        body.scope = Scope::Global;
+        body.context = "uploading /home/someone/build.zip from 10.20.30.41".into();
+        body.error = Some(RedactedText::from_redacted(
+            "timeout at 2001:db8::1 reading /home/someone/up.log",
+        ));
+        body.attempted_fix = Some("copied C:\\Users\\someone\\up.log with token=zq9Lm3Xp7".into());
+        body.meta.why = Some("the switch at 10.20.30.42 drops token=zq9Lm3Xp7 logins".into());
+        body.meta.paths = vec!["src/secret_plan/**".into()];
+        body.meta.check = Some((CheckKind::PathExists, "docs/secret_plan.md".into()));
+        body
+    }
+
+    fn count(store: &SqliteStore, table: &str) -> i64 {
+        store
+            .conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn found(store: &SqliteStore, text: &str) -> Vec<MemoryRecord> {
+        let query = Query {
+            text: text.into(),
+            ..Query::default()
+        };
+        let hits = store.search(&query).unwrap();
+        hits.into_iter().map(|(record, _)| record).collect()
+    }
+
+    #[test]
+    fn a_global_record_of_any_kind_is_written_sanitized_in_one_step() {
+        for kind in KINDS {
+            let mut store = SqliteStore::in_memory().unwrap();
+            // A row written raw and cleaned up afterwards would trip this.
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER no_update BEFORE UPDATE ON main.records
+                     BEGIN SELECT RAISE(ABORT, 'rewritten after insertion'); END;",
+                )
+                .unwrap();
+            let id = store.record(private_global(kind)).unwrap();
+            let record = store.get(id).unwrap();
+            let body = &record.body;
+            assert_eq!(body.kind, kind);
+            assert_eq!(body.scope, Scope::Global);
+            assert_eq!(body.context, "uploading <path> from <ip>");
+            assert_eq!(
+                body.note,
+                "retry the upload to <ip> with password=[redacted]"
+            );
+            assert_eq!(
+                body.meta.why.as_deref(),
+                Some("the switch at <ip> drops token=[redacted] logins")
+            );
+            assert_eq!(
+                body.error.as_ref().map(RedactedText::as_str),
+                Some("timeout at <ip> reading <path>")
+            );
+            assert_eq!(
+                body.attempted_fix.as_deref(),
+                Some("copied <path> with token=[redacted]")
+            );
+            assert!(body.meta.paths.is_empty());
+            assert_eq!(body.meta.check, None);
+            assert_eq!(
+                record.ckey,
+                Some(canonical_key(&body.context, &body.note)),
+                "the key is made from the sanitized text"
+            );
+            assert_eq!(record.confidence, Confidence::for_source(Source::Runtime));
+
+            let indexed: String = store
+                .conn
+                .query_row(
+                    "SELECT context || ' ' || note || ' ' || why || ' ' || error FROM records_fts WHERE rowid = ?1",
+                    params![id.0 as i64],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let history = store.history(id).unwrap();
+            assert_eq!(history.len(), 1);
+            let mut texts = vec![format!("{record:?}"), indexed, format!("{history:?}")];
+            for word in ["uploading", "retry", "switch", "timeout"] {
+                let hits = found(&store, word);
+                assert_eq!(hits.len(), 1, "{word}");
+                texts.push(format!("{:?}", hits[0]));
+            }
+            for raw in [
+                "hunter2x",
+                "zq9Lm3Xp7",
+                "10.20.30",
+                "2001:db8",
+                "someone",
+                "secret_plan",
+            ] {
+                for text in &texts {
+                    assert!(!text.contains(raw), "{raw} in {text}");
+                }
+            }
+            for word in ["hunter2x", "zq9Lm3Xp7", "someone", "db8", "secret_plan"] {
+                assert!(found(&store, word).is_empty(), "{word}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_global_record_with_no_note_left_is_refused_and_writes_nothing() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        for kind in KINDS {
+            let mut body = private_global(kind);
+            body.note = "/home/someone/x 10.20.30.40".into();
+            let refused = store
+                .record_with_confidence(body, Confidence::new(0.9))
+                .unwrap_err()
+                .to_string();
+            assert!(!refused.contains("someone") && !refused.contains("10.20"));
+        }
+        for table in ["records", "records_fts", "history", "evidence"] {
+            assert_eq!(count(&store, table), 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn project_and_game_records_are_not_sanitized_as_global() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        for scope in [project(), Scope::Game("g".into())] {
+            let mut body = private_global(RecordKind::Lesson);
+            body.scope = scope;
+            body.meta.why = Some("it is set in /srv/up.toml".into());
+            let id = store
+                .record_with_confidence(body.clone(), Confidence::new(0.7))
+                .unwrap();
+            let got = store.get(id).unwrap();
+            assert_eq!(got.confidence, Confidence::new(0.7));
+            assert_eq!(got.body.context, body.context);
+            assert_eq!(got.body.note, body.note);
+            assert_eq!(got.body.error, body.error);
+            assert_eq!(got.body.attempted_fix, body.attempted_fix);
+            assert_eq!(got.body.meta.why, body.meta.why);
+            assert_eq!(got.body.meta.paths, body.meta.paths);
+            assert_eq!(got.body.meta.check, body.meta.check);
+        }
+    }
+
+    #[test]
+    fn an_outcome_linked_to_a_global_record_is_sanitized() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let id = store.record(private_global(RecordKind::Failure)).unwrap();
+        let attempt = |key: &str, description: &str| Attempt {
+            key: (!key.is_empty()).then(|| key.to_string()),
+            description: description.into(),
+        };
+        let tried = format_attempts(&[
+            attempt("0a1b2c", "copied /home/someone/up.log to 10.20.30.44"),
+            attempt("", "/home/someone/secret_plan"),
+            attempt("3d4e5f", "logged in at 2001:db8::1 with password=hunter2x"),
+        ]);
+        store
+            .link_outcome(id, tried, FixOutcome::Failed, vec![Evidence::Event(4)])
+            .unwrap();
+        let record = store.get(id).unwrap();
+        let fix = record.body.attempted_fix.clone().unwrap();
+        // Each attempt keeps its line and its key; the one with nothing left is gone.
+        assert_eq!(
+            crate::parse_attempts(&fix),
+            [
+                attempt("0a1b2c", "copied <path> to <ip>"),
+                attempt("3d4e5f", "logged in at <ip> with password=[redacted]"),
+            ]
+        );
+        assert_eq!(record.body.outcome, FixOutcome::Failed);
+        assert!(record.body.evidence.contains(&Evidence::Event(4)));
+        let history = store.history(id).unwrap();
+        assert_eq!(
+            history.last().unwrap().reason,
+            "failed: [0a1b2c] copied <path> to <ip>"
+        );
+
+        // With nothing left the outcome is still linked, without a fix.
+        store
+            .link_outcome(
+                id,
+                "/home/someone/secret_plan 10.20.30.45".into(),
+                FixOutcome::Worked,
+                vec![],
+            )
+            .unwrap();
+        let cleared = store.get(id).unwrap();
+        assert_eq!(cleared.body.attempted_fix, None);
+        assert_eq!(cleared.body.outcome, FixOutcome::Worked);
+        let history = store.history(id).unwrap();
+        assert_eq!(history.last().unwrap().reason, "worked");
+
+        let hits = found(&store, "uploading");
+        assert_eq!(hits.len(), 1);
+        for text in [
+            format!("{record:?}"),
+            format!("{cleared:?}"),
+            format!("{hits:?}"),
+            format!("{history:?}"),
+        ] {
+            for raw in ["hunter2x", "10.20.30", "2001:db8", "someone", "secret_plan"] {
+                assert!(!text.contains(raw), "{raw} in {text}");
+            }
+        }
+        for word in ["hunter2x", "someone", "secret_plan"] {
+            assert!(found(&store, word).is_empty(), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_new_global_record_keeps_its_attempts_apart() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut body = private_global(RecordKind::Lesson);
+        body.attempted_fix = Some("[0a1b] read /home/someone/x\n[2c3d] restarted it".into());
+        let id = store.record(body).unwrap();
+        assert_eq!(
+            store.get(id).unwrap().body.attempted_fix.as_deref(),
+            Some("[0a1b] read <path>\n[2c3d] restarted it")
+        );
+    }
+
+    #[test]
+    fn an_outcome_linked_to_a_project_or_game_record_is_stored_as_given() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        for scope in [project(), Scope::Game("g".into())] {
+            let mut body = failure("fp:o", "it needs the log");
+            body.scope = scope;
+            let id = store.record(body).unwrap();
+            let fix = "copied /srv/up.log to 10.20.30.44\nthen  waited";
+            store
+                .link_outcome(id, fix.into(), FixOutcome::Failed, vec![])
+                .unwrap();
+            let record = store.get(id).unwrap();
+            assert_eq!(record.body.attempted_fix.as_deref(), Some(fix));
+            assert_eq!(
+                store.history(id).unwrap().last().unwrap().reason,
+                "failed: copied /srv/up.log to 10.20.30.44"
+            );
+        }
     }
 }
