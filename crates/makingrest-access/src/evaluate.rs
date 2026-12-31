@@ -323,15 +323,16 @@ pub fn evaluate_scene_at_cached(
     } else {
         None
     };
-    let camera = match view_matrix.ty.as_deref() {
-        Some(UNITY_CAMERA) => unity_camera(root, view_matrix)?,
-        Some(ROBRUN_CAMERA) => {
-            robrun_camera_at(root, view_matrix, width, height, robrun_battle.unwrap())?
-        }
-        _ => evaluate_role(root, view_matrix)?,
+    // ROB RUN's roster can be large. Sample its camera after the roster positions below, not
+    // before every entity read, so a fast turn is projected with the newest possible camera.
+    let mut camera = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
+        None
+    } else {
+        Some(match view_matrix.ty.as_deref() {
+            Some(UNITY_CAMERA) => unity_camera(root, view_matrix)?,
+            _ => evaluate_role(root, view_matrix)?,
+        })
     };
-    // Without entities nothing else would reject a camera of the wrong type.
-    let matrix = decode_matrix(&camera)?;
     let local_player = find("local_player")
         .map(|role| {
             if let (Some(battle), Some(ROBRUN_LOCAL_PLAYER)) = (robrun_battle, role.ty.as_deref()) {
@@ -372,6 +373,18 @@ pub fn evaluate_scene_at_cached(
         world_position,
         &mut cache.world_addresses,
     );
+    if camera.is_none() {
+        camera = Some(robrun_camera_at(
+            root,
+            view_matrix,
+            width,
+            height,
+            robrun_battle.unwrap(),
+        )?);
+    }
+    let camera = camera.unwrap();
+    // Without entities nothing else would reject a camera of the wrong type.
+    let matrix = decode_matrix(&camera)?;
     let project = |role: &EvaluatedRole| {
         project_role(&camera, role, width, height).map(|projected| match projected {
             Ok(point) => (Some(point), ProjectionStatus::OnScreen),
