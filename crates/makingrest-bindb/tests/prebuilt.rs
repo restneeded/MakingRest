@@ -5,6 +5,31 @@ use makingrest_bindb::{BinaryDb, BinaryRow, Feature};
 use makingrest_wbcore::{AddressRef, PointerPath};
 
 const CS2: &str = "edbc26e5cc465fd161cd5cd6f83c2ad2e6b549adc82b198431d2df671108c1df";
+const ROBRUN: &str = "70cf467457f22a15dfb1a8707e0ce2fa99eb630ecd891dac6b9335776419249e";
+
+#[test]
+fn the_robrun_adapter_is_exact_ready_and_idempotent() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    assert!(apply_prebuilt_visual(&mut db, ROBRUN).unwrap());
+    let visual = db.visual_status(ROBRUN, Feature::Overlay).unwrap();
+    assert!(visual.ready(), "{visual:?}");
+    let role = |name| visual.roles.iter().find(|r| r.role == name).unwrap();
+    assert_eq!(role("view_matrix").ty.as_deref(), Some("robrun_camera"));
+    assert_eq!(role("entity_list").ty.as_deref(), Some("robrun_entities"));
+    assert_eq!(
+        role("local_player").ty.as_deref(),
+        Some("robrun_local_player")
+    );
+    assert_eq!(
+        role("world_position").location,
+        Location::ComponentPath {
+            offsets: vec![0x68, 0x10]
+        }
+    );
+    assert_eq!(role("health").location, Location::Absent);
+    assert!(apply_prebuilt_visual(&mut db, ROBRUN).unwrap());
+    assert_eq!(visual, db.visual_status(ROBRUN, Feature::Overlay).unwrap());
+}
 
 #[test]
 fn the_cs2_adapter_is_exact_ready_and_idempotent() {

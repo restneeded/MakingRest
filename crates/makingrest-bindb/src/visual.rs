@@ -46,11 +46,22 @@ const BONE_ARRAYS: &[&str] = &["ptr", "inline", SOURCE2_BONES];
 pub const UNITY_CAMERA: &str = "unity_camera";
 /// An IL2CPP `Dictionary<Int32, entity>` with 24-byte sparse entries.
 pub const IL2CPP_DICTIONARY: &str = "il2cpp_dictionary_i32";
+/// Exact ROB RUN scene roots behind UnityEntry.
+pub const ROBRUN_CAMERA: &str = "robrun_camera";
+pub const ROBRUN_ENTITIES: &str = "robrun_entities";
+pub const ROBRUN_LOCAL_PLAYER: &str = "robrun_local_player";
 /// The type of an `entity_list` whose place holds a pointer to a Source 2 `CGameEntitySystem`,
 /// which has its entities in pages. Such a list needs a `list_stride` too, but does not use it.
 pub const SOURCE2_PAGED: &str = "source2_paged";
-const ENTITY_LISTS: &[&str] = &["ptr", "inline", SOURCE2_PAGED, IL2CPP_DICTIONARY];
-const CAMERAS: &[&str] = &["f32[16]", "f64[16]", UNITY_CAMERA];
+const ENTITY_LISTS: &[&str] = &[
+    "ptr",
+    "inline",
+    SOURCE2_PAGED,
+    IL2CPP_DICTIONARY,
+    ROBRUN_ENTITIES,
+];
+const CAMERAS: &[&str] = &["f32[16]", "f64[16]", UNITY_CAMERA, ROBRUN_CAMERA];
+const LOCAL_PLAYERS: &[&str] = &["ptr", ROBRUN_LOCAL_PLAYER];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -135,7 +146,7 @@ const ROLES: [Role; 18] = [
     role("view_matrix", Shape::Global, CAMERAS, false),
     role("entity_list", Shape::Global, ENTITY_LISTS, false),
     role("list_stride", Shape::Stride, &[], false),
-    role("local_player", Shape::Global, &["ptr"], false),
+    role("local_player", Shape::Global, LOCAL_PLAYERS, false),
     role("world_position", Shape::Entity, VECTORS, false),
     role("head_position", Shape::Entity, VECTORS, true),
     role("health", Shape::Entity, NUMBERS, true),
@@ -690,7 +701,9 @@ fn check(
                 if !binding.path.is_empty() {
                     location = component_path(&binding.path, &location)?;
                 }
-                if role.name != "local_player" {
+                if role.name != "local_player"
+                    && !matches!(ty.as_str(), ROBRUN_CAMERA | ROBRUN_ENTITIES)
+                {
                     // The local player can be the first entry of the list. An offset is only
                     // the same place within one class, also as a path of one offset. A longer
                     // path starts at the entity, whatever the class of its field.
@@ -800,7 +813,14 @@ fn canonical(ty: &str) -> Option<String> {
     let ty = ty.trim();
     if matches!(
         ty,
-        "inline" | SOURCE2_PAGED | SOURCE2_BONES | UNITY_CAMERA | IL2CPP_DICTIONARY
+        "inline"
+            | SOURCE2_PAGED
+            | SOURCE2_BONES
+            | UNITY_CAMERA
+            | IL2CPP_DICTIONARY
+            | ROBRUN_CAMERA
+            | ROBRUN_ENTITIES
+            | ROBRUN_LOCAL_PLAYER
     ) {
         return Some(ty.into());
     }
@@ -838,10 +858,23 @@ fn role_type(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<St
         && !matches!(
             (ty.as_str(), known.as_str()),
             (
-                "ptr" | SOURCE2_PAGED | SOURCE2_BONES | UNITY_CAMERA | IL2CPP_DICTIONARY,
+                "ptr"
+                    | SOURCE2_PAGED
+                    | SOURCE2_BONES
+                    | UNITY_CAMERA
+                    | IL2CPP_DICTIONARY
+                    | ROBRUN_CAMERA
+                    | ROBRUN_ENTITIES
+                    | ROBRUN_LOCAL_PLAYER,
                 "u64"
             ) | (
-                SOURCE2_PAGED | SOURCE2_BONES | UNITY_CAMERA | IL2CPP_DICTIONARY,
+                SOURCE2_PAGED
+                    | SOURCE2_BONES
+                    | UNITY_CAMERA
+                    | IL2CPP_DICTIONARY
+                    | ROBRUN_CAMERA
+                    | ROBRUN_ENTITIES
+                    | ROBRUN_LOCAL_PLAYER,
                 "ptr"
             )
         )

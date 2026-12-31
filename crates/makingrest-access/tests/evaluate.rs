@@ -801,7 +801,7 @@ fn an_il2cpp_int_dictionary_skips_its_empty_slots() {
     put_pointer(&mut root, dictionary + 0x18, entries);
     root.data[(dictionary + 0x20 - BASE) as usize..][..4].copy_from_slice(&4u32.to_le_bytes());
     for (index, entity) in [(0, 0xA0), (1, 0), (2, 0xB0), (3, 0xA0)] {
-        put_pointer(&mut root, entries + index * 0x18 + 0x10, entity);
+        put_pointer(&mut root, entries + 0x20 + index * 0x18 + 0x10, entity);
     }
     let found = evaluate_entity_list(
         &root,

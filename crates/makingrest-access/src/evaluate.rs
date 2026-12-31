@@ -3,8 +3,8 @@
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
 use makingrest_bindb::visual::{
-    BONE_FLAGS, FLAGS, IL2CPP_DICTIONARY, Location, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED,
-    UNITY_CAMERA, VisualStatus,
+    BONE_FLAGS, FLAGS, IL2CPP_DICTIONARY, Location, ROBRUN_CAMERA, ROBRUN_ENTITIES,
+    ROBRUN_LOCAL_PLAYER, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, UNITY_CAMERA, VisualStatus,
 };
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
@@ -33,7 +33,13 @@ const UNITY_PROJECTION: u64 = 0xb0;
 const DICTIONARY_ENTRIES: u64 = 0x18;
 const DICTIONARY_COUNT: u64 = 0x20;
 const DICTIONARY_ENTRY_SIZE: u64 = 0x18;
-const DICTIONARY_VALUE: u64 = 0x10;
+const DICTIONARY_VALUE: u64 = 0x20 + 0x10;
+const ROBRUN_GOM_RVA: u64 = 0x2277bb8;
+const ROBRUN_UP: u64 = 0x30;
+const ROBRUN_FORWARD: u64 = 0x40;
+const ROBRUN_POSITION: u64 = 0x5c;
+const ROBRUN_RIGHT: u64 = 0x68;
+const ROBRUN_FOV_DEGREES: f64 = 60.0;
 
 /// The bytes a role had when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -273,10 +279,10 @@ pub fn evaluate_scene_at(
         .map(BoneVisibility::new)
         .transpose()?;
 
-    let camera = if view_matrix.ty.as_deref() == Some(UNITY_CAMERA) {
-        unity_camera(root, view_matrix)?
-    } else {
-        evaluate_role(root, view_matrix)?
+    let camera = match view_matrix.ty.as_deref() {
+        Some(UNITY_CAMERA) => unity_camera(root, view_matrix)?,
+        Some(ROBRUN_CAMERA) => robrun_camera(root, view_matrix, width, height)?,
+        _ => evaluate_role(root, view_matrix)?,
     };
     // Without entities nothing else would refuse a camera of the wrong type.
     let matrix = decode_matrix(&camera)?;
@@ -625,6 +631,16 @@ fn check_type(role: &ReadyRole, types: &[&str]) -> WbResult<()> {
 /// type. Any other location or type is refused before the target is read, and so is a read
 /// that is larger than the root allows.
 pub fn evaluate_role(root: &dyn MemoryAccess, ready: &ReadyRole) -> WbResult<EvaluatedRole> {
+    if ready.ty.as_deref() == Some(ROBRUN_LOCAL_PLAYER) {
+        let address = robrun_battle(root, ready, &[0x4a0, 0x88, 0x20])?;
+        let entity = read_u64(root, address)?;
+        return Ok(EvaluatedRole {
+            role: ready.role,
+            address,
+            ty: "ptr".into(),
+            bytes: entity.to_le_bytes().to_vec(),
+        });
+    }
     let hops = match &ready.location {
         Location::Address { .. } => false,
         Location::PointerPath { path } => !path.offsets.is_empty(),
@@ -752,6 +768,10 @@ pub fn evaluate_entity_list(
             ));
         }
     };
+    if entity_list_role.ty.as_deref() == Some(ROBRUN_ENTITIES) {
+        let dictionary = robrun_battle(root, entity_list_role, &[0x518, 0x18])?;
+        return il2cpp_dictionary_entities(root, dictionary, maximum);
+    }
     let paged = entity_list_role.ty.as_deref() == Some(SOURCE2_PAGED);
     let dictionary = entity_list_role.ty.as_deref() == Some(IL2CPP_DICTIONARY);
     let pointed = match entity_list_role.ty.as_deref() {
@@ -930,6 +950,143 @@ fn project_role(
     let matrix = decode_matrix(matrix_role)?;
     let position = decode_vector(position_role)?;
     Ok(scene::project_with_status(&matrix, position, width, height))
+}
+
+/// Resolves ROB RUN's UnityEntry and follows its current battle-model chain.
+fn robrun_root(root: &dyn MemoryAccess, role: &ReadyRole, offsets: &[u64]) -> WbResult<u64> {
+    if !matches!(
+        role.location,
+        Location::Address { .. } | Location::PointerPath { .. }
+    ) {
+        return Err(unsupported_location(
+            role,
+            "at one address",
+            "use the ROB RUN root",
+        ));
+    }
+    check_limit(root, role, 64)?;
+    let gom = read_u64(
+        root,
+        crate::roots::module_rva(&root.modules()?, "UnityPlayer.dll", ROBRUN_GOM_RVA)?,
+    )?;
+    for list_offset in [0x18, 0x28, 0x08, 0x20, 0x30] {
+        let found = (|| {
+            let mut node = read_u64(root, gom + list_offset)?;
+            let end = read_u64(root, gom + list_offset - 8)?;
+            for _ in 0..4096 {
+                if node == 0 || node == end {
+                    break;
+                }
+                let object = read_u64(root, node + 0x10)?;
+                let named = (|| {
+                    let name = root.read_exact(read_u64(root, object + 0x50)?, 10)?;
+                    Ok::<_, TypedFailure>(&name == b"UnityEntry")
+                })();
+                if matches!(named, Ok(true)) {
+                    let components = read_u64(root, object + 0x20)?;
+                    let count =
+                        u32::from_le_bytes(root.read_exact(object + 0x30, 4)?.try_into().unwrap());
+                    for index in 0..count.min(256) {
+                        let native = read_u64(root, components + u64::from(index) * 0x10 + 8)?;
+                        let handle = read_u64(root, native + 0x18)? & !7;
+                        if handle == 0 {
+                            continue;
+                        }
+                        let mut address = read_u64(root, handle)?;
+                        for &offset in offsets {
+                            address = read_u64(root, address + offset)?;
+                        }
+                        return Ok(Some(address));
+                    }
+                }
+                let next = read_u64(root, node + 8)?;
+                if next == node {
+                    break;
+                }
+                node = next;
+            }
+            Ok::<_, TypedFailure>(None)
+        })();
+        if let Ok(Some(address)) = found {
+            return Ok(address);
+        }
+    }
+    Err(TypedFailure::new(
+        "PointerUnreadable",
+        "ROB RUN UnityEntry or battle model is unavailable",
+        "enter a battle and retry",
+    ))
+}
+
+fn robrun_battle(root: &dyn MemoryAccess, role: &ReadyRole, tail: &[u64]) -> WbResult<u64> {
+    robrun_root(
+        root,
+        role,
+        &[0x28, 0xd0, 0x50]
+            .into_iter()
+            .chain(tail.iter().copied())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn robrun_camera(
+    root: &dyn MemoryAccess,
+    role: &ReadyRole,
+    width: u32,
+    height: u32,
+) -> WbResult<EvaluatedRole> {
+    let model = robrun_battle(root, role, &[0x360])?;
+    let vector = |offset| {
+        let bytes = root.read_exact(model + offset, 12)?;
+        let (chunks, []) = bytes.as_chunks::<4>() else {
+            unreachable!()
+        };
+        Ok::<_, TypedFailure>([
+            f32::from_le_bytes(chunks[0]).into(),
+            f32::from_le_bytes(chunks[1]).into(),
+            f32::from_le_bytes(chunks[2]).into(),
+        ])
+    };
+    let position = vector(ROBRUN_POSITION)?;
+    let forward = vector(ROBRUN_FORWARD)?;
+    let right = vector(ROBRUN_RIGHT)?;
+    let up = vector(ROBRUN_UP)?;
+    let normalize = |v: [f64; 3]| {
+        let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        (length > 1e-6 && length.is_finite()).then(|| v.map(|x| x / length))
+    };
+    let Some((forward, right, up)) = normalize(forward)
+        .zip(normalize(right))
+        .zip(normalize(up))
+        .map(|((forward, right), up)| (forward, right, up))
+    else {
+        return Err(TypedFailure::new(
+            "ReadFailed",
+            "ROB RUN camera basis is invalid",
+            "retry in battle",
+        ));
+    };
+    let tangent = (ROBRUN_FOV_DEGREES.to_radians() / 2.0).tan();
+    let mut matrix = [0.0; 16];
+    for column in 0..3 {
+        matrix[column * 4] = right[column] / (tangent * f64::from(width) / f64::from(height));
+        matrix[column * 4 + 1] = up[column] / tangent;
+        matrix[column * 4 + 2] = forward[column];
+    }
+    matrix[12] = -(right[0] * position[0] + right[1] * position[1] + right[2] * position[2])
+        / (tangent * f64::from(width) / f64::from(height));
+    matrix[13] = -(up[0] * position[0] + up[1] * position[1] + up[2] * position[2]) / tangent;
+    matrix[14] = -(forward[0] * position[0] + forward[1] * position[1] + forward[2] * position[2]);
+    let bytes = matrix
+        .into_iter()
+        .flat_map(|value| (value as f32).to_le_bytes())
+        .collect();
+    Ok(EvaluatedRole {
+        role: role.role,
+        address: model,
+        ty: "f32[16]".into(),
+        bytes,
+    })
 }
 
 /// Reads a Unity camera and transposes its combined projection*view into the scene convention.

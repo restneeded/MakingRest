@@ -10,9 +10,13 @@ use serde_json::json;
 
 const CS2_CLIENT: &str = "edbc26e5cc465fd161cd5cd6f83c2ad2e6b549adc82b198431d2df671108c1df";
 const MODULE: &str = "client.dll";
+const ROBRUN_ASSEMBLY: &str = "70cf467457f22a15dfb1a8707e0ce2fa99eb630ecd891dac6b9335776419249e";
 
 /// Installs the adapter for `binary_id`, returning whether this exact binary has one.
 pub fn apply_prebuilt_visual(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
+    if binary_id == ROBRUN_ASSEMBLY {
+        return apply_robrun(db, binary_id);
+    }
     if binary_id != CS2_CLIENT {
         return Ok(false);
     }
@@ -107,6 +111,112 @@ pub fn apply_prebuilt_visual(db: &mut BinaryDb, binary_id: &str) -> WbResult<boo
                 role: role.into(),
                 absent: true,
                 evidence: vec!["cs2-27459479-unverified-role".into()],
+                ..Default::default()
+            },
+            true,
+        ));
+    }
+    db.bind_visual_roles(binary_id, roles, &source)?;
+    Ok(true)
+}
+
+fn apply_robrun(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
+    let source = Source::new("prebuilt-robrun", "27459479", Provenance::Derived);
+    let root = PointerPath::new(AddressRef::module_rva("UnityPlayer.dll", 0x2277bb8), vec![]);
+    let finding = |key: &str| FactWrite {
+        binary_id: binary_id.into(),
+        kind: "finding".into(),
+        key: key.into(),
+        value: json!({"pointer_path": root.clone()}),
+        status: FactStatus::Confirmed,
+        confidence: Confidence::High,
+        source: source.clone(),
+        evidence: Some("robrun-27459479-gom-unity-entry".into()),
+        carried_from: None,
+    };
+    db.record_facts(&[
+        finding("robrun_camera"),
+        finding("robrun_entities"),
+        finding("robrun_local_player"),
+    ])?;
+    let bind = |role: &str, key: &str, ty: &str, path: Vec<u64>| RoleBinding {
+        role: role.into(),
+        source: Some(FactKey {
+            kind: "finding".into(),
+            key: key.into(),
+        }),
+        ty: Some(ty.into()),
+        path,
+        evidence: vec!["robrun-27459479-live-layout".into()],
+        ..Default::default()
+    };
+    let mut roles = vec![
+        (
+            bind("view_matrix", "robrun_camera", "robrun_camera", vec![]),
+            true,
+        ),
+        (
+            bind("entity_list", "robrun_entities", "robrun_entities", vec![]),
+            true,
+        ),
+        (
+            RoleBinding {
+                role: "list_stride".into(),
+                stride: Some(8),
+                evidence: vec!["robrun-27459479-live-layout".into()],
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            bind(
+                "local_player",
+                "robrun_local_player",
+                "robrun_local_player",
+                vec![],
+            ),
+            true,
+        ),
+    ];
+    let position = FactWrite {
+        binary_id: binary_id.into(),
+        kind: "binding".into(),
+        key: "robrun_render_position".into(),
+        value: json!({"offset": 0x10}),
+        status: FactStatus::Confirmed,
+        confidence: Confidence::High,
+        source: source.clone(),
+        evidence: Some("robrun-27459479-render-position".into()),
+        carried_from: None,
+    };
+    db.record_facts(&[position])?;
+    roles.push((
+        RoleBinding {
+            role: "world_position".into(),
+            source: Some(FactKey {
+                kind: "binding".into(),
+                key: "robrun_render_position".into(),
+            }),
+            ty: Some("f32[3]".into()),
+            path: vec![0x68, 0x10],
+            evidence: vec!["robrun-27459479-render-position".into()],
+            ..Default::default()
+        },
+        true,
+    ));
+    for role in [
+        "head_position",
+        "health",
+        "armor",
+        "team",
+        "name",
+        "skeleton_root",
+    ] {
+        roles.push((
+            RoleBinding {
+                role: role.into(),
+                absent: true,
+                evidence: vec!["robrun-27459479-unverified-role".into()],
                 ..Default::default()
             },
             true,
