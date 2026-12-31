@@ -5368,7 +5368,7 @@ fn a_safeguard_reply_gets_one_targeted_recovery_then_a_typed_stop() {
     assert_eq!(errors.len(), 2);
     assert!(errors.iter().all(|event| {
         event["safeguard"] == true
-            && event["prompt_framing_version"] == 1
+            && event["prompt_framing_version"] == delegate::PROMPT_FRAMING_VERSION
             && event["stop_response_hash"]
                 .as_str()
                 .is_some_and(|hash| hash.len() == 64)

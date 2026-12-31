@@ -19,7 +19,7 @@ use std::process::ExitCode;
 #[command(
     name = "makingrest-wb",
     version,
-    about = "Reading, analysis, building, launch, verification, and knowledge for the game-cheat workbench"
+    about = "Reading, analysis, building, launch, verification, and knowledge for the local visualization workbench"
 )]
 struct Cli {
     #[command(subcommand)]

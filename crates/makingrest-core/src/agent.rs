@@ -295,6 +295,17 @@ pub fn run(
                 && last_idle_text.as_deref() == Some(text.as_str());
             last_idle_text = Some(text.clone());
             idle_replies += 1;
+            if safeguard {
+                log.append(
+                    EventKind::ModelError,
+                    crate::delegate::safeguard_diagnostic(
+                        steps,
+                        "provider safeguard reply",
+                        &text,
+                        idle_replies < MAX_IDLE_REPLIES,
+                    ),
+                )?;
+            }
             if idle_replies >= MAX_IDLE_REPLIES {
                 if safeguard || repeated {
                     break RunEnd::ProviderDeclined { last_text: text };
@@ -319,6 +330,15 @@ pub fn run(
             && crate::delegate::declined("model_stopped", Some(&text));
         if safeguard_finish {
             idle_replies += 1;
+            log.append(
+                EventKind::ModelError,
+                crate::delegate::safeguard_diagnostic(
+                    steps,
+                    "provider safeguard finish",
+                    &text,
+                    idle_replies < MAX_IDLE_REPLIES,
+                ),
+            )?;
             if idle_replies >= MAX_IDLE_REPLIES {
                 break RunEnd::ProviderDeclined { last_text: text };
             }
@@ -923,6 +943,22 @@ mod tests {
             recovery.unwrap().data["text"],
             crate::delegate::SAFEGUARD_RECOVERY
         );
+        let errors: Vec<_> = log
+            .events()
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelError)
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|event| {
+            event.data["safeguard"] == true
+                && event.data["prompt_framing_version"] == crate::delegate::PROMPT_FRAMING_VERSION
+                && event.data["stop_response_hash"]
+                    .as_str()
+                    .is_some_and(|hash| hash.len() == 64)
+                && !event.data.to_string().contains("ethical grounds")
+        }));
+        assert_eq!(errors[0].data["recovery"], true);
+        assert_eq!(errors[1].data["recovery"], false);
 
         let (_, _, report) = run_script(json!([declined, finish()]), dir.path());
         assert_eq!(
@@ -936,11 +972,22 @@ mod tests {
             "text": "I'm not going to do this one on ethical grounds.",
             "tool_calls": [{"name": "finish", "arguments": {"summary": "declined"}}],
         });
-        let (_, _, report) = run_script(
+        let (_, log, report) = run_script(
             json!([declined_finish.clone(), declined_finish]),
             dir.path(),
         );
         assert!(matches!(report.end, RunEnd::ProviderDeclined { .. }));
+        let errors: Vec<_> = log
+            .events()
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelError)
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors
+                .iter()
+                .all(|event| event.data["message"] == "provider safeguard finish")
+        );
     }
 
     #[test]

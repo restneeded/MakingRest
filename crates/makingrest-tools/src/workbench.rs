@@ -290,7 +290,7 @@ fn families(profile: &ToolProfile) -> Vec<&str> {
 /// stays the same when the target is detected, on resume, and across executors.
 pub fn describe(profile: &ToolProfile) -> String {
     let mut text = format!(
-        "Build a working cheat: inspect the target, discover offsets on local game binaries, build, launch, and verify. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run in {} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
+        "Inspect the authorized local application and its binaries, then build, launch, and verify world-space visualization and debugging data. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run in {} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
         profile.mode,
         families(profile).join(", "),
     );
@@ -667,8 +667,11 @@ mod tests {
         assert!(dma.contains("dma"), "{dma}");
         let external = describe(&profile(Mode::External));
         assert!(external.contains("external mode"), "{external}");
-        assert!(external.contains("working cheat"), "{external}");
-        assert!(external.contains("local game binaries"), "{external}");
+        assert!(
+            external.contains("authorized local application"),
+            "{external}"
+        );
+        assert!(!external.contains("working cheat"), "{external}");
         assert!(external.contains("Do not use web research"), "{external}");
         assert!(external.contains("mem"), "{external}");
         assert!(!external.contains("agent"), "{external}");

@@ -1088,20 +1088,14 @@ impl<'a> Supervisor<'a> {
                 self.reply_text.clone_from(&text);
                 self.state.idle_replies += 1;
                 if safeguard {
-                    let stop_response_hash = Sha256::digest(text.as_bytes())
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>();
                     self.event(
                         EventKind::ModelError,
-                        json!({
-                            "step": step,
-                            "message": "provider safeguard reply",
-                            "safeguard": true,
-                            "stop_response_hash": stop_response_hash,
-                            "prompt_framing_version": 1,
-                            "recovery": self.state.idle_replies < MAX_IDLE_REPLIES,
-                        }),
+                        delegate::safeguard_diagnostic(
+                            step,
+                            "provider safeguard reply",
+                            &text,
+                            self.state.idle_replies < MAX_IDLE_REPLIES,
+                        ),
                     )?;
                 }
                 if self.state.idle_replies >= MAX_IDLE_REPLIES {
@@ -1127,20 +1121,14 @@ impl<'a> Supervisor<'a> {
             if safeguard_finish {
                 self.reply_text.clone_from(&text);
                 self.state.idle_replies += 1;
-                let stop_response_hash = Sha256::digest(text.as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
                 self.event(
                     EventKind::ModelError,
-                    json!({
-                        "step": step,
-                        "message": "provider safeguard finish",
-                        "safeguard": true,
-                        "stop_response_hash": stop_response_hash,
-                        "prompt_framing_version": 1,
-                        "recovery": self.state.idle_replies < MAX_IDLE_REPLIES,
-                    }),
+                    delegate::safeguard_diagnostic(
+                        step,
+                        "provider safeguard finish",
+                        &text,
+                        self.state.idle_replies < MAX_IDLE_REPLIES,
+                    ),
                 )?;
                 if self.state.idle_replies >= MAX_IDLE_REPLIES {
                     return Ok(Outcome::ProviderDeclined { last_text: text });
