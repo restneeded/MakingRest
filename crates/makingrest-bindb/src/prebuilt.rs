@@ -198,7 +198,7 @@ fn apply_robrun(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
                 key: "robrun_render_position".into(),
             }),
             ty: Some("f32[3]".into()),
-            path: vec![0x68, 0x10],
+            path: vec![0x58, 0x10],
             evidence: vec!["robrun-27459479-render-position".into()],
             ..Default::default()
         },

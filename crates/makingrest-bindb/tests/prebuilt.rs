@@ -23,7 +23,7 @@ fn the_robrun_adapter_is_exact_ready_and_idempotent() {
     assert_eq!(
         role("world_position").location,
         Location::ComponentPath {
-            offsets: vec![0x68, 0x10]
+            offsets: vec![0x58, 0x10]
         }
     );
     assert_eq!(role("health").location, Location::Absent);
