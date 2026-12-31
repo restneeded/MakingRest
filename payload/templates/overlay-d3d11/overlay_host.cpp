@@ -157,14 +157,6 @@ public:
     Host& operator=(const Host&) = delete;
 
     ~Host() {
-        // A borrowed NVIDIA/SteelSeries window outlives this cheat. Present one transparent
-        // frame before restoring it, or its compositor can retain the last boxes on screen.
-        if (borrowed_window_ && context_ && target_view_ && swap_chain_) {
-            const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            context_->OMSetRenderTargets(1, &target_view_, nullptr);
-            context_->ClearRenderTargetView(target_view_, clear);
-            swap_chain_->Present(0, 0);
-        }
         if (dx11_ready_) ImGui_ImplDX11_Shutdown();
         if (win32_ready_) ImGui_ImplWin32_Shutdown();
         if (imgui_) ImGui::DestroyContext(imgui_);
@@ -176,10 +168,12 @@ public:
         if (discord_view_) UnmapViewOfFile(discord_view_);
         if (discord_mapping_) CloseHandle(discord_mapping_);
         if (window_ && borrowed_window_) {
+            // The trusted window outlives the cheat and retains its last presented pixels.
+            // Always hide it; a transparent present can itself remain as an opaque black frame.
+            ShowWindow(window_, SW_HIDE);
             SetWindowLongPtrW(window_, GWL_EXSTYLE, borrowed_style_);
             const MARGINS margins{};
             DwmExtendFrameIntoClientArea(window_, &margins);
-            if (!borrowed_visible_) ShowWindow(window_, SW_HIDE);
         } else if (window_) {
             DestroyWindow(window_);
         }
@@ -241,9 +235,7 @@ public:
         RECT area{};
         const bool found = target_area(area);
         if (!found) {
-            if (shown_ && !borrowed_window_ && !kDiscordFramebuffer) {
-                ShowWindow(window_, SW_HIDE);
-            }
+            if (shown_ && !kDiscordFramebuffer) ShowWindow(window_, SW_HIDE);
             shown_ = false;
             return;
         }
@@ -280,12 +272,10 @@ public:
         keep_windows_on_screen();
         ImGui::Render();
         set_click_through(!(makingrest_overlay_menu_visible() && ImGui::GetIO().WantCaptureMouse));
-        if (!shown_ && !kBorrowTrustedWindow && !kDiscordFramebuffer) {
+        if (!shown_ && !kDiscordFramebuffer) {
             Sleep(16);
             return true;
         }
-        // Trusted hosts still need transparent frames while the target has no visible area;
-        // otherwise they retain the last scene even though this overlay is logically hidden.
         if (!resize_buffers()) return false;
         const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         context_->OMSetRenderTargets(1, &target_view_, nullptr);
@@ -307,7 +297,6 @@ private:
 #endif
             if (!window_) return false;
             borrowed_window_ = true;
-            borrowed_visible_ = IsWindowVisible(window_) != 0;
             borrowed_style_ = GetWindowLongPtrW(window_, GWL_EXSTYLE);
             SetWindowLongPtrW(window_, GWL_EXSTYLE,
                               borrowed_style_ | makingrest_overlay_ex_style());
@@ -507,7 +496,6 @@ private:
 
     HWND window_ = nullptr;
     bool borrowed_window_ = false;
-    bool borrowed_visible_ = false;
     LONG_PTR borrowed_style_ = 0;
     bool class_registered_ = false;
     bool shown_ = false;
