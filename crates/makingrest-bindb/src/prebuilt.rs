@@ -11,6 +11,13 @@ use serde_json::json;
 const CS2_CLIENT: &str = "edbc26e5cc465fd161cd5cd6f83c2ad2e6b549adc82b198431d2df671108c1df";
 const MODULE: &str = "client.dll";
 const ROBRUN_ASSEMBLY: &str = "70cf467457f22a15dfb1a8707e0ce2fa99eb630ecd891dac6b9335776419249e";
+const ROBRUN_LAUNCHER: &str = "89ab65ab2bf782077184c961663a62f1cb2a8f44bde0deeb453bac0b935025c7";
+
+/// The engine module of an exact launcher whose scene recipe is shipped. This keeps a fresh
+/// launcher-led session on the same audited adapter; no path, title, or module-name guess is used.
+pub fn prebuilt_engine_for_launcher(binary_id: &str) -> Option<&'static str> {
+    (binary_id == ROBRUN_LAUNCHER).then_some(ROBRUN_ASSEMBLY)
+}
 
 /// Installs the adapter for `binary_id`, returning whether this exact binary has one.
 pub fn apply_prebuilt_visual(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
@@ -224,4 +231,19 @@ fn apply_robrun(db: &mut BinaryDb, binary_id: &str) -> WbResult<bool> {
     }
     db.bind_visual_roles(binary_id, roles, &source)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_robrun_launcher_selects_its_engine_adapter() {
+        assert_eq!(
+            prebuilt_engine_for_launcher(ROBRUN_LAUNCHER),
+            Some(ROBRUN_ASSEMBLY)
+        );
+        assert_eq!(prebuilt_engine_for_launcher(ROBRUN_ASSEMBLY), None);
+        assert_eq!(prebuilt_engine_for_launcher(CS2_CLIENT), None);
+    }
 }

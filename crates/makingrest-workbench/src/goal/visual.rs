@@ -261,6 +261,14 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     let mut db = common::open_db()?;
     makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
     let mut visual = db.visual_status(&binary_id, Feature::Overlay)?;
+    if binary.is_none()
+        && !visual.ready()
+        && let Some(engine) = makingrest_bindb::prebuilt::prebuilt_engine_for_launcher(&binary_id)
+    {
+        makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, engine)?;
+        binary_id = engine.into();
+        visual = db.visual_status(&binary_id, Feature::Overlay)?;
+    }
     if binary.is_none() && !visual.ready() {
         // A Unity/Unreal launcher is the session's executable, but its READY scene recipe often
         // belongs to an engine module beside it. Stream providers do not know that module's hash,
