@@ -113,7 +113,7 @@ export async function openPage(browser: string): Promise<Page> {
       },
       async open(storage) {
         if (await page.run(() => location.protocol) !== "http:") await load();
-        await page.run((saved) => { localStorage.clear(); for (const [k, v] of Object.entries(saved)) localStorage.setItem(k, v); }, storage);
+        await page.run((saved) => { localStorage.clear(); sessionStorage.clear(); for (const [k, v] of Object.entries(saved)) localStorage.setItem(k, v); }, storage);
         await load();
       },
       async screenshot() {

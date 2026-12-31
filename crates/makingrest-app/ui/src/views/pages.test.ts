@@ -1,4 +1,4 @@
-// The Runs, Memory, New run, and Settings pages on the backend of the ?mock=1 preview.
+// The Runs, Memory, and Settings pages on the backend of the ?mock=1 preview.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -14,7 +14,6 @@ const kept = () => {
   };
 };
 const local = kept();
-local.values.draft2 = JSON.stringify({ runtimeDriver: "ironshield" });
 const session = kept();
 /** What a page waits to do later. A test runs it when it wants to. */
 let timers: (() => void)[] = [];
@@ -41,7 +40,6 @@ async function load<T>(path: string): Promise<T> {
 await load("../mock-tauri.ts");
 const { runsView } = await load<typeof import("./runs.ts")>("./runs.ts");
 const { memoryView } = await load<typeof import("./memory.ts")>("./memory.ts");
-const { newRunView } = await load<typeof import("./new-run.ts")>("./new-run.ts");
 const { openOnboarding } = await load<typeof import("./onboarding.ts")>("./onboarding.ts");
 const { settingsView } = await load<typeof import("./settings.ts")>("./settings.ts");
 
@@ -236,146 +234,7 @@ test("a tab that loads late does not replace the one opened since", async () => 
   assert.equal(v.page.all("run-list").length, 0);
 });
 
-// ----- new run -----
-
-test("a new run asks for no tool preview, and still starts with every choice", async () => {
-  answers = { start_run: () => "demo-run", memory_games: () => games };
-  const v = await open(newRunView);
-  await v.press("Internal");
-  const [, , game, menu] = v.page.all("cheat-box")[0].querySelectorAll("select");
-  for (const [select, value] of [[game, "g2"], [menu, ""]] as const) {
-    select.value = value;
-    select.fire("change");
-  }
-  await v.press("Allow");
-  v.page.all("goal")[0].type("Build it");
-  await v.press("Start");
-  const [{ request }] = asked("start_run");
-  assert.deepEqual([request.goal, request.mode, request.game_id, request.menu_template], ["Build it", "internal", "g2", undefined]);
-  assert.equal(asked("tool_profile").length, 0);
-  assert.deepEqual(v.went, [{ view: "run", id: "demo-run" }]);
-
-  // Choosing no menu is a choice too, so the next form does not go back to the default.
-  assert.equal(JSON.parse(local.values.draft2).menuTemplate, "");
-  assert.equal((await open(newRunView)).page.all("cheat-box")[0].querySelectorAll("select")[3].value, "");
-});
-
-test("the Cheat Bench is always in view, and each cheat mode is sent and remembered", async () => {
-  answers = { start_run: () => "demo-run" };
-  delete local.values.draft2;
-  const chosen = (v: Awaited<ReturnType<typeof open>>) => v.page.all("cheat-bench")[0].all("seg")[0].all("on").map((b) => b.textContent);
-  assert.deepEqual(chosen(await open(newRunView)), ["External"]);
-  // External comes last, so it is chosen here and not only the default.
-  for (const [label, mode] of [["Internal", "internal"], ["DMA", "dma"], ["External", "external"]]) {
-    const v = await open(newRunView);
-    await v.press(label);
-    assert.deepEqual(chosen(v), [label]);
-    const bench = v.page.all("cheat-bench")[0];
-    assert.equal(bench.querySelector("h2")!.textContent, "Cheat Bench");
-    assert.equal(bench.hidden, false);
-    // Nothing folds it away: it is neither a fold itself nor inside one.
-    assert.equal(bench.tag, "section");
-    assert.equal(bench.querySelectorAll("summary").length, 0);
-    assert.ok(v.page.querySelectorAll("details").every((fold) => !fold.all("cheat-bench").length));
-    if (mode === "external") {
-      const driver = bench.all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
-      driver.value = "ironshield";
-      driver.fire("change");
-    }
-    await v.press("Start");
-    assert.equal(asked("start_run")[0].request.mode, mode);
-    assert.deepEqual(chosen(await open(newRunView)), [label]);
-  }
-  delete local.values.draft2;
-});
-
-test("the External page chooses its trusted overlay provider", async () => {
-  answers = { start_run: () => "demo-run" };
-  delete local.values.draft2;
-  const v = await open(newRunView);
-  const field = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!;
-  const select = field.querySelector("select")!;
-  assert.equal(field.hidden, false);
-  assert.equal(select.value, "nvidia");
-  select.value = "discord";
-  select.fire("change");
-  const driver = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
-  assert.equal(driver.value, "");
-  await v.press("Start");
-  assert.match(v.text("err"), /Select a memory driver/);
-  assert.equal(asked("start_run").length, 0);
-  driver.value = "ironshield";
-  driver.fire("change");
-  await v.press("Start");
-  assert.equal(asked("start_run")[0].request.overlay_provider, "discord");
-  assert.equal(asked("start_run")[0].request.runtime_driver, "ironshield");
-  const reopened = await open(newRunView);
-  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!.querySelector("select")!.value, "discord");
-  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!.value, "ironshield");
-  await reopened.press("Internal");
-  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "Trusted overlay provider")!.hidden, true);
-  assert.equal(reopened.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.hidden, true);
-  delete local.values.draft2;
-});
-
-test("DMA hides the overlay, driver, and game folder fields, and the other modes bring back theirs", async () => {
-  answers = {};
-  delete local.values.draft2;
-  const labels = ["Trusted overlay provider", "External memory driver", "Game folder (read only)"];
-  const hidden = (v: Awaited<ReturnType<typeof open>>) =>
-    labels.map((label) => v.page.all("field").find((f) => f.children[0].textContent === label)!.hidden);
-  const v = await open(newRunView);
-  assert.deepEqual(hidden(v), [false, false, false]);
-  await v.press("DMA");
-  assert.deepEqual(hidden(v), [true, true, true]);
-  assert.deepEqual(hidden(await open(newRunView)), [true, true, true], "a remembered DMA draft opens with them hidden");
-  await v.press("Internal");
-  assert.deepEqual(hidden(v), [true, true, false]);
-  await v.press("External");
-  assert.deepEqual(hidden(v), [false, false, false]);
-  delete local.values.draft2;
-
-  // A field is a flex box, which would show in spite of `hidden` without this rule.
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
-  assert.match(css, /\.field\[hidden\] \{ display: none; \}/);
-});
-
-test("the External page chooses a personal runtime driver", async () => {
-  answers = {
-    start_run: () => "demo-run",
-    runtime_drivers: () => ({ drivers: [
-      { id: "process", name: "Process", adapter: "process", source: "builtin" },
-      { id: "personal-tvk", name: "Personal tvk", adapter: "ironshield", source: "user" },
-    ], broken: [] }),
-  };
-  delete local.values.draft2;
-  const v = await open(newRunView);
-  const driver = v.page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!;
-  driver.value = "personal-tvk";
-  driver.fire("change");
-  await v.press("Start");
-  assert.equal(asked("start_run")[0].request.runtime_driver, "personal-tvk");
-  assert.equal((await open(newRunView)).page.all("cheat-box")[0].all("field").find((f) => f.children[0].textContent === "External memory driver")!.querySelector("select")!.value, "personal-tvk");
-  delete local.values.draft2;
-});
-
-test("a broken saved draft gives an empty form", async () => {
-  answers = {};
-  local.values.draft2 = "{not json";
-  const v = await open(newRunView);
-  assert.equal(v.page.all("goal")[0].value, "");
-  delete local.values.draft2;
-});
-
-test("the DMA helper warning opens System in Settings", async () => {
-  answers = {};
-  const v = await open(newRunView);
-  await v.press("DMA");
-  await v.press("Set it up in Settings");
-  assert.deepEqual(v.went, [{ view: "settings" }]);
-  assert.equal(session.values["settings-tab"], "system");
-  delete local.values.draft2;
-});
+// ----- welcome -----
 
 test("first-run setup leads to the model keys and is not shown again", () => {
   const went: any[] = [];
@@ -389,34 +248,6 @@ test("first-run setup leads to the model keys and is not shown again", () => {
   assert.equal(session.values["settings-tab"], "keys");
   assert.equal(local.values["makingrest.onboarding"], "1");
   assert.equal(body.all("onboard-overlay").length, 0);
-});
-
-test("New run uses one model until Multi-model is turned on for it", async () => {
-  const defaults = await preview("get_defaults");
-  const kept = local.values.draft2;
-  local.values.draft2 = JSON.stringify({ goal: "Build it", mode: "internal", moreOpen: true, oneModel: false, executor: "" });
-  const start = async (executor: string | null, on: boolean) => {
-    answers = { get_defaults: () => ({ ...defaults, model: "fake", executor }), start_run: () => "r1" };
-    const v = await open(newRunView);
-    const field = v.page.all("field").find((f) => f.children[0].textContent === "Multi-model")!;
-    const box = field.querySelector("input")! as any;
-    assert.ok(!box.checked, "it starts off");
-    assert.ok(field.children.at(-1)!.hidden);
-    if (on) {
-      box.checked = true;
-      box.fire("change");
-      assert.ok(!field.children.at(-1)!.hidden);
-    }
-    await v.press("Start");
-    return { v, sent: asked("start_run").map(({ request }) => [request.executor, request.no_executor]) };
-  };
-  assert.deepEqual((await start("openrouter:saved", false)).sent, [[undefined, true]]);
-  assert.deepEqual((await start("openrouter:saved", true)).sent, [["openrouter:saved", false]]);
-  assert.deepEqual((await start("openrouter:saved", false)).sent, [[undefined, true]], "the next run is not split");
-  const none = await start(null, true);
-  assert.deepEqual(none.sent, []);
-  assert.match(none.v.text("err"), /Choose an executor/);
-  if (kept === undefined) delete local.values.draft2; else local.values.draft2 = kept;
 });
 
 // ----- settings -----

@@ -14,7 +14,7 @@ What MakingRest remembers about a game, so the next run starts with it: offsets,
 
 ## Pick the game
 
-Use **Game** under Cheat Bench on New run, or `--game <id|name|hash>`.
+Name the saved game in the New run interview, or use `--game <id|name|hash>`.
 
 | Choice | Result |
 | --- | --- |

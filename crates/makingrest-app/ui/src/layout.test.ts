@@ -1,4 +1,4 @@
-// Where the run options and the shared popup land on a real page: window sizes, scales, long
+// Where the pages and the shared popup land on a real page: window sizes, scales, long
 // labels and the keyboard.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -12,7 +12,7 @@ const skip = browser ? false : "no Chromium, Chrome or Edge is installed";
 const SIZES = [[980, 640, 1], [1320, 860, 1], [1920, 1080, 1], [1536, 864, 1.25], [1280, 720, 1.5], [960, 540, 2]];
 const TEXT: Record<string, string>[] = [{}, { "text-size": "1.25", spacing: "1.2" }];
 
-type View = "New run" | "Settings" | "Runs";
+type View = "Settings" | "Runs";
 let page: Page;
 before(async () => { if (browser) page = await openPage(browser); });
 after(async () => { await page?.close(); });
@@ -48,8 +48,6 @@ async function open(view: View, storage: Record<string, string> = {}, executor =
     } else {
       await until(() => document.querySelectorAll(".picker").length === 2);
       for (const more of document.querySelectorAll("details")) more.open = true;
-      // The executor's list shows only with Multi-model on.
-      if (view === "New run") click("label.switch", "Hand the work to a second model this time");
     }
   }, view, executor);
 }
@@ -88,7 +86,7 @@ async function eachSize(view: View, check: (at: string) => Promise<string[]>, ex
   assert.deepEqual(wrong, []);
 }
 
-for (const view of ["New run", "Settings", "Runs"] as View[]) {
+for (const view of ["Settings", "Runs"] as View[]) {
   test(`${view}: an open model list stays inside the window`, { skip }, () =>
     eachSize(view, async (at) => {
       const wrong: string[] = [];
@@ -106,7 +104,7 @@ for (const view of ["New run", "Settings", "Runs"] as View[]) {
 
 test("an open model list still fits after the window shrinks", { skip }, async () => {
   await page.size(1920, 1080, 1);
-  await open("New run");
+  await open("Settings");
   await popup(0);
   await page.size(980, 640, 1);
   const bottom = await page.run(() => document.querySelector(".picker-pop")!.getBoundingClientRect().bottom);
@@ -156,7 +154,7 @@ test("the model button of a run is cut to the page", { skip }, () =>
   }, `openrouter:vendor/${"long-model-identifier-".repeat(6)}`));
 
 test("the list and the hint stay inside the popup", { skip }, async () => {
-  for (const view of ["New run", "Runs"] as View[]) {
+  for (const view of ["Settings", "Runs"] as View[]) {
     await eachSize(view, async (at) => {
       const { pop, list, foot } = await popup(0);
       await page.press("Escape");
@@ -164,15 +162,6 @@ test("the list and the hint stay inside the popup", { skip }, async () => {
     });
   }
 });
-
-test("long names do not push the run options off the page", { skip }, () =>
-  eachSize("New run", (at) => page.run((at) => {
-    const main = document.querySelector(".main")!;
-    const right = main.getBoundingClientRect().left + main.clientWidth;
-    return [...main.querySelectorAll(".picker-btn, .inline > *, input, select")]
-      .filter((e) => e.getClientRects().length && e.getBoundingClientRect().right > right + 1)
-      .map((e) => `${at}: ${e.tagName} ${e.className}`);
-  }, at)));
 
 test("an open app offered in Settings shows its name", { skip }, async () => {
   await page.size(1320, 860, 1);
@@ -191,7 +180,7 @@ test("an open app offered in Settings shows its name", { skip }, async () => {
 
 test("a row of choices has its border", { skip }, async () => {
   await page.size(1320, 860, 1);
-  await open("New run");
+  await openScreen("New run, questions");
   assert.equal(await page.run(() => getComputedStyle(document.querySelector("div.seg")!).borderTopStyle), "solid");
 });
 
@@ -202,7 +191,7 @@ const outline = () => page.run(() => {
 
 test("the keyboard shows where it is in the model picker", { skip }, async () => {
   await page.size(980, 640, 1);
-  await open("New run");
+  await open("Settings");
   await popup(0);
   await page.press("Tab");
   await page.press("Tab");
@@ -219,7 +208,7 @@ const state = () => page.run(async () => {
 
 test("Escape closes the model list and goes back to its button", { skip }, async () => {
   await page.size(980, 640, 1);
-  await open("New run");
+  await open("Settings");
   await popup(0);
   await page.press("Escape");
   assert.deepEqual(await state(), { focus: "picker-btn", closed: true });
@@ -227,7 +216,7 @@ test("Escape closes the model list and goes back to its button", { skip }, async
 
 test("choosing a model goes back to its button", { skip }, async () => {
   await page.size(980, 640, 1);
-  await open("New run");
+  await open("Settings");
   await popup(0);
   await page.run(() => {
     const row = document.querySelector<HTMLElement>(".picker-row")!;
@@ -239,7 +228,7 @@ test("choosing a model goes back to its button", { skip }, async () => {
 
 test("leaving the model list with Tab closes it", { skip }, async () => {
   await page.size(980, 640, 1);
-  await open("New run");
+  await open("Settings");
   await popup(0);
   await page.run(() => [...document.querySelectorAll<HTMLElement>(".picker")[0].querySelectorAll<HTMLElement>("button")].at(-1)!.focus());
   await page.press("Tab");
@@ -261,25 +250,11 @@ test("changing the model of a run leaves the focus on its button", { skip }, asy
   assert.equal(focus, true);
 });
 
-test("the approved apps of a new run show their names beside long titles", { skip }, async () => {
-  await page.size(980, 640, 1);
-  await open("New run");
-  const [shown, needed, inside] = await page.run(async () => {
-    const button = (text: string) => [...document.querySelectorAll("button")].find((b) => b.textContent === text && b.getClientRects().length);
-    button("Allow")!.click();
-    button("Approve more apps for this run")!.click();
-    for (let i = 0; i < 200 && !document.querySelector(".win .t"); i++) await new Promise((r) => setTimeout(r, 25));
-    const name = document.querySelector(".win .t")!;
-    const list = document.querySelector(".win-list")!;
-    return [name.clientWidth, name.scrollWidth, list.scrollWidth <= list.clientWidth];
-  });
-  assert.ok(Number(shown) >= Number(needed), `${shown}px of ${needed}px`);
-  assert.equal(inside, true);
-});
-
-// The screens around the run options, with long names and paths in every list.
+// The screens of the app, with long names and paths in every list.
 type Step = [selector: string, text: string];
 const SCREENS: Record<string, Step[]> = {
+  "New run": [[".nav button", "New run"]],
+  "New run, questions": [[".nav button", "New run"], [".main button", "Start"]],
   "Runs": [[".nav button", "Runs"]],
   "Runs, renaming": [[".nav button", "Runs"], [".rename-btn", ""]],
   "Run screenshots": [[".nav button", "Runs"], ["tr.click", "Create a player cheat menu"], [".tabs button", "Shots"]],
@@ -321,6 +296,10 @@ async function openScreen(name: string, storage: Record<string, string> = {}) {
       list_windows: () => ({ windows: [{ id: 1, title: long, process_name: "long-process-name.exe", minimized: false, foreground: false }] }),
       list_runs: (runs) => runs.map((r: any) => ({ ...r, goal: `${r.goal} ${long} ${word}`, project: word, detail: long, game: long })),
       active_runs: () => [],
+      run_interview: () => ({ action: "ask", questions: [
+        { id: "model", prompt: `${long} ${word}`, options: ["openrouter:short", `openrouter:${word}`, long] },
+        { id: "mode", prompt: long, options: ["external", "internal", "dma"] }, { id: "workdir", prompt: word, options: [] },
+      ] }),
       run_detail: (run) => ({ ...run, summary: { ...run.summary, workdir: `C:\\${word}`, game_dir: `D:\\${word}` }, screens: (window as any).testScreens ?? ["shot-1.png", "shot-2.png"] }),
       screenshot: () => {
         const canvas = Object.assign(document.createElement("canvas"), { width: 1600, height: 1000 });

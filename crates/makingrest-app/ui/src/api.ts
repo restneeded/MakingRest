@@ -224,6 +224,17 @@ export interface StartRequest {
   /** Use this PC's screen even for a DMA run through the paired agent. */
   local_desktop?: boolean;
 }
+export interface RunInterviewAnswer { id: string; value: string; }
+export interface RunInterviewRequest {
+  request: StartRequest; answers: RunInterviewAnswer[];
+  /** The questions were asked, so this call only applies the answers. */
+  asked: boolean;
+}
+/** `options` is empty for a question answered with text. */
+export interface InterviewQuestion { id: string; prompt: string; options: string[]; }
+export type RunInterviewResult =
+  | { action: "start"; request: StartRequest }
+  | { action: "ask"; questions: InterviewQuestion[] };
 
 export type MenuWidgetKind = "label" | "checkbox" | "slider" | "keybind" | "combo" | "button" | "separator" | "group" | "panel"
   | "tabs" | "int_slider" | "multi_select" | "color_picker" | "status";
@@ -366,6 +377,8 @@ export const api = {
   eventData: (id: string, seq: number) => invoke<any | null>("event_data", { id, seq }),
   /** A screenshot as a data URL, shrunk to at most `maxWidth` pixels wide. */
   screenshot: (id: string, name: string, maxWidth?: number) => invoke<string>("screenshot", { id, name, maxWidth }),
+  /** Checks a request before it starts: gives the request to start, or what to ask first. */
+  runInterview: (request: RunInterviewRequest) => invoke<RunInterviewResult>("run_interview", { request }),
   start: (request: StartRequest) => invoke<string>("start_run", { request }),
   // control: true turns the mouse and keyboard on, false turns them off, null keeps
   // what the run had. What is left out of `changes` stays as it was.

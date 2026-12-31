@@ -1,5 +1,5 @@
 // Development browser preview, enabled by main.ts only with ?mock=1.
-import type { ClaudeSetup, MenuTemplate, UpdateStatus } from "./api";
+import type { ClaudeSetup, InterviewQuestion, MenuTemplate, RunInterviewRequest, RunInterviewResult, StartRequest, UpdateStatus } from "./api";
 import { mockMenus } from "./mock-menus.ts";
 import { TITLE_MAX } from "./run-state.ts";
 
@@ -99,6 +99,34 @@ function claudeStep(): ClaudeSetup {
   return now;
 }
 
+const drivers = [
+  { id: "process", name: "Process", adapter: "process", source: "builtin" },
+  { id: "ironshield", name: "Ironshield", adapter: "ironshield", source: "builtin" },
+];
+
+// An interview without a model: it asks for the mode and the work folder once, then for what is
+// still missing, and gives the request with the answers in it.
+function interview({ request, answers, asked }: RunInterviewRequest): RunInterviewResult {
+  const next: StartRequest = { ...request };
+  const given = Object.fromEntries(answers.map((a) => [a.id, a.value.trim()]));
+  if (given.goal) next.goal = given.goal;
+  if (given.mode) next.mode = given.mode;
+  if (given.workdir) next.workdir = given.workdir;
+  if (given.runtime_driver) next.runtime_driver = given.runtime_driver;
+  if (next.mode !== "external") next.runtime_driver = next.overlay_provider = undefined;
+
+  const questions: InterviewQuestion[] = [];
+  if (!next.goal?.trim() && !next.goal_file) questions.push({ id: "goal", prompt: "What should the run get done?", options: [] });
+  else if (!asked) questions.push(
+    { id: "mode", prompt: "Which mode should the run use?", options: ["external", "internal", "dma"] },
+    { id: "workdir", prompt: "Which folder should it work in? Leave it empty for the Desktop.", options: [] },
+  );
+  else if (next.mode === "external" && !next.runtime_driver) questions.push({
+    id: "runtime_driver", prompt: "External mode needs a runtime driver. Which one should it use?", options: drivers.map((d) => d.id),
+  });
+  return questions.length ? { action: "ask", questions } : { action: "start", request: next };
+}
+
 Object.assign(window, {
   __TAURI_INTERNALS__: {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -118,6 +146,8 @@ Object.assign(window, {
           for (const run of [runSummary, spentSummary]) if (run.id === args.id) run.title = title;
           return title;
         }
+        case "run_interview": return interview(args.request);
+        case "start_run": return runSummary.id;
         case "watch_run": return new Promise(() => {});
         case "run_draft": return { draft: null, stamp: "demo" };
         case "model_suggestions": return ["openrouter:test"];
@@ -129,10 +159,7 @@ Object.assign(window, {
         case "list_monitors": return [{ index: 0, name: "DISPLAY1", friendly_name: "Primary", id: "0", bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1, primary: true }];
         case "list_windows": return { windows: [] };
         case "readiness": return { ready: true, summary: "Ready", checked_at_ms: Date.now(), items: [] };
-        case "runtime_drivers": return { drivers: [
-          { id: "process", name: "Process", adapter: "process", source: "builtin" },
-          { id: "ironshield", name: "Ironshield", adapter: "ironshield", source: "builtin" },
-        ], broken: [] };
+        case "runtime_drivers": return { drivers, broken: [] };
         case "claude_status": return claudeStep();
         case "claude_setup": claude.working = true; return { ...claude };
         case "update_status": return updateStep();

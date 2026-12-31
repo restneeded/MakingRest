@@ -351,6 +351,9 @@ details.more[open] summary::before, details.settings-fold[open] summary::before 
 .pill.missing { border-color: var(--err); color: var(--err); }
 .good { color: var(--ink); }
 .field > .seg { align-self: flex-start; }
+/* The interview's choices can be long names without a space, such as a model or a path. */
+.seg.answers { flex-wrap: wrap; max-width: 100%; }
+.seg.answers button { min-width: 0; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 
 /* ---------- model picker ---------- */
 /* model-picker.ts sets where the popup goes and how large it may be. */
@@ -623,18 +626,6 @@ button.seg.solo.on { border-color: var(--invert-bg); }
   font: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-2);
 }
 .link-btn:hover { text-decoration-color: var(--ink); }
-
-/* ---------- new run: cheat mode and menu template ---------- */
-.cheat-box {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: calc(16px * var(--space));
-  align-items: start; border: 1px solid var(--line); background: var(--panel); border-radius: 2px;
-  padding: calc(16px * var(--space)) calc(18px * var(--space));
-}
-.cheat-box .field { min-width: 0; }
-.cheat-box .inline { align-items: stretch; }
-.cheat-box .inline select { flex: 1; min-width: 0; }
-.cheat-box .inline .btn { flex: none; }
-.cheat-box .field > .hint { min-height: calc(18px * var(--text)); }
 
 .meta span.run-tools { min-width: 0; overflow-wrap: anywhere; }
 /* Runs table: the delete button stays narrow and never triggers the row click. */
@@ -959,7 +950,6 @@ button.seg.solo.on { border-color: var(--invert-bg); }
   .mb-side { position: static; max-height: none; }
   .mb-template-list { max-height: 150px; }
   .mb-palette { display: grid; grid-template-columns: 1fr 1fr; }
-  .cheat-box { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ---------- welcome tour ---------- */
@@ -1059,8 +1049,4 @@ button.seg.solo.on { border-color: var(--invert-bg); }
   .playbook-workspace { margin-left: 0; }
   .mem-modal-overlay { padding: 0; align-items: stretch; }
   .mem-modal-card { width: 100%; max-height: none; height: 100%; border-left: 0; border-right: 0; border-top: 0; border-bottom: 0; }
-}
-.cheat-box { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-@media (max-width: 1120px) {
-  .cheat-box { grid-template-columns: minmax(0, 1fr); }
 }

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Defaults } from "./api.ts";
-import { blankDraft, pairedScreen, parseDraft, startRequest, type Draft } from "./run-draft.ts";
+import { blankDraft, pairedScreen, startRequest, type Draft } from "./run-draft.ts";
 
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...blankDraft(), ...over });
 const defaults = (over: Partial<Defaults> = {}): Defaults => ({
@@ -80,13 +80,9 @@ test("an External run sends only its trusted overlay provider", () => {
   for (const provider of ["nvidia", "steelseries", "discord"]) {
     const request = startRequest(draft({ mode: "external", overlayProvider: provider }), defaults());
     assert.equal(request.overlay_provider, provider);
-    assert.equal(parseDraft(JSON.stringify({ overlayProvider: provider })).overlayProvider, provider);
   }
   for (const mode of ["internal", "dma"]) {
     assert.equal(startRequest(draft({ mode, overlayProvider: "nvidia" }), defaults()).overlay_provider, undefined);
-  }
-  for (const provider of ["", "NVIDIA", "other", null, 1]) {
-    assert.equal(parseDraft(JSON.stringify({ overlayProvider: provider })).overlayProvider, "nvidia");
   }
   assert.equal(startRequest(draft({ mode: "external" }), defaults()).overlay_provider, "nvidia");
 });
@@ -95,13 +91,9 @@ test("an External run sends only its runtime memory driver", () => {
   for (const driver of ["ironshield", "personal_runtime"]) {
     const request = startRequest(draft({ mode: "external", runtimeDriver: driver }), defaults());
     assert.equal(request.runtime_driver, driver);
-    assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, driver);
   }
   for (const mode of ["internal", "dma"]) {
     assert.equal(startRequest(draft({ mode, runtimeDriver: "ironshield" }), defaults()).runtime_driver, undefined);
-  }
-  for (const driver of ["", "process", "Kernel", "../other", null, 1]) {
-    assert.equal(parseDraft(JSON.stringify({ runtimeDriver: driver })).runtimeDriver, "");
   }
   assert.equal(startRequest(draft({ mode: "external" }), defaults()).runtime_driver, undefined);
 });
@@ -143,33 +135,6 @@ test("extra checks and approved apps are sent with the defaults they add to", ()
   assert.deepEqual([off.processes, off.windows, off.full_screen, off.no_allow_control], [[], [], false, true]);
 });
 
-test("a saved draft comes back as it was, but for its work folder and Multi-model", () => {
-  const saved = draft({
-    ...options, ...paths, goal: "Build it", workdir: "C:\\Work", gameDir: "D:\\Game", mode: "dma", menuTemplate: "", gameId: "none",
-    localDesktop: true, goalFile: "C:\\goal.json", useFile: true, moreOpen: true,
-  });
-  assert.deepEqual(parseDraft(JSON.stringify(saved)), { ...saved, workdir: "", multiModel: false });
-  assert.deepEqual(parseDraft('{"workdir":"C:\\\\Work"}'), blankDraft());
-});
-
-test("no saved draft, or a corrupted one, gives a blank draft", () => {
-  for (const raw of [null, "", "{}", "{not json", '{"goal":"cut', "null"]) assert.deepEqual(parseDraft(raw), blankDraft(), String(raw));
-});
-
-test("a saved mode is kept only when it is exactly one of the three", () => {
-  for (const mode of ["external", "internal", "dma"]) assert.equal(parseDraft(JSON.stringify({ mode })).mode, mode);
-  for (const mode of ["", "DMA", "Internal", "internal ", "dma2", "kernel", null, 1, ["dma"]]) {
-    // Only the mode falls back; the rest of the draft stays.
-    assert.deepEqual(parseDraft(JSON.stringify({ mode, goal: "Build it" })), draft({ goal: "Build it" }), JSON.stringify(mode));
-  }
-});
-
-test("fields an older draft lacks, or holds as another type, get their defaults", () => {
-  assert.deepEqual(parseDraft('{"goal":"Build it","mode":"internal"}'), draft({ goal: "Build it", mode: "internal" }));
-  const wrong = { menuTemplate: null, gameId: null, gameDir: 1, remoteTarget: null, remoteGameDir: {}, localDesktop: "true" };
-  assert.deepEqual(parseDraft(JSON.stringify(wrong)), blankDraft());
-});
-
 test("a run has one model unless Multi-model is on, whatever executor is saved", () => {
   const def = defaults({ executor: "saved:executor" });
   const sent = (over: Partial<Draft>, from: Defaults | null = def) => {
@@ -184,13 +149,4 @@ test("a run has one model unless Multi-model is on, whatever executor is saved",
   // Closed Options, or no executor to use, leaves one model.
   assert.deepEqual(sent({ multiModel: true, executor: "fake" }), [undefined, true]);
   assert.deepEqual(sent({ moreOpen: true, multiModel: true }, null), [undefined, true]);
-});
-
-test("a saved draft never turns Multi-model on again", () => {
-  for (const old of [{ oneModel: false }, { oneModel: true }, { multiModel: true }]) {
-    const parsed = parseDraft(JSON.stringify({ ...old, executor: "fake", moreOpen: true }));
-    assert.deepEqual(parsed, draft({ executor: "fake", moreOpen: true }), JSON.stringify(old));
-    const request = startRequest(parsed, defaults({ executor: "saved:executor" }));
-    assert.deepEqual([request.executor, request.no_executor], [undefined, true]);
-  }
 });

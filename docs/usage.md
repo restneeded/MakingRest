@@ -2,9 +2,9 @@
 
 ## The desktop app
 
-**1. New run:** describe the goal, pick a work folder, press Start.
+**1. New run:** describe the goal and press Start. MakingRest uses your saved defaults and asks only for any required choice that is still unclear, then starts automatically.
 
-<img src="assets/app-new-run.png" alt="New run: goal, cheat setup, folders, and Start" width="640">
+<img src="assets/app-new-run.png" alt="New run: conversational goal and Start" width="640">
 
 **2. Run:** follow the steps, see the checks on the right, and send messages below.
 
@@ -56,7 +56,7 @@ Models and keys: [providers.md](providers.md). Settings, environment variables, 
 
 ## A planner and an executor
 
-A run uses one model. Add `--executor <provider>:<model>` to let a cheaper model do the work while `--model` plans. In the app, turn on **Multi-model** under Options in New run. It applies to that run only. An executor saved in Settings or `config.toml` is only the suggested choice, and a resumed run keeps the models it was started with.
+A run uses one model. Add `--executor <provider>:<model>` to let a cheaper model do the work while `--model` plans. In the app, ask the New run interview to use Multi-model for that run. An executor saved in Settings or `config.toml` is only the suggested choice, and a resumed run keeps the models it was started with.
 
 ## Tools
 
@@ -85,7 +85,7 @@ A `--mode dma` run through the paired helper (the default `[dma] transport = "ag
 | `--remote-game-dir "<C:\path>"` | Lets `open_app` start programs in that folder on the game PC |
 | `--local-desktop` | Uses this PC's screen instead |
 
-Paths must be full paths with a drive letter, on the game PC. A resume keeps them. In the app, choose DMA under Cheat Bench on New run. When the run has a screen, **Game executable on paired PC** and **Game folder on paired PC (optional)** appear there, with a switch to use this PC's screen.
+Paths must be full paths with a drive letter, on the game PC. A resume keeps them. In the app, tell the New run interview to use DMA. It asks only for the paired-screen paths or local-screen choice needed to complete that request.
 
 ### Binary analysis
 

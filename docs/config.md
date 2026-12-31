@@ -141,7 +141,7 @@ The first one that is set wins.
 | Setting | Order |
 | --- | --- |
 | Model | `--model`, `[roles] planner` when there is an executor, `default_model` |
-| Executor | `--executor`, or Multi-model in the app. Otherwise one model does all the work, even with `[roles] executor` set |
+| Executor | `--executor`, or a Multi-model recommendation in the app's New run interview. Otherwise one model does all the work, even with `[roles] executor` set |
 | Effort | `[roles] planner_effort` or `executor_effort`, the model, the provider |
 | Base URL | `--base-url`, `<PROVIDER>_BASE_URL` (Azure: `AZURE_OPENAI_ENDPOINT`), `base_url`, built in |
 | Key variable | `--api-key-env`, `api_key_env`, built in |

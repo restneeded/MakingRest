@@ -11,6 +11,7 @@ mod memory_view;
 mod menu_ai;
 mod menu_check;
 mod readiness;
+mod run_interview;
 mod updater;
 
 fn main() {

@@ -10,6 +10,7 @@ use crate::memory_view;
 use crate::menu_ai::{self, MenuAiRequest, MenuAiResult};
 use crate::menu_check::{self, MenuCheck};
 use crate::readiness::{self as ready, ReadinessReport};
+use crate::run_interview::{self as interview, RunInterviewRequest, RunInterviewResult};
 use crate::updater::{self, UpdateStatus, Updater};
 use makingrest_core::paths;
 use makingrest_core::{draft, inbox};
@@ -880,6 +881,17 @@ async fn menu_ai_chat(
         .map_err(|e| e.to_string())?
 }
 
+/// Checks a run before it starts: what is missing comes back as questions, and otherwise the
+/// request to start. It starts nothing; that is `start_run`.
+#[tauri::command]
+async fn run_interview(
+    state: State<'_, AppState>,
+    request: RunInterviewRequest,
+) -> Result<RunInterviewResult, String> {
+    let dir = state.state_dir.clone();
+    blocking(move || interview::run(&dir, &request)).await
+}
+
 #[tauri::command]
 async fn settings(state: State<'_, AppState>) -> Result<backend::Settings, String> {
     let dir = state.state_dir.clone();
@@ -1478,6 +1490,7 @@ pub fn run_app() {
             runtime_driver_save,
             runtime_driver_delete,
             menu_ai_chat,
+            run_interview,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {

@@ -194,7 +194,7 @@ pub fn run_cli(cli: &Path, args: &[String], state_dir: &Path) -> Result<String, 
 // ----- starting runs -----
 
 /// What the New run screen sends.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StartRequest {
     pub goal: Option<String>,
@@ -246,13 +246,13 @@ pub struct StartRequest {
     pub local_desktop: bool,
 }
 
-fn filled(value: &Option<String>) -> Option<&str> {
+pub(crate) fn filled(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
 /// A full Windows path with a drive, such as `C:\Games` or `C:/Games`, as the paired PC
 /// needs it: a relative path would name a folder on this machine.
-fn is_drive_path(value: &str) -> bool {
+pub(crate) fn is_drive_path(value: &str) -> bool {
     let b = value.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }

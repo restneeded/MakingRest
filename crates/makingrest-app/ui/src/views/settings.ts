@@ -244,7 +244,7 @@ async function defaultsTab(s: Settings, tab: "model" | "behavior"): Promise<{ el
       row("Default model", "The model a run uses unless you pick another one for that run. Models that still need a key say so.", model),
       row("Effort", "How hard the model above thinks on each step. In a Multi-model run, this is the planner's effort. Higher effort is slower and costs more. Models without an effort setting ignore it, and OpenAI style providers stop at high.", effort),
       h("details.settings-fold", h("summary", "Multi-model"),
-        h("div.hint", "Runs use one model. These apply only to a run started with Multi-model on, under Options in New run."),
+        h("div.hint", "Runs use one model. These apply only when the New run interview enables Multi-model for that run."),
         row("Executor", "A cheaper model to hand the hands-on work to. The model above plans: it looks around, writes a plan, and delegates each piece to this one, then checks the result.", executor),
         row("Executor effort", "How hard the executor thinks on each step.", executorEffort))),
     h("section",
