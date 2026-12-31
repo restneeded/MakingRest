@@ -32,6 +32,9 @@ const CARRY_REFUTED_CHARS: usize = 280;
 /// Most saved results listed after a reset.
 const CARRY_HANDLES: usize = 12;
 
+/// How the line of a game brief starts that says whether a visual goal has its data.
+pub(crate) const VISUAL_DATA: &str = "Visual data: ";
+
 /// The percent of the carry block kept for each part, so a full part never pushes out
 /// another. What a part leaves unused goes to the others, the earlier ones first.
 const REQUIREMENTS_SHARE: usize = 20;
@@ -233,12 +236,15 @@ pub(crate) fn refuted_line(
 
 /// The game brief's heading and its lines that hold for the current builds. Lines about
 /// stale facts, and the brief's own headings and count of what it left out, are dropped.
+/// The line about the visual data goes first, so a reset short of room keeps it.
 fn brief_lines(brief: &str) -> (String, Vec<CarryLine>) {
     let mut heading = String::new();
     let mut lines = Vec::new();
     for line in brief.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if heading.is_empty() {
             heading = line.to_string();
+        } else if line.starts_with(VISUAL_DATA) {
+            lines.insert(0, CarryLine::new(line));
         } else if line.starts_with("- ")
             && !line.contains(" [stale]")
             && !line.contains(" [old version]")

@@ -140,7 +140,15 @@ pub(super) fn open(h: &Harness) -> BinaryDb {
     BinaryDb::open(&h.path("binary.db")).unwrap()
 }
 
-fn record(h: &Harness, binary: &str, run: &str, status: &str, kind: &str, key: &str, value: Value) {
+pub(super) fn record(
+    h: &Harness,
+    binary: &str,
+    run: &str,
+    status: &str,
+    kind: &str,
+    key: &str,
+    value: Value,
+) {
     let write: FactWrite = serde_json::from_value(json!({
         "binary_id": binary, "kind": kind, "key": key, "value": value, "status": status,
         "source": {"tool": "secret-tool", "version": "1", "at": 1, "run_id": run},

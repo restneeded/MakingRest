@@ -205,11 +205,7 @@ impl<'a> Supervisor<'a> {
         if !wb.enabled {
             return Ok(());
         }
-        let visual_goal = self
-            .contract
-            .criteria
-            .iter()
-            .any(|c| matches!(c.verifier, Verifier::Visual { .. }));
+        let visual_goal = self.visual_goal();
         let mut inputs = profile_inputs(
             self.memory,
             wb.mode,
@@ -390,18 +386,75 @@ impl<'a> Supervisor<'a> {
         )
     }
 
-    /// The game brief as the store has it now.
+    /// Whether a check of the goal looks at what is drawn.
+    fn visual_goal(&self) -> bool {
+        self.contract
+            .criteria
+            .iter()
+            .any(|c| matches!(c.verifier, Verifier::Visual { .. }))
+    }
+
+    /// For a visual goal, the line that says whether the active target has all the data an
+    /// overlay reads, or which roles it lacks. None when that cannot be told.
+    fn visual_line(&self) -> Option<String> {
+        use makingrest_bindb::{BinaryDb, Feature};
+        if !self.visual_goal() {
+            return None;
+        }
+        let hash = self.state.target_hash.as_deref()?;
+        let db = BinaryDb::open_read_only(&self.binary_db_path()?).ok()??;
+        let status = db.visual_status(hash, Feature::Overlay).ok()?;
+        // A recipe with roles of a later feature is judged for that one as a whole, so only
+        // what the overlay itself lacks counts here.
+        let overlay = status
+            .features
+            .iter()
+            .find(|f| f.feature == Feature::Overlay)?;
+        let (missing, invalid): (Vec<&str>, Vec<&str>) = overlay
+            .lacks
+            .iter()
+            .copied()
+            .partition(|role| status.missing.contains(role));
+        let mut line = format!(
+            "{}{} for {}",
+            memory_glue::VISUAL_DATA,
+            overlay.status,
+            overlay.feature
+        );
+        for (what, roles) in [("missing", missing), ("invalid", invalid)] {
+            if !roles.is_empty() {
+                line.push_str(&format!("; {what} {}", roles.join(", ")));
+            }
+        }
+        Some(line)
+    }
+
+    /// The game brief as the store has it now, with the visual line last. That line is kept
+    /// within `budget` before the facts are, unless it would take more than half of it.
     fn render_game_brief(&self, game_id: &str, budget: usize) -> Result<GameBrief, MemoryError> {
         #[cfg(test)]
         tests::BRIEF_RENDERS.with(|n| n.set(n.get() + 1));
+        let visual = self
+            .visual_line()
+            .map(|line| format!("\n{line}"))
+            .filter(|line| makingrest_memory::estimate_tokens(line) <= budget / 2);
+        let reserved = visual
+            .as_deref()
+            .map_or(0, makingrest_memory::estimate_tokens);
         let memory = TargetMemory::new(&*self.memory, self.binary_db_path().as_deref());
-        memory.game_brief(
+        let mut brief = memory.game_brief(
             game_id,
             self.state.target_hash.as_deref(),
             Some(self.memory_focus()),
             self.workbench_mode().as_deref(),
-            budget,
-        )
+            budget - reserved,
+        )?;
+        if let Some(line) = visual.filter(|_| !brief.text.is_empty()) {
+            brief.text.push_str(&line);
+            brief.tokens = makingrest_memory::estimate_tokens(&brief.text);
+            brief.limit = budget;
+        }
+        Ok(brief)
     }
 
     /// The game brief for a reset, a resume, or a new target, from the store and never from

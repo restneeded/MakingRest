@@ -2,7 +2,7 @@
 //! the routes of the real server on a loopback port.
 
 use super::restmemory::{remote, restmemory_config, sync};
-use super::restmemory_share::{Server, camera, configure, finish, open};
+use super::restmemory_share::{Server, camera, configure, finish, open, record};
 use super::*;
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::{BinaryInfo, Mode, WorkbenchSession, WorkbenchSettings};
@@ -347,6 +347,190 @@ fn a_resumed_run_does_not_look_up_the_target_it_was_briefed_on() {
     assert_eq!(lookups(h.log.events()).len(), 1);
     let shown = user_texts(&model, 0).join("\n");
     assert!(shown.contains("view_matrix"), "{shown}");
+}
+
+fn confirm(h: &Harness, hash: &str, kind: &str, key: &str, value: Value) {
+    record(h, hash, "run-1", "confirmed", kind, key, value);
+}
+
+fn bind(h: &Harness, hash: &str, role: &str, mut value: Value) {
+    value["role"] = json!(role);
+    confirm(h, hash, "binding", &format!("visual::{role}"), value);
+}
+
+/// A server that has published every visual role an artifact can say, also the visibility,
+/// which only a later feature than the overlay needs.
+fn published_all() -> Server {
+    let server = Server::new();
+    let mut h = Harness::new();
+    configure(&h, &server.endpoint, "");
+    let (game, hash) = game_with_a_fact(&mut h);
+    camera(&h, &hash, "run-1", "confirmed", 0x1000);
+    for (role, key, rva) in [
+        ("entity_list", "list", 0x2000),
+        ("local_player", "player", 0x3000),
+    ] {
+        let at = json!({"address": {"kind": "module_rva", "module": "demo.exe", "rva": rva}});
+        confirm(&h, &hash, "binding", key, at);
+        let value = json!({"ty": "ptr", "source": {"kind": "binding", "key": key}});
+        bind(&h, &hash, role, value);
+    }
+    bind(&h, &hash, "list_stride", json!({"stride": 16}));
+    local_roles(&h, &hash);
+    bind(&h, &hash, "bone_links", json!({"links": [[0, 1], [1, 2]]}));
+    let visible = json!({"offset": 0x80, "ty": "bool"});
+    confirm(&h, &hash, "field", "Entity::visible", visible);
+    let source = json!({"kind": "field", "key": "Entity::visible"});
+    bind(
+        &h,
+        &hash,
+        "visibility",
+        json!({"ty": "bool", "source": source}),
+    );
+    let shared = finish(&mut h, Some(&game));
+    assert_eq!(shared[0]["submitted"], 5, "{shared:?}");
+    server.seen();
+    server.reads();
+    server
+}
+
+/// The overlay roles that no artifact can say.
+fn local_roles(h: &Harness, hash: &str) {
+    for (role, key, offset, field, ty) in [
+        ("world_position", "Entity::position", 0x30, "f32", "f32[3]"),
+        ("skeleton_root", "Entity::bones", 0x70, "ptr", "ptr"),
+    ] {
+        confirm(
+            h,
+            hash,
+            "field",
+            key,
+            json!({"offset": offset, "ty": field}),
+        );
+        let value = json!({"ty": ty, "source": {"kind": "field", "key": key}});
+        bind(h, hash, role, value);
+    }
+    for role in ["head_position", "health", "armor", "team", "name"] {
+        bind(h, hash, role, json!({"absent": true}));
+    }
+}
+
+/// The visual lines in the first request of a run on `s` for `contract`.
+fn visual_lines(h: &mut Harness, s: SupervisorSettings, contract: GoalContract) -> Vec<String> {
+    h.log = InMemoryEventLog::new();
+    h.tasks = TaskStore::in_memory().unwrap();
+    let mut model = script(json!([]));
+    h.start(&mut model, contract, s);
+    let texts = user_texts(&model, 0);
+    let first = texts.join("\n");
+    assert_eq!(first.matches("Game memory:").count(), 1, "{first}");
+    // It is a line of the brief, not a note of its own.
+    for note in texts.iter().flat_map(|text| text.split("\n\n")) {
+        assert!(!note.contains("Visual data:") || note.contains("Game memory:"));
+    }
+    let lines = first.lines().filter(|l| l.contains("Visual data:"));
+    lines.map(str::to_string).collect()
+}
+
+fn visual_contract() -> GoalContract {
+    let mut contract = GoalContract::new("say hello", 5, 60);
+    contract.add_visual("the overlay is drawn");
+    contract
+}
+
+#[test]
+fn a_visual_goal_is_told_that_the_shared_artifacts_complete_the_overlay() {
+    let server = published_all();
+    let mut h = Harness::new();
+    configure(&h, &server.endpoint, "");
+    let (game, hash) = game_with_a_fact(&mut h);
+    local_roles(&h, &hash);
+    let s = on_game(&h, &game);
+    assert_eq!(
+        visual_lines(&mut h, s.clone(), visual_contract()),
+        ["Visual data: READY for overlay"]
+    );
+    let plain = GoalContract::new("say hello", 5, 60);
+    assert_eq!(visual_lines(&mut h, s, plain), NOTHING);
+}
+
+#[test]
+fn a_visual_goal_is_told_which_roles_the_overlay_lacks() {
+    let server = published();
+    let mut h = Harness::new();
+    let (game, hash) = game_with_a_fact(&mut h);
+    let s = on_game(&h, &game);
+    // Without a store there is nothing to say, and looking does not make one.
+    assert_eq!(visual_lines(&mut h, s.clone(), visual_contract()), NOTHING);
+    assert!(!h.path("binary.db").exists());
+
+    // Only the camera is shared, and a stride is of no use without its list.
+    configure(&h, &server.endpoint, "");
+    local_roles(&h, &hash);
+    bind(&h, &hash, "list_stride", json!({"stride": 16}));
+    assert_eq!(
+        visual_lines(&mut h, s, visual_contract()),
+        [
+            "Visual data: INCOMPLETE for overlay; missing entity_list, local_player, bone_links; invalid list_stride"
+        ]
+    );
+}
+
+#[test]
+fn a_visual_goal_on_another_binary_lacks_every_role() {
+    let server = published_all();
+    let mut h = Harness::new();
+    configure(&h, &server.endpoint, "");
+    let game = link(&mut h, "demo", &"cd".repeat(32));
+    let s = on_game(&h, &game);
+    assert_eq!(
+        visual_lines(&mut h, s, visual_contract()),
+        [
+            "Visual data: INCOMPLETE for overlay; missing view_matrix, entity_list, list_stride, local_player, world_position, head_position, health, armor, team, name, skeleton_root, bone_links"
+        ]
+    );
+}
+
+#[test]
+fn a_compaction_keeps_the_visual_line_without_another_lookup() {
+    let server = published_all();
+    let mut h = Harness::new();
+    configure(&h, &server.endpoint, "");
+    let (_, hash) = game_with_a_fact(&mut h);
+    local_roles(&h, &hash);
+    // More facts than a reset has room for.
+    for i in 0..200 {
+        note_offset(&mut h, &hash, &format!("Player.field_{i}"), "+0x10 f32");
+    }
+    let wb = h.path("wb");
+    std::fs::create_dir_all(&wb).unwrap();
+    open_binary(&wb, "demo", &hash);
+    let mut setup = Setup::new(h.dir.path());
+    setup.settings.binary_db = Some(h.path("binary.db"));
+    setup.settings.run_dir = Some(h.path("runs").join("run-1"));
+    setup.settings.workbench = Some(WorkbenchSettings {
+        workbench_dir: Some(wb),
+        ..Default::default()
+    });
+    const READY: &str = "Visual data: READY for overlay";
+    setup.with(&mut h, |sup| {
+        sup.contract.add_visual("the overlay is drawn");
+        sup.follow_target().unwrap();
+        let notes = sup.pending_notes.join("\n");
+        assert_eq!(notes.matches(READY).count(), 1, "{notes}");
+        // The snapshot and its five artifacts.
+        assert_eq!(server.reads().len(), 6);
+
+        assert_eq!(sup.maybe_compact(CompactMode::Requested).unwrap(), None);
+        sup.follow_target().unwrap();
+        let mut texts: Vec<String> = sup.messages.iter().map(|m| m.text()).collect();
+        texts.append(&mut sup.pending_notes.clone());
+        let text = texts.join("\n");
+        assert_eq!(text.matches(READY).count(), 1, "{text}");
+        assert!(sup.state.game_brief.as_ref().unwrap().ends_with(READY));
+        assert_eq!(server.reads(), NOTHING);
+    });
+    assert_eq!(lookups(h.log.events()).len(), 1);
 }
 
 #[test]
