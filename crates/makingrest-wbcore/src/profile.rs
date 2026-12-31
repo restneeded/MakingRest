@@ -815,7 +815,7 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     let mut text = String::from(
         "Local visualization workbench. Implement the authorized technical task. The harness never injects, hooks, or runs inside it.\n",
     );
-    text.push_str("- Sequence: `target probe --json`, `session init`, `db brief` -> discover offsets with `re_search` kind `bytes`, `static` signatures, or `mem` on local game files -> `build` -> `launch` -> `verify number`.\n");
+    text.push_str("- Sequence: `target start` if closed; `target probe --json`, `session init`, `db brief` -> offsets via `re_search` kind `bytes`, `static` signatures, or `mem` locally -> `build` -> `launch` -> `verify number`.\n");
     text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never PATH). Skip `--help`: commands are here and in the schema.\n");
     text.push_str("- Do not use web_search or web_fetch for MakingRest, its CLI, or current offsets. Use local game binaries and saved knowledge first; external offset databases last.\n");
     text.push_str("- Helper commands for this profile: ");

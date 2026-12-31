@@ -108,6 +108,7 @@ For games, see [cheat memory](cheat-memory.md).
 | --- | --- |
 | `--mode` | `external`, `internal`, or `dma` (pair the game PC in Settings, System) |
 | `--game` | A saved game; detected if left out |
+| `makingrest-wb target start` | Start the selected game through Steam or its protected launcher, preserving sign-in context |
 | `--menu-template` | A menu from the Menus page, or a [file you wrote](menu-template.md) |
 | `--runtime-driver` | Required for External: `ironshield` or a driver uploaded in Settings, Drivers |
 | `--overlay-provider` | For External: `nvidia`, `steelseries`, or `discord` |
