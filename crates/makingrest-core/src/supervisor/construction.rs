@@ -271,6 +271,7 @@ impl<'a> Supervisor<'a> {
             prior_elapsed: Duration::ZERO,
             pending_notes: Vec::new(),
             carried_to: Default::default(),
+            looked_up: Default::default(),
             consult: None,
             reported_tokens: 0,
             reads: HashMap::new(),

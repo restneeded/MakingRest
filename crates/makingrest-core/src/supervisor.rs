@@ -729,6 +729,8 @@ struct Supervisor<'a> {
     step_learned: bool,
     /// The targets this session has tried to carry signatures to.
     carried_to: std::collections::HashSet<String>,
+    /// The targets this session has looked up in RestMemory.
+    looked_up: std::collections::HashSet<String>,
     /// What the model wrote along with the calls being handled.
     reply_text: String,
     /// Set when the last check verdict was reused instead of run. See checkmemo.

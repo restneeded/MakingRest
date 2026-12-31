@@ -31,6 +31,7 @@ pub(super) struct Server {
     worker: Option<JoinHandle<()>>,
     pub(super) endpoint: String,
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Server {
@@ -46,7 +47,8 @@ impl Server {
         let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let endpoint = format!("http://{}", http.server_addr().to_ip().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (server, log) = (Arc::clone(&http), Arc::clone(&seen));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let (server, log, read) = (Arc::clone(&http), Arc::clone(&seen), Arc::clone(&reads));
         let worker = std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
@@ -69,9 +71,12 @@ impl Server {
                     },
                     now(),
                 );
-                log.lock()
-                    .unwrap()
-                    .push((format!("{method} {target}"), body));
+                if method == "GET" {
+                    read.lock().unwrap().push(target);
+                } else {
+                    let line = format!("{method} {target}");
+                    log.lock().unwrap().push((line, body));
+                }
                 let response = tiny_http::Response::from_string(answer.body);
                 let _ = request.respond(response.with_status_code(answer.status));
             }
@@ -82,6 +87,7 @@ impl Server {
             worker: Some(worker),
             endpoint,
             seen,
+            reads,
         }
     }
 
@@ -99,7 +105,12 @@ impl Server {
         (answer.status, serde_json::from_str(&answer.body).unwrap())
     }
 
-    /// The requests since the last call.
+    /// The paths read since the last call. A run reads the snapshot before its first brief.
+    pub(super) fn reads(&self) -> Vec<String> {
+        std::mem::take(&mut self.reads.lock().unwrap())
+    }
+
+    /// The requests since the last call that sent something.
     pub(super) fn seen(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.seen.lock().unwrap())
     }
@@ -140,7 +151,7 @@ fn record(h: &Harness, binary: &str, run: &str, status: &str, kind: &str, key: &
 }
 
 /// The camera role at `rva` in the module, as facts `run` wrote.
-fn camera(h: &Harness, binary: &str, run: &str, status: &str, rva: u64) {
+pub(super) fn camera(h: &Harness, binary: &str, run: &str, status: &str, rva: u64) {
     let address = json!({"address": {"kind": "module_rva", "module": "Demo.exe", "rva": rva}});
     let role = json!({"role": "view_matrix", "ty": "f32[16]",
         "source": {"kind": "binding", "key": "matrix"}});
@@ -159,7 +170,7 @@ fn camera(h: &Harness, binary: &str, run: &str, status: &str, rva: u64) {
 /// Ends a run on `game`, checks that it ended as it would have without sharing, and returns
 /// what it logged about the sharing.
 #[track_caller]
-fn finish(h: &mut Harness, game: Option<&str>) -> Vec<Value> {
+pub(super) fn finish(h: &mut Harness, game: Option<&str>) -> Vec<Value> {
     h.log = InMemoryEventLog::new();
     h.tasks = TaskStore::in_memory().unwrap();
     let mut s = settings();
@@ -230,7 +241,9 @@ fn a_run_shares_what_it_confirmed_and_says_only_how_much() {
         assert!(!log.contains(private));
     }
 
-    // The installation is used again. The server has the slot, and one conflict is the end.
+    // The installation is used again. The server has the slot, and one conflict is the end. The
+    // cache is of a later snapshot than the server's, so the sync at the start leaves it empty.
+    open(&h).replace_shared_snapshot(99, &[]).unwrap();
     let events = finish(&mut h, Some(&game));
     assert_eq!(events[0]["conflicts"], 1, "{events:?}");
     assert_eq!(events[0]["outcome"], "done");

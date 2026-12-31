@@ -328,6 +328,7 @@ impl<'a> Supervisor<'a> {
     /// its offsets are for another game, or put another module first.
     pub(super) fn follow_target(&mut self) -> Result<(), SupervisorError> {
         self.update_active_target()?;
+        self.reuse_artifacts()?;
         let key = self
             .state
             .game_id

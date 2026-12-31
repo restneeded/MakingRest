@@ -7,6 +7,7 @@ use std::path::PathBuf;
 mod child_facts;
 mod diagnostics_events;
 mod restmemory_diagnostics;
+mod restmemory_reuse;
 mod restmemory_share;
 mod signature_carry;
 

@@ -207,6 +207,7 @@ pub fn start_run(
                 .start
                 .saturating_sub(sup.card.tokens),
         );
+        sup.reuse_artifacts()?;
         let game_tokens = sup
             .maybe_inject_game_brief(game_room)?
             .map_or(0, |brief| brief.tokens);
@@ -353,6 +354,7 @@ pub fn resume_run(
         )?;
     }
     // After the resume is logged, so the time the run was stopped does not count as its own.
+    sup.reuse_artifacts()?;
     sup.refresh_game_memory()?;
     for call in &replayed.interrupted {
         sup.answer(

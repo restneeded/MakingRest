@@ -1,18 +1,24 @@
-//! Shares what a run confirmed about its game's binaries with the central RestMemory.
+//! Reads what the central RestMemory has of a run's target, and shares what the run confirmed
+//! about its game's binaries.
 //!
-//! It runs once, when the run ends, and never changes how the run ended. Only typed artifacts
-//! leave this machine, and the event log gets only counts and a fixed word for the outcome.
+//! The reading comes before the first game brief for a target, which then has what was found.
+//! The sharing runs once, when the run ends, and never changes how the run ended. Only typed
+//! artifacts leave this machine, and the event log gets only counts and a fixed word for the
+//! outcome.
 
 use super::*;
 use makingrest_bindb::restmemory::{
-    ArtifactContext, ArtifactEnvelope, ArtifactRole, Readiness, signature_artifact, visual_artifact,
+    ArtifactContext, ArtifactEnvelope, ArtifactRole, Readiness, local_artifacts,
+    signature_artifact, visual_artifact,
 };
 use makingrest_bindb::{BinaryDb, BinaryRow, FactRecord};
-use makingrest_memory::{GameTarget, RemoteError, RemoteRestMemory, Timeouts};
+use makingrest_memory::{GameTarget, RemoteError, RemoteRestMemory, SyncOutcome, Timeouts};
 use makingrest_models::config::{CONFIG_ENV, CONFIG_FILE_NAME, RestMemorySection};
 use makingrest_restmemory::{ContentHash, PublicKey};
 use makingrest_wbcore::{FactStatus, TypedFailure};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::sync::mpsc;
 
 const TIMEOUTS: Timeouts = Timeouts {
     connect: Duration::from_secs(2),
@@ -21,6 +27,8 @@ const TIMEOUTS: Timeouts = Timeouts {
 /// No request starts later than this after the first one, so a slow server cannot hold the
 /// end of a run for long.
 const SEND_FOR: Duration = Duration::from_secs(20);
+/// The longest a game brief waits for a sync, which makes a request for every new artifact.
+const SYNC_FOR: Duration = Duration::from_secs(10);
 
 /// The part of the config file that is read here. The CLI and the app check all of it.
 #[derive(Default, Deserialize)]
@@ -283,7 +291,127 @@ fn send(
     (sent, "done")
 }
 
+/// Brings the cache at `path` up to the latest snapshot, and says how that went.
+///
+/// After `wait` the caller goes on with the cache as it is. The sync is left to end by itself:
+/// it replaces the cache as a whole or not at all, so a later brief can have the result.
+pub(super) fn sync(remote: RemoteRestMemory, path: PathBuf, wait: Duration) -> &'static str {
+    let (done, result) = mpsc::channel();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let synced = BinaryDb::open(&path)
+            .ok()
+            .and_then(|mut db| remote.sync(&mut db).ok());
+        let _ = done.send(synced);
+    });
+    if worker.is_err() {
+        return "failed";
+    }
+    match result.recv_timeout(wait) {
+        Ok(Some(SyncOutcome::Updated { .. })) => "updated",
+        Ok(Some(SyncOutcome::Unchanged)) => "unchanged",
+        Ok(Some(SyncOutcome::Older { .. })) => "older",
+        Err(mpsc::RecvTimeoutError::Timeout) => "timed_out",
+        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => "failed",
+    }
+}
+
+/// How many artifacts there are of each role, and how many misses. A role without any is left
+/// out.
+type Counts = BTreeMap<&'static str, usize>;
+
+/// Counts what the DB at `path` has for exactly the binary of `target`, or `None` when it
+/// cannot be asked.
+fn look_up(path: &Path, target: &GameTarget) -> Option<(Counts, Counts)> {
+    // Without a DB there are no facts. Opening it would make the file.
+    let db = match path.is_file() {
+        true => BinaryDb::open(path),
+        false => BinaryDb::open_in_memory(),
+    }
+    .ok()?;
+    let id = &target.target_hash;
+    let stored = db.binaries().ok()?;
+    let stored = stored.iter().find(|b| b.binary_id == *id);
+    let (mut hits, mut misses) = (Counts::new(), Counts::new());
+    let Some(binary) = binary_row(target, stored) else {
+        // The DB knows the binary as another one, for which `local_artifacts` has only misses.
+        misses.extend(ArtifactRole::ALL.iter().map(|role| (role.as_str(), 1)));
+        return Some((hits, misses));
+    };
+    let facts = makingrest_bindb::facts::facts_for(db.conn(), id).ok()?;
+    let context = ArtifactContext {
+        game_slug: &target.game_id,
+        binary: &binary,
+        evidence_digest: &evidence_digest(id, &facts),
+        revision: 1,
+        readiness: Readiness::ImplementedButLiveUnverified,
+    };
+    let found = local_artifacts(&db, &context, None).ok()?;
+    for artifact in &found.artifacts {
+        *hits.entry(artifact.artifact_role.as_str()).or_default() += 1;
+    }
+    for miss in &found.misses {
+        *misses.entry(miss.role.as_str()).or_default() += 1;
+    }
+    Some((hits, misses))
+}
+
 impl Supervisor<'_> {
+    /// Syncs the shared artifacts and looks up those of the active target, before the first
+    /// game brief for it. Tried once a session for each target. Only a failure of the event
+    /// log is an error: the brief is then made from what is known here.
+    pub(super) fn reuse_artifacts(&mut self) -> Result<(), SupervisorError> {
+        if let Some(mut data) = self.reused_artifacts() {
+            data["step"] = json!(self.steps);
+            data["action"] = json!("restmemory_reused");
+            self.event(EventKind::Memory, data)?;
+        }
+        Ok(())
+    }
+
+    /// What there is to say of the lookup, or `None` when there was none.
+    fn reused_artifacts(&mut self) -> Option<Value> {
+        // An executor leaves it to its planner.
+        if self.settings.executor_of.is_some() || self.settings.game_id.as_deref() == Some("none") {
+            return None;
+        }
+        let game_id = self.state.game_id.as_deref()?;
+        let hash = self.state.target_hash.clone()?;
+        // It had its brief, maybe before a resume.
+        let briefed = self.state.game_brief_key.as_deref();
+        if briefed == Some(self.game_brief_key(game_id).as_str()) || self.looked_up.contains(&hash)
+        {
+            return None;
+        }
+        let state_dir = crate::quirks::state_dir_of(self.settings.run_dir.as_deref()?)?;
+        let path = self.binary_db_path()?;
+        // Only a binary that is linked to the game.
+        let targets = self.memory.game_targets(game_id).ok()?;
+        let target = targets.iter().find(|t| t.target_hash == hash)?;
+        let started = Instant::now();
+        let config = restmemory_config(state_dir, std::env::var_os(CONFIG_ENV));
+        let outcome = match config.and_then(|config| config.map(remote).transpose()) {
+            // Turned off, or never set up.
+            Ok(None) => return None,
+            Ok(Some(None)) => "not_configured",
+            Ok(Some(Some(remote))) => sync(remote, path.clone(), SYNC_FOR),
+            Err(outcome) => outcome,
+        };
+        let found = look_up(&path, target);
+        self.looked_up.insert(hash);
+        let mut data = json!({
+            "outcome": outcome,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        match found {
+            Some((hits, misses)) => {
+                data["hits"] = json!(hits);
+                data["misses"] = json!(misses);
+            }
+            None => data["lookup"] = json!("local_failed"),
+        }
+        Some(data)
+    }
+
     /// Shares what this run confirmed, if sharing is set up. Only a failure of the event log
     /// is an error.
     pub(super) fn share_artifacts(&mut self) -> Result<(), SupervisorError> {
