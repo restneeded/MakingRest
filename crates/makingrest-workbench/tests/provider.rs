@@ -8,6 +8,7 @@ mod envelope_check;
 use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::provider::BRIDGE_ENV;
+use makingrest_wbcore::runtime_driver::RUNTIME_DRIVER_ENV;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{
     BinaryId, Confidence, FactStatus, Mode, ProviderId, Source, WorkbenchSession,
@@ -32,6 +33,7 @@ fn fake_bridge() -> PathBuf {
 struct Env {
     dir: tempfile::TempDir,
     bridge: Option<String>,
+    runtime_driver: Option<String>,
 }
 
 impl Env {
@@ -39,6 +41,7 @@ impl Env {
         Self {
             dir: tempfile::tempdir().unwrap(),
             bridge: None,
+            runtime_driver: None,
         }
     }
 
@@ -95,9 +98,13 @@ impl Env {
             .env("MAKINGREST_DB", self.dir.path().join("binary.db"))
             .env_remove("MAKINGREST_DMA_ROOT")
             .env_remove("MAKINGREST_RUN_ID")
-            .env_remove(BRIDGE_ENV);
+            .env_remove(BRIDGE_ENV)
+            .env_remove(RUNTIME_DRIVER_ENV);
         if let Some(bridge) = &self.bridge {
             command.env(BRIDGE_ENV, bridge);
+        }
+        if let Some(driver) = &self.runtime_driver {
+            command.env(RUNTIME_DRIVER_ENV, driver);
         }
         command
     }
@@ -175,6 +182,24 @@ fn without_a_selection_the_process_is_used_even_with_a_bridge_configured() {
     assert!(!text.contains("providers"), "{text}");
     env.reads_marker();
     assert_eq!(env.requests(), "");
+}
+
+#[test]
+fn ironshield_session_init_selects_the_stream_acquisition_bridge() {
+    let mut env = Env::with_bridge("ok");
+    env.runtime_driver = Some("ironshield".into());
+    env.init_session();
+    let session = WorkbenchSession::load(&env.session_path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.selected_provider(),
+        Some(ProviderId::ConfiguredBridge)
+    );
+    let (exit, value) = env.read("0x1000", "auto");
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["value"], 0x0302_0100, "{value}");
+    assert!(env.requests().contains("read"));
 }
 
 #[test]

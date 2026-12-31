@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The catalog schema this build reads.
 pub const RUNTIME_DRIVER_SCHEMA: u32 = 1;
 
+/// The variable that carries the run's selected runtime driver to the workbench helper.
+pub const RUNTIME_DRIVER_ENV: &str = "MAKINGREST_RUNTIME_DRIVER";
+
 const BUILTIN: &str = include_str!("../../../payload/data/runtime-drivers.json");
 
 /// One runtime driver.

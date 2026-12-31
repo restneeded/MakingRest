@@ -39,12 +39,12 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
             _ => provider.as_str(),
         };
         text.push_str(&format!(
-            "- External overlay provider for this run: {name}. The standard streamed ESP scaffold renders boxes, heads, and skeletons through {name}'s trusted overlay process. Use `overlay = true` with an empty source list and build/launch normally; do not write a main.cpp, renderer, or acquisition code, and do not use MakingRest's standalone overlay.\n"
+            "- External overlay provider for this run: {name}. The standard streamed ESP scaffold renders boxes, heads, and skeletons through {name}'s trusted overlay process. Use `overlay = true` with an empty source list and build/launch normally; do not write a main.cpp, renderer, or acquisition code, and do not use MakingRest's standalone overlay. Once the adapter is READY, go straight to build/launch without inspecting or revalidating the scaffold implementation.\n"
         ));
     }
     if settings.runtime_driver.as_deref() == Some("ironshield") {
         text.push_str(
-            "- External runtime memory driver: Ironshield. Set `driver = \"ironshield\"` in cheat.toml, include `runtime_memory.hpp`, and use `makingrest_runtime::Memory` for every target read, write, query, and module-base lookup. Do not use OpenProcess or process-memory APIs as a fallback.\n",
+            "- External runtime memory driver: Ironshield. For custom cheat sources, set `driver = \"ironshield\"` in cheat.toml, include `runtime_memory.hpp`, and use `makingrest_runtime::Memory` for every target read, write, query, and module-base lookup. Do not use OpenProcess or process-memory APIs as a fallback. For the standard streamed ESP, session init automatically selects the acquisition bridge; once the adapter is READY, build/launch directly without backend probe/select/start.\n",
         );
     } else if let Some(driver) = settings
         .runtime_driver

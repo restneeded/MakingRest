@@ -33,6 +33,7 @@ use makingrest_models::{FakeModel, FakeStep, Message, ModelProvider};
 use makingrest_tools::research::Endpoints;
 use makingrest_tools::{Cancel, ResearchKeys, ToolContext, Toolbox};
 use makingrest_wbcore::provider::BRIDGE_ENV;
+use makingrest_wbcore::runtime_driver::RUNTIME_DRIVER_ENV;
 use makingrest_wbcore::workbench::{
     REMOTE_ENDPOINT_ENV, REMOTE_GAME_DIR_ENV, REMOTE_TARGET_EXE_ENV,
 };
@@ -1478,14 +1479,27 @@ fn prepare_workbench_env(
     let wb_dir = run_dir.join("workbench");
     fs::create_dir_all(&wb_dir)
         .map_err(|e| format!("could not create {}: {e}", wb_dir.display()))?;
-    let bridge = settings
-        .workbench
-        .as_ref()
-        .and_then(|wb| wb.bridge.as_ref());
-    let bridge = bridge
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| format!("could not encode the bridge settings: {e}"))?;
+    let workbench = settings.workbench.as_ref();
+    let configured_bridge = workbench.and_then(|wb| wb.bridge.as_ref());
+    let bridge = match configured_bridge {
+        Some(bridge) => Some(
+            serde_json::to_string(bridge)
+                .map_err(|e| format!("could not encode the bridge settings: {e}"))?,
+        ),
+        None if workbench.is_some_and(|wb| wb.runtime_driver.as_deref() == Some("ironshield")) => {
+            // The empty-source scaffold acquires through the workbench, so the packaged
+            // runtime-driver choice must also supply its signed-driver bridge.
+            let payload = match workbench.and_then(|wb| wb.root.as_deref()) {
+                Some(root) => makingrest_payload::Payload::open(root),
+                None => makingrest_payload::Payload::discover(),
+            };
+            let bridge = payload
+                .and_then(|payload| payload.resolve("makingrest-xhunter2-bridge"))
+                .map_err(|e| format!("{}: {e} (fix: {})", e.code(), e.fix()))?;
+            Some(serde_json::json!({"executable": bridge.path}).to_string())
+        }
+        None => None,
+    };
     let paired = settings
         .workbench
         .as_ref()
@@ -1528,6 +1542,10 @@ fn prepare_workbench_env(
             match &wb.overlay_provider {
                 Some(provider) => std::env::set_var("MAKINGREST_OVERLAY_PROVIDER", provider),
                 None => std::env::remove_var("MAKINGREST_OVERLAY_PROVIDER"),
+            }
+            match &wb.runtime_driver {
+                Some(driver) => std::env::set_var(RUNTIME_DRIVER_ENV, driver),
+                None => std::env::remove_var(RUNTIME_DRIVER_ENV),
             }
             if let Some(root) = &wb.root {
                 std::env::set_var("MAKINGREST_ROOT", root);

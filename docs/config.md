@@ -50,7 +50,7 @@ call_timeout_secs = 600                # one analysis-engine query
 
 ## Protected-process memory
 
-Process access remains the default. To read a protected local process through the bundled, signed `xhunter2` driver, add this section with the absolute installed path to the bridge:
+Process access remains the default. External runs that select Ironshield automatically route workbench scene acquisition through the bundled, signed `xhunter2` bridge. To use a different configured bridge for that acquisition, add this section with its absolute installed path:
 
 ```toml
 [workbench.bridge]

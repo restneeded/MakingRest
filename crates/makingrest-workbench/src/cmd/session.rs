@@ -6,10 +6,13 @@ use crate::remote_target::{LocalCopy, RemoteGame, local_copy};
 use clap::Subcommand;
 use makingrest_bindb::BinaryRow;
 use makingrest_target::{find_target, probe_admin, probe_anti_cheat, probe_process};
+use makingrest_wbcore::runtime_driver::RUNTIME_DRIVER_ENV;
 use makingrest_wbcore::taxonomy::{
     AdminStatus, AntiCheatClass, Confidence, EngineFamily, Fact, FactStatus,
 };
-use makingrest_wbcore::{BinaryInfo, Mode, ProcessInfo, TypedFailure, WorkbenchSession, now_ms};
+use makingrest_wbcore::{
+    BinaryInfo, Mode, ProcessInfo, ProviderId, TypedFailure, WbResult, WorkbenchSession, now_ms,
+};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -301,6 +304,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                     updated_at: now_ms(),
                 })?;
             }
+            select_runtime_driver_bridge(&mut session)?;
             session.touch();
             common::save_session(&mut session)?;
             common::print_json(&session)?;
@@ -332,6 +336,7 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
                 arch: Some(target.arch),
             });
             session.root_kind = "process".into();
+            select_runtime_driver_bridge(&mut session)?;
             session.touch();
             common::save_session(&mut session)?;
             common::print_json(&session)?;
@@ -343,4 +348,16 @@ pub fn run(cmd: SessionCmd) -> Result<ExitCode, TypedFailure> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// The streamed external scaffold reads through the workbench rather than the generated EXE.
+/// Ironshield therefore selects the run's bridge as part of attaching, with no process fallback.
+fn select_runtime_driver_bridge(session: &mut WorkbenchSession) -> WbResult<()> {
+    if session.mode == Mode::External
+        && session.process.is_some()
+        && std::env::var(RUNTIME_DRIVER_ENV).as_deref() == Ok("ironshield")
+    {
+        session.select_provider(ProviderId::ConfiguredBridge)?;
+    }
+    Ok(())
 }

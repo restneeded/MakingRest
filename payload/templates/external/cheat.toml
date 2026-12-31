@@ -1,11 +1,13 @@
-# MakingRest external cheat scaffold
+# MakingRest external streamed-ESP scaffold
 # Build with: makingrest-wb build --spec cheat.toml
+# The READY game adapter and selected memory provider supply the scene; no main.cpp is needed.
 mode = "external"
 driver = "ironshield"
 arch = "x64"
-sources = ["main.cpp"]
+sources = []
 defines = ["WIN32_LEAN_AND_MEAN"]
 output = "cheat.exe"
-# overlay = true
+overlay = true
+# For custom cheat code, use sources = ["main.cpp"] and edit that file.
 # menu = "menu.json"   # optional overlay menu template; run-pinned templates are used automatically
 # libraries = ["user32"]
