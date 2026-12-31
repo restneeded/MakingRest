@@ -6,6 +6,10 @@ use crate::envelope::ErrorEnvelope;
 use crate::remote_target::local_copy;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
+use makingrest_access::unity::{
+    GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_game_object,
+    inspect_game_objects,
+};
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -55,6 +59,12 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
+    /// List the native GameObjects of any Unity game, with their native and managed components.
+    #[command(name = "unity-gameobjects")]
+    UnityGameObjects(MemUnityGameObjectsArgs),
+    /// Inspect one native Unity GameObject and its components.
+    #[command(name = "unity-gameobject")]
+    UnityGameObject(MemUnityGameObjectArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),
     /// Inspect one Unity character view and its native transform.
@@ -149,6 +159,43 @@ pub struct MemStructArgs {
     pub rva: Option<String>,
     #[arg(long)]
     pub addr: Option<String>,
+}
+
+#[derive(Args)]
+pub struct MemUnityGameObjectsArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Module that holds the pointer to the GameObjectManager, normally UnityPlayer.dll.
+    #[arg(long)]
+    pub module: Option<String>,
+    /// RVA of the pointer to the GameObjectManager.
+    #[arg(long)]
+    pub rva: Option<String>,
+    /// Address of the GameObjectManager itself, instead of --module and --rva.
+    #[arg(long, conflicts_with_all = ["module", "rva"])]
+    pub gom: Option<String>,
+    /// Offset of a list's first pointer in the GameObjectManager; repeat it for more lists.
+    /// [default: 0x18 0x28 0x8 0x20 0x30]
+    #[arg(long = "list")]
+    pub lists: Vec<String>,
+    /// Only GameObjects whose name contains this text.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Maximum GameObjects to return, up to 256.
+    #[arg(long, default_value_t = 64)]
+    pub limit: usize,
+    /// Maximum nodes to follow in each list, up to 65536.
+    #[arg(long, default_value_t = 4096)]
+    pub max_nodes: usize,
+}
+
+#[derive(Args)]
+pub struct MemUnityGameObjectArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Native GameObject address, such as `object` of `mem unity-gameobjects`.
+    #[arg(long)]
+    pub addr: String,
 }
 
 #[derive(Args)]
@@ -253,6 +300,8 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Modules(target) => modules(target),
         MemCmd::Ptr(args) => ptr(args),
         MemCmd::Struct(args) => read_struct(args),
+        MemCmd::UnityGameObjects(args) => unity_game_objects(args),
+        MemCmd::UnityGameObject(args) => unity_game_object(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
         MemCmd::UnityObject(args) => unity_object(args),
         MemCmd::UnityTransform(args) => unity_transform(args),
@@ -261,6 +310,63 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Diff(args) => diff(args),
         MemCmd::TraceWriter(args) => trace_writer(args),
     }
+}
+
+fn unity_game_objects(args: MemUnityGameObjectsArgs) -> Result<ExitCode, TypedFailure> {
+    let report = game_objects_report(&args, || Ok(args.target.open()?.1))?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Opens the target only once the arguments are known to be good.
+fn game_objects_report(
+    args: &MemUnityGameObjectsArgs,
+    open: impl FnOnce() -> WbResult<Box<dyn MemoryAccess>>,
+) -> WbResult<Value> {
+    let gom = args.gom.as_deref().map(parse_num).transpose()?;
+    if gom.is_none() && (args.module.is_none() || args.rva.is_none()) {
+        return Err(TypedFailure::invalid_argument(
+            "no GameObjectManager was given",
+            "pass --module UnityPlayer.dll --rva <hex> of its pointer, or --gom <hex>",
+        ));
+    }
+    if let Some(rva) = &args.rva {
+        parse_num(rva)?;
+    }
+    let mut lists = args
+        .lists
+        .iter()
+        .map(|list| parse_num(list))
+        .collect::<WbResult<Vec<_>>>()?;
+    if lists.is_empty() {
+        lists = GAME_OBJECT_LISTS.to_vec();
+    }
+    let mut query = GameObjectQuery {
+        manager: GameObjectManager::At(gom.unwrap_or(0)),
+        lists: &lists,
+        name: args.name.as_deref(),
+        limit: args.limit,
+        max_nodes: args.max_nodes,
+    };
+    query.check()?;
+    let root = open()?;
+    if gom.is_none() {
+        let (slot, _) = resolve_from_args(
+            root.as_ref(),
+            args.module.as_deref(),
+            args.rva.as_deref(),
+            None,
+        )?;
+        query.manager = GameObjectManager::PointedToBy(slot);
+    }
+    inspect_game_objects(root.as_ref(), &query)
+}
+
+fn unity_game_object(args: MemUnityGameObjectArgs) -> Result<ExitCode, TypedFailure> {
+    let address = parse_num(&args.addr)?;
+    let (_, root) = args.target.open()?;
+    common::print_json(&inspect_game_object(root.as_ref(), address))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn unity_scene_role() -> WbResult<ReadyRole> {
@@ -1507,6 +1613,70 @@ mod tests {
 
         fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
             panic!("a read wrote memory");
+        }
+    }
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: MemCmd,
+    }
+
+    fn game_objects_args(args: &[&str]) -> MemUnityGameObjectsArgs {
+        let words = ["mem", "unity-gameobjects"].iter().chain(args);
+        match <Cli as clap::Parser>::try_parse_from(words) {
+            Ok(Cli {
+                cmd: MemCmd::UnityGameObjects(args),
+            }) => args,
+            Ok(_) => panic!("another command"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn game_objects_need_only_a_module_and_an_rva() {
+        let args = game_objects_args(&["--module", "fake.dll", "--rva", "0x8"]);
+        assert_eq!((args.limit, args.max_nodes), (64, 4096));
+        let calls = Arc::new(Calls::default());
+        let open = || Ok(Box::new(FakeRoot(calls.clone())) as Box<dyn MemoryAccess>);
+        let report = game_objects_report(&args, open).unwrap();
+        // The pointer at the RVA is followed to a manager that is not there.
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["gom_pointer"], "0x1008");
+        assert_eq!(report["gom"], "0xf0e0d0c0b0a0908");
+        let offsets = |report: &Value| -> Vec<String> {
+            let lists = report["lists"].as_array().unwrap();
+            lists
+                .iter()
+                .map(|list| list["offset"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(offsets(&report), ["0x18", "0x28", "0x8", "0x20", "0x30"]);
+        assert_eq!(report["lists"][0]["error"]["stage"], "list_first");
+
+        let args = game_objects_args(&["--gom", "0x9000", "--list", "0x30", "--list", "24"]);
+        let report = game_objects_report(&args, open).unwrap();
+        assert_eq!(report["gom"], "0x9000");
+        assert!(report.get("gom_pointer").is_none(), "{report}");
+        assert_eq!(offsets(&report), ["0x30", "0x18"]);
+    }
+
+    #[test]
+    fn bad_game_object_arguments_do_not_open_the_target() {
+        for args in [
+            &[][..],
+            &["--module", "fake.dll"],
+            &["--rva", "0x8"],
+            &["--module", "fake.dll", "--rva", "zz"],
+            &["--gom", "zz"],
+            &["--gom", "0x9000", "--list", "0"],
+            &["--gom", "0x9000", "--limit", "0"],
+            &["--gom", "0x9000", "--limit", "257"],
+            &["--gom", "0x9000", "--max-nodes", "65537"],
+        ] {
+            let parsed = game_objects_args(args);
+            let failure = game_objects_report(&parsed, || panic!("opened for {args:?}"));
+            assert_eq!(failure.unwrap_err().code, "InvalidArgument", "{args:?}");
         }
     }
 

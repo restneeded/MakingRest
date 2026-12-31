@@ -657,7 +657,18 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
             | ["dump", "show" | "refs", ..]
             | [
                 "mem",
-                "read" | "regions" | "modules" | "ptr" | "struct" | "scan" | "diff",
+                "read"
+                    | "regions"
+                    | "modules"
+                    | "ptr"
+                    | "struct"
+                    | "unity-gameobjects"
+                    | "unity-gameobject"
+                    | "unity-objects"
+                    | "unity-object"
+                    | "unity-transform"
+                    | "scan"
+                    | "diff",
                 ..
             ]
             | ["mode", "show", ..]

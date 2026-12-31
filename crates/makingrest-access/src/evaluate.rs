@@ -2,7 +2,10 @@
 
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
-use crate::unity::{self, BoneHierarchy, read_i32, read_plausible_pointer, read_u64};
+use crate::unity::{
+    self, BoneHierarchy, ErrorValue, read_i32, read_plausible_pointer, read_u64, unity_bytes,
+    unity_pointer,
+};
 use makingrest_bindb::visual::{
     BONE_FLAGS, FLAGS, IL2CPP_DICTIONARY, Location, ROBRUN_CAMERA, ROBRUN_ENTITIES,
     ROBRUN_LOCAL_PLAYER, ROBRUN_RIG, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, UNITY_CAMERA,
@@ -1305,55 +1308,6 @@ const ROBRUN_JOINT_NAMES: [&str; 22] = [
 /// The end of the head, which some characters do not have.
 const ROBRUN_OPTIONAL_JOINTS: [&str; 1] = ["M_head_2_jnt"];
 
-fn unity_pointer(
-    root: &dyn MemoryAccess,
-    address: u64,
-    offset: u64,
-    stage: &'static str,
-) -> Result<u64, Value> {
-    let bytes = unity_bytes(root, address, offset, POINTER_SIZE, stage)?;
-    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
-}
-
-/// Reads `len` bytes at `address` + `offset`. A failure names its stage and address.
-fn unity_bytes(
-    root: &dyn MemoryAccess,
-    address: u64,
-    offset: u64,
-    len: usize,
-    stage: &'static str,
-) -> Result<Vec<u8>, Value> {
-    let target = address.checked_add(offset).ok_or_else(|| {
-        json!({
-            "stage": stage,
-            "address": format!("0x{address:x}"),
-            "error": {"code": "InvalidArgument", "message": "Unity address overflows"},
-        })
-    })?;
-    root.read_exact(target, len).map_err(|error| {
-        json!({
-            "stage": stage,
-            "address": format!("0x{target:x}"),
-            "error": ErrorValue::from(error),
-        })
-    })
-}
-
-#[derive(Serialize)]
-struct ErrorValue {
-    code: String,
-    message: String,
-}
-
-impl From<TypedFailure> for ErrorValue {
-    fn from(error: TypedFailure) -> Self {
-        Self {
-            code: error.code,
-            message: error.message,
-        }
-    }
-}
-
 /// Inspects one character view, retaining its movement, managed Transform and native Transform.
 pub fn inspect_unity_object(root: &dyn MemoryAccess, view: u64) -> WbResult<Value> {
     Ok(unity_view_report(root, view))
@@ -1385,7 +1339,7 @@ fn unity_view_report(root: &dyn MemoryAccess, view: u64) -> Value {
         }
     };
     report["native_transform"] = json!(format!("0x{native:x}"));
-    report["hierarchy"] = inspect_unity_native_transform(root, native, 1);
+    report["hierarchy"] = unity::inspect_native_transform(root, native, 1);
     report
 }
 
@@ -1504,13 +1458,6 @@ fn unity_view_objects(
     Ok(())
 }
 
-fn unity_floats(bytes: &[u8], offsets: &[usize]) -> Vec<f32> {
-    offsets
-        .iter()
-        .map(|offset| f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().unwrap()))
-        .collect()
-}
-
 /// Dumps a native Unity Transform hierarchy, including names, parent edges and local TRS. A
 /// managed Transform or a character view is accepted as well; each candidate's failure is kept.
 pub fn inspect_unity_transform(
@@ -1533,7 +1480,7 @@ pub fn inspect_unity_transform(
             Ok(native) if seen.contains(&native) => continue,
             Ok(native) => {
                 seen.push(native);
-                inspect_unity_native_transform(root, native, limit)
+                unity::inspect_native_transform(root, native, limit)
             }
             Err(error) => json!({"ok": false, "error": error}),
         };
@@ -1545,156 +1492,6 @@ pub fn inspect_unity_transform(
         }
     }
     Ok(json!({"ok": ok, "candidates": reports}))
-}
-
-fn inspect_unity_native_transform(root: &dyn MemoryAccess, native: u64, limit: usize) -> Value {
-    let mut out = json!({"ok": false, "native_transform": format!("0x{native:x}")});
-    let hierarchy = match unity_pointer(root, native, 0x28, "transform_hierarchy") {
-        Ok(value) => value,
-        Err(error) => {
-            out["error"] = error;
-            return out;
-        }
-    };
-    let Some(root_index_address) = native.checked_add(0x30) else {
-        out["error"] = json!({
-            "stage": "transform_root_index",
-            "error": {"code": "InvalidArgument", "message": "Transform address overflows"},
-        });
-        return out;
-    };
-    let root_index = match read_i32(root, root_index_address) {
-        Ok(value) => value,
-        Err(error) => {
-            out["error"] = json!({
-                "stage": "transform_root_index",
-                "address": format!("0x{root_index_address:x}"),
-                "error": ErrorValue::from(error),
-            });
-            return out;
-        }
-    };
-    out["hierarchy_address"] = json!(format!("0x{hierarchy:x}"));
-    out["root_index"] = json!(root_index);
-    let Some(header_address) = hierarchy.checked_add(0x10) else {
-        out["error"] = json!({
-            "stage": "hierarchy_header",
-            "error": {"code": "InvalidArgument", "message": "Hierarchy address overflows"},
-        });
-        return out;
-    };
-    let header = match root.read_exact(header_address, 0x28) {
-        Ok(value) => value,
-        Err(error) => {
-            out["error"] = json!({
-                "stage": "hierarchy_header",
-                "address": format!("0x{header_address:x}"),
-                "error": ErrorValue::from(error),
-            });
-            return out;
-        }
-    };
-    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
-    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    out["count"] = json!(count);
-    out["transforms"] = json!(format!("0x{transforms:x}"));
-    out["parents"] = json!(format!("0x{parents_address:x}"));
-    out["pointers"] = json!(format!("0x{pointers:x}"));
-    if count <= 0 || count > 2048 || root_index < 0 || root_index >= count {
-        out["error"] = json!({
-            "stage": "hierarchy_header",
-            "error": {"code": "InvalidUnityHierarchy", "message": format!("count {count}, root index {root_index}")},
-        });
-        return out;
-    }
-    let parent_bytes = match root.read_exact(parents_address, count as usize * 4) {
-        Ok(value) => value,
-        Err(error) => {
-            out["error"] = json!({
-                "stage": "hierarchy_parents",
-                "address": format!("0x{parents_address:x}"),
-                "error": ErrorValue::from(error),
-            });
-            return out;
-        }
-    };
-    let pointer_bytes = match root.read_exact(pointers, count as usize * 8) {
-        Ok(value) => value,
-        Err(error) => {
-            out["error"] = json!({
-                "stage": "hierarchy_pointers",
-                "address": format!("0x{pointers:x}"),
-                "error": ErrorValue::from(error),
-            });
-            return out;
-        }
-    };
-    if u64::from_le_bytes(
-        pointer_bytes[root_index as usize * 8..root_index as usize * 8 + 8]
-            .try_into()
-            .unwrap(),
-    ) != native
-    {
-        out["error"] = json!({
-            "stage": "hierarchy_root_identity",
-            "error": {"code": "UnityTransformMismatch", "message": "the hierarchy root pointer does not match the native transform"},
-        });
-        return out;
-    }
-    out["ok"] = json!(true);
-    let mut nodes = Vec::new();
-    let first = if limit == 1 { root_index as usize } else { 0 };
-    for index in first..count as usize {
-        if nodes.len() == limit {
-            break;
-        }
-        let node_native =
-            u64::from_le_bytes(pointer_bytes[index * 8..index * 8 + 8].try_into().unwrap());
-        let parent = i32::from_le_bytes(parent_bytes[index * 4..index * 4 + 4].try_into().unwrap());
-        let mut node = json!({
-            "index": index,
-            "parent": parent,
-            "native_transform": format!("0x{node_native:x}"),
-        });
-        if node_native != 0 {
-            let name = unity_pointer(root, node_native, 0x20, "transform_gameobject")
-                .and_then(|object| unity_pointer(root, object, 0x50, "gameobject_name"));
-            match name {
-                Ok(name) => match root.read_exact(name, 64) {
-                    Ok(bytes) => {
-                        let length = bytes
-                            .iter()
-                            .position(|byte| *byte == 0)
-                            .unwrap_or(bytes.len());
-                        node["name"] = json!(String::from_utf8_lossy(&bytes[..length]));
-                    }
-                    Err(error) => {
-                        node["name_error"] = json!({
-                            "stage": "gameobject_name",
-                            "address": format!("0x{name:x}"),
-                            "error": ErrorValue::from(error),
-                        });
-                    }
-                },
-                Err(error) => node["name_error"] = error,
-            }
-        }
-        match unity_bytes(root, transforms, index as u64 * 48, 48, "local_trs") {
-            Ok(bytes) => {
-                node["translation"] = json!(unity_floats(&bytes, &[0, 4, 8]));
-                node["rotation"] = json!(unity_floats(&bytes, &[12, 16, 20, 24]));
-                node["scale"] = json!(unity_floats(&bytes, &[28, 32, 36]));
-            }
-            Err(error) => node["trs_error"] = error,
-        }
-        nodes.push(node);
-    }
-    if limit != 0 {
-        out["nodes"] = json!(nodes);
-    }
-    out
 }
 
 fn robrun_class_named(root: &dyn MemoryAccess, object: u64, wanted: &str) -> bool {
@@ -2101,53 +1898,44 @@ fn robrun_root(root: &dyn MemoryAccess, role: &ReadyRole, offsets: &[u64]) -> Wb
         root,
         crate::roots::module_rva(&root.modules()?, "UnityPlayer.dll", ROBRUN_GOM_RVA)?,
     )?;
-    for list_offset in [0x18, 0x28, 0x08, 0x20, 0x30] {
-        let found = (|| {
-            let mut node = read_u64(root, gom + list_offset)?;
-            let end = read_u64(root, gom + list_offset - 8)?;
-            for _ in 0..4096 {
-                if node == 0 || node == end {
-                    break;
-                }
-                let object = read_u64(root, node + 0x10)?;
-                let named = (|| {
-                    let name = root.read_exact(read_u64(root, object + 0x50)?, 10)?;
-                    Ok::<_, TypedFailure>(&name == b"UnityEntry")
-                })();
-                if matches!(named, Ok(true)) {
-                    let components = read_u64(root, object + 0x20)?;
-                    let count =
-                        u32::from_le_bytes(root.read_exact(object + 0x30, 4)?.try_into().unwrap());
-                    for index in 0..count.min(256) {
-                        let address = (|| {
-                            let native = read_u64(root, components + u64::from(index) * 0x10 + 8)?;
-                            let handle = read_u64(root, native + 0x18)? & !7;
-                            if handle == 0 {
-                                return Ok(0);
-                            }
-                            let mut address = read_u64(root, handle)?;
-                            for &offset in offsets {
-                                address = read_u64(root, address + offset)?;
-                            }
-                            Ok::<_, TypedFailure>(address)
-                        })();
-                        if let Ok(address) = address
-                            && address != 0
-                        {
-                            return Ok(Some(address));
-                        }
-                    }
-                }
-                let next = read_u64(root, node + 8)?;
-                if next == node {
-                    break;
-                }
-                node = next;
+    for list_offset in unity::GAME_OBJECT_LISTS {
+        let Ok(nodes) = unity::GameObjectNodes::new(root, gom, list_offset, 4096) else {
+            continue;
+        };
+        // A node or a component array that cannot be read ends its list, not the search.
+        for node in nodes {
+            let Ok(object) = node.object else {
+                break;
+            };
+            let named = unity_pointer(root, object, 0x50, "gameobject_name")
+                .is_ok_and(|name| root.read_exact(name, 10).is_ok_and(|n| n == b"UnityEntry"));
+            if !named {
+                continue;
             }
-            Ok::<_, TypedFailure>(None)
-        })();
-        if let Ok(Some(address)) = found {
-            return Ok(address);
+            let (Ok(components), Ok(count)) = (
+                unity::component_array(root, object),
+                unity::component_count(root, object),
+            ) else {
+                break;
+            };
+            for index in 0..count.min(256) {
+                let address = unity::component_at(root, components, index)
+                    .and_then(|native| unity::managed_handle(root, native))
+                    .and_then(|handle| unity::managed_object(root, handle))
+                    .ok()
+                    .flatten()
+                    .and_then(|managed| {
+                        offsets
+                            .iter()
+                            .try_fold(managed, |address, &offset| read_u64(root, address + offset))
+                            .ok()
+                    });
+                if let Some(address) = address
+                    && address != 0
+                {
+                    return Ok(address);
+                }
+            }
         }
     }
     Err(TypedFailure::new(

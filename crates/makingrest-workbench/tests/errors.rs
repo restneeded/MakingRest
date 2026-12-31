@@ -87,6 +87,8 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["build"],
         &["menu"],
         &["menu", "check", "--bogus"],
+        &["mem", "unity-gameobject"],
+        &["mem", "unity-gameobjects", "--gom", "1", "--rva", "1"],
     ] {
         let value = env.fails(args, 2, "InvalidArgument");
         assert_eq!(value["retryable"], false);
@@ -112,6 +114,17 @@ fn help_and_version_are_answers_not_errors() {
         assert_eq!(exit, 0, "{args:?}");
         assert!(stdout.contains("makingrest-wb"), "{args:?}: {stdout}");
         assert!(serde_json::from_str::<Value>(&stdout).is_err());
+    }
+    let (_, stdout, _) = env.run(&["mem", "unity-gameobjects", "--help"]);
+    for text in [
+        "--module",
+        "--rva",
+        "--gom",
+        "--list",
+        "--name",
+        "0x18 0x28 0x8 0x20 0x30",
+    ] {
+        assert!(stdout.contains(text), "{text}: {stdout}");
     }
 }
 
@@ -140,6 +153,11 @@ fn every_command_family_fails_with_the_envelope() {
         (&["mem", "write", "--value", "1"], "InvalidArgument"),
         (&["mem", "ptr", "--base", "0x1"], "InvalidArgument"),
         (&["mem", "struct"], "InvalidArgument"),
+        (&["mem", "unity-gameobjects"], "InvalidArgument"),
+        (
+            &["mem", "unity-gameobject", "--addr", "1"],
+            "InvalidArgument",
+        ),
         (&["mem", "scan", "--value", "1"], "InvalidArgument"),
         (&["mem", "snap", "--tag", "../x"], "InvalidArgument"),
         (

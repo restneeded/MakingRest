@@ -469,7 +469,7 @@ macro_rules! native_update {
 /// How both Unity runtimes acquire a rig: they share the native Transform hierarchy.
 macro_rules! unity_rigs {
     () => {
-        " Live: `mem unity-objects`, `mem unity-object --addr <view>`, `mem unity-transform --addr <transform>`. Rigs: parent hierarchy + all ancestor TRS; cached named bones; coherent samples; active camera separately; typed metadata; discover layouts."
+        " Live: `mem unity-gameobjects --help`, `mem unity-objects`, `mem unity-object --addr <view>`, `mem unity-transform --addr <transform>`. Rigs: parent hierarchy + all ancestor TRS; cached named bones; coherent samples; active camera separately; typed metadata; discover layouts."
     };
 }
 
@@ -842,7 +842,7 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     ) && !profile
         .notes
         .iter()
-        .any(|note| note.contains("mem unity-objects"))
+        .any(|note| note.contains("mem unity-gameobjects"))
     {
         text.push_str("- Live Unity inspection: ");
         text.push_str(unity_rigs!());
@@ -1362,6 +1362,7 @@ mod tests {
         let mut profile = resolve(&inputs(Mode::External, Some(EngineFamily::UnityIl2Cpp)));
         profile.notes = vec!["Unity IL2CPP target. Previously stored guidance.".into()];
         let text = prompt_block(&profile);
+        assert!(text.contains("mem unity-gameobjects"), "{text}");
         assert!(text.contains("mem unity-objects"), "{text}");
         assert!(text.contains("mem unity-transform"), "{text}");
     }
@@ -1512,6 +1513,7 @@ mod tests {
     fn engines_direct_their_own_rig_acquisition_within_the_prompt_budget() {
         use EngineFamily as E;
         let unity = [
+            "`mem unity-gameobjects --help`",
             "`mem unity-objects`",
             "`mem unity-transform --addr <transform>`",
             "all ancestor TRS",

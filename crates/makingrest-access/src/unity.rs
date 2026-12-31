@@ -2,7 +2,9 @@
 //! particular game: adapters pass the objects to start from and the bone names to look for.
 
 use crate::roots::MemoryAccess;
-use makingrest_wbcore::WbResult;
+use makingrest_wbcore::{TypedFailure, WbResult};
+use serde::Serialize;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const POINTER_SIZE: usize = 8;
@@ -398,11 +400,646 @@ fn world_position(
     None
 }
 
+/// Reads the pointer at `address` + `offset`. A failure names its stage and address.
+pub(crate) fn unity_pointer(
+    root: &dyn MemoryAccess,
+    address: u64,
+    offset: u64,
+    stage: &'static str,
+) -> Result<u64, Value> {
+    let bytes = unity_bytes(root, address, offset, POINTER_SIZE, stage)?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+/// Reads `len` bytes at `address` + `offset`. A failure names its stage and address.
+pub(crate) fn unity_bytes(
+    root: &dyn MemoryAccess,
+    address: u64,
+    offset: u64,
+    len: usize,
+    stage: &'static str,
+) -> Result<Vec<u8>, Value> {
+    let target = address.checked_add(offset).ok_or_else(|| {
+        json!({
+            "stage": stage,
+            "address": format!("0x{address:x}"),
+            "error": {"code": "InvalidArgument", "message": "Unity address overflows"},
+        })
+    })?;
+    root.read_exact(target, len).map_err(|error| {
+        json!({
+            "stage": stage,
+            "address": format!("0x{target:x}"),
+            "error": ErrorValue::from(error),
+        })
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct ErrorValue {
+    code: String,
+    message: String,
+}
+
+impl From<TypedFailure> for ErrorValue {
+    fn from(error: TypedFailure) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+fn unity_floats(bytes: &[u8], offsets: &[usize]) -> Vec<f32> {
+    offsets
+        .iter()
+        .map(|offset| f32::from_le_bytes(bytes[*offset..*offset + 4].try_into().unwrap()))
+        .collect()
+}
+
+/// Reports the hierarchy of the native Transform at `native`: the name, parent and local TRS of up to
+/// `limit` nodes. With a limit of 1 the node is the Transform itself. A failure keeps the hops before
+/// it and names its stage.
+pub fn inspect_native_transform(root: &dyn MemoryAccess, native: u64, limit: usize) -> Value {
+    let mut out = json!({"ok": false, "native_transform": format!("0x{native:x}")});
+    let hierarchy = match unity_pointer(root, native, 0x28, "transform_hierarchy") {
+        Ok(value) => value,
+        Err(error) => {
+            out["error"] = error;
+            return out;
+        }
+    };
+    let Some(root_index_address) = native.checked_add(0x30) else {
+        out["error"] = json!({
+            "stage": "transform_root_index",
+            "error": {"code": "InvalidArgument", "message": "Transform address overflows"},
+        });
+        return out;
+    };
+    let root_index = match read_i32(root, root_index_address) {
+        Ok(value) => value,
+        Err(error) => {
+            out["error"] = json!({
+                "stage": "transform_root_index",
+                "address": format!("0x{root_index_address:x}"),
+                "error": ErrorValue::from(error),
+            });
+            return out;
+        }
+    };
+    out["hierarchy_address"] = json!(format!("0x{hierarchy:x}"));
+    out["root_index"] = json!(root_index);
+    let Some(header_address) = hierarchy.checked_add(0x10) else {
+        out["error"] = json!({
+            "stage": "hierarchy_header",
+            "error": {"code": "InvalidArgument", "message": "Hierarchy address overflows"},
+        });
+        return out;
+    };
+    let header = match root.read_exact(header_address, 0x28) {
+        Ok(value) => value,
+        Err(error) => {
+            out["error"] = json!({
+                "stage": "hierarchy_header",
+                "address": format!("0x{header_address:x}"),
+                "error": ErrorValue::from(error),
+            });
+            return out;
+        }
+    };
+    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
+    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    out["count"] = json!(count);
+    out["transforms"] = json!(format!("0x{transforms:x}"));
+    out["parents"] = json!(format!("0x{parents_address:x}"));
+    out["pointers"] = json!(format!("0x{pointers:x}"));
+    if count <= 0 || count > MAX_TRANSFORMS as i32 || root_index < 0 || root_index >= count {
+        out["error"] = invalid_hierarchy(count, root_index);
+        return out;
+    }
+    let parent_bytes = match root.read_exact(parents_address, count as usize * 4) {
+        Ok(value) => value,
+        Err(error) => {
+            out["error"] = json!({
+                "stage": "hierarchy_parents",
+                "address": format!("0x{parents_address:x}"),
+                "error": ErrorValue::from(error),
+            });
+            return out;
+        }
+    };
+    let pointer_bytes = match root.read_exact(pointers, count as usize * 8) {
+        Ok(value) => value,
+        Err(error) => {
+            out["error"] = json!({
+                "stage": "hierarchy_pointers",
+                "address": format!("0x{pointers:x}"),
+                "error": ErrorValue::from(error),
+            });
+            return out;
+        }
+    };
+    if u64::from_le_bytes(
+        pointer_bytes[root_index as usize * 8..root_index as usize * 8 + 8]
+            .try_into()
+            .unwrap(),
+    ) != native
+    {
+        out["error"] = mismatched_transform();
+        return out;
+    }
+    out["ok"] = json!(true);
+    let mut nodes = Vec::new();
+    let first = if limit == 1 { root_index as usize } else { 0 };
+    for index in first..count as usize {
+        if nodes.len() == limit {
+            break;
+        }
+        let node_native =
+            u64::from_le_bytes(pointer_bytes[index * 8..index * 8 + 8].try_into().unwrap());
+        let parent = i32::from_le_bytes(parent_bytes[index * 4..index * 4 + 4].try_into().unwrap());
+        let mut node = json!({
+            "index": index,
+            "parent": parent,
+            "native_transform": format!("0x{node_native:x}"),
+        });
+        if node_native != 0 {
+            let name = unity_pointer(root, node_native, 0x20, "transform_gameobject")
+                .and_then(|object| game_object_name(root, object));
+            match name {
+                Ok(name) => node["name"] = json!(name),
+                Err(error) => node["name_error"] = error,
+            }
+        }
+        match unity_bytes(root, transforms, index as u64 * 48, 48, "local_trs") {
+            Ok(bytes) => {
+                node["translation"] = json!(unity_floats(&bytes, &[0, 4, 8]));
+                node["rotation"] = json!(unity_floats(&bytes, &[12, 16, 20, 24]));
+                node["scale"] = json!(unity_floats(&bytes, &[28, 32, 36]));
+            }
+            Err(error) => node["trs_error"] = error,
+        }
+        nodes.push(node);
+    }
+    if limit != 0 {
+        out["nodes"] = json!(nodes);
+    }
+    out
+}
+
+fn invalid_hierarchy(count: i32, root_index: i32) -> Value {
+    json!({
+        "stage": "hierarchy_header",
+        "error": {"code": "InvalidUnityHierarchy", "message": format!("count {count}, root index {root_index}")},
+    })
+}
+
+fn mismatched_transform() -> Value {
+    json!({
+        "stage": "hierarchy_root_identity",
+        "error": {"code": "UnityTransformMismatch", "message": "the hierarchy root pointer does not match the native transform"},
+    })
+}
+
+/// Whether the native component at `native` is a Transform: the hierarchy it points to has it at the
+/// index it says. The error is the first step that did not hold.
+pub fn check_native_transform(root: &dyn MemoryAccess, native: u64) -> Result<(), Value> {
+    let hierarchy = unity_pointer(root, native, 0x28, "transform_hierarchy")?;
+    let index = unity_bytes(root, native, 0x30, 4, "transform_root_index")?;
+    let index = i32::from_le_bytes(index.try_into().unwrap());
+    let header = unity_bytes(root, hierarchy, 0x10, 0x28, "hierarchy_header")?;
+    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
+    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    if count <= 0 || count > MAX_TRANSFORMS as i32 || index < 0 || index >= count {
+        return Err(invalid_hierarchy(count, index));
+    }
+    if unity_pointer(root, pointers, index as u64 * 8, "hierarchy_pointers")? != native {
+        return Err(mismatched_transform());
+    }
+    Ok(())
+}
+
+/// The object lists of a native GameObjectManager that are walked unless others are asked for: the
+/// offsets of the pointers to their first nodes. The pointer to a list's end is right before that.
+pub const GAME_OBJECT_LISTS: [u64; 5] = [0x18, 0x28, 0x08, 0x20, 0x30];
+/// The most GameObjects one inspection reports.
+pub const MAX_GAME_OBJECTS: usize = 256;
+/// The most nodes that can be asked for of each list.
+pub const MAX_LIST_NODES: usize = 65536;
+/// The most lists of one inspection.
+const MAX_LISTS: usize = 16;
+/// The most components that are read of one GameObject.
+const MAX_COMPONENTS: u32 = 256;
+/// The most failed nodes that a list describes. All of them are counted.
+const MAX_NODE_ERRORS: usize = 16;
+/// How much of a GameObject's name is read.
+const NAME_SIZE: usize = 64;
+
+/// The name of the native GameObject at `object`, cut to its first 64 bytes.
+fn game_object_name(root: &dyn MemoryAccess, object: u64) -> Result<String, Value> {
+    let name = unity_pointer(root, object, 0x50, "gameobject_name")?;
+    let bytes = unity_bytes(root, name, 0, NAME_SIZE, "gameobject_name")?;
+    let length = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    Ok(String::from_utf8_lossy(&bytes[..length]).into_owned())
+}
+
+/// The address of a native GameObject's component array.
+pub(crate) fn component_array(root: &dyn MemoryAccess, object: u64) -> Result<u64, Value> {
+    unity_pointer(root, object, 0x20, "component_array")
+}
+
+/// How many components a native GameObject says it has.
+pub(crate) fn component_count(root: &dyn MemoryAccess, object: u64) -> Result<u32, Value> {
+    let bytes = unity_bytes(root, object, 0x30, 4, "component_count")?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+/// The native component at `index` of the component array at `array`.
+pub(crate) fn component_at(root: &dyn MemoryAccess, array: u64, index: u32) -> Result<u64, Value> {
+    unity_pointer(root, array, u64::from(index) * 0x10 + 8, "component_native")
+}
+
+/// The managed handle of a native component without its tag bits, 0 if it has none.
+pub(crate) fn managed_handle(root: &dyn MemoryAccess, native: u64) -> Result<u64, Value> {
+    Ok(unity_pointer(root, native, 0x18, "component_handle")? & !7)
+}
+
+/// The managed object that a handle holds, or `None` for no handle.
+pub(crate) fn managed_object(root: &dyn MemoryAccess, handle: u64) -> Result<Option<u64>, Value> {
+    if handle == 0 {
+        return Ok(None);
+    }
+    unity_pointer(root, handle, 0, "component_managed").map(Some)
+}
+
+/// One node of a GameObjectManager's list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameObjectNode {
+    pub address: u64,
+    /// The native GameObject, or the staged failure to read it. Later nodes can still follow.
+    pub object: Result<u64, Value>,
+}
+
+/// Walks one list of a native GameObjectManager. It ends at a null node, at the list's end pointer,
+/// at a node it has already been to, at the node limit, or at a next pointer it cannot read.
+///
+/// The node at the end pointer is not visited. Where that is the last node and not a sentinel, its
+/// object is found only through another list offset.
+pub struct GameObjectNodes<'a> {
+    root: &'a dyn MemoryAccess,
+    first: u64,
+    end: u64,
+    max_nodes: usize,
+    last: Option<u64>,
+    visited: HashSet<u64>,
+    stopped: Option<&'static str>,
+    error: Option<Value>,
+}
+
+impl<'a> GameObjectNodes<'a> {
+    /// Starts at the list whose first pointer is at `gom` + `list_offset`.
+    pub fn new(
+        root: &'a dyn MemoryAccess,
+        gom: u64,
+        list_offset: u64,
+        max_nodes: usize,
+    ) -> Result<Self, Value> {
+        let first = unity_pointer(root, gom, list_offset, "list_first")?;
+        let end = list_offset.checked_sub(8).ok_or_else(|| {
+            json!({
+                "stage": "list_end",
+                "error": {"code": "InvalidArgument", "message": "a list offset is at least 8"},
+            })
+        })?;
+        let end = unity_pointer(root, gom, end, "list_end")?;
+        Ok(Self {
+            root,
+            first,
+            end,
+            max_nodes,
+            last: None,
+            visited: HashSet::new(),
+            stopped: None,
+            error: None,
+        })
+    }
+
+    /// Why the walk ended: `null`, `end`, `cycle`, `node_limit` or `error`. `None` while it goes on.
+    pub fn stopped(&self) -> Option<&'static str> {
+        self.stopped
+    }
+
+    /// The staged failure that ended the walk.
+    pub fn error(&self) -> Option<&Value> {
+        self.error.as_ref()
+    }
+}
+
+impl Iterator for GameObjectNodes<'_> {
+    type Item = GameObjectNode;
+
+    fn next(&mut self) -> Option<GameObjectNode> {
+        if self.stopped.is_some() {
+            return None;
+        }
+        let address = match self.last {
+            None => self.first,
+            Some(last) => match unity_pointer(self.root, last, 8, "node_next") {
+                Ok(next) => next,
+                Err(error) => {
+                    self.error = Some(error);
+                    self.stopped = Some("error");
+                    return None;
+                }
+            },
+        };
+        self.stopped = if address == 0 {
+            Some("null")
+        } else if address == self.end {
+            Some("end")
+        } else if self.visited.contains(&address) {
+            Some("cycle")
+        } else if self.visited.len() >= self.max_nodes {
+            Some("node_limit")
+        } else {
+            None
+        };
+        if self.stopped.is_some() {
+            return None;
+        }
+        self.visited.insert(address);
+        self.last = Some(address);
+        Some(GameObjectNode {
+            address,
+            object: unity_pointer(self.root, address, 0x10, "node_object"),
+        })
+    }
+}
+
+/// Where a native GameObjectManager is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameObjectManager {
+    /// At this address.
+    At(u64),
+    /// Where the pointer at this address points, such as a global of UnityPlayer.dll.
+    PointedToBy(u64),
+}
+
+/// Which GameObjects [`inspect_game_objects`] reports.
+#[derive(Debug, Clone)]
+pub struct GameObjectQuery<'a> {
+    pub manager: GameObjectManager,
+    /// The offsets of the lists' first pointers, normally [`GAME_OBJECT_LISTS`].
+    pub lists: &'a [u64],
+    /// Only GameObjects whose name contains this.
+    pub name: Option<&'a str>,
+    /// The most GameObjects in the report, from 1 to [`MAX_GAME_OBJECTS`].
+    pub limit: usize,
+    /// The most nodes that are followed in each list, from 1 to [`MAX_LIST_NODES`].
+    pub max_nodes: usize,
+}
+
+impl GameObjectQuery<'_> {
+    /// Fails if a limit or a list offset is out of range. Reads nothing.
+    pub fn check(&self) -> WbResult<()> {
+        if !(1..=MAX_GAME_OBJECTS).contains(&self.limit) {
+            return Err(TypedFailure::invalid_argument(
+                format!(
+                    "GameObject limit {} is outside 1..={MAX_GAME_OBJECTS}",
+                    self.limit
+                ),
+                format!("use a limit from 1 to {MAX_GAME_OBJECTS}"),
+            ));
+        }
+        if !(1..=MAX_LIST_NODES).contains(&self.max_nodes) {
+            return Err(TypedFailure::invalid_argument(
+                format!(
+                    "node limit {} is outside 1..={MAX_LIST_NODES}",
+                    self.max_nodes
+                ),
+                format!("use a node limit from 1 to {MAX_LIST_NODES}"),
+            ));
+        }
+        if !(1..=MAX_LISTS).contains(&self.lists.len()) {
+            return Err(TypedFailure::invalid_argument(
+                format!("{} GameObject lists were given", self.lists.len()),
+                format!("use 1 to {MAX_LISTS} list offsets"),
+            ));
+        }
+        if let Some(list) = self
+            .lists
+            .iter()
+            .find(|list| !(8..=0x1000).contains(*list) || !list.is_multiple_of(8))
+        {
+            return Err(TypedFailure::invalid_argument(
+                format!("0x{list:x} is not the offset of a GameObject list"),
+                "use multiples of 8 from 0x8 to 0x1000, such as 0x18",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reports the GameObjects in the lists of a native GameObjectManager, each once, with their
+/// components as in [`inspect_game_object`].
+///
+/// `ok` says that at least one list was walked without a failure. Each list says why its walk
+/// `stopped`. A node that cannot be read is among the `node_errors` of its list, and so is a
+/// GameObject whose name cannot be read while a name is looked for.
+pub fn inspect_game_objects(
+    root: &dyn MemoryAccess,
+    query: &GameObjectQuery<'_>,
+) -> WbResult<Value> {
+    query.check()?;
+    let mut out = json!({"ok": false, "lists": [], "objects": []});
+    let gom = match query.manager {
+        GameObjectManager::At(gom) => gom,
+        GameObjectManager::PointedToBy(slot) => {
+            out["gom_pointer"] = json!(format!("0x{slot:x}"));
+            match unity_pointer(root, slot, 0, "gom_pointer") {
+                Ok(gom) => gom,
+                Err(error) => {
+                    out["error"] = error;
+                    return Ok(out);
+                }
+            }
+        }
+    };
+    out["gom"] = json!(format!("0x{gom:x}"));
+    let mut seen = HashSet::new();
+    let mut objects = Vec::new();
+    let mut lists = Vec::new();
+    for &offset in query.lists {
+        lists.push(inspect_list(
+            root,
+            query,
+            gom,
+            offset,
+            &mut seen,
+            &mut objects,
+        ));
+    }
+    out["ok"] = json!(lists.iter().any(|list| list.get("error").is_none()));
+    out["truncated"] = json!(
+        lists
+            .iter()
+            .any(|list| list["stopped"] == "object_limit" || list["stopped"] == "node_limit")
+    );
+    out["lists"] = json!(lists);
+    out["objects"] = json!(objects);
+    Ok(out)
+}
+
+/// Adds the wanted objects of one list that are not in `seen`, and reports on the walk.
+fn inspect_list(
+    root: &dyn MemoryAccess,
+    query: &GameObjectQuery<'_>,
+    gom: u64,
+    offset: u64,
+    seen: &mut HashSet<u64>,
+    objects: &mut Vec<Value>,
+) -> Value {
+    let mut out = json!({"offset": format!("0x{offset:x}"), "nodes": 0});
+    if objects.len() >= query.limit {
+        out["stopped"] = json!("object_limit");
+        return out;
+    }
+    let mut nodes = match GameObjectNodes::new(root, gom, offset, query.max_nodes) {
+        Ok(nodes) => nodes,
+        Err(error) => {
+            out["stopped"] = json!("error");
+            out["error"] = error;
+            return out;
+        }
+    };
+    out["first"] = json!(format!("0x{:x}", nodes.first));
+    out["end"] = json!(format!("0x{:x}", nodes.end));
+    let mut errors = Vec::new();
+    let mut failed = 0;
+    while objects.len() < query.limit
+        && let Some(node) = nodes.next()
+    {
+        let mut fail = |mut error: Value| {
+            failed += 1;
+            if errors.len() < MAX_NODE_ERRORS {
+                error["node"] = json!(format!("0x{:x}", node.address));
+                errors.push(error);
+            }
+        };
+        let object = match node.object {
+            Ok(object) => object,
+            Err(error) => {
+                fail(error);
+                continue;
+            }
+        };
+        if !seen.insert(object) {
+            continue;
+        }
+        let name = game_object_name(root, object);
+        if let Some(wanted) = query.name {
+            match name {
+                Ok(ref name) if name.contains(wanted) => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    fail(error);
+                    continue;
+                }
+            }
+        }
+        let mut report = game_object_report(root, object, name);
+        report["node"] = json!(format!("0x{:x}", node.address));
+        report["list"] = out["offset"].clone();
+        objects.push(report);
+    }
+    out["nodes"] = json!(nodes.visited.len());
+    out["stopped"] = json!(nodes.stopped().unwrap_or("object_limit"));
+    if let Some(error) = nodes.error() {
+        out["error"] = error.clone();
+    }
+    if failed > 0 {
+        out["node_error_count"] = json!(failed);
+        out["node_errors"] = json!(errors);
+    }
+    out
+}
+
+/// Reports the native GameObject at `object`: its name, and the native and managed address of each
+/// component with whether it is a native Transform. `ok` is false if the name or the component array
+/// could not be read; what was read before that is kept.
+pub fn inspect_game_object(root: &dyn MemoryAccess, object: u64) -> Value {
+    let mut out = game_object_report(root, object, game_object_name(root, object));
+    out["ok"] = json!(out.get("name_error").is_none() && out.get("components_error").is_none());
+    out
+}
+
+fn game_object_report(root: &dyn MemoryAccess, object: u64, name: Result<String, Value>) -> Value {
+    let mut out = json!({"object": format!("0x{object:x}"), "components": []});
+    match name {
+        Ok(name) => out["name"] = json!(name),
+        Err(error) => out["name_error"] = error,
+    }
+    let mut components = Vec::new();
+    if let Err(error) = add_components(root, object, &mut out, &mut components) {
+        out["components_error"] = error;
+    }
+    out["components"] = json!(components);
+    out
+}
+
+fn add_components(
+    root: &dyn MemoryAccess,
+    object: u64,
+    out: &mut Value,
+    components: &mut Vec<Value>,
+) -> Result<(), Value> {
+    let array = component_array(root, object)?;
+    out["component_array"] = json!(format!("0x{array:x}"));
+    let count = component_count(root, object)?;
+    out["component_count"] = json!(count);
+    if count > MAX_COMPONENTS {
+        out["components_truncated"] = json!(true);
+    }
+    for index in 0..count.min(MAX_COMPONENTS) {
+        let native = component_at(root, array, index)?;
+        components.push(component_report(root, index, native));
+    }
+    Ok(())
+}
+
+fn component_report(root: &dyn MemoryAccess, index: u32, native: u64) -> Value {
+    let mut out = json!({
+        "index": index,
+        "native": format!("0x{native:x}"),
+        "transform": false,
+    });
+    let managed = managed_handle(root, native).and_then(|handle| {
+        out["managed_handle"] = json!(format!("0x{handle:x}"));
+        managed_object(root, handle)
+    });
+    match managed {
+        Ok(Some(managed)) => out["managed"] = json!(format!("0x{managed:x}")),
+        Ok(None) => {}
+        Err(error) => out["managed_error"] = error,
+    }
+    match check_native_transform(root, native) {
+        Ok(()) => out["transform"] = json!(true),
+        // Unity keeps the Transform first, so only there is it a surprise that this is none.
+        Err(error) if index == 0 => out["transform_error"] = error,
+        Err(_) => {}
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::roots::{ModuleInfo, Region, RootInfo};
-    use makingrest_wbcore::TypedFailure;
 
     const BASE: u64 = 0x1000_0000;
     const HIERARCHY: u64 = BASE + 0x100;
@@ -608,5 +1245,314 @@ mod tests {
 
         memory.floats(TRANSFORMS, &[f32::NAN]);
         assert!(sample_bones(&memory, &hierarchy).is_none());
+    }
+
+    const GOM: u64 = BASE + 0x5000;
+    const UNREADABLE: u64 = 0x10;
+
+    fn hex(address: u64) -> String {
+        format!("0x{address:x}")
+    }
+
+    /// The parts of the GameObject in `slot`: its node, itself, its component array, its second
+    /// component, and the managed objects of its two components.
+    fn parts(slot: usize) -> [u64; 6] {
+        let base = OBJECTS + slot as u64 * 0x400;
+        [
+            base,
+            Memory::native(slot) + 0x40,
+            base + 0x40,
+            base + 0x100,
+            base + 0x200,
+            base + 0x240,
+        ]
+    }
+
+    /// GameObjects with these names, all in the list at 0x18. Each has a Transform and another
+    /// component, both with a managed object.
+    fn game_objects(names: &[&str]) -> Memory {
+        let nodes: Vec<_> = names.iter().map(|name| (*name, -1)).collect();
+        let mut memory = Memory::hierarchy(&nodes);
+        memory.pointer(GOM + 0x18, parts(0)[0]);
+        for slot in 0..names.len() {
+            let [node, object, array, component, first, second] = parts(slot);
+            memory.pointer(node + 0x10, object);
+            if slot + 1 < names.len() {
+                memory.pointer(node + 8, parts(slot + 1)[0]);
+            }
+            memory.pointer(object + 0x20, array);
+            memory.put(object + 0x30, &2u32.to_le_bytes());
+            memory.pointer(array + 0x8, Memory::native(slot));
+            memory.pointer(array + 0x18, component);
+            for (native, handle, managed) in [
+                (Memory::native(slot), component + 0x80, first),
+                (component, component + 0x88, second),
+            ] {
+                // The low bits of a handle are its kind.
+                memory.pointer(native + 0x18, handle | 1);
+                memory.pointer(handle, managed);
+            }
+        }
+        memory
+    }
+
+    fn query<'a>(lists: &'a [u64], name: Option<&'a str>) -> GameObjectQuery<'a> {
+        GameObjectQuery {
+            manager: GameObjectManager::At(GOM),
+            lists,
+            name,
+            limit: 16,
+            max_nodes: 64,
+        }
+    }
+
+    fn names(report: &Value) -> Vec<&str> {
+        let objects = report["objects"].as_array().unwrap();
+        objects.iter().filter_map(|o| o["name"].as_str()).collect()
+    }
+
+    #[test]
+    fn game_objects_have_their_native_and_managed_components() {
+        let mut memory = game_objects(&["Main Camera", "Player"]);
+        let slot = BASE + 0x6000;
+        memory.pointer(slot, GOM);
+        let query = GameObjectQuery {
+            manager: GameObjectManager::PointedToBy(slot),
+            ..query(&[0x18], None)
+        };
+        let report = inspect_game_objects(&memory, &query).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["truncated"], false);
+        assert_eq!(report["gom"], hex(GOM));
+        assert_eq!(names(&report), ["Main Camera", "Player"]);
+        assert_eq!(report["lists"][0]["stopped"], "null");
+        assert_eq!(report["lists"][0]["nodes"], 2);
+        for slot in 0..2 {
+            let [node, object, array, component, first, second] = parts(slot);
+            let found = &report["objects"][slot];
+            assert_eq!(found["node"], hex(node));
+            assert_eq!(found["object"], hex(object));
+            assert_eq!(found["component_array"], hex(array));
+            assert_eq!(found["component_count"], 2);
+            let components = &found["components"];
+            assert_eq!(components[0]["native"], hex(Memory::native(slot)));
+            assert_eq!(components[0]["managed"], hex(first));
+            assert_eq!(components[0]["transform"], true);
+            assert_eq!(components[1]["native"], hex(component));
+            assert_eq!(components[1]["managed"], hex(second));
+            assert_eq!(components[1]["transform"], false);
+        }
+    }
+
+    #[test]
+    fn a_name_picks_objects_and_limits_bound_the_walk() {
+        let memory = game_objects(&["Player A", "Tree", "Player B", "Player C"]);
+        let lists = [0x18];
+        let player = query(&lists, Some("Player"));
+        let report = inspect_game_objects(&memory, &player).unwrap();
+        assert_eq!(names(&report), ["Player A", "Player B", "Player C"]);
+
+        let two = GameObjectQuery {
+            limit: 2,
+            ..player.clone()
+        };
+        let report = inspect_game_objects(&memory, &two).unwrap();
+        assert_eq!(names(&report), ["Player A", "Player B"]);
+        assert_eq!(report["lists"][0]["stopped"], "object_limit");
+        assert_eq!(report["lists"][0]["nodes"], 3);
+        assert_eq!(report["truncated"], true);
+
+        let near = GameObjectQuery {
+            max_nodes: 2,
+            ..player
+        };
+        let report = inspect_game_objects(&memory, &near).unwrap();
+        assert_eq!(names(&report), ["Player A"]);
+        assert_eq!(report["lists"][0]["stopped"], "node_limit");
+        assert_eq!(report["truncated"], true);
+    }
+
+    #[test]
+    fn a_list_ends_at_its_end_pointer_or_where_it_repeats() {
+        let mut memory = game_objects(&["a", "b", "c"]);
+        memory.pointer(parts(2)[0] + 8, parts(1)[0]);
+        let report = inspect_game_objects(&memory, &query(&[0x18], None)).unwrap();
+        assert_eq!(names(&report), ["a", "b", "c"]);
+        assert_eq!(report["lists"][0]["stopped"], "cycle");
+
+        memory.pointer(GOM + 0x10, parts(2)[0]);
+        let report = inspect_game_objects(&memory, &query(&[0x18], None)).unwrap();
+        assert_eq!(names(&report), ["a", "b"]);
+        assert_eq!(report["lists"][0]["stopped"], "end");
+        assert_eq!(report["lists"][0]["end"], hex(parts(2)[0]));
+    }
+
+    #[test]
+    fn an_object_in_several_lists_is_reported_once() {
+        let mut memory = game_objects(&["a", "b"]);
+        memory.pointer(GOM + 0x30, parts(1)[0]);
+        let report = inspect_game_objects(&memory, &query(&[0x30, 0x18], None)).unwrap();
+        assert_eq!(names(&report), ["b", "a"]);
+        assert_eq!(report["objects"][0]["list"], "0x30");
+        assert_eq!(report["lists"][1]["nodes"], 2);
+    }
+
+    #[test]
+    fn a_malformed_node_keeps_its_error_and_the_objects_around_it() {
+        let mut memory = game_objects(&["a", "b", "c", "d"]);
+        // The second name is unreadable, and the third node leads nowhere.
+        memory.pointer(parts(1)[1] + 0x50, UNREADABLE);
+        memory.pointer(parts(2)[0] + 8, UNREADABLE);
+        let report = inspect_game_objects(&memory, &query(&[0x18], None)).unwrap();
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(names(&report), ["a", "c"]);
+        assert_eq!(report["objects"].as_array().unwrap().len(), 3);
+        let unnamed = &report["objects"][1];
+        assert_eq!(unnamed["name_error"]["stage"], "gameobject_name");
+        assert_eq!(unnamed["components"][0]["transform"], true);
+        let list = &report["lists"][0];
+        assert_eq!(list["stopped"], "error");
+        assert_eq!(list["nodes"], 4);
+        assert_eq!(list["error"]["stage"], "node_next");
+        assert_eq!(list["error"]["address"], hex(UNREADABLE + 8));
+        assert_eq!(list["node_errors"][0]["stage"], "node_object");
+        assert_eq!(list["node_errors"][0]["node"], hex(UNREADABLE));
+
+        // With a name, an object that may be the wanted one is an error of its node.
+        let report = inspect_game_objects(&memory, &query(&[0x18], Some("c"))).unwrap();
+        assert_eq!(names(&report), ["c"]);
+        let list = &report["lists"][0];
+        assert_eq!(list["node_error_count"], 2);
+        assert_eq!(list["node_errors"][0]["stage"], "gameobject_name");
+        assert_eq!(list["node_errors"][0]["node"], hex(parts(1)[0]));
+    }
+
+    #[test]
+    fn an_unreadable_manager_or_list_reports_its_stage() {
+        let mut memory = game_objects(&["a"]);
+        let pointed = GameObjectQuery {
+            manager: GameObjectManager::PointedToBy(UNREADABLE),
+            ..query(&[0x18], None)
+        };
+        let report = inspect_game_objects(&memory, &pointed).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error"]["stage"], "gom_pointer");
+
+        memory.pointer(GOM + 0x28, u64::MAX);
+        let report = inspect_game_objects(&memory, &query(&[0x28, 0x18], None)).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["lists"][0]["error"]["stage"], "node_next");
+        assert_eq!(names(&report), ["a"]);
+
+        let extreme = GameObjectQuery {
+            manager: GameObjectManager::At(u64::MAX),
+            ..query(&[0x18], None)
+        };
+        let report = inspect_game_objects(&memory, &extreme).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["lists"][0]["error"]["stage"], "list_first");
+    }
+
+    #[test]
+    fn a_query_out_of_range_is_refused() {
+        let memory = game_objects(&["a"]);
+        let good = query(&[0x18], None);
+        for bad in [
+            GameObjectQuery {
+                limit: 0,
+                ..good.clone()
+            },
+            GameObjectQuery {
+                limit: MAX_GAME_OBJECTS + 1,
+                ..good.clone()
+            },
+            GameObjectQuery {
+                max_nodes: 0,
+                ..good.clone()
+            },
+            GameObjectQuery {
+                max_nodes: MAX_LIST_NODES + 1,
+                ..good.clone()
+            },
+            GameObjectQuery {
+                lists: &[],
+                ..good.clone()
+            },
+            GameObjectQuery {
+                lists: &[0],
+                ..good.clone()
+            },
+            GameObjectQuery {
+                lists: &[0x18, 0x1c],
+                ..good.clone()
+            },
+        ] {
+            let failure = inspect_game_objects(&memory, &bad).unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn one_object_is_inspected_without_a_list() {
+        let mut memory = game_objects(&["Player"]);
+        let [_, object, array, component, first, _] = parts(0);
+        let report = inspect_game_object(&memory, object);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["name"], "Player");
+        assert_eq!(report["components"][0]["managed"], hex(first));
+
+        // A component without a managed object, then one whose handle leads nowhere.
+        memory.pointer(Memory::native(0) + 0x18, 1);
+        memory.pointer(component + 0x18, UNREADABLE);
+        let report = inspect_game_object(&memory, object);
+        assert_eq!(report["ok"], true, "{report}");
+        let components = &report["components"];
+        assert!(components[0].get("managed").is_none(), "{report}");
+        assert!(components[0].get("managed_error").is_none(), "{report}");
+        assert_eq!(components[1]["managed_handle"], hex(UNREADABLE));
+        assert_eq!(components[1]["managed_error"]["stage"], "component_managed");
+
+        // The components before the end of a bad array are kept.
+        let end = BASE + 0x10000 - 0x10;
+        memory.pointer(end + 8, component);
+        memory.pointer(object + 0x20, end);
+        memory.put(object + 0x30, &u32::MAX.to_le_bytes());
+        let report = inspect_game_object(&memory, object);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["components"].as_array().unwrap().len(), 1);
+        assert_eq!(report["components_truncated"], true);
+        assert_eq!(report["components_error"]["stage"], "component_native");
+
+        memory.pointer(object + 0x20, array);
+        let report = inspect_game_object(&memory, object);
+        let count = report["components"].as_array().unwrap().len();
+        assert_eq!(count, MAX_COMPONENTS as usize);
+
+        for address in [UNREADABLE, u64::MAX] {
+            let report = inspect_game_object(&memory, address);
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["name_error"]["stage"], "gameobject_name");
+            assert_eq!(report["components_error"]["stage"], "component_array");
+        }
+    }
+
+    #[test]
+    fn a_transform_is_the_one_its_hierarchy_has_at_its_index() {
+        let mut memory = game_objects(&["root", "child"]);
+        assert_eq!(check_native_transform(&memory, Memory::native(1)), Ok(()));
+        let report = inspect_native_transform(&memory, Memory::native(1), 1);
+        assert_eq!(report["nodes"][0]["name"], "child");
+
+        let stage = |memory: &Memory| {
+            let report = inspect_game_object(memory, parts(1)[1]);
+            assert_eq!(report["components"][0]["transform"], false);
+            report["components"][0]["transform_error"]["stage"].clone()
+        };
+        memory.put(Memory::native(1) + 0x30, &0i32.to_le_bytes());
+        assert_eq!(stage(&memory), "hierarchy_root_identity");
+        memory.put(Memory::native(1) + 0x30, &2i32.to_le_bytes());
+        assert_eq!(stage(&memory), "hierarchy_header");
+        memory.pointer(Memory::native(1) + 0x28, 0);
+        assert_eq!(stage(&memory), "hierarchy_header");
     }
 }
