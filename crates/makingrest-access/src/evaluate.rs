@@ -256,6 +256,7 @@ pub struct SceneEvaluationCache {
     robrun_battle_scan_at: u64,
     robrun_character_class: Option<u64>,
     robrun_views: Option<u64>,
+    robrun_views_refresh_at: u64,
     robrun_local: Option<u64>,
     robrun_rigs: HashMap<u64, RobRunRig>,
 }
@@ -1416,15 +1417,19 @@ fn unity_view_objects(
     out["screen_manager"] = json!(format!("0x{manager:x}"));
     let updater = unity_pointer(root, manager, 0x58, "screen_current_updater")?;
     out["current_updater"] = json!(format!("0x{updater:x}"));
-    let updater = robrun_views_updater(root, updater, battle_entities, 8, &mut 128).ok_or_else(|| {
-        json!({
-            "stage": "character_view_updater",
-            "address": format!("0x{updater:x}"),
-            "error": {"code": "UnityObjectNotFound", "message": "no updater owns the current battle entities"},
-        })
-    })?;
-    out["view_updater"] = json!(format!("0x{updater:x}"));
-    let dictionary = unity_pointer(root, updater, 0xe8, "character_view_dictionary")?;
+    let dictionary = match robrun_views_updater(root, updater, battle_entities, 8, &mut 128) {
+        Some(updater) => {
+            out["view_updater"] = json!(format!("0x{updater:x}"));
+            unity_pointer(root, updater, 0xe8, "character_view_dictionary")?
+        }
+        None => robrun_find_view_dictionary(root, role, battle).ok_or_else(|| {
+            json!({
+                "stage": "character_view_updater",
+                "address": format!("0x{updater:x}"),
+                "error": {"code": "UnityObjectNotFound", "message": "no updater owns the current battle entities"},
+            })
+        })?,
+    };
     out["view_dictionary"] = json!(format!("0x{dictionary:x}"));
     let count = unity_bytes(
         root,
@@ -1750,15 +1755,43 @@ fn robrun_find_view_dictionary(
     battle: u64,
 ) -> Option<u64> {
     let battle_entities = read_u64(root, battle + 0xc0).ok()?;
-    if let Ok(game) = robrun_root(root, role, &[0x28])
-        && let Ok(processor) = read_u64(root, game + 0x88)
-        && let Ok(manager) = read_u64(root, processor + 0x50)
-        && let Ok(updater) = read_u64(root, manager + 0x58)
-        && let Some(updater) = robrun_views_updater(root, updater, battle_entities, 8, &mut 128)
-    {
-        return read_u64(root, updater + 0xe8).ok();
+    let manager = robrun_root(root, role, &[0x28])
+        .and_then(|game| read_u64(root, game + 0x88))
+        .and_then(|processor| read_u64(root, processor + 0x50))
+        .ok();
+    if let Some(manager) = manager {
+        for offset in (0x10..=0x100).step_by(8) {
+            let Ok(candidate) = read_u64(root, manager + offset) else {
+                continue;
+            };
+            if let Some(updater) =
+                robrun_views_updater(root, candidate, battle_entities, 8, &mut 128)
+            {
+                return read_u64(root, updater + 0xe8).ok();
+            }
+        }
     }
-    None
+    // The current-screen slot can be null while the view updater is still alive. Find its exact
+    // owner reference, then validate both the owner and dictionary before accepting it.
+    robrun_heap_search(root, |address, bytes| {
+        for (index, value) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            if u64::from_le_bytes(*value) != battle_entities {
+                continue;
+            }
+            let Some(updater) = (address + index as u64 * 8).checked_sub(0x150) else {
+                continue;
+            };
+            let Ok(dictionary) = read_u64(root, updater + 0xe8) else {
+                continue;
+            };
+            if read_i32(root, dictionary + DICTIONARY_COUNT)
+                .is_ok_and(|count| (0..=4096).contains(&count))
+            {
+                return Some(dictionary);
+            }
+        }
+        None
+    })
 }
 
 fn evaluate_robrun_rigs(
@@ -1774,11 +1807,19 @@ fn evaluate_robrun_rigs(
         return poses;
     }
     let dictionary = match cache.robrun_views {
-        Some(dictionary) => dictionary,
-        None => {
-            let dictionary = robrun_find_view_dictionary(root, role, battle).unwrap_or(0);
-            cache.robrun_views = Some(dictionary);
-            dictionary
+        Some(dictionary) if dictionary != 0 => dictionary,
+        cached => {
+            let now = now_ms();
+            if cached.is_some() && now.saturating_sub(cache.robrun_views_refresh_at) < 1_000 {
+                0
+            } else {
+                cache.robrun_views_refresh_at = now;
+                let dictionary = robrun_find_view_dictionary(root, role, battle).unwrap_or(0);
+                // A screen can publish its views after the battle roster. Retry a transient miss,
+                // but not on every streamed frame.
+                cache.robrun_views = Some(dictionary);
+                dictionary
+            }
         }
     };
     if dictionary == 0 {

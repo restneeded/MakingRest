@@ -269,6 +269,21 @@ fn the_intermediate_game_class_name_is_not_a_scene_requirement() {
 }
 
 #[test]
+fn a_live_view_owner_is_found_without_the_current_screen_slot() {
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    memory.pointer(BASE + 0x3400 + 0x58, 0);
+    memory.pointer(BASE + 0x3400 + 0x38, BASE + 0x3800);
+    memory.pointer(BASE + 0x3800 + 0x150, BASE + 0x3200);
+    memory.pointer(BASE + 0x3800 + 0xe8, DICTIONARY);
+    let report = memory.objects(None);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["view_dictionary"], format!("0x{DICTIONARY:x}"));
+    assert_eq!(report["objects"][0]["view"], format!("0x{VIEW:x}"));
+}
+
+#[test]
 fn a_failed_hop_keeps_the_hops_before_it() {
     for (address, stage, kept) in [
         (GAME + 0xd0, "battle_root", "game"),
