@@ -24,6 +24,8 @@ STATE = pathlib.Path(os.environ["RESTMEMORY_STATE_DIR"], "api-test.json")
 TLS = ssl.create_default_context()
 # The only readiness that an installation can submit.
 UNVERIFIED = "implemented_but_live_unverified"
+# In Unix milliseconds. It is fixed, so that check can make the same artifacts again.
+LEARNED_AT = 1_750_000_000_123
 
 
 class Failed(Exception):
@@ -72,7 +74,7 @@ def enrol():
 
 def envelope(binary, key, revision, readiness=UNVERIFIED):
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "game_slug": "deployment-test",
         "binary_sha256": binary,
         "module_name": "test.exe",
@@ -88,7 +90,28 @@ def envelope(binary, key, revision, readiness=UNVERIFIED):
         "readiness": readiness,
         "valid_from": None,
         "valid_until": None,
+        "provenance": "static_tool",
+        "learned_at": LEARNED_AT,
     }
+
+
+def version_1(artifact):
+    """The same artifact as from before there were provenance and learned_at."""
+    old = {**artifact, "schema_version": 1}
+    del old["provenance"], old["learned_at"]
+    return old
+
+
+def skeleton(binary, revision, key="bone_link/bone_links", **changes):
+    """A semantic skeleton in its canonical order, apart from the changes to its value."""
+    value = {
+        "root": "spine_1",
+        "joints": ["spine_1", "neck", "head_1", "left_arm_0"],
+        "links": [["spine_1", "neck"], ["neck", "head_1"], ["neck", "left_arm_0"]],
+        **changes,
+    }
+    artifact = envelope(binary, key, revision)
+    return {**artifact, "artifact_role": "bone_link", "artifact_value": value}
 
 
 def submission(credentials, artifact, **changes):
@@ -159,6 +182,87 @@ def latest():
 
 def admin(what, wanted, action, body=None, error=None):
     return answer(what, wanted, ADMIN, "POST", f"/v1/admin/{action}", body or {}, error)
+
+
+def write_version_1(ours):
+    """Returns the hashes of a slot with both schema versions. Its head has version 1."""
+    binary = secrets.token_hex(32)
+    old = version_1(envelope(binary, "camera/a", 1))
+    new = envelope(binary, "camera/a", 2)
+    validated = version_1(envelope(binary, "camera/a", 3, "validated"))
+
+    one = store("a version 1 artifact is stored", ours, old)
+    stored("the version 1 artifact can be read", one, old)
+    expect("the version 1 artifact is current", current(binary, "implementation") == [old])
+    before = latest()
+    expect("the snapshot has the version 1 artifact", one in before["artifacts"])
+
+    body = submission(ours, {**version_1(new), "provenance": "static_tool"})
+    submit("version 1 with a provenance is refused", 422, body, "invalid_artifact")
+    body = submission(ours, {**version_1(new), "schema_version": 2})
+    submit("version 2 without its fields is refused", 422, body, "invalid_artifact")
+    expect("refused versions make no snapshot", latest() == before)
+    expect("refused versions change nothing", current(binary, "implementation") == [old])
+
+    two = store("version 2 follows version 1", ours, new)
+    expect("only version 2 is current", current(binary, "implementation") == [new])
+    replaced = latest()["artifacts"]
+    expect("the snapshot has only version 2", two in replaced and one not in replaced)
+    three = transition("an administrator validates version 1 after version 2", validated)
+    expect("the validated version 1 artifact is live", current(binary) == [validated])
+    replaced = latest()["artifacts"]
+    expect("the snapshot has only the validated one", three in replaced and two not in replaced)
+    for digest, artifact in ((one, old), (two, new), (three, validated)):
+        what = f"revision {artifact['revision']} of both versions is in the history"
+        stored(what, digest, artifact)
+    return [one, two, three]
+
+
+def write_skeleton(ours):
+    """Returns the hashes of a semantic skeleton, and its current revision."""
+    binary = secrets.token_hex(32)
+    first, second = skeleton(binary, 1), skeleton(binary, 2)
+
+    one = store("a skeleton is stored", ours, first)
+    stored("the skeleton can be read", one, first)
+    expect("the skeleton is current", current(binary, "implementation") == [first])
+    expect("an unverified skeleton is no live support", current(binary) == [])
+    before = latest()
+    expect("the snapshot has the skeleton", one in before["artifacts"])
+
+    neck = ["spine_1", "neck"]
+    refused = {
+        "a link to an undeclared joint": {"links": [neck, ["neck", "head_2"]]},
+        "an undeclared root": {"root": "head_2"},
+        "an unknown joint": {"joints": ["spine_1", "neck", "pelvis"], "links": [neck]},
+        "a link that is there twice": {"links": [neck, neck[::-1]]},
+    }
+    for what, changes in refused.items():
+        body = submission(ours, skeleton(binary, 2, **changes))
+        submit(f"a skeleton with {what} is refused", 422, body, "invalid_artifact")
+    # As the first revision of another slot, and from an administrator.
+    body = trusted(skeleton(binary, 1, "bone_link/other", links=[[0, 1]]))
+    what = "a trusted skeleton with bone indices is refused"
+    admin(what, 422, "artifacts", body, "invalid_artifact")
+    expect("refused skeletons make no snapshot", latest() == before)
+    expect("refused skeletons change nothing", current(binary, "implementation") == [first])
+
+    # The order has no meaning, and what is stored has the canonical one.
+    value = second["artifact_value"]
+    links = [link[::-1] for link in reversed(value["links"])]
+    shuffled = skeleton(binary, 2, joints=value["joints"][::-1], links=links)
+    two = store("a skeleton in another order is stored", ours, shuffled)
+    stored("it has the canonical order", two, second)
+    expect("the canonical skeleton is current", current(binary, "implementation") == [second])
+    replaced = latest()["artifacts"]
+    expect("the snapshot has only the new skeleton", two in replaced and one not in replaced)
+
+    # A client that kept the older snapshot can still verify it and get what it names.
+    path = f"/v1/snapshots/{before['snapshot_sequence']}"
+    kept = manifest(answer("the older snapshot can be read", 200, PUBLIC, "GET", path))
+    expect("the older snapshot is unchanged", kept == before)
+    stored("the skeleton of the older snapshot can be read", one, first)
+    return [one, two], second
 
 
 def write():
@@ -241,6 +345,10 @@ def write():
     for purpose in ("live_support", "implementation"):
         expect(f"refused requests stored nothing for {purpose}", current(binary, purpose) == [])
 
+    # Schema versions and skeletons, each with a binary of its own
+    versions = write_version_1(ours)
+    skeletons, skeleton_head = write_skeleton(ours)
+
     # Memory
     body = submission(ours, first)
     one = json.loads(submit("an artifact is stored", 201, body))["content_hash"]
@@ -297,6 +405,8 @@ def write():
     expect("the rollback has a new number", back[number] == after[number] + 1)
     expect("the rollback keeps the retraction", four in back["retractions"])
     expect("the rollback lacks the retracted artifact", three not in back["artifacts"])
+    expect("the rollback keeps the version 1 artifact", versions[-1] in back["artifacts"])
+    expect("the rollback keeps the skeleton", skeletons[-1] in back["artifacts"])
     expect("clients get the rollback", latest() == back)
     admin("publishing is paused", 200, "pause")
     try:
@@ -314,7 +424,8 @@ def write():
         "ours": ours,
         "revoked": revoked,
         "binary": binary,
-        "hashes": [one, two, three, four, last],
+        "hashes": [one, two, three, four, last, *versions, *skeletons],
+        "skeleton": skeleton_head,
         "sequence": back[number],
         "diagnostics": request_id,
         "diagnostics_sha256": hashlib.sha256(bundle).hexdigest(),
@@ -342,6 +453,9 @@ def check(state, diagnostics=True):
         stored(f"artifact {number} is still there", digest)
     kept = envelope(state["binary"], "camera/kept", 1, "validated")
     expect("the current artifact is still current", kept in current(state["binary"]))
+    skeleton_head = state["skeleton"]
+    found = current(skeleton_head["binary_sha256"], "implementation")
+    expect("the current skeleton is still current", found == [skeleton_head])
     expect("its number is the same", latest()["snapshot_sequence"] == state["sequence"])
     # The conflict comes after the token was accepted, and nothing is stored. Only an unverified
     # artifact gets that far.
