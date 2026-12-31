@@ -81,6 +81,34 @@ where
                 },
                 None => failure("the target is not attached"),
             },
+            BridgeOp::ReadBatch { reads } => match backend.as_ref() {
+                Some(backend) => {
+                    let mut joined = Vec::new();
+                    let mut failed = None;
+                    for read in reads {
+                        match backend.read(read.address, read.len) {
+                            Ok(data) if data.len() == read.len => joined.extend(data),
+                            Ok(data) => {
+                                failed = Some(format!(
+                                    "the driver returned {} bytes when {} were requested",
+                                    data.len(),
+                                    read.len
+                                ));
+                                break;
+                            }
+                            Err(message) => {
+                                failed = Some(message);
+                                break;
+                            }
+                        }
+                    }
+                    match failed {
+                        Some(message) => failure(message),
+                        None => BridgeReply::Data { data: joined },
+                    }
+                }
+                None => failure("the target is not attached"),
+            },
             BridgeOp::Modules => match backend.as_ref() {
                 Some(backend) => match backend.modules() {
                     Ok(modules) if !modules.is_empty() => BridgeReply::Modules {

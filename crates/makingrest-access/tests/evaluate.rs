@@ -10,8 +10,8 @@ use makingrest_access::scene::ProjectionStatus::{
 };
 use makingrest_access::scene::{self, Matrix4, Vector3};
 use makingrest_access::{
-    FrameStamp, MemoryAccess, ModuleInfo, Region, RootInfo, SceneFrame, evaluate_role,
-    evaluate_scene_at,
+    FrameStamp, MemoryAccess, ModuleInfo, Region, RootInfo, SceneEvaluationCache, SceneFrame,
+    evaluate_role, evaluate_scene_at, evaluate_scene_at_cached,
 };
 use makingrest_bindb::visual::{Feature, InvalidRole, Location, ReadyRole, VisualStatus};
 use makingrest_wbcore::{AddressRef, FactStatus, PointerPath, TypedFailure, WbResult};
@@ -1212,11 +1212,36 @@ fn a_scene_has_the_camera_and_every_entity() {
     // The camera and the list are read once, whatever the number of entities.
     let mut reads = vec![(CAMERA, 64), (0x1008, 8)];
     reads.extend((0..3).map(|index| (SCENE_LIST + index * 8, 8)));
+    // All world pointers and then all world positions are fetched as two batches. Heads keep
+    // their ordinary per-entity reads.
+    reads.extend([entity(0), entity(1)].map(|base| (base + 0x8, 8)));
+    reads.extend([entity(0), entity(1)].map(|base| (base + 0x50, 12)));
     for base in [entity(0), entity(1)] {
-        reads.extend([(base + 0x8, 8), (base + 0x50, 12)]);
         reads.extend([(base + 0x8, 8), (base + 0x60, 12)]);
     }
     assert_eq!(root.reads(), reads);
+}
+
+#[test]
+fn a_stream_cache_reads_only_live_positions_after_its_first_frame() {
+    let root = scene_root(&[(SHOWN, FARTHER), (FARTHER, SHOWN)]);
+    let mut cache = SceneEvaluationCache::default();
+    let stamp = || FrameStamp {
+        sequence: 0,
+        timestamp_ms: 0,
+    };
+    for _ in 0..2 {
+        evaluate_scene_at_cached(&root, &visual(), 800, 400, 10, stamp(), &mut cache).unwrap();
+    }
+    let reads = root.reads();
+    let second = &reads[13..];
+    let mut expected = vec![(CAMERA, 64), (0x1008, 8)];
+    expected.extend((0..3).map(|index| (SCENE_LIST + index * 8, 8)));
+    expected.extend([entity(0), entity(1)].map(|base| (base + 0x50, 12)));
+    for base in [entity(0), entity(1)] {
+        expected.extend([(base + 0x8, 8), (base + 0x60, 12)]);
+    }
+    assert_eq!(second, expected);
 }
 
 #[test]

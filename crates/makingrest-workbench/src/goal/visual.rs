@@ -4,7 +4,10 @@ use super::bind::{batch_entries, batch_text, evidence_items, target_binary};
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Args;
-use makingrest_access::{FrameStamp, SceneFailure, SceneFrame, classify_scene, evaluate_scene_at};
+use makingrest_access::{
+    FrameStamp, SceneEvaluationCache, SceneFailure, SceneFrame, classify_scene,
+    evaluate_scene_at_cached,
+};
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::source::Provenance;
@@ -191,9 +194,10 @@ pub struct VisualCheckArgs {
     /// The most entities to read, up to 3000.
     #[arg(long, default_value_t = 3000)]
     maximum: usize,
-    /// How many times to read them, up to 120. With more than 1, a frame must differ from
-    /// the others and the `classification` must be NoFailure, except with --stream. A failed
-    /// check also has the frames and the classification, such as StaleTransform or StaleVisibility.
+    /// How many times to read them, up to 120 without --stream. With more than 1, a frame must
+    /// differ from the others and the `classification` must be NoFailure, except with --stream.
+    /// A failed check also has the frames and the classification, such as StaleTransform or
+    /// StaleVisibility. A stream can be effectively unbounded so its provider stays open.
     #[arg(long, default_value_t = 1)]
     frames: u32,
     /// The milliseconds to wait between frames, up to 1000.
@@ -235,10 +239,10 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         interval_ms,
         stream,
     } = args;
-    if !(1..=120).contains(&frames) {
+    if frames == 0 || (!stream && frames > 120) {
         return Err(TypedFailure::invalid_argument(
             format!("frames is {frames}"),
-            "pass --frames from 1 to 120",
+            "pass --frames from 1 to 120, or more with --stream",
         ));
     }
     if interval_ms > 1000 {
@@ -250,7 +254,7 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     if stream && frames == 1 {
         return Err(TypedFailure::invalid_argument(
             "a stream needs more than 1 frame",
-            "pass --frames from 2 to 120 with --stream, or leave --stream out",
+            "pass --frames of at least 2 with --stream, or leave --stream out",
         ));
     }
     let mut binary_id = target_binary(binary.as_deref(), session)?;
@@ -315,12 +319,21 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     let (_, root) = common::open_target(None, true, "auto", None)?;
     // The system clock can be set back during the check, so it is read only once.
     let (started_ms, started) = (now_ms(), Instant::now());
-    let evaluate = |sequence: u32| {
+    let mut cache = SceneEvaluationCache::default();
+    let mut evaluate = |sequence: u32| {
         let stamp = FrameStamp {
             sequence: sequence.into(),
             timestamp_ms: started_ms + started.elapsed().as_millis() as u64,
         };
-        evaluate_scene_at(root.as_ref(), &visual, width, height, maximum, stamp)
+        evaluate_scene_at_cached(
+            root.as_ref(),
+            &visual,
+            width,
+            height,
+            maximum,
+            stamp,
+            &mut cache,
+        )
     };
     if frames == 1 {
         common::print_json(&evaluate(0)?)?;

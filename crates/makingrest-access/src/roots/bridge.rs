@@ -36,6 +36,10 @@ pub enum BridgeOp {
         address: u64,
         len: usize,
     },
+    /// Reads independent addresses and returns their bytes concatenated in request order.
+    ReadBatch {
+        reads: Vec<BridgeRead>,
+    },
     Write {
         address: u64,
         #[serde(with = "hex_data")]
@@ -45,6 +49,13 @@ pub enum BridgeOp {
     Modules,
     /// List the memory regions. Only sent to a bridge that said it can.
     Regions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeRead {
+    pub address: u64,
+    pub len: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +224,7 @@ impl BridgeRequest {
         let data_len = match &self.request {
             BridgeOp::Hello { .. } | BridgeOp::Modules | BridgeOp::Regions => 0,
             BridgeOp::Read { len, .. } => *len,
+            BridgeOp::ReadBatch { reads } => reads.iter().map(|read| read.len).sum::<usize>(),
             BridgeOp::Write { data, .. } => data.len(),
         };
         let limit = config.max_data_bytes();
@@ -278,6 +290,15 @@ impl BridgeRequest {
                     )));
                 }
             }
+            (BridgeOp::ReadBatch { reads }, BridgeReply::Data { data }) => {
+                let wanted = reads.iter().map(|read| read.len).sum::<usize>();
+                if data.len() != wanted {
+                    return Err(malformed(format!(
+                        "asked for {wanted} batched bytes, got {}",
+                        data.len()
+                    )));
+                }
+            }
             (BridgeOp::Write { address, data }, BridgeReply::Written { len }) => {
                 if *len < data.len() {
                     return Err(TypedFailure::new(
@@ -330,6 +351,11 @@ impl BridgeRequest {
                 "check the bridge and its driver are working",
             ),
             BridgeOp::Read { address, len } => TypedFailure::read_failed(*address, *len, text),
+            BridgeOp::ReadBatch { .. } => TypedFailure::new(
+                "BridgeFailed",
+                format!("the bridge could not read the batch: {text}"),
+                "retry the reads separately",
+            ),
             BridgeOp::Write { address, .. } => TypedFailure::write_failed(*address, text),
             BridgeOp::Modules => TypedFailure::new(
                 "ModulesUnavailable",
@@ -465,6 +491,32 @@ impl MemoryAccess for BridgeRoot {
             BridgeReply::Data { data } => Ok(data),
             _ => Err(malformed("the result does not answer this request")),
         }
+    }
+
+    fn read_batch(&self, reads: &[(u64, usize)]) -> WbResult<Vec<Vec<u8>>> {
+        if reads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = reads
+            .iter()
+            .map(|&(address, len)| BridgeRead { address, len })
+            .collect::<Vec<_>>();
+        let response = self.request(BridgeOp::ReadBatch { reads: request });
+        let Ok(BridgeReply::Data { data }) = response else {
+            // Protocol-2 bridges predating batches, and a failed item, retain the old exact
+            // per-address behavior rather than making a whole scene unavailable.
+            return reads
+                .iter()
+                .map(|&(addr, len)| self.read_exact(addr, len))
+                .collect();
+        };
+        let mut offset = 0;
+        let mut output = Vec::with_capacity(reads.len());
+        for &(_, len) in reads {
+            output.push(data[offset..offset + len].to_vec());
+            offset += len;
+        }
+        Ok(output)
     }
 
     fn write(&self, addr: u64, bytes: &[u8]) -> WbResult<()> {

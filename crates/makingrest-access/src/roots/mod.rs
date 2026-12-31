@@ -94,6 +94,15 @@ pub trait MemoryAccess: Send {
         }
         Ok(bytes)
     }
+
+    /// Reads unrelated addresses in one provider round trip when supported. The default keeps
+    /// the exact per-address behavior for process, DMA, and simpler external bridges.
+    fn read_batch(&self, reads: &[(u64, usize)]) -> WbResult<Vec<Vec<u8>>> {
+        reads
+            .iter()
+            .map(|&(addr, len)| self.read_exact(addr, len))
+            .collect()
+    }
 }
 
 /// The module containing `addr`.

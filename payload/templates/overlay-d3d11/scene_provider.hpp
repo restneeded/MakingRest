@@ -707,7 +707,7 @@ private:
         const std::wstring exe = workbench();
         if (exe.empty()) return false;
         std::wstring command = L"\"" + exe +
-                               L"\" goal visual-check --stream --frames 120 --interval-ms 0"
+                               L"\" goal visual-check --stream --frames 4294967295 --interval-ms 0"
                                L" --width " + std::to_wstring(width_) +
                                L" --height " + std::to_wstring(height_);
 

@@ -8,6 +8,7 @@ use makingrest_bindb::visual::{
 };
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
+use std::collections::HashMap;
 
 const POINTER_SIZE: usize = 8;
 /// The most entries an entity list can be asked for.
@@ -231,6 +232,37 @@ pub fn evaluate_scene_at(
     maximum: usize,
     stamp: FrameStamp,
 ) -> WbResult<SceneFrame> {
+    evaluate_scene_at_cached(
+        root,
+        visual,
+        width,
+        height,
+        maximum,
+        stamp,
+        &mut SceneEvaluationCache::default(),
+    )
+}
+
+/// Stable entity transform addresses reused by one continuous scene stream. Coordinates, the
+/// camera, roster, visibility, and bones are still read afresh for every frame.
+#[derive(Default)]
+pub struct SceneEvaluationCache {
+    world_addresses: HashMap<u64, u64>,
+    robrun_battle: Option<u64>,
+    robrun_dictionary: Option<u64>,
+    robrun_local: Option<u64>,
+}
+
+/// Like [`evaluate_scene_at`], retaining stable transform pointers between frames of one stream.
+pub fn evaluate_scene_at_cached(
+    root: &dyn MemoryAccess,
+    visual: &VisualStatus,
+    width: u32,
+    height: u32,
+    maximum: usize,
+    stamp: FrameStamp,
+    cache: &mut SceneEvaluationCache,
+) -> WbResult<SceneFrame> {
     if !visual.ready() {
         return Err(TypedFailure::invalid_argument(
             format!(
@@ -279,15 +311,35 @@ pub fn evaluate_scene_at(
         .map(BoneVisibility::new)
         .transpose()?;
 
+    let robrun_battle = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
+        match cache.robrun_battle {
+            Some(battle) => Some(battle),
+            None => {
+                let battle = robrun_battle(root, view_matrix, &[])?;
+                cache.robrun_battle = Some(battle);
+                Some(battle)
+            }
+        }
+    } else {
+        None
+    };
     let camera = match view_matrix.ty.as_deref() {
         Some(UNITY_CAMERA) => unity_camera(root, view_matrix)?,
-        Some(ROBRUN_CAMERA) => robrun_camera(root, view_matrix, width, height)?,
+        Some(ROBRUN_CAMERA) => {
+            robrun_camera_at(root, view_matrix, width, height, robrun_battle.unwrap())?
+        }
         _ => evaluate_role(root, view_matrix)?,
     };
     // Without entities nothing else would reject a camera of the wrong type.
     let matrix = decode_matrix(&camera)?;
     let local_player = find("local_player")
-        .map(|role| evaluate_role(root, role))
+        .map(|role| {
+            if let (Some(battle), Some(ROBRUN_LOCAL_PLAYER)) = (robrun_battle, role.ty.as_deref()) {
+                evaluate_robrun_local(root, role, battle, &mut cache.robrun_local)
+            } else {
+                evaluate_role(root, role)
+            }
+        })
         .transpose()?
         .map(|local| {
             let bytes: [u8; 8] = local.bytes.as_slice().try_into().map_err(|_| {
@@ -299,7 +351,27 @@ pub fn evaluate_scene_at(
             Ok::<_, TypedFailure>(u64::from_le_bytes(bytes))
         })
         .transpose()?;
-    let listed = evaluate_entity_list(root, entity_list, list_stride, maximum)?;
+    let listed =
+        if let (Some(battle), Some(ROBRUN_ENTITIES)) = (robrun_battle, entity_list.ty.as_deref()) {
+            let dictionary = match cache.robrun_dictionary {
+                Some(dictionary) => dictionary,
+                None => {
+                    let dictionary = robrun_battle_tail(root, entity_list, battle, &[0x518, 0x18])?;
+                    cache.robrun_dictionary = Some(dictionary);
+                    dictionary
+                }
+            };
+            il2cpp_dictionary_entities(root, dictionary, maximum)?
+        } else {
+            evaluate_entity_list(root, entity_list, list_stride, maximum)?
+        };
+    let mut batched_world = evaluate_entity_vectors(
+        root,
+        &listed,
+        local_player,
+        world_position,
+        &mut cache.world_addresses,
+    );
     let project = |role: &EvaluatedRole| {
         project_role(&camera, role, width, height).map(|projected| match projected {
             Ok(point) => (Some(point), ProjectionStatus::OnScreen),
@@ -328,10 +400,17 @@ pub fn evaluate_scene_at(
                 error,
             })
         };
-        let positions = read(world_position)
+        let positions = batched_world
+            .remove(&entity)
+            .map(Ok)
+            .unwrap_or_else(|| read(world_position))
             .and_then(|world| Ok((world, head_position.map(read).transpose()?)));
         match positions {
             Ok((world, head)) => {
+                let head = head.or_else(|| {
+                    (entity_list.ty.as_deref() == Some(ROBRUN_ENTITIES))
+                        .then(|| robrun_head(&world))
+                });
                 let (world_screen, world_status) = project(&world)?;
                 let projected = head.as_ref().map(project).transpose()?;
                 let visibility_bound = visibility.is_some();
@@ -643,6 +722,28 @@ fn check_type(role: &ReadyRole, types: &[&str]) -> WbResult<()> {
     ))
 }
 
+fn evaluate_robrun_local(
+    root: &dyn MemoryAccess,
+    ready: &ReadyRole,
+    battle: u64,
+    cached: &mut Option<u64>,
+) -> WbResult<EvaluatedRole> {
+    let entity = match *cached {
+        Some(entity) => entity,
+        None => {
+            let entity = robrun_battle_tail(root, ready, battle, &[0x4a0, 0x88, 0x20])?;
+            *cached = Some(entity);
+            entity
+        }
+    };
+    Ok(EvaluatedRole {
+        role: ready.role,
+        address: entity,
+        ty: "ptr".into(),
+        bytes: entity.to_le_bytes().to_vec(),
+    })
+}
+
 /// Resolves a role that is an address or a pointer path, and reads exactly the bytes of its
 /// type. Any other location or type is refused before the target is read, and so is a read
 /// that is larger than the root allows.
@@ -711,6 +812,75 @@ fn entity_place(entity_base: u64, role: &ReadyRole) -> WbResult<(u64, &[u64])> {
         ));
     };
     Ok((add_offset(role, entity_base, *first)?, rest))
+}
+
+/// Resolves a roster's two-hop vectors with two provider batches. Any unsupported layout or
+/// failed item is left for the ordinary per-entity path, which also preserves its exact error.
+fn evaluate_entity_vectors(
+    root: &dyn MemoryAccess,
+    entities: &[u64],
+    local_player: Option<u64>,
+    role: &ReadyRole,
+    cache: &mut HashMap<u64, u64>,
+) -> HashMap<u64, EvaluatedRole> {
+    let mut resolved = HashMap::new();
+    if role.ty.as_deref() != Some(BONE_TYPE) {
+        return resolved;
+    }
+    let pending = entities
+        .iter()
+        .filter(|entity| Some(**entity) != local_player)
+        .filter_map(|&entity| match entity_place(entity, role) {
+            Ok((first, [offset])) => Some((entity, first, *offset)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    cache.retain(|entity, _| pending.iter().any(|(found, _, _)| found == entity));
+    let uncached = pending
+        .iter()
+        .filter(|(entity, _, _)| !cache.contains_key(entity))
+        .copied()
+        .collect::<Vec<_>>();
+    let Ok(pointers) = root.read_batch(
+        &uncached
+            .iter()
+            .map(|&(_, first, _)| (first, POINTER_SIZE))
+            .collect::<Vec<_>>(),
+    ) else {
+        return resolved;
+    };
+    for (&(entity, _, offset), bytes) in uncached.iter().zip(pointers) {
+        let Ok(pointer) = bytes.try_into().map(u64::from_le_bytes) else {
+            continue;
+        };
+        if let Some(address) = pointer.checked_add(offset) {
+            cache.insert(entity, address);
+        }
+    }
+    let addresses = pending
+        .iter()
+        .filter_map(|&(entity, _, _)| Some((entity, cache.get(&entity).copied()?)))
+        .collect::<Vec<_>>();
+    let Ok(vectors) = root.read_batch(
+        &addresses
+            .iter()
+            .map(|&(_, address)| (address, BONE_SIZE))
+            .collect::<Vec<_>>(),
+    ) else {
+        return resolved;
+    };
+    for ((entity, address), bytes) in addresses.into_iter().zip(vectors) {
+        resolved.insert(
+            entity,
+            EvaluatedRole {
+                role: role.role,
+                address,
+                ty: role.ty.clone().unwrap_or_else(|| BONE_TYPE.into()),
+                bytes,
+            },
+        );
+    }
+    resolved
 }
 
 /// Follows a pointer for each of `offsets`, from the one at `first`.
@@ -887,9 +1057,16 @@ fn il2cpp_dictionary_entities(
     }
     let entries = read_u64(root, dictionary + DICTIONARY_ENTRIES)?;
     let mut entities = Vec::new();
-    for index in 0..count {
-        let address = entries + index as u64 * DICTIONARY_ENTRY_SIZE + DICTIONARY_VALUE;
-        let entity = read_u64(root, address)?;
+    if count == 0 {
+        return Ok(entities);
+    }
+    let stride = DICTIONARY_ENTRY_SIZE as usize;
+    let bytes = root.read_exact(
+        entries + DICTIONARY_VALUE,
+        (count - 1) * stride + POINTER_SIZE,
+    )?;
+    for slot in bytes.chunks_exact(stride) {
+        let entity = u64::from_le_bytes(slot[..POINTER_SIZE].try_into().unwrap());
         if entity != 0 && !entities.contains(&entity) {
             entities.push(entity);
         }
@@ -1044,28 +1221,52 @@ fn robrun_battle(root: &dyn MemoryAccess, role: &ReadyRole, tail: &[u64]) -> WbR
     )
 }
 
-fn robrun_camera(
+fn robrun_battle_tail(
+    root: &dyn MemoryAccess,
+    _role: &ReadyRole,
+    battle: u64,
+    tail: &[u64],
+) -> WbResult<u64> {
+    tail.iter()
+        .try_fold(battle, |address, &offset| read_u64(root, address + offset))
+}
+
+/// ROB RUN has no separate head recipe. Its researched character ESP uses 1.75 m above the
+/// feet for a standing character, which also gives the overlay a perspective-scaled box height.
+fn robrun_head(world: &EvaluatedRole) -> EvaluatedRole {
+    let mut head = world.clone();
+    head.role = "head_position";
+    if let Some(bytes) = head.bytes.get_mut(4..8) {
+        let height = f32::from_le_bytes(bytes.try_into().unwrap()) + 1.75;
+        bytes.copy_from_slice(&height.to_le_bytes());
+    }
+    head
+}
+
+fn robrun_camera_at(
     root: &dyn MemoryAccess,
     role: &ReadyRole,
     width: u32,
     height: u32,
+    battle: u64,
 ) -> WbResult<EvaluatedRole> {
-    let model = robrun_battle(root, role, &[0x360])?;
-    let vector = |offset| {
-        let bytes = root.read_exact(model + offset, 12)?;
-        let (chunks, []) = bytes.as_chunks::<4>() else {
+    let model = robrun_battle_tail(root, role, battle, &[0x360])?;
+    let camera = root.read_exact(model + ROBRUN_UP, 0x44)?;
+    let vector = |offset: u64| {
+        let start = (offset - ROBRUN_UP) as usize;
+        let (chunks, []) = camera[start..start + 12].as_chunks::<4>() else {
             unreachable!()
         };
-        Ok::<_, TypedFailure>([
+        [
             f32::from_le_bytes(chunks[0]).into(),
             f32::from_le_bytes(chunks[1]).into(),
             f32::from_le_bytes(chunks[2]).into(),
-        ])
+        ]
     };
-    let position = vector(ROBRUN_POSITION)?;
-    let forward = vector(ROBRUN_FORWARD)?;
-    let right = vector(ROBRUN_RIGHT)?;
-    let up = vector(ROBRUN_UP)?;
+    let position = vector(ROBRUN_POSITION);
+    let forward = vector(ROBRUN_FORWARD);
+    let right = vector(ROBRUN_RIGHT);
+    let up = vector(ROBRUN_UP);
     let normalize = |v: [f64; 3]| {
         let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
         (length > 1e-6 && length.is_finite()).then(|| v.map(|x| x / length))
@@ -1082,16 +1283,25 @@ fn robrun_camera(
         ));
     };
     let tangent = (ROBRUN_FOV_DEGREES.to_radians() / 2.0).tan();
-    let mut matrix = [0.0; 16];
-    for column in 0..3 {
-        matrix[column * 4] = right[column] / (tangent * f64::from(width) / f64::from(height));
-        matrix[column * 4 + 1] = up[column] / tangent;
-        matrix[column * 4 + 2] = forward[column];
-    }
-    matrix[12] = -(right[0] * position[0] + right[1] * position[1] + right[2] * position[2])
-        / (tangent * f64::from(width) / f64::from(height));
-    matrix[13] = -(up[0] * position[0] + up[1] * position[1] + up[2] * position[2]) / tangent;
-    matrix[14] = -(forward[0] * position[0] + forward[1] * position[1] + forward[2] * position[2]);
+    let horizontal = tangent * f64::from(width) / f64::from(height);
+    let matrix = [
+        right[0] / horizontal,
+        right[1] / horizontal,
+        right[2] / horizontal,
+        -(right[0] * position[0] + right[1] * position[1] + right[2] * position[2]) / horizontal,
+        up[0] / tangent,
+        up[1] / tangent,
+        up[2] / tangent,
+        -(up[0] * position[0] + up[1] * position[1] + up[2] * position[2]) / tangent,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        forward[0],
+        forward[1],
+        forward[2],
+        -(forward[0] * position[0] + forward[1] * position[1] + forward[2] * position[2]),
+    ];
     let bytes = matrix
         .into_iter()
         .flat_map(|value| (value as f32).to_le_bytes())
