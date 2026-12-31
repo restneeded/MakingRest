@@ -448,6 +448,10 @@ pub fn evaluate_scene_at_cached(
         world_position,
         &mut cache.world_addresses,
     );
+    // A recipe with bone links is a replay: its rigs come only from their owners.
+    let allow_native_search = skeleton
+        .as_ref()
+        .is_none_or(|skeleton| skeleton.links.is_empty());
     let mut robrun_poses = if entity_list.ty.as_deref() == Some(ROBRUN_ENTITIES) {
         evaluate_robrun_rigs(
             root,
@@ -455,6 +459,7 @@ pub fn evaluate_scene_at_cached(
             robrun_battle.unwrap(),
             &listed,
             stamp.timestamp_ms,
+            allow_native_search,
             cache,
         )
     } else {
@@ -1589,12 +1594,17 @@ fn robrun_find_view_dictionary(
     None
 }
 
+/// Samples the rig of each listed entity, and maps at most one that is not cached yet.
+///
+/// Without `allow_native_search`, an entity whose own view and fields lead to no rig has no pose:
+/// the hierarchies of the scene are neither searched nor matched by position.
 fn evaluate_robrun_rigs(
     root: &dyn MemoryAccess,
     role: &ReadyRole,
     battle: u64,
     listed: &[u64],
     now: u64,
+    allow_native_search: bool,
     cache: &mut SceneEvaluationCache,
 ) -> HashMap<u64, RobRunPose> {
     const INITIAL_RETRY_MS: u64 = 100;
@@ -1780,7 +1790,7 @@ fn evaluate_robrun_rigs(
                 })
             })
             .and_then(|rig| robrun_sample_rig(root, &rig).map(|pose| (rig, pose)));
-        if found.is_none() {
+        if found.is_none() && allow_native_search {
             if cache.robrun_native_rigs.is_none() {
                 robrun_refresh_native_rigs(root, cache, now);
             }
@@ -2506,6 +2516,7 @@ fn fixed_len(ty: &str) -> Option<usize> {
 mod robrun_rig_tests {
     use super::*;
     use crate::roots::{ModuleInfo, Region, RootInfo};
+    use makingrest_bindb::visual::Feature;
     use makingrest_wbcore::FactStatus;
 
     const BASE: u64 = 0x1000_0000;
@@ -2641,17 +2652,12 @@ mod robrun_rig_tests {
         }
     }
 
-    fn evaluate(
-        memory: &RigMemory,
-        cache: &mut SceneEvaluationCache,
-        listed: &[u64],
-        now: u64,
-    ) -> HashMap<u64, RobRunPose> {
-        let role = ReadyRole {
-            role: "entity_list",
+    fn ready(role: &'static str, location: Location, ty: Option<&str>) -> ReadyRole {
+        ReadyRole {
+            role,
             at: String::new(),
-            location: Location::Absent,
-            ty: Some(ROBRUN_ENTITIES.into()),
+            location,
+            ty: ty.map(Into::into),
             min: None,
             max: None,
             max_age_ms: None,
@@ -2659,8 +2665,17 @@ mod robrun_rig_tests {
             source: None,
             status: FactStatus::Confirmed,
             carried_from: None,
-        };
-        evaluate_robrun_rigs(memory, &role, 0, listed, now, cache)
+        }
+    }
+
+    fn evaluate(
+        memory: &RigMemory,
+        cache: &mut SceneEvaluationCache,
+        listed: &[u64],
+        now: u64,
+    ) -> HashMap<u64, RobRunPose> {
+        let role = ready("entity_list", Location::Absent, Some(ROBRUN_ENTITIES));
+        evaluate_robrun_rigs(memory, &role, 0, listed, now, true, cache)
     }
 
     fn entity(id: i32) -> u64 {
@@ -3044,6 +3059,193 @@ mod robrun_rig_tests {
             let views = HashMap::from([(2, RigMemory::view(2))]);
             assert!(resolve(&memory).is_some());
             assert!(robrun_resolve_entity_rig(&memory, 1, entity(1), &views).is_none());
+        }
+
+        const BATTLE: u64 = BASE + 0x3000;
+        const CAMERA: u64 = BASE + 0x3400;
+        const WORLD: u64 = BASE + 0x3500;
+        const ROSTER: u64 = BASE + 0x3600;
+        const LINKS: [(u32, u32); 2] = [(0, 1), (1, 2)];
+
+        fn floats(values: &[f32]) -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        }
+
+        /// A battle with a camera and entity 1, whose rig is reachable through its fields.
+        fn battle() -> RigMemory {
+            let mut memory = nested();
+            memory.pointer(BATTLE + 0x60, WORLD);
+            memory.pointer(WORLD + 0x18, ROSTER);
+            memory.put(ROSTER + DICTIONARY_COUNT, &1i32.to_le_bytes());
+            memory.pointer(ROSTER + DICTIONARY_ENTRIES, ROSTER + 0x40);
+            memory.pointer(ROSTER + 0x40 + DICTIONARY_FIRST + 16, entity(1));
+            memory.pointer(BATTLE + 0x360, CAMERA);
+            memory.put(CAMERA + ROBRUN_UP, &floats(&[0.0, 1.0, 0.0]));
+            memory.put(CAMERA + ROBRUN_FORWARD, &floats(&[0.0, 0.0, 1.0]));
+            memory.put(CAMERA + ROBRUN_POSITION, &floats(&[0.0, 3.0, 0.0]));
+            memory.put(CAMERA + ROBRUN_RIGHT, &floats(&[1.0, 0.0, 0.0]));
+            memory
+        }
+
+        /// Puts entity 1 where its rig is drawn. This overwrites the reference to its view, so
+        /// the rig can be found only by its position.
+        fn only_position(memory: &mut RigMemory) {
+            memory.put(OBJECTS + 0x10, &floats(&[2.0, 4.0, 6.0]));
+            assert!(resolve(memory).is_none());
+        }
+
+        /// The only entity of a frame of a recipe with these bone links.
+        fn scene(
+            memory: &RigMemory,
+            links: Option<Location>,
+            cache: &mut SceneEvaluationCache,
+        ) -> SceneEntity {
+            let mut roles = vec![
+                ready(
+                    "view_matrix",
+                    Location::Offset { offset: 0 },
+                    Some(ROBRUN_CAMERA),
+                ),
+                ready(
+                    "entity_list",
+                    Location::Offset { offset: 0 },
+                    Some(ROBRUN_ENTITIES),
+                ),
+                ready("list_stride", Location::Stride { stride: 8 }, None),
+                ready(
+                    "world_position",
+                    Location::ComponentPath {
+                        offsets: vec![0x58, 0x10],
+                    },
+                    Some(BONE_TYPE),
+                ),
+                ready(
+                    "skeleton_root",
+                    Location::Offset { offset: 0 },
+                    Some(ROBRUN_RIG),
+                ),
+            ];
+            roles.extend(links.map(|links| ready("bone_links", links, None)));
+            let visual = VisualStatus {
+                status: "READY",
+                feature: Feature::Overlay,
+                visibility: "READY",
+                features: vec![],
+                missing: vec![],
+                invalid: vec![],
+                roles,
+            };
+            let stamp = FrameStamp {
+                sequence: 0,
+                timestamp_ms: 0,
+            };
+            let mut frame =
+                evaluate_scene_at_cached(memory, &visual, 800, 400, 4, stamp, cache).unwrap();
+            assert_eq!((frame.entities.len(), frame.errors.len()), (1, 0));
+            frame.entities.remove(0)
+        }
+
+        /// The battle is known and is not looked up again, as this memory has no UnityEntry.
+        fn battle_cache() -> SceneEvaluationCache {
+            SceneEvaluationCache {
+                robrun_battle: Some(BATTLE),
+                robrun_battle_refresh_at: u64::MAX,
+                ..cache()
+            }
+        }
+
+        fn replayed() -> Option<Location> {
+            Some(Location::Links {
+                links: LINKS.into(),
+            })
+        }
+
+        fn assert_rig(found: &SceneEntity) {
+            assert_eq!(found.world.address, RigMemory::rig(1));
+            assert_eq!(found.bones.len(), ROBRUN_JOINT_NAMES.len());
+            for (index, bone) in found.bones.iter().enumerate() {
+                // Every other joint is a child of the first one, with the same local position.
+                let expected = if index == 0 {
+                    [1.0, 2.0, 3.0]
+                } else {
+                    [2.0, 4.0, 6.0]
+                };
+                assert_eq!(bone.index as usize, index);
+                assert_eq!(bone.raw.as_ref().unwrap().bytes, floats(&expected));
+                assert_eq!(bone.status, ProjectionStatus::OnScreen);
+            }
+        }
+
+        #[test]
+        fn replayed_links_use_the_rig_of_the_owner_without_a_native_search() {
+            let memory = battle();
+            let mut cache = battle_cache();
+            // The second frame samples the cached rig.
+            for _ in 0..2 {
+                let found = scene(&memory, replayed(), &mut cache);
+                assert_rig(&found);
+                assert_eq!(found.bone_links, LINKS);
+                assert!(cache.robrun_native_rigs.is_none());
+            }
+
+            // The view of the dictionary is the other direct route.
+            let mut memory = battle();
+            memory.pointer(RigMemory::entry(1) + 16, RigMemory::view(1));
+            let mut cache = battle_cache();
+            assert_rig(&scene(&memory, replayed(), &mut cache));
+            assert_eq!(cache.robrun_rigs[&entity(1)].view, RigMemory::view(1));
+            assert!(cache.robrun_native_rigs.is_none());
+        }
+
+        #[test]
+        fn only_a_recipe_without_links_falls_back_to_native_rigs() {
+            let mut memory = battle();
+            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1))
+                .unwrap()
+                .bones;
+            only_position(&mut memory);
+            for (links, native) in [
+                (replayed(), false),
+                (None, true),
+                (Some(Location::Absent), true),
+                (Some(Location::Links { links: vec![] }), true),
+            ] {
+                // The search leaves its result in the cache, here an empty one without a module.
+                let mut cache = battle_cache();
+                assert!(scene(&memory, links.clone(), &mut cache).bones.is_empty());
+                assert_eq!(cache.robrun_native_rigs.is_some(), native, "{links:?}");
+                assert!(cache.robrun_retries.contains_key(&entity(1)));
+
+                // A candidate at the position of the entity is matched only by the fallback.
+                let mut cache = SceneEvaluationCache {
+                    robrun_native_rigs: Some(vec![candidate.clone()]),
+                    ..battle_cache()
+                };
+                let found = scene(&memory, links.clone(), &mut cache);
+                if native {
+                    assert_rig(&found);
+                } else {
+                    assert!(found.bones.is_empty());
+                    assert!(cache.robrun_rigs.is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn the_direct_helper_still_falls_back_to_native_rigs() {
+            let mut memory = battle();
+            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1))
+                .unwrap()
+                .bones;
+            only_position(&mut memory);
+            let mut cache = SceneEvaluationCache {
+                robrun_native_rigs: Some(vec![candidate]),
+                ..cache()
+            };
+            assert_eq!(evaluate(&memory, &mut cache, &[entity(1)], 0).len(), 1);
         }
     }
 }
