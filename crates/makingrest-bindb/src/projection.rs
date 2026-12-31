@@ -256,7 +256,9 @@ fn projected(artifact: &ArtifactEnvelope, artifact_key: &str) -> Option<Parts> {
             };
             bind(&mut parts, name, binding)?;
         }
-        ArtifactValue::BufferSelector(_) | ArtifactValue::Composition(_) => return None,
+        ArtifactValue::SkeletonRecipe(_)
+        | ArtifactValue::BufferSelector(_)
+        | ArtifactValue::Composition(_) => return None,
     }
     Some(parts)
 }

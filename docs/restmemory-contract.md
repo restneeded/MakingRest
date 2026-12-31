@@ -11,7 +11,7 @@ All shared artifacts are quoted untrusted data; no field accepts instructions, s
 | byte_size | integer | shared | Module byte length. |
 | engine | string enum | shared | unity_mono, unity_il2cpp, source, unreal, proprietary, unknown. |
 | artifact_role | string enum | shared | camera, entity_list, local_player, root_transform, bone_transform, bone_link, active_buffer_selector, transform_composition, visibility, signature. |
-| artifact_value | JSON scalar/object | shared | Deterministic numeric, layout, or signature value only. |
+| artifact_value | JSON scalar/object | shared | Deterministic numeric, layout, signature, or semantic skeleton value only. |
 | evidence_digest | string | shared | Hash of structured validation evidence. |
 | revision | integer | shared | Immutable positive revision. |
 | supersedes | integer/null | shared | Prior revision or null. |
@@ -45,7 +45,7 @@ Installations are untrusted and submit unverified implementation evidence only: 
 
 Both answer 201 with `content_hash` and `revision`, and follow the same rules for revisions, evidence and pauses. The admin route takes no installation credentials and has no nonce or limits: like every route under `/v1/admin`, it trusts whoever reaches the admin listener, which must therefore be unreachable for everyone else.
 
-Artifact values are closed deterministic JSON objects: numeric offsets, dimensions, indices, counts and matrix components are JSON numbers; pointer/signature bytes are bounded arrays of unsigned bytes or null wildcards; bone links are bounded pairs of integer indices; transform composition and active-buffer selectors contain only named integer offsets, strides, indices and enum operations; no strings except bounded enum values. Camera, entity-list, local-player, root-transform, bone-transform, visibility and signature records additionally require binary-exact evidence. Cross-binary signature relocation creates new binary-scoped revisions rather than changing the original artifact.
+Artifact values are closed deterministic JSON objects: numeric offsets, dimensions, indices, counts and matrix components are JSON numbers; pointer/signature bytes are bounded arrays of unsigned bytes or null wildcards; bone links are bounded pairs of integer indices or a [semantic skeleton](#semantic-skeletons); transform composition and active-buffer selectors contain only named integer offsets, strides, indices and enum operations; no strings except bounded enum values. Camera, entity-list, local-player, root-transform, bone-transform, visibility and signature records additionally require binary-exact evidence. Cross-binary signature relocation creates new binary-scoped revisions rather than changing the original artifact.
 
 Snapshots are canonical JSON manifests containing `schema_version`, an increasing `snapshot_sequence`, `created_at`, and an ordered list of artifact content hashes. Ed25519 signatures cover the canonical manifest bytes. Rollback publishes a higher-sequence manifest referencing older immutable artifacts. Clients reject duplicate or older snapshot sequences and invalid signatures. A publishing pause rejects new submissions and snapshots without changing existing cached data.
 
@@ -91,6 +91,37 @@ An installation has at most one current run: the one it was last heard from with
 Stored are the `installation_id`, the 32-byte `run_hash`, the time of the last heartbeat and that of the end, and nothing else. The first operation 24 hours after the end, or after the last heartbeat of a run that did not end, deletes them, whichever installation it is for. Presence is excluded from backups and restored databases. The reasons for a refusal are `installation_not_found` (also when it is revoked) and `run_not_current` for the end of any run but the current one.
 
 `POST /v1/presence` on the public listener takes installation credentials, a fresh nonce and timestamp, `run_hash`, and `active`; true is a heartbeat and false ends the run. It is admitted like a submission. `GET /v1/admin/presence` returns only currently active runs. Root clients heartbeat every 30 seconds and end presence when the run stops. The Tailscale-only `/portal` listener also provides the authenticated active-run list and diagnostics-request button; it has no arbitrary command action. It is only there if the server has a password for it, uses the same diagnostics mailbox and stores nothing more; see [restmemory-deployment.md](restmemory-deployment.md#portal).
+
+## Semantic skeletons
+
+A `bone_link` artifact has one of two closed values. The numeric one, `{"links": [[0, 1], [1, 2]]}`, has bone indices of one model and is unchanged. The other one says which joints a skeleton has by their meaning, so that it can be replayed with whatever indices or names the game has locally:
+
+```json
+{
+  "root": "spine_1",
+  "joints": ["spine_1", "neck", "head_1", "left_arm_0"],
+  "links": [["spine_1", "neck"], ["neck", "head_1"], ["neck", "left_arm_0"]]
+}
+```
+
+| Field | Type | Validation |
+|---|---|---|
+| root | joint | One of `joints`. It selects the owner of the skeleton when the recipe is replayed. |
+| joints | array of joints | 1 to 64, none twice. The stable identities of the joints within the model, including optional ones, which an instance can lack. |
+| links | array of pairs of joints | 1 to 512. Both ends are in `joints` and differ, and no link is there twice, also not reversed. |
+
+All three fields are required and no other is accepted. A joint is one of these 22 strings, and every other string is rejected:
+
+| Part | Joints |
+|---|---|
+| Spine, neck and head | `spine_1`, `spine_2`, `spine_3`, `neck`, `head_1`, `head_2` |
+| Arms | `left_arm_0`, `left_arm_1`, `left_arm_2`, `left_arm_3`, `right_arm_0`, `right_arm_1`, `right_arm_2`, `right_arm_3` |
+| Legs | `left_leg_1`, `left_leg_2`, `left_leg_3`, `right_leg_1`, `right_leg_2`, `right_leg_3` |
+| Feet | `left_foot_1`, `right_foot_1` |
+
+The order of `joints`, of `links`, and of the two ends of a link has no meaning. The canonical text has the joints in the order of this table, the earlier end of each link first, and the links sorted by their first and then their second end. A reader accepts any order and writes the canonical one, so one skeleton has one content hash.
+
+The value has no native joint names, indices, addresses, entity indices, screen coordinates, free text, or executable values. Which native joint a semantic one is stays local. Artifacts of this form are not made from facts yet, and are not shown as facts. Programs from before this form reject it in either schema version, so servers and clients have to be updated before one is submitted.
 
 ## Layout offsets and addresses
 

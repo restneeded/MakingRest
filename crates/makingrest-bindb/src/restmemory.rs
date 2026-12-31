@@ -31,6 +31,7 @@ pub const MAX_MATRIX: usize = 16;
 pub const MAX_SIGNATURE: usize = 128;
 pub const MAX_LINKS: usize = 512;
 pub const MAX_BONE: u32 = 4095;
+pub const MAX_JOINTS: usize = 64;
 
 /// Why an artifact was rejected. No message repeats text of the artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +195,36 @@ string_enum!(
     }
 );
 
+string_enum!(
+    /// A joint by what it is in a body, whatever a game calls it. The order here is the one
+    /// that joints are written in.
+    #[derive(PartialOrd, Ord)]
+    SemanticJoint {
+        Spine1 = "spine_1",
+        Spine2 = "spine_2",
+        Spine3 = "spine_3",
+        Neck = "neck",
+        Head1 = "head_1",
+        Head2 = "head_2",
+        LeftArm0 = "left_arm_0",
+        LeftArm1 = "left_arm_1",
+        LeftArm2 = "left_arm_2",
+        LeftArm3 = "left_arm_3",
+        RightArm0 = "right_arm_0",
+        RightArm1 = "right_arm_1",
+        RightArm2 = "right_arm_2",
+        RightArm3 = "right_arm_3",
+        LeftLeg1 = "left_leg_1",
+        LeftLeg2 = "left_leg_2",
+        LeftLeg3 = "left_leg_3",
+        RightLeg1 = "right_leg_1",
+        RightLeg2 = "right_leg_2",
+        RightLeg3 = "right_leg_3",
+        LeftFoot1 = "left_foot_1",
+        RightFoot1 = "right_foot_1",
+    }
+);
+
 /// Where a role's data is and how it is laid out. At least one field is present.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,6 +275,81 @@ pub struct BoneLinksValue {
     pub links: Vec<[u32; 2]>,
 }
 
+/// A skeleton by the meaning of its joints, without the indices or names of any one game.
+///
+/// The order of the joints, of the links, and of the two ends of a link means nothing. It is
+/// always read into and written in the order of [`SemanticJoint`], so that one skeleton has
+/// one text and one hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkeletonRecipeValue {
+    /// Selects the owner of the skeleton when it is replayed. It is one of `joints`.
+    pub root: SemanticJoint,
+    /// 1 to [`MAX_JOINTS`] different joints of the model, also those that can be absent.
+    #[serde(serialize_with = "write_joints", deserialize_with = "read_joints")]
+    pub joints: Vec<SemanticJoint>,
+    /// 1 to [`MAX_LINKS`] different pairs of two different `joints`.
+    #[serde(serialize_with = "write_links", deserialize_with = "read_links")]
+    pub links: Vec<[SemanticJoint; 2]>,
+}
+
+impl SkeletonRecipeValue {
+    fn validate(&self) -> Result<(), RestMemoryError> {
+        let distinct = |sorted: &[SemanticJoint]| sorted.windows(2).all(|w| w[0] != w[1]);
+        let joints = sorted_joints(&self.joints);
+        if !(1..=MAX_JOINTS).contains(&joints.len()) || !distinct(&joints) {
+            return Err(RestMemoryError::InvalidValue("joints"));
+        }
+        if !joints.contains(&self.root) {
+            return Err(RestMemoryError::InvalidValue("root"));
+        }
+        let links = sorted_links(&self.links);
+        let valid = (1..=MAX_LINKS).contains(&links.len())
+            && links.windows(2).all(|w| w[0] != w[1])
+            && links.iter().all(|link| distinct(link))
+            && links.iter().flatten().all(|joint| joints.contains(joint));
+        match valid {
+            true => Ok(()),
+            false => Err(RestMemoryError::InvalidValue("links")),
+        }
+    }
+}
+
+fn sorted_joints(joints: &[SemanticJoint]) -> Vec<SemanticJoint> {
+    let mut joints = joints.to_vec();
+    joints.sort_unstable();
+    joints
+}
+
+/// Also the two ends of each link are in order, so that a reversed link is the same one.
+fn sorted_links(links: &[[SemanticJoint; 2]]) -> Vec<[SemanticJoint; 2]> {
+    let mut links = links.to_vec();
+    links.iter_mut().for_each(|link| link.sort_unstable());
+    links.sort_unstable();
+    links
+}
+
+fn write_joints<S: Serializer>(joints: &[SemanticJoint], serializer: S) -> Result<S::Ok, S::Error> {
+    sorted_joints(joints).serialize(serializer)
+}
+
+fn read_joints<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SemanticJoint>, D::Error> {
+    Vec::deserialize(deserializer).map(|joints| sorted_joints(&joints))
+}
+
+fn write_links<S: Serializer>(
+    links: &[[SemanticJoint; 2]],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    sorted_links(links).serialize(serializer)
+}
+
+fn read_links<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<[SemanticJoint; 2]>, D::Error> {
+    Vec::deserialize(deserializer).map(|links| sorted_links(&links))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BufferSelectorValue {
@@ -272,13 +378,15 @@ pub struct CompositionValue {
     pub index: Option<u64>,
 }
 
-/// The closed forms of `artifact_value`. The role of the envelope decides which one it is.
+/// The closed forms of `artifact_value`. The role of the envelope decides which one it is, and
+/// only a bone link can have one of two: numeric links or a skeleton recipe.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ArtifactValue {
     Layout(LayoutValue),
     Signature(SignatureValue),
     BoneLinks(BoneLinksValue),
+    SkeletonRecipe(SkeletonRecipeValue),
     BufferSelector(BufferSelectorValue),
     Composition(CompositionValue),
 }
@@ -298,7 +406,7 @@ impl ArtifactValue {
                     | R::Visibility
             ),
             Self::Signature(_) => role == R::Signature,
-            Self::BoneLinks(_) => role == R::BoneLink,
+            Self::BoneLinks(_) | Self::SkeletonRecipe(_) => role == R::BoneLink,
             Self::BufferSelector(_) => role == R::ActiveBufferSelector,
             Self::Composition(_) => role == R::TransformComposition,
         };
@@ -330,6 +438,7 @@ impl ArtifactValue {
                     && links.iter().flatten().all(|bone| *bone <= MAX_BONE),
                 "links",
             ),
+            Self::SkeletonRecipe(recipe) => recipe.validate(),
             Self::BufferSelector(_) | Self::Composition(_) => Ok(()),
         }
     }
@@ -1115,6 +1224,7 @@ impl FromObject for ArtifactValue {
             Layout(LayoutValue),
             Signature(SignatureValue),
             BoneLinks(BoneLinksValue),
+            SkeletonRecipe(SkeletonRecipeValue),
             BufferSelector(BufferSelectorValue),
             Composition(CompositionValue),
         }
@@ -1122,6 +1232,7 @@ impl FromObject for ArtifactValue {
             Form::Layout(value) => Self::Layout(value),
             Form::Signature(value) => Self::Signature(value),
             Form::BoneLinks(value) => Self::BoneLinks(value),
+            Form::SkeletonRecipe(value) => Self::SkeletonRecipe(value),
             Form::BufferSelector(value) => Self::BufferSelector(value),
             Form::Composition(value) => Self::Composition(value),
         })
@@ -1580,6 +1691,200 @@ mod tests {
                 Err(RestMemoryError::InvalidValue(field))
             );
         }
+    }
+
+    const JOINTS: [&str; 22] = [
+        "spine_1",
+        "spine_2",
+        "spine_3",
+        "neck",
+        "head_1",
+        "head_2",
+        "left_arm_0",
+        "left_arm_1",
+        "left_arm_2",
+        "left_arm_3",
+        "right_arm_0",
+        "right_arm_1",
+        "right_arm_2",
+        "right_arm_3",
+        "left_leg_1",
+        "left_leg_2",
+        "left_leg_3",
+        "right_leg_1",
+        "right_leg_2",
+        "right_leg_3",
+        "left_foot_1",
+        "right_foot_1",
+    ];
+
+    fn skeleton() -> Value {
+        json!({
+            "root": "spine_1",
+            "joints": ["spine_1", "neck", "head_1", "left_arm_0"],
+            "links": [["spine_1", "neck"], ["neck", "head_1"], ["neck", "left_arm_0"]],
+        })
+    }
+
+    fn skeleton_with(field: &str, value: Value) -> Result<ArtifactEnvelope, RestMemoryError> {
+        let mut recipe = skeleton();
+        recipe[field] = value;
+        parse_value("bone_link", recipe)
+    }
+
+    #[test]
+    fn a_skeleton_recipe_round_trips_in_both_versions() {
+        for base in [sample(), sample_v2()] {
+            let mut json = base;
+            json["artifact_role"] = json!("bone_link");
+            json["artifact_value"] = skeleton();
+            let artifact = parse(&json).unwrap();
+            assert!(matches!(
+                artifact.artifact_value,
+                ArtifactValue::SkeletonRecipe(_)
+            ));
+            assert_eq!(serde_json::to_value(&artifact).unwrap(), json);
+            let text = serde_json::to_string(&artifact).unwrap();
+            assert_eq!(ArtifactEnvelope::from_json(&text), Ok(artifact));
+        }
+    }
+
+    #[test]
+    fn every_semantic_joint_is_accepted() {
+        let names: Vec<&str> = SemanticJoint::ALL.iter().map(|j| j.as_str()).collect();
+        assert_eq!(names, JOINTS);
+        for (at, joint) in JOINTS.into_iter().enumerate() {
+            let other = JOINTS[(at + 1) % JOINTS.len()];
+            let recipe =
+                json!({"root": joint, "joints": [joint, other], "links": [[joint, other]]});
+            let artifact = parse_value("bone_link", recipe).unwrap();
+            let ArtifactValue::SkeletonRecipe(recipe) = artifact.artifact_value else {
+                panic!("{joint} is not in a recipe");
+            };
+            assert_eq!(recipe.root.as_str(), joint);
+        }
+        let links: Vec<_> = JOINTS.windows(2).collect();
+        let all = json!({"root": "spine_1", "joints": JOINTS, "links": links});
+        assert!(parse_value("bone_link", all).is_ok());
+    }
+
+    #[test]
+    fn a_skeleton_has_one_text_however_it_was_made() {
+        use SemanticJoint as J;
+        const TEXT: &str = concat!(
+            r#"{"root":"spine_1","joints":["spine_1","neck","head_1","left_arm_0"],"#,
+            r#""links":[["spine_1","neck"],["neck","head_1"],["neck","left_arm_0"]]}"#
+        );
+        let built = ArtifactValue::SkeletonRecipe(SkeletonRecipeValue {
+            root: J::Spine1,
+            joints: vec![J::LeftArm0, J::Head1, J::Spine1, J::Neck],
+            links: vec![
+                [J::LeftArm0, J::Neck],
+                [J::Neck, J::Head1],
+                [J::Neck, J::Spine1],
+            ],
+        });
+        assert_eq!(built.validate(ArtifactRole::BoneLink), Ok(()));
+        assert_eq!(serde_json::to_string(&built).unwrap(), TEXT);
+
+        let shuffled = r#"{"links":[["head_1","neck"],["neck","spine_1"],["left_arm_0","neck"]],
+            "joints":["head_1","left_arm_0","neck","spine_1"],"root":"spine_1"}"#;
+        let read: ArtifactValue = serde_json::from_str(shuffled).unwrap();
+        assert_eq!(read, serde_json::from_str(TEXT).unwrap());
+        assert_eq!(serde_json::to_string(&read).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn malformed_skeleton_recipes_are_rejected() {
+        for field in ["root", "joints", "links"] {
+            let mut recipe = skeleton();
+            recipe.as_object_mut().unwrap().remove(field);
+            assert_malformed(parse_value("bone_link", recipe));
+            assert_malformed(skeleton_with(field, json!(null)));
+        }
+        let text = with(json!({"artifact_role": "bone_link", "artifact_value": skeleton()}));
+        let text = text.to_string();
+        let repeated = text.replace(r#""root":"#, r#""root":"neck","root":"#);
+        assert_ne!(repeated, text);
+        assert_malformed(ArtifactEnvelope::from_json(&repeated));
+
+        for bad in [
+            json!("pelvis"),
+            json!("Spine_1"),
+            json!("spine_1 "),
+            json!("left_arm_4"),
+            json!("left_leg_0"),
+            json!(""),
+            json!(0),
+            json!({"spine_1": null}),
+        ] {
+            assert_malformed(skeleton_with("root", bad.clone()));
+            assert_malformed(skeleton_with("joints", json!(["spine_1", bad])));
+            assert_malformed(skeleton_with("links", json!([["spine_1", bad]])));
+        }
+        for bad in [
+            json!([["spine_1"]]),
+            json!([["spine_1", "neck", "head_1"]]),
+            json!([[0, 1]]),
+            json!(["spine_1", "neck"]),
+        ] {
+            assert_malformed(skeleton_with("links", bad));
+        }
+        for extra in ["address", "entity_index", "screen", "name", "script"] {
+            assert_malformed(skeleton_with(extra, json!(1)));
+        }
+
+        for (field, bad, at_fault) in [
+            ("root", json!("head_2"), "root"),
+            ("joints", json!([]), "joints"),
+            ("joints", json!(["spine_1", "neck", "spine_1"]), "joints"),
+            ("joints", json!(vec!["spine_1"; MAX_JOINTS + 1]), "joints"),
+            ("links", json!([]), "links"),
+            ("links", json!([["neck", "neck"]]), "links"),
+            ("links", json!([["neck", "head_2"]]), "links"),
+            (
+                "links",
+                json!([["spine_1", "neck"], ["spine_1", "neck"]]),
+                "links",
+            ),
+            (
+                "links",
+                json!([["spine_1", "neck"], ["neck", "spine_1"]]),
+                "links",
+            ),
+            (
+                "links",
+                json!(vec![["spine_1", "neck"]; MAX_LINKS + 1]),
+                "links",
+            ),
+        ] {
+            assert_eq!(
+                skeleton_with(field, bad.clone()),
+                Err(RestMemoryError::InvalidValue(at_fault)),
+                "{field}: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skeleton_recipe_is_only_of_a_bone_link() {
+        for &role in ArtifactRole::ALL {
+            let expected = match role {
+                ArtifactRole::BoneLink => None,
+                _ => Some(RestMemoryError::ValueRoleMismatch(role)),
+            };
+            assert_eq!(parse_value(role.as_str(), skeleton()).err(), expected);
+        }
+    }
+
+    #[test]
+    fn numeric_bone_links_are_written_as_they_were() {
+        // Neither sorted nor checked for repeated, reversed, or self links.
+        let text = r#"{"links":[[7,3],[0,1],[1,0],[0,1],[4095,4095]]}"#;
+        let value: ArtifactValue = serde_json::from_str(text).unwrap();
+        assert!(matches!(value, ArtifactValue::BoneLinks(_)));
+        assert_eq!(value.validate(ArtifactRole::BoneLink), Ok(()));
+        assert_eq!(serde_json::to_string(&value).unwrap(), text);
     }
 
     #[test]
