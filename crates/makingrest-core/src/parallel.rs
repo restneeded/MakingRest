@@ -488,7 +488,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: PARALLEL_TOOL.into(),
         description: format!(
-            "Hand two to {MAX_PARALLEL} independent pieces of work to executors that run at the same time, each in its own copy of the repository. Split as finely as the files allow: more, smaller pieces finish sooner. Write each task as you would for delegate, with its own `kind` and `owns`; no two tasks own the same file, and each executor can change only the files it owns. An `outcome` task without `owns` changes nothing and reports. When all are done, the changes to each one's own files are applied to the working tree one after another, and you get one report per task saying how it went and whether its changes applied."
+            "Hand 2 to {MAX_PARALLEL} independent pieces of work to executors running at once, each in its own copy of the repository. Split as finely as files allow: smaller pieces finish sooner. Write each task as for delegate. No two tasks may own the same file; each executor can change only files it owns. An `outcome` task without `owns` changes nothing and reports. When all are done, changes to each one's own files are applied to the working tree in turn; you get a report per task, including whether its changes applied."
         ),
         parameters: json!({
             "type": "object",
@@ -500,14 +500,14 @@ pub fn spec() -> ToolSpec {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "task": {"type": "string", "description": "What this executor does, in a line."},
-                            "kind": {"type": "string", "enum": ["edit", "outcome"], "description": "As for delegate. edit, the default: you know the changes, and `actions` names each one exactly. outcome: the cause or the fix is still to be found, and `actions` says what to establish."},
-                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, that only this executor changes. No two tasks may overlap. Left out for an outcome task that only reports."},
-                            "detail": {"type": "string", "description": "For an edit, its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid. For an outcome, the symptom, what is known, and what is ruled out."},
-                            "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan. For an edit, two to eight concrete changes in order, each naming the file and the function, type, or section, and exactly what to add or change. For an outcome, one to eight things to find out or make true. Shown to the person as the executor's plan."},
-                            "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for this piece to count as done. Left out for an outcome task that only reports."},
-                            "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1. Several tasks may share a phase."},
-                            "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."},
+                            "task": {"type": "string", "description": "What it does, in a line."},
+                            "kind": {"type": "string", "enum": ["edit", "outcome"], "description": "edit (default): `actions` gives each known change exactly. outcome: cause or fix still unknown; `actions` says what to establish."},
+                            "owns": {"type": "array", "items": {"type": "string"}, "description": "The few files or folders, relative to the working directory, only this executor changes. No overlap between tasks. Omit for a report-only outcome."},
+                            "detail": {"type": "string", "description": "Edit: brief a newcomer: why the work exists, what it uses and what uses it, conventions to follow, what to avoid. Outcome: the symptom, what is known, what is ruled out."},
+                            "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan, shown to the person. Edit: 2-8 changes in order, each naming the file, the function, type, or section, and exactly what to add or change. Outcome: 1-8 things to find out or make true."},
+                            "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 for it to be done. Omit for a report-only outcome."},
+                            "step": {"type": "integer", "description": "Its plan phase, from 1. Tasks may share one."},
+                            "max_steps": {"type": "integer", "description": "Lets a large piece run past the configured steps before you check in; lower values are raised to them. Usually omitted."},
                             "task_phase": delegate::task_phase_property()
                         },
                         "required": []
@@ -522,7 +522,7 @@ pub fn spec() -> ToolSpec {
 
 /// The argument that makes a handoff a background job.
 fn background_property() -> Value {
-    json!({"type": "boolean", "description": format!("Return at once with a job id while the work goes on, for work that takes long while you have something else to do. Get its report and its changes later with {COLLECT_TOOL}. It never has the screen.")})
+    json!({"type": "boolean", "description": format!("Return a job id at once, for long work when you have something else to do. Get its report and changes later with {COLLECT_TOOL}. Never has the screen.")})
 }
 
 /// Whether a handoff's arguments ask for the background: the call itself does, or one of
@@ -545,10 +545,10 @@ pub fn offer_background(specs: &mut Vec<ToolSpec>) {
             properties.insert("background".into(), background_property());
         }
     }
-    let job = json!({"type": "string", "description": "The job's id, such as job-3. May be left out when only one is not collected yet."});
+    let job = json!({"type": "string", "description": "Such as job-3. Optional if only one is uncollected."});
     specs.push(ToolSpec {
         name: STATUS_TOOL.into(),
-        description: "See how your background jobs are doing: which executors still work, what each did last, and which jobs have ended and wait to be collected. It returns at once.".into(),
+        description: "Show background jobs: executors still working, what each did last, and ended jobs to collect. Never waits.".into(),
         parameters: json!({
             "type": "object",
             "properties": {"job": job},
@@ -557,13 +557,13 @@ pub fn offer_background(specs: &mut Vec<ToolSpec>) {
     });
     specs.push(ToolSpec {
         name: COLLECT_TOOL.into(),
-        description: "Get a background job's report and put its changes in the working tree. While its executors still work it only says so, unless you ask it to wait. Collecting a job again gives the same report and changes nothing.".into(),
+        description: "Get a background job's report and put its changes in the working tree. If still working, only says so unless `wait` is set. Collecting again repeats the report and changes nothing.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "job": job,
-                "wait": {"type": "boolean", "description": "Wait until the job has ended. Use it when you have nothing else to do meanwhile."},
-                "stop": {"type": "boolean", "description": "Stop the job's executors first, when their work is no longer needed or goes wrong. What they changed in their own files so far is kept."}
+                "wait": {"type": "boolean", "description": "Wait for it to end, when you have nothing else to do."},
+                "stop": {"type": "boolean", "description": "Stop its executors first, if their work is unneeded or going wrong. Changes so far in their own files are kept."}
             },
             "additionalProperties": false
         }),

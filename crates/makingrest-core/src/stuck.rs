@@ -1661,7 +1661,7 @@ mod tests {
             ("shell", "cargo test camera_probe"),
             ("shell", "rg ReadProcessMemory src/camera.rs"),
             ("shell", "python build_camera_menu.py"),
-            ("workbench", "static xrefs --name Camera"),
+            ("workbench", "static sig find --name Camera"),
             (
                 "shell",
                 "python probe.py --via il2cpp_class_get --name Camera",

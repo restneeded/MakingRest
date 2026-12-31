@@ -58,7 +58,7 @@ pub fn direct_call_xrefs(pe: &PeFile, target_rva: u64) -> Vec<Xref> {
 }
 
 /// Calls `direct_call_xrefs` and returns a typed failure when there are none? No: an
-/// empty list is a valid answer for `static xrefs` (the symbol may only be data-referenced).
+/// empty list is a valid answer (the symbol may only be data-referenced).
 pub fn call_xrefs(pe: &PeFile, target_rva: u64) -> Vec<Xref> {
     direct_call_xrefs(pe, target_rva)
 }

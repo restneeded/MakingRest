@@ -652,7 +652,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                 "brief" | "find" | "explain" | "stats" | "stale" | "artifacts",
                 ..
             ]
-            | ["static", "inspect" | "disasm" | "xrefs", ..]
+            | ["static", "inspect", ..]
             | ["static", "sig", "find", ..]
             | ["dump", "show" | "refs", ..]
             | [
@@ -710,26 +710,26 @@ fn visual_status_args(rest: &[&str]) -> bool {
 pub(super) fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
     let mut specs = vec![ToolSpec {
         name: NOTE_TOOL.into(),
-        description: "Save a note to long term memory, or with kind scratch keep a short working note for this run only. Save such things as a fix that worked, a fact about this project or machine, a cheat fact about the active game (offset, signature, engine, anti-cheat), a build/launch/verify recipe step, or something that does not work. Notes start as claims and gain or lose confidence as later steps agree or disagree with them. Valid `kind` values: lesson, fact, failure, preference, decision, scratch. Valid `topic` values: command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling.".into(),
+        description: "Save a reusable finding to long term memory, or a scratch note for this run only. Valid `kind` values: lesson, fact, failure, preference, decision, scratch. Valid `topic` values: command, layout, convention, gotcha, decision, preference, process, target, engine, anti_cheat, recipe, menu, tooling.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference", "decision", "scratch"], "description": "lesson: in this situation, do this. fact: something stable about the project, game, or machine. failure: something that does not work. preference: how the person wants things done. decision: a choice with its reason. scratch: where the work stands or what to do next, kept in view for this run when the conversation is compacted, and not saved to long term memory."},
-                "text": {"type": "string", "description": format!("The note, in one or two sentences. A scratch note holds at most {ACTION_CHARS} characters; send a longer one as several.")},
-                "topic": {"type": "string", "enum": ["command", "layout", "convention", "gotcha", "decision", "preference", "process", "target", "engine", "anti_cheat", "recipe", "menu", "tooling"], "description": "What the note is about."},
-                "scope": {"type": "string", "enum": ["project", "game", "global"], "description": "game for notes about the active game (the default when one is active), project for this workspace folder, or global for notes that hold everywhere."}
+                "kind": {"type": "string", "enum": ["lesson", "fact", "failure", "preference", "decision", "scratch"], "description": "failure: what does not work. preference: the person's. decision: a choice and its reason. scratch: progress or next step, kept through compaction for this run, not saved to long term memory."},
+                "text": {"type": "string", "description": format!("One or two sentences. Scratch: at most {ACTION_CHARS} characters; split longer notes.")},
+                "topic": {"type": "string", "enum": ["command", "layout", "convention", "gotcha", "decision", "preference", "process", "target", "engine", "anti_cheat", "recipe", "menu", "tooling"]},
+                "scope": {"type": "string", "enum": ["project", "game", "global"], "description": "Default: game if one is active, else project (this workspace). global: holds everywhere."}
             },
             "required": ["kind", "text"],
             "additionalProperties": false
         }),
     }, ToolSpec {
         name: SEARCH_TOOL.into(),
-        description: "Search long term memory for notes about something, such as a command, an error, a part of this project, or the active game's facts, offsets, signatures, recipes, and crashes. Returns a few short notes, best first.".into(),
+        description: "Search long term memory about this project or the active game. Returns a few short notes, best first.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "What to look for, in a few words."},
-                "kind": {"type": "string", "enum": ["failure", "lesson", "fact", "preference", "mistake", "win", "decision"], "description": "Only notes of this kind."}
+                "query": {"type": "string", "description": "A few words."},
+                "kind": {"type": "string", "enum": ["failure", "lesson", "fact", "preference", "mistake", "win", "decision"]}
             },
             "required": ["query"],
             "additionalProperties": false
@@ -743,15 +743,15 @@ pub(super) fn runtime_specs(with_checks: bool) -> Vec<ToolSpec> {
         });
         specs.push(ToolSpec {
             name: UPDATE_CHECK_TOOL.into(),
-            description: "Change the command of one of the goal's checks when the check itself is wrong: it is malformed and can never pass, or it is stale, because it already passed before the work or tests something that has since been renamed, moved, or dropped. The new check must still show the same thing is done. It is not for a check that fails because the work is not done. The old check, the new one, and your reason are kept in the run's history for whoever reviews it.".into(),
+            description: "Replace a goal check's command only when the check itself is wrong, never because the work is not done. The new check must still show the same thing is done. The change and reason are kept for review.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "check": {"type": "integer", "description": "The check's number, as in #1."},
-                    "command": {"type": "string", "description": "The new command, in the shell the shell tool runs. It passes when it exits with `expect_exit`."},
-                    "problem": {"type": "string", "enum": ["malformed", "stale"], "description": "malformed: it cannot pass however good the work is. stale: it no longer tests the work, or never did."},
-                    "reason": {"type": "string", "description": "What is wrong with the check as it is, and why the new one shows the same thing."},
-                    "expect_exit": {"type": "integer", "description": "The exit code that passes. Left out, it stays as it was."}
+                    "check": {"type": "integer", "description": "Check number."},
+                    "command": {"type": "string", "description": "New command, for the shell tool's shell."},
+                    "problem": {"type": "string", "enum": ["malformed", "stale"], "description": "malformed: can never pass. stale: passed before the work, or tests something renamed, moved, or dropped."},
+                    "reason": {"type": "string", "description": "What is wrong with the old check, and why the new one shows the same thing."},
+                    "expect_exit": {"type": "integer", "description": "Passing exit code. Default: unchanged."}
                 },
                 "required": ["check", "command", "problem", "reason"],
                 "additionalProperties": false

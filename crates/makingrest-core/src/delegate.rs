@@ -1474,14 +1474,14 @@ pub fn declined(outcome: &str, detail: Option<&str>) -> bool {
 
 /// The argument that names the workbench phase of one handoff.
 pub(crate) fn task_phase_property() -> Value {
-    json!({"type": "string", "enum": TaskPhase::ALL.map(TaskPhase::as_str), "description": "Optional, for workbench work: what kind of work this one task is, which gives its executor guidance for it. probe: find out what the target is. import: get engine types and offsets into the database. analyze: find things out from the binary. build: change and build. live_verify: launch the build and measure it. Not the plan's step number, which is `step`."})
+    json!({"type": "string", "enum": TaskPhase::ALL.map(TaskPhase::as_str), "description": "Workbench work only: picks the executor's guidance. probe: identify the target. import: load engine types and offsets into the database. analyze: study the binary. build: change and build. live_verify: launch and measure the build. Not the phase number (`step`)."})
 }
 
 pub fn planner_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: PLAN_TOOL.into(),
-            description: "Write down or revise your plan: the phases of the whole goal, in order. It may be broad; the precise plans go to the executors when you hand a phase out. Send the whole list each time. Mark phases done or skipped as you decide; a handoff marks the phase it names as running, then done or failed.".into(),
+            description: "Write or revise your plan: the goal's phases, in order. It may be broad; precise plans go in handoffs. Send the whole list each time. Mark phases done or skipped yourself; a handoff marks its phase running, then done or failed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1491,36 +1491,36 @@ pub fn planner_specs() -> Vec<ToolSpec> {
                             "type": "object",
                             "properties": {
                                 "title": {"type": "string", "description": "The phase, in a few words."},
-                                "detail": {"type": "string", "description": "What the phase achieves and how, as broad as you like."},
-                                "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that exit 0 once the phase is done. Handoffs for the phase that give no checks get these."},
-                                "owns": {"type": "array", "items": {"type": "string"}, "description": "Optional: the files or folders the phase changes."},
-                                "needs": {"type": "array", "items": {"type": "integer"}, "description": "Earlier phases whose results this one needs."},
+                                "detail": {"type": "string", "description": "What it achieves and how; may be broad."},
+                                "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that exit 0 once it is done. Handoffs without checks inherit these."},
+                                "owns": {"type": "array", "items": {"type": "string"}, "description": "Optional: files or folders it changes."},
+                                "needs": {"type": "array", "items": {"type": "integer"}, "description": "Earlier phases whose results it needs."},
                                 "status": {"type": "string", "enum": ["pending", "running", "done", "failed", "skipped"]}
                             },
                             "required": ["title"]
                         }
                     },
-                    "brief": {"type": "string", "description": "What every executor is told before its own plan: what the project is and how it is laid out, the conventions its code follows, and the names, signatures, and formats the areas share. Left out, the last brief stays."}
+                    "brief": {"type": "string", "description": "Told to every executor first: what the project is, its layout and conventions, and the names, signatures, and formats areas share. Omit to keep the last brief."}
                 },
                 "required": ["steps"]
             }),
         },
         ToolSpec {
             name: DELEGATE_TOOL.into(),
-            description: "Hand one piece of work to an executor, a cheaper model with the file, shell, and research tools, with its own plan: exact changes when you know them, or outcomes to reach (`kind` \"outcome\") for diagnosis and live debugging. It sees only what you write here. The executor keeps working until its checks pass. Returns a report of how it went and which files changed. For pieces in separate files, delegate_parallel runs them at the same time, when it is offered.".into(),
+            description: "Hand one piece of work to an executor, a cheaper model with file, shell, and research tools: exact changes when you know them, or outcomes (`kind` \"outcome\") for diagnosis and live debugging. It sees only what you write here and works until its checks pass. Returns a report and the changed files. For pieces in separate files, prefer delegate_parallel if offered.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "What this executor does, in a line."},
-                    "kind": {"type": "string", "enum": ["edit", "outcome"], "description": "edit, the default: you know the changes, and `actions` names each one exactly. outcome: the cause or the fix is still to be found, as in diagnosis and live debugging, and `actions` says what to establish."},
-                    "owns": {"type": "array", "items": {"type": "string"}, "description": "Every file or folder, relative to the working directory, that this executor changes, its tests included, and that no other executor changes. Left out for an outcome handoff that only reports."},
-                    "detail": {"type": "string", "description": "For an edit, its briefing, as for a new colleague: why this work exists, how it connects to the other areas (what it uses and what uses it), the conventions to follow, and what to avoid. For an outcome, the symptom, what is known, and what is ruled out."},
-                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan. For an edit, two to eight changes in order, each starting with the file it changes (one it owns), then the function, type, or section, and exactly what to add or change, with names, signatures, and code where it matters, so each is one or two tool calls. For an outcome, one to eight things to find out or make true, with no files needed. Shown to the person as the executor's plan."},
-                    "reads": {"type": "array", "items": {"type": "string"}, "description": "The files it needs to read before it starts, which it reads all at once instead of searching. Put the exact lines it needs in `detail` when they are short."},
-                    "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to count as done. Left out for an outcome handoff that only reports."},
-                    "step": {"type": "integer", "description": "The phase of your plan this is part of, counted from 1."},
-                    "max_steps": {"type": "integer", "description": "Only to let a large piece run longer than the configured number of steps before you check in on it. It cannot give fewer: a smaller number is raised to the configured one. Usually left out."},
-                    "probe": {"type": "boolean", "description": "For a short read-only environment probe: no owns, checks, report file, or git required; at most two actions and six steps. Use for session setup and tool/compiler discovery."},
+                    "task": {"type": "string", "description": "What it does, in a line."},
+                    "kind": {"type": "string", "enum": ["edit", "outcome"], "description": "edit (default): you know the changes; `actions` gives each exactly. outcome: cause or fix still unknown; `actions` says what to establish."},
+                    "owns": {"type": "array", "items": {"type": "string"}, "description": "Every file or folder it changes, tests included, relative to the working directory; no other executor may change them. Omit for a report-only outcome."},
+                    "detail": {"type": "string", "description": "Edit: brief a newcomer: why the work exists, what it uses and what uses it, conventions to follow, what to avoid. Outcome: the symptom, what is known, what is ruled out."},
+                    "actions": {"type": "array", "items": {"type": "string"}, "description": "Its plan, shown to the person. Edit: 2-8 changes in order, each starting with the file (one it owns), then the function, type, or section, and exactly what to add or change, with names, signatures, and key code; 1-2 tool calls each. Outcome: 1-8 things to find out or make true; no files needed."},
+                    "reads": {"type": "array", "items": {"type": "string"}, "description": "Files it reads at once before starting, instead of searching. Put short excerpts in `detail`."},
+                    "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in the working directory, that must exit 0 for the work to be done. Omit for a report-only outcome."},
+                    "step": {"type": "integer", "description": "Its plan phase, from 1."},
+                    "max_steps": {"type": "integer", "description": "Lets a large piece run past the configured steps before you check in; lower values are raised to them. Usually omitted."},
+                    "probe": {"type": "boolean", "description": "Short read-only environment probe for session setup and tool/compiler discovery: at most two actions and six steps; no owns, checks, report file, or git needed."},
                     "task_phase": task_phase_property()
                 },
                 "required": []
@@ -2127,12 +2127,12 @@ pub fn mark_prompt() -> String {
 pub fn mark_spec() -> ToolSpec {
     ToolSpec {
         name: MARK_TOOL.into(),
-        description: "Mark where you are in your plan: the step you start as running, the ones you finish as done, or failed or skipped. Marking a later step settles the earlier open ones as done. Send it alongside your other calls.".into(),
+        description: "Mark plan steps running when started, done when finished, or failed or skipped. Marking a later step settles earlier open ones as done. Send with other calls.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "steps": {"type": "array", "items": {"type": "integer"}, "description": "Step numbers, counted from 1."},
-                "status": {"type": "string", "enum": ["done", "failed", "skipped", "running", "pending"], "description": "Left out, done."}
+                "steps": {"type": "array", "items": {"type": "integer"}, "description": "Step numbers, from 1."},
+                "status": {"type": "string", "enum": ["done", "failed", "skipped", "running", "pending"], "description": "Default done."}
             },
             "required": ["steps"]
         }),
@@ -2143,12 +2143,12 @@ pub fn executor_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: ASK_TOOL.into(),
         description: format!(
-            "Ask the planner, the model that handed you this task, a question. It sees your task, the larger goal, what you did recently, the open failures, and the diff, so say what you need to know, not the background. At most {PLANNER_QUESTIONS} questions for this task."
+            "Ask the planner that gave you this task a question. It sees your task, the larger goal, recent actions, open failures, and the diff, so skip background. At most {PLANNER_QUESTIONS} questions per task."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "question": {"type": "string", "description": "What you need the planner to decide or explain."}
+                "question": {"type": "string", "description": "What it should decide or explain."}
             },
             "required": ["question"]
         }),

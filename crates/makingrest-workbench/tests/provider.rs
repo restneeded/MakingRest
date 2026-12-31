@@ -4,6 +4,8 @@
 
 #[path = "support/envelope_check.rs"]
 mod envelope_check;
+#[path = "../../makingrest-access/tests/support/unity_memory.rs"]
+mod unity_memory;
 
 use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
 use makingrest_bindb::{BinaryDb, FactWrite};
@@ -15,10 +17,11 @@ use makingrest_wbcore::{
 };
 use serde_json::{Value, json};
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use unity_memory::{BASE, GOM_POINTER, GOM_RVA, NATIVE, UnityMemory, VIEW};
 
 /// Lies in this test's own memory, which a process handle can read.
 static MARKER: u32 = 0x5EED_CAFE;
@@ -2097,6 +2100,116 @@ fn a_dump_of_a_dma_session_never_opens_a_local_process() {
     ] {
         env.dma_fails(&mount, args, "DumpUnavailable");
     }
+    env.no_local_provider_was_used();
+}
+
+/// The game binary that the shipped Unity recipe is for.
+const UNITY_BINARY: &str = "70cf467457f22a15dfb1a8707e0ce2fa99eb630ecd891dac6b9335776419249e";
+
+impl Env {
+    /// A DMA session on `REMOTE_PID` with a mount that has the synthetic Unity scene.
+    fn with_unity_target() -> (Self, PathBuf) {
+        let env = Self::with_dma_scene();
+        env.change_session(|s| {
+            s.process.as_mut().unwrap().pid = REMOTE_PID;
+            s.binary.as_mut().unwrap().sha256 = UNITY_BINARY.into();
+        });
+        let mut memory = UnityMemory::new();
+        memory.hierarchy();
+        memory.scene();
+
+        let mount = env.dir.path().join("mount");
+        let process = mount.join("pid").join(REMOTE_PID.to_string());
+        std::fs::create_dir_all(&process).unwrap();
+        // A file offset is an address, and what comes before the scene reads as zeros.
+        let mut file = std::fs::File::create(process.join("memory.pmem")).unwrap();
+        file.seek(SeekFrom::Start(BASE)).unwrap();
+        file.write_all(&memory.0).unwrap();
+        let size = memory.0.len();
+        std::fs::write(
+            process.join("maps.txt"),
+            format!("0x{BASE:x} 0x{size:x} rw private\n"),
+        )
+        .unwrap();
+        let (module, module_size) = (GOM_POINTER - GOM_RVA, GOM_RVA + 8);
+        std::fs::write(
+            process.join("modules.txt"),
+            format!("UnityPlayer.dll 0x{module:x} 0x{module_size:x} C:\\game\\UnityPlayer.dll\n"),
+        )
+        .unwrap();
+        (env, mount)
+    }
+}
+
+#[test]
+fn unity_commands_on_a_dma_session_report_the_scene() {
+    let (env, mount) = Env::with_unity_target();
+    let hex = |address: u64| format!("0x{address:x}");
+    let (view, native) = (hex(VIEW), hex(NATIVE));
+
+    let rva = hex(GOM_RVA);
+    let value = env.dma_ok(
+        &mount,
+        &[
+            "mem",
+            "unity-gameobjects",
+            "--session",
+            "--module",
+            "UnityPlayer.dll",
+            "--rva",
+            &rva,
+        ],
+    );
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["gom_pointer"], hex(GOM_POINTER), "{value}");
+    let objects = value["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 1, "{value}");
+    assert_eq!(objects[0]["name"], "UnityEntry", "{value}");
+    assert_eq!(objects[0]["component_count"], 1, "{value}");
+
+    // Each address comes from the report before it, as a caller would pass it on.
+    let object = objects[0]["object"].as_str().unwrap();
+    let value = env.dma_ok(
+        &mount,
+        &["mem", "unity-gameobject", "--session", "--addr", object],
+    );
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["object"], object, "{value}");
+    assert_eq!(value["name"], "UnityEntry", "{value}");
+    assert_eq!(value["component_count"], 1, "{value}");
+    assert_eq!(value["components"].as_array().unwrap().len(), 1, "{value}");
+
+    let value = env.dma_ok(&mount, &["mem", "unity-objects", "--session"]);
+    assert_eq!(value["ok"], true, "{value}");
+    let objects = value["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 1, "{value}");
+    assert_eq!(objects[0]["id"], 42, "{value}");
+    assert_eq!(objects[0]["view"], view, "{value}");
+    assert_eq!(objects[0]["native_transform"], native, "{value}");
+
+    let found = objects[0]["view"].as_str().unwrap();
+    let value = env.dma_ok(
+        &mount,
+        &["mem", "unity-object", "--session", "--addr", found],
+    );
+    assert!(value.get("error").is_none(), "{value}");
+    assert_eq!(value["view"], view, "{value}");
+    assert_eq!(value["native_transform"], native, "{value}");
+    assert_eq!(value["hierarchy"]["ok"], true, "{value}");
+
+    let found = value["native_transform"].as_str().unwrap();
+    let value = env.dma_ok(
+        &mount,
+        &["mem", "unity-transform", "--session", "--addr", found],
+    );
+    assert_eq!(value["ok"], true, "{value}");
+    let candidate = &value["candidates"][0];
+    assert_eq!(candidate["native_transform"], native, "{value}");
+    let head = &candidate["nodes"][0];
+    assert_eq!(head["name"], "M_head_1_jnt", "{value}");
+    assert_eq!(head["parent"], -1, "{value}");
+    assert_eq!(head["translation"], json!([1.0, 2.0, 3.0]), "{value}");
+
     env.no_local_provider_was_used();
 }
 

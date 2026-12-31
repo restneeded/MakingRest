@@ -1510,7 +1510,7 @@ fn module_file(module: &ModuleInfo) -> WbResult<PathBuf> {
         return Err(TypedFailure::new(
             "FileReadFailed",
             format!("the file of module {} is not on this machine", module.name),
-            "run `makingrest-wb static xrefs --binary <path> --to <rva>` on a local copy of the module",
+            "use `re_decompile` with view `callers` and the RVA as `address` on a local copy of the module",
         ));
     }
     if let Some(binary) = binary

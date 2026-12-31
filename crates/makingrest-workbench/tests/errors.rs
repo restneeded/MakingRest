@@ -81,7 +81,7 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "write", "--pid", "1"],
         &["verify", "number", "--expect", "1"],
         &["verify", "number", "--window", "a", "--window-id", "1"],
-        &["static", "disasm"],
+        &["static", "inspect"],
         &["agent", "approve"],
         &["db", "explain", "x"],
         &["build"],
@@ -174,29 +174,15 @@ fn every_command_family_fails_with_the_envelope() {
         (&["static", "inspect", "--binary", exe], "InvalidPe"),
         (
             &[
-                "static", "disasm", "--binary", gone, "--rva", "1", "--len", "4",
-            ],
-            "FileReadFailed",
-        ),
-        (
-            &[
-                "static", "disasm", "--binary", exe, "--rva", "z", "--len", "4",
-            ],
-            "InvalidArgument",
-        ),
-        (
-            &["static", "xrefs", "--binary", gone, "--to", "1"],
-            "FileReadFailed",
-        ),
-        (
-            &["static", "xrefs", "--binary", exe, "--to", "z"],
-            "InvalidArgument",
-        ),
-        (
-            &[
                 "static", "sig", "make", "--binary", gone, "--at", "1", "--len", "4",
             ],
             "FileReadFailed",
+        ),
+        (
+            &[
+                "static", "sig", "make", "--binary", exe, "--at", "z", "--len", "4",
+            ],
+            "InvalidArgument",
         ),
         (&["static", "sig", "find"], "InvalidArgument"),
         (&["static", "sig", "find", "--name", "x"], "SessionMissing"),

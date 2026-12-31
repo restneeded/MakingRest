@@ -76,7 +76,7 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::agent::AgentCmd,
     },
-    /// PE inspection, disassembly, xrefs, and signatures.
+    /// PE inspection and signatures.
     Static {
         #[command(subcommand)]
         cmd: cmd::statics::StaticCmd,

@@ -8,6 +8,7 @@ use makingrest_bindb::BinaryDb;
 use makingrest_bindb::facts::sources_for;
 use makingrest_control::FakeDesktop;
 use makingrest_remote::{AgentServer, AgentServerConfig, BindMode, TlsIdentity, pair_now};
+use makingrest_static::{PeFile, direct_call_xrefs, disasm, rip_relative_xrefs};
 use makingrest_wbcore::menu::sha256_hex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -344,15 +345,17 @@ fn a_mono_game_without_unity_assemblies_is_refused(env: &Env) {
     assert!(db.facts_of_kind(&sha256, "field").unwrap().is_empty());
 }
 
-/// Something the disassembled code calls or jumps to, which therefore has a reference.
-fn called_rva(disasm: &Value, base: u64) -> String {
-    let instructions = disasm["report"]["instructions"].as_array().unwrap();
-    let called = instructions
+/// Something the code at `entry` calls or jumps to, which therefore has a reference.
+fn called_rva(pe: &PeFile, entry: u64) -> u64 {
+    let code = pe.bytes_at_rva(entry, 32).unwrap();
+    let report = disasm(code, pe.image_base + entry, pe.arch == "x64").unwrap();
+    let called = report
+        .instructions
         .iter()
-        .filter(|i| ["call", "jmp"].contains(&i["mnemonic"].as_str().unwrap()))
-        .find_map(|i| i["op_str"].as_str()?.strip_prefix("0x"))
-        .unwrap_or_else(|| panic!("no direct call in {disasm}"));
-    format!("0x{:x}", u64::from_str_radix(called, 16).unwrap() - base)
+        .filter(|i| ["call", "jmp"].contains(&i.mnemonic.as_str()))
+        .find_map(|i| i.op_str.strip_prefix("0x"))
+        .unwrap_or_else(|| panic!("no direct call in {report:?}"));
+    u64::from_str_radix(called, 16).unwrap() - pe.image_base
 }
 
 /// A path that is no file here names one in the game's folder, and the output is the same as
@@ -384,19 +387,6 @@ fn static_commands_read_a_copy(env: &Env, game: &Game) {
         std::fs::read(&copy).unwrap(),
         std::fs::read(&game.exe).unwrap()
     );
-
-    let entry = expected["inspect"]["entry_rva"].as_u64().unwrap();
-    let base = expected["inspect"]["image_base"].as_u64().unwrap();
-    let at = format!("0x{entry:x}");
-    let args = ["disasm", "--rva", &at, "--len", "32"];
-    let disasm = local(&args);
-    assert_eq!(remote(&args), disasm);
-
-    let to = called_rva(&disasm, base);
-    let args = ["xrefs", "--to", &to];
-    let xrefs = local(&args);
-    assert!(xrefs["count"].as_u64().unwrap() > 0, "{xrefs}");
-    assert_eq!(remote(&args), xrefs);
 }
 
 /// Signatures belong to the hash of the file on the paired machine, and say it came from
@@ -441,8 +431,6 @@ fn static_commands_keep_the_code_of_a_refused_file(env: &Env, game: &Game) {
     let elsewhere = env.path("games").join("elsewhere.dll");
     let commands = [
         &["inspect"][..],
-        &["disasm", "--rva", "0x1000", "--len", "16"],
-        &["xrefs", "--to", "0x1000"],
         &["sig", "make", "--at", "0x1000", "--len", "16"],
         &["sig", "make", "--batch", r#"[{"at": 4096, "len": 16}]"#],
     ];
@@ -529,19 +517,20 @@ fn trace_writer_reads_a_copy_of_the_module(env: &Env, game: &Game) {
     let wb = "wb-trace";
     let module = game.dir.join("Engine.dll");
     std::fs::copy(&game.exe, &module).unwrap();
-    let local = |args: &[&str]| {
-        let args = [&["static"], args, &["--binary", module.to_str().unwrap()]].concat();
-        let (exit, value) = run(&mut env.command("wb-trace-local", &args));
-        assert_eq!(exit, 0, "{args:?}: {value}");
-        value
-    };
-    let inspect = local(&["inspect"]);
+    let args = ["static", "inspect", "--binary", module.to_str().unwrap()];
+    let (exit, inspect) = run(&mut env.command("wb-trace-local", &args));
+    assert_eq!(exit, 0, "{inspect}");
     let entry = inspect["inspect"]["entry_rva"].as_u64().unwrap();
-    let base = inspect["inspect"]["image_base"].as_u64().unwrap();
-    let at = format!("0x{entry:x}");
-    let disasm = local(&["disasm", "--rva", &at, "--len", "32"]);
-    let rva = called_rva(&disasm, base);
-    let xrefs = local(&["xrefs", "--to", &rva]);
+    let pe = PeFile::parse(std::fs::read(&module).unwrap()).unwrap();
+    let called = called_rva(&pe, entry);
+    let rva = format!("0x{called:x}");
+    let mut expected: Vec<u64> = direct_call_xrefs(&pe, called)
+        .into_iter()
+        .chain(rip_relative_xrefs(&pe, called))
+        .map(|x| x.from_rva)
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
 
     // The module's name is not the file's, so the session's binary cannot stand in for it.
     let mount = mount(env, &[("Engine", 0x100000, "Engine.dll")]);
@@ -554,7 +543,7 @@ fn trace_writer_reads_a_copy_of_the_module(env: &Env, game: &Game) {
     let (exit, value) = trace();
     assert_eq!(exit, 0, "{value}");
     assert!(!from(&value["candidates"]).is_empty(), "{value}");
-    assert_eq!(from(&value["candidates"]), from(&xrefs["xrefs"]));
+    assert_eq!(from(&value["candidates"]), expected);
     let copies = env.path(wb).join("target-files").join(key(&game.exe));
     assert!(copies.join("Engine.dll").is_file());
 

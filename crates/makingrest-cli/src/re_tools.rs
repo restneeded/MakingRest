@@ -368,7 +368,7 @@ mod tests {
             assert_eq!(without_workbench(&expected), without_workbench(&default));
             let workbench = expected.iter().find(|s| s.name == "workbench").unwrap();
             let families = format!(
-                "in {mode} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}{}.",
+                "Allowed command families: {}{}.",
                 unhinted.helper_commands.join(", "),
                 backend_family(mode)
             );

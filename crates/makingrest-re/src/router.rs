@@ -99,23 +99,23 @@ const INSPECT_VIEWS_DOTNET: [&str; 10] = [
     "native",
 ];
 
-const INSPECT_DESC_NATIVE: &str = "Read a binary's structure locally. PE views: summary (timestamp, image base, entry RVA, subsystem, .NET flag, overlay, resources, Detect It Easy packer/compiler), sections, imports (standard and delay-load), exports (named, ordinal, forwarded), strings, load_config (TLS callbacks, CFG flags/table, security cookie, SafeSEH), resources (type/name/language and RVA/size/digest), entropy (file, per-section, high/low runs).";
-const INSPECT_DESC_DOTNET: &str = "Read a binary's structure. On this managed target, view types lists types with their base, interfaces, members, enums, and constants, plus the field offsets of Unity Mono games, and view native lists P/Invoke boundaries and interop structs. dnSpyEx is used when the metadata cannot be read. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally.";
-const INSPECT_DESC_BOTH: &str = "Read a binary's structure. PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) read locally. On managed targets, view types lists types with their base, interfaces, members, enums, and constants, plus the field offsets of Unity Mono games, and view native lists P/Invoke boundaries and interop structs.";
+const INSPECT_DESC_NATIVE: &str = "Read binary structure locally. PE views: summary (timestamp, image base, entry RVA, subsystem, .NET flag, overlay, Detect It Easy packer/compiler), sections, imports/exports (incl. delay-load, ordinal, forwarded), strings, load_config (TLS callbacks, CFG, security cookie, SafeSEH), resources, entropy (file, sections, runs).";
+const INSPECT_DESC_DOTNET: &str = "Read binary structure. types: .NET types with base, interfaces, members, enums, constants, and Unity Mono field offsets; native: P/Invoke and interop structs. Falls back to dnSpyEx when metadata is unreadable. PE views (all others) read locally.";
+const INSPECT_DESC_BOTH: &str = "Read binary structure. PE views (all but types and native) read locally. On managed targets, types: .NET types with base, interfaces, members, enums, constants, and Unity Mono field offsets; native: P/Invoke and interop structs.";
 
-const DECOMPILE_DESC_NATIVE: &str = "Read one native PE function: Zword C pseudocode (the default), capstone assembly, callers, or callees. Without Zword, assembly still works, and callers and callees come from a local scan of direct calls and references. Give an address (VA or RVA, 0x...) or a function name; re_search kind=procedures finds one.";
-const DECOMPILE_DESC_DOTNET: &str = "Decompile one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees. Code comes with the calls it makes and the fields it uses. Give a function name such as Type.Method or Namespace.Type::Method, or a type name. View callers also takes Type.field and lists what reads and writes it.";
-const DECOMPILE_DESC_BOTH: &str = "Read one function: pseudocode (the default), assembly, callers, or callees. .NET methods: dnSpyEx C# and IL. Native code: Zword C pseudocode, callers, and callees, and capstone assembly; without Zword, assembly still works, and callers and callees come from a local scan of direct calls and references. Give an address (VA or RVA) or a function name (Type.Method for managed code).";
+const DECOMPILE_DESC_NATIVE: &str = "Read one native PE function: Zword C pseudocode, capstone assembly, callers, or callees. Without Zword, assembly still works and callers/callees use a local scan of direct calls and references. Give address or function; re_search kind=procedures finds one.";
+const DECOMPILE_DESC_DOTNET: &str = "Read one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees, with the calls it makes and fields it uses. Give function as Type.Method, Namespace.Type::Method, or a type name. callers of Type.field lists its reads and writes.";
+const DECOMPILE_DESC_BOTH: &str = "Read one function by address or name. .NET: dnSpyEx C# and IL. Native: Zword C pseudocode, callers, and callees, and capstone assembly; without Zword, assembly still works and callers/callees use a local scan of direct calls and references.";
 
 /// The full eight-tool specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
-    let path = json!({"type": "string", "description": "File or folder. Relative paths start at the working directory; absolute paths may point anywhere."});
-    let limit = json!({"type": "integer", "description": "Most items to return."});
+    let path = json!({"type": "string", "description": "File or folder, absolute or relative to the working directory."});
+    let limit = json!({"type": "integer", "description": "Max items."});
     let view_all: Vec<&str> = INSPECT_VIEWS_DOTNET.to_vec();
     vec![
         ReSpec {
             name: "re_probe",
-            description: "Identify a target without running anything: format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, which analysis tools are ready (Zword, dnSpyEx, Detect It Easy), and what is already known about it from earlier runs. Call this first; it is free.",
+            description: "Call first (free, never runs the target): format (PE, .NET, ELF, Mach-O, minidump), architecture, SHA-256, PE sections and imported DLLs, ready tools (Zword, dnSpyEx, Detect It Easy), and findings from earlier runs.",
             parameters: object(json!({"path": path}), &["path"]),
         },
         ReSpec {
@@ -125,7 +125,7 @@ pub fn specs() -> Vec<ReSpec> {
                 json!({
                     "path": path,
                     "view": {"type": "string", "enum": view_all, "description": "Default summary."},
-                    "filter": {"type": "string", "description": "Only entries containing this text."},
+                    "filter": {"type": "string", "description": "Only entries containing this."},
                     "limit": limit,
                 }),
                 &["path"],
@@ -133,7 +133,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_search",
-            description: "Search a target. strings are local; symbols come from PE exports/imports and .NET type/method names; procedures finds native functions with Zword and .NET methods by name; instructions match capstone disassembly text in executable sections; bytes scans an IDA-style pattern such as `48 8B ?? 05` over executable sections.",
+            description: "Search strings; symbols (PE exports/imports, .NET type/method names); procedures (native functions via Zword, .NET methods by name); instructions (capstone disassembly text) and bytes (IDA-style pattern, `48 8B ?? 05`), both over executable sections.",
             parameters: object(
                 json!({
                     "path": path,
@@ -150,8 +150,8 @@ pub fn specs() -> Vec<ReSpec> {
             parameters: object(
                 json!({
                     "path": path,
-                    "address": {"type": "string", "description": "Function address as VA or RVA, such as 0x140012a40 or 0x12a40."},
-                    "function": {"type": "string", "description": "Function name, when there is no address. For .NET use Type.Method."},
+                    "address": {"type": "string", "description": "VA or RVA, such as 0x140012a40 or 0x12a40."},
+                    "function": {"type": "string", "description": "Name, when there is no address; .NET: Type.Method."},
                     "view": {"type": "string", "enum": ["pseudocode", "assembly", "callers", "callees"], "description": "Default pseudocode."},
                     "limit": limit,
                 }),
@@ -160,72 +160,72 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_evidence",
-            description: "The evidence store. With handle (rs_...): read a large result back a page of lines at a time or by grep. With evidence_id (ev_...): resolve a legacy cached handle or show the saved row. With path and record: save findings about that binary (kept across compactions, shared with parallel executors, and shown to later runs). With path alone: list what is known about it, saved result handles included, optionally filtered by kind and query.",
+            description: "Evidence store. handle (rs_...): read back a large result by line page or grep. evidence_id (ev_...): resolve a legacy handle or show the saved row. path + record: save findings about that binary (kept across compactions, executors, and runs). path alone: list its findings and result handles, filtered by kind and query.",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
                     "evidence_id": {"type": "string"},
-                    "path": {"type": "string", "description": "The target binary the findings are about."},
+                    "path": {"type": "string", "description": "Target binary."},
                     "record": {
                         "type": "array",
-                        "description": "Findings to save, in one call.",
+                        "description": "Findings to save.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "kind": {"type": "string", "enum": ["symbol", "struct", "offset", "finding", "note", "crash"]},
-                                "key": {"type": "string", "description": "Address, struct or field name, topic, or for crash the signature."},
-                                "value": {"type": "string", "description": "The name, layout, offset, conclusion, or root cause."},
+                                "key": {"type": "string", "description": "Address, struct/field name, topic, or crash signature."},
+                                "value": {"type": "string", "description": "Name, layout, offset, conclusion, or root cause."},
                                 "status": {"type": "string", "enum": ["observed", "inferred", "confirmed", "refuted", "diagnosed", "fixed", "wontfix"]},
                                 "evidence_id": {"type": "string"}
                             },
                             "required": ["kind", "key", "value"]
                         }
                     },
-                    "kind": {"type": "string", "enum": ["symbol", "struct", "offset", "finding", "note"], "description": "When listing: only this kind."},
-                    "query": {"type": "string", "description": "When listing: only entries whose key or value contains this."},
+                    "kind": {"type": "string", "enum": ["symbol", "struct", "offset", "finding", "note"], "description": "Listing: only this kind."},
+                    "query": {"type": "string", "description": "Listing: key or value contains this."},
                     "offset": {"type": "integer", "description": "First line, from 0."},
-                    "limit": {"type": "integer", "description": "Lines or findings, at most 200."},
-                    "grep": {"type": "string", "description": "Only lines containing this text."},
+                    "limit": {"type": "integer", "description": "Lines or findings, max 200."},
+                    "grep": {"type": "string", "description": "Only lines containing this."},
                 }),
                 &[],
             ),
         },
         ReSpec {
             name: "re_crash_analyze",
-            description: "Read a Windows minidump locally: exception code and meaning, faulting module, base, RVA, thread, top frames as module+RVA, registers, main modules. The full stack walk and module list go behind a handle. The crash signature is saved, so a repeat is recognised with any earlier diagnosis.",
+            description: "Read a Windows minidump locally: exception, faulting module, base, RVA, thread, top frames as module+RVA, registers, main modules; full stack walk and module list via handle. Saves the crash signature, so repeats show earlier diagnoses.",
             parameters: object(
                 json!({
                     "path": {"type": "string", "description": "The .dmp file."},
-                    "frames": {"type": "integer", "description": "Top frames to show, default 12."},
-                    "modules": {"type": "integer", "description": "Modules to show, default 12."},
+                    "frames": {"type": "integer", "description": "Top frames, default 12."},
+                    "modules": {"type": "integer", "description": "Default 12."},
                 }),
                 &["path"],
             ),
         },
         ReSpec {
             name: "re_crash_logs",
-            description: "Find recent crashes in one call, newest first: Event Log Application Error (1000), WER (1001), and .NET (1026) entries with module+offset and exception code; dump files from WER, CrashDumps, and engine crash folders; recent log files with their error lines and exit codes.",
+            description: "Find recent crashes, newest first: Event Log Application Error (1000), WER (1001), and .NET (1026) with module+offset and exception code; WER, CrashDumps, and engine dump files; recent logs with error lines and exit codes.",
             parameters: object(
                 json!({
-                    "process": {"type": "string", "description": "Only this program, such as game.exe."},
+                    "process": {"type": "string", "description": "Only this program, e.g. game.exe."},
                     "sources": {"type": "array", "items": {"type": "string", "enum": ["events", "dumps", "logs"]}, "description": "Default all."},
                     "since_hours": {"type": "integer"},
                     "dirs": {"type": "array", "items": {"type": "string"}, "description": "Extra log folders."},
-                    "limit": {"type": "integer", "description": "Entries per source, default 6."},
+                    "limit": {"type": "integer", "description": "Per source, default 6."},
                 }),
                 &[],
             ),
         },
         ReSpec {
             name: "re_crash_correlate",
-            description: "Explain a crash site in one call: maps the faulting RVA and the next frames in that module to the local binary, decompiles them with Zword, shows the assembly around the faulting instruction and the callers, and adds struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
+            description: "Explain a crash site: Zword decompilation of the faulting function and next frames in that module from the local binary, assembly around the fault, callers, and struct layouts, offsets, and earlier diagnoses from the evidence store. Give dump, or module and rva.",
             parameters: object(
                 json!({
                     "dump": {"type": "string", "description": "A .dmp file."},
-                    "module": {"type": "string", "description": "Without a dump: the module, such as game.dll."},
-                    "rva": {"type": "string", "description": "Without a dump: the RVA, such as 0x1a2b3c."},
-                    "binary": {"type": "string", "description": "The local copy of the module, when it is not where the crashed process loaded it from."},
-                    "frames": {"type": "integer", "description": "Frames of that module to explain, default 3."},
+                    "module": {"type": "string", "description": "Without dump: module, e.g. game.dll."},
+                    "rva": {"type": "string", "description": "Without dump: RVA, e.g. 0x1a2b3c."},
+                    "binary": {"type": "string", "description": "Local module copy, if not at the crashed process's load path."},
+                    "frames": {"type": "integer", "description": "Frames in that module, default 3."},
                 }),
                 &[],
             ),

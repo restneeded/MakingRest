@@ -740,7 +740,7 @@ fn the_workbench_reads_and_launches_from_the_folder() {
             format!(
                 "db carry --from '{dir}/old.exe' --to '{dir}/game.exe' --old-dump '{dir}/a' --new-dump '{dir}/b'"
             ),
-            format!("static disasm --binary '{dir}/game.exe' --rva 0x10 --len 16"),
+            format!("static inspect --binary '{dir}/game.exe'"),
             format!("session init --binary '{dir}/game.exe'"),
             format!("menu check --template '{dir}/menu.json'"),
             format!("build --spec '{dir}/cheat.toml' --out build"),

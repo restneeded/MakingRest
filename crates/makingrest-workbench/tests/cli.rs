@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use makingrest_static::{PeFile, direct_call_xrefs, rip_relative_xrefs};
 use serde_json::Value;
 #[cfg(windows)]
 use std::collections::HashMap;
@@ -102,7 +104,10 @@ struct Fixture {
 #[cfg(windows)]
 impl Fixture {
     fn start() -> Self {
-        let path = fixture_exe();
+        Self::start_at(fixture_exe())
+    }
+
+    fn start_at(path: PathBuf) -> Self {
         assert!(path.is_file(), "fixture exe missing: {}", path.display());
         let mut child = Command::new(&path)
             .stdin(Stdio::piped())
@@ -172,9 +177,9 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn payload_manifest_resolves_lazily_from_a_temp_install_root() {
-    let env = Env::new();
+/// Stages two payload entries and their pins, and generates the manifest. Returns the install
+/// root, the pins file and what `payload manifest` printed.
+fn stage_payload(env: &Env) -> (PathBuf, PathBuf, Value) {
     let root = env.dir.path().join("MakingRest");
     let payload_dir = root.join("payload");
     std::fs::create_dir_all(payload_dir.join("bin")).unwrap();
@@ -220,6 +225,204 @@ version = "12.2"
         "--out",
         manifest.to_str().unwrap(),
     ]);
+    (root, pins, out)
+}
+
+#[test]
+fn payload_list_reports_every_entry_of_the_installed_manifest() {
+    let env = Env::new();
+    let (root, _, _) = stage_payload(&env);
+    let out = env
+        .command(&["payload", "list"])
+        .env("MAKINGREST_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!({
+            "root": root,
+            "payload_version": concat!(env!("CARGO_PKG_VERSION"), "+payload.2"),
+            "entries": [
+                {
+                    "id": "dnspy",
+                    "version": "12.2",
+                    "kind": "tree",
+                    "path": "tools/dnspy",
+                    "entry": "tools/dnspy/bin/dnSpy.Console.exe",
+                    "source": "bundle",
+                    "bytes": b"MZ dnspy".len() + b"dnspy".len(),
+                },
+                {
+                    "id": "makingrest-wb",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "kind": "file",
+                    "path": "bin/makingrest-wb.exe",
+                    "entry": "bin/makingrest-wb.exe",
+                    "source": "bundle",
+                    "bytes": b"MZ wb".len(),
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn payload_pins_prints_the_pins_file_as_typed_json() {
+    use makingrest_payload::manifest::EntryKind;
+
+    let env = Env::new();
+    let (_, path, _) = stage_payload(&env);
+    let printed = env.ok_json(&["payload", "pins", "--pins", path.to_str().unwrap()]);
+    let pins: makingrest_payload::Pins = serde_json::from_value(printed).unwrap();
+    assert_eq!(pins, makingrest_payload::Pins::load(&path).unwrap());
+    assert_eq!(pins.schema, 1);
+    assert_eq!(pins.payload_revision, Some(2));
+    assert_eq!(pins.entries.len(), 2);
+    let wb = &pins.entries["makingrest-wb"];
+    assert_eq!(wb.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(wb.kind, EntryKind::File);
+    assert_eq!(wb.path, "bin/makingrest-wb.exe");
+    assert!(wb.built);
+    let dnspy = &pins.entries["dnspy"];
+    assert_eq!(dnspy.version.as_deref(), Some("12.2"));
+    assert_eq!(dnspy.kind, EntryKind::Tree);
+    assert_eq!(dnspy.entry, "tools/dnspy/bin/dnSpy.Console.exe");
+    assert!(!dnspy.built);
+}
+
+#[test]
+fn session_show_prints_the_saved_session_without_changing_it() {
+    let env = Env::new();
+    let game = env.dir.path().join("game.exe");
+    let image = image_with_code(&SIGNED_CODE);
+    std::fs::write(&game, &image).unwrap();
+    let created = env.ok_json(&[
+        "session",
+        "init",
+        "--binary",
+        game.to_str().unwrap(),
+        "--mode",
+        "internal",
+    ]);
+    let path = env.workbench.join("session.json");
+    let saved = std::fs::read(&path).unwrap();
+
+    let shown = env.ok_json(&["session", "show"]);
+    assert_eq!(shown, created);
+    assert_eq!(shown, serde_json::from_slice::<Value>(&saved).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+    let session: makingrest_wbcore::WorkbenchSession = serde_json::from_value(shown).unwrap();
+    assert_eq!(session.mode, makingrest_wbcore::Mode::Internal);
+    assert_eq!(session.root_kind, "file");
+    assert!(session.process.is_none());
+    let binary = session.binary.unwrap();
+    assert_eq!(PathBuf::from(&binary.path), game);
+    assert_eq!(
+        binary.sha256,
+        makingrest_wbcore::BinaryId::of_bytes(&image).0
+    );
+    assert_eq!(binary.size, image.len() as u64);
+    assert_eq!(binary.arch.as_deref(), Some("x64"));
+}
+
+/// Runs `target start` for `game`, with `windir` as the folder `explorer.exe` is started from
+/// so that the real Steam is never opened.
+#[cfg(windows)]
+fn target_start(env: &Env, game: &Path, windir: &Path) -> (bool, Value) {
+    let out = env
+        .command(&["target", "start"])
+        .env("MAKINGREST_GAME_DIR", game)
+        .env("WINDIR", windir)
+        .env_remove("MAKINGREST_RUNTIME_DRIVER")
+        .output()
+        .unwrap();
+    let printed = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    (out.status.success(), printed)
+}
+
+#[test]
+#[cfg(windows)]
+fn target_start_opens_the_steam_app_of_the_selected_game() {
+    let env = Env::new();
+    let steamapps = env.dir.path().join("steamapps");
+    let game = steamapps.join("common").join("Rob Run");
+    let windir = env.dir.path().join("windows");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::create_dir_all(&windir).unwrap();
+    for (appid, installdir) in [("999999999", "Rob Run"), ("999999998", "Other Game")] {
+        std::fs::write(
+            steamapps.join(format!("appmanifest_{appid}.acf")),
+            format!("\"AppState\"\n{{\n\t\"installdir\" \"{installdir}\"\n}}\n"),
+        )
+        .unwrap();
+    }
+
+    // Without an explorer.exe there, the launch fails: the one below is what gets started.
+    let (ok, failure) = target_start(&env, &game, &windir);
+    assert!(!ok, "{failure}");
+    assert_eq!(failure["code"], "GameLaunchFailed");
+
+    // A program that exits at once, whatever it is given.
+    let explorer = windir.join("explorer.exe");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    std::fs::copy(system.join("System32").join("where.exe"), &explorer).unwrap();
+    let (ok, started) = target_start(&env, &game, &windir);
+    assert!(ok, "{started}");
+    assert_eq!(
+        started,
+        serde_json::json!({
+            "ok": true,
+            "provider": "steam",
+            "appid": "999999999",
+            "uri": "steam://rungameid/999999999",
+            "game_dir": game,
+        })
+    );
+
+    // Its file can be removed once it has exited, and so can the temporary folder.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Err(e) = std::fs::remove_file(&explorer) {
+        assert!(std::time::Instant::now() < deadline, "{e}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn target_start_reports_a_game_that_is_already_running() {
+    let env = Env::new();
+    let game = env.dir.path().join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let exe = game.join("running-game.exe");
+    std::fs::copy(fixture_exe(), &exe).unwrap();
+    let running = Fixture::start_at(exe);
+    let (ok, report) = target_start(&env, &game, env.dir.path());
+    assert!(ok, "{report}");
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "ok": true,
+            "status": "already_running",
+            "pid": running.pid(),
+            "name": "running-game.exe",
+            "game_dir": game,
+        })
+    );
+}
+
+#[test]
+fn payload_manifest_resolves_lazily_from_a_temp_install_root() {
+    let env = Env::new();
+    let (root, _, out) = stage_payload(&env);
+    let payload_dir = root.join("payload");
     assert_eq!(out["entries"], 2);
     assert_eq!(
         out["payload_version"],
@@ -830,7 +1033,6 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     let pid = fixture.pid().to_string();
     let module = "makingrest-target-fixture.exe";
     let health_rva = fixture.rva("HEALTH_RVA");
-    let data_rva = fixture.rva("DATA_RVA");
     env.ok_json(&["session", "init", "--pid", &pid]);
 
     // Snapshot before, mutate through the fixture's writer, snapshot after.
@@ -975,7 +1177,7 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     assert_ne!(mode_ext["guidance"], mode_dma["guidance"]);
     assert!(mode_dma["guidance"].as_str().unwrap().contains("DMA mode"));
 
-    // Static inspect on the fixture binary sees a PE; xrefs returns a typed list/hint.
+    // Static inspect on the fixture binary sees a PE.
     let inspect = env.ok_json(&[
         "static",
         "inspect",
@@ -984,32 +1186,6 @@ fn snapshots_diff_goal_binding_dump_and_db_commands_work() {
     ]);
     assert_eq!(inspect["inspect"]["arch"], "x64");
     assert!(inspect["inspect"]["sections"].as_array().unwrap().len() >= 3);
-    let writer_rva = fixture.rva("WRITER_RVA");
-    let disasm = env.ok_json(&[
-        "static",
-        "disasm",
-        "--binary",
-        &fixture.path.to_string_lossy(),
-        "--rva",
-        &writer_rva,
-        "--len",
-        "16",
-    ]);
-    assert_eq!(
-        disasm["report"]["instructions"][0]["rva"].as_u64(),
-        Some(fixture.values["WRITER_RVA"])
-    );
-    let xrefs = env.ok_json(&[
-        "static",
-        "xrefs",
-        "--binary",
-        &fixture.path.to_string_lossy(),
-        "--module",
-        module,
-        "--to",
-        &format!("{module}+{data_rva}"),
-    ]);
-    assert!(xrefs["xrefs"].is_array());
 
     // DMA probe with no card is an exit-0 typed report; with a fake card it is ok.
     let dma = env.ok_json(&["dma", "probe", "--json"]);
@@ -1050,22 +1226,23 @@ fn trace_writer_lists_the_static_references_to_a_module_address() {
         "--rva",
         &rva,
     ]);
-    let xrefs = env.ok_json(&[
-        "static",
-        "xrefs",
-        "--binary",
-        &fixture.path.to_string_lossy(),
-        "--to",
-        &rva,
-    ]);
-    let from = |list: &Value| -> Vec<u64> {
-        let list = list.as_array().unwrap().iter();
-        list.map(|x| x["from_rva"].as_u64().unwrap()).collect()
-    };
+    let pe = PeFile::parse(std::fs::read(&fixture.path).unwrap()).unwrap();
+    let data = fixture.values["DATA_RVA"];
+    let mut expected: Vec<u64> = direct_call_xrefs(&pe, data)
+        .into_iter()
+        .chain(rip_relative_xrefs(&pe, data))
+        .map(|x| x.from_rva)
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    let candidates = trace["candidates"].as_array().unwrap().iter();
+    let from: Vec<u64> = candidates
+        .map(|x| x["from_rva"].as_u64().unwrap())
+        .collect();
     assert_eq!(trace["via"], "static_xrefs");
-    assert_eq!(from(&trace["candidates"]), from(&xrefs["xrefs"]));
-    assert_eq!(trace["count"], xrefs["count"]);
-    assert_eq!(trace["empty"], xrefs["empty"]);
+    assert_eq!(from, expected);
+    assert_eq!(trace["count"], expected.len());
+    assert_eq!(trace["empty"], expected.is_empty());
 }
 
 #[test]
@@ -1109,22 +1286,24 @@ fn scans_and_diffs_that_match_nothing_say_so_and_still_exit_0() {
     assert_eq!(same["result"]["changes"], serde_json::json!([]));
     assert_empty(&diff("two", "three"), false);
 
-    let xrefs = |to: &str| {
+    let trace = |rva: &str| {
         env.ok_json(&[
-            "static",
-            "xrefs",
-            "--binary",
-            fixture.path.to_str().unwrap(),
-            "--to",
-            to,
+            "mem",
+            "trace-writer",
+            "--pid",
+            &pid,
+            "--module",
+            module,
+            "--rva",
+            rva,
         ])
     };
-    // Past the end of the image, so that nothing refers to it.
-    let none = xrefs("0x7fff0000");
+    // Inside the DOS header, so that nothing refers to it.
+    let none = trace("0x3");
     assert_empty(&none, true);
     assert_eq!(none["count"], 0);
     assert!(none["hint"].is_string());
-    assert_empty(&xrefs(&fixture.rva("DATA_RVA")), false);
+    assert_empty(&trace(&fixture.rva("DATA_RVA")), false);
 }
 
 #[cfg(windows)]

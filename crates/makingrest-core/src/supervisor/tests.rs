@@ -3859,7 +3859,7 @@ fn planner_workbench_commands_are_read_only() {
         "mem unity-transform --pid 42 --addr 0x10",
         "mem read --root auto --pid 42 --addr 0x1234",
         "mem modules --pid 42 --cap 16K",
-        "static disasm --binary \"C:\\Games\\My Driver\\client.dll\" --rva 0x10 --len 16",
+        "static inspect --binary \"C:\\Games\\My Driver\\client.dll\"",
         "payload verify-all",
         "backend status",
         "backend probe",

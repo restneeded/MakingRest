@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The Zword store under the cache folder. Its layout belongs to one Zword version.
-const ZWORD_STORE: &str = "zword-v0.2.6";
+const ZWORD_STORE: &str = "zword-v0.2.7";
 
 /// A decompile request after the router has parsed its arguments.
 #[derive(Debug, Clone)]

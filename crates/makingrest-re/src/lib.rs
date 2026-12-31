@@ -36,7 +36,7 @@ pub struct AnalysisCounters {
 pub struct ReConfig {
     /// Where large results are written. One folder per run.
     pub scratch_dir: PathBuf,
-    /// Persistent analysis caches (`dotnet-v1/` and `zword-v0.2.6/`), normally
+    /// Persistent analysis caches (`dotnet-v1/` and `zword-v0.2.7/`), normally
     /// `<state_dir>/cache`.
     pub cache_dir: PathBuf,
     /// Most bytes of one result sent to the model.

@@ -997,30 +997,30 @@ impl DesktopSession {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let window = json!({"type": "string", "description": "Part of the title of an approved window. It must fit only one. Defaults to the front most approved window."});
-        let window_id = json!({"type": "integer", "description": "Exact id of an approved window, from list_windows. Used instead of window."});
-        let look = json!({"type": "boolean", "description": "Whether to be shown the window once this has settled. Default true. Give false when you do not need to see the result, such as for a key that only toggles something. A wait or a batch that fails shows it anyway."});
-        let zoom = json!({"type": "array", "items": {"type": "integer"}, "description": "Show only this part afterwards, at full resolution: [left, top, right, bottom] in the pixels of the last full screenshot. Saves a second call to zoom."});
+        let window = json!({"type": "string", "description": "Part of one approved window's title, matching only it. Default: the front most approved window."});
+        let window_id = json!({"type": "integer", "description": "Exact id from list_windows, instead of a title."});
+        let look = json!({"type": "boolean", "description": "Show the settled window afterwards. Default true. Give false for a key that only toggles something. A failed wait or batch shows it anyway."});
+        let zoom = json!({"type": "array", "items": {"type": "integer"}, "description": "Show only this part afterwards, at full resolution: [left, top, right, bottom] in last full screenshot pixels."});
         let mut specs = vec![
             spec(
                 SCREENSHOT_TOOL,
-                "Capture an approved window and look at it. The image is shrunk to a size models read well; later click, scroll, and drag coordinates are pixels in this image. Give x, y, width, and height to zoom into part of the last screenshot instead: the full resolution pixels of that part are shown for reading, and click coordinates keep referring to the full screenshot.",
+                "Capture an approved window. The image may be shrunk; click, scroll, and drag coordinates are pixels in it. x, y, width, and height instead zoom into part of the last screenshot at full resolution, for reading only: coordinates keep referring to the full screenshot.",
                 json!({
                     "window": window, "window_id": window_id,
-                    "x": {"type": "integer", "description": "Left edge of the part to zoom into, in the pixels of the last screenshot."},
-                    "y": {"type": "integer", "description": "Top edge of the part to zoom into, in the pixels of the last screenshot."},
-                    "width": {"type": "integer", "description": "Width of the part to zoom into."},
-                    "height": {"type": "integer", "description": "Height of the part to zoom into."}
+                    "x": {"type": "integer", "description": "Zoom left edge, in last screenshot pixels."},
+                    "y": {"type": "integer", "description": "Zoom top edge, in last screenshot pixels."},
+                    "width": {"type": "integer", "description": "Zoom width."},
+                    "height": {"type": "integer", "description": "Zoom height."}
                 }),
                 &[],
             ),
             spec(
                 RECORD_TOOL,
-                "Show four timed frames of an approved window, 250 ms apart, for changes that a still image misses. They come in one picture, in order from left to right and then top to bottom. Click coordinates keep referring to the last full screenshot, not to this picture.",
+                "Show four frames of an approved window, 250 ms apart, for changes a still image misses. One picture, ordered left to right, then top to bottom. Click coordinates keep referring to the last full screenshot, not this picture.",
                 if self.overlay.is_some() {
                     json!({
                         "window": window, "window_id": window_id,
-                        "screen": {"type": "string", "enum": ["overlay", "game"], "description": "Which machine to record. Default overlay: this machine, where the overlay is drawn, the only evidence of live visual tracking. game: the paired game machine, for the game alone, without the overlay."}
+                        "screen": {"type": "string", "enum": ["overlay", "game"], "description": "Machine to record. overlay (default): this one, where the overlay is drawn, the only evidence of live visual tracking. game: the paired game machine, without the overlay."}
                     })
                 } else {
                     json!({"window": window, "window_id": window_id})
@@ -1029,31 +1029,31 @@ impl DesktopSession {
             ),
             spec(
                 UI_TREE_TOOL,
-                "Read the accessibility tree of an approved window: buttons, text boxes, menus, and their text and state. Each element gets an id such as e7 that click, type_text, and scroll accept. Use find to list only elements whose name, id, role, or text contains a phrase. Games and other apps that draw their own interface have no tree, so for them the text on screen is read instead and listed as text elements you can click the same way.",
+                "List an approved window's accessibility elements with their text and state. Each gets an id such as e7 for click, type_text, scroll, and hover. Games and apps that draw their own interface have no tree; their on-screen text is read instead, as elements you can click the same way.",
                 json!({
                     "window": window, "window_id": window_id,
-                    "read_text": {"type": "boolean", "description": "Also read the text drawn on screen, even when the window has a tree. It is read anyway when the tree is nearly empty."},
-                    "find": {"type": "string", "description": "Only list elements matching this text, ignoring case."},
-                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Only list what is in this part: [left, top, right, bottom] in the pixels of the last full screenshot. Text drawn on screen is read faster from a small part."},
-                    "max_depth": {"type": "integer", "description": "How deep to read, 1 to 25. Default 12."}
+                    "read_text": {"type": "boolean", "description": "Also read on-screen text when there is a tree. Automatic when the tree is nearly empty."},
+                    "find": {"type": "string", "description": "Only elements whose name, id, role, or text contains this, ignoring case."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "Only this part: [left, top, right, bottom] in last full screenshot pixels. Smaller reads faster."},
+                    "max_depth": {"type": "integer", "description": "Depth, 1 to 25. Default 12."}
                 }),
                 &[],
             ),
             spec(
                 LIST_WINDOWS_TOOL,
-                "List the approved windows that are open, with their window_id, size, and which one has focus. A window keeps its id while it is open, even when its title changes.",
+                "List open approved windows with window_id, size, and focus. An id stays the same while the window is open, even if its title changes.",
                 json!({}),
                 &[],
             ),
             spec(
                 WAIT_TOOL,
-                "Wait until an approved window stops changing, for an app that is loading or animating. Or give text, element, or region to wait for exactly that, however much else moves. It returns as soon as it can and shows you the window, or fails when timeout_ms has passed and shows you the window as it was last captured. Use it instead of guessing how long to wait or taking screenshots until something changes.",
+                "Wait until an approved window stops changing, or for text, element, or region, however much else moves. Returns as soon as that happens; fails after timeout_ms. Either way shows the window. Use it instead of repeated screenshots.",
                 json!({
-                    "text": {"type": "string", "description": "Wait until the window shows this text, ignoring case. Text a game draws itself is read off the screen."},
-                    "element": {"type": "string", "description": "Wait until the window has an element with this name or role, such as \"Continue\". The next action can then name it as its element."},
-                    "region": {"type": "array", "items": {"type": "integer"}, "description": "By itself: wait until this part looks different from when you last saw it. With text or element: look for them only here, which is faster. [left, top, right, bottom] in the pixels of the last full screenshot."},
+                    "text": {"type": "string", "description": "Wait for this text, ignoring case. Text a game draws counts."},
+                    "element": {"type": "string", "description": "Wait for an element with this name or role, such as \"Continue\". The next action can use it as its element."},
+                    "region": {"type": "array", "items": {"type": "integer"}, "description": "[left, top, right, bottom] in last full screenshot pixels. Alone: wait until this part differs from when you last saw it. With text or element: look only here, which is faster."},
                     "timeout_ms": {"type": "integer", "minimum": WAIT_LIMITS_MS.0, "maximum": WAIT_LIMITS_MS.1, "description": format!(
-                        "Longest to wait. Default {}, or {} with text, element, or region.",
+                        "Default {}, or {} with text, element, or region.",
                         WAIT_FOR_SCREEN.as_millis(),
                         WAIT_FOR_CONDITION.as_millis()
                     )},
@@ -1063,93 +1063,93 @@ impl DesktopSession {
             ),
             spec(
                 BROWSER_TOOL,
-                "Open a web page in a new browser window with a clean profile, to look at something you built. Takes an http or https URL, or a file path inside the working directory. The window is approved for this run and closed when the run ends.",
-                json!({"url": {"type": "string", "description": "An http(s) URL or a path to an .html file in the working directory."}}),
+                "Open a web page in a new browser window with a clean profile. The window is approved for this run and closed when it ends. For programs use open_app.",
+                json!({"url": {"type": "string", "description": "An http(s) URL, or an .html file in the working directory."}}),
                 &["url"],
             ),
             spec(
                 APP_TOOL,
                 &match (self.paired(), self.guard.installed_target()) {
                     (true, Some(t)) => format!(
-                        "Start a program on the paired machine this run's screen shows, and approve its window for this run so you can look at it and use it. The game installed there starts in place with {}; any other program must be in the working directory, and is copied there first. Use it when the program you need is not running there yet; that is not a reason to stop. The program is closed when the run ends.",
+                        "Start a program on the paired machine this run's screen shows, and approve its window for this run. The game installed there starts in place with {}; any other program must be in the working directory, and is copied there first. A program not running there yet is a reason to use this, not to stop. Closed when the run ends.",
                         crate::delegate::installed_programs(&t)
                     ),
-                    (true, None) => "Start a program from the working directory, such as a game or an app you built, on the paired machine this run's screen shows: it is copied there, started, and its window approved for this run so you can look at it and use it. Use it when the program you need is not running there yet; that is not a reason to stop. The program is closed when the run ends.".to_string(),
-                    (false, _) => "Start a program from the working directory, such as a game or an app you built, and approve its window for this run so you can look at it and use it. Use this instead of starting it from the shell, whose windows are not approved. The program is closed when the run ends.".to_string(),
+                    (true, None) => "Copy a program from the working directory to the paired machine this run's screen shows, start it, and approve its window for this run. A program not running there yet is a reason to use this, not to stop. Closed when the run ends.".to_string(),
+                    (false, _) => "Start a program from the working directory, such as a game you built, and approve its window for this run. Windows of programs started from the shell are not approved. Closed when the run ends.".to_string(),
                 },
                 json!({
                     "path": {"type": "string", "description": if self.guard.installed_target().is_some() {
-                        "The installed game's full path on the paired machine, or a program's path inside the working directory, such as target/release/game.exe."
+                        "The installed game's full path on the paired machine, or a path in the working directory, such as target/release/game.exe."
                     } else {
-                        "The program's path inside the working directory, such as target/release/game.exe."
+                        "Path in the working directory, such as target/release/game.exe."
                     }},
-                    "args": {"type": "array", "items": {"type": "string"}, "description": "Arguments to start it with."}
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "Program arguments."}
                 }),
                 &["path"],
             ),
         ];
         if self.allow_control() {
-            let element = json!({"type": "string", "description": "An element id from the last ui_tree, such as e7, or its exact role or name, such as \"Done\". Used instead of x and y."});
-            let x = json!({"type": "integer", "description": "Pixels from the left of the last screenshot."});
-            let y = json!({"type": "integer", "description": "Pixels from the top of the last screenshot."});
+            let element = json!({"type": "string", "description": "Instead of x and y: an id from the last screenshot or ui_tree, such as e7, or an exact role or name, such as \"Done\"."});
+            let x = json!({"type": "integer", "description": "Pixels from the last full screenshot's left."});
+            let y = json!({"type": "integer", "description": "Pixels from the last full screenshot's top."});
             specs.extend([
                 spec(
                     CLICK_TOOL,
-                    "Click inside an approved window: on an element id from the last screenshot or ui_tree, such as e7, or at x and y in the pixels of the last full screenshot.",
+                    "Click an element, or a point, in an approved window.",
                     json!({
                         "x": x, "y": y, "element": element,
                         "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                        "clicks": {"type": "integer", "description": "2 for a double click, 3 for a triple click. Default 1."},
+                        "clicks": {"type": "integer", "description": "2 double, 3 triple. Default 1."},
                         "window_id": window_id, "look": look, "zoom": zoom
                     }),
                     &[],
                 ),
                 spec(
                     TYPE_TOOL,
-                    "Type text into an approved window. With element, that element is clicked first so the text goes into it. Newlines press Enter.",
+                    "Type text into an approved window, clicking element first if given. Newlines press Enter.",
                     json!({"text": {"type": "string"}, "element": element, "window": window, "window_id": window_id, "look": look, "zoom": zoom}),
                     &["text"],
                 ),
                 spec(
                     KEY_TOOL,
-                    "Press a key or a combination in an approved window, such as enter, tab, esc, ctrl+a, ctrl+s, or alt+f4. Several presses in order are separated by spaces, such as \"tab tab enter\". Combinations that switch windows (alt+tab, the Windows key) are refused.",
+                    "Press keys in an approved window. Combinations that switch windows (alt+tab, the Windows key) are refused.",
                     json!({
-                        "keys": {"type": "string", "description": "A key, a combination such as ctrl+s, or several separated by spaces."},
-                        "repeat": {"type": "integer", "description": "Press them this many times, such as 5 for down five times. Default 1."},
+                        "keys": {"type": "string", "description": "A key such as esc, a combination such as ctrl+s, or several in order, such as \"tab tab enter\"."},
+                        "repeat": {"type": "integer", "description": "Times to press them. Default 1."},
                         "window": window, "window_id": window_id, "look": look, "zoom": zoom
                     }),
                     &["keys"],
                 ),
                 spec(
                     SCROLL_TOOL,
-                    "Scroll with the mouse wheel at a point in the last screenshot or over an element. dy is notches down (negative is up), dx is notches right.",
+                    "Scroll the wheel at a point or element. dy is notches down (negative is up), dx notches right.",
                     json!({"x": x, "y": y, "element": element, "dy": {"type": "integer"}, "dx": {"type": "integer"}, "window_id": window_id, "look": look, "zoom": zoom}),
                     &[],
                 ),
                 spec(
                     DRAG_TOOL,
-                    "Press the left button at one point of the last screenshot, move to another, and release.",
+                    "Drag with the left button between two points, in last full screenshot pixels.",
                     json!({"from_x": {"type": "integer"}, "from_y": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"}, "window_id": window_id, "look": look, "zoom": zoom}),
                     &["from_x", "from_y", "to_x", "to_y"],
                 ),
                 spec(
                     HOVER_TOOL,
-                    "Move the pointer over a point or an element without pressing anything, so a tooltip or a hover menu appears.",
+                    "Move the pointer over a point or element without pressing, to show a tooltip or hover menu.",
                     json!({"x": x, "y": y, "element": element, "window_id": window_id, "look": look, "zoom": zoom}),
                     &[],
                 ),
                 spec(
                     BATCH_TOOL,
-                    "Run two or more desktop actions in one call, in order, such as click a field, type, press Tab, type again. Call a single action by itself instead. A wait_for_screen step with text or element waits for what a step brings up before the next one uses it. Each step waits for the window to settle before the next, so a menu or dialog a step opens is there for the step after it. Each step is checked against the approved windows like any other action, and the batch stops at the first step that fails. It takes up to 20 steps, and you are shown the window once, at the end or where it stopped.",
+                    "Run 2 to 20 desktop actions in order, such as filling a form. Call a single action by itself instead. The window settles between steps, so a menu or dialog one opens is there for the next; for something slower add a wait_for_screen step with text or element. Each step is checked against the approved windows, and the batch stops at the first failure. The window is shown once, at the end or where it stopped.",
                     json!({
                         "actions": {
                             "type": "array",
-                            "description": "The steps, in order.",
+                            "description": "Steps, in order.",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "tool": {"type": "string", "enum": ["click", "type_text", "press_key", "scroll", "drag", "hover", "focus_window", "wait_for_screen"]},
-                                    "arguments": {"type": "object", "description": "The arguments that tool takes. A step without a window of its own uses the batch's."}
+                                    "arguments": {"type": "object", "description": "That tool's arguments. Without a window, the batch's is used."}
                                 },
                                 "required": ["tool", "arguments"],
                                 "additionalProperties": false
@@ -1161,13 +1161,13 @@ impl DesktopSession {
                 ),
                 spec(
                     FOCUS_TOOL,
-                    "Bring an approved window to the front and give it keyboard focus, as clicking its title bar would. Use it before press_key when the window may not be in front.",
+                    "Bring an approved window to the front with keyboard focus, such as before press_key.",
                     json!({"window": window, "window_id": window_id, "look": look, "zoom": zoom}),
                     &[],
                 ),
                 spec(
                     CLOSE_TOOL,
-                    "Ask an approved window to close, as its close button would. The app may still ask about unsaved work.",
+                    "Ask an approved window to close, as its close button would. The app may ask about unsaved work.",
                     json!({"window": window, "window_id": window_id}),
                     &[],
                 ),
@@ -3556,7 +3556,14 @@ impl DesktopSession {
         let profile = self
             .screens
             .with_file_name(format!("browser-profile-{}", self.browsers.len() + 1));
+        #[cfg(not(test))]
         let child = launch_browser(&url, &profile)?;
+        // A test can stand in for the browser, so none opens on the real screen.
+        #[cfg(test)]
+        let child = match tests::BROWSER.take() {
+            Some(launch) => launch(&url, &profile)?,
+            None => launch_browser(&url, &profile)?,
+        };
         let pid = child.id();
         self.browsers.push((child, profile));
         self.guard.approve(Approval::Process(pid));
@@ -4085,6 +4092,14 @@ fn contact_sheet(frames: &[Frame]) -> Frame {
 mod tests {
     use super::*;
     use makingrest_control::{FakeDesktop, FakeWindow};
+    use std::cell::Cell;
+
+    type LaunchBrowser = Box<dyn FnOnce(&str, &Path) -> Result<Child, ControlError>>;
+
+    thread_local! {
+        /// What the next `open_browser` on this test's thread starts instead of a browser.
+        pub(super) static BROWSER: Cell<Option<LaunchBrowser>> = const { Cell::new(None) };
+    }
 
     fn session(control: bool) -> (DesktopSession, FakeDesktop, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -4215,6 +4230,130 @@ mod tests {
         assert!(matches!(press, Action::Click { x: 150, y: 160, .. }));
         let outside = s.call("click", &json!({"x": 5000, "y": 60}));
         assert!(!outside.ok);
+    }
+
+    /// The drags that reached the desktop, without the pointer moves that lead to them.
+    fn drags(fake: &FakeDesktop) -> Vec<Action> {
+        fake.actions()
+            .into_iter()
+            .filter(|a| matches!(a, Action::Drag { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn a_drag_reaches_the_desktop_with_both_ends_mapped() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let drag = s.call(
+            "drag",
+            &json!({"from_x": 20, "from_y": 50, "to_x": 220, "to_y": 180}),
+        );
+        assert!(drag.ok, "{}", drag.content);
+        assert!(drag.content.contains("Dragged"), "{}", drag.content);
+        // The window's corner is at 100, 100 on the desktop.
+        let expected = Action::Drag {
+            from_x: 120,
+            from_y: 150,
+            to_x: 320,
+            to_y: 280,
+        };
+        assert_eq!(drags(&fake), vec![expected.clone()]);
+
+        // An end outside the picture is refused before anything is pressed.
+        let outside = s.call(
+            "drag",
+            &json!({"from_x": 20, "from_y": 50, "to_x": 5000, "to_y": 180}),
+        );
+        assert!(!outside.ok, "{}", outside.content);
+        assert_eq!(drags(&fake), vec![expected]);
+    }
+
+    #[test]
+    fn a_batch_drags_on_the_desktop_in_order() {
+        let (mut s, fake, _dir) = session(true);
+        assert!(s.call("screenshot", &json!({})).ok);
+        let batch = s.call(
+            "desktop_batch",
+            &json!({"window_id": 1, "actions": [
+                {"tool": "drag", "arguments": {"from_x": 20, "from_y": 50, "to_x": 220, "to_y": 180}},
+                {"tool": "drag", "arguments": {"from_x": 220, "from_y": 180, "to_x": 30, "to_y": 60}},
+            ]}),
+        );
+        assert!(batch.ok, "{}", batch.content);
+        assert!(batch.content.contains("Did 2 actions"), "{}", batch.content);
+        assert_eq!(
+            drags(&fake),
+            vec![
+                Action::Drag {
+                    from_x: 120,
+                    from_y: 150,
+                    to_x: 320,
+                    to_y: 280,
+                },
+                Action::Drag {
+                    from_x: 320,
+                    from_y: 280,
+                    to_x: 130,
+                    to_y: 160,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn open_browser_launches_the_url_and_approves_its_window() {
+        let (mut s, fake, _dir) = session(true);
+        let before = s.call("screenshot", &json!({"window_id": 9}));
+        assert!(!before.ok, "{}", before.content);
+
+        // A process that waits on its input stands in for the browser, and its window
+        // shows on the fake desktop under the process id it really got.
+        let mut desktop = fake.clone();
+        BROWSER.set(Some(Box::new(move |url: &str, profile: &Path| {
+            std::fs::create_dir_all(profile).unwrap();
+            let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut window = FakeWindow::new(9, "Example Page", Rect::new(200, 500, 400, 300));
+            window.info.process_id = child.id();
+            desktop.launches(window);
+            desktop.launch_program(profile, &[url.to_string()]).unwrap();
+            Ok(child)
+        })));
+        let opened = s.call(
+            "open_browser",
+            &json!({"url": "https://example.com/page?q=1"}),
+        );
+        assert!(opened.ok, "{}", opened.content);
+        assert!(
+            opened.content.contains("\"Example Page\" (window_id 9)"),
+            "{}",
+            opened.content
+        );
+        assert_eq!(opened.extra["url"], json!("https://example.com/page?q=1"));
+
+        // The launcher was given the url and a profile of the session's own.
+        let launched = fake.launched();
+        assert_eq!(launched.len(), 1);
+        let (profile, args) = &launched[0];
+        assert_eq!(profile, &s.screens.with_file_name("browser-profile-1"));
+        assert_eq!(args, &["https://example.com/page?q=1".to_string()]);
+        assert_eq!(s.browsers.len(), 1);
+        assert_eq!(opened.extra["browser_pid"], json!(s.browsers[0].0.id()));
+
+        // Only the browser's window was approved by it.
+        let shot = s.call("screenshot", &json!({"window_id": 9}));
+        assert!(shot.ok, "{}", shot.content);
+        let typed = s.call("type_text", &json!({"text": "hello", "window_id": 9}));
+        assert!(typed.ok, "{}", typed.content);
+        assert_eq!(fake.text_of(9), "hello");
+        assert!(!s.call("screenshot", &json!({"window_id": 2})).ok);
+
+        s.shutdown();
+        assert!(s.browsers.is_empty());
+        assert!(!profile.exists());
     }
 
     /// Paints a capture one flat gray, darker or lighter by its number.

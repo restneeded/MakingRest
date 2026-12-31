@@ -289,15 +289,11 @@ fn families(profile: &ToolProfile) -> Vec<&str> {
 /// the profile notes, so the tool list, which comes first in the provider's prompt cache,
 /// stays the same when the target is detected, on resume, and across executors.
 pub fn describe(profile: &ToolProfile) -> String {
-    let mut text = format!(
-        "Inspect the authorized local application and its binaries, then build, launch, and verify world-space visualization and debugging data. Do not use web research for this helper or current offsets. Run one bundled workbench helper command (makingrest-wb.exe) for this run in {} mode. Argument quoting is shell-like (`\"two words\"` or `'two words'`). Allowed command families: {}.",
+    format!(
+        "Run one makingrest-wb.exe command in {} mode to inspect, build, launch, or verify the authorized local application. Do not use web research for this helper or current offsets. Allowed command families: {}. Example: `mem scan --type u32 --value 100 --root process`. To check a signature in a local binary, call `re_search` kind `bytes` directly. Use `static sig make` only to store a signature. Results over 4K go to a file; the reply has its `path`, first 10 `entries`, and total `count`. Add `--cap 16K` to raise the limit. Use `shell` for scripts and raw helper fallback.",
         profile.mode,
         families(profile).join(", "),
-    );
-    text.push_str(" To read code in a local binary, drop the `static` workbench call and call the analysis tool directly: for `static disasm` use `re_decompile` with view `assembly`; for `static xrefs` use `re_decompile` with view `callers`; to check a byte signature use `re_search` with kind `bytes`. Keep `static sig make` only to store a signature in the binary database.");
-    text.push_str(" A result over 4K is saved to a file: the reply is then JSON with its `path`, the first 10 `entries`, and the total `count`. Add `--cap 16K` to a command to raise that limit.");
-    text.push_str(" Example: `mem scan --type u32 --value 100 --root process`. Use `shell` for files, scripts, and raw helper fallback.");
-    text
+    )
 }
 
 /// A helper command that ended with a code other than 0. The helper prints its errors in
@@ -366,7 +362,7 @@ impl Tool for WorkbenchTool {
                 json!({
                     "command": {
                         "type": "string",
-                        "description": "The helper arguments without the program name, for example `target probe --json` or `mem scan --type u32 --value 100 --root process`."
+                        "description": "Helper arguments without the program name; quote values with spaces."
                     }
                 }),
                 &["command"],
@@ -690,17 +686,39 @@ mod tests {
     }
 
     #[test]
-    fn the_description_names_the_analysis_tool_for_each_static_command() {
+    fn the_description_names_the_analysis_tool_for_signature_checks() {
         for mode in [Mode::External, Mode::Internal, Mode::Dma] {
             let text = describe(&profile(mode));
             for expected in [
-                "drop the `static` workbench call",
-                "for `static disasm` use `re_decompile` with view `assembly`",
-                "for `static xrefs` use `re_decompile` with view `callers`",
-                "to check a byte signature use `re_search` with kind `bytes`",
+                "To check a signature in a local binary, call `re_search` kind `bytes` directly",
+                "`static sig make` only to store a signature",
             ] {
                 assert!(text.contains(expected), "missing {expected}: {text}");
             }
+            for removed in ["disasm", "xrefs"] {
+                assert!(!text.contains(removed), "still names {removed}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_schema_stays_small_and_explains_large_results() {
+        for mode in [Mode::External, Mode::Internal, Mode::Dma] {
+            let profile = profile(mode);
+            let text = describe(&profile);
+            for expected in [
+                families(&profile).join(", ").as_str(),
+                "over 4K go to a file",
+                "`path`, first 10 `entries`, and total `count`",
+                "`--cap 16K`",
+                "`mem scan --type u32 --value 100 --root process`",
+            ] {
+                assert!(text.contains(expected), "missing {expected}: {text}");
+            }
+            let spec = WorkbenchTool::new(&profile).spec();
+            let size = spec.name.len() + spec.description.len() + spec.parameters.to_string().len();
+            // About 250 tokens at four characters each.
+            assert!(size <= 1000, "{mode}: {size} characters");
         }
     }
 

@@ -1,4 +1,4 @@
-//! `makingrest-wb static inspect|disasm|xrefs|sig make|sig find`
+//! `makingrest-wb static inspect|sig make|sig find`
 
 use crate::common;
 use crate::envelope::ErrorEnvelope;
@@ -8,10 +8,7 @@ use makingrest_access::ModuleInfo;
 use makingrest_access::roots::MemoryAccess;
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_static::signature::{find_all, make_signature, signature_to_hex};
-use makingrest_static::{
-    PeFile, Signature, call_xrefs, disasm, inspect, make_signature_from_file, parse_pattern,
-    rip_relative_xrefs,
-};
+use makingrest_static::{PeFile, Signature, inspect, make_signature_from_file, parse_pattern};
 use makingrest_wbcore::ids::parse_u64_any;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{
@@ -31,26 +28,6 @@ pub enum StaticCmd {
         binary: PathBuf,
         #[arg(long)]
         die: bool,
-    },
-    /// Disassemble bytes at a module RVA with capstone.
-    Disasm {
-        #[arg(long)]
-        binary: PathBuf,
-        #[arg(long)]
-        module: Option<String>,
-        #[arg(long)]
-        rva: String,
-        #[arg(long)]
-        len: usize,
-    },
-    /// Find references to an RVA: direct calls/jumps and RIP-relative instructions.
-    Xrefs {
-        #[arg(long)]
-        binary: PathBuf,
-        #[arg(long)]
-        module: Option<String>,
-        #[arg(long)]
-        to: String,
     },
     /// Make and find AOB signatures.
     Sig {
@@ -112,8 +89,6 @@ pub enum SigCmd {
     },
 }
 
-const DISASM_REPLACEMENT: &str = "`re_decompile` with view `assembly`";
-const XREFS_REPLACEMENT: &str = "`re_decompile` with view `callers`";
 const SIGNATURE_REPLACEMENT: &str = "`re_search` with kind `bytes`";
 
 fn drop_for(replacement: &str) -> String {
@@ -128,17 +103,6 @@ fn name_replacement(mut failure: TypedFailure, replacement: &str) -> TypedFailur
 pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
     match cmd {
         StaticCmd::Inspect { binary, die } => inspect_cmd(&local_copy(&binary)?.file, die),
-        StaticCmd::Disasm {
-            binary,
-            module,
-            rva,
-            len,
-        } => local_copy(&binary)
-            .and_then(|binary| disasm_cmd(&binary.file, module.as_deref(), &rva, len))
-            .map_err(|e| name_replacement(e, DISASM_REPLACEMENT)),
-        StaticCmd::Xrefs { binary, module, to } => local_copy(&binary)
-            .and_then(|binary| xrefs_cmd(&binary.file, module.as_deref(), &to))
-            .map_err(|e| name_replacement(e, XREFS_REPLACEMENT)),
         StaticCmd::Sig { action } => {
             sig_cmd(action).map_err(|e| name_replacement(e, SIGNATURE_REPLACEMENT))
         }
@@ -148,19 +112,6 @@ pub fn run(cmd: StaticCmd) -> Result<ExitCode, TypedFailure> {
 fn parse_num(text: &str) -> WbResult<u64> {
     parse_u64_any(text)
         .map_err(|e| TypedFailure::invalid_argument(e, "write numbers as 0xHEX or decimal"))
-}
-
-fn parse_rva_or_ref(text: &str) -> WbResult<u64> {
-    if let Some((_, rva)) = text.rsplit_once('+') {
-        parse_num(rva)
-    } else {
-        parse_num(text).map_err(|_| {
-            TypedFailure::invalid_argument(
-                format!("`{text}` is not an RVA"),
-                "pass `<module>+0x<rva>` or `0x<rva>`",
-            )
-        })
-    }
 }
 
 fn inspect_cmd(binary: &std::path::Path, want_die: bool) -> Result<ExitCode, TypedFailure> {
@@ -187,83 +138,6 @@ fn inspect_cmd(binary: &std::path::Path, want_die: bool) -> Result<ExitCode, Typ
         "inspect": report,
         "die": die,
         "die_error": die_error.map(ErrorEnvelope::from),
-    }))?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn disasm_cmd(
-    binary: &std::path::Path,
-    module: Option<&str>,
-    rva_text: &str,
-    len: usize,
-) -> Result<ExitCode, TypedFailure> {
-    let rva = parse_num(rva_text)?;
-    let bytes = std::fs::read(binary).map_err(|e| {
-        TypedFailure::new(
-            "FileReadFailed",
-            format!("could not read {}: {e}", binary.display()),
-            "check the binary path",
-        )
-    })?;
-    let pe = makingrest_static::PeFile::parse(bytes)?;
-    let raw = pe.bytes_at_rva(rva, len).ok_or_else(|| {
-        TypedFailure::new(
-            "RvaNotInFile",
-            format!("rva 0x{rva:x} of {len} bytes is not backed by the file"),
-            "check the RVA against `static inspect` sections",
-        )
-    })?;
-    let x64 = pe.arch == "x64";
-    let mut report = disasm(raw, pe.image_base + rva, x64)?;
-    report.module_rva = Some(rva);
-    for insn in &mut report.instructions {
-        insn.rva = insn.address.checked_sub(pe.image_base);
-    }
-    common::print_json(&json!({
-        "ok": true,
-        "module": module,
-        "rva": format!("0x{rva:x}"),
-        "report": report,
-    }))?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn xrefs_cmd(
-    binary: &std::path::Path,
-    module: Option<&str>,
-    to: &str,
-) -> Result<ExitCode, TypedFailure> {
-    let target_rva = parse_rva_or_ref(to)?;
-    let mut xrefs: Vec<Value> = Vec::new();
-    let bytes = std::fs::read(binary).map_err(|e| {
-        TypedFailure::new(
-            "FileReadFailed",
-            format!("could not read {}: {e}", binary.display()),
-            "check the binary path",
-        )
-    })?;
-    let pe = makingrest_static::PeFile::parse(bytes)?;
-    let mut all = call_xrefs(&pe, target_rva);
-    all.extend(rip_relative_xrefs(&pe, target_rva));
-    all.sort_by_key(|x| x.from_rva);
-    all.dedup_by_key(|x| x.from_rva);
-    for x in all {
-        xrefs.push(json!({
-            "from_rva": x.from_rva,
-            "kind": x.kind,
-            "from": module.map(|m| format!("{m}+0x{:x}", x.from_rva)).unwrap_or_else(|| format!("0x{:x}", x.from_rva)),
-            "source": x.source,
-        }));
-    }
-    common::print_json(&json!({
-        "ok": !xrefs.is_empty(),
-        "empty": xrefs.is_empty(),
-        "module": module,
-        "to_rva": format!("0x{target_rva:x}"),
-        "from": module.map(|m| format!("{m}+0x{target_rva:x}")).unwrap_or_else(|| format!("0x{target_rva:x}")),
-        "count": xrefs.len(),
-        "xrefs": xrefs,
-        "hint": xrefs.is_empty().then(|| format!("no direct references found; the value may be written via a computed pointer or the binary is stripped; {}", drop_for(XREFS_REPLACEMENT))),
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -851,21 +725,9 @@ mod tests {
 
     #[test]
     fn failures_name_the_analysis_tool_that_replaces_the_command() {
-        let missing = PathBuf::from("no-such-binary.exe");
-        let disasm = failure(StaticCmd::Disasm {
-            binary: missing.clone(),
-            module: None,
-            rva: "0x1000".into(),
-            len: 16,
-        });
-        let xrefs = failure(StaticCmd::Xrefs {
-            binary: missing.clone(),
-            module: None,
-            to: "0x1000".into(),
-        });
         let signature = failure(StaticCmd::Sig {
             action: SigCmd::Make {
-                binary: missing,
+                binary: PathBuf::from("no-such-binary.exe"),
                 module: None,
                 at: Some("0x1000".into()),
                 len: Some(16),
@@ -875,18 +737,12 @@ mod tests {
                 batch_file: None,
             },
         });
-        for (failure, replacement) in [
-            (disasm, "`re_decompile` with view `assembly`"),
-            (xrefs, "`re_decompile` with view `callers`"),
-            (signature, "`re_search` with kind `bytes`"),
-        ] {
-            assert!(
-                failure
-                    .fix
-                    .ends_with(&format!("drop this workbench call and use {replacement}")),
-                "{failure:?}"
-            );
-        }
+        assert!(
+            signature
+                .fix
+                .ends_with("drop this workbench call and use `re_search` with kind `bytes`"),
+            "{signature:?}"
+        );
     }
 
     const BASE: u64 = 0x1_4000_0000;
