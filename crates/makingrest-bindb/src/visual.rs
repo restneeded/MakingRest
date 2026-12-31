@@ -39,8 +39,9 @@ pub const BONE_FLAGS: &[&str] = &["u32", "u64", "i32", "i64", "ptr", "inline"];
 const ANGLES: &[&str] = &["f32[2]", "f32[3]", "f64[2]", "f64[3]"];
 /// The entity under the crosshair as an index or a pointer, or a place on the screen.
 const CROSSHAIRS: &[&str] = &["u32", "i32", "ptr", "f32[2]"];
-/// `ptr`: the place holds a pointer to the array. `inline`: the array starts there.
-const ARRAYS: &[&str] = &["ptr", "inline"];
+/// Source2 world bones have a position at the start of each 32-byte record.
+pub const SOURCE2_BONES: &str = "source2_bones";
+const BONE_ARRAYS: &[&str] = &["ptr", "inline", SOURCE2_BONES];
 /// The type of an `entity_list` whose place holds a pointer to a Source 2 `CGameEntitySystem`,
 /// which has its entities in pages. Such a list needs a `list_stride` too, but does not use it.
 pub const SOURCE2_PAGED: &str = "source2_paged";
@@ -136,7 +137,7 @@ const ROLES: [Role; 18] = [
     role("armor", Shape::Entity, NUMBERS, true),
     role("team", Shape::Entity, INTEGERS, true),
     role("name", Shape::Entity, &["cstr", "wstr", "ptr"], true),
-    role("skeleton_root", Shape::Entity, ARRAYS, true),
+    role("skeleton_root", Shape::Entity, BONE_ARRAYS, true),
     role("bone_links", Shape::Links, &[], true),
     role("visibility", Shape::Entity, FLAGS, false).of(Feature::Chams),
     role("bone_visibility", Shape::Entity, BONE_FLAGS, true).of(Feature::Chams),
@@ -792,7 +793,7 @@ fn links(binding: &RoleBinding) -> Result<Vec<(u32, u32)>, String> {
 /// `float[3]` as `f32[3]`; `None` for a type that is not one of the workbench's.
 fn canonical(ty: &str) -> Option<String> {
     let ty = ty.trim();
-    if matches!(ty, "inline" | SOURCE2_PAGED) {
+    if matches!(ty, "inline" | SOURCE2_PAGED | SOURCE2_BONES) {
         return Some(ty.into());
     }
     let (element, count) = match ty.split_once('[') {
@@ -828,7 +829,7 @@ fn role_type(role: &Role, binding: &RoleBinding, fact: &FactRecord) -> Result<St
         && element(&known) != element(&ty)
         && !matches!(
             (ty.as_str(), known.as_str()),
-            ("ptr" | SOURCE2_PAGED, "u64") | (SOURCE2_PAGED, "ptr")
+            ("ptr" | SOURCE2_PAGED | SOURCE2_BONES, "u64") | (SOURCE2_PAGED | SOURCE2_BONES, "ptr")
         )
     {
         return Err(format!(

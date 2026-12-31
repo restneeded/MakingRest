@@ -840,6 +840,33 @@ fn only_an_entity_list_is_source2_paged_and_it_still_needs_a_stride() {
 }
 
 #[test]
+fn only_a_skeleton_root_is_source2_bones() {
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    let binary = "a".repeat(64);
+    discover(&mut db, &binary);
+    let bones = sourced("skeleton_root", "field", "Entity::bones", "source2_bones");
+    let status = bind(&mut db, &binary, vec![bones]).unwrap();
+    let role = status
+        .roles
+        .iter()
+        .find(|r| r.role == "skeleton_root")
+        .unwrap();
+    assert_eq!(role.ty.as_deref(), Some("source2_bones"));
+    for bad in [
+        sourced("entity_list", "binding", "World::entities", "source2_bones"),
+        sourced(
+            "local_player",
+            "finding",
+            "game.exe+0x5200",
+            "source2_bones",
+        ),
+    ] {
+        let error = bind(&mut db, &binary, vec![bad]).unwrap_err();
+        assert!(error.contains("is not one of"), "{error}");
+    }
+}
+
+#[test]
 fn an_update_leaves_roles_and_signatures_of_the_new_binary_alone() {
     let mut db = BinaryDb::open_in_memory().unwrap();
     let (old, new) = ("5".repeat(64), "6".repeat(64));

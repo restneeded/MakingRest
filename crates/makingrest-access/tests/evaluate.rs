@@ -2050,6 +2050,35 @@ fn a_skeleton_is_behind_a_pointer_or_in_place_in_an_entity_or_a_component() {
 }
 
 #[test]
+fn source2_world_bones_use_their_32_byte_record_stride() {
+    let mut root = boned(SHOWN, &[&[SHOWN, SHOWN], &[SHOWN, SHOWN]]);
+    for index in 0..2 {
+        put(
+            &mut root,
+            skeleton(index) + 32,
+            &floats("", "f32", &FARTHER).bytes,
+        );
+    }
+    for role in [
+        components(&[0x20], "source2_bones"),
+        components(&[0x8, 0x30], "source2_bones"),
+    ] {
+        let visual = visual_bones(role, &[(0, 1)], None);
+        let frame = evaluate_scene(&root, &visual, 800, 400, 10).unwrap();
+        assert_eq!(frame.errors, []);
+        for (index, found) in (0..).zip(&frame.entities) {
+            let addresses: Vec<_> = found
+                .bones
+                .iter()
+                .map(|bone| bone.raw.as_ref().unwrap().address)
+                .collect();
+            assert_eq!(addresses, [skeleton(index), skeleton(index) + 32]);
+            assert_eq!(found.bones[1].status, OnScreen);
+        }
+    }
+}
+
+#[test]
 fn an_entity_without_a_skeleton_has_no_bones() {
     let mut root = boned(SHOWN, &[&[SHOWN; 2], &[SHOWN; 2]]);
     put(&mut root, entity(0) + 0x20, &[0; 8]);

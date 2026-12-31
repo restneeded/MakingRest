@@ -3,7 +3,7 @@
 use crate::roots::{MemoryAccess, resolve_address, resolve_pointer_path};
 use crate::scene::{self, Matrix4, ProjectionStatus, ScreenPoint, Vector3};
 use makingrest_bindb::visual::{
-    BONE_FLAGS, FLAGS, Location, ReadyRole, SOURCE2_PAGED, VisualStatus,
+    BONE_FLAGS, FLAGS, Location, ReadyRole, SOURCE2_BONES, SOURCE2_PAGED, VisualStatus,
 };
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
@@ -419,6 +419,8 @@ struct Skeleton<'a> {
     root: &'a ReadyRole,
     /// The role is a pointer to the array, and not the array itself.
     pointed: bool,
+    /// Bytes between the starts of two bone records.
+    stride: usize,
     links: Vec<(u32, u32)>,
     /// The distinct bones of the links and the hitbox, in the order they are named.
     bones: Vec<u32>,
@@ -432,6 +434,11 @@ impl<'a> Skeleton<'a> {
         hitbox: Option<&ReadyRole>,
     ) -> WbResult<Self> {
         let pointed = is_pointed(root)?;
+        let stride = if root.ty.as_deref() == Some(SOURCE2_BONES) {
+            32
+        } else {
+            BONE_SIZE
+        };
         let links = match links.map(|role| &role.location) {
             Some(Location::Links { links }) => links.clone(),
             _ => Vec::new(),
@@ -458,6 +465,7 @@ impl<'a> Skeleton<'a> {
         Ok(Self {
             root,
             pointed,
+            stride,
             links,
             bones,
         })
@@ -469,7 +477,7 @@ impl<'a> Skeleton<'a> {
     }
 
     fn read(&self, root: &dyn MemoryAccess, base: u64, bone: u32) -> WbResult<EvaluatedRole> {
-        let address = add_offset(self.root, base, u64::from(bone) * BONE_SIZE as u64)?;
+        let address = add_offset(self.root, base, u64::from(bone) * self.stride as u64)?;
         Ok(EvaluatedRole {
             role: self.root.role,
             address,
@@ -574,7 +582,7 @@ fn array_base(
 /// Whether an array role is a pointer to the array, and not the array itself.
 fn is_pointed(role: &ReadyRole) -> WbResult<bool> {
     match role.ty.as_deref() {
-        Some("ptr") => Ok(true),
+        Some("ptr") | Some(SOURCE2_BONES) => Ok(true),
         Some("inline") => Ok(false),
         ty => Err(TypedFailure::unsupported(
             format!(
