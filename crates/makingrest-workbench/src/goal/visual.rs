@@ -253,10 +253,55 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
             "pass --frames from 2 to 120 with --stream, or leave --stream out",
         ));
     }
-    let binary_id = target_binary(binary.as_deref(), session)?;
+    let mut binary_id = target_binary(binary.as_deref(), session)?;
     let mut db = common::open_db()?;
     makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
-    let visual = db.visual_status(&binary_id, Feature::Overlay)?;
+    let mut visual = db.visual_status(&binary_id, Feature::Overlay)?;
+    if binary.is_none() && !visual.ready() {
+        // A Unity/Unreal launcher is the session's executable, but its READY scene recipe often
+        // belongs to an engine module beside it. Stream providers do not know that module's hash,
+        // so select the unique ready recipe from the same installed game, never another title.
+        let game_dir = session
+            .and_then(|session| session.binary.as_ref())
+            .and_then(|binary| {
+                PathBuf::from(&binary.path)
+                    .parent()
+                    .map(|dir| dir.to_path_buf())
+            });
+        let mut ready = Vec::new();
+        if let Some(game_dir) = game_dir {
+            for candidate in db.binaries()? {
+                let beside_target = candidate.path.is_empty()
+                    || PathBuf::from(&candidate.path)
+                        .parent()
+                        .is_some_and(|dir| dir == game_dir);
+                if candidate.binary_id == binary_id || !beside_target {
+                    continue;
+                }
+                makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &candidate.binary_id)?;
+                if db
+                    .visual_status(&candidate.binary_id, Feature::Overlay)?
+                    .ready()
+                {
+                    ready.push(candidate.binary_id);
+                }
+            }
+        }
+        match ready.len() {
+            1 => {
+                binary_id = ready.pop().unwrap();
+                visual = db.visual_status(&binary_id, Feature::Overlay)?;
+            }
+            count if count > 1 => {
+                return Err(TypedFailure::new(
+                    "VisualBinaryAmbiguous",
+                    format!("{count} binaries beside the target have READY visual data"),
+                    "pass --binary with the engine module's SHA-256",
+                ));
+            }
+            _ => {}
+        }
+    }
     if !visual.ready() {
         return Err(TypedFailure::invalid_argument(
             format!(

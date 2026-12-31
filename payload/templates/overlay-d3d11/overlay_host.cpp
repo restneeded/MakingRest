@@ -7,7 +7,10 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
+#include <string>
+#include <vector>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -22,6 +25,17 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"MakingRestOverlay";
 constexpr unsigned kTargetRescanFrames = 60;
+
+#if defined(MAKINGREST_OVERLAY_NVIDIA) || defined(MAKINGREST_OVERLAY_STEELSERIES)
+constexpr bool kBorrowTrustedWindow = true;
+#else
+constexpr bool kBorrowTrustedWindow = false;
+#endif
+#ifdef MAKINGREST_OVERLAY_DISCORD
+constexpr bool kDiscordFramebuffer = true;
+#else
+constexpr bool kDiscordFramebuffer = false;
+#endif
 
 std::atomic<bool> g_stop{false};
 
@@ -146,11 +160,21 @@ public:
         if (dx11_ready_) ImGui_ImplDX11_Shutdown();
         if (win32_ready_) ImGui_ImplWin32_Shutdown();
         if (imgui_) ImGui::DestroyContext(imgui_);
+        release(staging_);
         release(target_view_);
         release(swap_chain_);
         release(context_);
         release(device_);
-        if (window_) DestroyWindow(window_);
+        if (discord_view_) UnmapViewOfFile(discord_view_);
+        if (discord_mapping_) CloseHandle(discord_mapping_);
+        if (window_ && borrowed_window_) {
+            SetWindowLongPtrW(window_, GWL_EXSTYLE, borrowed_style_);
+            const MARGINS margins{};
+            DwmExtendFrameIntoClientArea(window_, &margins);
+            if (!borrowed_visible_) ShowWindow(window_, SW_HIDE);
+        } else if (window_) {
+            DestroyWindow(window_);
+        }
         if (class_registered_) UnregisterClassW(kClassName, own_module());
         if (target_process_) CloseHandle(target_process_);
     }
@@ -209,11 +233,13 @@ public:
         RECT area{};
         const bool found = target_area(area);
         if (!found) {
-            if (shown_) ShowWindow(window_, SW_HIDE);
+            if (shown_ && !borrowed_window_ && !kDiscordFramebuffer) {
+                ShowWindow(window_, SW_HIDE);
+            }
             shown_ = false;
             return;
         }
-        if (!EqualRect(&area, &area_)) {
+        if (!borrowed_window_ && !EqualRect(&area, &area_)) {
             SetWindowPos(window_, HWND_TOPMOST, area.left, area.top, area.right - area.left,
                          area.bottom - area.top, SWP_NOACTIVATE);
             area_ = area;
@@ -222,7 +248,7 @@ public:
             SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        if (!shown_) ShowWindow(window_, SW_SHOWNOACTIVATE);
+        if (!shown_ && !kDiscordFramebuffer) ShowWindow(window_, SW_SHOWNOACTIVATE);
         shown_ = true;
     }
 
@@ -255,6 +281,7 @@ public:
         context_->OMSetRenderTargets(1, &target_view_, nullptr);
         context_->ClearRenderTargetView(target_view_, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if constexpr (kDiscordFramebuffer) publish_discord();
         const HRESULT presented = swap_chain_->Present(1, 0);
         if (presented == DXGI_STATUS_OCCLUDED) Sleep(16); // Present does not wait for vsync here.
         return SUCCEEDED(presented);
@@ -262,6 +289,28 @@ public:
 
 private:
     bool create_window() {
+        if constexpr (kBorrowTrustedWindow) {
+#ifdef MAKINGREST_OVERLAY_NVIDIA
+            window_ = FindWindowW(L"CEF-OSC-WIDGET", L"NVIDIA GeForce Overlay");
+#else
+            window_ = FindWindowW(L"GameOverlay", nullptr);
+#endif
+            if (!window_) return false;
+            borrowed_window_ = true;
+            borrowed_visible_ = IsWindowVisible(window_) != 0;
+            borrowed_style_ = GetWindowLongPtrW(window_, GWL_EXSTYLE);
+            SetWindowLongPtrW(window_, GWL_EXSTYLE,
+                              borrowed_style_ | makingrest_overlay_ex_style());
+            const MARGINS margins{-1, -1, -1, -1};
+            if (!SetLayeredWindowAttributes(window_, 0, 255, LWA_ALPHA) ||
+                FAILED(DwmExtendFrameIntoClientArea(window_, &margins))) {
+                return false;
+            }
+            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            ShowWindow(window_, SW_SHOWNOACTIVATE);
+            return true;
+        }
         WNDCLASSEXW window_class{};
         window_class.cbSize = sizeof(window_class);
         window_class.lpfnWndProc = window_proc;
@@ -298,6 +347,61 @@ private:
         return false;
     }
 
+    // Discord's in-game module copies this per-target BGRA shared framebuffer. The overlay's
+    // own window stays hidden; only Discord's trusted renderer presents these pixels.
+    void publish_discord() {
+        if (!target_pid_) return;
+        if (!discord_view_) {
+            const std::string name =
+                "DiscordOverlay_Framebuffer_Memory_" + std::to_string(target_pid_);
+            discord_mapping_ = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+            if (!discord_mapping_) return;
+            discord_view_ = MapViewOfFile(discord_mapping_, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            if (!discord_view_) {
+                CloseHandle(discord_mapping_);
+                discord_mapping_ = nullptr;
+                return;
+            }
+        }
+        ID3D11Texture2D* back_buffer = nullptr;
+        if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) return;
+        D3D11_TEXTURE2D_DESC desc{};
+        back_buffer->GetDesc(&desc);
+        if (!staging_) {
+            release(staging_);
+            desc.BindFlags = 0;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.MiscFlags = 0;
+            if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging_))) {
+                release(back_buffer);
+                return;
+            }
+        }
+        context_->CopyResource(staging_, back_buffer);
+        release(back_buffer);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging_, 0, D3D11_MAP_READ, 0, &mapped))) return;
+        const std::size_t bytes = static_cast<std::size_t>(desc.Width) * desc.Height * 4;
+        pixels_.resize(bytes);
+        for (UINT y = 0; y < desc.Height; ++y) {
+            const auto* source = static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+            auto* destination = pixels_.data() + static_cast<std::size_t>(y) * desc.Width * 4;
+            for (UINT x = 0; x < desc.Width; ++x) {
+                destination[x * 4] = source[x * 4 + 2];
+                destination[x * 4 + 1] = source[x * 4 + 1];
+                destination[x * 4 + 2] = source[x * 4];
+                destination[x * 4 + 3] = source[x * 4 + 3];
+            }
+        }
+        context_->Unmap(staging_, 0);
+        auto* header = static_cast<UINT*>(discord_view_);
+        header[3] = desc.Width;
+        header[4] = desc.Height;
+        memcpy(header + 5, pixels_.data(), bytes);
+        ++header[1];
+    }
+
     // Matches the back buffer to the window, creating the render target the first time.
     bool resize_buffers() {
         RECT client{};
@@ -306,6 +410,7 @@ private:
         const UINT height = client.bottom > 0 ? static_cast<UINT>(client.bottom) : 1;
         if (target_view_ && width == width_ && height == height_) return true;
         context_->OMSetRenderTargets(0, nullptr, nullptr);
+        release(staging_);
         release(target_view_);
         if (FAILED(swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) {
             return false;
@@ -352,7 +457,7 @@ private:
     }
 
     void set_click_through(bool enabled) {
-        if (enabled == click_through_) return;
+        if (borrowed_window_ || enabled == click_through_) return;
         const DWORD style = makingrest_overlay_ex_style();
         SetWindowLongPtrW(window_, GWL_EXSTYLE,
                           static_cast<LONG_PTR>(enabled ? style : style & ~WS_EX_TRANSPARENT));
@@ -391,6 +496,9 @@ private:
     unsigned rescan_in_ = 0;
 
     HWND window_ = nullptr;
+    bool borrowed_window_ = false;
+    bool borrowed_visible_ = false;
+    LONG_PTR borrowed_style_ = 0;
     bool class_registered_ = false;
     bool shown_ = false;
     bool click_through_ = true;
@@ -400,6 +508,10 @@ private:
     ID3D11DeviceContext* context_ = nullptr;
     IDXGISwapChain* swap_chain_ = nullptr;
     ID3D11RenderTargetView* target_view_ = nullptr;
+    ID3D11Texture2D* staging_ = nullptr;
+    HANDLE discord_mapping_ = nullptr;
+    void* discord_view_ = nullptr;
+    std::vector<std::uint8_t> pixels_;
     UINT width_ = 0;
     UINT height_ = 0;
 

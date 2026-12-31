@@ -22,6 +22,22 @@ int result = makingrest_overlay::run(options, on_frame);
 then releases everything and returns 0. A nonzero `ExitCode` means the window or the device
 failed. All three scaffolds use it.
 
+## Streamed ESP and trusted providers
+
+An External build with `overlay = true` and an empty `sources` list needs no custom C++: the
+staged scaffold streams the validated scene and draws entity boxes, head markers, and skeletons.
+`--overlay-provider` selects the renderer automatically for the run's builds:
+
+- **NVIDIA** renders into the existing `NVIDIA GeForce Overlay` window.
+- **SteelSeries** renders into its existing `GameOverlay` window.
+- **Discord** publishes BGRA frames to `DiscordOverlay_Framebuffer_Memory_<pid>` for Discord's
+  in-game module. Discord's game overlay must already be enabled for the target.
+
+A selected provider never falls back to MakingRest's standalone window. The NVIDIA and
+SteelSeries windows must exist, and Discord must expose its target mapping, before live drawing
+can appear. Provider self-test compilation checks the build only; live game-plus-overlay capture
+is still required for tracking acceptance.
+
 ## Window
 
 - The overlay covers the client area of the target's largest window, follows it, and hides

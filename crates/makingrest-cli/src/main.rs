@@ -1525,6 +1525,10 @@ fn prepare_workbench_env(
         }
         if let Some(wb) = &settings.workbench {
             std::env::set_var("MAKINGREST_MODE", wb.mode.as_str());
+            match &wb.overlay_provider {
+                Some(provider) => std::env::set_var("MAKINGREST_OVERLAY_PROVIDER", provider),
+                None => std::env::remove_var("MAKINGREST_OVERLAY_PROVIDER"),
+            }
             if let Some(root) = &wb.root {
                 std::env::set_var("MAKINGREST_ROOT", root);
             }

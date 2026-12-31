@@ -54,6 +54,9 @@ pub struct BuildSpec {
     pub dll_output: Option<String>,
     pub loader_output: Option<String>,
     pub overlay: bool,
+    /// Trusted overlay renderer selected for this build. The run's provider environment is
+    /// used when this is omitted; an empty value retains the standalone overlay.
+    pub overlay_provider: Option<String>,
     /// Optional overlay menu template file, relative to the spec folder. When omitted,
     /// `<workbench_dir>/menu.json` is used if the run pinned one.
     #[serde(alias = "menu_template")]
@@ -272,6 +275,9 @@ pub fn build(
         None
     };
     let effective_overlay = spec.overlay || menu_artifact.is_some();
+    if effective_overlay && let Some(define) = overlay_provider_define(&spec)? {
+        spec.defines.push(define.into());
+    }
     let mut sources = resolve_sources(&spec.sources, spec_dir)?;
     let needs_scaffold = sources.is_empty();
     let custom_driver = (adapter == "custom").then(|| {
@@ -467,6 +473,24 @@ pub fn build(
     Ok(ExitCode::SUCCESS)
 }
 
+fn overlay_provider_define(spec: &BuildSpec) -> WbResult<Option<&'static str>> {
+    let provider = spec
+        .overlay_provider
+        .clone()
+        .or_else(|| std::env::var("MAKINGREST_OVERLAY_PROVIDER").ok())
+        .unwrap_or_default();
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "nvidia" => Ok(Some("MAKINGREST_OVERLAY_NVIDIA")),
+        "steelseries" => Ok(Some("MAKINGREST_OVERLAY_STEELSERIES")),
+        "discord" => Ok(Some("MAKINGREST_OVERLAY_DISCORD")),
+        other => Err(TypedFailure::invalid_argument(
+            format!("unknown overlay provider `{other}`"),
+            "use nvidia, steelseries, or discord, or omit overlay_provider",
+        )),
+    }
+}
+
 fn resolve_sources(list: &[String], spec_dir: &Path) -> WbResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     for item in list {
@@ -590,4 +614,37 @@ fn compile_args(
     }
     args.extend(spec.link_flags.iter().cloned());
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_overlay_providers_select_their_renderer() {
+        for (provider, define) in [
+            ("nvidia", "MAKINGREST_OVERLAY_NVIDIA"),
+            ("steelseries", "MAKINGREST_OVERLAY_STEELSERIES"),
+            ("discord", "MAKINGREST_OVERLAY_DISCORD"),
+        ] {
+            let spec = BuildSpec {
+                overlay_provider: Some(provider.into()),
+                ..BuildSpec::default()
+            };
+            assert_eq!(overlay_provider_define(&spec).unwrap(), Some(define));
+        }
+        let standalone = BuildSpec {
+            overlay_provider: Some(String::new()),
+            ..BuildSpec::default()
+        };
+        assert_eq!(overlay_provider_define(&standalone).unwrap(), None);
+        let invalid = BuildSpec {
+            overlay_provider: Some("other".into()),
+            ..BuildSpec::default()
+        };
+        assert_eq!(
+            overlay_provider_define(&invalid).unwrap_err().code,
+            "InvalidArgument"
+        );
+    }
 }

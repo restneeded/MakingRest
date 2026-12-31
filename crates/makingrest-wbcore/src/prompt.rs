@@ -39,7 +39,7 @@ pub fn prompt(settings: &WorkbenchSettings) -> String {
             _ => provider.as_str(),
         };
         text.push_str(&format!(
-            "- External overlay provider for this run: {name}. Render through {name}'s trusted overlay process; do not use MakingRest's standalone overlay.\n"
+            "- External overlay provider for this run: {name}. The standard streamed ESP scaffold renders boxes, heads, and skeletons through {name}'s trusted overlay process. Use `overlay = true` with an empty source list and build/launch normally; do not write a main.cpp, renderer, or acquisition code, and do not use MakingRest's standalone overlay.\n"
         ));
     }
     if settings.runtime_driver.as_deref() == Some("ironshield") {
@@ -153,9 +153,12 @@ mod tests {
                 "{text}"
             );
             assert!(
-                text.contains(&format!("Render through {name}'s trusted overlay process")),
+                text.contains(&format!(
+                    "The standard streamed ESP scaffold renders boxes, heads, and skeletons through {name}'s trusted overlay process"
+                )),
                 "{text}"
             );
+            assert!(text.contains("with an empty source list"), "{text}");
             assert!(
                 text.contains("do not use MakingRest's standalone overlay"),
                 "{text}"

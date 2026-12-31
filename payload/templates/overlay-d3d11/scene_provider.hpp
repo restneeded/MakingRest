@@ -589,10 +589,11 @@ constexpr std::uint32_t color_of(Visibility visibility) {
     }
 }
 
-// Draws each entity's skeleton links, a rectangle at its world position, and a circle at its
-// head. A link between bones of different visibility has the color of each on its half, and one
-// without a visibility has that of the world position. `list` is an ImDrawList, or anything with
-// the same three functions.
+// Draws each entity's skeleton links, an ESP box, and a circle at its head. When the recipe has
+// a head position the box spans head to feet; otherwise its fixed height starts at the world
+// position. A link between bones of different visibility has the color of each on its half, and
+// one without a visibility has that of the world position. `list` is an ImDrawList, or anything
+// with the same drawing functions.
 template <class DrawList>
 void draw(DrawList& list, const std::vector<ScenePoint>& points) {
     const auto color = [](const std::optional<Visibility>& visibility, std::uint32_t otherwise) {
@@ -614,8 +615,12 @@ void draw(DrawList& list, const std::vector<ScenePoint>& points) {
         }
         if (point.world) {
             const auto [x, y] = *point.world;
-            list.AddRect({x - 5.0f, y - 5.0f}, {x + 5.0f, y + 5.0f},
-                         color(point.visibility, kWorldColor));
+            const float top = point.head ? point.head->y : y - 150.0f;
+            const float half_width = point.head
+                ? (y - top > 40.0f ? (y - top) * 0.25f : 10.0f)
+                : 32.0f;
+            list.AddRect({x - half_width, top}, {x + half_width, y},
+                         color(point.visibility, kWorldColor), 0.0f, 0, 2.0f);
         }
         if (point.head) {
             list.AddCircle({point.head->x, point.head->y}, 5.0f,
