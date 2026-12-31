@@ -10,7 +10,7 @@ use makingrest_bindb::visual::{
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const POINTER_SIZE: usize = 8;
 /// The most entries an entity list can be asked for.
@@ -259,15 +259,25 @@ pub struct SceneEvaluationCache {
     robrun_views_refresh_at: u64,
     robrun_local: Option<u64>,
     robrun_rigs: HashMap<u64, RobRunRig>,
+    robrun_retries: HashMap<u64, RobRunRetry>,
 }
 
 #[derive(Debug, Clone)]
 struct RobRunRig {
+    id: i32,
+    view: u64,
     hierarchy: u64,
     transforms: u64,
     parents: u64,
     first: usize,
     joints: [i32; 22],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RobRunRetry {
+    next_at: u64,
+    delay_ms: u64,
+    identity: Option<(i32, Option<u64>)>,
 }
 
 struct RobRunPose {
@@ -356,6 +366,7 @@ pub fn evaluate_scene_at_cached(
                 cache.robrun_local = None;
                 cache.robrun_views = None;
                 cache.robrun_rigs.clear();
+                cache.robrun_retries.clear();
                 cache.world_addresses.clear();
                 robrun_battle = Some(current);
             }
@@ -371,10 +382,12 @@ pub fn evaluate_scene_at_cached(
             cache.robrun_battle_scan_at = now;
             cache.robrun_views = None;
             cache.robrun_rigs.clear();
+            cache.robrun_retries.clear();
             if let Some(live) = robrun_find_live_battle(root, battle) {
                 cache.robrun_battle = Some(live);
                 cache.robrun_local = None;
                 cache.robrun_rigs.clear();
+                cache.robrun_retries.clear();
                 cache.world_addresses.clear();
                 robrun_battle = Some(live);
             } else {
@@ -436,7 +449,7 @@ pub fn evaluate_scene_at_cached(
             entity_list,
             robrun_battle.unwrap(),
             &listed,
-            local_player,
+            stamp.timestamp_ms,
             cache,
         )
     } else {
@@ -1779,17 +1792,60 @@ fn evaluate_robrun_rigs(
     role: &ReadyRole,
     battle: u64,
     listed: &[u64],
-    local: Option<u64>,
+    now: u64,
     cache: &mut SceneEvaluationCache,
 ) -> HashMap<u64, RobRunPose> {
+    const INITIAL_RETRY_MS: u64 = 100;
+    const MAX_RETRY_MS: u64 = 2_000;
+
+    fn retry(
+        cache: &mut SceneEvaluationCache,
+        entity: u64,
+        now: u64,
+        identity: Option<(i32, Option<u64>)>,
+    ) {
+        let delay = cache
+            .robrun_retries
+            .get(&entity)
+            .map_or(INITIAL_RETRY_MS, |retry| retry.delay_ms);
+        cache.robrun_retries.insert(
+            entity,
+            RobRunRetry {
+                next_at: now.saturating_add(delay),
+                delay_ms: delay.saturating_mul(2).min(MAX_RETRY_MS),
+                identity,
+            },
+        );
+    }
+
     let mut poses = HashMap::new();
+    cache
+        .robrun_rigs
+        .retain(|entity, _| listed.contains(entity));
+    cache
+        .robrun_retries
+        .retain(|entity, _| listed.contains(entity));
     if listed.is_empty() || std::env::var_os("MAKINGREST_ROBRUN_NO_RIGS").is_some() {
+        return poses;
+    }
+    let mut sample_failed = Vec::new();
+    for &entity in listed {
+        if let Some(rig) = cache.robrun_rigs.get(&entity) {
+            if let Some(pose) = robrun_sample_rig(root, rig) {
+                poses.insert(entity, pose);
+                cache.robrun_retries.remove(&entity);
+            } else {
+                sample_failed.push((entity, rig.id, rig.view));
+                cache.robrun_rigs.remove(&entity);
+            }
+        }
+    }
+    if poses.len() == listed.len() {
         return poses;
     }
     let dictionary = match cache.robrun_views {
         Some(dictionary) if dictionary != 0 => dictionary,
         cached => {
-            let now = now_ms();
             if cached.is_some() && now.saturating_sub(cache.robrun_views_refresh_at) < 1_000 {
                 0
             } else {
@@ -1802,55 +1858,136 @@ fn evaluate_robrun_rigs(
             }
         }
     };
-    if dictionary == 0 {
-        return poses;
-    }
-    let Ok(count) = read_i32(root, dictionary + DICTIONARY_COUNT) else {
-        return poses;
-    };
-    if !(0..=4096).contains(&count) {
-        return poses;
-    }
-    let Ok(entries) = read_u64(root, dictionary + DICTIONARY_ENTRIES) else {
-        return poses;
-    };
-    let Ok(bytes) = root.read_exact(
-        entries + DICTIONARY_FIRST,
-        count as usize * DICTIONARY_ENTRY_SIZE as usize,
-    ) else {
-        return poses;
-    };
     let mut views = HashMap::new();
-    for entry in bytes.as_chunks::<{ DICTIONARY_ENTRY_SIZE as usize }>().0 {
-        let id = i32::from_le_bytes(entry[8..12].try_into().unwrap());
-        let view = u64::from_le_bytes(entry[16..24].try_into().unwrap());
-        if view != 0 {
-            views.insert(id, view);
+    let mut views_available = false;
+    if dictionary != 0
+        && let Ok(count) = read_i32(root, dictionary + DICTIONARY_COUNT)
+        && (0..=4096).contains(&count)
+        && let Ok(entries) = read_u64(root, dictionary + DICTIONARY_ENTRIES)
+        && let Ok(bytes) = root.read_exact(
+            entries + DICTIONARY_FIRST,
+            count as usize * DICTIONARY_ENTRY_SIZE as usize,
+        )
+    {
+        views_available = true;
+        for entry in bytes.as_chunks::<{ DICTIONARY_ENTRY_SIZE as usize }>().0 {
+            let id = i32::from_le_bytes(entry[8..12].try_into().unwrap());
+            let view = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+            if view != 0 {
+                views.insert(id, view);
+            }
         }
     }
+    let mut mapped = false;
+    // The longest-waiting entity without a dictionary view. It is mapped only when no
+    // dictionary view was, so that a frame still maps at most one rig.
+    let mut fallback = None;
     for &entity in listed {
-        if local == Some(entity) {
+        let identity = read_i32(root, entity + 0x38)
+            .ok()
+            .map(|id| (id, views.get(&id).copied()));
+        if cache.robrun_retries.get(&entity).is_some_and(|retry| {
+            if views_available {
+                retry.identity != identity
+            } else {
+                retry.identity.map(|(id, _)| id) != identity.map(|(id, _)| id)
+            }
+        }) {
+            cache.robrun_retries.remove(&entity);
+        }
+        let mut changed = false;
+        if let Some((id, view)) = identity {
+            let previous = cache
+                .robrun_rigs
+                .get(&entity)
+                .map(|rig| (rig.id, rig.view))
+                .or_else(|| {
+                    sample_failed
+                        .iter()
+                        .find(|(failed, _, _)| *failed == entity)
+                        .map(|(_, id, view)| (*id, *view))
+                });
+            changed = previous.is_some_and(|(old_id, old_view)| {
+                // A rig found through the entity's fields has no dictionary view, so its view is 0.
+                // An unreadable dictionary says nothing about a view.
+                old_id != id || views_available && view.unwrap_or(0) != old_view
+            });
+            if changed {
+                cache.robrun_rigs.remove(&entity);
+                cache.robrun_retries.remove(&entity);
+                poses.remove(&entity);
+            }
+        }
+        if poses.contains_key(&entity) {
             continue;
         }
-        if let Some(rig) = cache.robrun_rigs.get(&entity) {
-            if let Some(pose) = robrun_sample_rig(root, rig) {
-                poses.insert(entity, pose);
+        if sample_failed.iter().any(|(failed, _, _)| *failed == entity) && !changed {
+            retry(cache, entity, now, identity);
+            continue;
+        }
+        if mapped
+            || cache
+                .robrun_retries
+                .get(&entity)
+                .is_some_and(|retry| now < retry.next_at)
+        {
+            continue;
+        }
+        let Some((id, view)) = identity else {
+            retry(cache, entity, now, identity);
+            continue;
+        };
+        let Some(view) = view else {
+            let due = cache
+                .robrun_retries
+                .get(&entity)
+                .map_or(0, |retry| retry.next_at);
+            if fallback.is_none_or(|(earliest, _, _)| due < earliest) {
+                fallback = Some((due, entity, id));
             }
             continue;
-        }
-        let Ok(id) = read_i32(root, entity + 0x38) else {
-            continue;
         };
-        let Some(&view) = views.get(&id) else {
-            continue;
-        };
-        let Some(rig) = robrun_map_rig(root, view) else {
+        mapped = true;
+        let Some(rig) = robrun_map_rig(root, id, view) else {
+            retry(cache, entity, now, identity);
             continue;
         };
         if let Some(pose) = robrun_sample_rig(root, &rig) {
+            // The dictionary is authoritative over a rig found through another entity's fields.
+            cache.robrun_rigs.retain(|other, found| {
+                let stolen = found.view == 0
+                    && found.hierarchy == rig.hierarchy
+                    && found.joints == rig.joints;
+                if stolen {
+                    poses.remove(other);
+                }
+                !stolen
+            });
             poses.insert(entity, pose);
+            cache.robrun_rigs.insert(entity, rig);
+            cache.robrun_retries.remove(&entity);
+        } else {
+            retry(cache, entity, now, identity);
         }
-        cache.robrun_rigs.insert(entity, rig);
+    }
+    if !mapped && let Some((_, entity, id)) = fallback {
+        let found = robrun_resolve_entity_rig(root, id, entity, &views)
+            .filter(|rig| {
+                !cache
+                    .robrun_rigs
+                    .values()
+                    .any(|other| other.hierarchy == rig.hierarchy && other.joints == rig.joints)
+            })
+            .and_then(|rig| robrun_sample_rig(root, &rig).map(|pose| (rig, pose)));
+        if let Some((rig, pose)) = found {
+            poses.insert(entity, pose);
+            cache
+                .robrun_rigs
+                .insert(entity, RobRunRig { view: 0, ..rig });
+            cache.robrun_retries.remove(&entity);
+        } else {
+            retry(cache, entity, now, Some((id, None)));
+        }
     }
     poses
 }
@@ -1868,18 +2005,148 @@ fn robrun_descendant(parents: &[i32], mut index: i32, ancestor: i32) -> bool {
     false
 }
 
-fn robrun_map_rig(root: &dyn MemoryAccess, view: u64) -> Option<RobRunRig> {
-    let movement = read_u64(root, view + 0x20).ok()?;
-    let transform = read_u64(root, movement + 0x20).ok()?;
-    let native = read_u64(root, transform + 0x10).ok()?;
+fn robrun_map_rig(root: &dyn MemoryAccess, id: i32, view: u64) -> Option<RobRunRig> {
+    let movement = robrun_pointer(root, view + 0x20)?;
+    let transform = robrun_pointer(root, movement + 0x20)?;
+    let native = robrun_pointer(root, transform + 0x10)?;
     robrun_scene_debug(&format!(
         "view={view:x} movement={movement:x} transform={transform:x} native={native:x}"
     ));
-    robrun_map_native_rig(root, native)
+    robrun_map_native_rig(root, native).map(|rig| RobRunRig { id, view, ..rig })
+}
+
+fn robrun_plausible(pointer: u64) -> bool {
+    (0x1_0000..0x7fff_ffff_0000).contains(&pointer) && pointer.is_multiple_of(8)
+}
+
+fn robrun_pointer(root: &dyn MemoryAccess, address: u64) -> Option<u64> {
+    read_u64(root, address)
+        .ok()
+        .filter(|pointer| robrun_plausible(*pointer))
+}
+
+/// The pointer-aligned offsets of the fields that a managed class and its parents declare.
+///
+/// `None` when `class` is not a readable IL2CPP class, or is a system or engine type.
+fn robrun_field_offsets(root: &dyn MemoryAccess, class: u64) -> Option<Vec<u64>> {
+    const MAX_PARENTS: usize = 8;
+    const MAX_FIELDS: u16 = 512;
+    const FIELD_SIZE: usize = 0x28;
+    const MAX_OFFSET: u64 = 0x2000;
+
+    let text = |address: u64| {
+        let bytes = root.read(address, 64).ok()?;
+        let length = bytes.iter().position(|byte| *byte == 0)?;
+        let text = std::str::from_utf8(&bytes[..length]).ok()?;
+        (!text.chars().any(char::is_control)).then(|| text.to_owned())
+    };
+    let name = text(read_u64(root, class + 0x10).ok()?)?;
+    if name.is_empty() || name == "String" || name.ends_with("[]") {
+        return None;
+    }
+    let namespace = read_u64(root, class + 0x18).ok().and_then(text);
+    if namespace.is_some_and(|name| name.starts_with("System") || name.starts_with("UnityEngine")) {
+        return None;
+    }
+
+    let mut offsets = Vec::new();
+    let mut declaring = class;
+    for _ in 0..MAX_PARENTS {
+        let count = root.read_exact(declaring + 0x11a, 2).ok()?;
+        let count = u16::from_le_bytes(count.try_into().unwrap());
+        if count > MAX_FIELDS {
+            return None;
+        }
+        if count > 0 {
+            let fields = robrun_pointer(root, declaring + 0x80)?;
+            let fields = root.read_exact(fields, count as usize * FIELD_SIZE).ok()?;
+            for field in fields.as_chunks::<FIELD_SIZE>().0 {
+                if u64::from_le_bytes(field[0x10..0x18].try_into().unwrap()) != declaring {
+                    return None;
+                }
+                let offset = u32::from_le_bytes(field[0x18..0x1c].try_into().unwrap()) as u64;
+                if (0x10..MAX_OFFSET).contains(&offset) && offset.is_multiple_of(8) {
+                    offsets.push(offset);
+                }
+            }
+        }
+        let Some(parent) = robrun_pointer(root, declaring + 0x58) else {
+            break;
+        };
+        declaring = parent;
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    (!offsets.is_empty()).then_some(offsets)
+}
+
+/// Finds an entity's rig through declared fields, nearest objects first.
+///
+/// `views` belong to other entities, so they are never followed. Neither is another object of
+/// the entity's own class, whose rig would be the wrong one.
+fn robrun_resolve_entity_rig(
+    root: &dyn MemoryAccess,
+    id: i32,
+    entity: u64,
+    views: &HashMap<i32, u64>,
+) -> Option<RobRunRig> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_NODES: usize = 64;
+
+    let mut objects: HashSet<u64> = views.values().copied().collect();
+    objects.insert(entity);
+    let entity_class = robrun_pointer(root, entity)?;
+    let mut classes = HashMap::new();
+    let mut queue = VecDeque::from([(entity, 0)]);
+    let mut nodes = 0;
+    while let Some((object, depth)) = queue.pop_front() {
+        let Some(class) = robrun_pointer(root, object) else {
+            continue;
+        };
+        if depth > 0 && class == entity_class {
+            continue;
+        }
+        let Some(offsets) = classes
+            .entry(class)
+            .or_insert_with(|| robrun_field_offsets(root, class))
+        else {
+            continue;
+        };
+        if depth > 0
+            && offsets.contains(&0x20)
+            && let Some(rig) = robrun_map_rig(root, id, object)
+        {
+            return Some(rig);
+        }
+        if depth == MAX_DEPTH {
+            continue;
+        }
+        // One read normally covers the object. A static field's offset can reach past its end.
+        let body = root
+            .read_exact(object, *offsets.last()? as usize + POINTER_SIZE)
+            .ok();
+        for &mut offset in offsets {
+            if nodes == MAX_NODES {
+                break;
+            }
+            let child = match &body {
+                Some(body) => {
+                    let at = offset as usize;
+                    u64::from_le_bytes(body[at..at + POINTER_SIZE].try_into().unwrap())
+                }
+                None => read_u64(root, object + offset).unwrap_or(0),
+            };
+            if robrun_plausible(child) && objects.insert(child) {
+                nodes += 1;
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    None
 }
 
 fn robrun_map_native_rig(root: &dyn MemoryAccess, native: u64) -> Option<RobRunRig> {
-    let hierarchy = read_u64(root, native + 0x28).ok()?;
+    let hierarchy = robrun_pointer(root, native + 0x28)?;
     let root_index = read_i32(root, native + 0x30).ok()?;
     let header = root.read_exact(hierarchy + 0x10, 0x28).ok()?;
     let count = i32::from_le_bytes(header[..4].try_into().unwrap());
@@ -1961,7 +2228,10 @@ fn robrun_map_native_rig(root: &dyn MemoryAccess, native: u64) -> Option<RobRunR
             for &index in &joints {
                 let mut index = index;
                 for _ in 0..128 {
-                    if index < 0 || index >= count {
+                    if index < 0 {
+                        break;
+                    }
+                    if index >= count {
                         return None;
                     }
                     first = first.min(index);
@@ -1969,6 +2239,8 @@ fn robrun_map_native_rig(root: &dyn MemoryAccess, native: u64) -> Option<RobRunR
                 }
             }
             return Some(RobRunRig {
+                id: 0,
+                view: 0,
                 hierarchy,
                 transforms,
                 parents: parents_address,
@@ -2655,4 +2927,506 @@ fn fixed_len(ty: &str) -> Option<usize> {
         "f64[16]" => 128,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod robrun_rig_tests {
+    use super::*;
+    use crate::roots::{ModuleInfo, Region, RootInfo};
+    use makingrest_wbcore::FactStatus;
+
+    const BASE: u64 = 0x1000_0000;
+    const ENTITY: u64 = BASE + 0x100;
+    const DICTIONARY: u64 = BASE + 0x1000;
+    const ENTRIES: u64 = BASE + 0x1100;
+    struct RigMemory(Vec<u8>);
+
+    impl RigMemory {
+        fn new() -> Self {
+            Self(vec![0; 0x10000])
+        }
+
+        fn put(&mut self, address: u64, bytes: &[u8]) {
+            let at = (address - BASE) as usize;
+            self.0[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn pointer(&mut self, address: u64, value: u64) {
+            self.put(address, &value.to_le_bytes());
+        }
+
+        fn entry(id: i32) -> u64 {
+            ENTRIES + DICTIONARY_FIRST + (id as u64 - 1) * DICTIONARY_ENTRY_SIZE
+        }
+
+        fn view(id: i32) -> u64 {
+            BASE + 0x2000 + id as u64 * 0x100
+        }
+
+        fn rig(id: i32) -> u64 {
+            BASE + 0x4000 + (id as u64 - 1) * 0x3000
+        }
+
+        fn add_entity(&mut self, id: i32) {
+            self.put(ENTITY + id as u64 * 0x100 + 0x38, &id.to_le_bytes());
+        }
+
+        fn add_view(&mut self, id: i32) {
+            self.add_entity(id);
+            self.pointer(DICTIONARY + DICTIONARY_ENTRIES, ENTRIES);
+            self.put(DICTIONARY + DICTIONARY_COUNT, &id.to_le_bytes());
+            self.put(Self::entry(id) + 8, &id.to_le_bytes());
+            self.pointer(Self::entry(id) + 16, Self::view(id));
+
+            let view = Self::view(id);
+            self.pointer(view + 0x20, view + 0x20);
+            self.pointer(view + 0x40, view + 0x40);
+            let rig = Self::rig(id);
+            let hierarchy = rig;
+            let transforms = rig + 0x100;
+            let parents = rig + 0x600;
+            let pointers = rig + 0x700;
+            let native = rig + 0x800;
+            self.pointer(view + 0x50, native);
+            self.put(hierarchy + 0x10, &22i32.to_le_bytes());
+            self.pointer(hierarchy + 0x18, transforms);
+            self.pointer(hierarchy + 0x20, parents);
+            self.pointer(hierarchy + 0x30, pointers);
+            self.put(parents, &(-1i32).to_le_bytes());
+            for joint in 0..22 {
+                let native = native + joint * 0x80;
+                let object = rig + 0x1800 + joint * 0x40;
+                let name = rig + 0x2000 + joint * 0x40;
+                self.pointer(hierarchy + 0x28, hierarchy);
+                self.put(native + 0x30, &0i32.to_le_bytes());
+                self.pointer(native + 0x28, hierarchy);
+                self.pointer(native + 0x20, object);
+                self.pointer(object + 0x50, name);
+                self.put(name, ROBRUN_JOINT_NAMES[joint as usize].as_bytes());
+                self.put(name + ROBRUN_JOINT_NAMES[joint as usize].len() as u64, &[0]);
+                self.pointer(pointers + joint * 8, native);
+                if joint > 0 {
+                    self.put(parents + joint * 4, &0i32.to_le_bytes());
+                }
+                let mut trs = [0u8; 48];
+                for (offset, value) in [
+                    (0, 1.0f32),
+                    (4, 2.0),
+                    (8, 3.0),
+                    (24, 1.0),
+                    (28, 1.0),
+                    (32, 1.0),
+                    (36, 1.0),
+                ] {
+                    trs[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                self.put(transforms + joint * 48, &trs);
+            }
+        }
+
+        fn remove_view(&mut self, id: i32) {
+            self.pointer(Self::entry(id) + 16, 0);
+        }
+
+        fn break_sample(&mut self, id: i32) {
+            self.put(Self::rig(id) + 0x100, &f32::NAN.to_le_bytes());
+        }
+
+        fn restore_sample(&mut self, id: i32) {
+            self.put(Self::rig(id) + 0x100, &1.0f32.to_le_bytes());
+        }
+    }
+
+    impl MemoryAccess for RigMemory {
+        fn info(&self) -> RootInfo {
+            RootInfo {
+                kind: "fake".into(),
+                pid: None,
+                writable: false,
+                detail: None,
+            }
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            Ok(vec![])
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            Ok(vec![])
+        }
+
+        fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+            let bytes = address
+                .checked_sub(BASE)
+                .and_then(|at| self.0.get(at as usize..))
+                .ok_or_else(|| TypedFailure::read_failed(address, len, "out of range"))?;
+            Ok(bytes[..len.min(bytes.len())].to_vec())
+        }
+
+        fn write(&self, address: u64, _: &[u8]) -> WbResult<()> {
+            Err(TypedFailure::write_failed(address, "read only"))
+        }
+    }
+
+    fn evaluate(
+        memory: &RigMemory,
+        cache: &mut SceneEvaluationCache,
+        listed: &[u64],
+        now: u64,
+    ) -> HashMap<u64, RobRunPose> {
+        let role = ReadyRole {
+            role: "entity_list",
+            at: String::new(),
+            location: Location::Absent,
+            ty: Some(ROBRUN_ENTITIES.into()),
+            min: None,
+            max: None,
+            max_age_ms: None,
+            sparse: false,
+            source: None,
+            status: FactStatus::Confirmed,
+            carried_from: None,
+        };
+        evaluate_robrun_rigs(memory, &role, 0, listed, now, cache)
+    }
+
+    fn entity(id: i32) -> u64 {
+        ENTITY + id as u64 * 0x100
+    }
+
+    #[test]
+    fn maps_only_one_entity_per_frame_including_the_local_player() {
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        memory.add_view(2);
+        let mut cache = SceneEvaluationCache {
+            robrun_views: Some(DICTIONARY),
+            ..Default::default()
+        };
+        let listed = [entity(1), entity(2)];
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 0).len(), 1);
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 1).len(), 2);
+    }
+
+    #[test]
+    fn failed_cached_sample_is_evicted_and_remapped_after_backoff() {
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        let mut cache = SceneEvaluationCache {
+            robrun_views: Some(DICTIONARY),
+            ..Default::default()
+        };
+        let listed = [entity(1)];
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 0).len(), 1);
+        memory.break_sample(1);
+        assert!(evaluate(&memory, &mut cache, &listed, 1).is_empty());
+        assert!(!cache.robrun_rigs.contains_key(&entity(1)));
+        memory.restore_sample(1);
+        assert!(evaluate(&memory, &mut cache, &listed, 2).is_empty());
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 101).len(), 1);
+    }
+
+    #[test]
+    fn cached_sample_survives_dictionary_read_failure() {
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        let mut cache = SceneEvaluationCache {
+            robrun_views: Some(DICTIONARY),
+            ..Default::default()
+        };
+        let listed = [entity(1)];
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 0).len(), 1);
+        cache.robrun_views = None;
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 1).len(), 1);
+        assert_eq!(cache.robrun_views, None);
+    }
+
+    #[test]
+    fn roster_and_view_changes_invalidate_cached_rigs() {
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        let mut cache = SceneEvaluationCache {
+            robrun_views: Some(DICTIONARY),
+            ..Default::default()
+        };
+        let listed = [entity(1)];
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 0).len(), 1);
+        assert!(evaluate(&memory, &mut cache, &[], 1).is_empty());
+        assert!(cache.robrun_rigs.is_empty());
+
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 2).len(), 1);
+        memory.add_entity(2);
+        memory.remove_view(1);
+        let changed_roster = [entity(1), entity(2)];
+        assert!(evaluate(&memory, &mut cache, &changed_roster, 3).is_empty());
+        assert!(cache.robrun_rigs.is_empty());
+    }
+
+    #[test]
+    fn a_view_appearing_during_backoff_is_mapped_immediately() {
+        let mut memory = RigMemory::new();
+        memory.add_entity(1);
+        memory.pointer(DICTIONARY + DICTIONARY_ENTRIES, ENTRIES);
+        memory.put(DICTIONARY + DICTIONARY_COUNT, &0i32.to_le_bytes());
+        let mut cache = SceneEvaluationCache {
+            robrun_views: Some(DICTIONARY),
+            ..Default::default()
+        };
+        let listed = [entity(1)];
+        assert!(evaluate(&memory, &mut cache, &listed, 0).is_empty());
+        assert_eq!(cache.robrun_retries[&entity(1)].next_at, 100);
+        memory.add_view(1);
+        assert_eq!(evaluate(&memory, &mut cache, &listed, 1).len(), 1);
+    }
+
+    mod entity_fields {
+        use super::*;
+
+        const CLASSES: u64 = BASE + 0xa000;
+        const OBJECTS: u64 = BASE + 0xe000;
+
+        /// Makes `object` an instance of its own class, named `name`, with these fields.
+        fn declare(memory: &mut RigMemory, slot: u64, object: u64, name: &str, fields: &[u32]) {
+            let class = CLASSES + slot * 0x800;
+            memory.pointer(object, class);
+            memory.pointer(class + 0x10, class + 0x200);
+            memory.put(class + 0x200, name.as_bytes());
+            memory.pointer(class + 0x80, class + 0x240);
+            memory.put(class + 0x11a, &(fields.len() as u16).to_le_bytes());
+            for (index, offset) in fields.iter().enumerate() {
+                let field = class + 0x240 + index as u64 * 0x28;
+                memory.pointer(field + 0x10, class);
+                memory.put(field + 0x18, &offset.to_le_bytes());
+            }
+        }
+
+        /// A rig that is reachable only through entity 1 -> state -> view.
+        fn nested() -> RigMemory {
+            let mut memory = RigMemory::new();
+            memory.add_view(1);
+            memory.remove_view(1);
+            declare(&mut memory, 0, entity(1), "aoy", &[0x58]);
+            memory.pointer(entity(1) + 0x58, OBJECTS);
+            declare(&mut memory, 1, OBJECTS, "rzc", &[0x18]);
+            memory.pointer(OBJECTS + 0x18, RigMemory::view(1));
+            declare(&mut memory, 2, RigMemory::view(1), "view", &[0x20]);
+            memory
+        }
+
+        fn resolve(memory: &RigMemory) -> Option<RobRunRig> {
+            robrun_resolve_entity_rig(memory, 1, entity(1), &HashMap::new())
+        }
+
+        fn cache() -> SceneEvaluationCache {
+            SceneEvaluationCache {
+                robrun_views: Some(DICTIONARY),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn declared_fields_lead_to_a_nested_view() {
+            let rig = resolve(&nested()).unwrap();
+            assert_eq!((rig.id, rig.view), (1, RigMemory::view(1)));
+        }
+
+        #[test]
+        fn fields_of_a_parent_class_are_followed() {
+            let mut memory = nested();
+            let parent = CLASSES + 0x800;
+            declare(&mut memory, 3, OBJECTS, "derived", &[]);
+            memory.pointer(CLASSES + 3 * 0x800 + 0x58, parent);
+            assert!(resolve(&memory).is_some());
+        }
+
+        #[test]
+        fn cycles_scalars_and_nulls_are_skipped() {
+            let mut memory = nested();
+            declare(
+                &mut memory,
+                1,
+                OBJECTS,
+                "rzc",
+                &[0x8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x34, u32::MAX],
+            );
+            memory.pointer(OBJECTS + 0x10, entity(1));
+            memory.pointer(OBJECTS + 0x20, OBJECTS);
+            memory.pointer(OBJECTS + 0x28, 0x3f80_0000_3f80_0000);
+            memory.pointer(OBJECTS + 0x30, u64::MAX);
+            assert!(resolve(&memory).is_some());
+            memory.pointer(OBJECTS + 0x18, 0);
+            assert!(resolve(&memory).is_none());
+        }
+
+        #[test]
+        fn a_second_object_of_the_same_class_is_followed() {
+            let mut memory = nested();
+            declare(&mut memory, 0, entity(1), "aoy", &[0x50, 0x58]);
+            memory.pointer(entity(1) + 0x50, OBJECTS + 0x100);
+            memory.pointer(OBJECTS + 0x100, CLASSES + 0x800);
+            assert!(resolve(&memory).is_some());
+        }
+
+        #[test]
+        fn another_entity_is_not_followed() {
+            let mut memory = nested();
+            memory.pointer(entity(2), CLASSES);
+            memory.pointer(entity(2) + 0x58, entity(1));
+            memory.pointer(entity(1) + 0x58, OBJECTS);
+            assert!(robrun_resolve_entity_rig(&memory, 2, entity(2), &HashMap::new()).is_none());
+        }
+
+        #[test]
+        fn a_transient_dictionary_failure_keeps_the_backoff() {
+            let mut memory = nested();
+            memory.pointer(RigMemory::entry(1) + 16, RigMemory::view(1));
+            memory.break_sample(1);
+            let mut cache = cache();
+            assert!(evaluate(&memory, &mut cache, &[entity(1)], 0).is_empty());
+            memory.restore_sample(1);
+            memory.put(DICTIONARY + DICTIONARY_COUNT, &(-1i32).to_le_bytes());
+            assert!(evaluate(&memory, &mut cache, &[entity(1)], 1).is_empty());
+            assert_eq!(evaluate(&memory, &mut cache, &[entity(1)], 100).len(), 1);
+        }
+
+        #[test]
+        fn undeclared_pointers_are_not_followed() {
+            let mut memory = nested();
+            declare(&mut memory, 1, OBJECTS, "rzc", &[0x10]);
+            assert!(resolve(&memory).is_none());
+
+            let mut memory = nested();
+            declare(&mut memory, 2, RigMemory::view(1), "view", &[0x28]);
+            assert!(resolve(&memory).is_none());
+
+            let mut memory = nested();
+            memory.pointer(RigMemory::view(1), 0);
+            assert!(resolve(&memory).is_none());
+        }
+
+        #[test]
+        fn strings_arrays_and_mismatched_fields_are_rejected() {
+            for name in ["String", "rzc[]"] {
+                let mut memory = nested();
+                declare(&mut memory, 1, OBJECTS, name, &[0x18]);
+                assert!(resolve(&memory).is_none(), "{name}");
+            }
+            let mut memory = nested();
+            let class = CLASSES + 0x800;
+            memory.pointer(class + 0x18, class + 0x220);
+            memory.put(class + 0x220, b"System.Collections");
+            assert!(resolve(&memory).is_none());
+
+            let mut memory = nested();
+            memory.pointer(class + 0x240 + 0x10, CLASSES);
+            assert!(resolve(&memory).is_none());
+        }
+
+        #[test]
+        fn the_search_stops_at_three_references() {
+            for (links, found) in [(2, true), (3, false)] {
+                let mut memory = nested();
+                for link in 0..links {
+                    let object = OBJECTS + link * 0x100;
+                    let next = if link + 1 == links {
+                        RigMemory::view(1)
+                    } else {
+                        object + 0x100
+                    };
+                    declare(&mut memory, 3 + link, object, "link", &[0x18]);
+                    memory.pointer(object + 0x18, next);
+                }
+                assert_eq!(resolve(&memory).is_some(), found, "{links}");
+            }
+        }
+
+        #[test]
+        fn the_search_stops_after_64_objects() {
+            for (before, found) in [(63u64, true), (64, false)] {
+                let mut memory = nested();
+                let fields: Vec<u32> = (0..=before as u32).map(|at| 0x40 + at * 8).collect();
+                // Slot 5 is the last one used, as this class's fields run past one slot.
+                declare(&mut memory, 5, entity(1), "aoy", &fields);
+                for at in 0..before {
+                    memory.pointer(entity(1) + 0x40 + at * 8, OBJECTS + 0x800 + at * 8);
+                }
+                memory.pointer(entity(1) + 0x40 + before * 8, RigMemory::view(1));
+                assert_eq!(resolve(&memory).is_some(), found, "{before}");
+            }
+        }
+
+        #[test]
+        fn an_entity_without_a_dictionary_view_uses_its_fields() {
+            let memory = nested();
+            let mut cache = cache();
+            for now in 0..2 {
+                assert_eq!(evaluate(&memory, &mut cache, &[entity(1)], now).len(), 1);
+            }
+            assert_eq!(cache.robrun_rigs[&entity(1)].view, 0);
+        }
+
+        /// Entity 9 has no rig, so listing it keeps every frame past the all-cached return.
+        #[test]
+        fn a_rig_from_fields_is_kept_until_the_dictionary_has_a_view() {
+            let mut memory = nested();
+            memory.add_entity(9);
+            let listed = [entity(1), entity(9)];
+            let mut cache = cache();
+            for now in 0..3 {
+                let poses = evaluate(&memory, &mut cache, &listed, now);
+                assert!(poses.contains_key(&entity(1)), "{now}");
+                assert_eq!(cache.robrun_rigs[&entity(1)].view, 0);
+            }
+            memory.pointer(RigMemory::entry(1) + 16, RigMemory::view(1));
+            assert_eq!(evaluate(&memory, &mut cache, &listed, 3).len(), 1);
+            assert_eq!(cache.robrun_rigs[&entity(1)].view, RigMemory::view(1));
+        }
+
+        #[test]
+        fn an_unavailable_dictionary_allows_fields_and_keeps_mapped_rigs() {
+            let mut memory = nested();
+            memory.add_entity(9);
+            memory.pointer(RigMemory::entry(1) + 16, RigMemory::view(1));
+            let listed = [entity(1), entity(9)];
+            let mut cache = cache();
+            evaluate(&memory, &mut cache, &listed, 0);
+            memory.put(DICTIONARY + DICTIONARY_COUNT, &(-1i32).to_le_bytes());
+            evaluate(&memory, &mut cache, &listed, 1);
+            assert_eq!(cache.robrun_rigs[&entity(1)].view, RigMemory::view(1));
+
+            // A new id is seen without the dictionary, and the rig is found again.
+            memory.put(entity(1) + 0x38, &5i32.to_le_bytes());
+            evaluate(&memory, &mut cache, &listed, 2);
+            let rig = &cache.robrun_rigs[&entity(1)];
+            assert_eq!((rig.id, rig.view), (5, 0));
+        }
+
+        #[test]
+        fn a_failed_search_backs_off() {
+            let mut memory = nested();
+            memory.pointer(OBJECTS + 0x18, 0);
+            let mut cache = cache();
+            assert!(evaluate(&memory, &mut cache, &[entity(1)], 0).is_empty());
+            memory.pointer(OBJECTS + 0x18, RigMemory::view(1));
+            assert!(evaluate(&memory, &mut cache, &[entity(1)], 99).is_empty());
+            assert_eq!(evaluate(&memory, &mut cache, &[entity(1)], 100).len(), 1);
+        }
+
+        #[test]
+        fn dictionary_views_go_first_and_are_never_borrowed() {
+            let mut memory = nested();
+            memory.add_view(2);
+            let listed = [entity(1), entity(2)];
+            let mut cache = cache();
+            let poses = evaluate(&memory, &mut cache, &listed, 0);
+            assert!(poses.len() == 1 && poses.contains_key(&entity(2)));
+            assert_eq!(evaluate(&memory, &mut cache, &listed, 1).len(), 2);
+
+            memory.pointer(OBJECTS + 0x18, RigMemory::view(2));
+            declare(&mut memory, 3, RigMemory::view(2), "view", &[0x20]);
+            let views = HashMap::from([(2, RigMemory::view(2))]);
+            assert!(resolve(&memory).is_some());
+            assert!(robrun_resolve_entity_rig(&memory, 1, entity(1), &views).is_none());
+        }
+    }
 }
