@@ -211,6 +211,117 @@ pub struct SceneError {
     pub error: TypedFailure,
 }
 
+/// One native hierarchy candidate, identified independently of its current hierarchy index.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateJoint {
+    pub id: u64,
+    pub index: u32,
+    pub parent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenPoint>,
+    pub status: ProjectionStatus,
+}
+
+/// A coherent candidate sample for visual finishing. Links are explicit, not inferred from parents.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateFrame {
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<u64>,
+    pub hierarchy: u64,
+    pub camera: EvaluatedRole,
+    pub joints: Vec<CandidateJoint>,
+    pub links: Vec<[u64; 2]>,
+}
+
+/// Samples and projects one native candidate subtree using the current camera.
+pub fn evaluate_candidates_at(
+    root: &dyn MemoryAccess,
+    native: u64,
+    entity: Option<u64>,
+    links: &[[u64; 2]],
+    width: u32,
+    height: u32,
+    stamp: FrameStamp,
+    sample_camera: impl FnOnce() -> WbResult<EvaluatedRole>,
+) -> WbResult<CandidateFrame> {
+    let hierarchy = unity::candidate_hierarchy(root, native).ok_or_else(|| {
+        TypedFailure::read_failed(
+            native,
+            1,
+            "the candidate Transform hierarchy is unavailable",
+        )
+    })?;
+    let known = hierarchy
+        .joints
+        .iter()
+        .map(|joint| joint.id)
+        .collect::<std::collections::HashSet<_>>();
+    if links.iter().flatten().any(|id| !known.contains(id)) || links.iter().any(|[a, b]| a == b) {
+        return Err(TypedFailure::invalid_argument(
+            "a candidate link refers to an unknown joint or itself",
+            "use only distinct joint identifiers from this candidate subtree",
+        ));
+    }
+    let positions = unity::sample_candidate_joints(root, &hierarchy).ok_or_else(|| {
+        TypedFailure::read_failed(
+            native,
+            1,
+            "the candidate Transform hierarchy changed during sampling",
+        )
+    })?;
+    // The camera is deliberately newer than the potentially large hierarchy sample.
+    let camera = sample_camera()?;
+    let matrix = decode_matrix(&camera)?;
+    let joints = hierarchy
+        .joints
+        .into_iter()
+        .zip(positions)
+        .map(|(joint, world)| {
+            let projected = world.map(|[x, y, z]| {
+                scene::project_with_status(
+                    &matrix,
+                    Vector3 {
+                        x: x.into(),
+                        y: y.into(),
+                        z: z.into(),
+                    },
+                    width,
+                    height,
+                )
+            });
+            let (screen, status) = match projected {
+                Some(Ok(screen)) => (Some(screen), ProjectionStatus::OnScreen),
+                Some(Err(status)) => (None, status),
+                None => (None, ProjectionStatus::ReadFailed),
+            };
+            CandidateJoint {
+                id: joint.id,
+                index: joint.index,
+                parent: joint.parent,
+                name: joint.name,
+                world,
+                screen,
+                status,
+            }
+        })
+        .collect();
+    Ok(CandidateFrame {
+        sequence: stamp.sequence,
+        timestamp_ms: stamp.timestamp_ms,
+        entity,
+        hierarchy: hierarchy.address,
+        camera,
+        joints,
+        links: links.to_vec(),
+    })
+}
+
 /// Reads the camera, the entity list, and the positions, visibility and bones of each entity
 /// once, and projects the positions to a `width` by `height` screen. An entity that cannot be
 /// read is an entry in `errors`, and so is a visibility, a bone, or the visibility of a bone that
@@ -2680,6 +2791,64 @@ mod robrun_rig_tests {
 
     fn entity(id: i32) -> u64 {
         ENTITY + id as u64 * 0x100
+    }
+
+    #[test]
+    fn candidate_frames_project_every_joint_with_explicit_links_and_entity_identity() {
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        let camera = EvaluatedRole {
+            role: "view_matrix",
+            address: 1,
+            ty: "f32[16]".into(),
+            bytes: [
+                1.0f32, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0,
+            ]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+        };
+        let first = RigMemory::rig(1) + 0x800;
+        let frame = evaluate_candidates_at(
+            &memory,
+            first,
+            Some(entity(1)),
+            &[[first, first + 0x80]],
+            800,
+            600,
+            FrameStamp {
+                sequence: 7,
+                timestamp_ms: 9,
+            },
+            || Ok(camera.clone()),
+        )
+        .unwrap();
+        assert_eq!(frame.sequence, 7);
+        assert_eq!(frame.entity, Some(entity(1)));
+        assert_eq!(frame.joints.len(), 22);
+        assert_eq!(frame.links, [[first, first + 0x80]]);
+        assert_eq!(frame.joints[0].world, Some([1.0, 2.0, 3.0]));
+        assert_eq!(frame.joints[0].status, ProjectionStatus::OnScreen);
+        assert!(frame.joints[0].screen.is_some());
+        assert!(
+            evaluate_candidates_at(
+                &memory,
+                first,
+                None,
+                &[[first, first]],
+                800,
+                600,
+                FrameStamp {
+                    sequence: 8,
+                    timestamp_ms: 10
+                },
+                || Ok(camera),
+            )
+            .is_err()
+        );
     }
 
     #[test]

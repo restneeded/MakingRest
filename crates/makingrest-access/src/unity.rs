@@ -188,6 +188,132 @@ impl BoneHierarchy {
     }
 }
 
+/// One native Transform in a candidate-inspection subtree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CandidateJoint {
+    /// Stable within this process, unlike the hierarchy index.
+    pub id: u64,
+    pub index: u32,
+    pub parent: Option<u64>,
+    pub name: Option<String>,
+}
+
+/// The native Transform nodes below one candidate-inspection root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CandidateHierarchy {
+    pub address: u64,
+    pub transforms: u64,
+    pub parents: u64,
+    pub pointers: u64,
+    pub first: usize,
+    pub joints: Vec<CandidateJoint>,
+}
+
+impl CandidateHierarchy {
+    /// The address of the local transform at `index`.
+    pub fn transform_address(&self, index: usize) -> u64 {
+        self.transforms + (index * TRS_SIZE) as u64
+    }
+}
+
+/// Lists every native Transform in the subtree rooted at `native`.
+///
+/// Names are optional and need not be unique; the native Transform address is the candidate's
+/// identity. Other rigs that share the same hierarchy storage are excluded by the parent array.
+pub(crate) fn candidate_hierarchy(
+    root: &dyn MemoryAccess,
+    native: u64,
+) -> Option<CandidateHierarchy> {
+    let (hierarchy, root_index) = transform_place(root, native)?;
+    let header = root.read_exact(hierarchy + 0x10, 0x28).ok()?;
+    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
+    if count <= 0 || count > MAX_TRANSFORMS as i32 {
+        return None;
+    }
+    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let pointers_address = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let parents = read_parents(root, parents_address, count as usize)?;
+    let bytes = root
+        .read_exact(pointers_address, count as usize * POINTER_SIZE)
+        .ok()?;
+    let pointers: Vec<u64> = bytes
+        .as_chunks::<POINTER_SIZE>()
+        .0
+        .iter()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .collect();
+    let mut joints = Vec::new();
+    for index in 0..count {
+        if !is_descendant(&parents, index, root_index) {
+            continue;
+        }
+        let id = pointers[index as usize];
+        if id == 0 {
+            continue;
+        }
+        let parent = (index != root_index && parents[index as usize] >= 0)
+            .then(|| pointers[parents[index as usize] as usize])
+            .filter(|parent| *parent != 0);
+        let name = game_object_name(root, id).ok();
+        joints.push(CandidateJoint {
+            id,
+            index: index as u32,
+            parent,
+            name,
+        });
+    }
+    Some(CandidateHierarchy {
+        address: hierarchy,
+        transforms,
+        parents: parents_address,
+        pointers: pointers_address,
+        first: root_index as usize,
+        joints,
+    })
+}
+
+/// Samples candidate joints in one hierarchy block. A bad joint does not discard its siblings.
+pub(crate) fn sample_candidate_joints(
+    root: &dyn MemoryAccess,
+    hierarchy: &CandidateHierarchy,
+) -> Option<Vec<Option<[f32; 3]>>> {
+    let last = hierarchy
+        .joints
+        .iter()
+        .map(|joint| joint.index as usize)
+        .max()?;
+    let count = last.checked_sub(hierarchy.first)? + 1;
+    let bytes = root
+        .read_exact(
+            hierarchy.transform_address(hierarchy.first),
+            count * TRS_SIZE,
+        )
+        .ok()?;
+    let parents = read_parents(root, hierarchy.parents, last + 1)?;
+    let points = hierarchy
+        .joints
+        .iter()
+        .map(|joint| world_position(&bytes, &parents, hierarchy.first, joint.index as usize))
+        .collect();
+    // Do not mix a new hierarchy topology with positions sampled from the old one.
+    let header = root.read_exact(hierarchy.address + 0x10, 0x28).ok()?;
+    let current_parents = read_parents(root, hierarchy.parents, last + 1)?;
+    let pointers = root
+        .read_exact(hierarchy.pointers, (last + 1) * POINTER_SIZE)
+        .ok()?;
+    let same_pointers = hierarchy.joints.iter().all(|joint| {
+        let at = joint.index as usize * POINTER_SIZE;
+        pointers[at..at + POINTER_SIZE] == joint.id.to_le_bytes()
+    });
+    (header[8..16] == hierarchy.transforms.to_le_bytes()
+        && header[16..24] == hierarchy.parents.to_le_bytes()
+        && header[32..40] == hierarchy.pointers.to_le_bytes()
+        && current_parents == parents
+        && same_pointers)
+        .then_some(points)
+}
+
 /// Finds the bones called `names` below the native Transform at `native`, or below the nearest of
 /// its ancestors that has them all.
 ///
@@ -1313,6 +1439,64 @@ mod tests {
         assert_eq!(seen, [object(1), object(3), object(4)]);
         let found = find_reference(&memory, object(0), [], |object, _| Some(object));
         assert_eq!(found, Some(object(1)));
+    }
+
+    #[test]
+    fn candidate_joints_include_arbitrary_duplicate_and_unnamed_nodes() {
+        let mut nodes = vec![("root", -1)];
+        nodes.extend((1..24).map(|index| if index % 2 == 0 { ("same", 0) } else { ("", 0) }));
+        let memory = Memory::hierarchy(&nodes);
+        let found = candidate_hierarchy(&memory, Memory::native(0)).unwrap();
+        assert_eq!(found.joints.len(), 24);
+        assert_eq!(found.joints[0].id, Memory::native(0));
+        assert_eq!(found.joints[0].parent, None);
+        assert_eq!(found.joints[1].name, None);
+        assert!(
+            found.joints[1..]
+                .iter()
+                .all(|joint| joint.parent == Some(Memory::native(0)))
+        );
+    }
+
+    #[test]
+    fn candidate_joints_are_limited_to_the_seeded_subtree() {
+        let memory = Memory::hierarchy(&[
+            ("first", -1),
+            ("first-child", 0),
+            ("second", -1),
+            ("second-child", 2),
+        ]);
+        let found = candidate_hierarchy(&memory, Memory::native(2)).unwrap();
+        assert_eq!(
+            found
+                .joints
+                .iter()
+                .map(|joint| joint.id)
+                .collect::<Vec<_>>(),
+            [Memory::native(2), Memory::native(3)]
+        );
+        assert!(candidate_hierarchy(&memory, Memory::native(24)).is_none());
+    }
+
+    #[test]
+    fn candidate_positions_compose_parents_and_keep_bad_joints_separate() {
+        let mut memory = Memory::hierarchy(&[("hip", -1), ("head", 0), ("hand", 0)]);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        memory.floats(
+            TRANSFORMS,
+            &[10.0, 20.0, 30.0, 0.0, 0.0, half, half, 2.0, 2.0, 2.0],
+        );
+        let hierarchy = candidate_hierarchy(&memory, Memory::native(0)).unwrap();
+        let points = sample_candidate_joints(&memory, &hierarchy).unwrap();
+        assert_eq!(points[0], Some([10.0, 20.0, 30.0]));
+        for (value, wanted) in points[1].unwrap().into_iter().zip([10.0, 22.0, 30.0]) {
+            assert!((value - wanted).abs() < 1e-4, "{value} {wanted}");
+        }
+
+        memory.floats(TRANSFORMS + TRS_SIZE as u64, &[f32::NAN]);
+        let points = sample_candidate_joints(&memory, &hierarchy).unwrap();
+        assert_eq!(points[1], None);
+        assert!(points[2].is_some());
     }
 
     #[test]
