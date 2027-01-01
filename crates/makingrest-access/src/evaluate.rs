@@ -2825,10 +2825,10 @@ mod robrun_rig_tests {
                     (0, 1.0f32),
                     (4, 2.0),
                     (8, 3.0),
-                    (24, 1.0),
                     (28, 1.0),
                     (32, 1.0),
                     (36, 1.0),
+                    (40, 1.0),
                 ] {
                     trs[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
                 }
