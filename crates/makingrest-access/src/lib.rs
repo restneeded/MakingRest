@@ -3,6 +3,7 @@
 pub mod classify;
 pub mod driver;
 pub mod evaluate;
+pub mod managed_refs;
 pub mod managed_snapshot;
 pub mod managed_watch;
 pub mod roots;
@@ -16,6 +17,9 @@ pub use classify::{SceneFailure, classify_scene};
 pub use evaluate::{
     EvaluatedRole, FrameStamp, SceneEvaluationCache, SceneFrame, evaluate_role, evaluate_scene,
     evaluate_scene_at, evaluate_scene_at_cached,
+};
+pub use managed_refs::{
+    EdgeKind, ManagedRefs, NodeState, RefEdge, RefNode, check_ref_depth, managed_refs,
 };
 pub use managed_snapshot::{
     ManagedChange, ManagedDiff, ManagedSnapshot, PathStep, diff_managed, managed_snapshot,

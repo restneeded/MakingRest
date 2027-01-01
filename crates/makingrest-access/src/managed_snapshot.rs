@@ -45,7 +45,7 @@ pub enum PathStep {
 
 impl PathStep {
     /// The step to the element at `position` of the list that is called `list`.
-    fn to_element(list: Option<&PathStep>, position: usize, element: &Value) -> Self {
+    pub(crate) fn to_element(list: Option<&PathStep>, position: usize, element: &Value) -> Self {
         let text = |value: &Value| value.as_str().map(str::to_string);
         let stable = match list {
             Some(Self::Key(list)) => match list.as_str() {

@@ -500,7 +500,7 @@ fn check_bridge(error: &Value) -> WbResult<()> {
 /// What makes `after` of `before`, or `None` if it is the same object and not known to be in another
 /// scene. An instance ID is that of one object as long as the game runs, except 0, which is that of
 /// none.
-fn relation(before: &Lifetime, after: &Lifetime) -> Option<WatchEvent> {
+pub(crate) fn relation(before: &Lifetime, after: &Lifetime) -> Option<WatchEvent> {
     if let (Some(old), Some(new)) = (before.scene, after.scene)
         && old != new
     {

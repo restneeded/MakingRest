@@ -16,8 +16,8 @@ use makingrest_access::unity::{
     inspect_game_objects, inspect_managed_object, plausible_pointer,
 };
 use makingrest_access::{
-    DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, decode, parse_path_offsets,
-    watch_managed,
+    DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, check_ref_depth, decode,
+    managed_refs, parse_path_offsets, watch_managed,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -132,6 +132,21 @@ pub enum MemCmd {
     /// is not noticed, as `class_only` says.
     #[command(name = "unity-watch")]
     UnityWatch(MemUnityWatchArgs),
+    /// Follow the managed references of one object for 1 to 4 levels. `edges` has each reference
+    /// with its `source`, its `target`, their class and type, and the `path` and `label` of the
+    /// field, struct member, array or list item, or dictionary `key` or `value` that has it. One to
+    /// an array, list or dictionary in a field is a `collection`, and the items of that are further
+    /// edges of the same source. Null references, strings and raw pointers are no edges. `nodes`
+    /// has each object once, so that shared objects and cycles end there. One that was inspected is
+    /// `expanded` and has its `lifetime`, which is checked before and after. If it was replaced, moved
+    /// or gone, or its scene changed, it is `terminal`, with an `error` and no edges. `gaps` tell
+    /// what of a node could not be read. The limits are 64 nodes and 256 edges, and `truncated`,
+    /// `nodes_omitted` and `edges_omitted` say what they left out. `complete` is true if nothing is
+    /// missing down to the depth. An array, list or dictionary that is itself an item is inspected
+    /// like any other object, without its elements. Without a native object, another one of the same
+    /// class is not noticed, and `class_only` counts such nodes.
+    #[command(name = "unity-refs")]
+    UnityRefs(MemUnityRefsArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),
     /// Inspect one Unity character view and its native transform.
@@ -380,6 +395,18 @@ pub struct MemUnityWatchArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityRefsArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Managed object address, as for `mem unity-managed`.
+    #[arg(long)]
+    pub addr: String,
+    /// How many references to follow from the object, 1 to 4.
+    #[arg(long, default_value_t = 2)]
+    pub depth: usize,
+}
+
+#[derive(Args)]
 pub struct MemUnityObjectsArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -488,6 +515,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::UnitySnapshot(args) => unity_snapshot(args),
         MemCmd::UnityDiff(args) => unity_diff(args),
         MemCmd::UnityWatch(args) => unity_watch(args),
+        MemCmd::UnityRefs(args) => unity_refs(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
         MemCmd::UnityObject(args) => unity_object(args),
         MemCmd::UnityTransform(args) => unity_transform(args),
@@ -719,6 +747,37 @@ fn unity_watch(args: MemUnityWatchArgs) -> Result<ExitCode, TypedFailure> {
         "provider": target.provider,
         "interval_ms": args.interval_ms,
         "selected": select.len(),
+        "warning": warning,
+        "result": result,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_refs(args: MemUnityRefsArgs) -> Result<ExitCode, TypedFailure> {
+    check_ref_depth(args.depth)?;
+    let object = managed_address(parse_num(&args.addr)?)?;
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let result = managed_refs(target.root.as_ref(), object, args.depth)?;
+    let warning = if result.terminal > 0 {
+        Some(
+            "some objects were gone, replaced or in another scene, as the `error` of their nodes says; their references are missing",
+        )
+    } else if result.truncated {
+        Some(
+            "the limits left out some references; start from a later object or use a lower --depth",
+        )
+    } else if !result.complete {
+        Some("some values could not be read, so references can be missing; see `gaps`")
+    } else {
+        None
+    };
+    common::print_json(&json!({
+        "ok": true,
+        "pid": pid,
+        "process_start_time": target.start_time,
+        "provider": target.provider,
         "warning": warning,
         "result": result,
     }))?;

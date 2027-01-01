@@ -94,6 +94,8 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "unity-diff", "--before", "a"],
         &["mem", "unity-watch", "--addr", "0x10000"],
         &["mem", "unity-watch", "--frames", "2"],
+        &["mem", "unity-refs"],
+        &["mem", "unity-refs", "--addr", "0x10000", "--depth", "-1"],
         &["mem", "unity-watch", "--addr", "0x10000", "--frames", "-1"],
         &["mem", "unity-gameobjects", "--gom", "1", "--rva", "1"],
     ] {
@@ -271,6 +273,22 @@ fn every_command_family_fails_with_the_envelope() {
                 "--frames",
                 "2",
             ],
+            "SessionMissing",
+        ),
+        (
+            &["mem", "unity-refs", "--addr", "0x10000", "--depth", "0"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-refs", "--addr", "0x10000", "--depth", "5"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-refs", "--addr", "0x10004"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-refs", "--session", "--addr", "0x10000"],
             "SessionMissing",
         ),
         (&["mem", "scan", "--value", "1"], "InvalidArgument"),

@@ -3241,6 +3241,99 @@ fn a_managed_watch_is_the_same_from_a_process_and_through_dma() {
     env.no_local_provider_was_used();
 }
 
+/// An object that has `native_object` as `unit`, another of its own class as `next`, which refers
+/// back to it, and an array of all three and a null.
+fn linked_objects(memory: &mut UnityMemory) -> u64 {
+    const CLASS: u32 = 0x12 << 16;
+    const ARRAY: u32 = 0x1d << 16;
+    let unit = native_object(memory);
+    let system = memory.class("System", "Object", 0);
+    let element = memory.managed_type(CLASS, 5);
+    let class = memory.class("Game", "Link", system);
+    let fields = [
+        ("unit", 0x10, CLASS, 5),
+        ("next", 0x18, CLASS, 5),
+        ("all", 0x20, ARRAY, element),
+    ];
+    memory.fields(class, &fields);
+    let [object, next] = [0; 2].map(|_| memory.instance(class));
+    let array_class = memory.class("Game", "Link[]", system);
+    memory.own_type(array_class, ARRAY, element);
+    let array = memory.instance(array_class);
+    memory.pointer(array + 0x18, 4);
+    for (address, value) in [
+        (object + 0x10, unit),
+        (object + 0x18, next),
+        (object + 0x20, array),
+        (next + 0x18, object),
+        (array + 0x20, unit),
+        (array + 0x30, next),
+        (array + 0x38, object),
+    ] {
+        memory.pointer(address, value);
+    }
+    memory.allocate(0x200);
+    object
+}
+
+#[test]
+fn managed_references_are_the_same_from_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = linked_objects(memory));
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(linked_objects(&mut memory), object);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let refs = |env: &Env, object: u64, target: &[&str]| {
+        let at = format!("0x{object:x}");
+        env.dma_ok(
+            &mount,
+            &[&["mem", "unity-refs", "--addr", &at], target].concat(),
+        )
+    };
+    let dma = refs(&env, object, &["--session"]);
+    assert_eq!(dma["provider"], "dma", "{dma}");
+    assert_eq!(dma["warning"], Value::Null, "{dma}");
+    let result = &dma["result"];
+    assert_eq!(result["depth"], 2, "{dma}");
+    assert_eq!(result["complete"], true, "{dma}");
+    let edges = result["edges"].as_array().unwrap();
+    let labels: Vec<_> = edges.iter().map(|edge| &edge["label"]).collect();
+    assert_eq!(
+        labels,
+        ["unit", "next", "all", "all[0]", "all[2]", "all[3]", "next"]
+    );
+    assert_eq!(result["nodes"].as_array().unwrap().len(), 4, "{dma}");
+    let unit = &result["nodes"][1];
+    assert_eq!(unit["type"]["name"], "Unit", "{dma}");
+    assert_eq!(unit["lifetime"]["native"]["instance_id"], -70, "{dma}");
+    assert_eq!(unit["lifetime"]["scene"]["handle"], -5, "{dma}");
+
+    let pid = pid();
+    let target = ["--pid", &pid, "--root", "process"];
+    let mut local = refs(&Env::new(), object - BASE + moved, &target);
+    assert_eq!(local["provider"], "process", "{local}");
+    move_back(&mut local, moved, memory.0.len() as u64);
+    assert_eq!(local["result"], *result);
+    std::hint::black_box(&words);
+
+    // The unit is destroyed, which leaves the rest. Then the first object has no class.
+    let unit = memory.word(object + 0x10);
+    write_remote(&mount, unit + 0x10, &[0; 8]);
+    let gone = refs(&env, object, &["--session"]);
+    let error = &gone["result"]["nodes"][1]["error"];
+    assert_eq!(error["code"], "ManagedObjectNativeNull", "{gone}");
+    assert!(gone["warning"].is_string(), "{gone}");
+    assert_eq!(gone["result"]["edges"], result["edges"]);
+    write_remote(&mount, object, &[0; 8]);
+    let at = format!("0x{object:x}");
+    let args = ["mem", "unity-refs", "--session", "--addr", &at];
+    env.dma_fails(&mount, &args, "ManagedObjectUnreadable");
+    env.no_local_provider_was_used();
+}
+
 #[test]
 fn a_managed_watch_opens_its_target_once() {
     let args = [

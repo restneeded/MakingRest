@@ -3872,6 +3872,7 @@ fn planner_workbench_commands_are_read_only() {
         "mem unity-managed --pid 42 --addr 0x10000",
         "mem unity-diff --before a --after b",
         "mem unity-watch --pid 42 --addr 0x10000 --frames 8 --interval-ms 100",
+        "mem unity-refs --pid 42 --addr 0x10000 --depth 3",
         "mem unity-objects --pid 42",
         "mem unity-object --pid 42 --addr 0x10",
         "mem unity-transform --pid 42 --addr 0x10",

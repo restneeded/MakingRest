@@ -112,6 +112,15 @@ impl<'a> LifetimeReader<'a> {
         }
     }
 
+    /// The lifetime by the class alone, for an object whose class cannot be followed further.
+    pub(crate) fn class_only(&self, object: u64) -> Result<Lifetime, Value> {
+        Ok(Lifetime {
+            class: managed_class(self.root, object)?,
+            native: None,
+            scene: None,
+        })
+    }
+
     fn lifetime(&mut self, object: u64) -> Result<Option<Lifetime>, Value> {
         const STAGE: &str = "native_object";
         self.scene_error = None;
