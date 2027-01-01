@@ -2799,7 +2799,8 @@ mod robrun_rig_tests {
             let pointers = rig + 0x700;
             let native = rig + 0x800;
             self.pointer(view + 0x50, native);
-            self.put(hierarchy + 0x10, &22i32.to_le_bytes());
+            self.put(hierarchy, &22i32.to_le_bytes());
+            self.put(hierarchy + 0x10, &24i32.to_le_bytes());
             self.pointer(hierarchy + 0x18, transforms);
             self.pointer(hierarchy + 0x20, parents);
             self.pointer(hierarchy + 0x30, pointers);

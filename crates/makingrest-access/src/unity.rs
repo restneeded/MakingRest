@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 mod managed;
 pub use managed::inspect_managed_object;
+mod scene;
 
 const POINTER_SIZE: usize = 8;
 /// How many references away from the first object [`find_reference`] looks.
@@ -17,6 +18,9 @@ const MAX_REFERENCE_DEPTH: usize = 3;
 const MAX_REFERENCE_NODES: usize = 64;
 /// The most transforms of one native hierarchy.
 const MAX_TRANSFORMS: usize = 2048;
+/// The most transforms that one native hierarchy can have room for. Unity grows the room ahead of
+/// the transforms, so this is far more than are read.
+const MAX_TRANSFORM_CAPACITY: i32 = 1 << 20;
 /// The most parents that are followed from one transform.
 const MAX_TRANSFORM_DEPTH: usize = 128;
 /// How many transforms, from the given one up, are tried as the root of the bones.
@@ -357,14 +361,13 @@ pub(crate) fn candidate_hierarchy(
     native: u64,
 ) -> Option<CandidateHierarchy> {
     let (hierarchy, root_index) = transform_place(root, native)?;
-    let header = root.read_exact(hierarchy + 0x10, 0x28).ok()?;
-    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
-    if count <= 0 || count > MAX_TRANSFORMS as i32 {
+    let header = HierarchyHeader::read(root, hierarchy).ok()?;
+    let count = header.live_count(root).ok()?;
+    if root_index >= count {
         return None;
     }
-    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let pointers_address = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let (transforms, parents_address) = (header.transforms, header.parents);
+    let pointers_address = header.pointers;
     let parents = read_parents(root, parents_address, count as usize)?;
     let bytes = root
         .read_exact(pointers_address, count as usize * POINTER_SIZE)
@@ -503,15 +506,15 @@ pub fn map_bones(
 ) -> Option<BoneHierarchy> {
     let hierarchy = read_plausible_pointer(root, native + 0x28)?;
     let root_index = read_i32(root, native + 0x30).ok()?;
-    let header = root.read_exact(hierarchy + 0x10, 0x28).ok()?;
-    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
-    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let header = HierarchyHeader::read(root, hierarchy).ok()?;
+    let live = header.live_count(root);
+    let (transforms, parents_address) = (header.transforms, header.parents);
+    let (capacity, pointers) = (header.capacity, header.pointers);
     debug(&format!(
-        "native={native:x} hierarchy={hierarchy:x} root={root_index} count={count} transforms={transforms:x} parents={parents_address:x} pointers={pointers:x}"
+        "native={native:x} hierarchy={hierarchy:x} root={root_index} count={live:?} capacity={capacity} transforms={transforms:x} parents={parents_address:x} pointers={pointers:x}"
     ));
-    if count <= 0 || count > MAX_TRANSFORMS as i32 || root_index < 0 || root_index >= count {
+    let count = live.ok()?;
+    if root_index < 0 || root_index >= count {
         return None;
     }
     let parents = read_parents(root, parents_address, count as usize)?;
@@ -808,33 +811,28 @@ pub fn inspect_native_transform(root: &dyn MemoryAccess, native: u64, limit: usi
     };
     out["hierarchy_address"] = json!(format!("0x{hierarchy:x}"));
     out["root_index"] = json!(root_index);
-    let Some(header_address) = hierarchy.checked_add(0x10) else {
-        out["error"] = json!({
-            "stage": "hierarchy_header",
-            "error": {"code": "InvalidArgument", "message": "Hierarchy address overflows"},
-        });
-        return out;
-    };
-    let header = match root.read_exact(header_address, 0x28) {
-        Ok(value) => value,
+    let header = match HierarchyHeader::read(root, hierarchy) {
+        Ok(header) => header,
         Err(error) => {
-            out["error"] = json!({
-                "stage": "hierarchy_header",
-                "address": format!("0x{header_address:x}"),
-                "error": ErrorValue::from(error),
-            });
+            out["error"] = error;
             return out;
         }
     };
-    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
-    let transforms = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let parents_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    out["count"] = json!(count);
+    let (transforms, parents_address) = (header.transforms, header.parents);
+    let pointers = header.pointers;
+    out["capacity"] = json!(header.capacity);
     out["transforms"] = json!(format!("0x{transforms:x}"));
     out["parents"] = json!(format!("0x{parents_address:x}"));
     out["pointers"] = json!(format!("0x{pointers:x}"));
-    if count <= 0 || count > MAX_TRANSFORMS as i32 || root_index < 0 || root_index >= count {
+    let count = match header.live_count(root) {
+        Ok(count) => count,
+        Err(error) => {
+            out["error"] = error;
+            return out;
+        }
+    };
+    out["count"] = json!(count);
+    if root_index < 0 || root_index >= count {
         out["error"] = invalid_hierarchy(count, root_index);
         return out;
     }
@@ -915,6 +913,55 @@ fn invalid_hierarchy(count: i32, root_index: i32) -> Value {
     })
 }
 
+/// What a native transform hierarchy has at 0x10.
+struct HierarchyHeader {
+    /// How many Transforms it has room for.
+    capacity: i32,
+    transforms: u64,
+    parents: u64,
+    /// The address of how many Transforms it has now.
+    live: u64,
+    pointers: u64,
+}
+
+impl HierarchyHeader {
+    fn read(root: &dyn MemoryAccess, hierarchy: u64) -> Result<Self, Value> {
+        let bytes = unity_bytes(root, hierarchy, 0x10, 0x28, "hierarchy_header")?;
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        Ok(Self {
+            capacity: i32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            transforms: word(8),
+            parents: word(16),
+            live: word(24),
+            pointers: word(32),
+        })
+    }
+
+    /// How many Transforms the hierarchy has, which is from 1 to [`MAX_TRANSFORMS`] and not more
+    /// than it has room for.
+    fn live_count(&self, root: &dyn MemoryAccess) -> Result<i32, Value> {
+        let capacity = self.capacity;
+        let invalid = |stage: &str, message: String| {
+            json!({
+                "stage": stage,
+                "error": {"code": "InvalidUnityHierarchy", "message": message},
+            })
+        };
+        if !(1..=MAX_TRANSFORM_CAPACITY).contains(&capacity) {
+            return Err(invalid("hierarchy_header", format!("capacity {capacity}")));
+        }
+        const STAGE: &str = "hierarchy_count";
+        let count = unity_bytes(root, self.live, 0, 4, STAGE)?;
+        let count = i32::from_le_bytes(count.try_into().unwrap());
+        if count <= 0 || count > MAX_TRANSFORMS as i32 || count > capacity {
+            let mut error = invalid(STAGE, format!("count {count}, capacity {capacity}"));
+            error["address"] = json!(format!("0x{:x}", self.live));
+            return Err(error);
+        }
+        Ok(count)
+    }
+}
+
 fn mismatched_transform() -> Value {
     json!({
         "stage": "hierarchy_root_identity",
@@ -944,11 +991,10 @@ fn hierarchy_place(root: &dyn MemoryAccess, native: u64) -> Result<HierarchyPlac
     let hierarchy = unity_pointer(root, native, 0x28, "transform_hierarchy")?;
     let index = unity_bytes(root, native, 0x30, 4, "transform_root_index")?;
     let index = i32::from_le_bytes(index.try_into().unwrap());
-    let header = unity_bytes(root, hierarchy, 0x10, 0x28, "hierarchy_header")?;
-    let count = i32::from_le_bytes(header[..4].try_into().unwrap());
-    let parents = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    if count <= 0 || count > MAX_TRANSFORMS as i32 || index < 0 || index >= count {
+    let header = HierarchyHeader::read(root, hierarchy)?;
+    let count = header.live_count(root)?;
+    let (parents, pointers) = (header.parents, header.pointers);
+    if index < 0 || index >= count {
         return Err(invalid_hierarchy(count, index));
     }
     if unity_pointer(root, pointers, index as u64 * 8, "hierarchy_pointers")? != native {
@@ -1080,6 +1126,11 @@ fn active_error(stage: &str, address: u64, code: &str, message: String) -> Value
     })
 }
 
+/// The error of something in a hierarchy that does not fit the rest of it.
+fn invalid_hierarchy_link(stage: &str, address: u64, message: String) -> Value {
+    active_error(stage, address, "InvalidUnityHierarchy", message)
+}
+
 /// Adds whether the native GameObject at `object` is `active_in_hierarchy`, or the
 /// `active_hierarchy_error` that keeps this unknown. The rest of its report is already in `out`, and
 /// `transform` is the first of its components that is a native Transform.
@@ -1141,32 +1192,7 @@ fn active_in_hierarchy(
         return Ok(false);
     }
 
-    let Some(place) = transform else {
-        let mut error = active_error(
-            ACTIVE_TRANSFORM,
-            object,
-            "MissingUnityTransform",
-            "no component that was read is a native Transform".into(),
-        );
-        let first = &report["components"][0]["transform_error"];
-        for cause in [&report["components_error"], first] {
-            if !cause.is_null() {
-                error["cause"] = cause.clone();
-                break;
-            }
-        }
-        return Err(error);
-    };
-    let owner = unity_pointer(root, place.native, 0x20, ACTIVE_TRANSFORM)?;
-    if owner != object {
-        return Err(active_error(
-            ACTIVE_TRANSFORM,
-            place.native + 0x20,
-            "UnityTransformMismatch",
-            format!("the Transform belongs to the GameObject 0x{owner:x}"),
-        ));
-    }
-
+    let place = owned_transform(root, object, transform, report, ACTIVE_TRANSFORM)?;
     let mut index = place.index;
     let mut visited = HashSet::from([index]);
     loop {
@@ -1210,15 +1236,51 @@ fn active_in_hierarchy(
     }
 }
 
+/// The Transform of the native GameObject at `object`, or an error of `stage`. `report` has the
+/// components already, and `transform` is the first of them that is a native Transform.
+fn owned_transform<'a>(
+    root: &dyn MemoryAccess,
+    object: u64,
+    transform: Option<&'a HierarchyPlace>,
+    report: &Value,
+    stage: &'static str,
+) -> Result<&'a HierarchyPlace, Value> {
+    let Some(place) = transform else {
+        let mut error = active_error(
+            stage,
+            object,
+            "MissingUnityTransform",
+            "no component that was read is a native Transform".into(),
+        );
+        let first = &report["components"][0]["transform_error"];
+        for cause in [&report["components_error"], first] {
+            if !cause.is_null() {
+                error["cause"] = cause.clone();
+                break;
+            }
+        }
+        return Err(error);
+    };
+    let owner = unity_pointer(root, place.native, 0x20, stage)?;
+    if owner != object {
+        return Err(active_error(
+            stage,
+            place.native + 0x20,
+            "UnityTransformMismatch",
+            format!("the Transform belongs to the GameObject 0x{owner:x}"),
+        ));
+    }
+    Ok(place)
+}
+
 /// Whether the GameObject of the Transform at `index` is active itself and not persistent.
 fn ancestor_is_active(
     root: &dyn MemoryAccess,
     place: &HierarchyPlace,
     index: i32,
 ) -> Result<bool, Value> {
-    let invalid = |address, message: String| {
-        active_error(ACTIVE_ANCESTOR, address, "InvalidUnityHierarchy", message)
-    };
+    let invalid =
+        |address, message: String| invalid_hierarchy_link(ACTIVE_ANCESTOR, address, message);
     let slot = index as u64 * 8;
     let native = unity_pointer(root, place.pointers, slot, ACTIVE_ANCESTOR)?;
     if !plausible_pointer(native) {
@@ -1471,11 +1533,11 @@ fn first_component(root: &dyn MemoryAccess, object: u64) -> Option<u64> {
 fn transform_place(root: &dyn MemoryAccess, native: u64) -> Option<(u64, i32)> {
     let hierarchy = read_plausible_pointer(root, native + 0x28)?;
     let index = read_i32(root, native + 0x30).ok()?;
-    let count = read_i32(root, hierarchy + 0x10).ok()?;
-    if count <= 0 || count > MAX_TRANSFORMS as i32 || index < 0 || index >= count {
+    let header = HierarchyHeader::read(root, hierarchy).ok()?;
+    if index < 0 || index >= header.live_count(root).ok()? {
         return None;
     }
-    let pointers = read_plausible_pointer(root, hierarchy + 0x30)?;
+    let pointers = Some(header.pointers).filter(|at| plausible_pointer(*at))?;
     (read_u64(root, pointers + index as u64 * 8).ok()? == native).then_some((hierarchy, index))
 }
 
@@ -1616,8 +1678,14 @@ fn inspect_list(
 /// its ancestors is inactive or belongs to an asset. If a step to an ancestor does not hold, or
 /// Unity's own cached state contradicts the result, there is an `active_hierarchy_error` instead. It
 /// has the `stage` that failed, the `ancestor` where there is one (1 is the parent), and the
-/// `active_self` that is known. It does not change `ok` either. This does not say whether the
-/// GameObject is in a loaded scene.
+/// `active_self` that is known. It does not change `ok` either.
+///
+/// `scene` is the one that the root of the GameObject's hierarchy is in, also if Unity does not list
+/// it, as that of `DontDestroyOnLoad`: its `handle`, `name`, `path`, `build_index` (-1 if it has
+/// none), the `loading_state` as Unity's number (0 is unloaded, 2 loaded), and whether it is
+/// `loaded`. If the root is in no scene, or which one is not clear, or a field is bad, there is a
+/// `scene_error` instead, with its `stage` and those of these fields that were read. It does not
+/// change `ok`.
 pub fn inspect_game_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = game_object_report(root, object, game_object_name(root, object));
     out["ok"] = json!(out.get("name_error").is_none() && out.get("components_error").is_none());
@@ -1638,6 +1706,7 @@ fn game_object_report(root: &dyn MemoryAccess, object: u64, name: Result<String,
     }
     out["components"] = json!(components);
     add_active_in_hierarchy(root, object, transform.as_ref(), &mut out);
+    scene::add_scene(root, object, transform.as_ref(), &mut out);
     out
 }
 
@@ -1735,6 +1804,13 @@ mod tests {
             }
         }
 
+        /// Gives a hierarchy `count` transforms and room for more.
+        fn counts(&mut self, hierarchy: u64, count: usize) {
+            self.put(hierarchy + 0x10, &(count as i32 + 5).to_le_bytes());
+            self.pointer(hierarchy + 0x28, hierarchy + 0x38);
+            self.put(hierarchy + 0x38, &(count as i32).to_le_bytes());
+        }
+
         fn native(index: usize) -> u64 {
             BASE + 0x1000 + index as u64 * 0x100
         }
@@ -1742,7 +1818,7 @@ mod tests {
         /// A hierarchy of transforms with these names and parents, each moved by 1 along x.
         fn hierarchy(nodes: &[(&str, i32)]) -> Self {
             let mut memory = Self::new();
-            memory.put(HIERARCHY + 0x10, &(nodes.len() as i32).to_le_bytes());
+            memory.counts(HIERARCHY, nodes.len());
             memory.pointer(HIERARCHY + 0x18, TRANSFORMS);
             memory.pointer(HIERARCHY + 0x20, PARENTS);
             memory.pointer(HIERARCHY + 0x30, POINTERS);
@@ -2396,7 +2472,14 @@ mod tests {
             set_properties(&mut memory, object, 8, 20001, 1);
             memory
         };
-        let good = inspect_game_object(&scene(), object);
+        // The GameObject lies over the scene pointers of its Transform here, so a hole in it also
+        // changes this error. tests/unity_game_object_scene.rs has them apart.
+        let without_scene = |mut report: Value| {
+            assert!(report["scene_error"].is_object(), "{report}");
+            report.as_object_mut().unwrap().remove("scene_error");
+            report
+        };
+        let good = without_scene(inspect_game_object(&scene(), object));
         for (start, end, failed) in [
             (0x40, 0x44, &[LAYER][..]),
             (0x44, 0x46, &[TAG]),
@@ -2413,7 +2496,7 @@ mod tests {
                 start: object + start,
                 end: object + end,
             };
-            let report = inspect_game_object(&hole, object);
+            let report = without_scene(inspect_game_object(&hole, object));
             assert_only_failed(&report, &good, failed);
             for (name, error) in failed {
                 let stage = match *name {
@@ -2457,7 +2540,7 @@ mod tests {
     /// are in the list at 0x18, and each has only its Transform.
     fn family(parents: &[i32]) -> Memory {
         let mut memory = Memory(vec![0; 0x1_2000 + 0x100 * parents.len()]);
-        memory.put(FAMILY + 0x10, &(parents.len() as i32).to_le_bytes());
+        memory.counts(FAMILY, parents.len());
         memory.pointer(FAMILY + 0x20, FAMILY_PARENTS);
         memory.pointer(FAMILY + 0x30, FAMILY_POINTERS);
         let mut link = GOM + 0x18;
@@ -2732,6 +2815,16 @@ mod tests {
             (native + 0x28, pointer(gone), "hierarchy_header"),
             (native + 0x30, number(3), "hierarchy_header"),
             (FAMILY + 0x10, number(0), "hierarchy_header"),
+            (FAMILY + 0x10, number(-1), "hierarchy_header"),
+            (FAMILY + 0x10, number(i32::MAX), "hierarchy_header"),
+            (FAMILY + 0x10, number(2), "hierarchy_count"),
+            (FAMILY + 0x28, pointer(0), "hierarchy_count"),
+            (FAMILY + 0x28, pointer(gone), "hierarchy_count"),
+            (FAMILY + 0x38, number(0), "hierarchy_count"),
+            (FAMILY + 0x38, number(-1), "hierarchy_count"),
+            (FAMILY + 0x38, number(9), "hierarchy_count"),
+            // There is room for its index, but no Transform.
+            (FAMILY + 0x38, number(2), "hierarchy_header"),
             (native + 0x30, number(1), "hierarchy_root_identity"),
         ] {
             let mut memory = family(&[-1, 0, 1]);
@@ -2953,6 +3046,40 @@ mod tests {
         assert_eq!(stage(&memory), "hierarchy_header");
     }
 
+    #[test]
+    fn only_the_live_transforms_of_a_hierarchy_are_read() {
+        let mut memory = Memory::hierarchy(&[("root", -1), ("hip", 0), ("head", 1)]);
+        // What is in the rest of the room is from Transforms that are gone.
+        for index in 3..8 {
+            memory.pointer(POINTERS + index * 8, Memory::native(2));
+            memory.put(PARENTS + index * 4, &0i32.to_le_bytes());
+        }
+        let native = Memory::native(0);
+        let bones = Some(vec![1, -1, 2]);
+        for capacity in [3, 8, MAX_TRANSFORMS as i32 + 1, MAX_TRANSFORM_CAPACITY] {
+            memory.put(HIERARCHY + 0x10, &capacity.to_le_bytes());
+            let report = inspect_native_transform(&memory, native, 16);
+            assert_eq!(report["ok"], true, "{report}");
+            assert_eq!(report["count"], 3);
+            assert_eq!(report["capacity"], capacity);
+            assert_eq!(report["nodes"].as_array().unwrap().len(), 3);
+            let joints = candidate_hierarchy(&memory, native).unwrap().joints;
+            assert_eq!(joints.len(), 3);
+            assert_eq!(map(&memory, 0).map(|found| found.bones), bones);
+            assert_eq!(check_native_transform(&memory, native), Ok(()));
+        }
+        for capacity in [2, 0, MAX_TRANSFORM_CAPACITY + 1] {
+            memory.put(HIERARCHY + 0x10, &capacity.to_le_bytes());
+            let report = inspect_native_transform(&memory, native, 16);
+            assert_eq!(report["ok"], false, "{report}");
+            assert_eq!(report["capacity"], capacity);
+            assert_eq!(report["error"]["error"]["code"], "InvalidUnityHierarchy");
+            assert!(candidate_hierarchy(&memory, native).is_none());
+            assert!(map(&memory, 0).is_none());
+            assert!(check_native_transform(&memory, native).is_err());
+        }
+    }
+
     /// The address of the hierarchy in slot `rig` of [`rigs`].
     fn rig(rig: usize) -> u64 {
         BASE + 0x10000 + rig as u64 * 0x1000
@@ -2971,7 +3098,7 @@ mod tests {
         let mut link = GOM + 0x18;
         for (slot, nodes) in rigs.iter().enumerate() {
             let hierarchy = rig(slot);
-            memory.put(hierarchy + 0x10, &(nodes.len() as i32).to_le_bytes());
+            memory.counts(hierarchy, nodes.len());
             memory.pointer(hierarchy + 0x18, TRANSFORMS);
             memory.pointer(hierarchy + 0x20, hierarchy + 0x80);
             memory.pointer(hierarchy + 0x30, hierarchy + 0x100);

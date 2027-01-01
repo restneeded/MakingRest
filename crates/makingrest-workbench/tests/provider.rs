@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use unity_memory::{
-    BASE, ENTRY_CLASS, ENTRY_OBJECT, GOM, GOM_POINTER, GOM_RVA, NATIVE, UnityMemory, VIEW,
+    BASE, ENTRY_CLASS, ENTRY_OBJECT, FAMILY_SCENE_PATH, GOM, GOM_POINTER, GOM_RVA, NATIVE,
+    UnityMemory, VIEW,
 };
 
 /// Lies in this test's own memory, which a process handle can read.
@@ -1823,7 +1824,9 @@ impl Env {
         };
         let [hierarchy, transforms, parents, pointers] =
             [0x200, 0x300, 0x400, 0x500].map(|at| JOINT + at);
-        put(hierarchy + 0x10, &2i32.to_le_bytes());
+        put(hierarchy + 0x10, &4i32.to_le_bytes());
+        put(hierarchy + 0x28, &(hierarchy + 0x38).to_le_bytes());
+        put(hierarchy + 0x38, &2i32.to_le_bytes());
         put(hierarchy + 0x18, &transforms.to_le_bytes());
         put(hierarchy + 0x20, &parents.to_le_bytes());
         put(hierarchy + 0x30, &pointers.to_le_bytes());
@@ -3240,6 +3243,68 @@ fn hierarchy_states_read_the_same_from_a_process_and_through_dma() {
     }
     std::hint::black_box(&words);
     env.no_local_provider_was_used();
+}
+
+#[test]
+fn scenes_read_the_same_from_a_process_and_through_dma() {
+    for (offset, bad_name) in [(0x88, false), (0xa0, false), (0x88, true)] {
+        let change = |memory: &mut UnityMemory| {
+            memory.family();
+            let scene = memory.family_scene(offset);
+            if bad_name {
+                memory.put(scene + 0x38 + 0x1f, &[0x3f]);
+            }
+        };
+        let (env, mount) = Env::with_unity_scene(change);
+        let mut memory = UnityMemory::new();
+        memory.hierarchy();
+        memory.scene();
+        change(&mut memory);
+        let words = local_scene(&memory);
+        let moved = words.as_ptr() as u64;
+        let local_env = Env::new();
+        let pid = pid();
+        let child = memory.listed()[3];
+        let mut reports = Vec::new();
+        for (command, flag, address) in [
+            ("unity-gameobjects", "--gom", GOM),
+            ("unity-gameobject", "--addr", child),
+        ] {
+            let at = format!("0x{address:x}");
+            let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+            let at = format!("0x{:x}", address - BASE + moved);
+            let args = [
+                "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+            ];
+            let mut local = local_env.dma_ok(&mount, &args);
+            move_back(&mut local, moved, memory.0.len() as u64);
+            for name in ["objects", "scene", "scene_error"] {
+                assert_eq!(local.get(name), dma.get(name), "{name}");
+            }
+            reports.push(dma);
+        }
+        std::hint::black_box(&words);
+
+        let scene = &reports[1]["scene"];
+        let error = &reports[1]["scene_error"];
+        for object in reports[0]["objects"].as_array().unwrap() {
+            assert_eq!(&object["scene"], scene);
+            assert_eq!(&object["scene_error"], error);
+        }
+        let found = if bad_name {
+            assert!(scene.is_null(), "{scene}");
+            assert_eq!(error["stage"], "scene_name", "{error}");
+            error
+        } else {
+            assert!(error.is_null(), "{error}");
+            assert_eq!(scene["name"], "B\u{e4}ttle", "{scene}");
+            scene
+        };
+        assert_eq!(found["handle"], -1234, "{found}");
+        assert_eq!(found["path"], FAMILY_SCENE_PATH, "{found}");
+        assert_eq!(found["loaded"], true, "{found}");
+        env.no_local_provider_was_used();
+    }
 }
 
 #[test]

@@ -72,10 +72,13 @@ pub enum MemCmd {
     /// state `active_self`, and `active_in_hierarchy`, which is false if it or an ancestor is
     /// inactive or belongs to an asset such as a prefab. One that cannot be read or is invalid is a
     /// `layer_error`, `tag_error`, `active_error` or `active_hierarchy_error` and leaves the rest.
+    /// `scene` is the one that the root of its hierarchy is in, also that of `DontDestroyOnLoad`:
+    /// its `handle`, `name`, `path`, `build_index`, `loading_state` (0 is unloaded, 2 loaded) and
+    /// whether it is `loaded`. A `scene_error` has those of them that could be read.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
-    /// `active_self` and `active_in_hierarchy` as in `mem unity-gameobjects`.
+    /// `active_self`, `active_in_hierarchy` and `scene` as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -233,7 +236,8 @@ pub struct MemBatchArgs {
     /// `{"op":"unity_managed","addr":"$go.components[*].managed"}`. A component without a
     /// managed object fails alone. For one component of each GameObject, inspect
     /// `$all.objects[*].object` and refer to `$go.items[*].value.components[1].managed`.
-    /// `"select":["name","layer","tag","active_in_hierarchy"]` shows only these of each GameObject.
+    /// `"select":["name","layer","tag","active_in_hierarchy","scene.name","scene.loaded"]` shows
+    /// only these of each GameObject.
     ///
     /// The `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes every item
     /// of a list, up to 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
@@ -3637,6 +3641,62 @@ mod tests {
             results[3]["value"],
             json!({reason[0]: "active_hierarchy", reason[1]: true})
         );
+    }
+
+    #[test]
+    fn a_batch_projects_the_scene_of_game_objects() {
+        for offset in [0x88, 0xa0] {
+            let fixture = || {
+                let mut memory = unity_scene();
+                memory.family();
+                let scene = memory.family_scene(offset);
+                (memory, scene)
+            };
+            let select = ["name", "scene.name", "scene.loaded"];
+            let ops = json!([
+                {"id": "all", "op": "unity_gameobjects", "gom": GOM},
+                {"op": "unity_gameobject", "addr": "$all.objects[3].object"},
+                {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": select},
+                {"op": "unity_gameobjects", "gom": GOM, "select": ["objects[3].scene"]},
+            ]);
+            let (memory, _) = fixture();
+            let (report, _) = unity_batch(&ops, Box::new(memory), no_scene_role());
+            assert_eq!(report["succeeded"], 4, "{report:#}");
+            let results = &report["results"];
+            let scene = json!({
+                "handle": -1234,
+                "name": "B\u{e4}ttle",
+                "path": FAMILY_SCENE_PATH,
+                "build_index": 3,
+                "loading_state": 2,
+                "loaded": true,
+            });
+            let listed = results[0]["value"]["objects"].as_array().unwrap();
+            assert_eq!(listed.len(), 5);
+            for (index, listed) in listed.iter().enumerate() {
+                assert_eq!(listed["scene"], scene);
+                assert_eq!(
+                    results[2]["value"]["items"][index]["value"],
+                    json!({"name": listed["name"], select[1]: "B\u{e4}ttle", select[2]: true})
+                );
+            }
+            assert_eq!(results[1]["value"]["scene"], scene);
+            assert_eq!(results[3]["value"], json!({"objects[3].scene": scene}));
+
+            // Without its name, the scene still has its handle and its state.
+            let (mut memory, at) = fixture();
+            memory.put(at + 0x38 + 0x1f, &[0x3f]);
+            let reason = ["stage", "handle", "loaded"].map(|name| format!("scene_error.{name}"));
+            let ops = json!([
+                {"id": "all", "op": "unity_gameobjects", "gom": GOM},
+                {"op": "unity_gameobject", "addr": "$all.objects[3].object", "select": reason},
+            ]);
+            let (report, _) = unity_batch(&ops, Box::new(memory), no_scene_role());
+            assert_eq!(
+                report["results"][1]["value"],
+                json!({&reason[0]: "scene_name", &reason[1]: -1234, &reason[2]: true})
+            );
+        }
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub const ENTRY_OBJECT: u64 = BASE + 0x2200;
 /// The IL2CPP class of the managed component of `ENTRY_OBJECT`.
 pub const ENTRY_CLASS: u64 = BASE + 0x2500;
 
+/// The path of the scene of [`UnityMemory::family_scene`].
+pub const FAMILY_SCENE_PATH: &str = "Assets/Scenes/Chapter 1/B\u{e4}ttle.unity";
+
 /// Has the base and the size of GameAssembly.dll, or zeros if it is not loaded.
 const GAME_ASSEMBLY: u64 = BASE + 0x3f00;
 
@@ -154,7 +157,7 @@ impl UnityMemory {
         let hierarchy = self.allocate(0x40);
         let parents = self.allocate(nodes.len() * 4);
         let pointers = self.allocate(nodes.len() * 8);
-        self.put(hierarchy + 0x10, &(nodes.len() as i32).to_le_bytes());
+        self.counts(hierarchy, nodes.len() as i32);
         self.pointer(hierarchy + 0x20, parents);
         self.pointer(hierarchy + 0x30, pointers);
         for (index, &(native, object, parent)) in nodes.iter().enumerate() {
@@ -164,6 +167,84 @@ impl UnityMemory {
             self.put(parents + index as u64 * 4, &parent.to_le_bytes());
             self.pointer(pointers + index as u64 * 8, native);
         }
+    }
+
+    /// Gives a hierarchy `count` Transforms and room for more.
+    pub fn counts(&mut self, hierarchy: u64, count: i32) {
+        self.put(hierarchy + 0x10, &(count + 3).to_le_bytes());
+        self.pointer(hierarchy + 0x28, hierarchy + 0x38);
+        self.put(hierarchy + 0x38, &count.to_le_bytes());
+    }
+
+    /// Makes what is at `address` a native string: inside if it is short, else somewhere else.
+    pub fn native_string(&mut self, address: u64, text: &str) {
+        self.put(address, &[0; 0x20]);
+        if let Some(unused) = 0x1fusize.checked_sub(text.len()) {
+            self.put(address, text.as_bytes());
+            self.put(address + 0x1f, &[unused as u8]);
+        } else {
+            let at = self.text(text);
+            self.pointer(address, at);
+            self.pointer(address + 0x10, text.len() as u64);
+            self.put(address + 0x1f, &[0x40]);
+        }
+    }
+
+    /// A native scene with this handle, name, path, build index and loading state.
+    pub fn unity_scene(
+        &mut self,
+        handle: i32,
+        name: &str,
+        path: &str,
+        build_index: i32,
+        state: i32,
+    ) -> u64 {
+        let scene = self.allocate(0xa0);
+        self.put(scene + 8, &handle.to_le_bytes());
+        self.native_string(scene + 0x10, path);
+        self.native_string(scene + 0x38, name);
+        self.put(scene + 0x98, &build_index.to_le_bytes());
+        self.put(scene + 0x9c, &state.to_le_bytes());
+        scene
+    }
+
+    /// The native Transform of a GameObject that has it as its first component.
+    pub fn transform_of(&self, object: u64) -> u64 {
+        self.word(self.word(object + 0x20) + 8)
+    }
+
+    /// The addresses of the GameObjects in the scene's list.
+    pub fn listed(&self) -> Vec<u64> {
+        let mut nodes = vec![self.word(GOM + 0x18)];
+        while let next @ 1.. = self.word(nodes[nodes.len() - 1] + 8) {
+            nodes.push(next);
+        }
+        nodes.iter().map(|node| self.word(node + 0x10)).collect()
+    }
+
+    /// Puts all of [`Self::family`] in a loaded scene, whose path is too long to be inside. Only
+    /// `Root` points to it, which is the first of the hierarchy after `family_root_first`.
+    pub fn family_scene(&mut self, offset: u64) -> u64 {
+        let root = self.family_root_first();
+        let scene = self.unity_scene(-1234, "B\u{e4}ttle", FAMILY_SCENE_PATH, 3, 2);
+        self.pointer(root + offset, scene);
+        scene
+    }
+
+    /// Swaps the first two Transforms of [`Self::family`], so that `Root` is the first as in Unity.
+    fn family_root_first(&mut self) -> u64 {
+        let objects = self.listed();
+        let [entry, root] = [0, 1].map(|index| self.transform_of(objects[index]));
+        let hierarchy = self.word(root + 0x28);
+        let (parents, pointers) = (self.word(hierarchy + 0x20), self.word(hierarchy + 0x30));
+        for (index, native, parent) in [(0u64, root, -1i32), (1, entry, 0)] {
+            self.put(native + 0x30, &(index as i32).to_le_bytes());
+            self.pointer(pointers + index * 8, native);
+            self.put(parents + index * 4, &parent.to_le_bytes());
+        }
+        // `Off` is the other child of `Root`.
+        self.put(parents + 8, &0i32.to_le_bytes());
+        root
     }
 
     /// Puts four GameObjects after `ENTRY_OBJECT` in the scene's list, and all in one hierarchy:
@@ -179,7 +260,7 @@ impl UnityMemory {
             ("Child", 2, [1, 0xff]),
             ("Stray", 99, [1, 1]),
         ] {
-            let node = self.allocate(0x140);
+            let node = self.allocate(0x160);
             let [object, native, components] = [0x20, 0xa0, 0x100].map(|offset| node + offset);
             let name = self.text(name);
             for (address, value) in [
@@ -234,7 +315,7 @@ impl UnityMemory {
             ] {
                 self.pointer(address, value);
             }
-            self.put(hierarchy + 0x10, &1i32.to_le_bytes());
+            self.counts(hierarchy, 1);
             self.put(parents, &(-1i32).to_le_bytes());
             self.put(name, format!("unit_{index}\0").as_bytes());
             for (slot, value) in [index as f32, 2.0, 3.0].into_iter().enumerate() {
@@ -428,11 +509,7 @@ impl UnityMemory {
 
     /// The base and the size of GameAssembly.dll.
     pub fn game_assembly(&self) -> Option<(u64, u64)> {
-        let word = |address: u64| {
-            let at = (address - BASE) as usize;
-            u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
-        };
-        let (base, size) = (word(GAME_ASSEMBLY), word(GAME_ASSEMBLY + 8));
+        let (base, size) = (self.word(GAME_ASSEMBLY), self.word(GAME_ASSEMBLY + 8));
         (base != 0).then_some((base, size))
     }
 
@@ -548,7 +625,11 @@ impl UnityMemory {
     }
 
     pub fn field_array(&self, class: u64) -> u64 {
-        let at = (class + 0x80 - BASE) as usize;
+        self.word(class + 0x80)
+    }
+
+    pub fn word(&self, address: u64) -> u64 {
+        let at = (address - BASE) as usize;
         u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
     }
 
@@ -564,7 +645,7 @@ impl UnityMemory {
     pub fn hierarchy(&mut self) {
         self.pointer(NATIVE + 0x28, HIERARCHY);
         self.put(NATIVE + 0x30, &0i32.to_le_bytes());
-        self.put(HIERARCHY + 0x10, &2i32.to_le_bytes());
+        self.counts(HIERARCHY, 2);
         self.pointer(HIERARCHY + 0x18, TRANSFORMS);
         self.pointer(HIERARCHY + 0x20, PARENTS);
         self.pointer(HIERARCHY + 0x30, POINTERS);
