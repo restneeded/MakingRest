@@ -1,6 +1,8 @@
 //! A planner model handing the work to an executor model, run against the built binary,
 //! across a stop at the step limit and a resume.
 
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -11,6 +13,9 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
     let no_mode = !args.windows(2).any(|pair| pair[0] == "--mode");
     if args.first() == Some(&"run") && no_mode {
         args.splice(1..1, ["--mode", "dma"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)
@@ -591,8 +596,9 @@ fn stored_executors(explicit: bool) -> [Value; 2] {
     fs::write(
         &config,
         format!(
-            "default_model = '{model}'\n[roles]\nplanner = 'fake:{0}'\nexecutor = 'fake:{0}'\n",
-            missing.display()
+            "default_model = '{model}'\n[roles]\nplanner = 'fake:{0}'\nexecutor = 'fake:{0}'\n{1}",
+            missing.display(),
+            common::OFFLINE
         ),
     )
     .unwrap();
@@ -768,6 +774,7 @@ fn a_killed_planner_finds_its_background_executor_at_work_when_it_is_resumed() {
         8,
     );
     args.splice(1..1, ["--mode".into(), "dma".into()]);
+    common::offline(state.path());
     let mut planner = Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(&args)
         .arg("--state-dir")
@@ -983,6 +990,7 @@ fn a_resumed_executor_has_its_work_merged_beside_its_sibling() {
         fs::write(&path, script.to_string()).unwrap();
         format!("fake:{}", path.display())
     };
+    common::offline(state.path());
     let mut running = Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args([
             "run",

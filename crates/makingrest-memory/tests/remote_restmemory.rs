@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LATEST: &str = "/v1/snapshots/latest";
 const LIMITS: Limits = Limits {
@@ -103,6 +103,8 @@ fn signed(
 
 #[derive(Debug, Clone)]
 struct Seen {
+    /// Before the response was sent.
+    at: Instant,
     line: String,
     headers: Vec<(String, String)>,
     body: String,
@@ -158,6 +160,7 @@ impl Server {
                     (response.status, response.body)
                 });
                 log.lock().unwrap().push(Seen {
+                    at: Instant::now(),
                     line: format!("{method} {target}"),
                     headers,
                     body,
@@ -288,6 +291,66 @@ fn an_unchanged_snapshot_requests_and_writes_nothing_more() {
     let outcome = server.client().sync(&mut db).unwrap();
     assert_eq!(outcome, SyncOutcome::Unchanged);
     assert_eq!(server.lines(), [format!("GET {LATEST}")]);
+}
+
+#[test]
+fn a_newer_snapshot_requests_only_what_is_not_cached() {
+    let (server, mut db) = synced();
+    let (kept, new) = (
+        revision(1, "validated"),
+        keyed("camera/other", 1, "validated"),
+    );
+    server.store(&new);
+    server.publish();
+    let outcome = server.client().sync(&mut db).unwrap();
+    assert_eq!(outcome, SyncOutcome::Updated { sequence: 2 });
+    let expected = [format!("GET {LATEST}"), format!("GET {}", path_of(&new))];
+    assert_eq!(server.lines(), expected);
+    assert_eq!(db.load_shared_snapshot().unwrap(), (2, vec![new, kept]));
+}
+
+#[test]
+fn downloads_are_spaced_and_cached_artifacts_are_not_waited_for() {
+    const PAUSE: Duration = Duration::from_millis(100);
+    let server = Server::new();
+    let client = server.client();
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    // More than the burst that the server allows.
+    let mut artifacts: Vec<_> = (0..25)
+        .map(|i| keyed(&format!("camera/k{i}"), 1, "validated"))
+        .collect();
+    for artifact in &artifacts {
+        server.store(artifact);
+    }
+    server.publish();
+    client.sync(&mut db).unwrap();
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1 + artifacts.len());
+    // A request is noted before it is answered, so a slow computer only widens the gaps.
+    for pair in seen[1..].windows(2) {
+        let gap = pair[1].at - pair[0].at;
+        assert!(gap >= PAUSE, "{gap:?}");
+    }
+
+    // One new artifact, and then none. A pause for each cached one would take this long.
+    let paused = PAUSE * artifacts.len() as u32;
+    let new = keyed("camera/new", 1, "validated");
+    server.store(&new);
+    server.publish();
+    artifacts.push(new.clone());
+    let latest = format!("GET {LATEST}");
+    for (sequence, expected) in [
+        (2, vec![latest.clone(), format!("GET {}", path_of(&new))]),
+        (3, vec![latest]),
+    ] {
+        server.fake(LATEST, 200, signed(&signer(), sequence, &artifacts, &[]));
+        let start = Instant::now();
+        let outcome = client.sync(&mut db).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(outcome, SyncOutcome::Updated { sequence });
+        assert_eq!(server.lines(), expected);
+        assert!(elapsed < paused, "{elapsed:?}");
+    }
 }
 
 #[test]

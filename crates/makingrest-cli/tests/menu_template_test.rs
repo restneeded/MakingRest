@@ -2,6 +2,8 @@
 //! into the run, resume keeps that snapshot even after the saved template changes, and a
 //! missing snapshot or override fails with `MenuTemplateMissing`.
 
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -15,6 +17,9 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)

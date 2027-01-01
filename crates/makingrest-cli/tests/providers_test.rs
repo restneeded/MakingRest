@@ -1,6 +1,8 @@
 //! End to end checks of model providers through the real binary, against a mock server on
 //! localhost. No real API is ever called.
 
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -45,6 +47,9 @@ fn makingrest(args: &[&str], state: &Path, env: &[(&str, &str)]) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_makingrest"));
     cmd.args(args).arg("--state-dir").arg(state);
@@ -242,7 +247,8 @@ fn config_defined_provider_with_default_model_and_headers() {
     fs::write(
         state.path().join("config.toml"),
         format!(
-            "default_model = \"lab\"\n\n[providers.lab]\nbase_url = \"{base}/v1\"\ndefault_model = \"qwen3-32b\"\nheaders = {{ \"X-Team\" = \"infra\" }}\nextra_body = {{ temperature = 0.2 }}\n"
+            "default_model = \"lab\"\n\n[providers.lab]\nbase_url = \"{base}/v1\"\ndefault_model = \"qwen3-32b\"\nheaders = {{ \"X-Team\" = \"infra\" }}\nextra_body = {{ temperature = 0.2 }}\n{}",
+            common::OFFLINE
         ),
     )
     .unwrap();

@@ -2,6 +2,8 @@
 //! v2 code, and a run in a folder named `app`. The store is backed up and migrated, the
 //! run gets a project id, and the legacy `project:app` records are claimed by it.
 
+mod common;
+
 use makingrest_memory::{ProjectIdentity, RecordId, Scope, SqliteStore};
 use std::fs;
 use std::path::Path;
@@ -15,6 +17,9 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)

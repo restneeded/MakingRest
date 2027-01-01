@@ -22,7 +22,8 @@ struct Env {
 }
 
 impl Env {
-    /// A session on a binary, with no DB yet.
+    /// A session on a binary, with no DB yet, and syncing off so that the official server is
+    /// never asked.
     fn new() -> Self {
         let env = Self {
             dir: tempfile::tempdir().unwrap(),
@@ -39,6 +40,7 @@ impl Env {
             pe_timestamp: None,
         });
         session.save(&env.path("session.json")).unwrap();
+        env.configure("[restmemory]\nenabled = false\n");
         env
     }
 

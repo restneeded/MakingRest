@@ -1,10 +1,11 @@
 //! What the end of a run shares with the central RestMemory, against the routes of the real
 //! server on a loopback port.
 
-use super::restmemory::{Prepared, prepare};
+use super::restmemory::{Prepared, prepare, restmemory_config, share_target};
 use super::*;
 use makingrest_bindb::restmemory::{ArtifactEnvelope, Readiness};
 use makingrest_bindb::{BinaryDb, FactWrite};
+use makingrest_models::config::RestMemorySection;
 use makingrest_restmemory::server::{Listener, Request, Service};
 use makingrest_restmemory::{Limits, MemoryBackend, SnapshotSigner, TokenHashKey};
 use std::sync::{Arc, Mutex};
@@ -255,7 +256,39 @@ fn a_run_shares_what_it_confirmed_and_says_only_how_much() {
     let events = finish(&mut h, Some(&game));
     assert_eq!(events[0]["conflicts"], 1, "{events:?}");
     assert_eq!(events[0]["outcome"], "done");
-    assert_eq!(server.lines(), [PRESENCE, LIST, SUBMIT]);
+    assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST, SUBMIT]);
+}
+
+/// Only what is selected is looked at, because a run would reach the official server.
+#[test]
+fn without_a_config_file_the_official_server_is_selected() {
+    let h = Harness::new();
+    let dir = h.dir.path();
+    let official = RestMemorySection::default().with_official();
+    assert!(official.endpoint.is_some() && official.public_key.is_some());
+    // An empty name is none.
+    for named in [None, Some("".into())] {
+        let config = restmemory_config(dir, named.clone()).unwrap();
+        assert_eq!(config.as_ref(), Some(&official));
+        assert!(share_target(dir, named).unwrap().is_some());
+    }
+    // A config that was named has to be there.
+    let missing = Some(h.path("missing.toml").into_os_string());
+    assert_eq!(
+        restmemory_config(dir, missing.clone()),
+        Err("invalid_config")
+    );
+    assert_eq!(share_target(dir, missing).err(), Some("invalid_config"));
+
+    let write = |text: &str| std::fs::write(h.path("config.toml"), text).unwrap();
+    write("[restmemory]\nenabled = false\n");
+    assert_eq!(restmemory_config(dir, None), Ok(None));
+    assert!(share_target(dir, None).unwrap().is_none());
+    // Without sharing the official server is still read.
+    write("[restmemory]\nshare = false\n");
+    let config = restmemory_config(dir, None).unwrap().unwrap();
+    assert_eq!(config.endpoint, official.endpoint);
+    assert!(share_target(dir, None).unwrap().is_none());
 }
 
 #[test]
@@ -265,7 +298,8 @@ fn nothing_is_shared_when_sharing_is_off_or_not_set_up() {
     let (game, hash) = game_with_a_fact(&mut h);
     camera(&h, &hash, "run-1", "confirmed", 0x1000);
 
-    assert!(finish(&mut h, Some(&game)).is_empty(), "no config");
+    // Having no config file is neither of them.
+    assert!(share_target(h.dir.path(), None).unwrap().is_some());
     configure(&h, &server.endpoint, "enabled = false");
     assert!(finish(&mut h, Some(&game)).is_empty(), "off");
     let endpoint = format!("[restmemory]\nendpoint = \"{}\"\n", server.endpoint);

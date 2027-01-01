@@ -1,6 +1,8 @@
 //! `makingrest memory stats` on a real state folder, made by two fake runs that hit the
 //! same failing command.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -13,6 +15,9 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)

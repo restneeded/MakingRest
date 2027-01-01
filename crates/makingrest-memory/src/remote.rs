@@ -19,9 +19,11 @@ use makingrest_restmemory::{
 use ring::digest::{SHA256, digest};
 use ring::rand::{SystemRandom, generate};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A manifest is sent as a JSON string, where each of its quotes takes two bytes.
@@ -29,6 +31,10 @@ const MAX_SNAPSHOT_RESPONSE: usize = 2 * MAX_MANIFEST_BYTES + 1024;
 /// A conflict has a whole artifact in it.
 const MAX_RESPONSE: usize = MAX_ARTIFACT_BYTES + 4096;
 const MAX_TOKEN: usize = 256;
+/// The pause between two downloads of artifacts in one sync. The server takes 10 requests a
+/// second from an address, with a burst of 20. This alone keeps a sync at that rate, and the
+/// time that each request takes only lowers it, so the burst is left for other requests.
+const DOWNLOAD_PAUSE: Duration = Duration::from_millis(100);
 /// The code of the failure of a damaged cache, which storing a snapshot repairs.
 const CORRUPT_CACHE: &str = "SharedCacheCorrupt";
 /// The reasons that the routes for diagnostics and presence give. Another one is not repeated,
@@ -134,7 +140,7 @@ macro_rules! local {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
     pub connect: Duration,
-    /// For one whole request with its response. A sync makes one for every artifact.
+    /// For one whole request with its response. A sync makes one for every new artifact.
     pub request: Duration,
 }
 
@@ -326,7 +332,8 @@ impl RemoteRestMemory {
     /// Replaces the cached snapshot if the server has a newer one.
     ///
     /// The signature is checked before anything of the manifest is used, and nothing is
-    /// written until every artifact it names has arrived and was checked.
+    /// written until every artifact it names is there and was checked. Only those that are not
+    /// in the cached snapshot are requested, with a short pause between them.
     pub fn sync(&self, db: &mut BinaryDb) -> Result<SyncOutcome, RemoteError> {
         let request = self.agent.get(&self.url("/v1/snapshots/latest"));
         let (status, body) = receive(request.call(), MAX_SNAPSHOT_RESPONSE)?;
@@ -345,20 +352,36 @@ impl RemoteRestMemory {
         let manifest = snapshot.verify(&self.key)?;
         let offered = manifest.snapshot_sequence;
 
-        match db.load_shared_snapshot() {
+        let cached = match db.load_shared_snapshot() {
             Ok((cached, _)) if offered == cached => return Ok(SyncOutcome::Unchanged),
             Ok((cached, _)) if offered < cached => {
                 return Ok(SyncOutcome::Older { cached, offered });
             }
-            Ok(_) => {}
+            Ok((_, envelopes)) => envelopes,
             // Storing a snapshot repairs it, and still refuses one that is older.
-            Err(failure) if failure.code == CORRUPT_CACHE => {}
+            Err(failure) if failure.code == CORRUPT_CACHE => Vec::new(),
             Err(failure) => return local!(Err(failure)),
+        };
+        // The hash of the content says which ones the manifest still names.
+        let mut known = HashMap::new();
+        for envelope in cached {
+            let artifact = SealedArtifact::seal(envelope)?;
+            known.insert(artifact.hash(), artifact.envelope().clone());
         }
 
         let mut envelopes = Vec::new();
+        let mut downloaded = false;
         for hash in manifest.artifacts.iter().chain(&manifest.retractions) {
-            envelopes.push(self.artifact(hash)?);
+            envelopes.push(match known.remove(hash) {
+                Some(envelope) => envelope,
+                None => {
+                    if downloaded {
+                        thread::sleep(DOWNLOAD_PAUSE);
+                    }
+                    downloaded = true;
+                    self.artifact(hash)?
+                }
+            });
         }
         SnapshotClient::new(self.key).apply(&snapshot, envelopes.iter().cloned())?;
         local!(db.replace_shared_snapshot(offered, &envelopes))?;

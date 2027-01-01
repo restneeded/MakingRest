@@ -7,6 +7,8 @@
 //! during that command, resumes the run, and expects it to finish only once the check
 //! passes after the fix.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,9 @@ fn run(args: &[&str], state: &Path) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     makingrest()
         .args(args)
@@ -91,6 +96,7 @@ fn failing_test_is_recorded_survives_a_kill_and_ends_verified() {
     let script = fixture_dir().join("script.json");
     let model = format!("fake:{}", script.display());
 
+    common::offline(state.path());
     let mut child = makingrest()
         .args([
             "run",

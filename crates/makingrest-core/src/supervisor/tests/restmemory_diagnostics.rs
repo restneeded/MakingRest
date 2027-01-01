@@ -238,8 +238,7 @@ fn a_run_answers_one_request_for_it_or_for_any_run_and_only_once() {
     assert!(end["text"].as_str().unwrap().contains("looked"), "{end}");
     assert_eq!(answer(&server, &other), None);
 
-    // What is left is for another run. The server has this one as ended, so it is not active
-    // again.
+    // What is left is for another run. This one is active again until it ends.
     assert!(finish(&mut h).is_empty());
     assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST]);
 
@@ -255,7 +254,7 @@ fn a_run_answers_one_request_for_it_or_for_any_run_and_only_once() {
     };
     for count in 1..=2 {
         assert_eq!(finish(&mut h), [event("answered", 1)]);
-        assert_eq!(server.lines(), [PRESENCE, LIST, RESPOND]);
+        assert_eq!(server.lines(), [PRESENCE, PRESENCE, LIST, RESPOND]);
         assert_eq!(answered(), count);
     }
     assert_eq!(answer(&server, &other), None);
@@ -418,7 +417,6 @@ fn only_enabled_turns_it_off_and_not_share() {
     let installation = enrol(&h, &server);
     let request = ask(&server, &installation, None);
 
-    assert!(finish(&mut h).is_empty(), "no config");
     configure(&h, &server.endpoint, "enabled = false");
     assert!(finish(&mut h).is_empty(), "off");
     let endpoint = format!("[restmemory]\nendpoint = \"{}\"\n", server.endpoint);

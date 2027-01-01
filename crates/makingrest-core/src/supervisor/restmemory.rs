@@ -39,8 +39,9 @@ struct ShareConfig {
 
 const INVALID: &str = "invalid_config";
 
-/// The part of the config about RestMemory. `Ok(None)` when there is none or it is off, and an
-/// error when it cannot be read, since then nobody knows whether it is off.
+/// The part of the config about RestMemory, which is the official server when there is no config
+/// file. `Ok(None)` when it is off, and an error when a config that is there or was named cannot
+/// be read, since then nobody knows whether it is off.
 pub(super) fn restmemory_config(
     state_dir: &Path,
     named: Option<OsString>,
@@ -50,7 +51,7 @@ pub(super) fn restmemory_config(
     let path = named.map_or_else(|| state_dir.join(CONFIG_FILE_NAME), PathBuf::from);
     let config = match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str::<ShareConfig>(&text).map_err(|_| INVALID)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => ShareConfig::default(),
         Err(_) => return Err(INVALID),
     }
     .restmemory
@@ -70,7 +71,7 @@ pub(super) fn remote(config: RestMemorySection) -> Result<Option<RemoteRestMemor
 }
 
 /// The server to share with. `Ok(None)` when sharing is off or not set up.
-fn share_target(
+pub(super) fn share_target(
     state_dir: &Path,
     named: Option<OsString>,
 ) -> Result<Option<RemoteRestMemory>, &'static str> {
@@ -390,7 +391,7 @@ impl Supervisor<'_> {
         let started = Instant::now();
         let config = restmemory_config(state_dir, std::env::var_os(CONFIG_ENV));
         let outcome = match config.and_then(|config| config.map(remote).transpose()) {
-            // Turned off, or never set up.
+            // Turned off.
             Ok(None) => return None,
             Ok(Some(None)) => "not_configured",
             Ok(Some(Some(remote))) => sync(remote, path.clone(), SYNC_FOR),

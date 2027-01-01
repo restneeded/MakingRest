@@ -1,6 +1,8 @@
 //! Version 1.3 cheat memory from the command line: game profiles, briefs, stale facts,
 //! search, game-scoped notes, --game on run and resume, and `memory why` target details.
 
+mod common;
+
 use makingrest_memory::{ReFactKind, ReStatus, ReTarget, SqliteStore};
 use serde_json::Value;
 use std::fs;
@@ -15,6 +17,9 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)

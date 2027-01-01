@@ -1,5 +1,7 @@
 //! The core loop exit test, run against the built binary.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -12,6 +14,9 @@ fn makingrest(args: &[&str], state: &Path) -> Output {
         .is_none_or(|pair| pair[1] == "external");
     if args.first() == Some(&"run") && external {
         args.splice(1..1, ["--runtime-driver", "ironshield"]);
+    }
+    if args.first() == Some(&"run") {
+        common::offline(state);
     }
     Command::new(env!("CARGO_BIN_EXE_makingrest"))
         .args(args)
@@ -211,7 +216,8 @@ fn a_config_with_retired_backend_keys_still_starts_and_resumes_a_run() {
     let work = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join("config.toml");
-    fs::write(&config, OLD).unwrap();
+    let old = format!("{OLD}\n{}", common::OFFLINE);
+    fs::write(&config, &old).unwrap();
     let step = r#"{"tool_calls": [{"name": "read_file", "arguments": {"path": "missing.txt"}}]}"#;
     let script = work.path().join("loop.json");
     fs::write(&script, format!("[{step}, {step}, {step}]")).unwrap();
@@ -249,10 +255,10 @@ fn a_config_with_retired_backend_keys_still_starts_and_resumes_a_run() {
         "{}",
         shown(&resumed)
     );
-    assert_eq!(fs::read_to_string(&config).unwrap(), OLD);
+    assert_eq!(fs::read_to_string(&config).unwrap(), old);
 
     // A key that was never valid still stops both.
-    fs::write(&config, OLD.replace("[re]\n", "[re]\nunknown = 1\n")).unwrap();
+    fs::write(&config, old.replace("[re]\n", "[re]\nunknown = 1\n")).unwrap();
     for args in [&start[..], &resume[..]] {
         let refused = makingrest(args, state.path());
         assert_eq!(refused.status.code(), Some(1), "{}", shown(&refused));
@@ -266,9 +272,9 @@ fn a_run_and_its_resume_name_their_config_file_to_what_they_start() {
     let work = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let place = tempfile::tempdir().unwrap();
-    // An empty file is a valid config. The one in the state folder is not the run's.
+    // The one in the state folder is not the run's.
     for name in ["first.toml", "second.toml"] {
-        fs::write(place.path().join(name), "").unwrap();
+        fs::write(place.path().join(name), common::OFFLINE).unwrap();
     }
     fs::write(state.path().join("config.toml"), "").unwrap();
     let look = if cfg!(windows) {

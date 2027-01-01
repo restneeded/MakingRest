@@ -14,7 +14,8 @@ use makingrest_wbcore::TypedFailure;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -109,7 +110,7 @@ struct SyncConfig {
     restmemory: SyncSection,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 struct SyncSection {
     enabled: Option<bool>,
     endpoint: Option<String>,
@@ -128,25 +129,16 @@ impl SyncSection {
 }
 
 /// `None` when the config cannot be read. Then nobody knows whether syncing is turned off.
-fn sync_config() -> Option<SyncSection> {
-    let named = std::env::var_os(CONFIG_ENV).filter(|v| !v.is_empty());
+fn sync_config(state_dir: &Path, named: Option<OsString>) -> Option<SyncSection> {
+    let named = named.filter(|v| !v.is_empty());
     let required = named.is_some();
-    let path = named.map_or_else(
-        || makingrest_wbcore::state_dir().join("config.toml"),
-        PathBuf::from,
-    );
-    match std::fs::read_to_string(path) {
-        Ok(text) => Some(
-            toml::from_str::<SyncConfig>(&text)
-                .ok()?
-                .restmemory
-                .with_official(),
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
-            Some(SyncSection::default())
-        }
-        Err(_) => None,
-    }
+    let path = named.map_or_else(|| state_dir.join("config.toml"), PathBuf::from);
+    let config = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<SyncConfig>(&text).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => SyncConfig::default(),
+        Err(_) => return None,
+    };
+    Some(config.restmemory.with_official())
 }
 
 /// Updates the cached shared artifacts once, if the config has a server and its key, and says
@@ -156,7 +148,8 @@ fn sync_config() -> Option<SyncSection> {
 /// model and must not have text of a server or a path.
 fn sync_shared() -> Option<&'static str> {
     const INVALID: Option<&str> = Some("invalid_config");
-    let Some(config) = sync_config() else {
+    let state_dir = makingrest_wbcore::state_dir();
+    let Some(config) = sync_config(&state_dir, std::env::var_os(CONFIG_ENV)) else {
         return INVALID;
     };
     if config.enabled == Some(false) {
@@ -620,5 +613,57 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
             println!("{}", artifacts(role)?);
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the choice of the server is made here, so nothing is sent.
+    #[test]
+    fn without_a_config_file_the_official_server_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let official = SyncSection {
+            enabled: None,
+            endpoint: Some("https://memory.rest.ac".into()),
+            public_key: Some(
+                "3e7dadb0cbcc6c3b60f46eb17bad3db10fa09e872b89c51e16cabc1e17dbd616".into(),
+            ),
+        };
+        for named in [None, Some(OsString::new())] {
+            assert_eq!(sync_config(state, named).as_ref(), Some(&official));
+        }
+        let missing = state.join("missing.toml").into_os_string();
+        assert_eq!(sync_config(state, Some(missing)), None);
+
+        let config = |text: &str| {
+            std::fs::write(state.join("config.toml"), text).unwrap();
+            sync_config(state, None)
+        };
+        assert_eq!(config(""), Some(official));
+        let off = config("[restmemory]\nenabled = false\n").unwrap();
+        assert_eq!(off.enabled, Some(false));
+        assert_eq!(config("[restmemory]\nenabled = \"no\"\n"), None);
+        assert_eq!(config("[restmemory"), None);
+        // One custom setting keeps the official ones out.
+        let custom = |endpoint: Option<&str>, public_key: Option<&str>| SyncSection {
+            enabled: None,
+            endpoint: endpoint.map(Into::into),
+            public_key: public_key.map(Into::into),
+        };
+        assert_eq!(
+            config("[restmemory]\nendpoint = \"https://own.example\"\npublic_key = \"ab\"\n"),
+            Some(custom(Some("https://own.example"), Some("ab")))
+        );
+        assert_eq!(
+            config("[restmemory]\nendpoint = \"https://own.example\"\n"),
+            Some(custom(Some("https://own.example"), None))
+        );
+        assert_eq!(
+            config("[restmemory]\npublic_key = \"ab\"\n"),
+            Some(custom(None, Some("ab")))
+        );
     }
 }

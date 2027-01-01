@@ -13786,6 +13786,8 @@ fn a_new_target_whose_brief_fails_does_not_leave_the_old_one() {
     let mut h = Harness::new();
     let mut targets = seed_targets(&h);
     targets.settings.binary_db = Some(h.path("broken.db"));
+    // With a run directory and no config it would reach the official RestMemory.
+    targets.settings.run_dir = None;
     let mut model = Thinker(script(json!([
         call(
             "write_file",

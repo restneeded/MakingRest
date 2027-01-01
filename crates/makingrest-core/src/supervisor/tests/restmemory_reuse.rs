@@ -101,7 +101,8 @@ fn a_published_artifact_is_in_the_first_brief() {
     let mut h = Harness::new();
     let (game, hash) = game_with_a_fact(&mut h);
     let s = on_game(&h, &game);
-    // Without a config nothing is read, and the brief has only what is known here.
+    // When it is off nothing is read, and the brief has only what is known here.
+    configure(&h, &server.endpoint, "enabled = false");
     let (first, found) = run(&mut h, s.clone());
     assert!(first.contains("player.hp = +0x10 f32"), "{first}");
     assert!(!first.contains("view_matrix"), "{first}");
@@ -461,6 +462,7 @@ fn a_visual_goal_is_told_which_roles_the_overlay_lacks() {
     let (game, hash) = game_with_a_fact(&mut h);
     let s = on_game(&h, &game);
     // Without a store there is nothing to say, and looking does not make one.
+    configure(&h, &server.endpoint, "enabled = false");
     assert_eq!(visual_lines(&mut h, s.clone(), visual_contract()), NOTHING);
     assert!(!h.path("binary.db").exists());
 

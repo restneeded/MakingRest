@@ -246,6 +246,14 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
+/// Writes a config of the scenario's own, so the person's does not change what is measured.
+/// RestMemory is on by default, and its network time is not the harness's.
+fn write_config(dir: &Path) -> Result<PathBuf, String> {
+    let config = dir.join("config.toml");
+    fs::write(&config, "[restmemory]\nenabled = false\n").map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
 fn run_scenario(root: &Path, scenario: &Scenario) -> Result<(Timing, u64), String> {
     let dir = root.join(scenario.name);
     let project = dir.join("project");
@@ -254,9 +262,7 @@ fn run_scenario(root: &Path, scenario: &Scenario) -> Result<(Timing, u64), Strin
     let script = dir.join("model.json");
     fs::write(&script, Value::Array(scenario.model.clone()).to_string())
         .map_err(|e| e.to_string())?;
-    // An empty config, so the person's own does not change what is measured.
-    let config = dir.join("config.toml");
-    fs::write(&config, "").map_err(|e| e.to_string())?;
+    let config = write_config(&dir)?;
     let state = dir.join("state");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
@@ -427,6 +433,14 @@ mod tests {
             kind,
             data,
         }
+    }
+
+    #[test]
+    fn a_scenario_config_turns_restmemory_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path()).unwrap();
+        let config = makingrest_models::config::Config::load(&path, true).unwrap();
+        assert_eq!(config.restmemory.enabled, Some(false));
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! variants drive the real desktop with the helper window. They only run on Windows with
 //! `MAKINGREST_HEADED=1`, because they move the mouse and type.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -147,6 +149,7 @@ fn capture_recorded_writes_a_png() {
 #[test]
 fn drive_demo_recorded_types_the_text_and_logs_refusals() {
     let state = tempfile::tempdir().unwrap();
+    common::offline(state.path());
     let out = run(&[
         "drive",
         "--demo",
@@ -198,6 +201,7 @@ fn headed_capture_and_drive_demo() {
     }
     let state = tempfile::tempdir().unwrap();
     let s = state.path().display().to_string();
+    common::offline(state.path());
     let out = run(&["drive", "--demo", "--state-dir", &s]);
     assert!(out.status.success(), "{}", shown(&out));
     let log = log_of(&run_id_from(&out), state.path());
