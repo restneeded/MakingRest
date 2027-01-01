@@ -156,9 +156,7 @@ impl Spill {
     fn write(&self, tool: &str, ext: &str, text: &str) -> Result<(String, PathBuf), String> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("could not create {}: {e}", self.dir.display()))?;
-        let digest = Sha256::digest(text.as_bytes());
-        let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-        let handle = format!("rs_{hex}");
+        let handle = handle_for(text);
         let path = self.dir.join(format!("{handle}.{ext}"));
         if !path.is_file() {
             std::fs::write(&path, text)
@@ -178,6 +176,38 @@ impl Spill {
             .map(|ext| self.dir.join(format!("{handle}.{ext}")))
             .find(|p| p.is_file())
     }
+}
+
+/// The handle of a stored text: the start of its content hash.
+fn handle_for(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("rs_{hex}")
+}
+
+/// Lists a file another tool already wrote, holding exactly `text`, in the evidence index
+/// at `memory_db`, so it can be read by the returned handle like any spilled result. The
+/// file is not copied.
+pub fn index_file(
+    memory_db: &Path,
+    path: &Path,
+    text: &str,
+    made_by: &str,
+) -> Result<String, String> {
+    let handle = handle_for(text);
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    makingrest_memory::SqliteStore::open(memory_db)
+        .and_then(|store| {
+            store.re_record_spill(
+                &handle,
+                &path.display().to_string(),
+                made_by,
+                None,
+                text.len(),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(handle)
 }
 
 /// Whether `handle` looks like one this module makes. Handles become file names, so

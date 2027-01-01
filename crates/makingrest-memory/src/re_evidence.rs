@@ -1164,6 +1164,26 @@ impl SqliteStore {
             .map_err(backend)
     }
 
+    /// What is known about a spilled result, by handle.
+    pub fn re_spill(&self, handle: &str) -> Result<Option<ReSpill>, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT handle, path, tool, target_hash, bytes FROM re_spills WHERE handle = ?1",
+                params![handle],
+                |row| {
+                    Ok(ReSpill {
+                        handle: row.get(0)?,
+                        path: row.get(1)?,
+                        tool: row.get(2)?,
+                        target_hash: row.get(3)?,
+                        bytes: row.get::<_, i64>(4)? as usize,
+                    })
+                },
+            )
+            .optional()
+            .map_err(backend)
+    }
+
     /// Large results kept about a target, newest first. One whose file is gone is left out.
     pub fn re_spills_for(
         &self,

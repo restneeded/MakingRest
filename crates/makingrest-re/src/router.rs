@@ -1,9 +1,10 @@
-//! The eight model-facing analysis tools and how each is answered by the direct engine.
+//! The nine model-facing analysis tools and how each is answered by the direct engine.
 
 use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
 use crate::probe::{self, Probe, TargetKind};
+use crate::query::{self, Query};
 use crate::spill::{self, Spill};
 use crate::{ReConfig, clip};
 use makingrest_memory::{
@@ -11,18 +12,19 @@ use makingrest_memory::{
 };
 use makingrest_static::PeFile;
 use makingrest_wbcore::{Capability, ToolProfile};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Every analysis tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 9] = [
     "re_probe",
     "re_inspect",
     "re_search",
     "re_decompile",
     "re_evidence",
+    "re_evidence_query",
     "re_crash_analyze",
     "re_crash_logs",
     "re_crash_correlate",
@@ -107,7 +109,7 @@ const DECOMPILE_DESC_NATIVE: &str = "Read one native PE function: Zword C pseudo
 const DECOMPILE_DESC_DOTNET: &str = "Read one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees, with the calls it makes and fields it uses. Give function as Type.Method, Namespace.Type::Method, or a type name. callers of Type.field lists its reads and writes.";
 const DECOMPILE_DESC_BOTH: &str = "Read one function by address or name. .NET: dnSpyEx C# and IL. Native: Zword C pseudocode, callers, and callees, and capstone assembly; without Zword, assembly still works and callers/callees use a local scan of direct calls and references.";
 
-/// The full eight-tool specification, independent of a run's profile.
+/// The full nine-tool specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
     let path = json!({"type": "string", "description": "File or folder, absolute or relative to the working directory."});
     let limit = json!({"type": "integer", "description": "Max items."});
@@ -188,6 +190,34 @@ pub fn specs() -> Vec<ReSpec> {
                     "grep": {"type": "string", "description": "Only lines containing this."},
                 }),
                 &[],
+            ),
+        },
+        ReSpec {
+            name: "re_evidence_query",
+            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
+            parameters: object(
+                json!({
+                    "handle": {"type": "string"},
+                    "path": {"type": "string", "description": "Rows, usually ending in [*]. Default $, the whole result."},
+                    "select": {"type": "array", "items": {"type": "string"}, "description": "Fields to return, as paths inside a row. Default all."},
+                    "where": {
+                        "type": "array",
+                        "description": "Filters that must all pass. Give eq, or null: true for null or absent, false for set.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "eq": {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "boolean"}]},
+                                "null": {"type": "boolean"}
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    "limit": {"type": "integer", "description": "Rows, default 20, max 200."},
+                    "cursor": {"type": "string", "description": "next_cursor of the last page; keep handle, path, and where."},
+                    "save": {"type": "boolean", "description": "Also keep every match as a new handle, under rows[*]."},
+                }),
+                &["handle"],
             ),
         },
         ReSpec {
@@ -379,6 +409,7 @@ impl ReToolkit {
             "re_search" => self.re_search(&mut inner, args, workdir, cancel),
             "re_decompile" => self.re_decompile(&mut inner, args, workdir, cancel),
             "re_evidence" => self.re_evidence(&mut inner, args, workdir),
+            "re_evidence_query" => self.re_evidence_query(&mut inner, args),
             "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
             "re_crash_logs" => self.re_crash_logs(&mut inner, args, workdir),
             "re_crash_correlate" => self.re_crash_correlate(&mut inner, args, workdir, cancel),
@@ -585,6 +616,50 @@ impl ReToolkit {
             "run_id": row.run_id,
             "note": "legacy evidence row; the full payload is available only from a cached rs_... handle",
         }))
+    }
+
+    /// Answers a structured query over a stored result. The source is never changed; a
+    /// saved answer is a new result that names the one it came from.
+    fn re_evidence_query(&self, inner: &mut Inner, args: &Value) -> Result<Value, String> {
+        let handle = str_arg(args, "handle")?.trim();
+        let query = Query::parse(handle, args)?;
+        let path = self.find_spill(inner, handle).ok_or_else(|| {
+            format!("no stored result `{handle}`. Handles look like rs_ and 12 hex digits")
+        })?;
+        let data = query::load(handle, &path)?;
+        let known = self
+            .store(inner)
+            .and_then(|s| s.re_spill(handle).ok().flatten());
+        let mut source = json!({"handle": handle});
+        // Without an index row, the note beside the file still names the tool.
+        if let Some(tool) = known
+            .as_ref()
+            .map(|k| k.tool.clone())
+            .or_else(|| std::fs::read_to_string(path.with_extension("tool")).ok())
+        {
+            source["tool"] = json!(clip(&tool, 100));
+        }
+        if let Some(hash) = known.and_then(|k| k.target_hash) {
+            source["target"] = json!(clip(&hash, 17));
+            inner.current = Some(hash);
+        }
+        if let Some(from) = data["derived_from"]["handle"]
+            .as_str()
+            .filter(|from| spill::valid_handle(from))
+        {
+            source["derived_from"] = json!(from);
+        }
+        let found = query.run(&data);
+        let mut head = Map::new();
+        head.insert("source".into(), source);
+        if query.save {
+            let derived = query.derived(handle, &found);
+            let (saved, file, bytes) = self.spill.keep("re_evidence_query", &derived)?;
+            inner.asked = clip(&query.path_text(), 60);
+            self.note_spill(inner, &saved, &file, "re_evidence_query", bytes, bytes);
+            head.insert("saved".into(), json!({"handle": saved, "bytes": bytes}));
+        }
+        Ok(query.page(head, &found, self.spill.cap().min(query::MAX_INLINE_BYTES)))
     }
 
     // ---- crash diagnosis -----------------------------------------------------------
@@ -2089,6 +2164,109 @@ mod tests {
         let evidence = listed["result"]["recent_evidence"][0].as_str().unwrap();
         assert!(evidence.ends_with(&format!("[{handle}]")), "{evidence}");
         assert_eq!(next.stats().analysis_runs, 0);
+    }
+
+    #[test]
+    fn stored_results_are_queried_saved_and_reused_across_runs() {
+        let f = fixture(4096);
+        let frames: Vec<Value> = (0..6)
+            .map(|n| {
+                json!({"frame": n, "actors": (0..40).map(|a| json!({
+                    "id": n * 100 + a, "team": a % 4, "owner": if a % 2 == 0 { json!(null) } else { json!("p1") },
+                    "pos": {"x": a, "y": n}, "name": format!("actor_{n}_{a}"),
+                })).collect::<Vec<_>>()})
+            })
+            .collect();
+        let (handle, file, bytes) = f
+            .kit
+            .spill
+            .keep("re_inspect", &json!({"frames": frames}))
+            .unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let store = SqliteStore::open(f.dir.path().join("memory.db")).unwrap();
+        store
+            .re_record_spill(
+                &handle,
+                &file.display().to_string(),
+                "re_inspect",
+                Some(&"ab".repeat(32)),
+                bytes,
+            )
+            .unwrap();
+        let mut args = json!({
+            "handle": handle, "path": "frames[*].actors[*]", "select": ["id", "pos.x"],
+            "where": [{"path": "team", "eq": 2}, {"path": "owner", "null": true}],
+            "limit": 25, "save": true,
+        });
+        let (ok, page) = call(&f, "re_evidence_query", args.clone());
+        assert!(ok, "{page}");
+        assert!(page.to_string().len() <= 4096);
+        assert_eq!(page["source"]["handle"], json!(handle));
+        assert_eq!(page["source"]["tool"], "re_inspect");
+        assert!(
+            page["source"]["target"]
+                .as_str()
+                .unwrap()
+                .starts_with("abab")
+        );
+        assert_eq!(
+            (&page["total"], &page["scanned"], &page["shown"]),
+            (&json!(60), &json!(240), &json!(25))
+        );
+        assert_eq!(page["at"][0], "frames[0].actors[2]");
+        assert_eq!(page["rows"][0], json!({"id": 2, "pos.x": 2}));
+        args["cursor"] = page["next_cursor"].clone();
+        let (ok, next) = call(&f, "re_evidence_query", args.clone());
+        assert!(ok, "{next}");
+        // Saving again names the same result, since it holds the same rows.
+        assert_eq!(next["saved"], page["saved"]);
+        assert_ne!(next["at"][0], page["at"][0]);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // Another run reads the saved rows by handle, and sees where they came from.
+        let mut cfg = ReConfig::new(f.dir.path().join("scratch-2"));
+        cfg.memory_db = Some(f.dir.path().join("memory.db"));
+        let other = ReToolkit::with_analysis(cfg, Arc::new(FakeAnalysis::new()));
+        let saved = page["saved"]["handle"].as_str().unwrap();
+        let out = other.call(
+            "re_evidence_query",
+            &json!({"handle": saved, "path": "rows[*]", "where": [{"path": "id", "eq": 502}]}),
+            f.dir.path(),
+            &never,
+        );
+        assert!(out.ok, "{}", out.content);
+        let out: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(out["rows"], json!([{"id": 502, "pos.x": 2}]));
+        assert_eq!(out["source"]["derived_from"], json!(handle));
+        // The index notes what was asked beside the tool.
+        assert_eq!(
+            out["source"]["tool"],
+            "re_evidence_query frames[*].actors[*]"
+        );
+        assert!(out["source"]["target"].is_string());
+    }
+
+    #[test]
+    fn bad_queries_and_missing_handles_are_refused() {
+        let f = fixture(4096);
+        for (args, wanted) in [
+            (json!({}), "handle"),
+            (json!({"handle": "rs_000000000000"}), "no stored result"),
+            (json!({"handle": "../memory.db"}), "no stored result"),
+            (
+                json!({"handle": "rs_000000000000", "path": "a[?]"}),
+                "malformed JSON path",
+            ),
+        ] {
+            let (ok, out) = call(&f, "re_evidence_query", args);
+            assert!(!ok);
+            assert!(out.as_str().unwrap().contains(wanted), "{out}");
+        }
+        let (handle, _, _) = f.kit.spill.keep("re_probe", &json!("just words")).unwrap();
+        let (ok, out) = call(&f, "re_evidence_query", json!({"handle": handle}));
+        // A stored text is one JSON string: a row, but with nothing inside to select.
+        assert!(ok, "{out}");
+        assert_eq!(out["rows"], json!(["just words"]));
     }
 
     fn dump(f: &Fixture, name: &str, code: u32, in_ntdll: bool) -> String {

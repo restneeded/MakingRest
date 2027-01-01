@@ -2,7 +2,7 @@
 //!
 //! The text is short on purpose. It goes in the system message once and stays byte
 //! identical for the whole run, so it costs a few hundred tokens once and keeps the
-//! provider's prompt cache warm. Analysis is always on; all eight tools and both
+//! provider's prompt cache warm. Analysis is always on; all nine tools and both
 //! native/managed schemas stay offered while profiles narrow target-specific guidance.
 
 /// Lines carried across a compaction from the evidence store.
@@ -20,7 +20,7 @@ pub fn prompt(planner: bool, parallel: bool) -> String {
          - For a crash, find it with re_crash_logs when no dump is given, run re_crash_analyze on the dump, then re_crash_correlate on its faulting module and RVA before guessing at a cause. Correlate by module and RVA, never by a function name you assume.\n\
          - Keep three things apart in what you write: observations (seen in tool output, cite a handle rs_... or saved fact), inferences (your reasoning, say so), and unknowns (say what would settle them).\n\
          - Save what you confirm with re_evidence {path, record: [...]}: symbols, struct layouts, offsets, findings, and crash root causes. Saved findings survive compaction and are shared with other runs; unsaved ones may be lost.\n\
-         - Large results come back as an outline with a handle rs_...; read more with re_evidence {handle, grep} instead of asking again.\n\
+         - Large results come back as an outline with a handle rs_...; filter it with re_evidence_query or read lines with re_evidence {handle, grep} instead of asking again.\n\
          - Batch independent questions: several tool calls in one reply rather than one per turn.",
     );
     if planner {

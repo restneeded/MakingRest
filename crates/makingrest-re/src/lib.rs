@@ -3,7 +3,8 @@
 //! The model-facing tools cover probing, local PE views, search, native decompilation with
 //! Zword, .NET decompilation with dnSpyEx, evidence persistence, and crash diagnosis. Analysis
 //! runs in process or on bundled tools only: no Node.js and no external agent runtime.
-//! Large results spill to the run's scratch folder behind `rs_...` handles.
+//! Large results spill to the run's scratch folder behind `rs_...` handles,
+//! which `re_evidence` reads by line and `re_evidence_query` by JSON path.
 
 pub mod analysis;
 pub mod backends;
@@ -12,6 +13,7 @@ pub mod crashlogs;
 pub mod dotnet;
 mod managed;
 pub mod probe;
+pub mod query;
 mod router;
 pub mod spill;
 mod zword;

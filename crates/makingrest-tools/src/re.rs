@@ -104,6 +104,7 @@ fn failure(message: String) -> ToolFailure {
             false,
         )
     } else if message.starts_with("missing ")
+        || message.starts_with("malformed ")
         || message.starts_with("unknown view ")
         || message.starts_with("unknown search kind ")
         || message.starts_with("unknown trace mode ")
@@ -120,6 +121,12 @@ fn failure(message: String) -> ToolFailure {
         (
             "InvalidArgument",
             "correct the argument the message names, then call again",
+            false,
+        )
+    } else if message.starts_with("stored result ") {
+        (
+            "UnsupportedSource",
+            "read it by line or with `grep` through re_evidence",
             false,
         )
     } else if has(&[
@@ -248,6 +255,11 @@ mod tests {
                 "NotFound",
                 false,
             ),
+            (
+                "stored result `rs_000000000000` is not JSON",
+                "UnsupportedSource",
+                false,
+            ),
             ("dnSpyEx exited with Some(1)", "AnalysisFailed", false),
         ] {
             let value = check::error(&failure(text.into()).into(), code, retryable);
@@ -256,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn every_profile_selects_the_eight_re_tools() {
+    fn every_profile_selects_the_nine_re_tools() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = ReConfig::new(dir.path().join("scratch"));
         cfg.cache_dir = dir.path().join("cache");
@@ -272,7 +284,7 @@ mod tests {
                 .iter()
                 .filter(|n| n.starts_with("re_"))
                 .count(),
-            8
+            9
         );
         let dotnet = resolve(&ProfileInputs {
             mode: Mode::External,
@@ -286,7 +298,7 @@ mod tests {
                 .iter()
                 .filter(|n| n.starts_with("re_"))
                 .count(),
-            8
+            9
         );
     }
 }

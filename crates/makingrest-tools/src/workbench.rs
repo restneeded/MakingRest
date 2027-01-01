@@ -35,6 +35,9 @@ pub struct WorkbenchToolContext {
     pub workbench_dir: PathBuf,
     pub root: Option<PathBuf>,
     pub profile: ToolProfile,
+    /// The memory database whose evidence index lists saved bodies, so they can be
+    /// queried by handle. Without one they are still saved.
+    pub memory_db: Option<PathBuf>,
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -66,9 +69,9 @@ fn cap_middle(text: &str, cap: usize) -> String {
 }
 
 /// Returns `text` whole when it fits in `cap`. Otherwise saves it under `dir` and returns
-/// JSON with the file's path, the first entries of the body's largest list, and how many
-/// entries that list has.
-fn cap_body(text: &str, cap: usize, dir: &Path, family: &str) -> String {
+/// JSON with the file's path, its evidence handle when `index` is a memory database, the
+/// first entries of the body's largest list, and how many entries that list has.
+fn cap_body(text: &str, cap: usize, dir: &Path, family: &str, index: Option<&Path>) -> String {
     if text.len() <= cap {
         return text.to_string();
     }
@@ -100,7 +103,14 @@ fn cap_body(text: &str, cap: usize, dir: &Path, family: &str) -> String {
     preview.insert("count".into(), json!(count));
     let ext = if body.is_some() { "json" } else { "txt" };
     match save_body(text, dir, family, ext) {
-        Ok(path) => preview.insert("path".into(), json!(path)),
+        Ok(path) => {
+            match index_body(index, &path, text, family) {
+                Some(Ok(handle)) => preview.insert("result_handle".into(), json!(handle)),
+                Some(Err(e)) => preview.insert("index_error".into(), json!(clip_chars(&e, 200))),
+                None => None,
+            };
+            preview.insert("path".into(), json!(path))
+        }
         Err(e) => {
             preview.insert("path".into(), Value::Null);
             preview.insert("path_error".into(), json!(e.to_string()))
@@ -166,6 +176,23 @@ fn save_body(text: &str, dir: &Path, family: &str, ext: &str) -> std::io::Result
     ));
     std::fs::write(&path, text)?;
     Ok(path)
+}
+
+/// Lists a saved body in the evidence index, under the handle `re_evidence_query` takes.
+#[cfg(feature = "re")]
+fn index_body(
+    index: Option<&Path>,
+    path: &Path,
+    text: &str,
+    family: &str,
+) -> Option<Result<String, String>> {
+    let made_by = format!("workbench {family}");
+    index.map(|db| makingrest_re::spill::index_file(db, path, text, &made_by))
+}
+
+#[cfg(not(feature = "re"))]
+fn index_body(_: Option<&Path>, _: &Path, _: &str, _: &str) -> Option<Result<String, String>> {
+    None
 }
 
 /// Takes `--cap <size>` out of a helper command. It is read here, not by the helper.
@@ -290,7 +317,7 @@ fn families(profile: &ToolProfile) -> Vec<&str> {
 /// stays the same when the target is detected, on resume, and across executors.
 pub fn describe(profile: &ToolProfile) -> String {
     format!(
-        "Run one makingrest-wb.exe command in {} mode to inspect, build, launch, or verify the authorized local application. Do not use web research for this helper or current offsets. Allowed command families: {}. Example: `mem scan --type u32 --value 100 --root process`. To check a signature in a local binary, call `re_search` kind `bytes` directly. Use `static sig make` only to store a signature. Results over 4K go to a file; the reply has its `path`, first 10 `entries`, and total `count`. Add `--cap 16K` to raise the limit. Use `shell` for scripts and raw helper fallback.",
+        "Run one makingrest-wb.exe command in {} mode to inspect, build, launch, or verify the authorized local application. Do not use web research for this helper or current offsets. Allowed command families: {}. Example: `mem scan --type u32 --value 100 --root process`. To check a signature in a local binary, call `re_search` kind `bytes` directly. Use `static sig make` only to store a signature. Results over 4K go to a file; the reply has its `path`, first 10 `entries`, and total `count`. Filter it by `result_handle` with `re_evidence_query`. Add `--cap 16K` to raise the limit. Use `shell` for scripts and raw helper fallback.",
         profile.mode,
         families(profile).join(", "),
     )
@@ -512,6 +539,7 @@ impl Tool for WorkbenchTool {
             cap,
             &wb.workbench_dir.join("output"),
             &family,
+            wb.memory_db.as_deref(),
         );
         let stderr = cap_middle(output.stderr.trim_end(), cap / 2);
         // A command cut short may have done part of its work, so neither is retryable.
@@ -579,6 +607,7 @@ pub fn context_for(
         workbench_dir: workbench_dir.into(),
         root,
         profile,
+        memory_db: None,
     }
 }
 
@@ -710,6 +739,7 @@ mod tests {
                 families(&profile).join(", ").as_str(),
                 "over 4K go to a file",
                 "`path`, first 10 `entries`, and total `count`",
+                "`result_handle` with `re_evidence_query`",
                 "`--cap 16K`",
                 "`mem scan --type u32 --value 100 --root process`",
             ] {
@@ -740,6 +770,7 @@ mod tests {
             workbench_dir: dir.path().join("wb"),
             root: None,
             profile,
+            memory_db: None,
         });
         let out = tools.call(&ctx, "workbench", r#"{"command": "dma probe"}"#);
         assert!(!out.ok);
@@ -863,6 +894,7 @@ mod tests {
             workbench_dir: dir.join("run").join("workbench"),
             root: None,
             profile,
+            memory_db: None,
         });
         tools.call(&ctx, "workbench", &json!({"command": command}).to_string())
     }
@@ -884,6 +916,7 @@ mod tests {
             workbench_dir: state.join("runs/r/workbench"),
             root: None,
             profile,
+            memory_db: None,
         });
         let run = |command: String| {
             tools.call(&ctx, "workbench", &json!({"command": command}).to_string())
@@ -978,11 +1011,55 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "re")]
+    #[test]
+    fn a_saved_body_is_queried_by_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let body = regions_body(2000);
+        let out = cap_body(&body, 4096, &dir.path().join("out"), "mem", Some(&db));
+        assert!(out.len() <= 4096);
+        let preview: Value = serde_json::from_str(&out).unwrap();
+        let handle = preview["result_handle"].as_str().unwrap();
+        let mut cfg = makingrest_re::ReConfig::new(dir.path().join("re"));
+        cfg.memory_db = Some(db);
+        let whole: Value = serde_json::from_str(&body).unwrap();
+        let wanted = &whole["regions"][1500];
+        let (key, value) = wanted
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, v)| v.is_string() || v.is_number())
+            .unwrap();
+        let answer = makingrest_re::ReToolkit::new(cfg).call(
+            "re_evidence_query",
+            &json!({"handle": handle, "path": "regions[*]", "where": [{"path": key, "eq": value}]}),
+            dir.path(),
+            &|| false,
+        );
+        assert!(answer.ok, "{}", answer.content);
+        let answer: Value = serde_json::from_str(&answer.content).unwrap();
+        assert_eq!(answer["scanned"], 2000);
+        assert_eq!(answer["source"]["tool"], "workbench mem");
+        assert!(answer["total"].as_u64().unwrap() >= 1);
+
+        // A body that cannot be listed is still saved, and the preview says why.
+        let out = cap_body(
+            &body,
+            4096,
+            &dir.path().join("out"),
+            "mem",
+            Some(dir.path()),
+        );
+        let preview: Value = serde_json::from_str(&out).unwrap();
+        assert!(preview["path"].is_string() && preview["index_error"].is_string());
+    }
+
     #[test]
     fn previews_cover_nested_lists_text_and_unsaved_bodies() {
         let dir = tempfile::tempdir().unwrap();
         let preview = |body: &str, dir: &Path| -> Value {
-            serde_json::from_str(&cap_body(body, 512, dir, "mem")).unwrap()
+            serde_json::from_str(&cap_body(body, 512, dir, "mem", None)).unwrap()
         };
         let changes: Vec<Value> = (0..300).map(|i| json!({"address": i})).collect();
         let nested = preview(
@@ -1048,6 +1125,7 @@ mod tests {
             workbench_dir: dir.path().join("wb"),
             root: None,
             profile: profile.clone(),
+            memory_db: None,
         });
         let out = tools.call(
             &ctx,
@@ -1070,6 +1148,7 @@ mod tests {
             workbench_dir: dir.path().join("wb"),
             root: None,
             profile,
+            memory_db: None,
         });
         let out = tools.call(&ctx2, "workbench", r#"{"command": "target probe"}"#);
         assert!(!out.ok, "{}", out.content);
@@ -1136,6 +1215,7 @@ mod tests {
             workbench_dir: dir.path().join("wb"),
             root: None,
             profile,
+            memory_db: None,
         });
         let out = tools.call(&ctx, "workbench", r#"{"command": "target probe"}"#);
         assert!(!out.ok, "{}", out.content);

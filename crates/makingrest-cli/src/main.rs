@@ -4,6 +4,7 @@ mod bench;
 mod describe;
 mod desktop_cmd;
 mod eval;
+mod evidence_cmd;
 mod launch;
 mod memory_cmd;
 mod re_tools;
@@ -150,6 +151,8 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Query large results that runs stored, by their rs_... handle.
+    Evidence(evidence_cmd::EvidenceArgs),
     /// List runs, newest first.
     Runs {
         #[arg(long)]
@@ -733,6 +736,7 @@ fn cli_main() -> ExitCode {
             json,
             state_dir,
         } => cmd_audit(&run, json, state_dir),
+        Command::Evidence(args) => evidence_cmd::cmd_evidence(args),
         Command::Runs { state_dir } => cmd_runs(state_dir),
         Command::Providers { state_dir, config } => cmd_providers(state_dir, config),
         Command::Keys { action } => cmd_keys(action, read_key),
@@ -2044,7 +2048,13 @@ fn cmd_run(mut args: RunArgs) -> Result<ExitCode, String> {
     ctx.cancel = Some(cancel_on(&stop));
     keep_to_areas(&mut ctx, &settings);
     if let Some(profile) = run_profile {
-        ctx.workbench = re_tools::workbench_tool_context(&state_dir, &run_dir, &settings, profile);
+        ctx.workbench = re_tools::workbench_tool_context(
+            &state_dir,
+            &run_dir,
+            &settings,
+            profile,
+            memory.path(),
+        );
     }
     let mut echo = EchoLog {
         inner: log,
@@ -2931,7 +2941,13 @@ fn resume_stored(args: ResumeArgs) -> Result<ExitCode, String> {
         &args.run,
     );
     if let Some(profile) = settings.workbench.as_ref().and_then(|w| w.profile.as_ref()) {
-        ctx.workbench = re_tools::workbench_tool_context(&state_dir, &run_dir, &settings, profile);
+        ctx.workbench = re_tools::workbench_tool_context(
+            &state_dir,
+            &run_dir,
+            &settings,
+            profile,
+            memory.path(),
+        );
     }
     let services = Services {
         model: model.as_mut(),

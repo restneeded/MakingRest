@@ -727,6 +727,19 @@ fn reverse_engineering_errors_are_envelopes() {
                 "StoreUnavailable",
                 false,
             ),
+            ("re_evidence_query", json!({}), INVALID, false),
+            (
+                "re_evidence_query",
+                json!({"handle": "rs_000000000000", "path": "a[?]"}),
+                INVALID,
+                false,
+            ),
+            (
+                "re_evidence_query",
+                json!({"handle": "rs_000000000000"}),
+                "NotFound",
+                false,
+            ),
             ("re_crash_analyze", json!({}), INVALID, false),
             (
                 "re_crash_analyze",

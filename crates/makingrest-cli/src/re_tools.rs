@@ -101,6 +101,7 @@ pub fn workbench_tool_context(
     run_dir: &Path,
     settings: &SupervisorSettings,
     profile: &ToolProfile,
+    memory_db: Option<&Path>,
 ) -> Option<WorkbenchToolContext> {
     let wb = settings.workbench.as_ref()?;
 
@@ -118,6 +119,7 @@ pub fn workbench_tool_context(
             .unwrap_or_else(|| run_dir.join("workbench")),
         root: wb.root.clone().or_else(crate::workbench_payload_root),
         profile: profile.clone(),
+        memory_db: memory_db.map(Path::to_path_buf),
     })
 }
 
@@ -161,7 +163,7 @@ mod tests {
         assert_eq!(inputs.preferred_mode, Some(Mode::Dma));
         assert!(inputs.menu_template && inputs.visual_goal && inputs.allow_control);
         let profile = resolve(&inputs);
-        assert_eq!(profile.re_tools.len(), 8);
+        assert_eq!(profile.re_tools.len(), 9);
         assert!(
             profile
                 .capabilities
@@ -200,7 +202,7 @@ mod tests {
                 .iter()
                 .filter(|spec| spec.name.starts_with("re_"))
                 .collect();
-            assert_eq!(re.len(), 8, "profile {profile:?}");
+            assert_eq!(re.len(), 9, "profile {profile:?}");
             let inspect = re.iter().find(|spec| spec.name == "re_inspect").unwrap();
             let views = inspect.parameters["properties"]["view"]["enum"]
                 .as_array()
@@ -465,6 +467,7 @@ mod tests {
             "re_search",
             "re_decompile",
             "re_evidence",
+            "re_evidence_query",
             "re_crash_analyze",
             "re_crash_logs",
             "re_crash_correlate",

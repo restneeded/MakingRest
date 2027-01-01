@@ -389,6 +389,7 @@ fn a_declared_engine_keeps_every_other_choice_of_the_profile() {
                         "re_search",
                         "re_decompile",
                         "re_evidence",
+                        "re_evidence_query",
                         "re_crash_analyze",
                         "re_crash_logs",
                         "re_crash_correlate",
@@ -3225,6 +3226,7 @@ fn a_planner_can_probe_the_workbench_but_delegates_changes() {
     assert!(workbench.contains("Read workbench targets"), "{workbench}");
     assert!(planner_tool_kept("re_probe"));
     assert!(planner_tool_kept("re_evidence"));
+    assert!(planner_tool_kept("re_evidence_query"));
 }
 
 #[test]
@@ -13035,7 +13037,7 @@ fn a_session_engine_updates_the_profile_without_rewriting_the_system_prompt() {
     assert_eq!(profiles[0]["anti_cheat"], "kernel");
     assert_eq!(profiles[0]["target_kind"], "dotnet");
     let tools = profiles[0]["re_tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8, "{profiles:?}");
+    assert_eq!(tools.len(), 9, "{profiles:?}");
     assert!(profiles[0]["note"].as_str().is_some());
     assert!(profiles[0]["tokens"].as_u64().unwrap() > 0);
 }
