@@ -53,7 +53,7 @@ impl Tool for ReTool {
 /// it. A text none of these know is an `AnalysisFailed`, which is never retryable.
 fn failure(message: String) -> ToolFailure {
     let has = |marks: &[&str]| marks.iter().any(|mark| message.contains(mark));
-    // The join errors come first: they quote keys, which may hold any of the other marks.
+    // The join and diff errors come first: they quote keys, which may hold any of the other marks.
     let (code, fix, retryable) = if message.starts_with("join found a duplicate right key") {
         (
             "DuplicateKey",
@@ -64,6 +64,18 @@ fn failure(message: String) -> ToolFailure {
         (
             "JoinTooLarge",
             "filter the left rows with `where`, join a saved, filtered right result, or select fewer fields",
+            false,
+        )
+    } else if message.starts_with("diff found a duplicate ") {
+        (
+            "DuplicateKey",
+            "compare on a key that is unique on both sides, or save a filtered side without the repeats and compare that",
+            false,
+        )
+    } else if message.starts_with("diff is too large") {
+        (
+            "DiffTooLarge",
+            "name fewer fields in `compare` and `select`, or save a filtered query of each side and compare those",
             false,
         )
     } else if has(&["was cancelled"]) {
@@ -281,6 +293,16 @@ mod tests {
             (
                 "join is too large: over 200000 joined rows",
                 "JoinTooLarge",
+                false,
+            ),
+            (
+                "diff found a duplicate left key: \"is locked\" is at both [0] and [1]",
+                "DuplicateKey",
+                false,
+            ),
+            (
+                "diff is too large: over 200000 left rows",
+                "DiffTooLarge",
                 false,
             ),
             ("dnSpyEx exited with Some(1)", "AnalysisFailed", false),

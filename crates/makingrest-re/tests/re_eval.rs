@@ -384,10 +384,39 @@ fn stored_queries() {
     std::fs::write(&file, &symbols).unwrap();
     let right =
         makingrest_re::spill::index_file(&db, &file, &symbols, "synthetic symbols").unwrap();
+    // The same rows later and in reverse: the first 100 are gone, 100 are new, and every
+    // tenth row that stayed has other hits. `seen` differs everywhere.
+    let later: Vec<Value> = (100..count + 100)
+        .rev()
+        .map(|i| {
+            let mut row = rows.get(i as usize).cloned().unwrap_or(json!({"id": i}));
+            row["seen"] = json!(i);
+            if i % 10 == 0 {
+                row["hits"] = json!(5000);
+            }
+            row
+        })
+        .collect();
+    let later = json!({"rows": later}).to_string();
+    let file = dir.path().join("later.json");
+    std::fs::write(&file, &later).unwrap();
+    let after = makingrest_re::spill::index_file(&db, &file, &later, "synthetic later").unwrap();
     let (kit, _fake) = kit_with_fake(cfg);
     let mut numbers = Vec::new();
     for (name, args, total) in [
         ("plain", json!({}), count),
+        (
+            "diff",
+            json!({"diff": {"handle": after, "path": "rows[*]", "on": "id", "ignore": ["seen"],
+                "kinds": ["added", "removed", "changed"]},
+                "sort": [{"path": "key", "order": "asc"}]}),
+            200 + (count - 100) / 10,
+        ),
+        (
+            "diff all",
+            json!({"diff": {"handle": after, "path": "rows[*]", "on": "id"}}),
+            count + 100,
+        ),
         (
             "top",
             json!({"sort": [{"path": "hits", "order": "desc"}, {"path": "address", "order": "asc"}], "top": 50}),

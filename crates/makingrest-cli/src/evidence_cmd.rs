@@ -1,7 +1,7 @@
 //! `makingrest evidence`: reads stored results by handle, outside a run.
 
 use crate::{load_config, memory_path, re_tools, state_dir_or_default};
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use makingrest_core::paths;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -15,13 +15,14 @@ pub struct EvidenceArgs {
 
 #[derive(Subcommand)]
 enum EvidenceAction {
-    /// Query a stored JSON result: pick rows by path, filter them, join them to another
-    /// result, choose fields, and sort, deduplicate, or count them.
+    /// Query a stored JSON result: pick rows by path, filter them, join them to or
+    /// compare them with another result, choose fields, and sort, deduplicate, or count them.
     /// Prints one page as JSON, the same answer the re_evidence_query tool gives.
-    Query(QueryArgs),
+    Query(Box<QueryArgs>),
 }
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("other").args(["join", "diff"])))]
 struct QueryArgs {
     /// The result's handle: rs_ and 12 hex digits.
     handle: String,
@@ -49,14 +50,37 @@ struct QueryArgs {
     /// Path to the other result's rows, such as rows[*].
     #[arg(long, value_name = "PATH", requires = "join")]
     join_path: Option<String>,
-    /// The key to join on, as a path inside both rows.
-    #[arg(long, value_name = "PATH", requires = "join", conflicts_with_all = ["left_key", "right_key"])]
+    /// Compare the rows, as the state before, with rows of this other stored result, as the
+    /// state after. Prints added, removed, changed, and unchanged records, and counts each.
+    /// Keys are equal as with --join, and must be unique on both sides. Then --eq, --null,
+    /// --select, --sort, and --group paths start with diff, key, changes, before., or after.
+    #[arg(long, value_name = "HANDLE", requires = "diff_path")]
+    diff: Option<String>,
+    /// Path to the other result's rows, such as rows[*].
+    #[arg(long, value_name = "PATH", requires = "diff")]
+    diff_path: Option<String>,
+    /// Compare only this field, as a path inside a row. Repeat for more.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "diff",
+        conflicts_with = "ignore"
+    )]
+    compare: Vec<String>,
+    /// Compare whole rows except this field. The path may hold *. Repeat for more.
+    #[arg(long, value_name = "PATH", requires = "diff")]
+    ignore: Vec<String>,
+    /// Print only records of this kind. Repeat for more. The counts still cover all.
+    #[arg(long, value_name = "KIND", requires = "diff", value_parser = ["added", "removed", "changed", "unchanged"])]
+    diff_kind: Vec<String>,
+    /// The key to join or compare on, as a path inside both rows.
+    #[arg(long, value_name = "PATH", requires = "other", conflicts_with_all = ["left_key", "right_key"])]
     on: Option<String>,
     /// The key inside this result's rows, when the two differ.
-    #[arg(long, value_name = "PATH", requires_all = ["join", "right_key"])]
+    #[arg(long, value_name = "PATH", requires_all = ["other", "right_key"])]
     left_key: Option<String>,
     /// The key inside the other result's rows.
-    #[arg(long, value_name = "PATH", requires_all = ["join", "left_key"])]
+    #[arg(long, value_name = "PATH", requires_all = ["other", "left_key"])]
     right_key: Option<String>,
     /// inner drops rows without a match; left keeps them, with right null.
     #[arg(long, value_name = "KIND", requires = "join", value_parser = ["inner", "left"])]
@@ -132,9 +156,22 @@ impl QueryArgs {
                 "many": self.join_many,
             })
         });
+        let diff = self.diff.as_ref().map(|handle| {
+            json!({
+                "handle": handle,
+                "path": self.diff_path,
+                "on": self.on,
+                "left_key": self.left_key,
+                "right_key": self.right_key,
+                "compare": self.compare,
+                "ignore": self.ignore,
+                "kinds": self.diff_kind,
+            })
+        });
         Ok(json!({
             "handle": self.handle,
             "join": join,
+            "diff": diff,
             "path": self.path,
             "select": self.select,
             "where": filters,
@@ -331,6 +368,90 @@ mod tests {
                 "id",
                 "--join-kind",
                 "outer",
+            ],
+        ] {
+            let line = ["makingrest", "evidence", "query", "rs_0"];
+            assert!(
+                Cli::try_parse_from([&line, bad].concat()).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        let text = json!({"now": [
+            {"id": "0x2", "name": "b", "owner": "y"},
+            {"id": 3, "name": "c"},
+            {"id": 4, "name": "d"},
+        ]})
+        .to_string();
+        let file = state.join("after.json");
+        std::fs::write(&file, &text).unwrap();
+        let after = makingrest_tools::re::spill::index_file(&db, &file, &text, "after").unwrap();
+        let base = ["--diff", &after, "--diff-path", "now[*]"];
+        let diff = |more: &[&str]| with(&[&base[..], more].concat());
+        let out = diff(&["--on", "id", "--compare", "name", "--compare", "owner"]).unwrap();
+        assert_eq!(
+            out["rows"],
+            json!([
+                {"diff": "removed", "key": 1, "before": {"id": 1, "name": "a", "owner": null}},
+                {"diff": "changed", "key": 2,
+                    "changes": [{"path": "owner", "before": "x", "after": "y"}]},
+                {"diff": "changed", "key": 3,
+                    "changes": [{"path": "name", "before": "b", "after": "c"}]},
+                {"diff": "added", "key": 4, "after": {"id": 4, "name": "d"}},
+            ])
+        );
+        assert_eq!(out["at"], json!(["rows[0]", "rows[1]", "rows[2]", null]));
+        assert_eq!(out["right_at"], json!([null, "now[0]", "now[1]", "now[2]"]));
+        assert_eq!(out["right_source"]["tool"], "after");
+        let some = diff(&[
+            "--left-key",
+            "id",
+            "--right-key",
+            "id",
+            "--ignore",
+            "owner",
+            "--ignore",
+            "id",
+            "--diff-kind",
+            "unchanged",
+            "--diff-kind",
+            "added",
+            "--null",
+            "before",
+        ])
+        .unwrap();
+        assert_eq!(some["rows"][0]["key"], 4);
+        assert_eq!(
+            (&some["total"], &some["diff"]["unchanged"]),
+            (&json!(1), &json!(1))
+        );
+        let repeated = diff(&["--on", "name"]).unwrap_err();
+        assert!(repeated.contains("duplicate left key"), "{repeated}");
+        assert!(diff(&[]).is_err());
+        for bad in [
+            &["--ignore", "a"][..],
+            &["--diff", "rs_1", "--on", "id"],
+            &["--diff-path", "a"],
+            &["--diff", "rs_1", "--diff-path", "a", "--diff-kind", "moved"],
+            &[
+                "--diff",
+                "rs_1",
+                "--diff-path",
+                "a",
+                "--compare",
+                "a",
+                "--ignore",
+                "b",
+            ],
+            &[
+                "--diff",
+                "rs_1",
+                "--diff-path",
+                "a",
+                "--join",
+                "rs_1",
+                "--join-path",
+                "a",
             ],
         ] {
             let line = ["makingrest", "evidence", "query", "rs_0"];

@@ -8,12 +8,15 @@
 //! when it is not.
 //!
 //! The steps run in one fixed order: the filters, which read left rows; the join; then
-//! sort, distinct or group, top, and the page, which all read the joined pair.
+//! sort, distinct or group, top, and the page, which all read the joined pair. A diff comes
+//! before the filters instead: filtering one side first would make rows look added.
 
+mod diff;
 mod join;
 
 use crate::{clip, spill};
-use join::{Budget, Join, Right, Row};
+use diff::Diff;
+use join::{Budget, Join, Other, Right, Row};
 use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -274,9 +277,9 @@ impl Filter {
         })
     }
 
-    /// Whether a row passes. With a wildcard, any equal value is enough.
-    fn passes(&self, row: &Value) -> bool {
-        let values = self.path.values(row);
+    /// Whether a row passes, by the values its path names there. With a wildcard, any equal
+    /// value is enough.
+    fn passes(&self, values: &[&Value]) -> bool {
         match &self.test {
             Test::Eq(wanted) => values.iter().any(|v| same(v, wanted)),
             Test::Null(null) => values.iter().all(|v| v.is_null()) == *null,
@@ -466,6 +469,7 @@ pub struct Query {
     select: Vec<(String, JsonPath)>,
     filters: Vec<Filter>,
     join: Option<Join>,
+    diff: Option<Diff>,
     sort: Vec<SortKey>,
     /// Keep only this many rows, once they are in order.
     top: Option<usize>,
@@ -482,9 +486,10 @@ pub struct Query {
 #[derive(Debug, Default)]
 pub struct Matches {
     /// Where each row is in the source. For a distinct value or a group, its first row.
-    at: Vec<String>,
+    /// `None` only for a diff record that the left side does not have.
+    at: Vec<Option<String>>,
     /// Where each row's right side is in its own source, or `None` where nothing matched.
-    /// Only for a join.
+    /// Only for a join or diff.
     right_at: Option<Vec<Option<String>>>,
     rows: Vec<Value>,
     /// How many rows hold each distinct value. Only for distinct.
@@ -497,6 +502,8 @@ pub struct Matches {
     before_top: Option<usize>,
     /// How many rows each side of a join had, and how many found a match.
     join: Option<Value>,
+    /// How many records of each kind a diff found, before any filter.
+    diff: Option<Value>,
 }
 
 impl Matches {
@@ -505,8 +512,8 @@ impl Matches {
         let joined = budget.is_joined();
         let mut right_at = Vec::new();
         for row in rows {
-            budget.charge_bytes(row.at.len())?;
-            self.at.push(row.at.to_string());
+            budget.charge_bytes(row.at.map_or(0, str::len))?;
+            self.at.push(row.at.map(str::to_string));
             match row.right {
                 Right::None => {}
                 Right::Unmatched => right_at.push(None),
@@ -531,6 +538,9 @@ impl Matches {
         }
         if let Some(join) = &self.join {
             out.insert("join".into(), join.clone());
+        }
+        if let Some(diff) = &self.diff {
+            out.insert("diff".into(), diff.clone());
         }
     }
 }
@@ -559,6 +569,12 @@ impl Query {
             .map(Filter::parse)
             .collect::<Result<Vec<_>, _>>()?;
         let join = Join::parse(&args["join"])?;
+        let diff = Diff::parse(&args["diff"])?;
+        if join.is_some() && diff.is_some() {
+            return Err(
+                "malformed diff: give join or diff, not both; save one and query it".into(),
+            );
+        }
         let sort = list(args, "sort", MAX_SORT)?
             .iter()
             .map(SortKey::parse)
@@ -604,17 +620,28 @@ impl Query {
         } else if top.is_some() && sort.is_empty() {
             return Err("malformed top: it needs sort or group to say which rows are first".into());
         }
-        if join.is_some() {
+        type Check = fn(&str, &JsonPath) -> Result<(), String>;
+        let check: Option<Check> = match (&join, &diff) {
+            (Some(_), _) => Some(join::check_side),
+            (_, Some(_)) => Some(diff::check_root),
+            _ => None,
+        };
+        if let Some(check) = check {
             for (_, path) in &select {
-                join::check_side("select", path)?;
+                check("select", path)?;
             }
             match &group {
-                Some(by) => join::check_side("group", by)?,
+                Some(by) => check("group", by)?,
                 None => {
                     for key in &sort {
-                        join::check_side("sort", &key.path)?;
+                        check("sort", &key.path)?;
                     }
                 }
+            }
+        }
+        if diff.is_some() {
+            for filter in &filters {
+                diff::check_root("where", &filter.path)?;
             }
         }
         let limit = match &args["limit"] {
@@ -635,6 +662,7 @@ impl Query {
             select,
             filters,
             join,
+            diff,
             sort,
             top,
             distinct,
@@ -680,9 +708,14 @@ impl Query {
         render(&self.path.0)
     }
 
-    /// The handle of the right side, which `run` then needs.
-    pub fn join_handle(&self) -> Option<&str> {
-        self.join.as_ref().map(|join| join.handle.as_str())
+    /// The handle of the right side of a join or diff, which `run` then needs.
+    pub fn right_handle(&self) -> Option<&str> {
+        self.other().map(|other| other.handle.as_str())
+    }
+
+    fn other(&self) -> Option<&Other> {
+        let joined = self.join.as_ref().map(|join| &join.other);
+        joined.or(self.diff.as_ref().map(|diff| &diff.other))
     }
 
     fn described_filters(&self) -> Vec<Value> {
@@ -698,6 +731,9 @@ impl Query {
         let mut out = Map::new();
         if let Some(join) = &self.join {
             out.insert("join".into(), join.describe());
+        }
+        if let Some(diff) = &self.diff {
+            out.insert("diff".into(), diff.describe());
         }
         if !self.sort.is_empty() {
             let keys: Vec<Value> = self.sort.iter().map(SortKey::describe).collect();
@@ -716,28 +752,45 @@ impl Query {
     }
 
     /// Filters, then joins, then sorts, then drops repeats or counts groups, then keeps the
-    /// top rows. `right` is the source behind `join_handle`. Only a join can fail: when it
-    /// is too large, or a right key repeats.
+    /// top rows. A diff is made before the filters, which then read its records. `right` is
+    /// the source behind `right_handle`. Only a join or diff can fail: when it is too large,
+    /// or a key repeats.
     pub fn run(&self, source: &Value, right: Option<&Value>) -> Result<Matches, String> {
         let mut left = self.path.rows(source);
         let scanned = left.len();
-        left.retain(|(_, row)| self.filters.iter().all(|f| f.passes(row)));
-        let mut budget = Budget::new(self.join.is_some());
-        let right_rows;
-        let (mut rows, sizes) = match &self.join {
-            None => {
-                let alone = left.iter().map(|(at, value)| Row {
-                    at,
-                    value,
-                    right: Right::None,
-                });
-                (alone.collect::<Vec<_>>(), None)
+        if self.diff.is_none() {
+            left.retain(|(_, row)| self.filters.iter().all(|f| f.passes(&f.path.values(row))));
+        }
+        let mut budget = Budget::new(self.other().map(|other| other.op));
+        let right_rows = match self.other() {
+            Some(other) => other.rows(right.ok_or("missing the right side")?)?,
+            None => Vec::new(),
+        };
+        let deltas;
+        let (mut joined, mut differing) = (None, None);
+        let mut rows: Vec<Row> = if let Some(join) = &self.join {
+            let (rows, sizes) = join.pairs(&left, &right_rows)?;
+            joined = Some(sizes);
+            rows
+        } else if let Some(diff) = &self.diff {
+            let (found, sizes) = diff.records(&left, &right_rows, &mut budget)?;
+            differing = Some(sizes);
+            deltas = found;
+            let mut rows = Vec::with_capacity(deltas.len());
+            for row in deltas.iter().map(|delta| delta.row()) {
+                if self.keeps(&row, &mut budget)? {
+                    rows.push(row);
+                }
             }
-            Some(join) => {
-                right_rows = join.right_rows(right.ok_or("missing the right side of the join")?)?;
-                let (rows, sizes) = join.pairs(&left, &right_rows)?;
-                (rows, Some(sizes))
-            }
+            rows
+        } else {
+            let alone = left.iter().map(|(at, value)| Row {
+                at: Some(at),
+                value,
+                right: Right::None,
+                diff: None,
+            });
+            alone.collect()
         };
         let mut found = match &self.group {
             Some(by) => self.grouped(&rows, by, &mut budget)?,
@@ -759,8 +812,19 @@ impl Query {
             }
         };
         found.scanned = scanned;
-        found.join = sizes;
+        found.join = joined;
+        found.diff = differing;
         Ok(found)
+    }
+
+    /// Whether a diff record passes every filter.
+    fn keeps(&self, row: &Row, budget: &mut Budget) -> Result<bool, String> {
+        for filter in &self.filters {
+            if !filter.passes(&row.values(&filter.path, budget)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn project(&self, rows: &[Row], budget: &mut Budget) -> Result<Vec<Value>, String> {
@@ -870,7 +934,7 @@ impl Query {
     }
 
     /// The whole answer as a result of its own, with the query and source it came from.
-    /// A join too large to be queried again is refused.
+    /// A join or diff too large to be queried again is refused.
     pub fn derived(&self, handle: &str, found: &Matches) -> Result<Value, String> {
         let mut from = self.described_shaping();
         from.insert("handle".into(), json!(handle));
@@ -889,8 +953,8 @@ impl Query {
             out.insert("counts".into(), json!(counts));
         }
         let out = Value::Object(out);
-        if self.join.is_some() {
-            join::check_saved(&out)?;
+        if let Some(other) = self.other() {
+            join::check_saved(other.op, &out)?;
         }
         Ok(out)
     }
@@ -924,7 +988,7 @@ impl Query {
                 continue;
             }
             if rows.is_empty() {
-                let place = json!(clip(path, 200));
+                let place = json!(path.as_ref().map(|p| clip(p, 200)));
                 let right_place = right.map(|r| json!(r.as_ref().map(|r| clip(r, 200))));
                 let left = room.saturating_sub(place.to_string().len() + 2 + width(&right_place));
                 rows.push(spill::shrink(row, left));

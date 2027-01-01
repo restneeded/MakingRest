@@ -194,7 +194,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_evidence_query",
-            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line: filter, join to another stored result by a stable key, sort, top, distinct, or count by group. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
+            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line: filter, join or diff with another stored result by a stable key, sort, top, distinct, or count by group. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
@@ -224,6 +224,21 @@ pub fn specs() -> Vec<ReSpec> {
                             "right_key": {"type": "string"},
                             "kind": {"type": "string", "enum": ["inner", "left"], "description": "Default inner. left keeps unmatched rows, with right null."},
                             "many": {"type": "boolean", "description": "Allow repeated right keys and return every match. Default false: a repeat is an error."}
+                        },
+                        "required": ["handle", "path"]
+                    },
+                    "diff": {
+                        "type": "object",
+                        "description": "Compare these rows (before) with rows of another stored result (after) by a key unique on both sides; keys match as in join. Each record has diff (added, removed, changed, unchanged), key, and changes ({path, before, after}) or the whole after or before row. Counts of all four come in diff. where, select, sort, and group then read records: paths start with diff, key, changes, before., or after. Rows without a usable key count as removed or added. Not with join.",
+                        "properties": {
+                            "handle": {"type": "string", "description": "The after result; may be the same handle with another path."},
+                            "path": {"type": "string", "description": "The after rows."},
+                            "on": {"type": "string", "description": "Key path inside both rows, or give left_key (before) and right_key (after)."},
+                            "left_key": {"type": "string"},
+                            "right_key": {"type": "string"},
+                            "compare": {"type": "array", "items": {"type": "string"}, "description": "Compare only these paths. Default the whole row."},
+                            "ignore": {"type": "array", "items": {"type": "string"}, "description": "Or compare all but these; * is allowed."},
+                            "kinds": {"type": "array", "items": {"type": "string", "enum": ["added", "removed", "changed", "unchanged"]}, "description": "Records to return. Default all."}
                         },
                         "required": ["handle", "path"]
                     },
@@ -653,18 +668,18 @@ impl ReToolkit {
         let handle = str_arg(args, "handle")?.trim();
         let query = Query::parse(handle, args)?;
         let (data, source, target) = self.stored_json(inner, handle)?;
-        // A result joined to itself is read once.
-        let other = match query.join_handle() {
+        // A result joined to or compared with itself is read once.
+        let other = match query.right_handle() {
             Some(right) if right != handle => Some(self.stored_json(inner, right)?),
             _ => None,
         };
         let mut head = Map::new();
-        if query.join_handle().is_some() {
+        if query.right_handle().is_some() {
             let right = other.as_ref().map_or(&source, |(_, source, _)| source);
             head.insert("right_source".into(), right.clone());
         }
         head.insert("source".into(), source);
-        // A saved join belongs to the target of its left side.
+        // A saved join or diff belongs to the target of its left side.
         if target.is_some() {
             inner.current = target;
         }
@@ -713,6 +728,7 @@ impl ReToolkit {
         for (name, from) in [
             ("derived_from", &from["handle"]),
             ("derived_from_right", &from["join"]["handle"]),
+            ("derived_from_right", &from["diff"]["handle"]),
         ] {
             if let Some(from) = from.as_str().filter(|from| spill::valid_handle(from)) {
                 source[name] = json!(from);
@@ -2474,6 +2490,114 @@ mod tests {
                 "re_evidence_query",
                 json!({"handle": left, "path": "$[*]",
                     "join": {"handle": right, "path": "$[*]", "on": "id"}}),
+            );
+            assert!(!ok);
+            assert!(out.as_str().unwrap().contains(wanted), "{out}");
+        }
+    }
+
+    #[test]
+    fn stored_results_are_compared_saved_and_reused() {
+        let f = fixture(64 * 1024);
+        let keep = |tool: &str, value: Value| f.kit.spill.keep(tool, &value).unwrap().0;
+        let actors = |range: std::ops::Range<u64>, hurt: u64| {
+            json!({"actors": range.map(|n| json!({
+                "id": n, "hp": if n % 10 == 0 { 100 - hurt } else { 100 }, "pos": {"x": n, "tick": hurt},
+            })).collect::<Vec<_>>()})
+        };
+        let before = keep("re_inspect", actors(0..400, 0));
+        let after = keep("re_search", actors(50..450, 7));
+        let mut args = json!({
+            "handle": before, "path": "actors[*]", "limit": 200, "save": true,
+            "diff": {"handle": after, "path": "actors[*]", "on": "id", "ignore": ["pos.tick"],
+                "kinds": ["added", "removed", "changed"]},
+        });
+        let (ok, page) = call(&f, "re_evidence_query", args.clone());
+        assert!(ok, "{page}");
+        assert!(page.to_string().len() <= 4096);
+        assert_eq!(
+            page["diff"],
+            json!({"added": 50, "removed": 50, "changed": 35, "unchanged": 315,
+                "right_scanned": 400, "left_without_key": 0, "right_without_key": 0})
+        );
+        assert_eq!(page["total"], 135);
+        assert_eq!(page["source"]["handle"], json!(before));
+        assert_eq!(page["right_source"]["handle"], json!(after));
+        assert_eq!(page["right_source"]["tool"], "re_search");
+        args["cursor"] = page["next_cursor"].clone();
+        let (ok, next) = call(&f, "re_evidence_query", args.clone());
+        assert!(ok, "{next}");
+        assert_eq!(next["saved"], page["saved"]);
+        args["diff"]["ignore"] = json!([]);
+        let (ok, out) = call(&f, "re_evidence_query", args);
+        assert!(
+            !ok && out.as_str().unwrap().contains("another query"),
+            "{out}"
+        );
+
+        // The saved diff holds every record, and is queried like any other result.
+        let saved = page["saved"]["handle"].as_str().unwrap();
+        let text = std::fs::read_to_string(f.kit.spill.find(saved).unwrap()).unwrap();
+        let kept: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            kept["derived_from"]["diff"],
+            json!({"handle": after, "path": "actors[*]", "left_key": "id", "right_key": "id",
+                "compare": [], "ignore": ["pos.tick"], "kinds": ["added", "removed", "changed"]})
+        );
+        assert_eq!(kept["diff"], page["diff"]);
+        for list in ["rows", "at", "right_at"] {
+            assert_eq!(kept[list].as_array().unwrap().len(), 135, "{list}");
+        }
+        let (ok, hurt) = call(
+            &f,
+            "re_evidence_query",
+            json!({"handle": saved, "path": "rows[*]", "limit": 1,
+                "where": [{"path": "diff", "eq": "changed"}]}),
+        );
+        assert!(ok, "{hurt}");
+        assert_eq!(hurt["total"], 35);
+        assert_eq!(
+            hurt["rows"][0],
+            json!({"diff": "changed", "key": 50,
+                "changes": [{"path": "hp", "before": 100, "after": 93}]})
+        );
+        assert_eq!(hurt["source"]["derived_from"], json!(before));
+        assert_eq!(hurt["source"]["derived_from_right"], json!(after));
+        // Two parts of one result can be compared, and a saved diff is a side like any other.
+        let (ok, again) = call(
+            &f,
+            "re_evidence_query",
+            json!({"handle": saved, "path": "rows[*]", "diff": {"handle": saved,
+                "path": "rows[*]", "on": "key"}}),
+        );
+        assert!(ok, "{again}");
+        assert_eq!(again["diff"]["unchanged"], 135);
+        assert_eq!(again["right_source"], again["source"]);
+    }
+
+    #[test]
+    fn a_bad_side_of_a_diff_is_refused_and_nothing_is_saved() {
+        let f = fixture(4096);
+        let keep = |value: Value| f.kit.spill.keep("t", &value).unwrap().0;
+        let one = keep(json!([{"id": 1}]));
+        let twice = keep(json!([{"id": 1}, {"id": 1}]));
+        let text = f.kit.spill.cap_text("t", &"plain words\n".repeat(1000));
+        let text = text.handle.as_deref().unwrap();
+        let none = "rs_000000000000";
+        for (left, right, wanted) in [
+            (one.as_str(), none, "no stored result `rs_000000000000`"),
+            (none, one.as_str(), "no stored result `rs_000000000000`"),
+            (&one, "../memory.db", "no stored result"),
+            (&one, text, "is not JSON"),
+            (text, &one, "is not JSON"),
+            (&one, &twice, "diff found a duplicate right key"),
+            (&twice, &one, "diff found a duplicate left key"),
+        ] {
+            let (ok, out) = call(
+                &f,
+                "re_evidence_query",
+                json!({"handle": left, "path": "$[*]", "save": true,
+                    "diff": {"handle": right, "path": "$[*]", "on": "id"}}),
             );
             assert!(!ok);
             assert!(out.as_str().unwrap().contains(wanted), "{out}");

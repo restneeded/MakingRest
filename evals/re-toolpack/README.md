@@ -16,8 +16,8 @@ It checks five things against the limits in `expect.json` and prints the numbers
 * Crash extraction: exception, faulting and blamed module, RVA, nearest export, and
   signature from the two dumps in `dumps/`, mapped onto `bin/game.dll`.
 * Stored queries: page bytes and time for a plain, top, distinct, and group query over
-  one large synthetic result, and for a join of it to another as large. The times include
-  reading and parsing them.
+  one large synthetic result, for a join of it to another as large, and for diffs of it
+  with a later version of itself. The times include reading and parsing them.
 * Evidence persistence: three runs sharing one memory database. The second sees the first
   run's diagnosis and layouts; the third sees the crash counted three times.
 

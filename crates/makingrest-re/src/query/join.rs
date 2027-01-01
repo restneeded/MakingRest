@@ -16,15 +16,16 @@
 //! Null, absent, and fractional keys, arrays, and objects equal nothing, each other
 //! included.
 
+use super::diff::{self, Delta};
 use super::{JsonPath, MAX_SOURCE_BYTES, Step, address, render, values_at};
 use crate::clip;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io;
 
-/// Most left rows, right rows, and joined rows, each.
+/// Most left rows, right rows, and joined rows or diff records, each.
 pub(super) const MAX_JOIN_ROWS: usize = 200_000;
-/// Most bytes of values and paths a join copies or compares. One large right row can be
+/// Most bytes of values and paths a join or diff copies or compares. One large right row can be
 /// matched by many left ones, so the sizes of the sources alone bound nothing.
 const MAX_JOIN_BYTES: usize = 32 * 1024 * 1024;
 /// What visiting one item of a wildcard counts for.
@@ -32,12 +33,89 @@ const VISIT_BYTES: usize = 8;
 
 static NULL: Value = Value::Null;
 
+/// The other stored result of a join or diff, and the key that ties the rows of the two.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Join {
+pub(super) struct Other {
+    /// `join` or `diff`, to name in errors.
+    pub(super) op: &'static str,
     pub(super) handle: String,
     path: JsonPath,
-    left_key: JsonPath,
-    right_key: JsonPath,
+    pub(super) left_key: JsonPath,
+    pub(super) right_key: JsonPath,
+}
+
+impl Other {
+    pub(super) fn parse(
+        op: &'static str,
+        value: &Value,
+        bad: &dyn Fn(&str) -> String,
+    ) -> Result<Self, String> {
+        let text = |key: &str| text(value, key, bad);
+        let key_path = |text: &str| {
+            let path = JsonPath::parse(text)?;
+            if path.has_wildcard() {
+                return Err(bad("a key path must name one value, without *"));
+            }
+            Ok(path)
+        };
+        let handle = text("handle")?.ok_or_else(|| bad("`handle` is missing"))?;
+        let path = text("path")?.ok_or_else(|| bad("`path`, the right rows, is missing"))?;
+        let (left_key, right_key) = match (text("on")?, text("left_key")?, text("right_key")?) {
+            (Some(on), None, None) => (key_path(on)?, key_path(on)?),
+            (None, Some(left), Some(right)) => (key_path(left)?, key_path(right)?),
+            _ => return Err(bad("give either `on`, or both `left_key` and `right_key`")),
+        };
+        Ok(Self {
+            op,
+            handle: handle.trim().to_string(),
+            path: JsonPath::parse(path)?,
+            left_key,
+            right_key,
+        })
+    }
+
+    pub(super) fn describe(&self) -> Value {
+        json!({
+            "handle": self.handle,
+            "path": render(&self.path.0),
+            "left_key": render(&self.left_key.0),
+            "right_key": render(&self.right_key.0),
+        })
+    }
+
+    pub(super) fn rows<'a>(&self, right: &'a Value) -> Result<Vec<(String, &'a Value)>, String> {
+        let rows = self.path.rows(right);
+        check_rows(self.op, "right", rows.len())?;
+        Ok(rows)
+    }
+
+    /// The error for a key that two rows of one side share.
+    pub(super) fn duplicate(&self, side: &str, key: &Key, first: &str, again: &str) -> String {
+        format!(
+            "{} found a duplicate {side} key: {} is at both {} and {}",
+            self.op,
+            clip(&key.text(), 80),
+            clip(first, 120),
+            clip(again, 120)
+        )
+    }
+}
+
+fn text<'a>(
+    value: &'a Value,
+    key: &str,
+    bad: &dyn Fn(&str) -> String,
+) -> Result<Option<&'a str>, String> {
+    match &value[key] {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text.as_str())),
+        _ => Err(bad(&format!("`{key}` is not a string"))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Join {
+    pub(super) other: Other,
     /// A left join: left rows without a match stay, with a null right side.
     keep_unmatched: bool,
     /// Right keys may repeat, and a left row joins every match.
@@ -65,26 +143,8 @@ impl Join {
         }) {
             return Err(bad(&format!("unknown key `{}`", clip(key, 40))));
         }
-        let text = |key: &str| match &value[key] {
-            Value::Null => Ok(None),
-            Value::String(text) => Ok(Some(text.as_str())),
-            _ => Err(bad(&format!("`{key}` is not a string"))),
-        };
-        let key_path = |text: &str| {
-            let path = JsonPath::parse(text)?;
-            if path.has_wildcard() {
-                return Err(bad("a key path must name one value, without *"));
-            }
-            Ok(path)
-        };
-        let handle = text("handle")?.ok_or_else(|| bad("`handle` is missing"))?;
-        let path = text("path")?.ok_or_else(|| bad("`path`, the right rows, is missing"))?;
-        let (left_key, right_key) = match (text("on")?, text("left_key")?, text("right_key")?) {
-            (Some(on), None, None) => (key_path(on)?, key_path(on)?),
-            (None, Some(left), Some(right)) => (key_path(left)?, key_path(right)?),
-            _ => return Err(bad("give either `on`, or both `left_key` and `right_key`")),
-        };
-        let keep_unmatched = match text("kind")? {
+        let other = Other::parse("join", value, &bad)?;
+        let keep_unmatched = match text(value, "kind", &bad)? {
             None | Some("inner") => false,
             Some("left") => true,
             Some(_) => return Err(bad("`kind` is inner or left")),
@@ -95,10 +155,7 @@ impl Join {
             _ => return Err(bad("`many` is not a boolean")),
         };
         Ok(Some(Self {
-            handle: handle.trim().to_string(),
-            path: JsonPath::parse(path)?,
-            left_key,
-            right_key,
+            other,
             keep_unmatched,
             many,
         }))
@@ -109,23 +166,10 @@ impl Join {
     }
 
     pub(super) fn describe(&self) -> Value {
-        json!({
-            "handle": self.handle,
-            "path": render(&self.path.0),
-            "left_key": render(&self.left_key.0),
-            "right_key": render(&self.right_key.0),
-            "kind": self.kind(),
-            "many": self.many,
-        })
-    }
-
-    pub(super) fn right_rows<'a>(
-        &self,
-        right: &'a Value,
-    ) -> Result<Vec<(String, &'a Value)>, String> {
-        let rows = self.path.rows(right);
-        check_rows("right", rows.len())?;
-        Ok(rows)
+        let mut out = self.other.describe();
+        out["kind"] = json!(self.kind());
+        out["many"] = json!(self.many);
+        out
     }
 
     /// The pairs, by left row and then by right row, both in source order.
@@ -134,43 +178,43 @@ impl Join {
         left: &'a [(String, &'a Value)],
         right: &'a [(String, &'a Value)],
     ) -> Result<(Vec<Row<'a>>, Value), String> {
-        check_rows("left", left.len())?;
+        check_rows("join", "left", left.len())?;
         let mut index: HashMap<Key, Vec<usize>> = HashMap::new();
         let mut right_without_key = 0;
         for (i, (at, row)) in right.iter().enumerate() {
-            let Some(key) = Key::of(&self.right_key, row) else {
+            let Some(key) = Key::of(&self.other.right_key, row) else {
                 right_without_key += 1;
                 continue;
             };
             let places = index.entry(key).or_default();
             if let Some(first) = places.first().filter(|_| !self.many) {
-                return Err(format!(
-                    "join found a duplicate right key: {} is at both {} and {}",
-                    clip(&key.text(), 80),
-                    clip(&right[*first].0, 120),
-                    clip(at, 120)
-                ));
+                return Err(self.other.duplicate("right", &key, &right[*first].0, at));
             }
             places.push(i);
         }
         let mut rows = Vec::new();
         let (mut matched, mut left_without_key) = (0, 0);
         for (at, value) in left {
-            let key = Key::of(&self.left_key, value);
+            let key = Key::of(&self.other.left_key, value);
             left_without_key += usize::from(key.is_none());
-            let pair = |right| Row { at, value, right };
+            let pair = |right| Row {
+                at: Some(at),
+                value,
+                right,
+                diff: None,
+            };
             match key.and_then(|key| index.get(&key)) {
                 Some(places) => {
                     matched += 1;
                     // Checked first, so one popular key cannot overrun the cap.
-                    check_rows("joined", rows.len() + places.len())?;
+                    check_rows("join", "joined", rows.len() + places.len())?;
                     rows.extend(places.iter().map(|i| {
                         let (at, value) = &right[*i];
                         pair(Right::Match(at, value))
                     }));
                 }
                 None if self.keep_unmatched => {
-                    check_rows("joined", rows.len() + 1)?;
+                    check_rows("join", "joined", rows.len() + 1)?;
                     rows.push(pair(Right::Unmatched));
                 }
                 None => {}
@@ -189,10 +233,10 @@ impl Join {
     }
 }
 
-fn check_rows(side: &str, count: usize) -> Result<(), String> {
+pub(super) fn check_rows(op: &str, side: &str, count: usize) -> Result<(), String> {
     if count > MAX_JOIN_ROWS {
         return Err(format!(
-            "join is too large: over {MAX_JOIN_ROWS} {side} rows"
+            "{op} is too large: over {MAX_JOIN_ROWS} {side} rows"
         ));
     }
     Ok(())
@@ -210,14 +254,14 @@ pub(super) fn check_side(what: &str, path: &JsonPath) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Key<'a> {
+pub(super) enum Key<'a> {
     Whole(i128),
     Text(&'a str),
     Flag(bool),
 }
 
 impl<'a> Key<'a> {
-    fn of(path: &JsonPath, row: &'a Value) -> Option<Self> {
+    pub(super) fn of(path: &JsonPath, row: &'a Value) -> Option<Self> {
         match path.values(row).first()? {
             Value::Number(n) => n
                 .as_i64()
@@ -247,52 +291,79 @@ impl<'a> Key<'a> {
     }
 }
 
-/// A row on its way through a query: one source row, or a pair of them after a join.
+/// A row on its way through a query: one source row, or a pair of them after a join or
+/// diff.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Row<'a> {
-    pub(super) at: &'a str,
+    /// Where the left row is, or `None` for a diff record without one.
+    pub(super) at: Option<&'a str>,
+    /// The left row, or null without one.
     pub(super) value: &'a Value,
     pub(super) right: Right<'a>,
+    /// What a diff found out about the pair.
+    pub(super) diff: Option<&'a Delta<'a>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Right<'a> {
-    /// The query has no join.
+    /// The query has no join or diff.
     None,
     Unmatched,
     Match(&'a str, &'a Value),
 }
 
 impl<'a> Row<'a> {
+    /// What the first step of a path names, once rows are pairs.
+    fn side(&self, root: &str) -> Option<&'a Value> {
+        let right = match self.right {
+            Right::Match(_, value) => value,
+            Right::None | Right::Unmatched => &NULL,
+        };
+        match (self.diff, root) {
+            (None, "left") | (Some(_), "before") => Some(self.value),
+            (None, "right") | (Some(_), "after") => Some(right),
+            (Some(delta), name) => delta.field(name),
+            (None, _) => None,
+        }
+    }
+
     pub(super) fn values(
         &self,
         path: &JsonPath,
         budget: &mut Budget,
     ) -> Result<Vec<&'a Value>, String> {
-        let right = match self.right {
-            Right::None => return Ok(path.values(self.value)),
-            Right::Unmatched => &NULL,
-            Right::Match(_, value) => value,
+        if matches!(self.right, Right::None) {
+            return Ok(path.values(self.value));
+        }
+        // `check_side` and `check_root` refuse a path that starts with anything else.
+        let Some((Step::Key(root), rest)) = path.0.split_first() else {
+            return Ok(Vec::new());
         };
-        let (side, rest) = match path.0.split_first() {
-            Some((Step::Key(side), rest)) if side == "left" => (self.value, rest),
-            Some((Step::Key(side), rest)) if side == "right" => (right, rest),
-            // `check_side` refuses these.
-            _ => return Ok(Vec::new()),
+        let Some(side) = self.side(root) else {
+            return Ok(Vec::new());
         };
         budget.charge_walk(side, rest)?;
         Ok(values_at(side, rest))
     }
 
     /// The fields asked for, under the paths they were asked by. An absent field is left
-    /// out, so it cannot be taken for a null the source really holds. Where right fields
-    /// are asked of an unmatched row, `right` is null.
+    /// out, so it cannot be taken for a null the source really holds. Where fields are
+    /// asked of a side the pair does not have, that side is null.
     pub(super) fn project(
         &self,
         select: &[(String, JsonPath)],
         budget: &mut Budget,
     ) -> Result<Value, String> {
         let mut out = Map::new();
+        if let Some(delta) = self.diff.filter(|_| select.is_empty()) {
+            for name in delta.default_fields() {
+                if let Some(value) = self.side(name) {
+                    budget.charge(value)?;
+                    out.insert((*name).into(), value.clone());
+                }
+            }
+            return Ok(Value::Object(out));
+        }
         if select.is_empty() {
             budget.charge(self.value)?;
             let right = match self.right {
@@ -316,32 +387,51 @@ impl<'a> Row<'a> {
             } else if let Some(value) = values.first() {
                 out.insert(name.clone(), (*value).clone());
             }
-            let of_right = || path.0.first() == Some(&Step::Key("right".into()));
-            if matches!(self.right, Right::Unmatched) && of_right() {
-                out.insert("right".into(), Value::Null);
+            let Some(Step::Key(root)) = path.0.first() else {
+                continue;
+            };
+            let gone = match (self.diff, root.as_str()) {
+                (None, "right") | (Some(_), "after") => matches!(self.right, Right::Unmatched),
+                (Some(_), "before") => self.at.is_none(),
+                _ => false,
+            };
+            if gone {
+                out.insert(root.clone(), Value::Null);
+            }
+            // A cut list of changes always says that it is cut.
+            if root == "changes"
+                && let Some(omitted) = self.diff.and_then(|d| d.field(diff::OMITTED))
+            {
+                out.insert(diff::OMITTED.into(), omitted.clone());
             }
         }
         Ok(Value::Object(out))
     }
 }
 
-/// What a join may still copy or compare. Without a join there is no limit: each row is
-/// used once, so its source bounds it.
-pub(super) struct Budget(Option<usize>);
+/// What a join or diff may still copy or compare. Without one there is no limit: each row
+/// is used once, so its source bounds it.
+pub(super) struct Budget {
+    op: &'static str,
+    left: Option<usize>,
+}
 
 impl Budget {
-    pub(super) fn new(joined: bool) -> Self {
-        Self(joined.then_some(MAX_JOIN_BYTES))
+    pub(super) fn new(op: Option<&'static str>) -> Self {
+        Self {
+            op: op.unwrap_or_default(),
+            left: op.map(|_| MAX_JOIN_BYTES),
+        }
     }
 
     pub(super) fn is_joined(&self) -> bool {
-        self.0.is_some()
+        self.left.is_some()
     }
 
     /// Charges each item a wildcard visits, since most of them may hold no value to charge
     /// for, and a large row may be walked once for every match.
     fn charge_walk(&mut self, value: &Value, steps: &[Step]) -> Result<(), String> {
-        if self.0.is_none() || !steps.contains(&Step::All) {
+        if self.left.is_none() || !steps.contains(&Step::All) {
             return Ok(());
         }
         let rest = &steps[1..];
@@ -362,9 +452,12 @@ impl Budget {
     }
 
     pub(super) fn charge_bytes(&mut self, bytes: usize) -> Result<(), String> {
-        if let Some(left) = &mut self.0 {
+        let op = self.op;
+        if let Some(left) = &mut self.left {
             *left = left.checked_sub(bytes).ok_or_else(|| {
-                format!("join is too large: over {MAX_JOIN_BYTES} bytes of joined values")
+                format!(
+                    "{op} is too large: over {MAX_JOIN_BYTES} bytes of copied and compared values"
+                )
             })?;
         }
         Ok(())
@@ -372,7 +465,7 @@ impl Budget {
 
     /// Stops measuring as soon as the value is known not to fit.
     pub(super) fn charge(&mut self, value: &Value) -> Result<(), String> {
-        let Some(left) = self.0 else {
+        let Some(left) = self.left else {
             return Ok(());
         };
         let mut meter = Meter {
@@ -404,14 +497,14 @@ impl io::Write for Meter {
     }
 }
 
-/// Refuses to save a join that would be too large to query again.
-pub(super) fn check_saved(derived: &Value) -> Result<(), String> {
+/// Refuses to save a join or diff that would be too large to query again.
+pub(super) fn check_saved(op: &str, derived: &Value) -> Result<(), String> {
     let mut meter = Meter {
         used: 0,
         most: MAX_SOURCE_BYTES as usize,
     };
     serde_json::to_writer_pretty(&mut meter, derived)
-        .map_err(|_| format!("join is too large to save: over {MAX_SOURCE_BYTES} bytes"))
+        .map_err(|_| format!("{op} is too large to save: over {MAX_SOURCE_BYTES} bytes"))
 }
 
 #[cfg(test)]
