@@ -10,7 +10,7 @@ use crate::unity::USER_SPACE;
 use serde_json::{Value, json};
 
 /// The most items of one array.
-const MAX_ITEMS: usize = 64;
+pub(super) const MAX_ITEMS: usize = 64;
 /// Where an `Il2CppArray` has its length, which has the size of a pointer, and its elements.
 const LENGTH_OFFSET: u64 = 0x18;
 const ELEMENTS_OFFSET: u64 = 0x20;
@@ -26,6 +26,8 @@ pub(super) struct Budget {
     bytes: usize,
     /// The members of the items that are structs, also of those that are not reported.
     pub(super) members: usize,
+    /// The entries of dictionaries that are looked at to find those in use.
+    pub(super) slots: usize,
 }
 
 impl Default for Budget {
@@ -34,6 +36,7 @@ impl Default for Budget {
             items: 1024,
             bytes: 128 * 1024,
             members: 4096,
+            slots: 16 * 1024,
         }
     }
 }
@@ -54,7 +57,7 @@ impl Budget {
 /// The type of the elements of an array.
 pub(super) struct Element {
     pub(super) ty: TypeInfo,
-    report: Value,
+    pub(super) report: Value,
 }
 
 impl Element {
@@ -115,6 +118,43 @@ impl Array {
             length: read_length(root, address)?,
         })
     }
+
+    /// How the elements are stored, whose type is `element` by the field that has the array.
+    pub(super) fn stored(
+        &self,
+        reader: &mut Reader,
+        element: &Element,
+    ) -> Result<Result<Stored, &'static str>, Value> {
+        let stored = element.stored(reader)?;
+        if stored.is_err() && plausible_pointer(self.own_type.data) {
+            // The type in the metadata of a field rarely is the one that the class of the elements
+            // embeds, but the class of the array refers to that one. It has to be the same type.
+            if let Ok(own) = reader.element(self.own_type.data)
+                && (own.ty.code(), own.ty.data) == (element.ty.code(), element.ty.data)
+            {
+                return own.stored(reader);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Where the elements begin, if all of them, `stride` bytes apart, are in the user space.
+    pub(super) fn elements(&self, stride: usize) -> Result<u64, Value> {
+        let elements = self.address + ELEMENTS_OFFSET;
+        let end = self
+            .length
+            .checked_mul(stride as u64)
+            .and_then(|size| elements.checked_add(size));
+        if end.is_none_or(|end| end > USER_SPACE.end) {
+            let message = format!(
+                "{} elements of {stride} bytes do not end at a user-space address",
+                self.length
+            );
+            let at = self.address + LENGTH_OFFSET;
+            return Err(invalid("managed_array_length", at, CODE, &message));
+        }
+        Ok(elements)
+    }
 }
 
 fn read_elements(reader: &mut Reader, array: u64, ty: &TypeInfo) -> Result<FieldValue, Value> {
@@ -143,7 +183,6 @@ pub(super) fn read_items(
     key: &'static str,
 ) -> Result<FieldValue, Value> {
     let deferred = |state, out| Ok(FieldValue::Deferred(state, key, out));
-    let own_type = &array.own_type;
     let element = match reader.element(element_type) {
         Ok(element) => element,
         Err(error) => {
@@ -155,61 +194,79 @@ pub(super) fn read_items(
     if element.ty.flags().0 != Some(false) {
         return deferred("element_type_unsupported", out);
     }
-    let mut stored = element.stored(reader)?;
-    if stored.is_err() && plausible_pointer(own_type.data) {
-        // The type in the metadata of a field rarely is the one that the class of the elements
-        // embeds, but the class of the array refers to that one. It has to be the same type.
-        if let Ok(own) = reader.element(own_type.data)
-            && (own.ty.code(), own.ty.data) == (element.ty.code(), element.ty.data)
-        {
-            stored = own.stored(reader)?;
-        }
-    }
-    let stored = match stored {
+    let stored = match array.stored(reader, &element)? {
         Ok(stored) => stored,
         Err("array" | "unsupported_type") => return deferred("element_type_unsupported", out),
         Err(_) => return deferred("element_type_unresolved", out),
     };
+    if let Stored::Value(class) = &stored
+        && !class.identity().is_null()
+    {
+        out["element_type"]["class"] = class.identity().clone();
+    }
     let mut is_struct = false;
-    let stride = match &stored {
-        Stored::Scalar(ty) => ty.fixed_size().expect("a scalar has a fixed size"),
-        Stored::Character => 2,
-        Stored::String | Stored::Pointer | Stored::Reference => 8,
-        Stored::Value(class) => {
-            if !class.identity().is_null() {
-                out["element_type"]["class"] = class.identity().clone();
-            }
-            match (class.enum_size()?, class.kind) {
-                (Some(size), _) => size,
-                (None, ClassKind::Struct) => match struct_size(reader, array, class) {
-                    Ok(size) => {
-                        is_struct = true;
-                        out["element_size"] = json!(size);
-                        size
-                    }
-                    Err(error) => {
-                        out["element_size_error"] = error;
-                        return deferred("struct_array", out);
-                    }
-                },
-                (None, _) => return deferred("element_type_unresolved", out),
+    let stride = match (stored.size()?, &stored) {
+        (Some(size), _) => size,
+        (None, Stored::Value(class)) if class.kind == ClassKind::Struct => {
+            match struct_size(reader, array, class) {
+                Ok(size) => {
+                    is_struct = true;
+                    out["element_size"] = json!(size);
+                    size
+                }
+                Err(error) => {
+                    out["element_size_error"] = error;
+                    return deferred("struct_array", out);
+                }
             }
         }
+        _ => return deferred("element_type_unresolved", out),
     };
-    let elements = array.address + ELEMENTS_OFFSET;
-    let end = array
-        .length
-        .checked_mul(stride as u64)
-        .and_then(|size| elements.checked_add(size));
-    if end.is_none_or(|end| end > USER_SPACE.end) {
-        let message = format!(
-            "{} elements of {stride} bytes do not end at a user-space address",
-            array.length
-        );
-        let at = array.address + LENGTH_OFFSET;
-        return Err(invalid("managed_array_length", at, CODE, &message));
-    }
+    let elements = array.elements(stride)?;
 
+    let wanted = length.min(MAX_ITEMS as u64);
+    let returned = add_items(reader, 0..wanted, is_struct, &mut out, |reader, index| {
+        let mut item = json!({"index": index});
+        let value = stored.read(reader, elements + index * stride as u64);
+        let bad = is_bad(&value);
+        match value {
+            Ok(FieldValue::Read(value)) => item["value"] = value,
+            Ok(FieldValue::Skipped(state)) => item["value_state"] = json!(state),
+            Ok(FieldValue::Deferred(state, key, known)) => {
+                item["value_state"] = json!(state);
+                item[key] = known;
+            }
+            Err(error) => item["error"] = error,
+        }
+        (item, bad)
+    });
+    out["truncated"] = json!(returned < length);
+    if returned < wanted {
+        out["budget_exhausted"] = json!(true);
+    }
+    Ok(FieldValue::Read(out))
+}
+
+/// Whether what an item holds could not be read completely.
+pub(super) fn is_bad(value: &Result<FieldValue, Value>) -> bool {
+    match value {
+        Ok(FieldValue::Read(value)) => {
+            value.get("managed_type_error").is_some() || value.get("fields_errors").is_some()
+        }
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Adds an item to `out` for each of `slots` that the limits of the report have room for, and
+/// returns how many that are. `read` makes the item, and says whether it is a bad one.
+pub(super) fn add_items<T>(
+    reader: &mut Reader,
+    slots: impl IntoIterator<Item = T>,
+    has_struct: bool,
+    out: &mut Value,
+    mut read: impl FnMut(&mut Reader, T) -> (Value, bool),
+) -> u64 {
     // What is around an array in an item needs room too, or the item would be left out with it.
     let reserved = if reader.in_item() {
         reader.budget.bytes.div_ceil(2)
@@ -217,47 +274,23 @@ pub(super) fn read_items(
         0
     };
     reader.budget.bytes -= reserved;
-    let wanted = length.min(MAX_ITEMS as u64);
     let mut items = Vec::new();
     let mut failed = 0;
-    for index in 0..wanted {
+    for slot in slots {
         if reader.budget.items == 0 {
             break;
         }
-        let at = elements + index * stride as u64;
         // The item comes before those of the arrays in it.
         reader.budget.items -= 1;
         let before = reader.budget.bytes;
-        let value = if is_struct {
-            reader.struct_item(|reader| stored.read(reader, at))
+        let item = if has_struct {
+            reader.struct_item(|reader| read(reader, slot))
         } else {
-            Some(stored.read(reader, at))
+            Some(read(reader, slot))
         };
-        let Some(value) = value else {
+        let Some((item, bad)) = item else {
             reader.budget.items += 1;
             break;
-        };
-        let mut item = json!({"index": index});
-        let bad = match value {
-            Ok(FieldValue::Read(value)) => {
-                let bad = value.get("managed_type_error").is_some()
-                    || value.get("fields_errors").is_some();
-                item["value"] = value;
-                bad
-            }
-            Ok(FieldValue::Skipped(state)) => {
-                item["value_state"] = json!(state);
-                false
-            }
-            Ok(FieldValue::Deferred(state, key, known)) => {
-                item["value_state"] = json!(state);
-                item[key] = known;
-                false
-            }
-            Err(error) => {
-                item["error"] = error;
-                true
-            }
         };
         let counted = before - reader.budget.bytes;
         if !reader.budget.take(&item, counted) {
@@ -270,19 +303,19 @@ pub(super) fn read_items(
     reader.budget.bytes += reserved;
     let returned = items.len() as u64;
     out["returned"] = json!(returned);
-    out["truncated"] = json!(returned < length);
     out["items"] = json!(items);
-    if returned < wanted {
-        out["budget_exhausted"] = json!(true);
-    }
     if failed > 0 {
         out["item_errors"] = json!(failed);
     }
-    Ok(FieldValue::Read(out))
+    returned
 }
 
 /// The size of the structs in `array`, whose class has to be one for arrays of `class`.
-fn struct_size(reader: &mut Reader, array: &Array, class: &ValueClass) -> Result<usize, Value> {
+pub(super) fn struct_size(
+    reader: &mut Reader,
+    array: &Array,
+    class: &ValueClass,
+) -> Result<usize, Value> {
     const STAGE: &str = "managed_array_element_class";
     let own = reader.element(array.own_type.data)?;
     match own.stored(reader)? {

@@ -1,6 +1,7 @@
 //! Reads the members of structs that are inline in a managed object, within fixed limits.
 
 use super::array::{Budget, Element};
+use super::dictionary::DictionaryClass;
 use super::list::ListClass;
 use super::static_storage::static_storage;
 use super::value::FieldValue;
@@ -42,6 +43,7 @@ pub(super) struct Reader<'a> {
     identities: HashMap<u64, Result<Value, Value>>,
     elements: HashMap<u64, Result<Rc<Element>, Value>>,
     lists: HashMap<u64, Result<Rc<ListClass>, Value>>,
+    dictionaries: HashMap<u64, Result<Rc<DictionaryClass>, Value>>,
     statics: HashMap<u64, Result<Option<u64>, Value>>,
     /// What is left for the items of all arrays of the object.
     pub(super) budget: Budget,
@@ -61,6 +63,7 @@ impl<'a> Reader<'a> {
             identities: HashMap::new(),
             elements: HashMap::new(),
             lists: HashMap::new(),
+            dictionaries: HashMap::new(),
             statics: HashMap::new(),
             budget: Budget::default(),
         }
@@ -107,6 +110,17 @@ impl<'a> Reader<'a> {
         let list = ListClass::read(self, class).map(Rc::new);
         self.lists.insert(class, list.clone());
         list
+    }
+
+    /// Where the objects of `class` have the storage of the `Dictionary<TKey, TValue>` that they
+    /// are.
+    pub(super) fn dictionary_class(&mut self, class: u64) -> Result<Rc<DictionaryClass>, Value> {
+        if let Some(known) = self.dictionaries.get(&class) {
+            return known.clone();
+        }
+        let dictionary = DictionaryClass::read(self, class).map(Rc::new);
+        self.dictionaries.insert(class, dictionary.clone());
+        dictionary
     }
 
     /// Where `class` has its own static fields, or `None` if it has no storage for them.

@@ -28,6 +28,18 @@ pub const ENTRY_OBJECT: u64 = BASE + 0x2200;
 /// The IL2CPP class of the managed component of `ENTRY_OBJECT`.
 pub const ENTRY_CLASS: u64 = BASE + 0x2500;
 
+/// Where the classes around a dictionary have their `instance_size` and `element_size`.
+const DICTIONARY_SIZES: (u64, u64) = (0xf8, 0x100);
+
+/// The class of a dictionary, its generic instance, and the class of its entries.
+pub struct DictionaryClass {
+    pub class: u64,
+    pub generic: u64,
+    pub entry: u64,
+    /// The size of an entry.
+    pub stride: u32,
+}
+
 /// The bytes from `BASE` on.
 pub struct UnityMemory(pub Vec<u8>);
 
@@ -245,6 +257,92 @@ impl UnityMemory {
         self.pointer(list + 0x10, array);
         self.put(list + 0x18, &size.to_le_bytes());
         (list, array)
+    }
+
+    /// The class of a `Dictionary<TKey, TValue>` of the core library. `system` has the classes of
+    /// System.Object and System.ValueType, `types` the addresses of the types of the keys and the
+    /// values, and an entry of `stride` bytes has its value at `value_at`.
+    pub fn dictionary_class(
+        &mut self,
+        system: [u64; 2],
+        types: [u64; 2],
+        value_at: i32,
+        stride: u32,
+    ) -> DictionaryClass {
+        const INT: u32 = 0x08 << 16;
+        const ARRAY: u32 = 0x1d << 16;
+        const GENERIC: u32 = 0x15 << 16;
+        const VALUE_TYPE: u32 = 0x80 << 24;
+        let entry = self.class("", "Entry", system[1]);
+        self.image(entry, "mscorlib.dll");
+        let entry_generic = self.allocate(0x20);
+        self.pointer(entry_generic + 0x18, entry);
+        self.pointer(entry + 0x60, entry_generic);
+        self.fields(
+            entry,
+            &[
+                ("hashCode", 0x10, INT, 0),
+                ("next", 0x14, INT, 0),
+                ("key", 0x18, 0, 0),
+                ("value", 0x10 + value_at, 0, 0),
+            ],
+        );
+        for (index, ty) in [2, 3].into_iter().zip(types) {
+            self.field_type(entry, index, ty);
+        }
+        let entry_type = self.own_type(entry, GENERIC | VALUE_TYPE, entry_generic);
+
+        let class = self.class("System.Collections.Generic", "Dictionary`2", system[0]);
+        self.image(class, "mscorlib.dll");
+        let generic = self.allocate(0x20);
+        self.pointer(generic + 0x18, class);
+        self.pointer(class + 0x60, generic);
+        self.fields(
+            class,
+            &[
+                ("_buckets", 0x10, ARRAY, 0),
+                ("_entries", 0x18, ARRAY, entry_type),
+                ("_count", 0x20, INT, 0),
+                ("_freeList", 0x24, INT, 0),
+                ("_freeCount", 0x28, INT, 0),
+                ("_version", 0x2c, INT, 0),
+                ("_comparer", 0x30, 0x1c << 16, 0),
+            ],
+        );
+        for class in system {
+            self.sizes(class, DICTIONARY_SIZES, 0x10, 0, 0);
+        }
+        self.sizes(entry, DICTIONARY_SIZES, 0x10 + stride, 0, 0);
+        DictionaryClass {
+            class,
+            generic,
+            entry,
+            stride,
+        }
+    }
+
+    /// A dictionary with this count, free count and start of the free list, and its array, which
+    /// has these bytes for its entries.
+    pub fn dictionary(
+        &mut self,
+        class: &DictionaryClass,
+        counts: [i32; 3],
+        capacity: u64,
+        bytes: &[u8],
+    ) -> (u64, u64) {
+        let array_class = self.class("", "Entry[]", 0);
+        self.own_type(array_class, 0x1d << 16, class.entry + 0x20);
+        self.sizes(array_class, DICTIONARY_SIZES, 0x20, class.stride, -1);
+        let array = self.allocate(0x20 + bytes.len());
+        self.instance_at(array, array_class);
+        self.pointer(array + 0x18, capacity);
+        self.put(array + 0x20, bytes);
+        let dictionary = self.instance(class.class);
+        self.pointer(dictionary + 0x18, array);
+        for (offset, count) in [0x20, 0x28, 0x24].into_iter().zip(counts) {
+            self.put(dictionary + offset, &count.to_le_bytes());
+        }
+        (dictionary, array)
     }
 
     /// An object of this class.

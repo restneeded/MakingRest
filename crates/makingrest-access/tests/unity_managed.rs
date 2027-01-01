@@ -2535,7 +2535,7 @@ fn only_a_list_of_the_core_library_is_read() {
     for listed in [
         other_image,
         renamed(0x10, "\u{e000}`1".as_bytes()),
-        renamed(0x10, b"Dictionary`2"),
+        renamed(0x10, b"HashSet`1"),
         renamed(0x18, b"Game"),
     ] {
         let value = listed.value();
@@ -3329,4 +3329,1014 @@ fn static_members_of_a_struct_come_from_its_own_class() {
     let field = inline.field();
     let error = &field["value"]["fields"][2]["value_error"];
     assert_eq!(error["stage"], "managed_struct_cycle", "{field}");
+}
+
+/// An object whose first field is a `Dictionary<TKey, TValue>`, and `next` stays.
+struct Mapped {
+    inline: Inline,
+    class: DictionaryClass,
+    dictionary: u64,
+    array: u64,
+}
+
+/// An entry with this `hashCode` and `next`, and what is after those.
+fn entry(hash: i32, next: i32, rest: &[u8]) -> Vec<u8> {
+    [&ints([hash, next])[..], rest].concat()
+}
+
+fn words(values: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    values.into_iter().flat_map(u64::to_le_bytes).collect()
+}
+
+impl Mapped {
+    /// An entry has its key at 8. `counts` are the count, the free count and the free list.
+    fn new(
+        mut inline: Inline,
+        types: [u64; 2],
+        (value_at, stride): (i32, u32),
+        counts: [i32; 3],
+        capacity: u64,
+        bytes: &[u8],
+    ) -> Self {
+        let memory = &mut inline.memory;
+        let system = [inline.system[0], inline.system[1]];
+        let class = memory.dictionary_class(system, types, value_at, stride);
+        let (dictionary, array) = memory.dictionary(&class, counts, capacity, bytes);
+        let ty = memory.managed_type(GENERIC, class.generic);
+        memory.field_type(inline.owner, 0, ty);
+        let fields = memory.field_array(inline.owner);
+        memory.put(fields + 0x18, &0x18i32.to_le_bytes());
+        memory.pointer(inline.object + 0x18, dictionary);
+        Self {
+            inline,
+            class,
+            dictionary,
+            array,
+        }
+    }
+
+    /// A dictionary of integers, whose entries have these `hashCode` and `next`. The keys count
+    /// from 0, and each value is 100 more.
+    fn of_ints(counts: [i32; 3], capacity: u64, links: &[(i32, i32)]) -> Self {
+        let mut inline = Inline::new("Unused", 1);
+        let int = inline.memory.managed_type(INT, 3);
+        let mut bytes: Vec<u8> = (0..)
+            .zip(links)
+            .flat_map(|(key, &(hash, next))| entry(hash, next, &ints([key, key + 100])))
+            .collect();
+        // What has not been used must not show up.
+        bytes.resize(capacity as usize * 16, 0x77);
+        Self::new(inline, [int, int], (12, 16), counts, capacity, &bytes)
+    }
+
+    /// Two entries in use, and two that are free again.
+    fn holes() -> Self {
+        Self::of_ints([4, 2, 1], 7, &[(5, -1), (-1, 3), (12, 0), (-1, -1)])
+    }
+
+    fn full(count: i32) -> Self {
+        let links: Vec<_> = (0..count).map(|hash| (hash, -1)).collect();
+        Self::of_ints([count, 0, -1], count as u64, &links)
+    }
+
+    fn memory(&mut self) -> &mut UnityMemory {
+        &mut self.inline.memory
+    }
+
+    /// Changes an integer of the dictionary.
+    fn set(&mut self, offset: u64, value: i32) {
+        let at = self.dictionary + offset;
+        self.memory().put(at, &value.to_le_bytes());
+    }
+
+    fn value(&self) -> Value {
+        let field = self.inline.field();
+        assert!(field.get("value").is_some(), "{field}");
+        field["value"].clone()
+    }
+
+    fn error_with(&self, stage: &str, code: &str) -> Value {
+        let error = self.inline.assert_error(stage, code);
+        let known = &error["dictionary"];
+        assert_eq!(known["address"], hex(self.dictionary), "{error}");
+        assert!(known.get("items").is_none(), "{error}");
+        error
+    }
+
+    /// The error of the dictionary, which always has its address.
+    fn error(&self, stage: &str) -> Value {
+        self.error_with(stage, "InvalidManagedDictionary")
+    }
+
+    /// What is known about a dictionary that is not read for this reason.
+    fn state(&self, state: &str) -> Value {
+        let field = self.inline.field();
+        assert_eq!(field["value_state"], state, "{field}");
+        let known = field["dictionary"].clone();
+        assert_eq!(known["address"], hex(self.dictionary), "{field}");
+        assert!(known.get("items").is_none(), "{field}");
+        known
+    }
+}
+
+/// The indexes, keys and values of the items of a dictionary of integers.
+fn int_entries(value: &Value) -> Vec<[i64; 3]> {
+    let items = value["items"].as_array().unwrap();
+    items
+        .iter()
+        .map(|item| ["index", "key", "value"].map(|key| item[key].as_i64().unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_dictionary_has_only_its_entries_in_use() {
+    let mapped = Mapped::holes();
+    let int = |address: &Value| {
+        json!({
+            "address": address, "code": "0x8", "kind": "i4", "data": "0x3",
+            "bits": "0x00080000", "byref": false, "value_type": true,
+        })
+    };
+    let mut value = mapped.value();
+    let entry_type = value.as_object_mut().unwrap().remove("entry_type").unwrap();
+    assert_eq!(entry_type["address"], hex(mapped.class.entry + 0x20));
+    assert_eq!(
+        entry_type["class"],
+        json!({"name": "Entry", "class": hex(mapped.class.entry)})
+    );
+    assert_eq!(
+        value,
+        json!({
+            "address": hex(mapped.dictionary),
+            "managed_class": hex(mapped.class.class),
+            "managed_type": {
+                "name": "Dictionary`2", "namespace": "System.Collections.Generic",
+            },
+            "count": 4,
+            "free_count": 2,
+            "length": 2,
+            "capacity": 7,
+            "backing_array": hex(mapped.array),
+            "entry_size": 16,
+            "key_type": int(&value["key_type"]["address"]),
+            "value_type": int(&value["value_type"]["address"]),
+            "scanned": 4,
+            "returned": 2,
+            "truncated": false,
+            "items": [
+                {"index": 0, "key": 0, "value": 100},
+                {"index": 2, "key": 2, "value": 102},
+            ],
+        })
+    );
+}
+
+#[test]
+fn null_empty_cleared_and_full_dictionaries_differ() {
+    let empty = |mapped: &Mapped, capacity: u64, count: i32| {
+        let value = mapped.value();
+        assert_eq!(value["length"], 0, "{value}");
+        assert_eq!(value["count"], count);
+        assert_eq!(value["free_count"], count);
+        assert_eq!(value["capacity"], capacity);
+        assert_eq!(value["scanned"], count);
+        assert_eq!(value["returned"], 0);
+        assert_eq!(value["truncated"], false);
+        assert_eq!(value["items"], json!([]));
+    };
+    empty(&Mapped::of_ints([0, 0, -1], 3, &[]), 3, 0);
+    // All of its entries were removed one by one.
+    empty(
+        &Mapped::of_ints([3, 3, 2], 3, &[(-1, -1), (-1, 0), (-1, 1)]),
+        3,
+        3,
+    );
+    // It never had an entry.
+    for free_list in [0, -1] {
+        let mut mapped = Mapped::of_ints([0, 0, free_list], 0, &[]);
+        let entries = mapped.dictionary + 0x18;
+        mapped.memory().pointer(entries, 0);
+        empty(&mapped, 0, 0);
+        assert_eq!(mapped.value().get("backing_array"), Some(&Value::Null));
+    }
+    let full = Mapped::full(3).value();
+    assert_eq!(full["length"], 3);
+    assert_eq!(full["capacity"], 3);
+    assert_eq!(int_entries(&full), [[0, 0, 100], [1, 1, 101], [2, 2, 102]]);
+
+    let mut mapped = Mapped::full(3);
+    let (field, class) = (mapped.inline.object + 0x18, mapped.class.class);
+    mapped.memory().pointer(field, 0);
+    assert_eq!(mapped.value(), Value::Null);
+    // Also if the class of the field could not be checked.
+    mapped.memory().pointer(class, 0);
+    assert_eq!(mapped.value(), Value::Null);
+}
+
+#[test]
+fn keys_and_values_of_every_kind_decode() {
+    // Strings to an enum of two bytes, whose neighbors are not a part of it.
+    let mut inline = Inline::of_enum("Mode", 0x06 << 16);
+    let text = string(&mut inline.memory, 2, &[0x48, 0xe9]);
+    let types = [inline.memory.managed_type(STRING, 0), inline.class + 0x20];
+    let bytes = entry(1, -1, &words([text, 0xa5a5_fffe]));
+    let value = Mapped::new(inline, types, (0x10, 0x18), [1, 0, -1], 1, &bytes).value();
+    let item = &value["items"][0];
+    assert_eq!(item["key"]["text"], "H\u{e9}", "{value}");
+    assert_eq!(item["value"]["value"], -2, "{value}");
+    assert_eq!(value["value_type"]["class"]["name"], "Mode", "{value}");
+
+    // An enum to references, one of which is null.
+    let mut inline = Inline::of_enum("Mode", INT);
+    let object = inline.object;
+    let types = [inline.class + 0x20, inline.memory.managed_type(CLASS, 5)];
+    let bytes = [
+        entry(1, -1, &words([7, object])),
+        entry(2, 0, &words([8, 0])),
+    ]
+    .concat();
+    let value = Mapped::new(inline, types, (0x10, 0x18), [2, 0, -1], 2, &bytes).value();
+    let items = &value["items"];
+    assert_eq!(items[0]["key"]["value"], 7, "{value}");
+    assert_eq!(items[0]["value"]["managed_type"]["name"], "Unit");
+    assert_eq!(items[1]["key"]["enum_type"]["name"], "Mode");
+    assert_eq!(items[1].get("value"), Some(&Value::Null));
+
+    // References to doubles.
+    let mut inline = Inline::new("Unused", 1);
+    let object = inline.object;
+    let types = [CLASS, 0x0d << 16].map(|bits| inline.memory.managed_type(bits, 0));
+    let bytes = entry(1, -1, &words([object, 2.5f64.to_bits()]));
+    let value = Mapped::new(inline, types, (0x10, 0x18), [1, 0, -1], 1, &bytes).value();
+    assert_eq!(value["items"][0]["key"]["address"], hex(object));
+    assert_eq!(value["items"][0]["value"], 2.5, "{value}");
+
+    // Structs to other structs.
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0), ("y", 0x14, INT, 0)]);
+    let text = string(&mut inline.memory, 1, &[0x61]);
+    let parent = inline.system[1];
+    let fields = [("name", 0x10, STRING, 0), ("id", 0x18, INT, 0)];
+    let (_, other) = inline.value_class("Info", parent, &fields);
+    let types = [inline.class + 0x20, other];
+    let bytes = entry(1, -1, &[ints([3, 4]), words([text, 5])].concat());
+    let value = Mapped::new(inline, types, (0x10, 0x20), [1, 0, -1], 1, &bytes).value();
+    let item = &value["items"][0];
+    assert_eq!(outcomes(&item["key"]), [3, 4], "{value}");
+    assert_eq!(item["value"]["struct_type"]["name"], "Info");
+    assert_eq!(item["value"]["fields"][0]["value"]["text"], "a");
+    assert_eq!(item["value"]["fields"][1]["value"], 5);
+}
+
+#[test]
+fn a_bad_key_or_value_is_an_error_of_that_side() {
+    let mut inline = Inline::new("Unused", 1);
+    let text = string(&mut inline.memory, 1, &[0x61]);
+    let types = [0; 2].map(|data| inline.memory.managed_type(STRING, data));
+    let bytes: Vec<u8> = [[0x13, text], [text, HANDLE], [text, text], [0x13, 0x13]]
+        .into_iter()
+        .flat_map(|pair| entry(1, -1, &words(pair)))
+        .collect();
+    let value = Mapped::new(inline, types, (0x10, 0x18), [4, 0, -1], 4, &bytes).value();
+    assert_eq!(value["returned"], 4);
+    assert_eq!(value["item_errors"], 3, "{value}");
+    let items = &value["items"];
+    assert_eq!(items[0]["key_error"]["stage"], "managed_string");
+    assert_eq!(items[0]["value"]["text"], "a");
+    assert_eq!(items[1]["key"]["text"], "a");
+    assert_eq!(items[1]["value_error"]["stage"], "managed_string_length");
+    assert_eq!(items[2].as_object().unwrap().len(), 3, "{value}");
+    assert_eq!(items[3]["key_error"]["stage"], "managed_string");
+    assert_eq!(items[3]["value_error"]["stage"], "managed_string");
+}
+
+#[test]
+fn dictionaries_are_cut_at_64_entries_in_use() {
+    for count in [63, 64, 65, 100] {
+        let value = Mapped::full(count).value();
+        assert_eq!(value["length"], count);
+        assert_eq!(value["scanned"], count);
+        assert_eq!(value["returned"], count.min(64));
+        assert_eq!(value["truncated"], count > 64);
+        assert!(value.get("scan_truncated").is_none());
+        assert!(value.get("budget_exhausted").is_none());
+    }
+    // Free entries do not count.
+    let links: Vec<_> = (0..128)
+        .map(|index| match index % 2 {
+            0 => (index, -1),
+            _ if index == 1 => (-1, -1),
+            _ => (-1, index - 2),
+        })
+        .collect();
+    let value = Mapped::of_ints([128, 64, 127], 128, &links).value();
+    assert_eq!(value["truncated"], false, "{value}");
+    let entries = int_entries(&value);
+    assert_eq!(entries.len(), 64);
+    assert_eq!(entries[63], [126, 126, 226]);
+}
+
+#[test]
+fn a_limited_number_of_entries_is_looked_at() {
+    // All are free but the last ones, which are past the limit of a dictionary.
+    let free = |count: i32, used: i32| {
+        let mut links: Vec<_> = (0..count).map(|index| (-1, index - 1)).collect();
+        links.extend((0..used).map(|hash| (hash, -1)));
+        Mapped::of_ints([count + used, count, count - 1], links.len() as u64, &links)
+    };
+    let value = free(4095, 1).value();
+    assert_eq!(value["scanned"], 4096);
+    assert!(value.get("scan_truncated").is_none(), "{value}");
+    assert_eq!(int_entries(&value), [[4095, 4095, 4195]]);
+
+    let value = free(4096, 2).value();
+    assert_eq!(value["length"], 2);
+    assert_eq!(value["scanned"], 4096);
+    assert_eq!(value["scan_truncated"], true, "{value}");
+    assert_eq!(value["returned"], 0);
+    assert_eq!(value["truncated"], true);
+
+    // The same dictionary in many fields.
+    let mut mapped = free(4095, 1);
+    let (generic, dictionary) = (mapped.class.generic, mapped.dictionary);
+    let class = mapped.memory().class("", "Many", 0);
+    mapped
+        .memory()
+        .fields(class, &[("a", 0x10, GENERIC, generic); 6]);
+    let object = mapped.memory().instance(class);
+    mapped.memory().pointer(object + 0x10, dictionary);
+    let report = inspect_managed_object(&mapped.inline.memory, object);
+    for (index, field) in report["fields"].as_array().unwrap().iter().enumerate() {
+        let value = &field["value"];
+        let all = index < 4;
+        assert_eq!(value["length"], 1, "{field}");
+        assert_eq!(value["scanned"], if all { 4096 } else { 0 }, "{field}");
+        assert_eq!(value["returned"], u64::from(all), "{field}");
+        assert_eq!(value["truncated"], !all, "{field}");
+        assert_eq!(value.get("scan_truncated").is_some(), !all, "{field}");
+    }
+}
+
+#[test]
+fn large_entries_are_not_read_to_find_those_in_use() {
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    let types = [inline.memory.managed_type(INT, 3), inline.class + 0x20];
+    let mut bytes = Vec::new();
+    for (hash, next, x) in [(1, -1, 5), (-1, -1, 6), (2, 0, 7)] {
+        bytes.extend(entry(hash, next, &ints([x, x + 10])));
+        bytes.resize(bytes.len().next_multiple_of(0x2000), 0xff);
+    }
+    let mut mapped = Mapped::new(inline, types, (12, 0x2000), [3, 1, 1], 3, &bytes);
+    let value = mapped.value();
+    assert_eq!(value["entry_size"], 0x2000);
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{value}");
+    for (item, [index, key]) in items.iter().zip([[0, 5], [2, 7]]) {
+        assert_eq!(item["index"], index);
+        assert_eq!(item["key"], key);
+        assert_eq!(outcomes(&item["value"]), [key + 10]);
+    }
+    let first = mapped.array + 0x20;
+    mapped.memory().put(first + 0x2000, &[0; 4]);
+    mapped.error("managed_dictionary_entries");
+}
+
+#[test]
+fn dictionaries_share_the_limits_of_the_report() {
+    let report = |mut mapped: Mapped, fields: usize| {
+        let (generic, dictionary) = (mapped.class.generic, mapped.dictionary);
+        let class = mapped.memory().class("", "Many", 0);
+        mapped
+            .memory()
+            .fields(class, &vec![("a", 0x10, GENERIC, generic); fields]);
+        let object = mapped.memory().instance(class);
+        mapped.memory().pointer(object + 0x10, dictionary);
+        inspect_managed_object(&mapped.inline.memory, object)
+    };
+    let many = report(Mapped::full(64), 18);
+    for (index, field) in many["fields"].as_array().unwrap().iter().enumerate() {
+        let value = &field["value"];
+        let all = index < 16;
+        assert_eq!(value["returned"], if all { 64 } else { 0 }, "{field}");
+        assert_eq!(value["length"], 64);
+        assert_eq!(value["truncated"], !all);
+        assert_eq!(value.get("budget_exhausted").is_some(), !all);
+    }
+
+    // Keys and values both count.
+    let mut inline = Inline::new("Unused", 1);
+    let long = string(&mut inline.memory, 1024, &[0x61; 1024]);
+    let types = [0; 2].map(|data| inline.memory.managed_type(STRING, data));
+    let bytes = entry(1, -1, &words([long, long])).repeat(64);
+    let counts = [64, 0, -1];
+    let mapped = Mapped::new(inline, types, (0x10, 0x18), counts, 64, &bytes);
+    let value = report(mapped, 1)["fields"][0]["value"].clone();
+    assert!(value["returned"].as_u64().unwrap() < 64, "{value}");
+    assert_eq!(value["budget_exhausted"], true);
+    assert_eq!(value["truncated"], true);
+    let size = value["items"].to_string().len();
+    assert!((120 * 1024..=129 * 1024).contains(&size), "{size}");
+
+    // So do the members of structs, of which a report may have 4096.
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0); 100]);
+    let types = [inline.memory.managed_type(INT, 3), inline.class + 0x20];
+    let bytes = entry(1, -1, &ints([1, 2])).repeat(64);
+    let mapped = Mapped::new(inline, types, (12, 16), counts, 64, &bytes);
+    let report = report(mapped, 2);
+    for index in [0, 1] {
+        let value = &report["fields"][index]["value"];
+        assert!(value["returned"].as_u64().unwrap() < 41, "{value}");
+        assert_eq!(value["budget_exhausted"], true);
+    }
+    assert!(report.to_string().len() < 160 * 1024);
+}
+
+#[test]
+fn invalid_counts_keep_what_is_known() {
+    const COUNT: &str = "managed_dictionary_count";
+    const FREE_COUNT: &str = "managed_dictionary_free_count";
+    const FREE_LIST: &str = "managed_dictionary_free_list";
+    for (counts, stage, offset) in [
+        ([-1, 2, 1], COUNT, 0x20),
+        ([i32::MIN, 2, 1], COUNT, 0x20),
+        ([8, 2, 1], COUNT, 0x20),
+        ([i32::MAX, 2, 1], COUNT, 0x20),
+        ([4, -1, 1], FREE_COUNT, 0x28),
+        ([4, 5, 1], FREE_COUNT, 0x28),
+        ([4, i32::MAX, 1], FREE_COUNT, 0x28),
+        ([0, 1, -1], FREE_COUNT, 0x28),
+        ([4, 2, -1], FREE_LIST, 0x24),
+        ([4, 2, 4], FREE_LIST, 0x24),
+        ([4, 2, i32::MIN], FREE_LIST, 0x24),
+        ([4, 0, 1], FREE_LIST, 0x24),
+    ] {
+        let mut mapped = Mapped::holes();
+        for (offset, count) in [0x20, 0x28, 0x24].into_iter().zip(counts) {
+            mapped.set(offset, count);
+        }
+        let error = mapped.error(stage);
+        assert_eq!(error["address"], hex(mapped.dictionary + offset));
+        assert_eq!(
+            error["dictionary"],
+            json!({
+                "address": hex(mapped.dictionary),
+                "managed_class": hex(mapped.class.class),
+                "managed_type": {
+                    "name": "Dictionary`2", "namespace": "System.Collections.Generic",
+                },
+                "count": counts[0],
+                "free_count": counts[1],
+                "free_list": counts[2],
+                "capacity": 7,
+                "backing_array": hex(mapped.array),
+            })
+        );
+    }
+
+    // A count that is past the end of the memory.
+    for (index, stage, key) in [
+        (2, COUNT, "count"),
+        (4, FREE_COUNT, "free_count"),
+        (3, FREE_LIST, "free_list"),
+    ] {
+        let mut mapped = Mapped::holes();
+        let fields = mapped.inline.memory.field_array(mapped.class.class);
+        let far = 0x7fff_0000i32.to_le_bytes();
+        mapped.memory().put(fields + index * 0x28 + 0x18, &far);
+        let known = &mapped.error_with(stage, "ReadFailed")["dictionary"];
+        assert!(known.get(key).is_none(), "{known}");
+        assert_eq!(known["capacity"], 7);
+    }
+}
+
+#[test]
+fn a_dictionary_without_a_valid_array_is_never_empty() {
+    const ENTRIES: &str = "managed_dictionary_entries";
+    // Without an array there are no entries.
+    let mut mapped = Mapped::full(2);
+    let entries = mapped.dictionary + 0x18;
+    mapped.memory().pointer(entries, 0);
+    let error = mapped.error("managed_dictionary_count");
+    assert_eq!(error["dictionary"]["count"], 2);
+    assert_eq!(error["dictionary"].get("backing_array"), Some(&Value::Null));
+    mapped.set(0x20, 0);
+    mapped.set(0x24, 1);
+    mapped.error("managed_dictionary_free_list");
+
+    for count in [0, 2] {
+        let mut mapped = Mapped::full(2);
+        mapped.set(0x20, count);
+        let (object, array) = (mapped.inline.object, mapped.array);
+        for pointer in [8, entries + 4] {
+            mapped.memory().pointer(entries, pointer);
+            let error = mapped.error(ENTRIES);
+            assert_eq!(error["dictionary"]["count"], count);
+            assert_eq!(error["dictionary"]["backing_array"], hex(pointer));
+        }
+        for (pointer, stage, code) in [
+            (object, "managed_array_class", "InvalidManagedArray"),
+            (HANDLE, "managed_class", "ReadFailed"),
+        ] {
+            mapped.memory().pointer(entries, pointer);
+            let error = mapped.error_with(stage, code);
+            assert_eq!(error["dictionary"]["count"], count);
+            assert!(error["dictionary"].get("capacity").is_none(), "{error}");
+        }
+        mapped.memory().pointer(entries, array);
+        mapped.memory().pointer(array + 0x18, 1 << 31);
+        mapped.error_with("managed_array_length", "InvalidManagedArray");
+
+        // An array of integers.
+        let mut mapped = Mapped::full(2);
+        mapped.set(0x20, count);
+        let int = mapped.memory().managed_type(INT, 3);
+        let (_, other) = mapped.memory().list(object, int, 0, 4, &[1; 16]);
+        mapped.memory().pointer(entries, other);
+        assert_eq!(mapped.error(ENTRIES)["dictionary"]["capacity"], 4);
+    }
+
+    // The entries end before the count.
+    let mut mapped = Mapped::full(2);
+    let (class, array) = (mapped.inline.class_of(mapped.array), mapped.array);
+    let end = (BASE + mapped.inline.memory.0.len() as u64).next_multiple_of(16);
+    let moved = mapped.memory().allocate(0x30);
+    assert_eq!(moved, end);
+    mapped.memory().pointer(moved, class);
+    mapped.memory().pointer(moved + 0x18, 2);
+    mapped.memory().pointer(entries, moved);
+    mapped.error_with(ENTRIES, "PartialRead");
+    mapped.memory().pointer(entries, array);
+    assert_eq!(mapped.value()["returned"], 2);
+}
+
+#[test]
+fn entries_that_disagree_with_the_counts_or_the_free_list_are_an_error() {
+    const ENTRY: &str = "managed_dictionary_entry";
+    const ENTRIES: &str = "managed_dictionary_entries";
+    const FREE_LIST: &str = "managed_dictionary_free_list";
+    let good = [(5, -1), (-1, 3), (12, 0), (-1, -1)];
+    for (index, link, stage) in [
+        // No entry, or not another one.
+        (0, (5, 4), ENTRY),
+        (0, (5, -2), ENTRY),
+        (0, (5, i32::MAX), ENTRY),
+        (1, (-1, i32::MIN), ENTRY),
+        (1, (-1, 1), ENTRY),
+        (2, (12, 2), ENTRY),
+        // One in use leads to a free one.
+        (2, (12, 3), ENTRY),
+        // Another number of them is free.
+        (3, (7, -1), ENTRIES),
+        (0, (-1, -1), ENTRY),
+        (2, (-1, -1), ENTRIES),
+        // The free list is too short, too long, or has one in use.
+        (1, (-1, -1), FREE_LIST),
+        (1, (-1, 2), FREE_LIST),
+        (3, (-1, 1), FREE_LIST),
+        (3, (-1, 0), FREE_LIST),
+    ] {
+        let mut links = good;
+        links[index] = link;
+        let mapped = Mapped::of_ints([4, 2, 1], 7, &links);
+        let error = mapped.error(stage);
+        let known = &error["dictionary"];
+        assert_eq!(known["length"], 2, "{error}");
+        assert_eq!(known["capacity"], 7, "{error}");
+        if stage == ENTRY {
+            let index = error["index"].as_u64().unwrap();
+            let next = mapped.array + 0x20 + index * 16 + 4;
+            assert_eq!(error["address"], hex(next), "{error}");
+        }
+    }
+    // Of three free entries the list has one twice, and it begins with one in use.
+    let links = [(-1, 1), (-1, 0), (-1, -1), (1, -1)];
+    for free_list in [0, 3] {
+        Mapped::of_ints([4, 3, free_list], 4, &links).error(FREE_LIST);
+    }
+}
+
+#[test]
+fn the_storage_of_a_dictionary_is_found_by_its_declared_fields() {
+    type Field = (&'static str, i32, u32);
+    const ENTRIES: Field = ("_entries", 0x40, SZARRAY);
+    const COUNT: Field = ("_count", 0x48, INT);
+    const FREE_COUNT: Field = ("_freeCount", 0x4c, INT);
+    const FREE_LIST: Field = ("_freeList", 0x50, INT);
+    let run = |fields: &[Field]| {
+        let mut mapped = Mapped::holes();
+        let (dictionary, array) = (mapped.dictionary, mapped.array);
+        let (class, element) = (mapped.class.class, mapped.class.entry + 0x20);
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|&(name, offset, bits)| (name, offset, bits, element))
+            .collect();
+        mapped.memory().fields(class, &fields);
+        // What is at the usual offsets is wrong.
+        mapped.memory().put(dictionary + 0x18, &[0xff; 0x18]);
+        mapped.memory().pointer(dictionary + 0x40, array);
+        for (offset, value) in [(0x48, 4), (0x4c, 2), (0x50, 1)] {
+            mapped.set(offset, value);
+        }
+        mapped
+    };
+    let shared = ("_count", 0, INT | STATIC);
+    for fields in [
+        &[FREE_LIST, COUNT, ENTRIES, FREE_COUNT][..],
+        &[shared, ENTRIES, COUNT, FREE_COUNT, FREE_LIST],
+    ] {
+        let value = run(fields).value();
+        assert_eq!(int_entries(&value), [[0, 0, 100], [2, 2, 102]]);
+    }
+
+    let all = [ENTRIES, COUNT, FREE_COUNT, FREE_LIST];
+    let mut cases = vec![vec![]];
+    for (index, &(name, offset, bits)) in all.iter().enumerate() {
+        let replaced = |field: Field| {
+            let mut fields = all.to_vec();
+            fields[index] = field;
+            fields
+        };
+        // Missing, twice, renamed, static, of another type, in the header, and by reference.
+        cases.push([&all[..index], &all[index + 1..]].concat());
+        cases.push([&all[..], &[all[index]]].concat());
+        cases.push(replaced(("\u{e000}\u{200b}", offset, bits)));
+        cases.push(replaced((name.trim_start_matches('_'), offset, bits)));
+        cases.push(replaced((name, offset, bits | STATIC)));
+        cases.push(replaced((name, offset, 0x09 << 16)));
+        cases.push(replaced((name, 8, bits)));
+        cases.push(replaced((name, offset, bits | 0x40 << 24)));
+    }
+    for fields in cases {
+        let mapped = run(&fields);
+        let error = mapped.error("managed_dictionary_fields");
+        let known = &error["dictionary"];
+        assert_eq!(known["managed_class"], hex(mapped.class.class));
+        assert_eq!(known["managed_type"]["name"], "Dictionary`2");
+    }
+    // A field without a name could be the second of one of them.
+    let mut mapped = run(&[ENTRIES, COUNT, FREE_COUNT, FREE_LIST, ("lost", 0x58, INT)]);
+    let class = mapped.class.class;
+    let fields = mapped.inline.memory.field_array(class);
+    mapped.memory().pointer(fields + 4 * 0x28, 0);
+    mapped.error_with("managed_field_name", "InvalidManagedClass");
+    mapped.memory().pointer(class + 0x80, 0);
+    mapped.error_with("managed_fields", "InvalidManagedClass");
+}
+
+#[test]
+fn the_fields_of_an_entry_are_found_by_their_names() {
+    type Field = (&'static str, i32, u32);
+    let run = |fields: &[Field]| {
+        let mut mapped = Mapped::holes();
+        let class = mapped.class.entry;
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|&(name, offset, bits)| (name, offset, bits, 3))
+            .collect();
+        mapped.memory().fields(class, &fields);
+        mapped
+    };
+    // The order of the fields does not matter, and neither does a static one.
+    let all: [Field; 4] = [
+        ("value", 0x1c, INT),
+        ("key", 0x18, INT),
+        ("next", 0x14, INT),
+        ("hashCode", 0x10, INT),
+    ];
+    let shared = [&[("key", 0, INT | STATIC)][..], &all].concat();
+    for fields in [&all[..], &shared] {
+        assert_eq!(
+            int_entries(&run(fields).value()),
+            [[0, 0, 100], [2, 2, 102]]
+        );
+    }
+    // At the places of each other, they are read from there.
+    let mut mapped = run(&[
+        ("key", 0x10, INT),
+        ("value", 0x14, INT),
+        ("hashCode", 0x18, INT),
+        ("next", 0x1c, INT),
+    ]);
+    let first = mapped.array + 0x20;
+    let moved = [
+        [50, 60, 1, -1],
+        [51, 61, -1, 3],
+        [52, 62, 2, 0],
+        [53, 63, -1, -1],
+    ];
+    mapped.memory().put(first, &ints(moved.concat()));
+    assert_eq!(int_entries(&mapped.value()), [[0, 50, 60], [2, 52, 62]]);
+
+    let mut cases = vec![vec![]];
+    for (index, &(name, offset, bits)) in all.iter().enumerate() {
+        let replaced = |field: Field| {
+            let mut fields = all.to_vec();
+            fields[index] = field;
+            fields
+        };
+        cases.push([&all[..index], &all[index + 1..]].concat());
+        cases.push([&all[..], &[all[index]]].concat());
+        cases.push(replaced(("\u{e000}\u{200b}", offset, bits)));
+        cases.push(replaced((name, offset, bits | STATIC)));
+        cases.push(replaced((name, 8, bits)));
+        cases.push(replaced((name, offset, bits | 0x40 << 24)));
+        // Over another field, and past the end of the entry.
+        cases.push(replaced((
+            name,
+            if offset == 0x10 { 0x12 } else { offset - 2 },
+            bits,
+        )));
+        cases.push(replaced((name, 0x1e, bits)));
+        cases.push(replaced((name, 0x7fff_0000, bits)));
+        if index > 1 {
+            cases.push(replaced((name, offset, 0x09 << 16)));
+        }
+    }
+    for fields in cases {
+        let mapped = run(&fields);
+        let error = mapped.error("managed_dictionary_entry_fields");
+        assert_eq!(error["address"], hex(mapped.class.entry), "{fields:?}");
+        assert_eq!(error["dictionary"]["length"], 2);
+        assert_eq!(error["dictionary"]["capacity"], 7);
+    }
+}
+
+#[test]
+fn a_class_that_inherits_a_dictionary_needs_its_storage_to_be_the_only_one() {
+    let inherited = |fields: &[(&str, i32, u32, u64)]| {
+        let mut mapped = Mapped::holes();
+        let (parent, dictionary) = (mapped.class.class, mapped.dictionary);
+        let class = mapped.memory().class("Game", "\u{e000}\u{200b}d", parent);
+        mapped.memory().fields(class, fields);
+        mapped.memory().instance_at(dictionary, class);
+        (mapped, class)
+    };
+    let expected = [[0, 0, 100], [2, 2, 102]];
+    let (mut mapped, class) =
+        inherited(&[("\u{e000}", 0x40, INT, 0), ("_count", 0, INT | STATIC, 0)]);
+    let value = mapped.value();
+    assert_eq!(int_entries(&value), expected);
+    assert_eq!(value["managed_class"], hex(class));
+    assert_eq!(value["managed_type"]["name"], "\u{e000}\u{200b}d");
+    // Such a class as the type of the field.
+    let generic = mapped.memory().allocate(0x20);
+    mapped.memory().pointer(generic + 0x18, class);
+    mapped.memory().pointer(class + 0x60, generic);
+    let ty = mapped.memory().managed_type(GENERIC, generic);
+    let owner = mapped.inline.owner;
+    mapped.memory().field_type(owner, 0, ty);
+    assert_eq!(int_entries(&mapped.value()), expected);
+
+    for (name, bits) in [
+        ("_entries", SZARRAY),
+        ("_count", INT),
+        ("_freeCount", INT),
+        ("_freeList", INT),
+    ] {
+        let (mapped, class) = inherited(&[(name, 0x40, bits, 0)]);
+        let error = mapped.error("managed_dictionary_fields");
+        assert_eq!(error["dictionary"]["managed_class"], hex(class));
+    }
+}
+
+#[test]
+fn only_a_dictionary_of_the_core_library_is_read() {
+    // These are certainly something else, so they are references.
+    let mut other_image = Mapped::holes();
+    let class = other_image.class.class;
+    other_image.memory().image(class, "Assembly-CSharp.dll");
+    let renamed = |offset: u64, name: &[u8]| {
+        let mut mapped = Mapped::holes();
+        let text = mapped.memory().allocate(0x40);
+        mapped.memory().put(text, name);
+        let class = mapped.class.class;
+        mapped.memory().pointer(class + offset, text);
+        mapped
+    };
+    for mapped in [
+        other_image,
+        renamed(0x10, "\u{e000}`2".as_bytes()),
+        renamed(0x10, b"SortedDictionary`2"),
+        renamed(0x18, b"Game"),
+    ] {
+        let value = mapped.value();
+        assert_eq!(value["address"], hex(mapped.dictionary));
+        assert_eq!(value["managed_class"], hex(mapped.class.class));
+        assert_eq!(value.as_object().unwrap().len(), 3, "{value}");
+    }
+
+    // Nothing says which library this is from.
+    let mut mapped = Mapped::holes();
+    mapped.memory().pointer(class, 0);
+    mapped.error("managed_dictionary_image");
+    mapped.memory().pointer(class, HANDLE);
+    mapped.error_with("managed_dictionary_image", "ReadFailed");
+
+    // The object is not the dictionary that the type of the field promises.
+    let mut mapped = Mapped::holes();
+    let (dictionary, owner) = (mapped.dictionary, mapped.inline.owner);
+    mapped.memory().instance_at(dictionary, owner);
+    let error = mapped.error("managed_dictionary_class");
+    assert_eq!(error["dictionary"]["managed_type"]["name"], "Unit");
+
+    // Nor one of a generic instance.
+    let mut mapped = Mapped::holes();
+    let system = [mapped.inline.system[0], mapped.inline.system[1]];
+    let other = mapped.memory().dictionary_class(system, [0; 2], 12, 16);
+    mapped.memory().instance_at(dictionary, other.class);
+    for cached in [0, owner] {
+        mapped.memory().pointer(other.generic + 0x18, cached);
+        mapped.error("managed_dictionary_class");
+    }
+
+    // The reference leads nowhere.
+    let mut mapped = Mapped::holes();
+    let field = mapped.inline.object + 0x18;
+    for (pointer, stage, code) in [
+        (0x13, "managed_dictionary", "InvalidManagedDictionary"),
+        (HANDLE, "managed_class", "ReadFailed"),
+    ] {
+        mapped.memory().pointer(field, pointer);
+        let error = mapped.inline.assert_error(stage, code);
+        assert_eq!(error["dictionary"], json!({"address": hex(pointer)}));
+    }
+}
+
+#[test]
+fn dictionaries_of_unknown_types_or_sizes_are_deferred() {
+    let known = |known: Value| {
+        assert_eq!(known["managed_type"]["name"], "Dictionary`2", "{known}");
+        assert_eq!(known["length"], 2, "{known}");
+        assert_eq!(known["capacity"], 7, "{known}");
+        known
+    };
+    // The classes do not agree on the size of an entry.
+    let mut mapped = Mapped::holes();
+    let entry_class = mapped.class.entry;
+    mapped.memory().sizes(entry_class, SIZES, 0x28, 0, 0);
+    let error = known(mapped.state("entry_size_unknown"))["entry_size_error"].clone();
+    assert_eq!(error["stage"], "managed_array_element_size", "{error}");
+
+    // The class of the entries is not one of a value type that is known.
+    let mut mapped = Mapped::holes();
+    mapped.memory().pointer(entry_class + 0x58, 0);
+    known(mapped.state("entry_type_unresolved"));
+    let mut mapped = Mapped::holes();
+    let generic = mapped.inline.class_of(entry_class + 0x60);
+    mapped.memory().pointer(generic + 0x18, 0);
+    mapped.memory().pointer(entry_class + 0x78, 0);
+    known(mapped.state("entry_type_unresolved"));
+
+    // The type of the entries cannot be read.
+    let mut mapped = Mapped::holes();
+    let class = mapped.class.class;
+    let ty = mapped.memory().managed_type(SZARRAY, HANDLE);
+    mapped.memory().field_type(class, 1, ty);
+    let error = known(mapped.state("entry_type_unknown"))["entry_type_error"].clone();
+    assert_eq!(error["stage"], "managed_array_element_type", "{error}");
+
+    // One side is not supported, or neither is.
+    for (bits, state) in [
+        (VALUE, "value_type_unresolved"),
+        (0x14 << 16, "array"),
+        (0x13 << 16, "unsupported_type"),
+    ] {
+        let mut mapped = Mapped::holes();
+        let ty = mapped.memory().managed_type(bits, HANDLE);
+        mapped.memory().field_type(entry_class, 3, ty);
+        let value = mapped.value();
+        assert_eq!(value["value_state"], state, "{value}");
+        assert_eq!(
+            value["items"],
+            json!([{"index": 0, "key": 0}, {"index": 2, "key": 2}])
+        );
+        assert!(value.get("item_errors").is_none(), "{value}");
+        mapped.memory().field_type(entry_class, 2, ty);
+        let out = known(mapped.state("entry_types_unresolved"));
+        assert_eq!(out["key_state"], state);
+        assert_eq!(out["value_state"], state);
+    }
+}
+
+#[test]
+fn dictionaries_in_structs_and_static_fields_are_read() {
+    let mut inline = Inline::of_struct(&[("map", 0x10, GENERIC, 0), ("after", 0x18, INT, 0)]);
+    let system = [inline.system[0], inline.system[1]];
+    let memory = &mut inline.memory;
+    let int = memory.managed_type(INT, 3);
+    let class = memory.dictionary_class(system, [int, int], 12, 16);
+    let bytes = [entry(-1, -1, &[0; 8]), entry(1, -1, &ints([5, 6]))].concat();
+    let (dictionary, _) = memory.dictionary(&class, [2, 1, 0], 2, &bytes);
+    let ty = memory.managed_type(GENERIC, class.generic);
+    memory.field_type(inline.class, 0, ty);
+    inline.memory.pointer(inline.member(0x10), dictionary);
+    inline.memory.put(inline.member(0x18), &[8]);
+    let field = inline.field();
+    let members = &field["value"]["fields"];
+    assert_eq!(int_entries(&members[0]["value"]), [[1, 5, 6]], "{field}");
+    assert_eq!(members[1]["value"], 8);
+
+    let memory = &mut inline.memory;
+    let holder = memory.class("Game", "Holder", system[0]);
+    memory.fields(
+        holder,
+        &[
+            ("map", 0x8, GENERIC | STATIC, class.generic),
+            ("bad", 0x10, GENERIC | STATIC, class.generic),
+            ("none", 0x18, GENERIC | STATIC, class.generic),
+        ],
+    );
+    let storage = memory.statics(holder, 0x20);
+    memory.pointer(storage + 8, dictionary);
+    let (bad, _) = memory.dictionary(&class, [3, 1, 0], 2, &bytes);
+    memory.pointer(storage + 0x10, bad);
+    let object = memory.instance(holder);
+    let report = inspect_managed_object(memory, object);
+    let fields = &report["fields"];
+    assert_eq!(fields[0]["value"], members[0]["value"], "{report}");
+    let error = &fields[1]["value_error"];
+    assert_eq!(error["stage"], "managed_dictionary_count", "{report}");
+    assert_eq!(error["dictionary"]["count"], 3);
+    assert_eq!(fields[2].get("value"), Some(&Value::Null));
+}
+
+#[test]
+fn collections_that_are_items_of_others_are_references() {
+    let mut inline = Inline::new("Unused", 1);
+    let system = [inline.system[0], inline.system[1]];
+    let memory = &mut inline.memory;
+    let int = memory.managed_type(INT, 3);
+    let class = memory.dictionary_class(system, [int, int], 12, 16);
+    let bytes = entry(1, -1, &ints([5, 6]));
+    let (inner, _) = memory.dictionary(&class, [1, 0, -1], 1, &bytes);
+    let element = memory.managed_type(GENERIC, class.generic);
+    let (list_class, generic) = memory.list_class(system[0], int);
+    let (list, _) = memory.list(list_class, int, 1, 1, &[5, 0, 0, 0]);
+    let list_type = memory.managed_type(GENERIC, generic);
+    let reference = |object: u64, class: u64, name: &str| {
+        json!({
+            "address": hex(object),
+            "managed_class": hex(class),
+            "managed_type": {"name": name, "namespace": "System.Collections.Generic"},
+        })
+    };
+    let map = reference(inner, class.class, "Dictionary`2");
+
+    let bytes = entry(1, -1, &words([inner, list]));
+    let types = [element, list_type];
+    let mapped = Mapped::new(inline, types, (0x10, 0x18), [1, 0, -1], 1, &bytes);
+    let list = reference(list, list_class, "List`1");
+    assert_eq!(
+        mapped.value()["items"],
+        json!([{"index": 0, "key": map, "value": list}])
+    );
+
+    let listed = Listed::of_pointers(mapped.inline, GENERIC, class.generic, &[inner, 0]);
+    assert_eq!(item_values(&listed.value()), [map.clone(), Value::Null]);
+    let mut inline = listed.inline;
+    inline.pointers(element, &[inner]);
+    assert_eq!(item_values(&inline.field()["value"]), [map]);
+}
+
+#[test]
+fn a_dictionary_in_a_struct_that_is_a_value_is_read() {
+    // The dictionary has itself in its value, so only the depth of the structs ends it.
+    let mut inline = Inline::of_struct(&[("map", 0x10, GENERIC, 0)]);
+    let types = [inline.memory.managed_type(INT, 3), inline.class + 0x20];
+    let bytes = entry(1, -1, &words([4, 0]));
+    let mut mapped = Mapped::new(inline, types, (0x10, 0x18), [1, 0, -1], 1, &bytes);
+    let (generic, class) = (mapped.class.generic, mapped.inline.class);
+    let ty = mapped.memory().managed_type(GENERIC, generic);
+    mapped.memory().field_type(class, 0, ty);
+    let (at, dictionary) = (mapped.array + 0x20 + 0x10, mapped.dictionary);
+    mapped.memory().pointer(at, dictionary);
+    let mut value = mapped.value();
+    for _ in 0..4 {
+        assert_eq!(value["items"][0]["key"], 4, "{value}");
+        value = value["items"][0]["value"]["fields"][0]["value"].clone();
+    }
+    let item = &value["items"][0];
+    assert_eq!(item["key"], 4, "{item}");
+    assert_eq!(item["value_state"], "struct_depth_limit", "{item}");
+}
+
+#[test]
+fn the_fields_of_a_repeated_dictionary_class_are_read_once() {
+    let mut mapped = Mapped::holes();
+    let (generic, dictionary) = (mapped.class.generic, mapped.dictionary);
+    let (owner, object) = (mapped.inline.owner, mapped.inline.object);
+    mapped.memory().fields(
+        owner,
+        &[("a", 0x18, GENERIC, generic), ("b", 0x20, GENERIC, generic)],
+    );
+    mapped.memory().pointer(object + 0x20, dictionary);
+    for class in [mapped.class.class, mapped.class.entry] {
+        let fields = mapped.inline.memory.field_array(class);
+        let bytes = mapped.inline.memory.0.clone();
+        let memory = Counted(UnityMemory(bytes), fields, Default::default());
+        let report = inspect_managed_object(&memory, object);
+        for index in [0, 1] {
+            assert_eq!(int_entries(&report["fields"][index]["value"]).len(), 2);
+        }
+        assert_eq!(memory.2.get(), 1);
+    }
 }

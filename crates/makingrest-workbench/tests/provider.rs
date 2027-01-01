@@ -2657,6 +2657,8 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("motto", 0x8, 0x0e << 16 | 0x10, 0),
             ("all", 0x10, 0x15 << 16 | 0x10, 0),
             ("bad_static", 0x18, 0x0e << 16 | 0x10, 0),
+            ("map", 0xa8, 0x15 << 16, 0),
+            ("bad_map", 0xb0, 0x15 << 16, 0),
         ],
     );
     let system = memory.class("System", "Object", 0);
@@ -2751,6 +2753,22 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     for (offset, pointer) in [(0x8, string), (0x10, lists[0]), (0x18, 0x13)] {
         memory.pointer(statics + offset, pointer);
     }
+    // A dictionary with a bad value and a free entry, and one whose free list has one in use.
+    let map_class = memory.dictionary_class([system, value], [element, text], 0x10, 0x18);
+    let ty = memory.managed_type(0x15 << 16, map_class.generic);
+    let entries: Vec<u8> = [(1, 7, string), (-1, 8, 0x13), (2, 9, 0x13)]
+        .into_iter()
+        .flat_map(|(hash, key, value)| {
+            let links = [hash, -1, key, 0].map(i32::to_le_bytes);
+            [links.as_flattened(), &u64::to_le_bytes(value)].concat()
+        })
+        .collect();
+    let maps = [(19, 1), (20, 0)].map(|(index, free_list)| {
+        memory.field_type(class, index, ty);
+        memory
+            .dictionary(&map_class, [3, 1, free_list], 3, &entries)
+            .0
+    });
     // The last name is right at the end of the memory, which is that of a page.
     let array = memory.field_array(class);
     let end = memory.0.len().next_multiple_of(0x1000);
@@ -2776,6 +2794,9 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     }
     for (offset, list) in [0x98, 0xa0].into_iter().zip(lists) {
         memory.pointer(object + offset, list);
+    }
+    for (offset, map) in [0xa8, 0xb0].into_iter().zip(maps) {
+        memory.pointer(object + offset, map);
     }
     object
 }
@@ -2819,7 +2840,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     }
     assert_eq!(dma["ok"], true, "{dma}");
     assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
-    assert_eq!(dma["field_count"], 21, "{dma}");
+    assert_eq!(dma["field_count"], 23, "{dma}");
     assert_eq!(dma["field_errors"], 1, "{dma}");
     let fields = &dma["fields"];
     assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
@@ -2899,9 +2920,23 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(fields[19]["value"], *list, "{dma}");
     let error = &fields[20]["value_error"];
     assert_eq!(error["stage"], "managed_string", "{dma}");
+    let map = &fields[21]["value"];
+    assert_eq!(map["managed_type"]["name"], "Dictionary`2", "{dma}");
+    assert_eq!(map["length"], 2, "{dma}");
+    assert_eq!(map["capacity"], 3, "{dma}");
+    assert_eq!(map["returned"], 2, "{dma}");
+    assert_eq!(map["items"][0]["key"], 7, "{dma}");
+    assert_eq!(map["items"][0]["value"]["text"], "H\u{e9}", "{dma}");
+    assert_eq!(map["items"][1]["index"], 2, "{dma}");
+    assert_eq!(map["items"][1]["key"], 9, "{dma}");
+    let error = &map["items"][1]["value_error"];
+    assert_eq!(error["stage"], "managed_string", "{dma}");
+    let error = &fields[22]["value_error"];
+    assert_eq!(error["stage"], "managed_dictionary_free_list", "{dma}");
+    assert_eq!(error["dictionary"]["length"], 2, "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 15, "metadata_only": 3, "errors": 3})
+        json!({"decoded": 16, "metadata_only": 3, "errors": 4})
     );
     env.no_local_provider_was_used();
 }

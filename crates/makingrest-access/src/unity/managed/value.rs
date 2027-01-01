@@ -2,6 +2,7 @@
 //! identified, not followed.
 
 use super::array::read_array;
+use super::dictionary::read_dictionary;
 use super::inline_struct::Reader;
 use super::list::read_list;
 use super::static_storage::static_address;
@@ -86,13 +87,17 @@ fn read_at(
         Ok(stored) => stored,
         Err(reason) => return Ok(Skipped(reason)),
     };
-    // Only the list of a field is read. One that is an item is a reference like any other.
+    // Only the collection of a field is read. One that is an item is a reference like any other.
     if matches!(stored, Stored::Reference)
         && ty.code() == TYPE_GENERIC_INSTANCE
         && let Some(class) = reader.value_class(ty)?
-        && let Some(list) = read_list(reader, address, &class)?
     {
-        return Ok(list);
+        if let Some(list) = read_list(reader, address, &class)? {
+            return Ok(list);
+        }
+        if let Some(dictionary) = read_dictionary(reader, address, &class)? {
+            return Ok(dictionary);
+        }
     }
     stored.read(reader, address)
 }
@@ -155,6 +160,16 @@ impl Stored {
             0x14 => return Ok(Err("array")),
             _ => return Ok(Err("unsupported_type")),
         }))
+    }
+
+    /// The size of what is stored, or `None` for a value type that is no enum.
+    pub(super) fn size(&self) -> Result<Option<usize>, Value> {
+        Ok(match self {
+            Self::Scalar(ty) => ty.fixed_size(),
+            Self::Character => Some(2),
+            Self::String | Self::Pointer | Self::Reference => Some(8),
+            Self::Value(class) => class.enum_size()?,
+        })
     }
 
     /// Reads what is stored at `address`.

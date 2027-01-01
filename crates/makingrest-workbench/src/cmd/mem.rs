@@ -79,11 +79,15 @@ pub enum MemCmd {
     /// per field of the object, with offsets that count a 0x10-byte object header. A
     /// one-dimensional array has its `length` and up to 64 `items`, and all arrays together up to
     /// 1024 items and 128 KiB. A `List<T>` field is read like an array, with its size as `length`
-    /// and its `capacity`. Items that are structs have up to 512 members each, and are only read if
-    /// the live classes agree on their size, or `element_size_error` says why not. Static fields
-    /// are read from the storage of the class that declares them, and are `static_unavailable` if
-    /// it has none yet. Constants, thread-static fields, other collections and multidimensional
-    /// arrays are not read, nor enums and structs whose class is not found, as `value_state` says.
+    /// and its `capacity`. A `Dictionary<TKey, TValue>` field has up to 64 `items` with the `key`
+    /// and `value` of an entry in use, whose `index` is its place among all entries. Up to 4096
+    /// entries of each and 16384 of all are looked at, or it is `scan_truncated`, and it is an
+    /// error if they do not agree with its counts and free list. Items that are structs have up to
+    /// 512 members each, and are only read if the live classes agree on their size, or
+    /// `element_size_error` or `entry_size_error` says why not. Static fields are read from the
+    /// storage of the class that declares them, and are `static_unavailable` if it has none yet.
+    /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
+    /// nor enums and structs whose class is not found, as `value_state` says.
     UnityManaged(MemUnityManagedArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),

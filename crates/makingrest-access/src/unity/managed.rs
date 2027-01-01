@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use value::FieldValue;
 
 mod array;
+mod collection;
+mod dictionary;
 mod element_size;
 mod inline_struct;
 mod list;
@@ -86,6 +88,23 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// under `list`. A list whose class, storage fields, size or array is not valid is a `value_error`,
 /// which has the address, class, `count` and `capacity` under `list` as far as they were read.
 /// Lists that are items are references.
+///
+/// A field whose type is a `Dictionary<TKey, TValue>` of the core library, or a generic class that
+/// inherits one, is read likewise. Its `length` is the `count` of entries that have been used less
+/// the `free_count` of those that were removed again, and its `capacity` the length of the
+/// `backing_array`, which is null before the first entry is added. Each of the up to 64 `items` is an
+/// entry in use, with its `index` in that array, and a `key` and a `value` like those of an array
+/// item. A side that has none has a `key_error` or `value_error`, or a `key_state` or `value_state`.
+/// `key_type` and `value_type` are those of all entries, and if one is not supported, its state is
+/// beside it instead of in the items. Items share the limits of those of arrays.
+///
+/// The entries in use are found by their `hashCode`, in the first 4096 of a dictionary and 16384 of
+/// a report. `scanned` counts those looked at, and `scan_truncated` says that there are more. They,
+/// the counts and the free list have to agree, or the field is a `value_error` with what is known
+/// under `dictionary`, as it is if the class, its fields, those of an entry or the array are not
+/// valid. The states are `entry_type_unknown`, `entry_type_unresolved`, `entry_size_unknown` (with
+/// an `entry_size_error`) and `entry_types_unresolved` (neither keys nor values are supported).
+/// Dictionaries that are items are references.
 ///
 /// A static field is read like the others, at its `offset` in the static storage of the class that
 /// declares it, which has no object header. If that class has no storage, as before the runtime
