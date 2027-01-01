@@ -204,6 +204,28 @@ fn candidates_check_their_arguments_and_the_recipe_before_a_target() {
     fails(&with(&["--frames", "121"]), bad, "frames is 121");
     fails(&with(&["--interval-ms", "1001"]), bad, "interval-ms is");
     fails(&addr, bad, "INCOMPLETE for overlay");
+    let (exit, text) = env.run(&[
+        "goal",
+        "visual-finish",
+        "--entity",
+        "x",
+        "--width",
+        "800",
+        "--height",
+        "400",
+    ]);
+    assert_eq!(exit, 1, "{text}");
+    let (exit, text) = env.run(&[
+        "goal",
+        "visual-finish",
+        "--entity",
+        "0x20000",
+        "--width",
+        "800",
+        "--height",
+        "400",
+    ]);
+    assert_eq!(exit, 1, "{text}");
     env.ok(&["goal", "visual-bind", "--batch", &recipe().to_string()]);
     fails(&addr, "SessionMissing", "no session");
 }

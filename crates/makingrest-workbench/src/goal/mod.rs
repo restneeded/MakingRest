@@ -61,6 +61,8 @@ pub enum GoalCmd {
     /// Read the joints below one native Transform of the session's process, and project them to a
     /// screen of this size with the camera of the READY visual data.
     VisualCandidates(visual::VisualCandidatesArgs),
+    /// Preview and finish the semantic joints and links of one visible entity.
+    VisualFinish(visual::VisualFinishArgs),
 }
 
 pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
@@ -170,5 +172,6 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
         }
         GoalCmd::VisualCheck(args) => visual::check_scene(args, session.as_ref()),
         GoalCmd::VisualCandidates(args) => visual::candidates(args, session.as_ref()),
+        GoalCmd::VisualFinish(args) => visual::finish(args, session.as_ref()),
     }
 }

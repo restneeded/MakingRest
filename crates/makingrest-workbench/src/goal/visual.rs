@@ -5,13 +5,13 @@ use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Args;
 use makingrest_access::evaluate::{
-    CandidateRequest, candidate_native_at_cached, evaluate_candidates_at_cached,
+    CandidateFrame, CandidateRequest, candidate_native_at_cached, evaluate_candidates_at_cached,
 };
 use makingrest_access::{
     FrameStamp, MemoryAccess, SceneEvaluationCache, SceneFailure, classify_scene,
     evaluate_scene_at_cached,
 };
-use makingrest_bindb::visual::VisualStatus;
+use makingrest_bindb::visual::{Location, VisualStatus};
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
 use makingrest_wbcore::address::parse_hex;
 use makingrest_wbcore::session::WorkbenchSession;
@@ -19,7 +19,7 @@ use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -257,7 +257,7 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         stream,
     };
     timing.check()?;
-    let (visual, root) = open_ready(binary.as_deref(), session)?;
+    let (_, visual, root) = open_ready(binary.as_deref(), session)?;
     let captured = read_frames(timing, |stamp, cache| {
         evaluate_scene_at_cached(root.as_ref(), &visual, width, height, maximum, stamp, cache)
     })?;
@@ -355,7 +355,7 @@ impl Timing {
 fn open_ready(
     binary: Option<&str>,
     session: Option<&WorkbenchSession>,
-) -> WbResult<(VisualStatus, Box<dyn MemoryAccess>)> {
+) -> WbResult<(String, VisualStatus, Box<dyn MemoryAccess>)> {
     let mut binary_id = target_binary(binary, session)?;
     let mut db = common::open_db()?;
     makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
@@ -424,7 +424,7 @@ fn open_ready(
     }
     crate::cmd::backend::require_ready()?;
     let (_, root) = common::open_target(None, true, "auto", None)?;
-    Ok((visual, root))
+    Ok((binary_id, visual, root))
 }
 
 /// Reads the frames, and returns those that were not streamed.
@@ -524,7 +524,7 @@ fn read_candidates(
         .map(|entity| pointer_arg("entity", entity))
         .transpose()?;
     let links = candidate_links(args.links.as_deref())?;
-    let (visual, root) = open_ready(args.binary.as_deref(), session)?;
+    let (_, visual, root) = open_ready(args.binary.as_deref(), session)?;
     let captured = read_frames(timing, |stamp, cache| {
         let native = match native {
             Some(native) => native,
@@ -584,6 +584,226 @@ fn candidate_links(text: Option<&str>) -> WbResult<Vec<[u64; 2]>> {
     Ok(links)
 }
 
+#[derive(Args)]
+pub struct VisualFinishArgs {
+    #[arg(long)]
+    binary: Option<String>,
+    /// The visible entity whose candidate hierarchy is being finished.
+    #[arg(long)]
+    entity: String,
+    #[arg(long)]
+    width: u32,
+    #[arg(long)]
+    height: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum FinishOperation {
+    Sample,
+    Select { joint: u32, id: Option<u64> },
+    Links { links: Vec<(u32, u32)> },
+    Save,
+    Close,
+}
+
+#[derive(Debug)]
+struct Finishing {
+    selected: Vec<Option<u64>>,
+    links: Vec<(u32, u32)>,
+}
+
+impl Finishing {
+    fn new(frame: &CandidateFrame, visual: &VisualStatus) -> Self {
+        let links = visual
+            .roles
+            .iter()
+            .find(|role| role.role == "bone_links")
+            .and_then(|role| match &role.location {
+                Location::Links { links, .. } => Some(links.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Self {
+            selected: frame.proposal.clone(),
+            links,
+        }
+    }
+
+    fn select(&mut self, joint: u32, id: Option<u64>) -> WbResult<()> {
+        let Some(selected) = self.selected.get_mut(joint as usize) else {
+            return Err(TypedFailure::invalid_argument(
+                "joint is not a semantic joint",
+                "pass a joint from 0 to 21",
+            ));
+        };
+        *selected = id;
+        self.links.retain(|(a, b)| {
+            self.selected[*a as usize].is_some() && self.selected[*b as usize].is_some()
+        });
+        Ok(())
+    }
+
+    fn set_links(&mut self, links: Vec<(u32, u32)>) -> WbResult<()> {
+        if links.len() > 512
+            || links.iter().any(|(a, b)| {
+                a == b
+                    || *a >= 22
+                    || *b >= 22
+                    || self.selected[*a as usize].is_none()
+                    || self.selected[*b as usize].is_none()
+            })
+        {
+            return Err(TypedFailure::invalid_argument(
+                "a link does not join two selected semantic joints",
+                "select both joints and pass distinct indexes from 0 to 21",
+            ));
+        }
+        self.links = links;
+        Ok(())
+    }
+
+    fn candidate_links(&self) -> Vec<[u64; 2]> {
+        self.links
+            .iter()
+            .filter_map(|(a, b)| Some([self.selected[*a as usize]?, self.selected[*b as usize]?]))
+            .collect()
+    }
+}
+
+/// Interactive candidate preview and semantic finishing. Each operation answers with a fresh
+/// projected frame; only `save` changes the ordinary visual recipe.
+pub fn finish(args: VisualFinishArgs, session: Option<&WorkbenchSession>) -> WbResult<ExitCode> {
+    report(true, read_finish(args, session))
+}
+
+fn read_finish(args: VisualFinishArgs, session: Option<&WorkbenchSession>) -> WbResult<ExitCode> {
+    let entity = pointer_arg("entity", &args.entity)?;
+    let (binary_id, visual, root) = open_ready(args.binary.as_deref(), session)?;
+    let mut cache = SceneEvaluationCache::default();
+    let mut sequence = 0u64;
+    let first = evaluate_candidates_at_cached(
+        root.as_ref(),
+        &visual,
+        CandidateRequest {
+            native: candidate_native_at_cached(root.as_ref(), &visual, entity, &mut cache)?,
+            entity: Some(entity),
+            links: &[],
+            width: args.width,
+            height: args.height,
+        },
+        FrameStamp {
+            sequence,
+            timestamp_ms: now_ms(),
+        },
+        &mut cache,
+    )?;
+    sequence += 1;
+    let mut state = Finishing::new(&first, &visual);
+    print_line(&json!({
+        "frame": first,
+        "selected": state.selected,
+        "semantic_links": state.links,
+    }))?;
+    let mut sample = |state: &Finishing| {
+        let native = candidate_native_at_cached(root.as_ref(), &visual, entity, &mut cache)?;
+        let frame = evaluate_candidates_at_cached(
+            root.as_ref(),
+            &visual,
+            CandidateRequest {
+                native,
+                entity: Some(entity),
+                links: &state.candidate_links(),
+                width: args.width,
+                height: args.height,
+            },
+            FrameStamp {
+                sequence,
+                timestamp_ms: now_ms(),
+            },
+            &mut cache,
+        )?;
+        sequence += 1;
+        Ok(frame)
+    };
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|error| {
+            TypedFailure::new(
+                "ReadFailed",
+                error.to_string(),
+                "restart candidate finishing",
+            )
+        })?;
+        let operation: FinishOperation = serde_json::from_str(&line).map_err(|error| {
+            TypedFailure::invalid_argument(
+                format!("finishing operation: {error}"),
+                "pass one JSON operation per line",
+            )
+        })?;
+        match operation {
+            FinishOperation::Close => return Ok(ExitCode::SUCCESS),
+            FinishOperation::Select { joint, id } => {
+                if id.is_some_and(|id| !first.joints.iter().any(|joint| joint.id == id)) {
+                    return Err(TypedFailure::invalid_argument(
+                        "the selected id is not a current candidate",
+                        "choose a joint id from the candidate frame",
+                    ));
+                }
+                state.select(joint, id)?;
+            }
+            FinishOperation::Links { links } => state.set_links(links)?,
+            FinishOperation::Save => {
+                let frame = sample(&state)?;
+                let names = state
+                    .selected
+                    .iter()
+                    .map(|selected| {
+                        selected
+                            .map(|id| {
+                                frame
+                                    .joints
+                                    .iter()
+                                    .find(|joint| joint.id == id)
+                                    .and_then(|joint| joint.name.clone())
+                                    .filter(|name| !name.is_empty())
+                                    .ok_or_else(|| {
+                                        TypedFailure::invalid_argument(
+                                            "a selected candidate has no Unity name",
+                                            "choose a named candidate before saving",
+                                        )
+                                    })
+                            })
+                            .transpose()
+                    })
+                    .collect::<WbResult<Vec<_>>>()?;
+                let source = Source::new(
+                    "goal-visual-finish",
+                    common::workbench_version(),
+                    Provenance::Derived,
+                )
+                .with_command(common::command_line());
+                let binding = RoleBinding {
+                    role: "bone_links".into(),
+                    links: Some(state.links.clone()),
+                    joint_names: names,
+                    ..Default::default()
+                };
+                common::open_db()?.bind_visual_roles(&binary_id, vec![(binding, true)], &source)?;
+                print_line(&json!({"ok": true, "saved": true}))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            FinishOperation::Sample => {}
+        }
+        let frame = sample(&state)?;
+        print_line(&json!({
+            "frame": frame,
+            "selected": state.selected,
+            "semantic_links": state.links,
+        }))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// What to do about frames that are all the same.
 fn not_advancing_fix(failure: SceneFailure) -> &'static str {
     match failure {
@@ -635,4 +855,26 @@ fn print_line(value: &Value) -> WbResult<()> {
                 "keep the reader of stdout open until the command ends",
             )
         })
+}
+
+#[cfg(test)]
+mod finishing_tests {
+    use super::*;
+
+    #[test]
+    fn finishing_replacements_and_deletions_update_preview_links() {
+        let mut state = Finishing {
+            selected: vec![Some(100); 22],
+            links: vec![(0, 1), (1, 2)],
+        };
+        state.select(1, Some(200)).unwrap();
+        assert_eq!(state.candidate_links(), [[100, 200], [200, 100]]);
+        state.select(1, None).unwrap();
+        assert!(state.links.is_empty());
+        assert!(state.set_links(vec![(0, 1)]).is_err());
+        assert!(state.set_links(vec![(0, 0)]).is_err());
+        assert!(state.set_links(vec![(0, 22)]).is_err());
+        state.set_links(vec![(0, 2)]).unwrap();
+        assert_eq!(state.candidate_links(), [[100, 100]]);
+    }
 }

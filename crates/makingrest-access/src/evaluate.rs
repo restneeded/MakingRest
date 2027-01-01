@@ -236,6 +236,8 @@ pub struct CandidateFrame {
     pub hierarchy: u64,
     pub camera: EvaluatedRole,
     pub joints: Vec<CandidateJoint>,
+    /// The initial semantic-joint proposal, in `SemanticJoint` order.
+    pub proposal: Vec<Option<u64>>,
     pub links: Vec<[u64; 2]>,
 }
 
@@ -268,6 +270,20 @@ pub fn evaluate_candidates_at(
             "use only distinct joint identifiers from this candidate subtree",
         ));
     }
+    let proposal = ROBRUN_JOINT_NAMES
+        .iter()
+        .map(|name| {
+            let mut matches = hierarchy
+                .joints
+                .iter()
+                .filter(|joint| joint.name.as_deref() == Some(*name))
+                .map(|joint| joint.id);
+            match matches.next() {
+                Some(first) if matches.next().is_none() => Some(first),
+                _ => None,
+            }
+        })
+        .collect();
     let positions = unity::sample_candidate_joints(root, &hierarchy).ok_or_else(|| {
         TypedFailure::read_failed(
             native,
@@ -318,6 +334,7 @@ pub fn evaluate_candidates_at(
         hierarchy: hierarchy.address,
         camera,
         joints,
+        proposal,
         links: links.to_vec(),
     })
 }
