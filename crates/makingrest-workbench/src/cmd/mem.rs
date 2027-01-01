@@ -64,8 +64,8 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
-    /// Run up to 32 read, ptr, struct, modules, regions, unity_objects, unity_object and
-    /// unity_managed operations on one open target.
+    /// Run up to 32 read, ptr, struct, modules, regions, unity_gameobjects, unity_gameobject,
+    /// unity_objects, unity_object and unity_managed operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
     #[command(name = "unity-gameobjects")]
@@ -196,28 +196,41 @@ pub struct MemBatchArgs {
     /// `{"op":"modules"}`, `{"op":"regions"}`,
     /// `{"op":"unity_objects","name":"head","limit":64}` (both optional; `limit` up to 256),
     /// `{"op":"unity_object","addr":"0x1000"}`,
+    /// `{"op":"unity_gameobjects","module":"UnityPlayer.dll","rva":"0x10","name":"Player"}` (or
+    /// `gom`; `lists` as an array of offsets, `limit`, `max_nodes`),
+    /// `{"op":"unity_gameobject","addr":"0x1000"}`,
     /// `{"op":"unity_managed","addr":"0x20000"}`. The whole file is checked before the target is
     /// opened. Results keep its order, and an operation that fails does not stop the others.
     /// As in the single commands, a Unity object path that breaks off is a report with an
-    /// `error` in its `value`, and an address that has no managed object is one with `ok` false
-    /// and a `type_error`, not a failed operation.
+    /// `error` in its `value`, and an address that has no GameObject or managed object is one
+    /// with `ok` false and a `name_error`, `components_error` or `type_error`, not a failed
+    /// operation.
     ///
     /// An operation can have an `id`, and a later one can take a number from its `value`:
     /// `{"id":"p","op":"read","module":"game.exe","rva":"0x10","type":"ptr"}`, then
     /// `{"op":"struct","addr":"$p.value","layout":"health=0x4:u32"}`. This works in `addr`,
-    /// `rva`, `base`, `ptr`, `len`, and each of `offsets`, also as `{"from":"p","path":"value"}`.
+    /// `rva`, `gom`, `base`, `ptr`, `len`, and each of `offsets`, also as
+    /// `{"from":"p","path":"value"}`.
     /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`,
     /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
     /// `unity_object`. Without that number the operation fails with `BadReference`.
     ///
     /// `unity_managed` reports the class and the fields of a managed object, as
     /// `mem unity-managed` does. Its `addr` is a managed address that an earlier `value` has:
-    /// `view`, `movement` or `transform` of `unity_objects` and `unity_object`, or
-    /// `fields[0].value.address` of another `unity_managed`. `native_transform` and the nodes of
-    /// a hierarchy are native objects, which are not converted.
+    /// `view`, `movement` or `transform` of `unity_objects` and `unity_object`, `managed` of a
+    /// component of `unity_gameobjects` and `unity_gameobject`, or `fields[0].value.address` of
+    /// another `unity_managed`. `native_transform`, the nodes of a hierarchy, and `object` and
+    /// `native` of a GameObject are native objects, which are not converted.
     ///
-    /// The `addr` of `unity_object` and `unity_managed` also takes every item of a list, up to
-    /// 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
+    /// `unity_gameobjects` and `unity_gameobject` work with any Unity game. They lead from a scene
+    /// to the fields of a component: `{"id":"all","op":"unity_gameobjects","gom":"0x1000"}`,
+    /// `{"id":"go","op":"unity_gameobject","addr":"$all.objects[0].object"}`, then
+    /// `{"op":"unity_managed","addr":"$go.components[*].managed"}`. A component without a
+    /// managed object fails alone. For one component of each GameObject, inspect
+    /// `$all.objects[*].object` and refer to `$go.items[*].value.components[1].managed`.
+    ///
+    /// The `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes every item
+    /// of a list, up to 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
     /// `{"op":"unity_object","addr":"$units.objects[*].view"}`. Its `value` is
     /// `{count, succeeded, failed, items}`, where each of `items` has `index`, `ok`, and `value`
     /// or an error. It succeeds if one item does. An empty list fails with `BadReference`, and
@@ -406,43 +419,82 @@ fn game_objects_report(
     args: &MemUnityGameObjectsArgs,
     open: impl FnOnce() -> WbResult<Box<dyn MemoryAccess>>,
 ) -> WbResult<Value> {
-    let gom = args.gom.as_deref().map(parse_num).transpose()?;
-    if gom.is_none() && (args.module.is_none() || args.rva.is_none()) {
-        return Err(TypedFailure::invalid_argument(
-            "no GameObjectManager was given",
-            "pass --module UnityPlayer.dll --rva <hex> of its pointer, or --gom <hex>",
-        ));
-    }
-    if let Some(rva) = &args.rva {
-        parse_num(rva)?;
-    }
-    let mut lists = args
-        .lists
-        .iter()
-        .map(|list| parse_num(list))
-        .collect::<WbResult<Vec<_>>>()?;
-    if lists.is_empty() {
-        lists = GAME_OBJECT_LISTS.to_vec();
-    }
-    let mut query = GameObjectQuery {
-        manager: GameObjectManager::At(gom.unwrap_or(0)),
-        lists: &lists,
-        name: args.name.as_deref(),
+    let manager = match (&args.gom, &args.module, &args.rva) {
+        (Some(gom), ..) => ManagerAt::Address(parse_num(gom)?),
+        (None, Some(module), Some(rva)) => {
+            ManagerAt::Pointer(AddressRef::module_rva(module.as_str(), parse_num(rva)?))
+        }
+        _ => {
+            return Err(TypedFailure::invalid_argument(
+                "no GameObjectManager was given",
+                "pass --module UnityPlayer.dll --rva <hex> of its pointer, or --gom <hex>",
+            ));
+        }
+    };
+    let lists = args.lists.iter().map(|list| parse_num(list));
+    let wanted = GameObjectList {
+        manager,
+        lists: lists.collect::<WbResult<_>>()?,
+        name: args.name.clone(),
         limit: args.limit,
         max_nodes: args.max_nodes,
-    };
-    query.check()?;
-    let root = open()?;
-    if gom.is_none() {
-        let (slot, _) = resolve_from_args(
-            root.as_ref(),
-            args.module.as_deref(),
-            args.rva.as_deref(),
-            None,
-        )?;
-        query.manager = GameObjectManager::PointedToBy(slot);
     }
-    inspect_game_objects(root.as_ref(), &query)
+    .checked()?;
+    let root = open()?;
+    wanted.report(root.as_ref(), |_| {
+        let (module, rva) = (args.module.as_deref(), args.rva.as_deref());
+        Ok(resolve_from_args(root.as_ref(), module, rva, None)?.0)
+    })
+}
+
+/// Where the GameObjectManager was said to be.
+enum ManagerAt {
+    Address(u64),
+    /// Where the pointer to it is in a module.
+    Pointer(AddressRef),
+}
+
+/// What `mem unity-gameobjects` and the `unity_gameobjects` of a batch list.
+struct GameObjectList {
+    manager: ManagerAt,
+    lists: Vec<u64>,
+    name: Option<String>,
+    limit: usize,
+    max_nodes: usize,
+}
+
+impl GameObjectList {
+    fn query(&self, manager: GameObjectManager) -> GameObjectQuery<'_> {
+        GameObjectQuery {
+            manager,
+            lists: &self.lists,
+            name: self.name.as_deref(),
+            limit: self.limit,
+            max_nodes: self.max_nodes,
+        }
+    }
+
+    /// Takes the usual lists if none were given, and refuses what is out of range.
+    fn checked(mut self) -> WbResult<Self> {
+        if self.lists.is_empty() {
+            self.lists = GAME_OBJECT_LISTS.to_vec();
+        }
+        self.query(GameObjectManager::At(0)).check()?;
+        Ok(self)
+    }
+
+    /// `resolve` gives the address of a pointer in a module.
+    fn report(
+        &self,
+        root: &dyn MemoryAccess,
+        resolve: impl FnOnce(&AddressRef) -> WbResult<u64>,
+    ) -> WbResult<Value> {
+        let manager = match &self.manager {
+            ManagerAt::Address(gom) => GameObjectManager::At(*gom),
+            ManagerAt::Pointer(slot) => GameObjectManager::PointedToBy(resolve(slot)?),
+        };
+        inspect_game_objects(root, &self.query(manager))
+    }
 }
 
 fn unity_game_object(args: MemUnityGameObjectArgs) -> Result<ExitCode, TypedFailure> {
@@ -1493,6 +1545,10 @@ fn default_unity_limit() -> usize {
     64
 }
 
+fn default_max_nodes() -> usize {
+    4096
+}
+
 /// One operation as a batch file gives it. The fields are the options of the command it is
 /// named after. The variants without fields have braces so that serde refuses extra ones.
 #[derive(Deserialize)]
@@ -1538,6 +1594,23 @@ enum RawOp {
     UnityObject {
         addr: BatchNumber,
     },
+    #[serde(rename = "unity_gameobjects")]
+    UnityGameObjects {
+        gom: Option<BatchNumber>,
+        module: Option<String>,
+        rva: Option<BatchNumber>,
+        #[serde(default)]
+        lists: Vec<BatchNumber>,
+        name: Option<String>,
+        #[serde(default = "default_unity_limit")]
+        limit: usize,
+        #[serde(default = "default_max_nodes")]
+        max_nodes: usize,
+    },
+    #[serde(rename = "unity_gameobject")]
+    UnityGameObject {
+        addr: BatchNumber,
+    },
     #[serde(rename = "unity_managed")]
     UnityManaged {
         addr: BatchNumber,
@@ -1567,6 +1640,8 @@ enum BatchOp {
         limit: usize,
     },
     UnityObject(u64),
+    UnityGameObjects(GameObjectList),
+    UnityGameObject(u64),
     UnityManaged(u64),
 }
 
@@ -1584,6 +1659,8 @@ impl BatchOp {
             Self::Regions => "regions",
             Self::UnityObjects { .. } => "unity_objects",
             Self::UnityObject(_) => "unity_object",
+            Self::UnityGameObjects(_) => "unity_gameobjects",
+            Self::UnityGameObject(_) => "unity_gameobject",
             Self::UnityManaged(_) => "unity_managed",
         }
     }
@@ -1661,6 +1738,40 @@ impl BatchOp {
                 Self::UnityObjects { name, limit }
             }
             RawOp::UnityObject { addr } => Self::UnityObject(addr.get()?),
+            RawOp::UnityGameObjects {
+                gom,
+                module,
+                rva,
+                lists,
+                name,
+                limit,
+                max_nodes,
+            } => {
+                let manager = match (gom, module, rva) {
+                    (Some(gom), None, None) => ManagerAt::Address(gom.get()?),
+                    (None, Some(module), Some(rva)) if !module.trim().is_empty() => {
+                        ManagerAt::Pointer(AddressRef::module_rva(module, rva.get()?))
+                    }
+                    _ => {
+                        return Err(TypedFailure::invalid_argument(
+                            "the GameObjectManager is missing or ambiguous",
+                            "give `module` and `rva` of the pointer to it, or `gom` alone",
+                        ));
+                    }
+                };
+                let lists = lists.iter().map(BatchNumber::get);
+                Self::UnityGameObjects(
+                    GameObjectList {
+                        manager,
+                        lists: lists.collect::<WbResult<_>>()?,
+                        name,
+                        limit,
+                        max_nodes,
+                    }
+                    .checked()?,
+                )
+            }
+            RawOp::UnityGameObject { addr } => Self::UnityGameObject(addr.get()?),
             RawOp::UnityManaged { addr } => Self::UnityManaged(managed_address(addr.get()?)?),
         })
     }
@@ -1712,6 +1823,10 @@ impl BatchOp {
             Self::UnityObject(address) => {
                 makingrest_access::evaluate::inspect_unity_object(root, *address)
             }
+            Self::UnityGameObjects(wanted) => {
+                wanted.report(root, |slot| binaries.resolve(root, slot))
+            }
+            Self::UnityGameObject(address) => Ok(inspect_game_object(root, *address)),
             Self::UnityManaged(address) => Ok(inspect_managed_object(root, *address)),
         }
     }
@@ -1757,8 +1872,8 @@ struct Planned {
 }
 
 impl Planned {
-    /// The reference that stands for every item of a list. Only `unity_object` and
-    /// `unity_managed` can have one, and then they have no other.
+    /// The reference that stands for every item of a list. Only `unity_object`,
+    /// `unity_gameobject` and `unity_managed` can have one, and then they have no other.
     fn wildcard(&self) -> Option<&Reference> {
         self.references.iter().find(|r| r.is_wildcard())
     }
@@ -1905,7 +2020,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -3217,6 +3332,384 @@ mod tests {
         assert_eq!(results[6]["value"], soldier);
     }
 
+    /// A scene whose manager lists `count` GameObjects `Unit_n` instead. Each has a component
+    /// without a managed object and then one with a `Soldier`, whose `health` is `100 + n`.
+    fn object_crowd(count: u64) -> UnityMemory {
+        let mut memory = unity_scene();
+        let soldier = memory.class("Game", "Soldier", 0);
+        memory.fields(soldier, &[("health", 0x10, INT, 0)]);
+        let mut link = GOM + 0x18;
+        for index in 0..count {
+            let at = memory.allocate(0x200);
+            let [object, name, components, bare, native, handle] =
+                [0x20, 0x80, 0xc0, 0x100, 0x140, 0x180].map(|offset| at + offset);
+            let managed = memory.instance(soldier);
+            memory.put(managed + 0x10, &(index as i32 + 100).to_le_bytes());
+            memory.put(name, format!("Unit_{index}\0").as_bytes());
+            memory.put(object + 0x30, &2u32.to_le_bytes());
+            for (address, value) in [
+                (link, at),
+                (at + 0x10, object),
+                (object + 0x20, components),
+                (object + 0x50, name),
+                (components + 8, bare),
+                (components + 0x18, native),
+                (native + 0x18, handle),
+                (handle, managed),
+            ] {
+                memory.pointer(address, value);
+            }
+            link = at + 8;
+        }
+        memory
+    }
+
+    fn address_of(value: &Value) -> u64 {
+        parse_num(value.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_game_object_list_reports_what_the_command_does() {
+        let (gom, rva) = (format!("0x{GOM:x}"), format!("0x{GOM_RVA:x}"));
+        let player = "UnityPlayer.dll";
+        let cases = [
+            (
+                json!({"op": "unity_gameobjects", "module": player, "rva": rva}),
+                &["--module", player, "--rva", &rva][..],
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": GOM}),
+                &["--gom", &gom],
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": gom, "name": "Unit_1", "limit": 256}),
+                &["--gom", &gom, "--name", "Unit_1", "--limit", "256"],
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": gom, "name": "nobody"}),
+                &["--gom", &gom, "--name", "nobody"],
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": gom, "limit": 2}),
+                &["--gom", &gom, "--limit", "2"],
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": gom, "lists": ["0x28", 24], "max_nodes": 3}),
+                &[
+                    "--gom",
+                    &gom,
+                    "--list",
+                    "0x28",
+                    "--list",
+                    "24",
+                    "--max-nodes",
+                    "3",
+                ],
+            ),
+            // No manager is there, which is a report as in the single command.
+            (
+                json!({"op": "unity_gameobjects", "gom": "0x10"}),
+                &["--gom", "0x10"],
+            ),
+        ];
+        let mut ops: Vec<Value> = cases.iter().map(|(op, _)| op.clone()).collect();
+        ops.push(json!({"id": "p", "op": "read", "module": player, "rva": rva, "type": "ptr"}));
+        ops.push(json!({"op": "unity_gameobjects", "gom": "$p.value"}));
+        ops.push(json!({"op": "unity_gameobjects", "module": "no.dll", "rva": 8}));
+        ops.push(json!({"op": "unity_gameobjects", "gom": gom, "select": ["ok", "objects[11].name", "lists[0].stopped", "objects[12].name"]}));
+        let (report, loaded) =
+            unity_batch(&json!(ops), Box::new(object_crowd(12)), Ok(scene_role()));
+        assert_eq!(loaded, 0);
+        let results = &report["results"];
+        for (index, (op, args)) in cases.iter().enumerate() {
+            let open = || Ok(Box::new(object_crowd(12)) as Box<dyn MemoryAccess>);
+            let single = game_objects_report(&game_objects_args(args), open).unwrap();
+            assert_eq!(results[index]["op"], "unity_gameobjects");
+            assert_eq!(results[index]["value"], single, "{op}");
+        }
+        let count = |index: usize| {
+            let value = &results[index]["value"];
+            (
+                value["objects"].as_array().unwrap().len(),
+                value["truncated"] == true,
+            )
+        };
+        // `Unit_1`, `Unit_10` and `Unit_11` have the name.
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6].map(count),
+            [
+                (12, false),
+                (12, false),
+                (3, false),
+                (0, false),
+                (2, true),
+                (3, true),
+                (0, false)
+            ]
+        );
+        assert_eq!(
+            results[0]["value"]["gom_pointer"],
+            format!("0x{GOM_POINTER:x}")
+        );
+        assert_eq!(results[6]["value"]["ok"], false);
+        assert_eq!(results[8]["value"], results[1]["value"]);
+        assert_eq!(results[9]["code"], "ModuleNotFound");
+        assert_eq!(
+            results[10]["value"],
+            json!({"ok": true, "objects[11].name": "Unit_11", "lists[0].stopped": "null"})
+        );
+        assert_eq!(results[10]["missing"][0]["path"], "objects[12].name");
+        assert_eq!(report["failed"], 1, "{report:#}");
+    }
+
+    #[test]
+    fn a_game_object_is_inspected_directly_and_by_reference() {
+        let scene = || {
+            let mut memory = unity_scene();
+            memory.classless_component();
+            memory
+        };
+        let ops = json!([
+            {"op": "unity_gameobject", "addr": ENTRY_OBJECT},
+            {"id": "all", "op": "unity_gameobjects", "gom": GOM, "select": ["ok"]},
+            {"id": "go", "op": "unity_gameobject", "addr": "$all.objects[0].object", "select": ["name", "components[1].managed_type.name"]},
+            {"op": "unity_gameobject", "addr": {"from": "go", "path": "object"}},
+            {"op": "unity_gameobject", "addr": UNREADABLE},
+            // A component is not turned into its GameObject.
+            {"op": "unity_gameobject", "addr": "$go.components[1].native"},
+            {"op": "unity_managed", "addr": "$go.components[*].managed"},
+            {"op": "unity_managed", "addr": "$all.objects[0].components[1].managed"},
+            {"op": "unity_gameobject", "addr": "$all.objects[1].object"},
+        ]);
+        let (report, loaded) = unity_batch(&ops, Box::new(scene()), Ok(scene_role()));
+        assert_eq!(
+            (loaded, &report["succeeded"], &report["failed"]),
+            (0, &json!(8), &json!(1)),
+            "{report:#}"
+        );
+        let memory = scene();
+        let entry = inspect_game_object(&memory, ENTRY_OBJECT);
+        let components = &entry["components"];
+        // The staged failure of one component stays in the report.
+        assert_eq!(
+            components[0]["managed_type_error"]["stage"],
+            "managed_class"
+        );
+        let results = &report["results"];
+        assert_eq!(results[0]["op"], "unity_gameobject");
+        assert_eq!(results[0]["value"], entry);
+        assert_eq!(
+            results[2]["value"],
+            json!({"name": "UnityEntry", "components[1].managed_type.name": "EntryBehaviour"})
+        );
+        assert_eq!(results[3]["value"], entry);
+        let nothing = &results[4]["value"];
+        assert_eq!(nothing, &inspect_game_object(&memory, UNREADABLE));
+        assert_eq!(nothing["ok"], false);
+        assert_eq!(nothing["name_error"]["stage"], "gameobject_name");
+        let native = address_of(&components[1]["native"]);
+        assert_eq!(results[5]["value"], inspect_game_object(&memory, native));
+        for index in [0, 1] {
+            let managed = address_of(&components[index]["managed"]);
+            let item = &results[6]["value"]["items"][index];
+            let object = inspect_managed_object(&memory, managed);
+            assert_eq!(item["value"], object);
+            assert_eq!(object["ok"], index == 1, "{object}");
+        }
+        assert_eq!(
+            results[7]["value"],
+            results[6]["value"]["items"][1]["value"]
+        );
+        assert_eq!(results[8]["code"], "BadReference");
+    }
+
+    #[test]
+    fn a_batch_goes_from_a_scene_to_components_to_fields() {
+        for count in [1, 256] {
+            let ops = json!([
+                {"id": "all", "op": "unity_gameobjects", "module": "UnityPlayer.dll", "rva": GOM_RVA, "limit": count, "select": ["ok"]},
+                {"id": "go", "op": "unity_gameobject", "addr": "$all.objects[*].object", "select": ["name"]},
+                {"op": "unity_gameobject", "addr": "$all.objects[*].object"},
+                {"op": "unity_managed", "addr": "$go.items[*].value.components[1].managed", "select": ["type.name", "fields[0].value"]},
+                {"op": "unity_managed", "addr": "$all.objects[*].components[1].managed"},
+            ]);
+            // This also asserts that the target is opened once.
+            let (report, loaded) =
+                unity_batch(&ops, Box::new(object_crowd(count)), Ok(scene_role()));
+            assert_eq!((loaded, &report["succeeded"]), (0, &json!(5)));
+            let results = &report["results"];
+            assert_eq!(results[0]["value"], json!({"ok": true}));
+            for index in 1..5 {
+                assert_eq!(results[index]["references"][0]["count"], count);
+                let value = &results[index]["value"];
+                assert_eq!(value["succeeded"], count, "{index}");
+                assert_eq!(value["items"].as_array().unwrap().len(), count as usize);
+            }
+            let memory = object_crowd(count);
+            for index in 0..count as usize {
+                let value = |op: usize| &results[op]["value"]["items"][index]["value"];
+                let object = value(2);
+                assert_eq!(object["name"], format!("Unit_{index}"));
+                let single = inspect_game_object(&memory, address_of(&object["object"]));
+                assert_eq!(object, &single);
+                assert_eq!(value(1), &json!({"name": object["name"]}));
+                assert_eq!(
+                    value(3),
+                    &json!({"type.name": "Soldier", "fields[0].value": index + 100})
+                );
+                let managed = address_of(&object["components"][1]["managed"]);
+                assert_eq!(value(4), &inspect_managed_object(&memory, managed));
+            }
+        }
+
+        let ops = json!([
+            {"id": "list", "op": "modules", "select": ["count"]},
+            {"op": "unity_gameobject", "addr": "$list.modules[*].base"},
+        ]);
+        // That root panics if it is read.
+        let (report, _) = unity_batch(&ops, Box::new(ManyModules(257)), no_scene_role());
+        let refused = &report["results"][1];
+        assert_failed_result(refused);
+        assert_eq!(refused["code"], "TooManyItems");
+        assert!(refused.get("value").is_none());
+    }
+
+    #[test]
+    fn a_bad_game_object_or_component_fails_alone() {
+        let mut memory = object_crowd(1);
+        let gom = GameObjectQuery {
+            manager: GameObjectManager::At(GOM),
+            lists: &GAME_OBJECT_LISTS,
+            name: None,
+            limit: 1,
+            max_nodes: 16,
+        };
+        let listed = inspect_game_objects(&memory, &gom).unwrap();
+        let listed = &listed["objects"][0];
+        let object = address_of(&listed["object"]);
+        let array = address_of(&listed["component_array"]);
+        // After the bare and the good component: a handle with null, one with a number that is no
+        // address, and a handle that cannot be read.
+        let extra = memory.allocate(0x180);
+        for (index, handle) in [(0, extra + 0x140), (1, extra + 0x148), (2, UNREADABLE)] {
+            let native = extra + index * 0x40;
+            memory.pointer(array + (index + 2) * 0x10 + 8, native);
+            memory.pointer(native + 0x18, handle);
+        }
+        memory.pointer(extra + 0x148, 0x10);
+        memory.put(object + 0x30, &5u32.to_le_bytes());
+        let table = memory.allocate(0x40);
+        for (index, word) in [object, 0, UNREADABLE, NATIVE, object]
+            .into_iter()
+            .enumerate()
+        {
+            memory.pointer(table + index as u64 * 8, word);
+        }
+        let single = |address| inspect_game_object(&memory, address);
+        let (good, native) = (single(object), single(NATIVE));
+        let unreadable = single(UNREADABLE);
+        let components = &good["components"];
+        assert_eq!(components.as_array().unwrap().len(), 5, "{good:#}");
+        let soldier = inspect_managed_object(&memory, address_of(&components[1]["managed"]));
+
+        let layout = "a=0:ptr,b=8:ptr,c=0x10:ptr,d=0x18:ptr,e=0x20:ptr";
+        let ops = json!([
+            {"id": "s", "op": "struct", "addr": table, "layout": layout},
+            {"id": "each", "op": "unity_gameobject", "addr": "$s.fields[*].value", "select": ["name"]},
+            {"op": "unity_gameobject", "addr": "$s.fields[*].value"},
+            {"op": "unity_gameobject", "addr": "$s.fields[1].value"},
+            {"id": "go", "op": "unity_gameobject", "addr": object},
+            {"op": "unity_managed", "addr": "$go.components[*].managed"},
+            // Native addresses are taken as they are, and have no class.
+            {"op": "unity_managed", "addr": "$go.components[*].native", "select": ["ok"]},
+            {"op": "unity_managed", "addr": "$each.items[*].value.components[1].managed"},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(memory), no_scene_role());
+        assert_eq!(
+            (&report["succeeded"], &report["failed"]),
+            (&json!(7), &json!(1)),
+            "{report:#}"
+        );
+        let results = &report["results"];
+        let items = |op: usize| &results[op]["value"]["items"];
+        for (index, expected) in [(0, &good), (2, &unreadable), (3, &native), (4, &good)] {
+            assert_eq!(&items(2)[index]["value"], expected, "{index}");
+        }
+        for bad in [&items(1)[1], &items(2)[1], &results[3]] {
+            assert_failed_result(bad);
+            assert_eq!(bad["code"], "BadReference", "{bad}");
+        }
+        assert_eq!(items(1)[2]["missing"][0]["path"], "name");
+
+        assert_eq!(results[4]["value"], good);
+        assert_eq!(items(5)[1]["value"], soldier);
+        for index in [0, 2, 3, 4] {
+            assert_failed_result(&items(5)[index]);
+            assert_eq!(items(5)[index]["code"], "BadReference");
+        }
+        for index in 0..5 {
+            assert_eq!(items(6)[index]["value"], json!({"ok": false}));
+        }
+        for index in [0, 4] {
+            assert_eq!(items(7)[index]["value"], soldier);
+        }
+        for index in [1, 2, 3] {
+            assert_eq!(items(7)[index]["code"], "BadReference");
+        }
+    }
+
+    #[test]
+    fn bad_game_object_references_do_not_open_the_target() {
+        for (op, why) in [
+            (
+                json!({"op": "unity_gameobject", "addr": "$all.components[*].native"}),
+                "has lists only in objects, lists",
+            ),
+            (
+                json!({"op": "unity_managed", "addr": "$go.objects[*].managed"}),
+                "has lists only in components",
+            ),
+            (
+                json!({"op": "unity_managed", "addr": "$each.components[*].managed"}),
+                "has lists only in items",
+            ),
+            (
+                json!({"op": "unity_managed", "addr": "$all.objects[*].components[*].managed"}),
+                "more than one index [*]",
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": "$all.objects[*].object"}),
+                "`unity_gameobject`",
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": "$all.gom", "limit": 257}),
+                "limit 257",
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": "$all.gom", "rva": 8}),
+                "ambiguous",
+            ),
+            (
+                json!({"op": "unity_gameobjects", "gom": 1, "lists": ["$all.gom"]}),
+                "",
+            ),
+        ] {
+            let ops = json!([
+                {"id": "all", "op": "unity_gameobjects", "gom": GOM},
+                {"id": "go", "op": "unity_gameobject", "addr": "$all.objects[0].object"},
+                {"id": "each", "op": "unity_gameobject", "addr": "$all.objects[*].object"},
+                op,
+            ])
+            .to_string();
+            let failure =
+                batch_report(&ops, || panic!("opened for {ops}"), || None, no_scene).unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument", "{ops}");
+            let message = &failure.message;
+            assert!(message.starts_with("batch operation 3: "), "{message}");
+            assert!(message.contains(why), "{ops}: {message}");
+        }
+    }
+
     #[test]
     fn managed_operations_do_not_share_a_class_index() {
         // Each has an enum that is looked up by its handle, that of `Broken` without success.
@@ -3723,6 +4216,26 @@ mod tests {
             json!({"op": "unity_object", "addr": "zz"}),
             json!({"op": "unity_object", "addr": null}),
             json!({"op": "unity_object", "addr": 1, "module": "a.dll"}),
+            json!({"op": "unity_gameobjects"}),
+            json!({"op": "unity-gameobjects", "gom": 8}),
+            json!({"op": "unity_gameobjects", "gom": "zz"}),
+            json!({"op": "unity_gameobjects", "module": "a.dll"}),
+            json!({"op": "unity_gameobjects", "module": " ", "rva": 8}),
+            json!({"op": "unity_gameobjects", "rva": 8}),
+            json!({"op": "unity_gameobjects", "gom": 8, "module": "a.dll", "rva": 8}),
+            json!({"op": "unity_gameobjects", "gom": 8, "lists": [0]}),
+            json!({"op": "unity_gameobjects", "gom": 8, "lists": ["zz"]}),
+            json!({"op": "unity_gameobjects", "gom": 8, "lists": vec![8; 17]}),
+            json!({"op": "unity_gameobjects", "gom": 8, "limit": 0}),
+            json!({"op": "unity_gameobjects", "gom": 8, "limit": 257}),
+            json!({"op": "unity_gameobjects", "gom": 8, "max_nodes": 0}),
+            json!({"op": "unity_gameobjects", "gom": 8, "max_nodes": 65537}),
+            json!({"op": "unity_gameobjects", "gom": 8, "name": 1}),
+            json!({"op": "unity_gameobjects", "gom": 8, "addr": 1}),
+            json!({"op": "unity_gameobject"}),
+            json!({"op": "unity_gameobject", "addr": "zz"}),
+            json!({"op": "unity_gameobject", "addr": null}),
+            json!({"op": "unity_gameobject", "addr": 1, "limit": 1}),
             json!({"op": "unity_managed"}),
             json!({"op": "unity-managed", "addr": "0x10000"}),
             json!({"op": "unity_managed", "addr": "zz"}),

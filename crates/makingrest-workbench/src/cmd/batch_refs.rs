@@ -2,8 +2,8 @@
 //! `{"from": "id", "path": "path"}` stands for a number in the `value` of an earlier
 //! operation. Everything but that number is checked before the target is opened.
 //!
-//! In `addr` of `unity_object` and `unity_managed` one index can be `[*]`, which stands for every
-//! item of a list.
+//! In `addr` of `unity_object`, `unity_gameobject` and `unity_managed` one index can be `[*]`, which
+//! stands for every item of a list.
 //! `select` uses the same paths to name the parts of a `value` that are reported.
 
 use makingrest_wbcore::{TypedFailure, WbResult};
@@ -21,7 +21,7 @@ pub(super) const MAX_ITEMS: usize = 256;
 /// Most paths of one `select`.
 const MAX_SELECTED: usize = 32;
 
-const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object` and `unity_managed` also takes one [*], such as \"$units.objects[*].view\"";
+const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes one [*], such as \"$units.objects[*].view\"";
 
 const SELECT_SYNTAX: &str = "write `select` as an array of 1 to 32 different paths in the operation's `value`, such as [\"view\", \"hierarchy.nodes[0].name\"]";
 
@@ -132,7 +132,7 @@ fn valid_id(id: &str) -> bool {
 
 /// Whether an operation is one whose `addr` can have a `[*]`.
 fn takes_each(op: &str) -> bool {
-    matches!(op, "unity_object" | "unity_managed")
+    matches!(op, "unity_object" | "unity_gameobject" | "unity_managed")
 }
 
 /// Finds the references of operation `index` and puts a number that is valid everywhere in
@@ -154,7 +154,8 @@ pub(super) fn take_references(
         Some("read") => &["rva", "addr", "len"],
         Some("ptr") => &["base", "len"],
         Some("struct") => &["ptr", "rva", "addr"],
-        Some("unity_object" | "unity_managed") => &["addr"],
+        Some("unity_gameobjects") => &["gom", "rva"],
+        Some("unity_object" | "unity_gameobject" | "unity_managed") => &["addr"],
         _ => &[],
     };
     let mut slots: Vec<Slot> = fields
@@ -209,7 +210,7 @@ pub(super) fn take_references(
             1 if expands => {}
             1 => {
                 return Err(bad_path(
-                    "has the index [*], which only `addr` of `unity_object` and `unity_managed` takes",
+                    "has the index [*], which only `addr` of `unity_object`, `unity_gameobject` and `unity_managed` takes",
                 ));
             }
             _ => return Err(bad_path("has more than one index [*]")),
@@ -219,7 +220,7 @@ pub(super) fn take_references(
             from,
             from_id: id.to_string(),
             path,
-            address: slot == Slot::Field("addr")
+            address: matches!(slot, Slot::Field("addr" | "gom"))
                 || matches!(slot, Slot::Field("base" | "ptr")) && !in_module,
         });
         slot.put(op, placeholder);
@@ -417,6 +418,8 @@ impl Reference {
             _ if expanded => &["items"],
             "unity_object" => &["hierarchy"],
             "unity_objects" => &["objects"],
+            "unity_gameobjects" => &["objects", "lists"],
+            "unity_gameobject" => &["components"],
             "unity_managed" => &["fields", "classes"],
             "modules" => &["modules"],
             "regions" => &["regions"],

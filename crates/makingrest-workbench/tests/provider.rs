@@ -3161,6 +3161,79 @@ fn game_object_types_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn a_game_object_batch_reads_the_same_from_a_process_and_through_dma() {
+    let (env, mount) = Env::with_unity_scene(UnityMemory::classless_component);
+    let file = env.dir.path().join("ops.json");
+    let file = file.to_str().unwrap();
+    let run = |env: &Env, moved: u64, target: &[&str]| {
+        let (gom, object) = (GOM - BASE + moved, ENTRY_OBJECT - BASE + moved);
+        let ops = json!([
+            {"id": "all", "op": "unity_gameobjects", "gom": gom, "lists": ["0x18"], "name": "Entry"},
+            {"id": "go", "op": "unity_gameobject", "addr": "$all.objects[0].object"},
+            {"op": "unity_gameobject", "addr": object},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": ["name", "components[1].managed_type"]},
+            {"op": "unity_managed", "addr": "$go.components[*].managed", "select": ["object", "type.name"]},
+        ]);
+        std::fs::write(file, ops.to_string()).unwrap();
+        let args = [&["mem", "batch", "--batch-file", file], target].concat();
+        let report = env.dma_ok(&mount, &args);
+        assert_eq!(report["succeeded"], 5, "{report}");
+        report
+    };
+    let dma = run(&env, BASE, &["--session"]);
+
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    memory.classless_component();
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let target = ["--pid", &pid(), "--root", "process"];
+    let mut local = run(&Env::new(), moved, &target);
+    move_back(&mut local, moved, memory.0.len() as u64);
+    std::hint::black_box(&words);
+
+    assert_eq!(dma["root"]["kind"], "dma", "{dma}");
+    assert_eq!(local["root"]["kind"], "process", "{local}");
+    let results = &dma["results"];
+    for index in 0..5 {
+        assert_eq!(local["results"][index]["value"], results[index]["value"]);
+    }
+    let (gom, object) = (format!("0x{GOM:x}"), format!("0x{ENTRY_OBJECT:x}"));
+    for (index, args) in [
+        (
+            0,
+            &[
+                "mem",
+                "unity-gameobjects",
+                "--session",
+                "--gom",
+                &gom,
+                "--list",
+                "0x18",
+                "--name",
+                "Entry",
+            ][..],
+        ),
+        (
+            1,
+            &["mem", "unity-gameobject", "--session", "--addr", &object],
+        ),
+        (
+            2,
+            &["mem", "unity-gameobject", "--session", "--addr", &object],
+        ),
+    ] {
+        assert_eq!(results[index]["value"], env.dma_ok(&mount, args));
+    }
+    let items = &results[4]["value"]["items"];
+    assert!(items[0]["value"]["object"].is_string(), "{items}");
+    assert_eq!(items[0]["missing"][0]["path"], "type.name", "{items}");
+    assert_eq!(items[1]["value"]["type.name"], "EntryBehaviour", "{items}");
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn a_unity_object_reads_the_same_from_a_process_and_through_dma() {
     let (env, mount) = Env::with_unity_target();
     let file = env.dir.path().join("ops.json");

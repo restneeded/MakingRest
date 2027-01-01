@@ -517,6 +517,17 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
         (r#"{"op":"unity_objects","limit":0}"#, "limit 0"),
         (r#"{"op":"unity_object"}"#, "missing field `addr`"),
         (r#"{"op":"unity_object","addr":"zz"}"#, "zz"),
+        (r#"{"op":"unity_gameobjects"}"#, "GameObjectManager"),
+        (
+            r#"{"op":"unity_gameobjects","gom":8,"limit":257}"#,
+            "limit 257",
+        ),
+        (r#"{"op":"unity_gameobject"}"#, "missing field `addr`"),
+        (r#"{"op":"unity_gameobject","addr":"zz"}"#, "zz"),
+        (
+            r#"{"op":"unity_gameobject","addr":"$a.objects[*].object"}"#,
+            "a `read` operation has no list",
+        ),
         (r#"{"op":"unity_managed"}"#, "missing field `addr`"),
         (r#"{"op":"unity_managed","addr":"zz"}"#, "zz"),
         (
