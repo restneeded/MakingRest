@@ -822,7 +822,7 @@ fn other_fields_say_why_they_have_no_value() {
     assert_eq!(
         states,
         [
-            "static",
+            "static_unavailable",
             "thread_static",
             "literal",
             "value_type_unresolved",
@@ -1498,7 +1498,7 @@ fn at_most_512_members_are_below_one_field() {
 }
 
 #[test]
-fn static_members_of_a_struct_stay_metadata() {
+fn members_of_a_struct_that_are_not_in_it_are_not_read_from_it() {
     let inline = Inline::of_struct(&[
         // Their values would be read from the object if they were instance fields.
         ("shared", 0x10, INT | STATIC, 0),
@@ -1517,7 +1517,7 @@ fn static_members_of_a_struct_stay_metadata() {
     assert_eq!(
         states,
         [
-            "static",
+            "static_unavailable",
             "thread_static",
             "literal",
             "placement_unknown",
@@ -3038,4 +3038,295 @@ fn arrays_in_structs_in_arrays_are_read_to_the_depth_limit() {
     assert!(field.to_string().len() < 160 * 1024);
     assert!(field["value"]["returned"].as_u64().unwrap() > 0);
     assert_eq!(field["value"]["budget_exhausted"], true);
+}
+
+/// The states, errors' stages or values of the fields of a report or struct.
+fn outcomes(report: &Value) -> Vec<Value> {
+    let fields = report["fields"].as_array().unwrap();
+    fields
+        .iter()
+        .map(|field| match field.get("value_error") {
+            Some(error) => error["stage"].clone(),
+            None => field.get("value_state").unwrap_or(&field["value"]).clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn static_fields_of_every_supported_kind_decode() {
+    let mut inline = Inline::of_enum("Mode", 0x07 << 16);
+    let [base, value_type, _] = inline.system;
+    // The type of a static field has the static bit, so it is never the one that a class embeds. Only
+    // a generic instance leads to its class.
+    let mode_class = inline.class;
+    let (spot_class, _) = inline.value_class(
+        "Spot",
+        value_type,
+        &[("x", 0x10, INT, 0), ("y", 0x14, INT, 0)],
+    );
+    let memory = &mut inline.memory;
+    let [mode, spot] = [mode_class, spot_class].map(|class| {
+        let generic = memory.allocate(0x20);
+        memory.pointer(generic + 0x18, class);
+        memory.pointer(class + 0x60, generic);
+        generic
+    });
+    let element = memory.managed_type(INT, 0);
+    let (list_class, generic) = memory.list_class(base, element);
+    let words: Vec<u8> = [4i32, 5, 6]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let (list, array) = memory.list(list_class, element, 2, 3, &words);
+    let text = string(memory, 2, &[0x48, 0xe9]);
+    let class = memory.class("Game", "\u{e000}\u{200b}c", base);
+    memory.fields(
+        class,
+        &[
+            // The first is where an object would have its header.
+            ("\u{e000}a", 0, INT | STATIC, 0),
+            ("text", 0x8, STRING | STATIC, 0),
+            ("mode", 0x10, GENERIC | VALUE_TYPE | STATIC, mode),
+            ("owner", 0x18, CLASS | STATIC, 0),
+            ("none", 0x20, CLASS | STATIC, 0),
+            ("spot", 0x28, GENERIC | VALUE_TYPE | STATIC, spot),
+            ("array", 0x30, SZARRAY | STATIC, element),
+            ("list", 0x38, GENERIC | STATIC, generic),
+            ("own", 0x10, INT, 0),
+            // Its data is a metadata handle, which is not followed.
+            ("plain", 0x28, VALUE | STATIC, HANDLE),
+        ],
+    );
+    let object = memory.instance(class);
+    memory.put(object + 0x10, &[99]);
+    let storage = memory.statics(class, 0x40);
+    memory.put(storage, &(-3i32).to_le_bytes());
+    memory.pointer(storage + 0x8, text);
+    memory.put(storage + 0x10, &[0x34, 0x12, 0xff]);
+    memory.pointer(storage + 0x18, object);
+    memory.put(storage + 0x28, &[7, 0, 0, 0, 8]);
+    memory.pointer(storage + 0x30, array);
+    memory.pointer(storage + 0x38, list);
+
+    let report = inspect_managed_object(memory, object);
+    assert_eq!(report["ok"], true, "{report}");
+    let value = |index: usize| &report["fields"][index]["value"];
+    assert_eq!(report["fields"][0]["placement"], "static");
+    assert_eq!(value(0), -3, "{report}");
+    assert_eq!(value(1)["text"], "H\u{e9}");
+    assert_eq!(value(2)["value"], 0x1234, "{report}");
+    assert_eq!(value(2)["enum_type"]["name"], "Mode");
+    assert_eq!(value(3)["address"], hex(object));
+    assert_eq!(value(3)["managed_type"], report["type"]);
+    assert_eq!(report["fields"][4].get("value"), Some(&Value::Null));
+    assert_eq!(value(5)["struct_type"]["name"], "Spot", "{report}");
+    assert_eq!(outcomes(value(5)), [7, 8]);
+    assert_eq!(value(6)["length"], 3, "{report}");
+    assert_eq!(value(6)["items"][2], json!({"index": 2, "value": 6}));
+    assert_eq!(value(7)["length"], 2, "{report}");
+    assert_eq!(value(7)["capacity"], 3);
+    assert_eq!(value(7)["items"][1], json!({"index": 1, "value": 5}));
+    assert_eq!(value(8), 99);
+    assert_eq!(report["fields"][9]["value_state"], "value_type_unresolved");
+    assert_eq!(
+        report["values"],
+        json!({"decoded": 9, "metadata_only": 1, "errors": 0})
+    );
+}
+
+#[test]
+fn each_class_has_its_own_static_storage() {
+    let mut memory = UnityMemory::new();
+    let base = memory.class("Game", "\u{e000}b", 0);
+    let middle = memory.class("Game", "Middle", base);
+    let leaf = memory.class("Game", "\u{e000}c", middle);
+    for class in [base, middle, leaf] {
+        memory.fields(class, &[("\u{200b}s", 0x8, INT | STATIC, 0)]);
+    }
+    let object = memory.instance(leaf);
+    for (class, value) in [(base, 1), (leaf, 3)] {
+        let storage = memory.statics(class, 0x10);
+        memory.put(storage + 8, &[value]);
+    }
+    // The storage that the others have does not stand in for a missing one.
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(
+        outcomes(&report),
+        [json!(1), json!("static_unavailable"), json!(3)],
+        "{report}"
+    );
+    let storage = memory.statics(middle, 0x10);
+    memory.put(storage + 8, &[2]);
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(outcomes(&report), [1, 2, 3], "{report}");
+    for (index, class) in [base, middle, leaf].into_iter().enumerate() {
+        let declaring = &report["fields"][index]["declaring_class"];
+        assert_eq!(declaring["class"], hex(class));
+    }
+}
+
+#[test]
+fn bad_static_storage_is_an_error_of_the_static_fields_only() {
+    let fields = [
+        ("shared", 0, INT | STATIC, 0),
+        ("far", 0x7fff_0000, INT | STATIC, 0),
+        ("per_thread", -1, INT | STATIC, 0),
+        ("constant", 0, INT | LITERAL, 0),
+        ("good", 0x10, INT, 0),
+    ];
+    let (mut memory, object, class) = object(&fields);
+    memory.put(object + 0x10, &[5]);
+    let storage = memory.allocate(0x10);
+    memory.put(storage, &[6]);
+    let (fields, address, value) = (
+        json!("managed_static_fields"),
+        json!("managed_static_address"),
+        json!("managed_field_value"),
+    );
+    let none = json!("static_unavailable");
+    for (pointer, shared, far) in [
+        (0, &none, &none),
+        (8, &fields, &fields),
+        (storage + 4, &fields, &fields),
+        (u64::MAX - 7, &fields, &fields),
+        (0x7fff_ffff_0000, &fields, &fields),
+        // The far field would be past the end of user space.
+        (0x7fff_fffe_fff8, &value, &address),
+        (HANDLE, &value, &value),
+        (storage, &json!(6), &value),
+    ] {
+        memory.pointer(class + 0xb8, pointer);
+        let report = inspect_managed_object(&memory, object);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["field_errors"], 0);
+        assert_eq!(
+            outcomes(&report),
+            [
+                shared.clone(),
+                far.clone(),
+                json!("thread_static"),
+                json!("literal"),
+                json!(5)
+            ],
+            "{report}"
+        );
+        for field in &report["fields"].as_array().unwrap()[..2] {
+            let error = &field["value_error"];
+            if error["stage"] == fields {
+                assert_eq!(error["address"], hex(pointer));
+                assert_eq!(error["error"]["code"], "InvalidManagedStatic");
+            } else if error["stage"] == value {
+                let offset = field["offset"].as_u64().unwrap();
+                assert_eq!(error["address"], hex(pointer + offset));
+                assert_eq!(error["error"]["code"], "ReadFailed");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_static_pointer_is_an_error_of_each_static_field() {
+    let (mut memory, object, class) = object(&[
+        ("a", 0, INT | STATIC, 0),
+        ("b", 4, INT | STATIC, 0),
+        ("good", 0x10, INT, 0),
+    ]);
+    memory.statics(class, 0x10);
+    // The pointer is read once, and its error is that of each field.
+    let memory = Unreadable(memory, class + 0xb8);
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(
+        outcomes(&report),
+        [
+            json!("managed_static_fields"),
+            json!("managed_static_fields"),
+            json!(0)
+        ],
+        "{report}"
+    );
+    let error = &report["fields"][0]["value_error"];
+    assert_eq!(error["address"], hex(class + 0xb8), "{error}");
+    assert_eq!(error["error"]["code"], "ReadFailed");
+    assert_eq!(report["values"]["errors"], 2);
+}
+
+/// Fails every read that starts at an address.
+struct Unreadable(UnityMemory, u64);
+
+impl MemoryAccess for Unreadable {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.0.modules()
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        if address == self.1 {
+            return Err(TypedFailure::read_failed(address, len, "unreadable"));
+        }
+        self.0.read(address, len)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+#[test]
+fn static_members_of_a_struct_come_from_its_own_class() {
+    // Like UnityEngine.Vector3, which has static fields of its own type.
+    let mut inline = Inline::of_struct(&[
+        ("x", 0x10, INT, 0),
+        ("count", 0x10, INT | STATIC, 0),
+        ("zero", 0x18, VALUE, 0),
+        ("text", 0x20, STRING | STATIC, 0),
+    ]);
+    let (own, class) = (inline.class + 0x20, inline.class);
+    let text = string(&mut inline.memory, 1, &[0x41]);
+    let member = inline.member(0x10);
+    inline.memory.put(member, &[1]);
+    // Another type of the same class, which has the static bit.
+    let generic = inline.memory.allocate(0x20);
+    inline.memory.pointer(generic + 0x18, class);
+    inline.memory.pointer(class + 0x60, generic);
+    let shared = inline
+        .memory
+        .managed_type(GENERIC | VALUE_TYPE | STATIC, generic);
+    inline.memory.field_type(class, 2, shared);
+    let owner_storage = inline.memory.statics(inline.owner, 0x40);
+    inline.memory.put(owner_storage + 0x10, &[0xee]);
+    let storage = inline.memory.statics(class, 0x40);
+    inline.memory.put(storage + 0x10, &[2]);
+    inline.memory.put(storage + 0x18, &[3]);
+    inline.memory.pointer(storage + 0x20, text);
+
+    let field = inline.field();
+    let members = &field["value"]["fields"];
+    assert_eq!(members[0]["value"], 1, "{field}");
+    assert_eq!(members[1]["value"], 2, "{field}");
+    assert_eq!(members[2]["value_state"], "static_struct_recursion");
+    assert_eq!(members[2]["struct_type"]["class"], hex(class));
+    assert_eq!(members[3]["value"]["text"], "A", "{field}");
+
+    // An object of the struct is no struct that is already reported, so its static one is read.
+    inline.memory.instance_at(inline.object, class);
+    let report = inspect_managed_object(&inline.memory, inline.object);
+    let zero = &report["fields"][2]["value"];
+    assert_eq!(zero["struct_type"]["class"], hex(class), "{report}");
+    assert_eq!(zero["fields"][0]["value"], 3, "{report}");
+    assert_eq!(zero["fields"][1]["value"], 2);
+    assert_eq!(zero["fields"][2]["value_state"], "static_struct_recursion");
+
+    // The type that the class embeds is still that of an instance member, which is an error.
+    inline.memory.instance_at(inline.object, inline.owner);
+    inline.memory.field_type(class, 2, own);
+    let field = inline.field();
+    let error = &field["value"]["fields"][2]["value_error"];
+    assert_eq!(error["stage"], "managed_struct_cycle", "{field}");
 }

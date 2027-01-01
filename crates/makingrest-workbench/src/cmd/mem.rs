@@ -74,15 +74,16 @@ pub enum MemCmd {
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
-    /// values of primitive, string, reference, enum and struct instance fields. References are
-    /// identified, not followed. The members of a struct are its `value.fields`, up to 4 structs
-    /// deep and 512 per field of the object, with offsets that count a 0x10-byte object header.
-    /// A one-dimensional array has its `length` and up to 64 `items`, and all arrays together up to
+    /// values of primitive, string, reference, enum and struct fields. References are identified,
+    /// not followed. The members of a struct are its `value.fields`, up to 4 structs deep and 512
+    /// per field of the object, with offsets that count a 0x10-byte object header. A
+    /// one-dimensional array has its `length` and up to 64 `items`, and all arrays together up to
     /// 1024 items and 128 KiB. A `List<T>` field is read like an array, with its size as `length`
     /// and its `capacity`. Items that are structs have up to 512 members each, and are only read if
-    /// the live classes agree on their size, or `element_size_error` says why not. Static fields,
-    /// other collections and multidimensional arrays are not read, nor enums and structs whose
-    /// class is not found, as `value_state` says.
+    /// the live classes agree on their size, or `element_size_error` says why not. Static fields
+    /// are read from the storage of the class that declares them, and are `static_unavailable` if
+    /// it has none yet. Constants, thread-static fields, other collections and multidimensional
+    /// arrays are not read, nor enums and structs whose class is not found, as `value_state` says.
     UnityManaged(MemUnityManagedArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),

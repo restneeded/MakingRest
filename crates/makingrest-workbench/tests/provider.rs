@@ -2653,6 +2653,10 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("spots", 0x90, 0x1d << 16, 0),
             ("list", 0x98, 0x15 << 16, 0),
             ("bad_list", 0xa0, 0x15 << 16, 0),
+            ("count", 0, INT | 0x10, 3),
+            ("motto", 0x8, 0x0e << 16 | 0x10, 0),
+            ("all", 0x10, 0x15 << 16 | 0x10, 0),
+            ("bad_static", 0x18, 0x0e << 16 | 0x10, 0),
         ],
     );
     let system = memory.class("System", "Object", 0);
@@ -2689,6 +2693,7 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
                     ("mode", 0x20, VALUE, 0),
                     ("inner", 0x28, VALUE, 0),
                     ("owner", 0x38, 0x12 << 16, 0),
+                    ("made", 0, INT | 0x10, 3),
                 ],
             );
             memory.field_type(inline, 3, mode);
@@ -2739,6 +2744,13 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
         memory.field_type(class, index, ty);
         memory.list(list_class, text, size, 3, &words).0
     });
+    let ty = memory.managed_type(0x15 << 16 | 0x10, generic);
+    memory.field_type(class, 17, ty);
+    let statics = memory.statics(class, 0x20);
+    memory.put(statics, &(-6i32).to_le_bytes());
+    for (offset, pointer) in [(0x8, string), (0x10, lists[0]), (0x18, 0x13)] {
+        memory.pointer(statics + offset, pointer);
+    }
     // The last name is right at the end of the memory, which is that of a page.
     let array = memory.field_array(class);
     let end = memory.0.len().next_multiple_of(0x1000);
@@ -2807,7 +2819,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     }
     assert_eq!(dma["ok"], true, "{dma}");
     assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
-    assert_eq!(dma["field_count"], 17, "{dma}");
+    assert_eq!(dma["field_count"], 21, "{dma}");
     assert_eq!(dma["field_errors"], 1, "{dma}");
     let fields = &dma["fields"];
     assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
@@ -2844,6 +2856,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     let error = &inner["fields"][1]["value_error"];
     assert_eq!(error["stage"], "managed_string", "{dma}");
     assert_eq!(members[5]["value"]["address"], dma["object"], "{dma}");
+    assert_eq!(members[6]["value_state"], "static_unavailable", "{dma}");
     assert_eq!(fields[11]["value_state"], "value_type_unresolved", "{dma}");
     let texts = &fields[12]["value"];
     assert_eq!(texts["item_errors"], 1, "{dma}");
@@ -2861,6 +2874,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
         assert_eq!(members[0]["value"], id, "{dma}");
         let x = &members[4]["value"]["fields"][0]["value"];
         assert_eq!(*x, if id == 0 { 0 } else { id + 10 }, "{dma}");
+        assert_eq!(members[6]["value_state"], "static", "{dma}");
         let text = &members[2];
         match index {
             1 => assert_eq!(text["value_error"]["stage"], "managed_string"),
@@ -2879,9 +2893,15 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(error["stage"], "managed_list_size", "{dma}");
     assert_eq!(error["list"]["count"], 4, "{dma}");
     assert_eq!(error["list"]["capacity"], 3, "{dma}");
+    assert_eq!(fields[17]["placement"], "static", "{dma}");
+    assert_eq!(fields[17]["value"], -6, "{dma}");
+    assert_eq!(fields[18]["value"]["text"], "H\u{e9}", "{dma}");
+    assert_eq!(fields[19]["value"], *list, "{dma}");
+    let error = &fields[20]["value_error"];
+    assert_eq!(error["stage"], "managed_string", "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 12, "metadata_only": 3, "errors": 2})
+        json!({"decoded": 15, "metadata_only": 3, "errors": 3})
     );
     env.no_local_provider_was_used();
 }

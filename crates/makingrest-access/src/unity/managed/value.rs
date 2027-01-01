@@ -1,8 +1,10 @@
-//! Reads what an instance field of a managed object holds. A reference is identified, not followed.
+//! Reads what a field of a managed object, or a static one of its class, holds. A reference is
+//! identified, not followed.
 
 use super::array::read_array;
 use super::inline_struct::Reader;
 use super::list::read_list;
+use super::static_storage::static_address;
 use super::value_type::{ClassKind, ValueClass, read_value_type};
 use super::{
     FieldInfo, TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, TypeInfo, managed_class,
@@ -35,7 +37,8 @@ pub(super) enum FieldValue {
 
 use FieldValue::{Read, Skipped};
 
-/// Reads what `field` has in `object`, if it is an instance field of a supported type.
+/// Reads what `field` has in `object`, or in the class that declares it if it is static, if its type
+/// is supported.
 pub(super) fn read_field(
     reader: &mut Reader,
     object: u64,
@@ -43,7 +46,9 @@ pub(super) fn read_field(
 ) -> Result<FieldValue, Value> {
     let placement = field.placement;
     match placement {
-        Some("instance") | None => {}
+        // It is the same for every item of an array, and would use up what those may report.
+        Some("static") if reader.in_item() => return Ok(Skipped("static")),
+        Some("instance" | "static") | None => {}
         Some(elsewhere) => return Ok(Skipped(elsewhere)),
     }
     let Some(ty) = &field.ty else {
@@ -57,7 +62,23 @@ pub(super) fn read_field(
         Some(true) => return Ok(Skipped("byref")),
         None => return Ok(Skipped("byref_unknown")),
     }
-    let address = object + field.offset as u64;
+    if placement == Some("static") {
+        let Some(storage) = reader.static_storage(field.class)? else {
+            return Ok(Skipped("static_unavailable"));
+        };
+        let address = static_address(storage, field.offset)?;
+        return reader.static_field(|reader| read_at(reader, address, field, ty));
+    }
+    read_at(reader, object + field.offset as u64, field, ty)
+}
+
+/// Reads the value of `field`, whose type is `ty`, at `address`.
+fn read_at(
+    reader: &mut Reader,
+    address: u64,
+    field: &FieldInfo,
+    ty: &TypeInfo,
+) -> Result<FieldValue, Value> {
     if ty.code() == TYPE_SZARRAY {
         return read_array(reader, address, ty);
     }

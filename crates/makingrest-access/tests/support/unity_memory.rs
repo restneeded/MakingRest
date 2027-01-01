@@ -173,6 +173,13 @@ impl UnityMemory {
         class
     }
 
+    /// Gives a class `size` zero bytes for its static fields, and returns their address.
+    pub fn statics(&mut self, class: u64, size: usize) -> u64 {
+        let storage = self.allocate(size);
+        self.pointer(class + 0xb8, storage);
+        storage
+    }
+
     /// Gives a class an `instance_size`, `element_size` and `native_size`, where the first two are
     /// at these offsets.
     pub fn sizes(

@@ -1,5 +1,6 @@
 //! Describes the class of a managed IL2CPP object and the fields that it declares and inherits,
-//! with the values of the instance fields that [`value`] supports. Nothing in the target is called.
+//! with the values of the instance and static fields that [`value`] supports. Nothing in the target
+//! is called.
 
 use super::{
     class_identity, invalid_class, managed_class, managed_text, plausible_pointer, read_pages,
@@ -14,6 +15,7 @@ mod array;
 mod element_size;
 mod inline_struct;
 mod list;
+mod static_storage;
 mod value;
 mod value_type;
 
@@ -84,6 +86,17 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// under `list`. A list whose class, storage fields, size or array is not valid is a `value_error`,
 /// which has the address, class, `count` and `capacity` under `list` as far as they were read.
 /// Lists that are items are references.
+///
+/// A static field is read like the others, at its `offset` in the static storage of the class that
+/// declares it, which has no object header. If that class has no storage, as before the runtime
+/// initializes it, the state is `static_unavailable`. Storage does not show that the static
+/// constructor has run, so a value can still be the default one. The static members of a struct are
+/// read too, and count towards its limits. Those of an array item have the state `static`, as they
+/// are the same for every item. A struct that is reached through a static member of its own class,
+/// like `Vector3.zero`, has the state `static_struct_recursion` and its `struct_type`. The type of a
+/// static field has the static attribute, so it is not the one that a class embeds: static enums and
+/// structs are `value_type_unresolved` unless they are generic instances. Constants and thread-static
+/// fields have the states `literal` and `thread_static`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
@@ -281,6 +294,8 @@ fn word(bytes: &[u8], at: usize) -> u64 {
 /// What the metadata says about a field, which is the same for every value that has the field.
 struct FieldInfo {
     report: Value,
+    /// The class that declares the field.
+    class: u64,
     offset: i32,
     placement: Option<&'static str>,
     ty: Option<TypeInfo>,
@@ -321,6 +336,7 @@ impl FieldInfo {
         }
         Self {
             report,
+            class: word(bytes, 0x10),
             offset,
             placement,
             ty: ty.ok(),
@@ -332,7 +348,7 @@ impl FieldInfo {
         self.report["type"].get("class").is_some()
     }
 
-    /// The metadata, and the value that the field has in `object`.
+    /// The metadata, and the value that the field has in `object`, or in its class if it is static.
     fn report(&self, reader: &mut Reader, object: u64) -> Value {
         let mut out = self.report.clone();
         match value::read_field(reader, object, self) {

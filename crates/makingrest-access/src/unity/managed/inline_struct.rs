@@ -2,6 +2,7 @@
 
 use super::array::{Budget, Element};
 use super::list::ListClass;
+use super::static_storage::static_storage;
 use super::value::FieldValue;
 use super::value_type::{ValueClass, embedding_class};
 use super::{
@@ -30,6 +31,8 @@ pub(super) struct Reader<'a> {
     /// Where in `path` the structs begin that are inline in the current array item, 0 outside of
     /// one.
     item_start: usize,
+    /// The same for the structs in the current static field, which is elsewhere too.
+    static_start: usize,
     /// How many more members may be reported below the current field of the object, or below the
     /// current item of an array that is in no other item.
     remaining: usize,
@@ -39,6 +42,7 @@ pub(super) struct Reader<'a> {
     identities: HashMap<u64, Result<Value, Value>>,
     elements: HashMap<u64, Result<Rc<Element>, Value>>,
     lists: HashMap<u64, Result<Rc<ListClass>, Value>>,
+    statics: HashMap<u64, Result<Option<u64>, Value>>,
     /// What is left for the items of all arrays of the object.
     pub(super) budget: Budget,
 }
@@ -49,6 +53,7 @@ impl<'a> Reader<'a> {
             root,
             path: vec![class],
             item_start: 0,
+            static_start: 0,
             remaining: 0,
             infos: HashMap::new(),
             classes: HashMap::new(),
@@ -56,6 +61,7 @@ impl<'a> Reader<'a> {
             identities: HashMap::new(),
             elements: HashMap::new(),
             lists: HashMap::new(),
+            statics: HashMap::new(),
             budget: Budget::default(),
         }
     }
@@ -101,6 +107,23 @@ impl<'a> Reader<'a> {
         let list = ListClass::read(self, class).map(Rc::new);
         self.lists.insert(class, list.clone());
         list
+    }
+
+    /// Where `class` has its own static fields, or `None` if it has no storage for them.
+    pub(super) fn static_storage(&mut self, class: u64) -> Result<Option<u64>, Value> {
+        let root = self.root;
+        self.statics
+            .entry(class)
+            .or_insert_with(|| static_storage(root, class))
+            .clone()
+    }
+
+    /// Calls `read` for what a static field holds, which is not inside the structs around it.
+    pub(super) fn static_field<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let start = std::mem::replace(&mut self.static_start, self.path.len());
+        let out = read(self);
+        self.static_start = start;
+        out
     }
 
     /// The name and namespace of a class.
@@ -179,11 +202,25 @@ impl<'a> Reader<'a> {
         parents_truncated: bool,
     ) -> Result<FieldValue, Value> {
         // A struct has a fixed size, so none can contain itself, at whatever address.
-        if self.path[self.item_start..].contains(&class) {
+        let inline = self.item_start.max(self.static_start);
+        if self.path[inline..].contains(&class) {
             let message = format!("the struct at 0x{address:x} is inside one of its own class");
             let mut error = invalid_class("managed_struct_cycle", class, &message);
             error["struct_type"] = identity.clone();
             return Err(error);
+        }
+        // A static member can have the type of its own struct, whose members are then known. The
+        // class of the object, which is first, has not been reported as a struct. Items end by
+        // themselves, as their static members are not read.
+        if !self.in_item()
+            && self.static_start > 0
+            && self.path[1..self.static_start].contains(&class)
+        {
+            return Ok(FieldValue::Deferred(
+                "static_struct_recursion",
+                "struct_type",
+                identity.clone(),
+            ));
         }
         if self.path.len() > MAX_STRUCT_DEPTH {
             return Ok(FieldValue::Deferred(
