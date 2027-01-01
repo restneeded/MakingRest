@@ -1,5 +1,5 @@
-//! Describes the class of a managed IL2CPP object and the fields that it declares and inherits.
-//! Only metadata is read: no field value, and nothing in the target is called.
+//! Describes the class of a managed IL2CPP object and the fields that it declares and inherits,
+//! with the values of the instance fields that [`value`] supports. Nothing in the target is called.
 
 use super::{
     class_identity, invalid_class, managed_class, managed_text, plausible_pointer, read_pages,
@@ -7,6 +7,9 @@ use super::{
 };
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
+use value::FieldValue;
+
+mod value;
 
 /// The most parents that are followed from the class of the object.
 const MAX_PARENTS: usize = 8;
@@ -34,6 +37,10 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// `ok` is false when the class, a parent or a field array could not be read or is not valid.
 /// What was read before that is kept. A name or type that fails is an error of its field only,
 /// counted in `field_errors`.
+///
+/// Each field has one of `value`, `value_error`, or `value_state`, the reason that only its metadata
+/// is reported. A `value` of null is a null reference. `values` counts the three, and has a
+/// reference whose class could not be read under `errors`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
@@ -42,6 +49,7 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
         "fields": [],
         "field_count": 0,
         "field_errors": 0,
+        "values": {"decoded": 0, "metadata_only": 0, "errors": 0},
     });
     let identity = managed_class(root, object).and_then(|class| {
         out["class"] = json!(format!("0x{class:x}"));
@@ -73,7 +81,7 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
         identity["class"] = json!(format!("0x{class:x}"));
         let mut report = identity.clone();
         let before = fields.len();
-        match add_fields(root, class, &identity, &mut report, &mut fields) {
+        match add_fields(root, object, class, &identity, &mut report, &mut fields) {
             Ok(false) => {}
             Ok(true) => out["fields_truncated"] = json!(true),
             Err(error) => {
@@ -93,6 +101,17 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     out["ok"] = json!(ok);
     out["field_count"] = json!(fields.len());
     out["field_errors"] = json!(fields.iter().filter(failed).count());
+    let skipped = |field: &&Value| field.get("value_state").is_some();
+    let unread = |field: &&Value| {
+        field.get("value_error").is_some() || field["value"].get("managed_type_error").is_some()
+    };
+    let skipped = fields.iter().filter(skipped).count();
+    let unread = fields.iter().filter(unread).count();
+    out["values"] = json!({
+        "decoded": fields.len() - skipped - unread,
+        "metadata_only": skipped,
+        "errors": unread,
+    });
     out["classes"] = json!(classes);
     out["fields"] = json!(fields);
     out
@@ -128,6 +147,7 @@ fn add_parents(root: &dyn MemoryAccess, chain: &mut Vec<(u64, Value)>) -> Result
 /// from there on are refused.
 fn add_fields(
     root: &dyn MemoryAccess,
+    object: u64,
     class: u64,
     identity: &Value,
     report: &mut Value,
@@ -165,7 +185,7 @@ fn add_fields(
             error["index"] = json!(index);
             return Err(error);
         }
-        fields.push(field_report(root, index, address, field, identity));
+        fields.push(field_report(root, object, index, address, field, identity));
     }
     if let Some(error) = failure {
         return Err(staged_error(ARRAY_STAGE, array, error));
@@ -179,6 +199,7 @@ fn word(bytes: &[u8], at: usize) -> u64 {
 
 fn field_report(
     root: &dyn MemoryAccess,
+    object: u64,
     index: usize,
     address: u64,
     field: &[u8; FIELD_SIZE],
@@ -206,12 +227,26 @@ fn field_report(
     let pointer = word(field, 8);
     out["type_address"] = json!(format!("0x{pointer:x}"));
     let ty = TypeInfo::read(root, pointer, "managed_field_type");
-    if let Some(placement) = placement(offset, ty.as_ref().ok()) {
+    let placement = placement(offset, ty.as_ref().ok());
+    if let Some(placement) = placement {
         out["placement"] = json!(placement);
     }
-    match ty {
+    match &ty {
         Ok(ty) => out["type"] = ty.report(root),
-        Err(error) => out["type_error"] = error,
+        Err(error) => out["type_error"] = error.clone(),
+    }
+    let generic_class = out["type"].get("class").is_some();
+    match value::read_field(
+        root,
+        object,
+        offset,
+        placement,
+        ty.as_ref().ok(),
+        generic_class,
+    ) {
+        Ok(FieldValue::Read(value)) => out["value"] = value,
+        Ok(FieldValue::Skipped(reason)) => out["value_state"] = json!(reason),
+        Err(error) => out["value_error"] = error,
     }
     out
 }
@@ -309,7 +344,13 @@ impl TypeInfo {
         let mut out = self.summary();
         match self.code() {
             TYPE_GENERIC_INSTANCE => match self.generic_class(root) {
-                Ok(Some(class)) => out["class"] = class,
+                Ok(Some(class)) => match class_identity(root, class) {
+                    Ok(mut identity) => {
+                        identity["class"] = json!(format!("0x{class:x}"));
+                        out["class"] = identity;
+                    }
+                    Err(error) => out["class_error"] = error,
+                },
                 Ok(None) => {}
                 Err(error) => out["class_error"] = error,
             },
@@ -328,7 +369,7 @@ impl TypeInfo {
     }
 
     /// The class that IL2CPP made for this generic instance, or `None` if it has not yet.
-    fn generic_class(&self, root: &dyn MemoryAccess) -> Result<Option<Value>, Value> {
+    fn generic_class(&self, root: &dyn MemoryAccess) -> Result<Option<u64>, Value> {
         const STAGE: &str = "managed_field_generic_class";
         if !plausible_pointer(self.data) {
             let message = "the generic class is not at an aligned user-space address";
@@ -343,9 +384,7 @@ impl TypeInfo {
             let message = "the cached class is not one of this generic instance";
             return Err(invalid_class(STAGE, class, message));
         }
-        let mut identity = class_identity(root, class)?;
-        identity["class"] = json!(format!("0x{class:x}"));
-        Ok(Some(identity))
+        Ok(Some(class))
     }
 }
 

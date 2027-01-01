@@ -414,3 +414,461 @@ fn at_most_512_fields_are_returned() {
     let error = &report["classes"][0]["fields_error"];
     assert_eq!(error["stage"], "managed_field_count", "{error}");
 }
+
+const VALUE_TYPE: u32 = 0x80 << 24;
+const STRING: u32 = 0x0e << 16;
+const OBJECT_TYPE: u32 = 0x1c << 16;
+const SZARRAY: u32 = 0x1d << 16;
+const GENERIC: u32 = 0x15 << 16;
+
+/// The report on an object with one field of this type at 0x18, which holds these bytes.
+fn one_value(code: u32, bytes: &[u8]) -> Value {
+    let (mut memory, object, _) = object(&[("a", 0x18, code, 0)]);
+    memory.put(object + 0x18, bytes);
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["values"]["decoded"], 1, "{report}");
+    report["fields"][0]["value"].clone()
+}
+
+/// An `Il2CppString` with this length and these code units.
+fn string(memory: &mut UnityMemory, length: i32, units: &[u16]) -> u64 {
+    let string = memory.allocate(0x14 + units.len() * 2);
+    memory.put(string + 0x10, &length.to_le_bytes());
+    let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    memory.put(string + 0x14, &bytes);
+    string
+}
+
+/// The one field of an object that refers to a string with this length and these code units.
+fn string_field(length: i32, units: &[u16]) -> Value {
+    let (mut memory, object, _) = object(&[("a", 0x18, STRING, 0)]);
+    let string = string(&mut memory, length, units);
+    memory.pointer(object + 0x18, string);
+    inspect_managed_object(&memory, object)["fields"][0].clone()
+}
+
+#[test]
+fn primitives_decode_at_their_boundaries() {
+    macro_rules! check {
+        ($($code:literal: $ty:ty),*) => {$(
+            for value in [<$ty>::MIN, 0 as $ty, 1 as $ty, <$ty>::MAX] {
+                // The newer type layout has a bit for value types, the older one does not.
+                for flags in [0, VALUE_TYPE] {
+                    let found = one_value($code << 16 | flags, &value.to_le_bytes());
+                    assert_eq!(found, json!(value), "{:#x}", $code);
+                }
+            }
+        )*};
+    }
+    check!(
+        0x04: i8, 0x05: u8, 0x06: i16, 0x07: u16, 0x08: i32, 0x09: u32, 0x0a: i64, 0x0b: u64,
+        0x18: i64, 0x19: u64
+    );
+    for value in [f32::MIN, -0.5, 0.0, f32::MIN_POSITIVE, f32::MAX] {
+        let found = one_value(0x0c << 16, &value.to_le_bytes());
+        assert_eq!(found, json!(f64::from(value)));
+    }
+    for value in [f64::MIN, -0.5, 0.0, f64::MIN_POSITIVE, f64::MAX] {
+        assert_eq!(one_value(0x0d << 16, &value.to_le_bytes()), json!(value));
+    }
+    // JSON has no such numbers, and null would look like a null reference.
+    assert_eq!(one_value(0x0c << 16, &f32::NAN.to_le_bytes()), "NaN");
+    let infinite = f64::NEG_INFINITY.to_le_bytes();
+    assert_eq!(one_value(0x0d << 16, &infinite), "-inf");
+}
+
+#[test]
+fn a_field_is_read_at_its_own_width() {
+    let (mut memory, object, _) = object(&[
+        ("byte", 0x18, 0x05 << 16, 0),
+        ("short", 0x1a, 0x07 << 16, 0),
+        ("int", 0x1c, INT, 0),
+    ]);
+    memory.put(object + 0x18, &[1, 0xff, 2, 0, 3, 0, 0, 0, 0xff]);
+    let report = inspect_managed_object(&memory, object);
+    let values = [0, 1, 2].map(|index| report["fields"][index]["value"].clone());
+    assert_eq!(values, [1, 2, 3]);
+}
+
+#[test]
+fn booleans_and_characters_decode() {
+    for (byte, value) in [(0, false), (1, true), (2, true)] {
+        assert_eq!(one_value(0x02 << 16, &[byte]), value);
+    }
+    for (unit, text) in [
+        (0u16, "\0"),
+        (0x41, "A"),
+        (0x20ac, "€"),
+        (0xffff, "\u{ffff}"),
+    ] {
+        assert_eq!(
+            one_value(0x03 << 16, &unit.to_le_bytes()),
+            json!({"code_unit": unit, "text": text})
+        );
+    }
+    for unit in [0xd800u16, 0xdfff] {
+        assert_eq!(
+            one_value(0x03 << 16, &unit.to_le_bytes()),
+            json!({"code_unit": unit})
+        );
+    }
+}
+
+#[test]
+fn strings_keep_valid_unicode_and_null_is_explicit() {
+    let null = one_value(STRING, &[0; 8]);
+    assert_eq!(null, Value::Null);
+
+    for text in ["", "Unit", "Ünï €", "a\0b\n", "😀𝄞", "\u{fffd}"] {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let field = string_field(units.len() as i32, &units);
+        let value = &field["value"];
+        assert_eq!(value["text"], text, "{field}");
+        assert_eq!(value["length"], units.len());
+        assert_eq!(value["returned"], units.len());
+        assert_eq!(value["truncated"], false);
+        assert!(value.get("unpaired_surrogates").is_none(), "{field}");
+    }
+    let field = string_field(5, &[0xd83d, 0x41, 0xde00, 0xd83d, 0xde00]);
+    assert_eq!(field["value"]["text"], "\u{fffd}A\u{fffd}😀");
+    assert_eq!(field["value"]["unpaired_surrogates"], 2);
+}
+
+#[test]
+fn strings_are_cut_at_1024_code_units() {
+    for (length, returned) in [(1023, 1023), (1024, 1024), (1025, 1024), (3000, 1024)] {
+        let value = string_field(length, &vec![0x61; length as usize])["value"].clone();
+        assert_eq!(value["length"], length);
+        assert_eq!(value["returned"], returned);
+        assert_eq!(value["truncated"], length > 1024);
+        assert_eq!(value["text"].as_str().unwrap().len(), returned);
+    }
+    // The cut does not split a pair, but a surrogate that ends the string stays unpaired.
+    let mut units = vec![0x61; 1023];
+    units.extend([0xd83d, 0xde00]);
+    let value = string_field(1025, &units)["value"].clone();
+    assert_eq!(value["returned"], 1023);
+    assert_eq!(value["truncated"], true);
+    assert!(value.get("unpaired_surrogates").is_none());
+    let value = string_field(1024, &units[..1024])["value"].clone();
+    assert_eq!(value["returned"], 1024);
+    assert_eq!(value["unpaired_surrogates"], 1);
+}
+
+#[test]
+fn a_string_with_an_impossible_length_or_address_is_an_error() {
+    const LONGEST: i32 = (i32::MAX - 0x16) / 2;
+    for length in [-1, i32::MIN, LONGEST + 1, i32::MAX] {
+        let field = string_field(length, &[0x61; 8]);
+        let error = &field["value_error"];
+        assert_eq!(error["stage"], "managed_string_length", "{field}");
+        assert_eq!(error["error"]["code"], "InvalidManagedString");
+        assert!(field.get("value").is_none());
+    }
+    let value = string_field(LONGEST, &[0x61; 1024])["value"].clone();
+    assert_eq!(value["length"], LONGEST);
+    assert_eq!(value["truncated"], true);
+
+    let (mut memory, object, _) = object(&[("a", 0x18, STRING, 0)]);
+    for (pointer, stage, code) in [
+        (8, "managed_string", "InvalidManagedString"),
+        (object + 4, "managed_string", "InvalidManagedString"),
+        (0x7000_0000_0000, "managed_string_length", "ReadFailed"),
+    ] {
+        memory.pointer(object + 0x18, pointer);
+        let report = inspect_managed_object(&memory, object);
+        let error = &report["fields"][0]["value_error"];
+        assert_eq!(error["stage"], stage, "{error}");
+        assert_eq!(error["error"]["code"], code, "{error}");
+    }
+}
+
+/// Fails every read that crosses a page, as a provider that does not return a part may.
+struct Paged(UnityMemory);
+
+impl MemoryAccess for Paged {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.0.modules()
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        if address / 0x1000 != (address + len as u64 - 1) / 0x1000 {
+            return Err(TypedFailure::read_failed(address, len, "crosses a page"));
+        }
+        self.0.read(address, len)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+#[test]
+fn strings_are_read_page_by_page() {
+    let (mut memory, object, _) = object(&[("a", 0x18, STRING, 0)]);
+    let start = memory.allocate(0x2000).next_multiple_of(0x1000) + 0x1000 - 0x20;
+    memory.put(start + 0x10, &10i32.to_le_bytes());
+    for index in 0..10 {
+        memory.put(start + 0x14 + index * 2, &[0x61 + index as u8, 0]);
+    }
+    memory.pointer(object + 0x18, start);
+    let mut memory = Paged(memory);
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(
+        report["fields"][0]["value"]["text"], "abcdefghij",
+        "{report}"
+    );
+
+    // Without its second page, the string is not passed off as a shorter one.
+    memory.0.0.truncate((start + 0x20 - BASE) as usize);
+    let report = inspect_managed_object(&memory, object);
+    let field = &report["fields"][0];
+    assert_eq!(field["value_error"]["stage"], "managed_string_chars");
+    assert_eq!(field["value_error"]["length"], 10);
+    assert!(field.get("value").is_none(), "{field}");
+}
+
+#[test]
+fn references_name_their_concrete_class_only() {
+    let mut memory = UnityMemory::new();
+    let obfuscated = memory.class("Game", "\u{e000}\u{200b}a", 0);
+    let target = memory.instance(obfuscated);
+    let element = memory.managed_type(INT, 3);
+    let class = memory.class("", "Unit", 0);
+    memory.fields(
+        class,
+        &[
+            ("class", 0x10, CLASS, 0),
+            ("object", 0x18, OBJECT_TYPE, 0),
+            ("array", 0x20, SZARRAY, element),
+            ("null", 0x28, CLASS, 0),
+            ("pointer", 0x30, 0x0f << 16, element),
+            ("function", 0x38, 0x1b << 16, 0),
+            ("null_pointer", 0x40, 0x0f << 16, element),
+        ],
+    );
+    let object = memory.instance(class);
+    for offset in [0x10, 0x18, 0x20] {
+        memory.pointer(object + offset, target);
+    }
+    memory.pointer(object + 0x30, 0x1235);
+    memory.pointer(object + 0x38, target);
+    let report = inspect_managed_object(&memory, object);
+    let value = |index: usize| &report["fields"][index]["value"];
+    for index in 0..3 {
+        assert_eq!(
+            value(index),
+            &json!({
+                "address": hex(target),
+                "managed_class": hex(obfuscated),
+                "managed_type": {"name": "\u{e000}\u{200b}a", "namespace": "Game"},
+            })
+        );
+    }
+    assert_eq!(report["fields"][3].get("value"), Some(&Value::Null));
+    assert_eq!(value(4), &json!({"address": "0x1235"}));
+    assert_eq!(value(5), &json!({"address": hex(target)}));
+    assert_eq!(report["fields"][6].get("value"), Some(&Value::Null));
+    assert_eq!(
+        report["values"],
+        json!({"decoded": 7, "metadata_only": 0, "errors": 0})
+    );
+}
+
+#[test]
+fn a_bad_reference_is_an_error_of_its_field_only() {
+    let mut memory = UnityMemory::new();
+    let class = memory.class("", "Unit", 0);
+    let nameless = memory.allocate(0x140);
+    let [classless, unnamed] = [0, nameless].map(|class| memory.instance(class));
+    memory.fields(
+        class,
+        &[
+            ("odd", 0x10, CLASS, 0),
+            ("far", 0x18, CLASS, 0),
+            ("classless", 0x20, CLASS, 0),
+            ("unnamed", 0x28, CLASS, 0),
+            ("good", 0x30, INT, 0),
+        ],
+    );
+    let object = memory.instance(class);
+    for (offset, pointer) in [
+        (0x10, class + 1),
+        (0x18, 0x7000_0000_0000),
+        (0x20, classless),
+        (0x28, unnamed),
+        (0x30, 9),
+    ] {
+        memory.pointer(object + offset, pointer);
+    }
+    let report = inspect_managed_object(&memory, object);
+    let fields = &report["fields"];
+    let error = &fields[0]["value_error"];
+    assert_eq!(error["stage"], "managed_reference");
+    assert_eq!(error["address"], hex(class + 1));
+    assert_eq!(error["error"]["code"], "InvalidManagedReference");
+    // The pointer itself was read, so it is kept.
+    for (index, pointer, stage) in [
+        (1, 0x7000_0000_0000, "managed_class"),
+        (2, classless, "managed_class"),
+        (3, unnamed, "managed_type_name"),
+    ] {
+        let value = &fields[index]["value"];
+        assert_eq!(value["address"], hex(pointer));
+        assert_eq!(value["managed_type_error"]["stage"], stage, "{value}");
+        assert!(value.get("managed_type").is_none());
+    }
+    assert_eq!(fields[3]["value"]["managed_class"], hex(nameless));
+    assert_eq!(fields[4]["value"], 9);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["field_errors"], 0);
+    assert_eq!(
+        report["values"],
+        json!({"decoded": 1, "metadata_only": 0, "errors": 4})
+    );
+}
+
+#[test]
+fn a_generic_instance_is_read_only_if_its_class_is_a_reference_type() {
+    let mut memory = UnityMemory::new();
+    let root = memory.class("System", "Object", 0);
+    let value_type = memory.class("System", "ValueType", root);
+    let list = memory.class("System.Collections.Generic", "List`1", root);
+    let nullable = memory.class("System", "Nullable`1", value_type);
+    let interface = memory.class("System.Collections.Generic", "IList`1", 0);
+    let mut generic = |class: u64| {
+        let generic = memory.allocate(0x20);
+        memory.pointer(generic + 0x18, class);
+        if class != 0 {
+            memory.pointer(class + 0x60, generic);
+        }
+        generic
+    };
+    let [list_of, nullable_of, interface_of, unmade] =
+        [list, nullable, interface, 0].map(&mut generic);
+    let class = memory.class("", "Unit", root);
+    memory.fields(
+        class,
+        &[
+            ("list", 0x10, GENERIC, list_of),
+            ("none", 0x18, GENERIC, list_of),
+            ("old_nullable", 0x20, GENERIC, nullable_of),
+            ("new_nullable", 0x20, GENERIC | VALUE_TYPE, nullable_of),
+            ("interface", 0x10, GENERIC, interface_of),
+            ("unmade", 0x10, GENERIC, unmade),
+            ("invalid", 0x10, GENERIC, 0),
+        ],
+    );
+    let object = memory.instance(class);
+    let target = memory.instance(list);
+    memory.pointer(object + 0x10, target);
+    let report = inspect_managed_object(&memory, object);
+    let fields = report["fields"].as_array().unwrap();
+    assert_eq!(fields[0]["value"]["address"], hex(target), "{report}");
+    assert_eq!(fields[0]["value"]["managed_type"]["name"], "List`1");
+    assert_eq!(fields[1].get("value"), Some(&Value::Null));
+    let states: Vec<_> = fields[2..]
+        .iter()
+        .map(|field| field["value_state"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "value_type",
+            "value_type",
+            "generic_kind_unknown",
+            "generic_class_unresolved",
+            "generic_class_unresolved"
+        ]
+    );
+}
+
+#[test]
+fn other_fields_say_why_they_have_no_value() {
+    let (mut memory, object, class) = object(&[
+        ("shared", 0x10, INT | STATIC, 0),
+        ("per_thread", -1, INT | STATIC, 0),
+        ("constant", 0, INT | LITERAL, 0),
+        ("struct_or_enum", 0x10, 0x11 << 16, 0),
+        ("matrix", 0x10, 0x14 << 16, 0),
+        ("by_ref", 0x10, INT | 0x40 << 24, 0),
+        ("maybe_by_ref", 0x10, CLASS | 0x40 << 24, 0),
+        ("parameter", 0x10, 0x13 << 16, 0),
+        ("unknown", 0x10, 0x77 << 16, 0),
+        ("header", 8, INT, 0),
+        ("untyped", 0x10, INT, 0),
+    ]);
+    let array = memory.field_array(class);
+    memory.pointer(array + 10 * 0x28 + 8, 0);
+    memory.pointer(object + 0x10, 7);
+    let report = inspect_managed_object(&memory, object);
+    let fields = report["fields"].as_array().unwrap();
+    let states: Vec<_> = fields
+        .iter()
+        .map(|field| field["value_state"].as_str().unwrap_or("?"))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "static",
+            "thread_static",
+            "literal",
+            "value_type",
+            "array",
+            "byref",
+            "byref_unknown",
+            "unsupported_type",
+            "unsupported_type",
+            "placement_unknown",
+            "type_unknown"
+        ]
+    );
+    for field in fields {
+        assert!(field.get("value").is_none(), "{field}");
+        assert!(field.get("value_error").is_none(), "{field}");
+    }
+    assert_eq!(
+        report["values"],
+        json!({"decoded": 0, "metadata_only": 11, "errors": 0})
+    );
+}
+
+#[test]
+fn an_unreadable_value_leaves_the_rest_of_the_report_alone() {
+    let fields = [
+        ("good", 0x10, INT, 0),
+        ("far", 0x7fff_0000, INT, 0),
+        ("far_reference", 0x7fff_0000, CLASS, 0),
+        ("also_good", 0x14, INT, 0),
+    ];
+    let (mut memory, object, _) = object(&fields);
+    memory.put(object + 0x10, &[1, 0, 0, 0, 2, 0, 0, 0]);
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["field_errors"], 0);
+    assert_eq!(names(&report), fields.map(|(name, ..)| name));
+    let found = &report["fields"];
+    for index in [1, 2] {
+        let error = &found[index]["value_error"];
+        assert_eq!(error["stage"], "managed_field_value");
+        assert_eq!(error["address"], hex(object + 0x7fff_0000));
+        assert_eq!(error["error"]["code"], "ReadFailed", "{error}");
+        assert_eq!(found[index]["placement"], "instance");
+        assert!(found[index].get("value").is_none());
+    }
+    assert_eq!(found[0]["value"], 1);
+    assert_eq!(found[3]["value"], 2);
+    assert_eq!(
+        report["values"],
+        json!({"decoded": 2, "metadata_only": 0, "errors": 2})
+    );
+}

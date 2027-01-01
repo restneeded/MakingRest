@@ -2629,6 +2629,9 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     let element = memory.managed_type(INT, 3);
     let base = memory.class("", "BaseUnit", 0);
     let class = memory.class("Game", "Unit", base);
+    let string = memory.allocate(0x20);
+    memory.put(string + 0x10, &2i32.to_le_bytes());
+    memory.put(string + 0x14, &[0x48, 0, 0xe9, 0]);
     memory.fields(base, &[("health", 0x10, INT, 3), ("", 0x14, INT, 3)]);
     memory.fields(
         class,
@@ -2637,6 +2640,9 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("items", 0x20, 0x15 << 16, generic),
             ("slots", 0x28, 0x1d << 16, element),
             ("cache", -1, INT | 0x10, 3),
+            ("title", 0x30, 0x0e << 16, 0),
+            ("owner", 0x38, 0x12 << 16, 0),
+            ("broken", 0x40, 0x0e << 16, 0),
         ],
     );
     // The last name is right at the end of the memory, which is that of a page.
@@ -2646,7 +2652,12 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     let name = BASE + end as u64 - 6;
     memory.put(name, b"cache\0");
     memory.pointer(array + 3 * 0x28, name);
-    memory.instance_at(ENTRY_CLASS + 0x180, class)
+    let object = memory.instance_at(ENTRY_CLASS + 0x180, class);
+    memory.put(object + 0x10, &(-5i32).to_le_bytes());
+    memory.pointer(object + 0x30, string);
+    memory.pointer(object + 0x38, object);
+    memory.pointer(object + 0x40, 0x13);
+    object
 }
 
 #[test]
@@ -2681,12 +2692,14 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     move_back(&mut local, moved, memory.0.len() as u64);
     std::hint::black_box(&words);
 
-    for key in ["ok", "object", "class", "type", "classes", "fields"] {
+    for key in [
+        "ok", "object", "class", "type", "classes", "fields", "values",
+    ] {
         assert_eq!(local[key], dma[key], "{key}");
     }
     assert_eq!(dma["ok"], true, "{dma}");
     assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
-    assert_eq!(dma["field_count"], 6, "{dma}");
+    assert_eq!(dma["field_count"], 9, "{dma}");
     assert_eq!(dma["field_errors"], 1, "{dma}");
     let fields = &dma["fields"];
     assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
@@ -2696,6 +2709,18 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(fields[4]["type"]["element"]["kind"], "i4", "{dma}");
     assert_eq!(fields[5]["name"], "cache", "{dma}");
     assert_eq!(fields[5]["placement"], "thread_static", "{dma}");
+    assert_eq!(fields[0]["value"], -5, "{dma}");
+    assert_eq!(fields[3]["value_state"], "generic_kind_unknown", "{dma}");
+    assert_eq!(fields[4]["value"], Value::Null, "{dma}");
+    assert_eq!(fields[5]["value_state"], "thread_static", "{dma}");
+    assert_eq!(fields[6]["value"]["text"], "H\u{e9}", "{dma}");
+    assert_eq!(fields[7]["value"]["address"], dma["object"], "{dma}");
+    assert_eq!(fields[7]["value"]["managed_type"], dma["type"], "{dma}");
+    assert_eq!(fields[8]["value_error"]["stage"], "managed_string", "{dma}");
+    assert_eq!(
+        dma["values"],
+        json!({"decoded": 6, "metadata_only": 2, "errors": 1})
+    );
     env.no_local_provider_was_used();
 }
 
