@@ -1,7 +1,7 @@
 //! What a Camera sees, as far as its native object has that in single numbers: `Camera.nearClipPlane`,
 //! `farClipPlane`, `fieldOfView`, `aspect`, `cullingMask`, `orthographic`, `orthographicSize` and
-//! `rect`, and how Unity makes its projection matrix. Its [`matrices`] are apart, so that these values
-//! do not depend on them. Nothing says which Camera is the main one.
+//! `rect`, and how Unity makes its projection matrix. Its [`matrices`] and its [`target`] are apart,
+//! so that these values do not depend on them.
 //!
 //! Where these are is the same in the Windows x64 players of Unity 6000.0.85f2 and 6000.3.31f1. Their
 //! getters are not virtual. But the virtual `Camera::CheckConsistency`, which differs between the two
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::ops::Range;
 
 mod matrices;
+mod target;
 
 /// The persistent type ID of Camera, which no native class inherits from.
 const TYPE: u32 = 20;
@@ -176,7 +177,7 @@ pub(super) fn is_camera(root: &dyn MemoryAccess, class: u64) -> Result<bool, Val
 /// `camera_error` if the native object or the version of Unity is not certain. `listed` is the native
 /// component that led to the object, if one did. A value that is none that there can be is left out,
 /// and the first of those is the error, with its name as `property`. If the Camera is certain, its
-/// [`matrices`] are added to the `camera` too, with an error of their own.
+/// [`matrices`] and its [`target`] are added to the `camera` too, each with an error of its own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -242,6 +243,7 @@ pub(super) fn add_state(
     if let Some(effective) = effective {
         out["camera"]["field_of_view_effective"] = json!(effective);
     }
+    target::add(root, native, version, state, out);
     matrices::add(root, native, version, all, out);
 }
 

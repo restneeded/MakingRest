@@ -173,6 +173,9 @@ const ANIMATOR_CODE: [(&[u8], &[&[u8]]); 2] = [
 /// Where a native Animator has the instance IDs of its controller and its avatar.
 pub const ANIMATOR_CONTROLLER: u64 = 0x18c;
 pub const ANIMATOR_AVATAR: u64 = 0x188;
+/// The persistent type IDs and the instance IDs of a RenderTexture, a CustomRenderTexture, a Texture2D
+/// and a Material.
+pub const CAMERA_TEXTURES: [(u32, i32); 4] = [(84, -4210), (86, 7316), (28, 7318), (21, 7320)];
 /// The instance IDs of an AnimatorController, an AnimatorOverrideController and an Avatar.
 pub const CONTROLLER_ID: i32 = 1500;
 pub const OVERRIDE_ID: i32 = -1502;
@@ -749,6 +752,37 @@ pub mod camera_code {
         (0xae, "4883c110483bca75e9488bf5488b7e2848392f7429"),
         (0xe6, "48892f896f080f104628488d542420488d4c24700f29442420e8"),
     ];
+    /// `GetCameraRect`, what it calls for the size of the target, and the lookup that this calls
+    pub const CAMERA_RECT: [Parts; 2] = [
+        &[
+            (0x17, "488bf9"),
+            (0x64, "4088742420488bd7488d4c2430e8"),
+            (0x76, "0f108f1c040000"),
+        ],
+        &[
+            (0xf, "488bf9"),
+            (0x4a, "4088742420488bd7488d4c2430e8"),
+            (0x5c, "0f108f1c040000"),
+        ],
+    ];
+    #[rustfmt::skip]
+    pub const TARGET_RECT: Parts = &[
+        (0x0, "48895c2410565741564883ec50488bf90f29742440488d8a3c030000410fb6f14c8bf2e8"),
+        (0x28, "488bd84885c0746780bc2490000000007432488bc8e8"),
+        (0x42, "488bcb660f6ef00f5bf6e8"),
+    ];
+    pub const DISPLAY_RECT: [Parts; 2] = [
+        &[(0x1f8, "4d6386d003000033c9443b05")],
+        &[(0x262, "4d6386d003000033c9443b05")],
+    ];
+    #[rustfmt::skip]
+    pub const LOOKUP: Parts = &[
+        (0x0, "40564883ec20833900488bf1750833c04883c4205ec38b0148897c2440488b3d"),
+        (0x24, "894424304885ff74548b4708488d5424304883c00848895c2438488bcf488d1c4048031fe8"),
+        (0x4d, "483bc3730e8338fe72094883c018483bc372f28b4f08488b5c24384883c108488d1449480317483bd07409488b40104885c075078b0ee8"),
+    ];
+    /// Where each version calls the first two of these.
+    pub const TARGET_CALLS: [[u64; 2]; 2] = [[0x13b, 0x71], [0x10f, 0x57]];
     /// What else `Reset` has, which only the matrices need.
     pub const RESET_LENS: Parts = &[
         (0x25, "c7411000004842"),
@@ -1847,8 +1881,9 @@ impl UnityMemory {
     }
 
     /// A native Camera of a GameObject like [`Self::component`], with the code of 6000.0 or 6000.3 and
-    /// what `Camera::Reset` sets. What is between the known parts of the code is not zero.
-    pub fn camera(&mut self, object: u64, class: u64, version: usize) -> u64 {
+    /// what `Camera::Reset` sets. What is between the known parts of the code is not zero. `objects` is
+    /// the global that has the map of what Unity knows.
+    pub fn camera(&mut self, object: u64, class: u64, version: usize, objects: u64) -> u64 {
         let small = self.component(object, class, 1);
         let native = self.allocate(0x800);
         for offset in [0x18, 0x20, 0x28] {
@@ -1893,6 +1928,26 @@ impl UnityMemory {
                 b"",
             );
         }
+        let [rect, target, lookup] = [0x90, 0x280, 0x90].map(|size| {
+            let code = self.allocate(size);
+            self.put(code, &vec![0xcc; size]);
+            code
+        });
+        for (code, parts) in [
+            (rect, camera_code::CAMERA_RECT[version]),
+            (target, camera_code::TARGET_RECT),
+            (target, camera_code::DISPLAY_RECT[version]),
+            (lookup, camera_code::LOOKUP),
+        ] {
+            for (at, text) in parts {
+                self.hex_code(code + at, text, &[]);
+            }
+        }
+        let [calls_rect, calls_target] = camera_code::TARGET_CALLS[version];
+        self.relative(check + calls_rect, b"\xe8", rect, b"");
+        self.relative(rect + calls_target, b"\xe8", target, b"");
+        self.relative(target + 0x23, b"\xe8", lookup, b"");
+        self.relative(lookup + 0x1d, b"\x48\x8b\x3d", objects, b"");
         for (offset, value) in [
             (0x40, 50.0f32),
             (0x58, 36.0),
@@ -1922,15 +1977,22 @@ impl UnityMemory {
     }
 
     /// Makes what [`Self::scene`] has one GameObject with two Cameras of each version, the second of
-    /// a class of the game.
+    /// a class of the game. None has a target texture, but Unity knows all of [`CAMERA_TEXTURES`].
     pub fn cameras(&mut self) -> Vec<u64> {
         let [behaviour, ..] = self.engine_classes();
         let camera = self.class("UnityEngine", "Camera", behaviour);
         let custom = self.class("Game", "CustomCamera", camera);
+        let mut textures = Vec::new();
+        for (kind, id) in CAMERA_TEXTURES {
+            textures.extend(self.native_objects(kind, &[id]));
+        }
+        let map = self.object_map(&textures);
+        let objects = self.allocate(8);
+        self.pointer(objects, map);
         let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
         self.transforms(&[(first, ENTRY_OBJECT, -1)]);
         let natives: Vec<_> = [(camera, 0), (custom, 0), (camera, 1), (custom, 1)]
-            .map(|(class, version)| self.camera(ENTRY_OBJECT, class, version))
+            .map(|(class, version)| self.camera(ENTRY_OBJECT, class, version, objects))
             .into();
         let components = self.allocate(5 * 0x10);
         for (index, native) in [first].iter().chain(&natives).enumerate() {

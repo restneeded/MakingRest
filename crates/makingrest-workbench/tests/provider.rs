@@ -3994,17 +3994,29 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
 
 #[test]
 fn camera_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 4] = ["enabled", "camera", "camera_error", "camera_matrix_error"];
+    const STATES: [&str; 5] = [
+        "enabled",
+        "camera",
+        "camera_error",
+        "camera_matrix_error",
+        "camera_target_error",
+    ];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.cameras();
         // The first renders to a headset, so its outdated projection matrix is not certain, but the one
         // without jitter was set. The second is physical, and has a field of view that is not finite,
         // which its matrix does not need. One is of an unknown version of Unity, and the last is
-        // destroyed.
+        // destroyed. All are of a GameObject with the tag MainCamera. The first has a target texture,
+        // and that of the second is destroyed.
         memory.put(natives[0] + 0x528, &8u32.to_le_bytes());
         memory.put(natives[0] + 0x545, &[1]);
         memory.put(natives[1] + 0x170, &f32::INFINITY.to_le_bytes());
         memory.put(natives[1] + 0x504, &2u32.to_le_bytes());
+        memory.put(ENTRY_OBJECT + 0x44, &5u16.to_le_bytes());
+        let texture = unity_memory::CAMERA_TEXTURES[0].1;
+        memory.put(natives[0] + 0x33c, &texture.to_le_bytes());
+        memory.put(natives[1] + 0x33c, &1i32.to_le_bytes());
+        memory.put(natives[1] + 0x3d0, &(-3i32).to_le_bytes());
         let check = memory.word(memory.word(natives[2]) + 0x20);
         memory.put(check, &[0xcc]);
         memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
@@ -4066,6 +4078,25 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
         let wanted = match index {
             0 => json!(["UnsupportedUnityCamera", "projection"]),
             _ => json!([null, null]),
+        };
+        assert_eq!(found, wanted, "{managed}");
+        let found = json!([
+            camera["target_texture"]["instance_id"],
+            camera["target_display"],
+            camera["main_camera_tag"],
+            managed["camera_target_error"]["error"]["code"],
+            managed["camera_target_error"]["property"],
+        ]);
+        let wanted = match index {
+            0 => json!([unity_memory::CAMERA_TEXTURES[0].1, 0, true, null, null]),
+            1 => json!([
+                null,
+                -3,
+                true,
+                "MissingUnityRenderTexture",
+                "target_texture"
+            ]),
+            _ => json!([null, null, null, null, null]),
         };
         assert_eq!(found, wanted, "{managed}");
         // The view matrix, that of the projection (made from the lens) and the stored one without jitter.

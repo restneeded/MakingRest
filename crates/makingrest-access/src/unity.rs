@@ -1803,8 +1803,17 @@ fn inspect_list(
 /// the stereo state lets Unity take the field of view of a device instead, whether there is one or
 /// not. A value that is not finite, no flag or no mode is left out, and a `camera_error` has the name
 /// of the first as `property`. Without a `property`, the native object or the version of Unity is not
-/// certain, and there is no `camera`. No target texture is read, and nothing says which Camera is
-/// `Camera.main`.
+/// certain, and there is no `camera`.
+///
+/// The `camera` also has where it renders to. `target_texture` is its `targetTexture`, as the
+/// `address` and the `instance_id` of the native RenderTexture or CustomRenderTexture, or null if it
+/// has none. `target_display` is its `targetDisplay`, a number from 0 on that Unity does not check, so
+/// it can be any (i32), and it has no effect if there is a texture. `main_camera_tag` is whether its
+/// GameObject has the tag `MainCamera`. Several can have it: `Camera.main` is the first of those
+/// that is enabled and whose GameObject is active, and nothing here says which one that is. What is
+/// not certain is left out, and a `camera_target_error` has the name of the first as `property`, such
+/// as for a texture that is destroyed. Without a `property`, neither the texture nor the display is
+/// certain. It changes none of the other values, and there is none if there is no `camera`.
 ///
 /// The `camera` also has the matrices that Unity's properties would return now: `world_to_camera`
 /// (`worldToCameraMatrix`), `projection` (`projectionMatrix`) and `non_jittered_projection`

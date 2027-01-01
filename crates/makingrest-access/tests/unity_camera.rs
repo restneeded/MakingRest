@@ -52,6 +52,9 @@ const MATRICES: [&str; 4] = [
     "non_jittered_projection",
 ];
 
+/// What it has of its target and its role.
+const TARGET: [&str; 3] = ["target_texture", "target_display", "main_camera_tag"];
+
 struct Scene {
     memory: UnityMemory,
     cameras: Vec<u64>,
@@ -75,10 +78,10 @@ impl Scene {
             .word(self.memory.word(self.cameras[index]) + slot)
     }
 
-    /// The `camera`, the `camera_error` and the `camera_matrix_error` of one Camera, which its component
-    /// and its managed object both have.
+    /// The `camera`, the `camera_error`, the `camera_matrix_error` and the `camera_target_error` of one
+    /// Camera, which its component and its managed object both have.
     #[track_caller]
-    fn report(&self, index: usize, hole: Range<u64>) -> [Value; 3] {
+    fn report(&self, index: usize, hole: Range<u64>) -> [Value; 4] {
         let target = Target(&self.memory, hole);
         let object = inspect_game_object(&target, ENTRY_OBJECT);
         let managed = self.memory.managed_of(self.cameras[index]);
@@ -88,18 +91,26 @@ impl Scene {
         }
         let component = &object["components"][index + 1];
         assert_eq!(component["enabled"], true, "{component}");
-        ["camera", "camera_error", "camera_matrix_error"].map(|name| {
+        let names = [
+            "camera",
+            "camera_error",
+            "camera_matrix_error",
+            "camera_target_error",
+        ];
+        names.map(|name| {
             assert_eq!(component.get(name), managed.get(name), "{managed}");
             managed[name].clone()
         })
     }
 
-    /// The `camera` without its matrices, and the `camera_error`.
+    /// The `camera` without its matrices and its target, and the `camera_error`.
     #[track_caller]
     fn read(&self, index: usize, hole: Range<u64>) -> [Value; 2] {
-        let [mut camera, error, _] = self.report(index, hole);
+        let [mut camera, error, ..] = self.report(index, hole);
         if let Some(camera) = camera.as_object_mut() {
-            camera.retain(|name, _| !MATRICES.contains(&name.as_str()));
+            camera.retain(|name, _| {
+                !MATRICES.contains(&name.as_str()) && !TARGET.contains(&name.as_str())
+            });
         }
         [camera, error]
     }
@@ -107,7 +118,7 @@ impl Scene {
     /// Only the matrices, and the `camera_matrix_error`.
     #[track_caller]
     fn matrices(&self, index: usize, hole: Range<u64>) -> [Value; 2] {
-        let [camera, _, error] = self.report(index, hole);
+        let [camera, _, error, _] = self.report(index, hole);
         let mut matrices = json!({});
         for name in MATRICES {
             if let Some(value) = camera.get(name) {
@@ -862,4 +873,358 @@ fn an_unknown_camera_has_no_matrix_and_no_error_of_one() {
     scene.memory.put(code, &[0xcc]);
     scene.error(0, 0..0);
     assert_eq!(scene.matrices(0, 0..0), [json!({}), Value::Null]);
+}
+
+impl Scene {
+    /// The target and the role of a Camera, null where there is none, and the `camera_target_error`.
+    /// Nothing else depends on them.
+    #[track_caller]
+    fn target(&self, index: usize, hole: Range<u64>) -> [Value; 2] {
+        let [camera, error, matrix_error, target_error] = self.report(index, hole);
+        assert_eq!([error, matrix_error], [Value::Null, Value::Null]);
+        for name in reset().as_object().unwrap().keys() {
+            assert!(camera.get(name).is_some(), "{name}");
+        }
+        assert!(MATRICES.iter().all(|name| camera.get(name).is_some()));
+        let mut target = json!({});
+        for name in TARGET {
+            if let Some(value) = camera.get(name) {
+                target[name] = value.clone();
+            }
+        }
+        [target, target_error]
+    }
+
+    /// The function that the call at `at` leads to.
+    fn follow(&self, at: u64) -> u64 {
+        (at + 5).wrapping_add_signed(i64::from(self.memory.word(at + 1) as i32))
+    }
+
+    /// `GetCameraRect`, what it calls, and the lookup of a Camera.
+    fn target_code(&self, index: usize) -> [u64; 3] {
+        let [calls_rect, calls_target] = camera_code::TARGET_CALLS[index / 2];
+        let rect = self.follow(self.method(index, 0x20) + calls_rect);
+        let target = self.follow(rect + calls_target);
+        [rect, target, self.follow(target + 0x23)]
+    }
+
+    /// The global that has the map of the objects.
+    fn objects(&self, index: usize) -> u64 {
+        // The instruction has two bytes more before its distance than a call.
+        self.follow(self.target_code(index)[2] + 0x1f)
+    }
+
+    /// The bucket that the map has for an instance ID.
+    fn bucket(&self, id: i32) -> u64 {
+        let map = self.memory.word(self.objects(0));
+        let count = u64::from(self.memory.word(map + 8) as u32 / 8 + 1);
+        let buckets = self.memory.word(map);
+        let mut all = (0..count).map(|index| buckets + index * 0x18);
+        all.find(|bucket| {
+            self.memory.word(*bucket) as u32 != u32::MAX
+                && self.memory.word(bucket + 8) as i32 == id
+        })
+        .unwrap()
+    }
+
+    /// Gives a Camera the texture with this instance ID, and returns its native address.
+    fn set_texture(&mut self, index: usize, id: i32) -> u64 {
+        self.put(index, 0x33c, &id.to_le_bytes());
+        self.memory.word(self.bucket(id) + 0x10)
+    }
+
+    /// Gives a Camera a GameObject of its own with this tag.
+    fn separate(&mut self, index: usize, tag: u16) -> u64 {
+        let object = self.memory.allocate(0x80);
+        let components = self.memory.allocate(0x20);
+        let first = self.memory.transform_of(ENTRY_OBJECT);
+        self.memory.pointer(components + 8, first);
+        self.memory.pointer(components + 0x18, self.cameras[index]);
+        self.memory.pointer(object + 0x20, components);
+        self.memory.put(object + 0x30, &2u32.to_le_bytes());
+        self.memory.put(object + 0x44, &tag.to_le_bytes());
+        self.memory.pointer(self.cameras[index] + 0x20, object);
+        self.memory.allocate(0x200);
+        object
+    }
+}
+
+/// The target of a Camera that Unity has just reset.
+fn no_target() -> Value {
+    json!({"target_texture": null, "target_display": 0, "main_camera_tag": false})
+}
+
+#[track_caller]
+fn without(mut target: Value, name: &str) -> Value {
+    target.as_object_mut().unwrap().remove(name).unwrap();
+    target
+}
+
+const RENDER_TEXTURE: i32 = CAMERA_TEXTURES[0].1;
+const CUSTOM_TEXTURE: i32 = CAMERA_TEXTURES[1].1;
+
+#[test]
+fn a_target_texture_is_a_native_render_texture_or_null() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        assert_eq!(scene.target(index, 0..0), [no_target(), Value::Null]);
+        for id in [RENDER_TEXTURE, CUSTOM_TEXTURE] {
+            let native = scene.set_texture(index, id);
+            let mut wanted = no_target();
+            wanted["target_texture"] =
+                json!({"address": format!("0x{native:x}"), "instance_id": id});
+            assert_eq!(scene.target(index, 0..0), [wanted, Value::Null]);
+            for other in (0..4).filter(|other| *other != index) {
+                assert_eq!(scene.target(other, 0..0), [no_target(), Value::Null]);
+            }
+        }
+        scene.put(index, 0x33c, &[0; 4]);
+        assert_eq!(scene.target(index, 0..0), [no_target(), Value::Null]);
+    }
+}
+
+#[test]
+fn a_camera_without_a_texture_does_not_need_the_map() {
+    let mut scene = Scene::new();
+    let objects = scene.objects(0);
+    let map = scene.memory.word(objects);
+    scene.memory.pointer(objects, 0);
+    assert_eq!(scene.target(0, 0..0), [no_target(), Value::Null]);
+    scene.memory.pointer(objects, map);
+    scene.set_texture(0, RENDER_TEXTURE);
+    scene.memory.pointer(objects, 0);
+    let [target, error] = scene.target(0, 0..0);
+    assert_eq!(target, without(no_target(), "target_texture"));
+    let code = "InvalidUnityCamera";
+    check_matrix(
+        &error,
+        "target_texture",
+        "camera_target_objects",
+        objects,
+        code,
+    );
+}
+
+#[test]
+fn a_target_texture_that_is_not_certain_is_left_out() {
+    const STAGE: &str = "camera_target_texture";
+    for index in [0, 2] {
+        let check_texture = |scene: &Scene, address: u64, code: &str, id: i32| {
+            let [target, error] = scene.target(index, 0..0);
+            assert_eq!(target, without(no_target(), "target_texture"));
+            check_matrix(&error, "target_texture", STAGE, address, code);
+            assert_eq!(error["instance_id"], id);
+            error
+        };
+        // Objects that are no RenderTexture, one of them another Texture.
+        for (kind, id) in &CAMERA_TEXTURES[2..] {
+            let mut scene = Scene::new();
+            let native = scene.set_texture(index, *id);
+            let error = check_texture(&scene, native, "UnityRenderTextureMismatch", *id);
+            assert_eq!(error["type_id"], *kind);
+        }
+        for id in [1, -1, i32::MIN, i32::MAX] {
+            let mut scene = Scene::new();
+            scene.put(index, 0x33c, &id.to_le_bytes());
+            check_texture(&scene, 0, "MissingUnityRenderTexture", id);
+        }
+        for id in [RENDER_TEXTURE, CUSTOM_TEXTURE] {
+            // Unity has removed a destroyed one from its map.
+            let mut scene = Scene::new();
+            let native = scene.set_texture(index, id);
+            let bucket = scene.bucket(id);
+            scene.memory.put(bucket, &0xffff_fffeu32.to_le_bytes());
+            check_texture(&scene, 0, "MissingUnityRenderTexture", id);
+
+            // Another RenderTexture is where it was.
+            let mut scene = Scene::new();
+            scene.set_texture(index, id);
+            scene.memory.put(native + 8, &(id + 2).to_le_bytes());
+            check_texture(&scene, native, "UnityRenderTextureMismatch", id);
+
+            let mut scene = Scene::new();
+            scene.set_texture(index, id);
+            scene.memory.pointer(bucket + 0x10, native + 1);
+            check_texture(&scene, native + 1, "InvalidUnityCamera", id);
+        }
+    }
+}
+
+#[test]
+fn a_target_display_is_any_number() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        scene.set_texture(index, CUSTOM_TEXTURE);
+        for display in [0, 1, 7, 8, 255, -1, i32::MIN, i32::MAX] {
+            scene.put(index, 0x3d0, &display.to_le_bytes());
+            let [target, error] = scene.target(index, 0..0);
+            assert_eq!(error, Value::Null);
+            assert_eq!(target["target_display"], display);
+            assert_eq!(target["target_texture"]["instance_id"], CUSTOM_TEXTURE);
+        }
+    }
+}
+
+#[test]
+fn only_the_tag_of_its_own_game_object_makes_a_camera_a_main_one() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        for (tag, main) in [
+            (5u16, true),
+            (0, false),
+            (4, false),
+            (6, false),
+            (0x105, false),
+        ] {
+            scene.memory.put(ENTRY_OBJECT + 0x44, &tag.to_le_bytes());
+            let [target, error] = scene.target(index, 0..0);
+            assert_eq!(error, Value::Null);
+            assert_eq!(target["main_camera_tag"], main, "{tag}");
+        }
+    }
+}
+
+/// Only the managed object is read, as the Cameras are not all of one GameObject.
+#[track_caller]
+fn managed_camera(scene: &Scene, index: usize) -> Value {
+    let target = Target(&scene.memory, 0..0);
+    inspect_managed_object(&target, scene.memory.managed_of(scene.cameras[index]))
+}
+
+#[test]
+fn several_cameras_can_be_main_ones() {
+    let mut scene = Scene::new();
+    for (index, tag) in [5, 0, 5, 20001].into_iter().enumerate() {
+        scene.separate(index, tag);
+    }
+    for (index, main) in [true, false, true, false].into_iter().enumerate() {
+        let report = managed_camera(&scene, index);
+        assert_eq!(report.get("camera_target_error"), None, "{report}");
+        assert_eq!(report["camera"]["main_camera_tag"], main);
+    }
+}
+
+#[test]
+fn an_owner_without_the_camera_gives_it_no_role() {
+    for index in [0, 2] {
+        let make = || {
+            let mut scene = Scene::new();
+            let object = scene.separate(index, 5);
+            (scene, object)
+        };
+        let check_role = |scene: &Scene, address: u64| {
+            let report = managed_camera(scene, index);
+            let error = &report["camera_target_error"];
+            let code = "InvalidUnityCamera";
+            check_matrix(error, "main_camera_tag", "camera_owner", address, code);
+            assert_eq!(report["camera"].get("main_camera_tag"), None);
+            assert_eq!(report["camera"]["target_texture"], Value::Null);
+            assert_eq!(report["camera"]["target_display"], 0);
+            assert_eq!(report["camera"]["near"], json!(0.3f32));
+            assert!(report["camera"].get(PROJECTION).is_some());
+        };
+        // Another GameObject is where its own was, or it has none at all.
+        let (mut scene, object) = make();
+        let components = scene.memory.word(object + 0x20);
+        let other = scene.cameras[1];
+        scene.memory.pointer(components + 0x18, other);
+        check_role(&scene, object);
+        let (mut scene, object) = make();
+        scene.memory.put(object + 0x30, &1u32.to_le_bytes());
+        check_role(&scene, object);
+        scene.memory.put(object + 0x30, &257u32.to_le_bytes());
+        check_role(&scene, object + 0x30);
+        let (mut scene, object) = make();
+        scene.memory.pointer(object + 0x20, 0);
+        check_role(&scene, object + 0x20);
+        for pointer in [0, 0x11] {
+            let (mut scene, _) = make();
+            scene.put(index, 0x20, &u64::to_le_bytes(pointer));
+            // The view matrix needs it too.
+            let report = managed_camera(&scene, index);
+            assert_eq!(report["camera_matrix_error"]["property"], VIEW);
+            check_role(&scene, scene.cameras[index] + 0x20);
+        }
+    }
+}
+
+#[test]
+fn the_target_needs_code_that_the_other_values_do_not() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        scene.set_texture(index, RENDER_TEXTURE);
+        let [whole, error] = scene.target(index, 0..0);
+        assert_eq!(error, Value::Null);
+        // The role does not need the code.
+        let role = json!({"main_camera_tag": false});
+        let [rect, target, lookup] = scene.target_code(index);
+        for (function, parts) in [
+            (rect, camera_code::CAMERA_RECT[index / 2]),
+            (target, camera_code::TARGET_RECT),
+            (target, camera_code::DISPLAY_RECT[index / 2]),
+            (lookup, camera_code::LOOKUP),
+        ] {
+            for (start, text) in parts {
+                for at in *start..start + text.len() as u64 / 2 {
+                    let byte = scene.memory.word(function + at) as u8;
+                    scene.memory.put(function + at, &[!byte]);
+                    let [found, error] = scene.target(index, 0..0);
+                    assert_eq!(found, role, "{at:#x}");
+                    let code = "UnsupportedUnityCamera";
+                    check(&error, "camera_target_layout", function, code);
+                    assert_eq!(error.get("property"), None);
+                    scene.memory.put(function + at, &[byte]);
+                }
+            }
+        }
+        for hole in [rect + 0x17, target + 0x42, lookup + 0x24] {
+            let [found, error] = scene.target(index, hole..hole + 1);
+            assert_eq!(found, role);
+            assert_eq!(error["stage"], "camera_target_layout", "{error}");
+            assert_eq!(error["error"]["code"], "ReadFailed", "{error}");
+            assert_eq!(error.get("property"), None);
+        }
+        let objects = scene.objects(index);
+        let map = scene.memory.word(objects);
+        let native = scene.memory.word(scene.bucket(RENDER_TEXTURE) + 0x10);
+        for (hole, stage) in [
+            (objects, "camera_target_objects"),
+            (map, "camera_target_objects"),
+            (scene.bucket(RENDER_TEXTURE), "camera_target_objects"),
+            (native + 8, "camera_target_texture"),
+            (native, "camera_target_texture_type"),
+        ] {
+            let [found, error] = scene.target(index, hole..hole + 1);
+            assert_eq!(found, without(whole.clone(), "target_texture"));
+            assert_eq!(error["property"], "target_texture", "{error}");
+            assert_eq!(error["stage"], stage, "{error}");
+            assert_eq!(error["error"]["code"], "ReadFailed", "{error}");
+        }
+        let tag = ENTRY_OBJECT + 0x44;
+        let [found, error] = scene.target(index, tag..tag + 1);
+        assert_eq!(found, without(whole.clone(), "main_camera_tag"));
+        assert_eq!(error["property"], "main_camera_tag", "{error}");
+        assert_eq!(error["stage"], "camera_tag", "{error}");
+        assert_eq!(scene.target(index, 0..0), [whole, Value::Null]);
+    }
+}
+
+#[test]
+fn the_target_does_not_need_the_other_values() {
+    let mut scene = Scene::new();
+    let native = scene.set_texture(0, RENDER_TEXTURE);
+    // A value that cannot be, and matrices whose code is not known.
+    scene.put(0, 0x454, &f32::NAN.to_le_bytes());
+    let add = scene.method(0, 0xf0);
+    scene.memory.put(add + 0x9c, &[0]);
+    let [camera, error, matrix_error, target_error] = scene.report(0, 0..0);
+    assert_eq!(error["property"], "near");
+    assert_eq!(matrix_error["stage"], "camera_matrix_layout");
+    assert_eq!(target_error, Value::Null);
+    assert_eq!(camera["target_texture"]["address"], format!("0x{native:x}"));
+    // A Camera of an unknown version has none of this.
+    let code = scene.method(0, 0x20);
+    scene.memory.put(code, &[0xcc]);
+    let [camera, _, _, target_error] = scene.report(0, 0..0);
+    assert_eq!([camera, target_error], [Value::Null, Value::Null]);
 }
