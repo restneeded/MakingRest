@@ -68,13 +68,14 @@ pub enum MemCmd {
     /// unity_objects, unity_object and unity_managed operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
-    /// Each also has its `layer` (0 to 31), its `tag` as the numeric ID that Unity keeps, and
-    /// `active_self`, which does not say whether its parents are active. One that cannot be read
-    /// or is invalid is a `layer_error`, `tag_error` or `active_error` and leaves the rest.
+    /// Each also has its `layer` (0 to 31), its `tag` as the numeric ID that Unity keeps, its own
+    /// state `active_self`, and `active_in_hierarchy`, which is false if it or an ancestor is
+    /// inactive or belongs to an asset such as a prefab. One that cannot be read or is invalid is a
+    /// `layer_error`, `tag_error`, `active_error` or `active_hierarchy_error` and leaves the rest.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
-    /// Inspect one native Unity GameObject and its components, with its `layer`, `tag` and
-    /// `active_self` as in `mem unity-gameobjects`.
+    /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
+    /// `active_self` and `active_in_hierarchy` as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -232,7 +233,7 @@ pub struct MemBatchArgs {
     /// `{"op":"unity_managed","addr":"$go.components[*].managed"}`. A component without a
     /// managed object fails alone. For one component of each GameObject, inspect
     /// `$all.objects[*].object` and refer to `$go.items[*].value.components[1].managed`.
-    /// `"select":["name","layer","tag","active_self"]` shows only these of each GameObject.
+    /// `"select":["name","layer","tag","active_in_hierarchy"]` shows only these of each GameObject.
     ///
     /// The `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes every item
     /// of a list, up to 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
@@ -3586,6 +3587,55 @@ mod tests {
         assert_eq!(
             results[3]["value"],
             json!({"objects[1].layer_error.value": 32, "objects[2].active_self": false})
+        );
+    }
+
+    #[test]
+    fn a_batch_projects_the_hierarchy_state_of_game_objects() {
+        let scene = || {
+            let mut memory = unity_scene();
+            memory.family();
+            memory
+        };
+        let select = ["name", "active_self", "active_in_hierarchy"];
+        let reason = [
+            "active_hierarchy_error.stage",
+            "active_hierarchy_error.active_self",
+        ];
+        let ops = json!([
+            {"id": "all", "op": "unity_gameobjects", "gom": GOM},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object"},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": select},
+            {"op": "unity_gameobject", "addr": "$all.objects[4].object", "select": reason},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(scene()), no_scene_role());
+        assert_eq!(report["succeeded"], 4, "{report:#}");
+        let results = &report["results"];
+        let memory = scene();
+        let listed = results[0]["value"]["objects"].as_array().unwrap();
+        assert_eq!(listed.len(), 5);
+        for (index, listed) in listed.iter().enumerate() {
+            let single = inspect_game_object(&memory, address_of(&listed["object"]));
+            assert_eq!(results[1]["value"]["items"][index]["value"], single);
+            for name in ["active_in_hierarchy", "active_hierarchy_error"] {
+                assert_eq!(listed.get(name), single.get(name), "{name}");
+            }
+        }
+        let picked = |index: usize| &results[2]["value"]["items"][index];
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|index| picked(index)["value"].clone()),
+            [
+                json!({"name": "UnityEntry", "active_self": true, "active_in_hierarchy": true}),
+                json!({"name": "Root", "active_self": true, "active_in_hierarchy": true}),
+                json!({"name": "Off", "active_self": false, "active_in_hierarchy": false}),
+                json!({"name": "Child", "active_self": true, "active_in_hierarchy": false}),
+                json!({"name": "Stray", "active_self": true}),
+            ]
+        );
+        assert_eq!(picked(4)["missing"][0]["path"], "active_in_hierarchy");
+        assert_eq!(
+            results[3]["value"],
+            json!({reason[0]: "active_hierarchy", reason[1]: true})
         );
     }
 

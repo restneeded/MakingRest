@@ -148,6 +148,57 @@ impl UnityMemory {
         self.put(ENTRY_OBJECT + 0x30, &2u32.to_le_bytes());
     }
 
+    /// Makes native components the Transforms of GameObjects in one new hierarchy. Each is the
+    /// component, its GameObject, and the index of its parent here or -1.
+    pub fn transforms(&mut self, nodes: &[(u64, u64, i32)]) {
+        let hierarchy = self.allocate(0x40);
+        let parents = self.allocate(nodes.len() * 4);
+        let pointers = self.allocate(nodes.len() * 8);
+        self.put(hierarchy + 0x10, &(nodes.len() as i32).to_le_bytes());
+        self.pointer(hierarchy + 0x20, parents);
+        self.pointer(hierarchy + 0x30, pointers);
+        for (index, &(native, object, parent)) in nodes.iter().enumerate() {
+            self.pointer(native + 0x20, object);
+            self.pointer(native + 0x28, hierarchy);
+            self.put(native + 0x30, &(index as i32).to_le_bytes());
+            self.put(parents + index as u64 * 4, &parent.to_le_bytes());
+            self.pointer(pointers + index as u64 * 8, native);
+        }
+    }
+
+    /// Puts four GameObjects after `ENTRY_OBJECT` in the scene's list, and all in one hierarchy:
+    /// `Root`, which is its parent, `Off`, an inactive child of that, `Child`, an active one of
+    /// `Off`, and `Stray`, whose parent index is invalid.
+    pub fn family(&mut self) {
+        let mut nodes = vec![(ENTRY_OBJECT + 0x100, ENTRY_OBJECT, 1)];
+        self.put(ENTRY_OBJECT + 0x47, &[0xff]);
+        let mut link = GOM + 0x80 + 8;
+        for (name, parent, state) in [
+            ("Root", -1, [1, 1]),
+            ("Off", 1, [0, 0]),
+            ("Child", 2, [1, 0xff]),
+            ("Stray", 99, [1, 1]),
+        ] {
+            let node = self.allocate(0x140);
+            let [object, native, components] = [0x20, 0xa0, 0x100].map(|offset| node + offset);
+            let name = self.text(name);
+            for (address, value) in [
+                (link, node),
+                (node + 0x10, object),
+                (object + 0x20, components),
+                (object + 0x50, name),
+                (components + 8, native),
+            ] {
+                self.pointer(address, value);
+            }
+            self.put(object + 0x30, &1u32.to_le_bytes());
+            self.put(object + 0x46, &state);
+            nodes.push((native, object, parent));
+            link = node + 8;
+        }
+        self.transforms(&nodes);
+    }
+
     /// Gives the scene `count` views instead, each with its own Transform. View `n` has the id
     /// `1000 + n`, the name `unit_n`, and the translation `[n, 2, 3]`.
     pub fn crowd(&mut self, count: u64) {

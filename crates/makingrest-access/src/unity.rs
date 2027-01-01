@@ -922,14 +922,31 @@ fn mismatched_transform() -> Value {
     })
 }
 
+/// A native Transform's place in its hierarchy, and where that keeps its parents and Transforms.
+struct HierarchyPlace {
+    native: u64,
+    hierarchy: u64,
+    index: i32,
+    count: i32,
+    /// The index of each Transform's parent, an `i32` that is -1 for a root.
+    parents: u64,
+    /// The address of each Transform.
+    pointers: u64,
+}
+
 /// Whether the native component at `native` is a Transform: the hierarchy it points to has it at the
 /// index it says. The error is the first step that did not hold.
 pub fn check_native_transform(root: &dyn MemoryAccess, native: u64) -> Result<(), Value> {
+    hierarchy_place(root, native).map(|_| ())
+}
+
+fn hierarchy_place(root: &dyn MemoryAccess, native: u64) -> Result<HierarchyPlace, Value> {
     let hierarchy = unity_pointer(root, native, 0x28, "transform_hierarchy")?;
     let index = unity_bytes(root, native, 0x30, 4, "transform_root_index")?;
     let index = i32::from_le_bytes(index.try_into().unwrap());
     let header = unity_bytes(root, hierarchy, 0x10, 0x28, "hierarchy_header")?;
     let count = i32::from_le_bytes(header[..4].try_into().unwrap());
+    let parents = u64::from_le_bytes(header[16..24].try_into().unwrap());
     let pointers = u64::from_le_bytes(header[32..40].try_into().unwrap());
     if count <= 0 || count > MAX_TRANSFORMS as i32 || index < 0 || index >= count {
         return Err(invalid_hierarchy(count, index));
@@ -937,7 +954,14 @@ pub fn check_native_transform(root: &dyn MemoryAccess, native: u64) -> Result<()
     if unity_pointer(root, pointers, index as u64 * 8, "hierarchy_pointers")? != native {
         return Err(mismatched_transform());
     }
-    Ok(())
+    Ok(HierarchyPlace {
+        native,
+        hierarchy,
+        index,
+        count,
+        parents,
+        pointers,
+    })
 }
 
 /// The object lists of a native GameObjectManager that are walked unless others are asked for: the
@@ -1025,6 +1049,214 @@ fn add_properties(root: &dyn MemoryAccess, object: u64, out: &mut Value) {
     match active {
         Ok(active) => out["active_self"] = json!(active),
         Err(error) => out["active_error"] = error,
+    }
+}
+
+/// Where a native GameObject has the flags (u32) of every Unity object. They are the same in the
+/// Windows x64 players of Unity 6000.0 and 6000.3, as are the two below.
+const OBJECT_FLAGS: u64 = 0xc;
+/// The flag of an object that belongs to an asset, such as a prefab. `GameObject::IsActive` takes
+/// such a GameObject for inactive, whatever its own active state is.
+const PERSISTENT: u32 = 1 << 20;
+/// Where a native GameObject caches whether it is active in its hierarchy: 0, 1, or 0xff while that
+/// is not computed.
+const ACTIVE_CACHE: u64 = 0x47;
+/// The most ancestors whose active state is read for one GameObject.
+const MAX_ACTIVE_ANCESTORS: usize = 256;
+
+/// The stages of an `active_hierarchy_error`: the GameObject's own Transform, the parent indices of
+/// its hierarchy, the Transform or GameObject of an ancestor, an active state, and Unity's cache.
+const ACTIVE_TRANSFORM: &str = "active_transform";
+const ACTIVE_HIERARCHY: &str = "active_hierarchy";
+const ACTIVE_ANCESTOR: &str = "active_ancestor";
+const ACTIVE_STATE: &str = "active_state";
+const ACTIVE_CACHED: &str = "active_cache";
+
+fn active_error(stage: &str, address: u64, code: &str, message: String) -> Value {
+    json!({
+        "stage": stage,
+        "address": format!("0x{address:x}"),
+        "error": {"code": code, "message": message},
+    })
+}
+
+/// Adds whether the native GameObject at `object` is `active_in_hierarchy`, or the
+/// `active_hierarchy_error` that keeps this unknown. The rest of its report is already in `out`, and
+/// `transform` is the first of its components that is a native Transform.
+fn add_active_in_hierarchy(
+    root: &dyn MemoryAccess,
+    object: u64,
+    transform: Option<&HierarchyPlace>,
+    out: &mut Value,
+) {
+    let active = active_in_hierarchy(root, object, transform, out).and_then(|active| {
+        // The cache can only contradict the states. It is no answer where they give none.
+        let cached = unity_bytes(root, object, ACTIVE_CACHE, 1, ACTIVE_CACHED);
+        match cached.as_deref() {
+            Ok([cached @ (0 | 1)]) if (*cached == 1) != active => {
+                let mut error = active_error(
+                    ACTIVE_CACHED,
+                    object + ACTIVE_CACHE,
+                    "UnityActiveStateMismatch",
+                    "the cached state of the GameObject is not the one of its hierarchy".into(),
+                );
+                error["computed"] = json!(active);
+                error["cached"] = json!(*cached == 1);
+                Err(error)
+            }
+            _ => Ok(active),
+        }
+    });
+    match active {
+        Ok(active) => out["active_in_hierarchy"] = json!(active),
+        Err(mut error) => {
+            if let Some(active) = out.get("active_self") {
+                error["active_self"] = active.clone();
+            }
+            out["active_hierarchy_error"] = error;
+        }
+    }
+}
+
+/// Computes what `GameObject::IsActive` does without its cache: the GameObject and all of its
+/// ancestors are active themselves, and none is persistent. The first that is not decides it.
+fn active_in_hierarchy(
+    root: &dyn MemoryAccess,
+    object: u64,
+    transform: Option<&HierarchyPlace>,
+    report: &Value,
+) -> Result<bool, Value> {
+    // What the report says of the GameObject itself is not read again, so the two always agree.
+    match report["active_self"].as_bool() {
+        Some(true) => {}
+        Some(false) => return Ok(false),
+        None => {
+            let mut error = report["active_error"].clone();
+            error["stage"] = json!(ACTIVE_STATE);
+            return Err(error);
+        }
+    }
+    let flags = unity_bytes(root, object, OBJECT_FLAGS, 4, ACTIVE_STATE)?;
+    if u32::from_le_bytes(flags.try_into().unwrap()) & PERSISTENT != 0 {
+        return Ok(false);
+    }
+
+    let Some(place) = transform else {
+        let mut error = active_error(
+            ACTIVE_TRANSFORM,
+            object,
+            "MissingUnityTransform",
+            "no component that was read is a native Transform".into(),
+        );
+        let first = &report["components"][0]["transform_error"];
+        for cause in [&report["components_error"], first] {
+            if !cause.is_null() {
+                error["cause"] = cause.clone();
+                break;
+            }
+        }
+        return Err(error);
+    };
+    let owner = unity_pointer(root, place.native, 0x20, ACTIVE_TRANSFORM)?;
+    if owner != object {
+        return Err(active_error(
+            ACTIVE_TRANSFORM,
+            place.native + 0x20,
+            "UnityTransformMismatch",
+            format!("the Transform belongs to the GameObject 0x{owner:x}"),
+        ));
+    }
+
+    let mut index = place.index;
+    let mut visited = HashSet::from([index]);
+    loop {
+        // The ancestor that is looked for now: 1 is the parent.
+        let ancestor = visited.len();
+        let at = |mut error: Value| {
+            error["ancestor"] = json!(ancestor);
+            error
+        };
+        let offset = index as u64 * 4;
+        let parent = unity_bytes(root, place.parents, offset, 4, ACTIVE_HIERARCHY).map_err(at)?;
+        let parent = i32::from_le_bytes(parent.try_into().unwrap());
+        if parent == -1 {
+            return Ok(true);
+        }
+        let problem = if !(0..place.count).contains(&parent) {
+            Some(format!(
+                "parent index {parent} of {} Transforms",
+                place.count
+            ))
+        } else if visited.contains(&parent) {
+            Some(format!("parent index {parent} is a cycle"))
+        } else if ancestor > MAX_ACTIVE_ANCESTORS {
+            Some(format!("more than {MAX_ACTIVE_ANCESTORS} ancestors"))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(at(active_error(
+                ACTIVE_HIERARCHY,
+                place.parents + offset,
+                "InvalidUnityHierarchy",
+                problem,
+            )));
+        }
+        if !ancestor_is_active(root, place, parent).map_err(at)? {
+            return Ok(false);
+        }
+        visited.insert(parent);
+        index = parent;
+    }
+}
+
+/// Whether the GameObject of the Transform at `index` is active itself and not persistent.
+fn ancestor_is_active(
+    root: &dyn MemoryAccess,
+    place: &HierarchyPlace,
+    index: i32,
+) -> Result<bool, Value> {
+    let invalid = |address, message: String| {
+        active_error(ACTIVE_ANCESTOR, address, "InvalidUnityHierarchy", message)
+    };
+    let slot = index as u64 * 8;
+    let native = unity_pointer(root, place.pointers, slot, ACTIVE_ANCESTOR)?;
+    if !plausible_pointer(native) {
+        let message = format!("0x{native:x} is no Transform");
+        return Err(invalid(place.pointers + slot, message));
+    }
+    // Its GameObject, its hierarchy, and its index there.
+    let links = unity_bytes(root, native, 0x20, 0x14, ACTIVE_ANCESTOR)?;
+    let word = |at: usize| u64::from_le_bytes(links[at..at + 8].try_into().unwrap());
+    let (object, hierarchy) = (word(0), word(8));
+    let own_index = i32::from_le_bytes(links[16..].try_into().unwrap());
+    if (hierarchy, own_index) != (place.hierarchy, index) {
+        let message =
+            format!("the Transform has index {own_index} of the hierarchy 0x{hierarchy:x}");
+        return Err(invalid(native + 0x28, message));
+    }
+    if !plausible_pointer(object) {
+        let message = format!("0x{object:x} is no GameObject");
+        return Err(invalid(native + 0x20, message));
+    }
+
+    // One small read has both the flags and the active state.
+    let len = (ACTIVE_SELF + 1 - OBJECT_FLAGS) as usize;
+    let state = unity_bytes(root, object, OBJECT_FLAGS, len, ACTIVE_STATE)?;
+    let flags = u32::from_le_bytes(state[..4].try_into().unwrap());
+    match state[len - 1] {
+        0 => Ok(false),
+        1 => Ok(flags & PERSISTENT == 0),
+        other => {
+            let mut error = active_error(
+                ACTIVE_STATE,
+                object + ACTIVE_SELF,
+                "InvalidGameObject",
+                "an active state is 0 or 1".into(),
+            );
+            error["value"] = json!(other);
+            Err(error)
+        }
     }
 }
 
@@ -1377,9 +1609,15 @@ fn inspect_list(
 /// the component array could not be read; what was read before that is kept.
 ///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
-/// TagManager has. `active_self` is the GameObject's own state: an inactive parent still makes it
-/// inactive in the scene. Each can be a `layer_error`, `tag_error` or `active_error` instead, which
-/// does not change `ok`.
+/// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
+/// `tag_error` or `active_error` instead, which does not change `ok`.
+///
+/// `active_in_hierarchy` is what Unity's `activeInHierarchy` is: false if the GameObject or one of
+/// its ancestors is inactive or belongs to an asset. If a step to an ancestor does not hold, or
+/// Unity's own cached state contradicts the result, there is an `active_hierarchy_error` instead. It
+/// has the `stage` that failed, the `ancestor` where there is one (1 is the parent), and the
+/// `active_self` that is known. It does not change `ok` either. This does not say whether the
+/// GameObject is in a loaded scene.
 pub fn inspect_game_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = game_object_report(root, object, game_object_name(root, object));
     out["ok"] = json!(out.get("name_error").is_none() && out.get("components_error").is_none());
@@ -1394,10 +1632,12 @@ fn game_object_report(root: &dyn MemoryAccess, object: u64, name: Result<String,
     }
     add_properties(root, object, &mut out);
     let mut components = Vec::new();
-    if let Err(error) = add_components(root, object, &mut out, &mut components) {
+    let mut transform = None;
+    if let Err(error) = add_components(root, object, &mut out, &mut components, &mut transform) {
         out["components_error"] = error;
     }
     out["components"] = json!(components);
+    add_active_in_hierarchy(root, object, transform.as_ref(), &mut out);
     out
 }
 
@@ -1406,6 +1646,7 @@ fn add_components(
     object: u64,
     out: &mut Value,
     components: &mut Vec<Value>,
+    transform: &mut Option<HierarchyPlace>,
 ) -> Result<(), Value> {
     let array = component_array(root, object)?;
     out["component_array"] = json!(format!("0x{array:x}"));
@@ -1416,12 +1657,19 @@ fn add_components(
     }
     for index in 0..count.min(MAX_COMPONENTS) {
         let native = component_at(root, array, index)?;
-        components.push(component_report(root, index, native));
+        let (component, place) = component_report(root, index, native);
+        components.push(component);
+        *transform = transform.take().or(place);
     }
     Ok(())
 }
 
-fn component_report(root: &dyn MemoryAccess, index: u32, native: u64) -> Value {
+/// Reports one component, and where it is in its hierarchy if it is a Transform.
+fn component_report(
+    root: &dyn MemoryAccess,
+    index: u32,
+    native: u64,
+) -> (Value, Option<HierarchyPlace>) {
     let mut out = json!({
         "index": index,
         "native": format!("0x{native:x}"),
@@ -1442,13 +1690,14 @@ fn component_report(root: &dyn MemoryAccess, index: u32, native: u64) -> Value {
         Ok(None) => {}
         Err(error) => out["managed_error"] = error,
     }
-    match check_native_transform(root, native) {
-        Ok(()) => out["transform"] = json!(true),
+    let place = hierarchy_place(root, native);
+    match &place {
+        Ok(_) => out["transform"] = json!(true),
         // Unity keeps the Transform first, so only there is it a surprise that this is none.
-        Err(error) if index == 0 => out["transform_error"] = error,
+        Err(error) if index == 0 => out["transform_error"] = error.clone(),
         Err(_) => {}
     }
-    out
+    (out, place.ok())
 }
 
 #[cfg(test)]
@@ -2050,11 +2299,11 @@ mod tests {
         }
     }
 
-    /// Sets the layer, the tag and the active state of a GameObject.
+    /// Sets the layer, the tag and the active state of a GameObject, with nothing in the cache.
     fn set_properties(memory: &mut Memory, object: u64, layer: u32, tag: u16, active: u8) {
         memory.put(object + 0x40, &layer.to_le_bytes());
         memory.put(object + 0x44, &tag.to_le_bytes());
-        memory.put(object + 0x46, &[active]);
+        memory.put(object + 0x46, &[active, 0xff]);
     }
 
     /// Asserts that `report` is `good` but for these properties, each replaced by its error.
@@ -2080,8 +2329,6 @@ mod tests {
         for (slot, (layer, tag, byte, _)) in cases.into_iter().enumerate() {
             let object = parts(slot)[1];
             set_properties(&mut memory, object, layer, tag, byte);
-            // What Unity caches of the whole hierarchy is right behind and is no part of this.
-            memory.put(object + 0x47, &[0xff]);
         }
         let listed = inspect_game_objects(&memory, &query(&[0x18], None)).unwrap();
         for (slot, (layer, tag, _, active)) in cases.into_iter().enumerate() {
@@ -2091,7 +2338,13 @@ mod tests {
             assert_eq!(report["layer"], layer);
             assert_eq!(report["tag"], tag);
             assert_eq!(report["active_self"], active);
-            for error in ["layer_error", "tag_error", "active_error"] {
+            assert_eq!(report["active_in_hierarchy"], active);
+            for error in [
+                "layer_error",
+                "tag_error",
+                "active_error",
+                "active_hierarchy_error",
+            ] {
                 assert!(report.get(error).is_none(), "{report}");
             }
             report.as_object_mut().unwrap().remove("ok");
@@ -2100,6 +2353,8 @@ mod tests {
             assert_eq!(listed["objects"][slot], report);
         }
     }
+
+    const IN_HIERARCHY: (&str, &str) = ("active_in_hierarchy", "active_hierarchy_error");
 
     #[test]
     fn a_property_that_unity_does_not_allow_is_an_error_with_its_value() {
@@ -2120,7 +2375,8 @@ mod tests {
         for active in [2, 0xff] {
             set_properties(&mut memory, object, 31, 6, active);
             let report = inspect_game_object(&memory, object);
-            assert_only_failed(&report, &good, &[("active_self", "active_error")]);
+            let failed = [("active_self", "active_error"), IN_HIERARCHY];
+            assert_only_failed(&report, &good, &failed);
             let error = &report["active_error"];
             assert_eq!(error["stage"], "gameobject_active_self");
             assert_eq!(error["address"], hex(object + 0x46));
@@ -2144,12 +2400,13 @@ mod tests {
         for (start, end, failed) in [
             (0x40, 0x44, &[LAYER][..]),
             (0x44, 0x46, &[TAG]),
-            (0x46, 0x47, &[ACTIVE]),
+            (0x46, 0x47, &[ACTIVE, IN_HIERARCHY]),
             // A field that is only partly readable, as at the end of a page.
-            (0x42, 0x47, &[LAYER, TAG, ACTIVE]),
-            (0x45, 0x47, &[TAG, ACTIVE]),
+            (0x42, 0x47, &[LAYER, TAG, ACTIVE, IN_HIERARCHY]),
+            (0x45, 0x47, &[TAG, ACTIVE, IN_HIERARCHY]),
             (0x38, 0x41, &[LAYER]),
             (0x47, 0x50, &[]),
+            (0xc, 0x10, &[IN_HIERARCHY]),
         ] {
             let hole = Hole {
                 memory: scene(),
@@ -2159,7 +2416,11 @@ mod tests {
             let report = inspect_game_object(&hole, object);
             assert_only_failed(&report, &good, failed);
             for (name, error) in failed {
-                assert_eq!(report[*error]["stage"], format!("gameobject_{name}"));
+                let stage = match *name {
+                    "active_in_hierarchy" => ACTIVE_STATE.into(),
+                    name => format!("gameobject_{name}"),
+                };
+                assert_eq!(report[*error]["stage"], stage);
                 assert_eq!(report[*error]["error"]["code"], "ReadFailed");
             }
         }
@@ -2179,6 +2440,342 @@ mod tests {
                 assert!(report.get(name).is_none(), "{report}");
                 assert_eq!(report[error]["stage"], format!("gameobject_{name}"));
             }
+        }
+    }
+
+    /// The hierarchy of [`family`], the parent indices and Transforms of it, and the Transform and
+    /// the GameObject at an index. There is room for 300.
+    const FAMILY: u64 = BASE + 0x1_0000;
+    const FAMILY_PARENTS: u64 = FAMILY + 0x100;
+    const FAMILY_POINTERS: u64 = FAMILY + 0x800;
+    fn member(index: usize) -> (u64, u64) {
+        let native = FAMILY + 0x2000 + index as u64 * 0x100;
+        (native, native + 0x40)
+    }
+
+    /// One hierarchy of GameObjects with these parents, all active, and with nothing cached. They
+    /// are in the list at 0x18, and each has only its Transform.
+    fn family(parents: &[i32]) -> Memory {
+        let mut memory = Memory(vec![0; 0x1_2000 + 0x100 * parents.len()]);
+        memory.put(FAMILY + 0x10, &(parents.len() as i32).to_le_bytes());
+        memory.pointer(FAMILY + 0x20, FAMILY_PARENTS);
+        memory.pointer(FAMILY + 0x30, FAMILY_POINTERS);
+        let mut link = GOM + 0x18;
+        for (index, parent) in parents.iter().enumerate() {
+            let (native, object) = member(index);
+            let at = index as u64;
+            memory.put(FAMILY_PARENTS + at * 4, &parent.to_le_bytes());
+            memory.put(native + 0x30, &(index as i32).to_le_bytes());
+            memory.put(object + 0x30, &1u32.to_le_bytes());
+            memory.put(object + 0x46, &[1, 0xff]);
+            memory.put(native + 0xa0, b"member");
+            for (address, value) in [
+                (FAMILY_POINTERS + at * 8, native),
+                (native + 0x20, object),
+                (native + 0x28, FAMILY),
+                (object + 0x20, native + 0xb0),
+                (object + 0x50, native + 0xa0),
+                (native + 0xb8, native),
+                (link, native + 0xc0),
+                (native + 0xd0, object),
+            ] {
+                memory.pointer(address, value);
+            }
+            link = native + 0xc8;
+        }
+        memory
+    }
+
+    /// The report of one of a [`family`], after asserting that it has either the state or an error.
+    fn of_member(memory: &dyn MemoryAccess, index: usize) -> Value {
+        let report = inspect_game_object(memory, member(index).1);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["name"], "member");
+        let (state, error) = IN_HIERARCHY;
+        assert!(
+            report[state].is_boolean() != report[error].is_object(),
+            "{report}"
+        );
+        report
+    }
+
+    fn states(memory: &Memory, count: usize) -> Vec<Option<bool>> {
+        let state = |index| of_member(memory, index)["active_in_hierarchy"].as_bool();
+        (0..count).map(state).collect()
+    }
+
+    /// Asserts that only the hierarchy state of a member of `memory` is unknown, and why.
+    fn assert_unknown(
+        memory: &Memory,
+        index: usize,
+        stage: &str,
+        code: &str,
+        address: u64,
+    ) -> Value {
+        let report = of_member(memory, index);
+        let error = report["active_hierarchy_error"].clone();
+        assert_eq!(error["stage"], stage, "{report}");
+        assert_eq!(error["error"]["code"], code, "{report}");
+        assert_eq!(error["address"], hex(address), "{report}");
+        assert_eq!(error["active_self"], report["active_self"], "{report}");
+        assert_eq!(report["active_self"], true, "{report}");
+        assert_eq!(report["components"][0]["native"], hex(member(index).0));
+        error
+    }
+
+    #[test]
+    fn an_object_is_active_if_it_and_its_ancestors_are() {
+        // A parent can have a higher index than its child, and the last is another root.
+        let parents = [-1, 2, 0, 1, -1];
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(states(&family(&parents), 5), [yes; 5]);
+        for (inactive, wanted) in [
+            (0, [no, no, no, no, yes]),
+            (2, [yes, no, no, no, yes]),
+            (1, [yes, no, yes, no, yes]),
+            (3, [yes, yes, yes, no, yes]),
+            (4, [yes, yes, yes, yes, no]),
+        ] {
+            let object = member(inactive).1;
+            let mut memory = family(&parents);
+            memory.put(object + 0x46, &[0]);
+            assert_eq!(states(&memory, 5), wanted, "{inactive}");
+
+            // An object of an asset counts as inactive, but still has its own state.
+            let mut memory = family(&parents);
+            memory.put(object + 0xc, &(!PERSISTENT).to_le_bytes());
+            assert_eq!(states(&memory, 5), [yes; 5], "{inactive}");
+            memory.put(object + 0xc, &PERSISTENT.to_le_bytes());
+            assert_eq!(states(&memory, 5), wanted, "{inactive}");
+            assert_eq!(of_member(&memory, inactive)["active_self"], true);
+        }
+
+        let listed = inspect_game_objects(&family(&parents), &query(&[0x18], None)).unwrap();
+        let listed = listed["objects"].as_array().unwrap();
+        assert_eq!(listed.len(), 5);
+        for (index, object) in listed.iter().enumerate() {
+            let mut single = of_member(&family(&parents), index);
+            single.as_object_mut().unwrap().remove("ok");
+            single["node"] = object["node"].clone();
+            single["list"] = object["list"].clone();
+            assert_eq!(object, &single);
+        }
+    }
+
+    #[test]
+    fn an_inactive_object_needs_no_more_ancestors() {
+        let mut memory = family(&[-1, 0, 1]);
+        memory.put(member(1).1 + 0x46, &[0]);
+        memory.put(FAMILY_PARENTS + 4, &99i32.to_le_bytes());
+        assert_eq!(states(&memory, 3), [Some(true), Some(false), Some(false)]);
+        // Nor does it need a Transform for itself.
+        memory.pointer(member(1).0 + 0x28, FAMILY + 0x40);
+        let report = of_member(&memory, 1);
+        assert_eq!(report["components"][0]["transform"], false);
+        assert_eq!(report["active_in_hierarchy"], false);
+    }
+
+    #[test]
+    fn at_most_256_ancestors_are_followed_and_none_twice() {
+        let chain: Vec<i32> = (-1..257).collect();
+        let memory = family(&chain);
+        assert_eq!(of_member(&memory, 256)["active_in_hierarchy"], true);
+        let at = FAMILY_PARENTS + 4;
+        let error = assert_unknown(&memory, 257, ACTIVE_HIERARCHY, "InvalidUnityHierarchy", at);
+        assert_eq!(error["ancestor"], 257);
+
+        for (parents, at, ancestor) in [(&[0][..], 0, 1), (&[2, 0, 1], 0, 3), (&[1, 1, 0], 1, 3)] {
+            let index = parents.len() - 1;
+            let memory = family(parents);
+            let at = FAMILY_PARENTS + at * 4;
+            let error = assert_unknown(
+                &memory,
+                index,
+                ACTIVE_HIERARCHY,
+                "InvalidUnityHierarchy",
+                at,
+            );
+            assert_eq!(error["ancestor"], ancestor);
+        }
+    }
+
+    #[test]
+    fn a_broken_link_leaves_the_hierarchy_state_unknown() {
+        const INVALID: &str = "InvalidUnityHierarchy";
+        let gone = BASE + 0x100_0000;
+        let pointer = |value: u64| value.to_le_bytes().to_vec();
+        let number = |value: i32| value.to_le_bytes().to_vec();
+        let (native, object) = member(2);
+        let (parent, parent_object) = member(1);
+        let (root, root_object) = member(0);
+        let parent_slot = FAMILY_PARENTS + 8;
+        let pointer_slot = FAMILY_POINTERS + 8;
+        for (at, bytes, stage, code, address, ancestor) in [
+            // The Transform is that of another GameObject.
+            (
+                native + 0x20,
+                pointer(parent_object),
+                ACTIVE_TRANSFORM,
+                "UnityTransformMismatch",
+                native + 0x20,
+                None,
+            ),
+            (
+                FAMILY + 0x20,
+                pointer(gone),
+                ACTIVE_HIERARCHY,
+                "ReadFailed",
+                gone + 8,
+                Some(1),
+            ),
+            (
+                parent_slot,
+                number(3),
+                ACTIVE_HIERARCHY,
+                INVALID,
+                parent_slot,
+                Some(1),
+            ),
+            (
+                parent_slot,
+                number(-2),
+                ACTIVE_HIERARCHY,
+                INVALID,
+                parent_slot,
+                Some(1),
+            ),
+            (
+                FAMILY_PARENTS + 4,
+                number(7),
+                ACTIVE_HIERARCHY,
+                INVALID,
+                FAMILY_PARENTS + 4,
+                Some(2),
+            ),
+            (
+                pointer_slot,
+                pointer(0),
+                ACTIVE_ANCESTOR,
+                INVALID,
+                pointer_slot,
+                Some(1),
+            ),
+            (
+                pointer_slot,
+                pointer(gone),
+                ACTIVE_ANCESTOR,
+                "ReadFailed",
+                gone + 0x20,
+                Some(1),
+            ),
+            (
+                pointer_slot,
+                pointer(root),
+                ACTIVE_ANCESTOR,
+                INVALID,
+                root + 0x28,
+                Some(1),
+            ),
+            (
+                parent + 0x28,
+                pointer(gone),
+                ACTIVE_ANCESTOR,
+                INVALID,
+                parent + 0x28,
+                Some(1),
+            ),
+            (
+                root + 0x30,
+                number(1),
+                ACTIVE_ANCESTOR,
+                INVALID,
+                root + 0x28,
+                Some(2),
+            ),
+            (
+                parent + 0x20,
+                pointer(0),
+                ACTIVE_ANCESTOR,
+                INVALID,
+                parent + 0x20,
+                Some(1),
+            ),
+            (
+                parent + 0x20,
+                pointer(gone),
+                ACTIVE_STATE,
+                "ReadFailed",
+                gone + 0xc,
+                Some(1),
+            ),
+            (
+                root_object + 0x46,
+                vec![2],
+                ACTIVE_STATE,
+                "InvalidGameObject",
+                root_object + 0x46,
+                Some(2),
+            ),
+        ] {
+            let mut memory = family(&[-1, 0, 1]);
+            memory.put(at, &bytes);
+            // What Unity has cached does not stand in for the broken step.
+            for cached in [0xff, 0, 1] {
+                memory.put(object + 0x47, &[cached]);
+                let error = assert_unknown(&memory, 2, stage, code, address);
+                assert_eq!(error.get("ancestor"), ancestor.map(|n| json!(n)).as_ref());
+            }
+        }
+
+        // No component is the Transform, for which the first one has a reason.
+        for (at, bytes, cause) in [
+            (native + 0x28, pointer(gone), "hierarchy_header"),
+            (native + 0x30, number(3), "hierarchy_header"),
+            (FAMILY + 0x10, number(0), "hierarchy_header"),
+            (native + 0x30, number(1), "hierarchy_root_identity"),
+        ] {
+            let mut memory = family(&[-1, 0, 1]);
+            memory.put(at, &bytes);
+            let code = "MissingUnityTransform";
+            let error = assert_unknown(&memory, 2, ACTIVE_TRANSFORM, code, object);
+            assert_eq!(error["cause"]["stage"], cause);
+        }
+        let mut memory = family(&[-1]);
+        let object = member(0).1;
+        memory.put(object + 0x30, &0u32.to_le_bytes());
+        let error = &of_member(&memory, 0)["active_hierarchy_error"];
+        assert_eq!(error["stage"], ACTIVE_TRANSFORM);
+        assert!(error.get("cause").is_none(), "{error}");
+        memory.pointer(object + 0x20, UNREADABLE);
+        memory.put(object + 0x30, &1u32.to_le_bytes());
+        let report = inspect_game_object(&memory, object);
+        let error = &report["active_hierarchy_error"];
+        assert_eq!(error["cause"], report["components_error"]);
+
+        // The own state is not known either, so there is none to report.
+        memory.put(object + 0x46, &[7]);
+        let error = &inspect_game_object(&memory, object)["active_hierarchy_error"];
+        assert_eq!(error["stage"], ACTIVE_STATE);
+        assert_eq!(error["value"], 7);
+        assert!(error.get("active_self").is_none(), "{error}");
+    }
+
+    #[test]
+    fn the_cached_state_can_only_contradict_the_computed_one() {
+        for active in [false, true] {
+            let mut memory = family(&[-1, 0]);
+            memory.put(member(0).1 + 0x46, &[active.into()]);
+            let cache = member(1).1 + 0x47;
+            // Only 0 and 1 are states. 0xff says that Unity has not computed it.
+            for cached in [active.into(), 0xff, 2] {
+                memory.put(cache, &[cached]);
+                assert_eq!(of_member(&memory, 1)["active_in_hierarchy"], active);
+            }
+            memory.put(cache, &[(!active).into()]);
+            let code = "UnityActiveStateMismatch";
+            let error = assert_unknown(&memory, 1, ACTIVE_CACHED, code, cache);
+            assert_eq!(error["computed"], active);
+            assert_eq!(error["cached"], !active);
         }
     }
 

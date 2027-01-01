@@ -3175,6 +3175,74 @@ fn game_object_types_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn hierarchy_states_read_the_same_from_a_process_and_through_dma() {
+    let (env, mount) = Env::with_unity_scene(UnityMemory::family);
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    memory.family();
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |command: &str, flag: &str, address: u64| {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        (dma, local)
+    };
+
+    let (dma, local) = read("unity-gameobjects", "--gom", GOM);
+    assert_eq!(local["objects"], dma["objects"]);
+    let objects = dma["objects"].as_array().unwrap();
+    let states: Vec<_> = objects
+        .iter()
+        .map(|object| {
+            (
+                object["name"].as_str().unwrap(),
+                &object["active_in_hierarchy"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("UnityEntry", &json!(true)),
+            ("Root", &json!(true)),
+            ("Off", &json!(false)),
+            ("Child", &json!(false)),
+            ("Stray", &Value::Null),
+        ]
+    );
+    let error = &objects[4]["active_hierarchy_error"];
+    assert_eq!(error["stage"], "active_hierarchy", "{error}");
+    assert_eq!(error["ancestor"], 1, "{error}");
+    assert_eq!(error["active_self"], true, "{error}");
+
+    for object in objects {
+        let address = object["object"].as_str().unwrap();
+        let address = u64::from_str_radix(&address[2..], 16).unwrap();
+        let (dma, local) = read("unity-gameobject", "--addr", address);
+        for name in [
+            "components",
+            "active_self",
+            "active_in_hierarchy",
+            "active_hierarchy_error",
+        ] {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+            assert_eq!(object.get(name), dma.get(name), "{name}");
+        }
+    }
+    std::hint::black_box(&words);
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn a_game_object_batch_reads_the_same_from_a_process_and_through_dma() {
     let (env, mount) = Env::with_unity_scene(UnityMemory::classless_component);
     let file = env.dir.path().join("ops.json");
