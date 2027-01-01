@@ -1762,6 +1762,18 @@ fn inspect_list(
 /// `layer` and the `state` where they are known, and is `UnityAnimatorChanged` if what plays changed
 /// each time while they were read.
 ///
+/// `playable_inputs` are what is connected to the playable of the same controller, as Unity's
+/// `Playable.GetInput` and `GetInputWeight` have it, and null if no controller plays. It is an empty
+/// list if nothing can be connected. They are in the order of the inputs, null where nothing is
+/// connected, and a playable can be there more than once. Each has its `index`, the address of the
+/// native `playable`, its `weight`, and its `kind`, which is `animation_clip`, `animator_controller` or
+/// `mixer` (one of animations) if its virtual table proves that, and else `custom`, as for those of a
+/// Timeline or a script. There are at most 256, and `playable_inputs_truncated` says whether it has
+/// more. `playable_inputs_recursive` is always false: what is connected to these is not looked at, nor
+/// what the controller itself is connected to. An `animator_playables_error` instead of them leaves the
+/// rest. It has the `input` where that is known. More than 4096 inputs are one too, and it is
+/// `UnityAnimatorChanged` if they or the controller changed each time while they were read.
+///
 /// `root_motion` is whether the Animator is set to `apply` it (Unity's `applyRootMotion`), and whether
 /// it `has` any (`hasRootMotion`), which is only so of a valid avatar that is not human and has a root
 /// motion node. It has nothing to do with the root of the Transforms. An `animator_motion_error` is why

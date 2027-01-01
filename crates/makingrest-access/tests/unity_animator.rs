@@ -59,6 +59,7 @@ const BONES_ERROR: &str = "animator_human_bones_error";
 const LAYERS_ERROR: &str = "animator_layers_error";
 const PARAMETERS_ERROR: &str = "animator_parameters_error";
 const CLIPS_ERROR: &str = "animator_clips_error";
+const PLAYABLES_ERROR: &str = "animator_playables_error";
 const MOTION_ERROR: &str = "animator_motion_error";
 const SCHEDULE_ERROR: &str = "animator_schedule_error";
 
@@ -118,6 +119,7 @@ impl Scene {
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
+            assert!(report.get(PLAYABLES_ERROR).is_none(), "{report}");
             assert!(report.get(MOTION_ERROR).is_none(), "{report}");
             assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
         }
@@ -142,6 +144,7 @@ impl Scene {
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
+            assert!(report.get(PLAYABLES_ERROR).is_none(), "{report}");
             assert!(report[STATE_ERROR].is_object(), "{report}");
             assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
             has_no_root_motion(&report, &report[STATE_ERROR]);
@@ -156,7 +159,7 @@ impl Scene {
         let (other, other_error, _) = PARTS[1 - part];
         let mut wanted = Scene::new().state(index);
         // The flags and the bones of an avatar are only there with it, and the layers, the
-        // parameters and the clips always.
+        // parameters, the clips and the inputs always.
         let state = wanted.as_object_mut().unwrap();
         state.retain(|name, _| {
             let bones = part == 0 && name == "human_bones";
@@ -164,6 +167,7 @@ impl Scene {
                 "layers",
                 "parameters",
                 "clips",
+                "playable_inputs",
                 "root_motion",
                 "update_mode",
                 "culling_mode",
@@ -183,6 +187,7 @@ impl Scene {
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
+            assert!(report.get(PLAYABLES_ERROR).is_none(), "{report}");
             assert!(report[error].is_object(), "{report}");
             assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
             if part == 1 {
@@ -204,6 +209,7 @@ impl Scene {
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
+            assert!(report.get(PLAYABLES_ERROR).is_none(), "{report}");
             assert!(report.get(MOTION_ERROR).is_none(), "{report}");
             assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
             let [controller, avatar] = PARTS.map(|(_, error, _)| &report[error]);
@@ -250,6 +256,9 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "parameters_truncated": false,
             "clips": scene.clips(version, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "playable_inputs": scene.inputs(version),
+            "playable_inputs_truncated": false,
+            "playable_inputs_recursive": false,
             "root_motion": {"apply": false, "has": version == 2},
             "update_mode": {"name": "Normal", "value": 0},
             "culling_mode": {"name": "AlwaysAnimate", "value": 0},
@@ -272,6 +281,9 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "parameters_truncated": false,
             "clips": scene.clips(version + 1, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "playable_inputs": scene.inputs(version + 1),
+            "playable_inputs_truncated": false,
+            "playable_inputs_recursive": false,
             "root_motion": {"apply": false, "has": false},
             "update_mode": {"name": "Normal", "value": 0},
             "culling_mode": {"name": "AlwaysAnimate", "value": 0},
@@ -305,6 +317,9 @@ fn what_is_not_set_is_null() {
             "parameters_truncated": false,
             "clips": scene.clips(index, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "playable_inputs": scene.inputs(index),
+            "playable_inputs_truncated": false,
+            "playable_inputs_recursive": false,
             "root_motion": {"apply": false, "has": false},
             "update_mode": {"name": "Normal", "value": 0},
             "culling_mode": {"name": "AlwaysAnimate", "value": 0},
@@ -414,6 +429,9 @@ fn only_the_right_native_types_are_accepted() {
             "parameters_truncated": false,
             "clips": scene.clips(0, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "playable_inputs": scene.inputs(0),
+            "playable_inputs_truncated": false,
+            "playable_inputs_recursive": false,
             "root_motion": {"apply": false},
             "update_mode": {"name": "Normal", "value": 0},
             "culling_mode": {"name": "AlwaysAnimate", "value": 0},
@@ -643,6 +661,7 @@ fn another_behaviour_has_nothing_of_an_animator() {
             LAYERS_ERROR,
             PARAMETERS_ERROR,
             CLIPS_ERROR,
+            PLAYABLES_ERROR,
             MOTION_ERROR,
             SCHEDULE_ERROR,
         ] {
@@ -1186,7 +1205,16 @@ fn without_clips(mut state: Value) -> Value {
     state
 }
 
-/// The error of the layers, of the parameters or of the clips in a report, which has the rest of
+/// The state of an Animator without the inputs of what plays.
+fn without_playables(mut state: Value) -> Value {
+    let all = state.as_object_mut().unwrap();
+    all.remove("playable_inputs").unwrap();
+    all.remove("playable_inputs_truncated");
+    all.remove("playable_inputs_recursive");
+    state
+}
+
+/// The error of the layers, the parameters, the clips or the inputs in a report, which has the rest of
 /// `good`. Only what leads to more of them is an error of another too, and then the same.
 #[track_caller]
 fn playing_error(report: &Value, name: &str, good: &Value) -> Value {
@@ -1197,6 +1225,7 @@ fn playing_error(report: &Value, name: &str, good: &Value) -> Value {
         (LAYERS_ERROR, without_layers as fn(Value) -> Value),
         (PARAMETERS_ERROR, without_parameters),
         (CLIPS_ERROR, without_clips),
+        (PLAYABLES_ERROR, without_playables),
     ] {
         if let Some(found) = report.get(part) {
             assert_eq!(found["address"], error["address"], "{report}");
@@ -1379,7 +1408,8 @@ fn an_animator_that_plays_no_controller_has_null() {
         for offset in [0x168, 0x498] {
             let mut scene = Scene::new();
             let mut wanted = without_parameters(without_layers(scene.state(index)));
-            wanted = without_clips(wanted);
+            wanted = without_playables(without_clips(wanted));
+            wanted["playable_inputs"] = Value::Null;
             wanted["clips"] = Value::Null;
             wanted["layers"] = Value::Null;
             wanted["parameters"] = Value::Null;
@@ -2703,6 +2733,412 @@ fn a_controller_that_is_replaced_while_its_clips_are_read_is_not_mixed() {
         let error = playing_error(&report, CLIPS_ERROR, &state);
         check(&error, CLIPS_STAGE, native + 0x488, "UnityAnimatorChanged");
         assert_eq!(count, 3);
+    }
+}
+
+const PLAYABLES: &str = "animator_playables";
+
+/// What the reader has to say of these inputs: their playable, kind and weight.
+fn reported_inputs(all: &[Option<(u64, &str, f32)>]) -> Value {
+    let inputs = all.iter().enumerate().map(|(index, input)| {
+        input.map_or(Value::Null, |(playable, kind, weight)| {
+            json!({
+                "index": index,
+                "playable": hex(playable),
+                "kind": kind,
+                "weight": weight,
+            })
+        })
+    });
+    inputs.collect()
+}
+
+/// The same of what [`UnityMemory::play`] connects.
+fn first_inputs(playing: &Playing) -> Value {
+    let inputs = CONNECTED.iter().zip(&playing.connected.playables);
+    let inputs = inputs.map(|(input, at)| input.map(|(kind, weight)| (*at, kind, weight)));
+    reported_inputs(&inputs.collect::<Vec<_>>())
+}
+
+impl Scene {
+    fn inputs(&self, index: usize) -> Value {
+        first_inputs(self.playing(index))
+    }
+
+    /// Connects something else to the controller that an Animator plays.
+    fn connect(&mut self, index: usize, all: &[(u64, f32)]) {
+        let playable = self.playing(index).playable;
+        self.animators.playing[index].connected = self.memory.connect(playable, all);
+        self.memory.allocate(0x1000);
+    }
+
+    #[track_caller]
+    fn has_inputs(&self, index: usize, all: &[Option<(u64, &str, f32)>], truncated: bool) {
+        let state = self.state(index);
+        assert_eq!(state["playable_inputs"], reported_inputs(all));
+        assert_eq!(state["playable_inputs_truncated"], truncated);
+        assert_eq!(state["playable_inputs_recursive"], false);
+    }
+
+    /// The error of the inputs, like that of the layers.
+    #[track_caller]
+    fn inputs_error(&self, index: usize, hole: Range<u64>) -> Value {
+        self.playing_error(index, hole, PLAYABLES_ERROR)
+    }
+}
+
+#[test]
+fn inputs_are_in_order_and_can_be_null_or_repeat() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        let Sources { clip, custom, .. } = scene.playing(index).sources;
+        let good = scene.state(index);
+        // Nothing is read of a weight where nothing is connected.
+        scene.connect(
+            index,
+            &[
+                (0, f32::NAN),
+                (custom, 0.5),
+                (clip, 1.0),
+                (custom, -0.25),
+                (custom, 0.5),
+                (0, 1.0),
+            ],
+        );
+        let wanted = [
+            None,
+            Some((custom, "custom", 0.5)),
+            Some((clip, "animation_clip", 1.0)),
+            Some((custom, "custom", -0.25)),
+            Some((custom, "custom", 0.5)),
+            None,
+        ];
+        scene.has_inputs(index, &wanted, false);
+        let state = scene.state(index);
+        assert_eq!(without_playables(state), without_playables(good));
+        // What is connected to an input is not looked at, whatever it is.
+        scene.memory.pointer(custom + 0x30, UNREADABLE);
+        scene.has_inputs(index, &wanted, false);
+    }
+}
+
+#[test]
+fn a_playable_is_custom_unless_its_kind_is_proven() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let sources = scene.playing(index).sources;
+        let other = scene.playing(2 - index).sources;
+        let kind = |scene: &Scene, input: usize| {
+            scene.state(index)["playable_inputs"][input]["kind"].clone()
+        };
+        // The code that returns what a clip or a controller plays has to be exactly this.
+        for (playable, input) in [(sources.clip, 3), (sources.controller, 4)] {
+            let getter = scene.memory.word(scene.memory.word(playable) + 0x28);
+            for at in getter..getter + 8 {
+                let byte = scene.memory.word(at) as u8;
+                scene.memory.put(at, &[byte ^ 1]);
+                assert_eq!(kind(&scene, input), "custom");
+                scene.memory.put(at, &[byte]);
+            }
+        }
+        // A controller has its second virtual table too.
+        let at = sources.controller + 0x100;
+        let second = scene.memory.word(at);
+        for table in [0, second + 8, scene.memory.word(other.controller + 0x100)] {
+            scene.memory.pointer(at, table);
+            assert_eq!(kind(&scene, 4), "custom");
+        }
+        scene.memory.pointer(at, second);
+        // Nor is a function near that of a mixer one, or that of the other version.
+        for (playable, other, input) in [
+            (sources.layer_mixer, other.layer_mixer, 0),
+            (sources.mixer, other.mixer, 5),
+        ] {
+            let slot = scene.memory.word(playable) + 0x68;
+            let code = scene.memory.word(slot);
+            for function in [
+                code + 1,
+                code - 0x10,
+                scene.memory.word(scene.memory.word(other) + 0x68),
+            ] {
+                scene.memory.pointer(slot, function);
+                assert_eq!(kind(&scene, input), "custom");
+            }
+            scene.memory.pointer(slot, code);
+        }
+        assert_eq!(scene.state(index)["playable_inputs"], scene.inputs(index));
+    }
+}
+
+#[test]
+fn at_most_256_inputs_are_read() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let custom = scene.playing(index).sources.custom;
+        for count in [0, 1, 256, 257, 4096] {
+            let mut inputs: Vec<_> = (0..count).map(|at| (custom, at as f32)).collect();
+            // Those that are not reported do not matter.
+            for input in inputs.iter_mut().skip(256) {
+                *input = (UNREADABLE, f32::NAN);
+            }
+            scene.connect(index, &inputs);
+            let wanted = inputs.iter().take(256);
+            let wanted: Vec<_> = wanted
+                .map(|(at, weight)| Some((*at, "custom", *weight)))
+                .collect();
+            scene.has_inputs(index, &wanted, count > 256);
+        }
+        let header = scene.playing(index).connected.connections + 0x20;
+        for count in [4097, 1 << 32, u64::MAX] {
+            scene.memory.pointer(header + 0x10, count);
+            let error = scene.inputs_error(index, 0..0);
+            check(&error, PLAYABLES, header + 0x10, INVALID);
+            assert_eq!(error["value"], count, "{error}");
+        }
+        // Without inputs there is no need for where they are.
+        scene.memory.pointer(header + 0x10, 0);
+        for array in [0, UNREADABLE] {
+            scene.memory.pointer(header, array);
+            scene.has_inputs(index, &[], false);
+        }
+    }
+}
+
+#[test]
+fn weights_of_inputs_are_finite() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let at = scene.playing(index).connected.inputs + 2 * 0x10 + 8;
+        for value in [0.0, -0.5, 1e-40, f32::MAX, f32::MIN] {
+            scene.memory.put(at, &value.to_le_bytes());
+            let mut wanted = scene.inputs(index);
+            wanted[2]["weight"] = json!(value);
+            assert_eq!(scene.state(index)["playable_inputs"], wanted);
+        }
+        for (value, text) in NOT_FINITE {
+            scene.memory.put(at, &value.to_le_bytes());
+            let error = scene.inputs_error(index, 0..0);
+            check(&error, PLAYABLES, at, INVALID);
+            assert_eq!(error["value"], text, "{error}");
+            assert_eq!(error["input"], 2, "{error}");
+        }
+    }
+}
+
+#[test]
+fn what_cannot_lead_to_the_inputs_is_an_error() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let playing = scene.playing(index);
+        let Mixer {
+            playable,
+            connections,
+            inputs,
+            ..
+        } = playing.connected;
+        let (custom, native) = (playing.sources.custom, scene.native(index));
+        let table = scene.memory.word(custom);
+        let getter = scene.memory.word(table + 0x28);
+        // Of these only the second input can be null.
+        for (at, null) in [
+            (playable + 0x30, true),
+            (connections + 0x20, true),
+            (inputs + 0x20, false),
+            (custom, true),
+        ] {
+            let old = scene.memory.word(at);
+            for pointer in [old + 4, u64::MAX, 0] {
+                if pointer == 0 && !null {
+                    continue;
+                }
+                scene.memory.pointer(at, pointer);
+                check(&scene.inputs_error(index, 0..0), PLAYABLES, at, INVALID);
+            }
+            scene.memory.pointer(at, old);
+        }
+        for at in [table + 0x28, table + 0x68] {
+            let old = scene.memory.word(at);
+            scene.memory.pointer(at, 0);
+            let error = scene.inputs_error(index, 0..0);
+            check(&error, PLAYABLES, at, INVALID);
+            assert_eq!(error["input"], 2, "{error}");
+            scene.memory.pointer(at, old);
+        }
+        for at in [
+            native + 0x488,
+            playable + 0x30,
+            connections + 0x20,
+            inputs,
+            custom,
+            table + 0x28,
+            getter,
+            table + 0x68,
+        ] {
+            let error = scene.inputs_error(index, at..at + 1);
+            check(&error, PLAYABLES, at, "ReadFailed");
+        }
+        assert_eq!(scene.state(index), Scene::new().state(index));
+    }
+}
+
+#[test]
+fn inputs_of_another_version_of_unity_are_not_guessed() {
+    use playable_code::*;
+    const LAYOUT: &str = "animator_playables_layout";
+    const UNSUPPORTED: &str = "UnsupportedUnityAnimator";
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let good = scene.state(index);
+        let managed = scene.memory.managed_of(scene.native(index));
+        let start = scene.method(index, 0x20);
+        let report = |scene: &Scene| inspect_managed_object(&Target(&scene.memory, 0..0), managed);
+        let places = PLACES[index / 2].map(|place| start + place);
+        let fails = |scene: &Scene, address: u64| {
+            let report = report(scene);
+            let error = playing_error(&report, PLAYABLES_ERROR, &good);
+            check(&error, LAYOUT, address, UNSUPPORTED);
+            for error in [LAYERS_ERROR, PARAMETERS_ERROR, CLIPS_ERROR] {
+                assert!(report.get(error).is_none(), "{report}");
+            }
+        };
+        for (code, text) in places.into_iter().zip(TEXTS) {
+            let mut at = code;
+            for (number, bytes) in text.split('|').enumerate() {
+                if number > 0 {
+                    let distance = scene.memory.word(at) as u32;
+                    scene.memory.put(at, &(distance + 1).to_le_bytes());
+                    if number == 1 {
+                        // Both have to call the same first, which is only known at the second.
+                        fails(&scene, places[1]);
+                    } else {
+                        assert_eq!(report(&scene)["animator"], good);
+                    }
+                    scene.memory.put(at, &distance.to_le_bytes());
+                    at += 4;
+                }
+                for _ in 0..bytes.len() / 2 {
+                    let byte = scene.memory.word(at) as u8;
+                    scene.memory.put(at, &[byte ^ 1]);
+                    fails(&scene, code);
+                    scene.memory.put(at, &[byte]);
+                    at += 1;
+                }
+            }
+            let error = scene.inputs_error(index, code..code + 1);
+            check(&error, LAYOUT, code, "ReadFailed");
+        }
+        // Nor is what proves where the inputs are.
+        for place in clip_code::PLACES[index / 2] {
+            let at = start + place;
+            let byte = scene.memory.word(at) as u8;
+            scene.memory.put(at, &[byte ^ 1]);
+            check(&scene.inputs_error(index, 0..0), LAYOUT, at, UNSUPPORTED);
+            scene.memory.put(at, &[byte]);
+        }
+        assert_eq!(scene.state(index), good);
+    }
+}
+
+#[test]
+fn inputs_that_change_while_they_are_read_are_not_mixed() {
+    for index in [0, 2] {
+        let good = Scene::new();
+        let (native, state) = (good.native(index), good.state(index));
+        let (connected, sources) = (&good.playing(index).connected, good.playing(index).sources);
+        let (header, inputs) = (connected.connections + 0x20, connected.inputs);
+
+        // Another playable with another weight is connected after the first read.
+        let (report, count) = changing_after(Scene::new(), index, inputs, |count, target| {
+            if count == 1 {
+                target.pointer(inputs, sources.clip);
+                target.put(inputs + 8, &0.75f32.to_le_bytes());
+            }
+        });
+        let mut wanted = state.clone();
+        wanted["playable_inputs"][0]["playable"] = hex(sources.clip);
+        wanted["playable_inputs"][0]["kind"] = json!("animation_clip");
+        wanted["playable_inputs"][0]["weight"] = json!(0.75);
+        assert_eq!(report["animator"], wanted, "{report}");
+        assert_eq!(count, 4);
+
+        // What was read first is gone, which is no error.
+        let (report, count) = changing_after(Scene::new(), index, inputs, |_, target| {
+            target.pointer(sources.layer_mixer, 0);
+            target.pointer(inputs, 0);
+        });
+        let mut wanted = state.clone();
+        wanted["playable_inputs"][0] = Value::Null;
+        assert_eq!(report["animator"], wanted, "{report}");
+        assert_eq!(count, 4);
+
+        // Something is another one each time.
+        let playable = |count: usize| [sources.clip, sources.custom][count % 2];
+        let weight = |count: usize| u64::from((count as f32).to_bits());
+        let array = |count: usize| inputs + 0x10 * (count as u64 % 2);
+        let length = |count: usize| 3 - count as u64 % 2;
+        for (at, size, value) in [
+            (inputs, 8, &playable as &(dyn Fn(usize) -> u64 + Sync)),
+            (inputs + 0x28, 4, &weight),
+            (header, 8, &array),
+            (header + 0x10, 8, &length),
+        ] {
+            let (report, count) = changing_after(Scene::new(), index, header, |count, target| {
+                target.put(at, &value(count).to_le_bytes()[..size]);
+            });
+            let error = playing_error(&report, PLAYABLES_ERROR, &state);
+            check(&error, PLAYABLES, native + 0x488, "UnityAnimatorChanged");
+            for error in [LAYERS_ERROR, PARAMETERS_ERROR, CLIPS_ERROR] {
+                assert!(report.get(error).is_none(), "{report}");
+            }
+            assert_eq!(count, 6);
+        }
+    }
+}
+
+#[test]
+fn a_controller_that_is_replaced_while_its_inputs_are_read_is_not_mixed() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let native = scene.native(index);
+        let old = scene.playing(index);
+        let (handles, node, at) = (old.handles, old.node, old.connected.inputs);
+        let fields = [0x168, 0x488, 0x498].map(|at| (native + at, scene.memory.word(native + at)));
+        let (layers, machines) = played();
+        let new = scene.memory.play(native, index / 2, &layers, &machines);
+        scene.memory.allocate(0x200);
+        for (at, value) in fields {
+            scene.memory.pointer(at, value);
+        }
+        // What is left of the first does not change, so that only the controller says so.
+        let (report, count) = changing_after(scene, index, at, |_, target| {
+            target.pointer(node + 0x28, new.playable);
+        });
+        let found = &report["animator"]["playable_inputs"];
+        assert_eq!(found, &first_inputs(&new), "{report}");
+        assert_eq!(count, 2);
+
+        // None plays any more.
+        let (report, count) = changing_after(Scene::new(), index, at, |_, target| {
+            target.pointer(native + 0x498, 0);
+        });
+        let state = report["animator"].as_object().unwrap();
+        assert_eq!(state["playable_inputs"], Value::Null, "{report}");
+        assert!(!state.contains_key("playable_inputs_truncated"), "{report}");
+        assert!(!state.contains_key("playable_inputs_recursive"), "{report}");
+        assert!(report.get(PLAYABLES_ERROR).is_none(), "{report}");
+        assert_eq!(count, 2);
+
+        // It is a new one each time.
+        let state = Scene::new().state(index);
+        let (report, count) = changing_after(Scene::new(), index, at, |count, target| {
+            let version = 6 + 2 * count as u32;
+            for at in [handles + 8, node + 0x20] {
+                target.put(at, &version.to_le_bytes());
+            }
+        });
+        let error = playing_error(&report, PLAYABLES_ERROR, &state);
+        check(&error, PLAYABLES, native + 0x488, "UnityAnimatorChanged");
+        assert_eq!(count, 6);
     }
 }
 

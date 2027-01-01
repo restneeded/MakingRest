@@ -3733,7 +3733,7 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn animator_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 11] = [
+    const STATES: [&str; 12] = [
         "enabled",
         "animator",
         "animator_controller_error",
@@ -3743,6 +3743,7 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
         "animator_layers_error",
         "animator_parameters_error",
         "animator_clips_error",
+        "animator_playables_error",
         "animator_motion_error",
         "animator_schedule_error",
     ];
@@ -3754,13 +3755,15 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
 
 /// `error` is what the first Animator has: its Avatar is of an unknown version of Unity, it has not
 /// bound it yet, its controller has no state yet, a parameter of that has an unknown type, Unity does
-/// not know a clip that it plays, or its `applyRootMotion` or its `updateMode` is none that there is.
+/// not know a clip that it plays, an input of what plays has no finite weight, or its
+/// `applyRootMotion` or its `updateMode` is none that there is.
 fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
     let unsupported = error == Some("animator_avatar_state_error");
     let unbound = error == Some("animator_human_bones_error");
     let unplayed = error == Some("animator_layers_error");
     let unknown = error == Some("animator_parameters_error");
     let missing = error == Some("animator_clips_error");
+    let unweighted = error == Some("animator_playables_error");
     let unmoved = error == Some("animator_motion_error");
     let unscheduled = error == Some("animator_schedule_error");
     let change = |memory: &mut UnityMemory| {
@@ -3785,6 +3788,10 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
             memory.allocate(0x200);
             let leaf = made.playing[0].clips[1].states[1].playables[0];
             memory.pointer(leaf + 0x1c0, clip);
+        }
+        if unweighted {
+            let weight = made.playing[0].connected.inputs + 0x28;
+            memory.put(weight, &f32::NAN.to_le_bytes());
         }
         if unmoved {
             memory.put(made.natives[0] + 0x472, &[2]);
@@ -3926,6 +3933,23 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         let wanted = (index < 3 && code.is_none()).then_some(wanted);
         assert_eq!(json!(clips), json!(wanted), "{managed}");
         let code = (index == 0 && unplayed).then_some("UninitializedUnityAnimator");
+        let inputs_code = match index {
+            0 if unweighted => Some("InvalidUnityAnimator"),
+            _ => code,
+        };
+        let inputs_error = &managed["animator_playables_error"]["error"]["code"];
+        assert_eq!(inputs_error, &json!(inputs_code), "{managed}");
+        let inputs = managed["animator"]["playable_inputs"].as_array();
+        let inputs = inputs.map(|all| {
+            let input = |one: &Value| json!([one["kind"], one["weight"]]);
+            all.iter().map(input).collect::<Vec<_>>()
+        });
+        let wanted = unity_memory::CONNECTED.map(|input| match input {
+            Some((kind, weight)) => json!([kind, weight]),
+            None => json!([null, null]),
+        });
+        let wanted = (index < 3 && inputs_code.is_none()).then_some(wanted);
+        assert_eq!(json!(inputs), json!(wanted), "{managed}");
         let layers_error = &managed["animator_layers_error"]["error"]["code"];
         assert_eq!(layers_error, &json!(code), "{managed}");
         let code = match index {

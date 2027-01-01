@@ -31,7 +31,7 @@ pub(super) const HANDLES: u64 = 0x488;
 const NODE_VERSION: u64 = 0x20;
 /// Where an `AnimatorControllerPlayable` has its second virtual table, which starts with
 /// `IsInitialized`. Its constant is 0x18 after that and its memory 0x28.
-const PLAYABLE: u64 = 0x100;
+pub(super) const PLAYABLE: u64 = 0x100;
 const CONSTANT: usize = 0x18;
 const MEMORY: usize = 0x28;
 

@@ -15,13 +15,15 @@
 //!
 //! Which Transforms are the human bones of an Animator is in `human_bones`, which states its
 //! layers play in `layers`, the clips of those in `clips`, the parameters of its controller in
-//! `parameters`, and its root motion and when it is evaluated in `motion`.
+//! `parameters`, what is connected to what plays that in `playables`, and its root motion and when it
+//! is evaluated in `motion`.
 
 mod clips;
 mod human_bones;
 mod layers;
 mod motion;
 mod parameters;
+mod playables;
 
 use super::behaviour::first_base;
 use super::native::{Kind, Subject, identity};
@@ -157,8 +159,9 @@ pub(super) fn is_animator(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 /// `listed` is the native component that led to the object, if one did. A controller or an avatar
 /// that is not certain is an error of its own instead. An avatar that is certain has its flags beside
 /// it, null if it is not set, or an error of their own. With those are the human bones, null if the
-/// Avatar is not human, or an error of their own. The layers, their clips and the parameters depend on
-/// none of these and not on each other. Each is null if no controller plays, or an error of its own.
+/// Avatar is not human, or an error of their own. The layers, their clips, the parameters and the
+/// inputs of what plays depend on none of these and not on each other. Each is null if no controller
+/// plays, or an error of its own.
 /// The modes depend on none of these either, and the root motion only on the avatar for whether it
 /// has any.
 pub(super) fn add_state(
@@ -218,6 +221,16 @@ pub(super) fn add_state(
         }
         Ok(None) => out["animator"]["parameters"] = Value::Null,
         Err(error) => out["animator_parameters_error"] = error,
+    }
+    match playables::read(root, native) {
+        Ok(Some(found)) => {
+            out["animator"]["playable_inputs"] = json!(found.inputs);
+            out["animator"]["playable_inputs_truncated"] = json!(found.truncated);
+            // What is connected to these is not looked at.
+            out["animator"]["playable_inputs_recursive"] = json!(false);
+        }
+        Ok(None) => out["animator"]["playable_inputs"] = Value::Null,
+        Err(error) => out["animator_playables_error"] = error,
     }
 }
 

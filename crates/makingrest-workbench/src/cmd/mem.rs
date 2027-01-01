@@ -115,7 +115,13 @@ pub enum MemCmd {
     /// and `GetNextAnimatorClipInfo`), up to 64 of each state, with `clips_truncated` if one has
     /// more, and null if no controller plays. Each has its `layer`, its `state` (`current` or
     /// `next`), the `address` and `instance_id` of the `clip`, its `weight`, and the address of its
-    /// playable as `leaf`. An `animator_clips_error` leaves the rest. Its `root_motion` has `apply`
+    /// playable as `leaf`. An `animator_clips_error` leaves the rest. Its `playable_inputs` are what
+    /// is directly connected to the playable of this controller, up to 256 in order, with
+    /// `playable_inputs_truncated` if there are more, and null if none plays. Each is null if nothing
+    /// is connected, or has its `index`, the address of its `playable`, its `weight`, and its `kind`:
+    /// `animation_clip`, `animator_controller` or `mixer` where that is proven, else `custom`, as for
+    /// a Timeline. `playable_inputs_recursive` is false, as their own inputs are not read. An
+    /// `animator_playables_error` leaves the rest. Its `root_motion` has `apply`
     /// (Unity's `applyRootMotion`) and `has` (`hasRootMotion`), or an `animator_motion_error` for one
     /// that is not known. Its `update_mode` and `culling_mode` each have a `name` and a `value`, and
     /// `initialized` is Unity's `isInitialized`, or there is an `animator_schedule_error` for one that

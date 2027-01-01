@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashSet};
 /// The most clips that are reported of one state.
 const MAX_CLIPS: usize = 64;
 /// The most inputs that the mixer of a state can have.
-const MAX_INPUTS: u64 = 4096;
+pub(super) const MAX_INPUTS: u64 = 4096;
 
 /// An AnimationClip, which no native class inherits from.
 const CLIP: Kind = Kind {
@@ -53,12 +53,12 @@ const INTERRUPTED: u64 = 0x78;
 /// their count (u64). An input has the pointer to the playable, and its weight (f32) after 8.
 const CONNECTIONS: u64 = 0x30;
 const INPUTS: u64 = 0x20;
-const INPUT: usize = 0x10;
+pub(super) const INPUT: usize = 0x10;
 /// Where the playable of a clip has the pointer to it. The slot of its virtual table that
 /// `GetAnimatorClipInfo` calls for it has: mov rax, [rcx + 0x1c0]; ret
 const LEAF_CLIP: u64 = 0x1c0;
-const GET_CLIP: u64 = 0x28;
-const GET_CLIP_CODE: &[u8] = b"\x48\x8b\x81\xc0\x01\x00\x00\xc3";
+pub(super) const GET_CLIP: u64 = 0x28;
+pub(super) const GET_CLIP_CODE: &[u8] = b"\x48\x8b\x81\xc0\x01\x00\x00\xc3";
 
 /// `GetAnimatorClipInfo` and `GetAnimatorClipInfoCount` of 6000.0.85f2 and 6000.3.31f1. The first
 /// distance in each is that of the call of `ValidateLayerIndex`. The third in the former is that to the 1
@@ -230,7 +230,7 @@ pub(super) fn read(
     native: u64,
     objects: u64,
 ) -> Result<Option<Clips>, Value> {
-    let initialized = check_code(root, native)?;
+    let initialized = check_code(root, native, LAYOUT)?.initialized;
     for _ in 0..ATTEMPTS {
         let Some(playing) = playing(root, native, initialized, STAGE)? else {
             return Ok(None);
@@ -254,40 +254,59 @@ pub(super) fn read(
     Err(active_error(STAGE, native + HANDLES, code, message.into()))
 }
 
-/// Fails unless the code that uses the clips of the Animator at `native` is that of a known version.
-/// Returns the address of `IsInitialized`.
-fn check_code(root: &dyn MemoryAccess, native: u64) -> Result<u64, Value> {
+/// The code of a known version.
+pub(super) struct Code {
+    /// Which of [`PLACES`] it is.
+    pub(super) version: usize,
+    /// The address of `Animator::CheckConsistency`.
+    pub(super) base: u64,
+    /// That of `IsInitialized`.
+    pub(super) initialized: u64,
+}
+
+/// Fails at the stage `layout` unless the code that uses the clips of the Animator at `native`, and
+/// with them the inputs of playables, is that of a known version.
+pub(super) fn check_code(
+    root: &dyn MemoryAccess,
+    native: u64,
+    layout: &'static str,
+) -> Result<Code, Value> {
     let unsupported = |address| {
         let message = "the Animator does not use its clips as a known version of Unity does";
-        ANIMATOR.unsupported(LAYOUT, address, message)
+        ANIMATOR.unsupported(layout, address, message)
     };
-    let base = ANIMATOR.virtual_method(root, native, CHECK, LAYOUT)?;
-    for ((shared, places), [info, count]) in PLACES.iter().zip(&CODE_PLACES).zip(&CODE) {
-        if targets(root, base + shared.cache, &CACHE_CODE, LAYOUT)?.is_none() {
+    let base = ANIMATOR.virtual_method(root, native, CHECK, layout)?;
+    let known = PLACES.iter().zip(&CODE_PLACES).zip(&CODE);
+    for (version, ((shared, places), [info, count])) in known.enumerate() {
+        if targets(root, base + shared.cache, &CACHE_CODE, layout)?.is_none() {
             continue;
         }
-        let of = |at, parts| targets(root, at, parts, LAYOUT)?.ok_or_else(|| unsupported(at));
+        let of = |at, parts| targets(root, at, parts, layout)?.ok_or_else(|| unsupported(at));
         let (initialized, validate) = (base + shared.initialized, base + shared.validate);
         of(initialized, &INITIALIZED_CODE)?;
         of(validate, &VALIDATE_CODE)?;
         let [info_at, count_at] = places.map(|place| base + place);
         let info = of(info_at, info)?;
-        if info[0] != validate || read_u32s(root, [info[2]], LAYOUT)?[0] != 1.0f32.to_bits() {
+        if info[0] != validate || read_u32s(root, [info[2]], layout)?[0] != 1.0f32.to_bits() {
             return Err(unsupported(info_at));
         }
         if of(count_at, count)?[0] != validate {
             return Err(unsupported(count_at));
         }
-        return Ok(initialized);
+        return Ok(Code {
+            version,
+            base,
+            initialized,
+        });
     }
     Err(unsupported(base))
 }
 
 /// The inputs of a playable.
 #[derive(Clone, Copy, PartialEq)]
-struct Inputs {
-    array: u64,
-    count: u64,
+pub(super) struct Inputs {
+    pub(super) array: u64,
+    pub(super) count: u64,
 }
 
 /// The mixer of the clips of a state.
@@ -342,19 +361,19 @@ fn mixers(root: &dyn MemoryAccess, playing: &Playing) -> Result<Mixers, Value> {
     let interrupted = memories.iter().map(|at| at + INTERRUPTED).collect();
     let interrupted = read_each(root, interrupted, 1, STAGE)?;
     let [workspace, sets] = [WORKSPACE, MOTION_SETS].map(|at| playing.playable + at);
-    let found = pointers(root, vec![workspace, sets])?;
-    let workspaces = pointers(root, vec![found[0] + WORKSPACES])?[0];
-    let workspaces = pointers(root, of_machines(workspaces, 8))?;
+    let found = pointers(root, vec![workspace, sets], STAGE)?;
+    let workspaces = pointers(root, vec![found[0] + WORKSPACES], STAGE)?[0];
+    let workspaces = pointers(root, of_machines(workspaces, 8), STAGE)?;
     let swapped = workspaces.iter().map(|at| at + SWAPPED).collect();
     let swapped = read_each(root, swapped, 1, STAGE)?;
-    let sets = pointers(root, of_machines(found[1], MOTION_SET))?;
+    let sets = pointers(root, of_machines(found[1], MOTION_SET), STAGE)?;
     let places = sets.iter().zip(&indices).map(|(at, (_, set))| at + set * 8);
-    let places = pointers(root, places.collect())?;
+    let places = pointers(root, places.collect(), STAGE)?;
 
     for (layer, at) in places.into_iter().enumerate() {
         let (interrupted, swapped) = (interrupted[layer][0], swapped[layer][0]);
         let mut of_layer = || {
-            let inputs = inputs(root, at)?;
+            let inputs = inputs(root, at, STAGE)?;
             let size = inputs.count.min(2) as usize * INPUT;
             let bytes = match size {
                 0 => Vec::new(),
@@ -384,7 +403,7 @@ fn mixers(root: &dyn MemoryAccess, playing: &Playing) -> Result<Mixers, Value> {
                     if playable == 0 {
                         return Ok(None);
                     }
-                    let inputs = self::inputs(root, aligned(playable, place)?)?;
+                    let inputs = self::inputs(root, aligned(playable, place, STAGE)?, STAGE)?;
                     // Unity rounds it twice for the first input.
                     let rest = 1.0 - first()?;
                     Ok(Some(Mixer {
@@ -408,17 +427,21 @@ fn mixers(root: &dyn MemoryAccess, playing: &Playing) -> Result<Mixers, Value> {
 }
 
 /// The inputs of the playable at `playable`.
-fn inputs(root: &dyn MemoryAccess, playable: u64) -> Result<Inputs, Value> {
-    let at = pointers(root, vec![playable + CONNECTIONS])?[0] + INPUTS;
-    let bytes = unity_bytes(root, at, 0, 0x18, STAGE)?;
+pub(super) fn inputs(
+    root: &dyn MemoryAccess,
+    playable: u64,
+    stage: &'static str,
+) -> Result<Inputs, Value> {
+    let at = pointers(root, vec![playable + CONNECTIONS], stage)?[0] + INPUTS;
+    let bytes = unity_bytes(root, at, 0, 0x18, stage)?;
     let (array, count) = (u64_at(&bytes, 0), u64_at(&bytes, 0x10));
     if count > MAX_INPUTS {
-        let error = ANIMATOR.invalid(STAGE, at + 0x10, "the playable has too many inputs");
+        let error = ANIMATOR.invalid(stage, at + 0x10, "the playable has too many inputs");
         return Err(with_value(error, count.into()));
     }
     // Without inputs it can be null.
     if count > 0 {
-        aligned(array, at)?;
+        aligned(array, at, stage)?;
     }
     Ok(Inputs { array, count })
 }
@@ -503,7 +526,7 @@ fn leaves<'a>(
         if leaf == 0 || f32::from_bits(bits) == 0.0 {
             continue;
         }
-        aligned(leaf, at)?;
+        aligned(leaf, at, STAGE)?;
         let table = unity_pointer(root, leaf, 0, STAGE)?;
         if !tables.contains(&table) {
             let code = ANIMATOR.virtual_method(root, leaf, GET_CLIP, LAYOUT)?;
@@ -520,7 +543,7 @@ fn leaves<'a>(
         if added == MAX_CLIPS {
             return Ok(true);
         }
-        aligned(clip, leaf + LEAF_CLIP)?;
+        aligned(clip, leaf + LEAF_CLIP, STAGE)?;
         let weight = mixer.weight * finite(at + 8, bits, STAGE)?;
         let id = unity_bytes(root, clip, INSTANCE_ID, 4, CLIP.stage)?;
         played.push(Played {
@@ -536,21 +559,25 @@ fn leaves<'a>(
 }
 
 /// The pointers at these places, none of which can be null.
-fn pointers(root: &dyn MemoryAccess, places: Vec<u64>) -> Result<Vec<u64>, Value> {
-    let read = read_each(root, places.clone(), 8, STAGE)?;
+fn pointers(
+    root: &dyn MemoryAccess,
+    places: Vec<u64>,
+    stage: &'static str,
+) -> Result<Vec<u64>, Value> {
+    let read = read_each(root, places.clone(), 8, stage)?;
     let found = places.into_iter().zip(read);
     found
-        .map(|(at, bytes)| aligned(u64_at(&bytes, 0), at))
+        .map(|(at, bytes)| aligned(u64_at(&bytes, 0), at, stage))
         .collect()
 }
 
 /// `pointer`, which is at `at`, if it can be one.
-fn aligned(pointer: u64, at: u64) -> Result<u64, Value> {
+pub(super) fn aligned(pointer: u64, at: u64, stage: &'static str) -> Result<u64, Value> {
     if plausible_pointer(pointer) {
         return Ok(pointer);
     }
     let message = "what plays is not at an aligned user-space address";
-    Err(ANIMATOR.invalid(STAGE, at, message))
+    Err(ANIMATOR.invalid(stage, at, message))
 }
 
 /// An error of a state of the layer at `layer`.

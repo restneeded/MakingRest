@@ -405,6 +405,22 @@ pub mod parameter_code {
 }
 
 /// The code that uses the clips of an Animator, like [`layer_code`].
+pub mod playable_code {
+    /// `SetInputConnection` of `AnimationMixerPlayable` and of `AnimationLayerMixerPlayable`, which are
+    /// the same in 6000.0 and 6000.3.
+    pub const TEXTS: [&str; 2] = [
+        "40574883ec20488bf9e8|84c075064883c4205fc3488b4730488d8f1801000048895c2430488b5830488b411848d1e8\
+         483bd87608488bd3e8|488d8f38010000488b411848d1e8483bd87608488bd3e8|488b5c2430b0014883c4205fc3",
+        "40534883ec20488bd9e8|84c075064883c4205bc3488bcbe8|b0014883c4205bc3",
+    ];
+    /// Where they are from `Animator::CheckConsistency` on.
+    pub const PLACES: [[u64; 2]; 2] = [[0x38da0, 0x47930], [0x3b760, 0x4a1f0]];
+    /// What `AnimatorControllerPlayable` has where the playable of a clip has `GET_CLIP`.
+    pub const GET_CONTROLLER: &[u8] = b"\x48\x8b\x81\x08\x01\x00\x00\xc3";
+    /// What neither of the two has there: xor eax, eax; ret
+    pub const GET_NOTHING: &[u8] = b"\x33\xc0\xc3";
+}
+
 pub mod clip_code {
     /// `GetAnimatorClipInfo` and `GetAnimatorClipInfoCount` in 6000.0 and 6000.3.
     pub const TEXTS: [[&str; 2]; 2] = [
@@ -582,7 +598,31 @@ pub struct Playing {
     pub workspaces: Vec<u64>,
     /// The mixers of each layer.
     pub clips: Vec<LayerClips>,
+    /// What is connected to `playable`, as in [`CONNECTED`].
+    pub connected: Mixer,
+    pub sources: Sources,
 }
+
+/// A playable of each kind without inputs of its own.
+#[derive(Clone, Copy)]
+pub struct Sources {
+    pub clip: u64,
+    pub controller: u64,
+    pub mixer: u64,
+    pub layer_mixer: u64,
+    /// One of no known kind, like those of a Timeline.
+    pub custom: u64,
+}
+
+/// The kind and the weight of each input of a controller that plays, if something is connected.
+pub const CONNECTED: [Option<(&str, f32)>; 6] = [
+    Some(("mixer", 1.0)),
+    None,
+    Some(("custom", 0.5)),
+    Some(("animation_clip", 0.25)),
+    Some(("animator_controller", 0.0)),
+    Some(("mixer", -2.0)),
+];
 
 /// The layers that each of [`UnityMemory::animators`] plays, which are the index of a state machine
 /// and a weight, and the state machines. The first and the last layer share one, and only the other is
@@ -1152,13 +1192,13 @@ impl UnityMemory {
             // Memory that is zero from the start, with a capacity for the rest, as it is much faster
             // than to grow what there is.
             let used = self.0.len();
-            let mut memory = vec![0; used + motion_code::ROOM + 0x100000];
+            let mut memory = vec![0; used + motion_code::ROOM + 0x200000];
             memory[..used].copy_from_slice(&self.0);
             memory.truncate(used + motion_code::ROOM);
             self.0 = memory;
         }
         // The functions that use the layers and the parameters are in the same place from `check` on as in Unity.
-        let (redirect, check) = (self.allocate(0xa0), self.allocate(0x46000));
+        let (redirect, check) = (self.allocate(0xa0), self.allocate(0x4b000));
         let lookup = self.allocate(0x40);
         self.pointer(table + 0x88, redirect);
         self.pointer(table + 0x20, check);
@@ -1351,6 +1391,11 @@ impl UnityMemory {
         let calls = [validate, check, one, check, check, check, check];
         self.hex_code(info, info_text, &calls);
         self.hex_code(count, count_text, &[validate]);
+        let places = playable_code::PLACES[version].into_iter();
+        for (place, text) in places.zip(playable_code::TEXTS) {
+            let calls = vec![check; text.split('|').count() - 1];
+            self.hex_code(check + place, text, &calls);
+        }
     }
 
     /// Makes what is at `at` the distance to `target`.
@@ -1430,8 +1475,14 @@ impl UnityMemory {
 
     /// A playable with these inputs and their weights.
     pub fn mixer(&mut self, all: &[(u64, f32)]) -> Mixer {
-        let [playable, connections, inputs] =
-            [0x40, 0x40, (all.len() * 0x10).max(8)].map(|size| self.allocate(size));
+        let playable = self.allocate(0x40);
+        self.connect(playable, all)
+    }
+
+    /// Gives a playable these inputs and their weights.
+    pub fn connect(&mut self, playable: u64, all: &[(u64, f32)]) -> Mixer {
+        let [connections, inputs] =
+            [0x40, (all.len() * 0x10).max(8)].map(|size| self.allocate(size));
         self.pointer(playable + 0x30, connections);
         self.pointer(connections + 0x20, inputs);
         self.pointer(connections + 0x30, all.len() as u64);
@@ -1444,6 +1495,40 @@ impl UnityMemory {
             connections,
             inputs,
             playables: all.iter().map(|(input, _)| *input).collect(),
+        }
+    }
+
+    /// Playables of each kind for the Animator at `native` with the code of 6000.0 or 6000.3.
+    pub fn sources(&mut self, native: u64, version: usize) -> Sources {
+        use playable_code::*;
+        let check = self.word(self.word(native) + 0x20);
+        let other = self.allocate(0x10);
+        self.put(other, GET_NOTHING);
+        let [mixer, layer_mixer] = PLACES[version].map(|place| check + place);
+        let [clip, controller, mixer, layer_mixer, custom] = [
+            (clip_code::GET_CLIP, other),
+            (GET_CONTROLLER, other),
+            (GET_NOTHING, mixer),
+            (GET_NOTHING, layer_mixer),
+            (GET_NOTHING, other),
+        ]
+        .map(|(code, set_input)| {
+            let [playable, table, getter] = [0x1c8, 0x80, 0x10].map(|size| self.allocate(size));
+            self.put(getter, code);
+            self.pointer(playable, table);
+            self.pointer(table + 0x28, getter);
+            self.pointer(table + 0x68, set_input);
+            playable
+        });
+        let second = self.allocate(0x10);
+        self.pointer(second, check + layer_code::PLACES[version][1]);
+        self.pointer(controller + 0x100, second);
+        Sources {
+            clip,
+            controller,
+            mixer,
+            layer_mixer,
+            custom,
         }
     }
 
@@ -1581,6 +1666,18 @@ impl UnityMemory {
         ] {
             self.pointer(at, value);
         }
+        let sources = self.sources(native, version);
+        let playables = [
+            sources.layer_mixer,
+            0,
+            sources.custom,
+            sources.clip,
+            sources.controller,
+            sources.mixer,
+        ];
+        let weights_of = CONNECTED.map(|input| input.map_or(0.0, |(_, weight)| weight));
+        let inputs: Vec<_> = playables.into_iter().zip(weights_of).collect();
+        let connected = self.connect(playable, &inputs);
         Playing {
             handles,
             node,
@@ -1594,6 +1691,8 @@ impl UnityMemory {
             parameters,
             workspaces,
             clips,
+            connected,
+            sources,
         }
     }
 
