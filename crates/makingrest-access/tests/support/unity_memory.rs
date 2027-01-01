@@ -188,6 +188,8 @@ pub struct Animators {
     /// The Avatar of each version, which have the same instance ID. That of 6000.0 is human, and
     /// that of 6000.3 is only valid.
     pub avatars: [u64; 2],
+    /// The Transform for each node of the skeleton of an Avatar. Both Animators with one share them.
+    pub bones: Vec<u64>,
 }
 
 /// How `Avatar::CheckConsistency` starts in 6000.0 and in 6000.3.
@@ -206,6 +208,61 @@ pub const AVATAR_CODE: [&[&[u8]]; 2] = [
         b"\x83\x7c\x02\x58\x00\x0f\x86\xc0\x07\x00\x00",
     ],
 ];
+
+/// The code that leads to the human bones of an Animator, in hexadecimal. Each `|` is the distance of a
+/// call or jump. It is the same in 6000.0 and 6000.3.
+pub mod bone_code {
+    /// `Animator::AwakeFromLoad`.
+    pub const AWAKE: &str =
+        "48895c2408574883ec208bda488bf9e8|83fb107421f68784010000107518488bcfe8|488bcfe8";
+    /// `Animator::CreateObject`.
+    pub const CREATE: &str = "40534883ec30f6818401000010488bd90f853f010000488b49204885c90f8432010000e8|84c00f8\
+        425010000488bcbe8|488bcbe8|4883bba8010000000f8407010000";
+    /// `Animator::InitializeAvatar`.
+    pub const INITIALIZE: &str = "48895c2408574883ec20488bd933ff4881c188010000e8|4885c0742f488d8b88010000e8|488d8b\
+        88010000488b7858e8|488d93f0040000488d8810010000e8|4c8d83a8010000488bd7488bcb488b\
+        5c24304883c4205fe9|";
+    /// `Animator::SetupAvatarDataSet`.
+    pub const SETUP: &str = "48895c241048896c241856574154415641574883ec604533e44989104c8b7140498bf0488bfa4c8b\
+        f9";
+    /// Where that makes the bindings.
+    pub const BIND: &str = "498bcf4c897610e8|4c8d4640488b16488bc84538a7d50500007407e8|eb05e8|48894628c646390\
+        1";
+    /// A part of `CreateAvatarBindingConstant`.
+    pub const DIRECT: &str = "8bc2488d0c87488b47384c634401384183f8ff7408488b43084a8934c0ffc23b573072dc4c8b5424\
+        40458bcc4d85d2744e4c8b5c2430498bd40f1f8000000000488d04524d6344c3104183f8ff742548\
+        8b43084a3934c0751b488b4b08488d0452498b44c3084a8904c1";
+    /// A part of `CreateAvatarBindingConstantOpt`.
+    pub const SEARCHED: &str = "488943f448c743fcffffffff837910ff740b8b41108943fc8b41108903488b4108";
+    /// `AvatarBindingCallback`.
+    pub const CALLBACK: &str = "4c8bd24c8bc94183f80275574d63014533db488b49084d85c07e17418bc366904c3914c175044c89\
+        1cc148ffc0493bc07cee458bc34d3941187628498bd36690498b4120488bca4803c94c3914c87507\
+        4803d24c891cd041ffc0418bd0493b511872ddc3";
+    /// Where `BIND`, `DIRECT` and `SEARCHED` are in their functions in 6000.0 and in 6000.3.
+    pub const PLACES: [[u64; 3]; 2] = [[0x47f, 0x160, 0x1cb], [0x488, 0x170, 0xf6]];
+}
+
+/// How many nodes the skeleton of each Avatar has, and how many bones its human skeleton.
+pub const SKELETON_NODES: usize = 64;
+pub const HUMAN_BONES: usize = 55;
+/// The internal slots of UpperChest and Jaw, for which no Avatar has a bone.
+pub const UNMAPPED_SLOTS: [usize; 2] = [9, 24];
+
+/// The human bone and the node of the skeleton that an Avatar has for an internal slot. No two of the
+/// three have the same order.
+pub fn human_bone(slot: usize) -> Option<(usize, usize)> {
+    let bone = HUMAN_BONES - 1 - slot;
+    (!UNMAPPED_SLOTS.contains(&slot)).then_some((bone, (bone * 3 + 5) % SKELETON_NODES))
+}
+
+/// What [`UnityMemory::bind`] has made.
+pub struct Bindings {
+    pub address: u64,
+    /// The Transform of each node, or the entries that are searched.
+    pub items: u64,
+    /// Where each part of [`bone_code`] is, in the order there.
+    pub code: [u64; 8],
+}
 
 /// Where the classes around a dictionary have their `instance_size` and `element_size`.
 const DICTIONARY_SIZES: (u64, u64) = (0xf8, 0x100);
@@ -761,10 +818,139 @@ impl UnityMemory {
         self.put(skeleton, &nodes.to_le_bytes());
         let (constant, human) = (self.allocate(0x80), self.allocate(0x140));
         self.pointer(native + 0x58, constant);
-        for (at, target) in [(constant + 0x28, human), (human + 0x30, skeleton)] {
+        let [hands, nodes, all] = [30, HUMAN_BONES, 1].map(|count| self.allocate(count * 4));
+        for slot in 0..HUMAN_BONES {
+            let bone = human_bone(slot);
+            let at = match slot {
+                0..25 => human + 0x50 + slot as u64 * 4,
+                _ => hands + (slot as u64 - 25) * 4,
+            };
+            self.put(at, &bone.map_or(-1, |(bone, _)| bone as i32).to_le_bytes());
+            if let Some((bone, node)) = bone {
+                self.put(nodes + bone as u64 * 4, &(node as i32).to_le_bytes());
+            }
+        }
+        self.put(constant + 0x30, &(HUMAN_BONES as u32).to_le_bytes());
+        self.put(all, &(SKELETON_NODES as u32).to_le_bytes());
+        for (at, target) in [
+            (constant, all),
+            (constant + 0x28, human),
+            (constant + 0x38, nodes),
+            (human + 0x30, skeleton),
+            (human + 0x40, hands),
+            (human + 0x48, hands + 15 * 4),
+        ] {
             self.pointer(at, target.wrapping_sub(at));
         }
         native
+    }
+
+    /// Binds these Transforms, one for each node of the skeleton of `avatar`, to the Animator at
+    /// `native` with the code of 6000.0 or 6000.3. `whole` is whether its bindings have a pointer for
+    /// each node, where only the human bones have one, and not entries that are searched.
+    pub fn bind(
+        &mut self,
+        native: u64,
+        avatar: u64,
+        version: usize,
+        whole: bool,
+        transforms: &[u64],
+    ) -> Bindings {
+        use bone_code::*;
+        let [bind, direct, searched] = PLACES[version];
+        let sizes = [0x80, 0x100, 0x100, 0x600, 0x300, 0x300, 0x80, 0x10];
+        let [
+            awake,
+            create,
+            initialize,
+            setup,
+            make,
+            optimized,
+            callback,
+            other,
+        ] = sizes.map(|size| self.allocate(size));
+        let places = [
+            awake,
+            create,
+            initialize,
+            setup,
+            setup + bind,
+            make + direct,
+            optimized + searched,
+            callback,
+        ];
+        for (at, (text, calls)) in places.into_iter().zip([
+            (AWAKE, &[other, create][..]),
+            (CREATE, &[other, other, initialize]),
+            (INITIALIZE, &[other, other, other, other, setup]),
+            (SETUP, &[]),
+            (BIND, &[other, make, optimized]),
+            (DIRECT, &[]),
+            (SEARCHED, &[]),
+            (CALLBACK, &[]),
+        ]) {
+            self.hex_code(at, text, calls);
+        }
+        self.pointer(self.word(native) + 0x10, awake);
+
+        let address = self.allocate(0x30);
+        self.pointer(native + 0x1a8, self.word(avatar + 0x58));
+        self.pointer(native + 0x1d0, address);
+        self.put(native + 0x1e1, &[1]);
+        self.put(native + 0x5d5, &[whole.into()]);
+        let count = transforms.len() as u64;
+        let items = self.allocate((transforms.len() + 1) * 0x10);
+        if whole {
+            self.pointer(address, count);
+            self.pointer(address + 8, items);
+            for (_, node) in (0..HUMAN_BONES).filter_map(human_bone) {
+                self.pointer(items + node as u64 * 8, transforms[node]);
+            }
+        } else {
+            self.pointer(address + 0x18, count + 1);
+            self.pointer(address + 0x20, items);
+            // The first is a Transform that is no node of the skeleton. The nodes are backwards.
+            self.pointer(items, transforms[0]);
+            self.put(items + 8, &[0xff; 8]);
+            for (node, transform) in transforms.iter().enumerate() {
+                let at = items + (count - node as u64) * 0x10;
+                self.pointer(at, *transform);
+                self.put(at + 8, &(node as i32).to_le_bytes());
+            }
+        }
+        for transform in transforms {
+            // Something else watches it too, and comes first.
+            for (data, function) in [(address, callback), (other, other)] {
+                let event = self.allocate(0x20);
+                self.pointer(event, data);
+                self.pointer(event + 8, self.word(transform + 0x10));
+                self.pointer(event + 0x10, function);
+                self.pointer(event + 0x18, 1);
+                self.pointer(transform + 0x10, event);
+            }
+        }
+        Bindings {
+            address,
+            items,
+            code: places,
+        }
+    }
+
+    /// Code in hexadecimal with a `|` for the distance to each of `calls`.
+    fn hex_code(&mut self, mut at: u64, text: &str, calls: &[u64]) {
+        assert_eq!(text.split('|').count(), calls.len() + 1);
+        for (index, part) in text.split('|').enumerate() {
+            if index > 0 {
+                let distance = calls[index - 1].wrapping_sub(at + 4) as i32;
+                self.put(at, &distance.to_le_bytes());
+                at += 4;
+            }
+            for digits in (0..part.len()).step_by(2) {
+                let byte = u8::from_str_radix(&part[digits..digits + 2], 16).unwrap();
+                self.put(at, &[byte]);
+                at += 1;
+            }
+        }
     }
 
     /// Makes what [`Self::scene`] has one GameObject with the Animators of [`Animators`].
@@ -787,6 +973,21 @@ impl UnityMemory {
                 natives.push(self.animator(ENTRY_OBJECT, class, version, &objects, ids));
             }
         }
+        let ids: Vec<_> = (3000..).take(SKELETON_NODES).collect();
+        let bones: Vec<_> = self
+            .native_objects(4, &ids)
+            .iter()
+            .map(|(_, at)| *at)
+            .collect();
+        let object = self.allocate(0x80);
+        let nodes = bones
+            .iter()
+            .enumerate()
+            .map(|(at, bone)| (*bone, object, at as i32 - 1));
+        self.transforms(&nodes.collect::<Vec<_>>());
+        for (version, avatar) in avatars.into_iter().enumerate() {
+            self.bind(natives[version * 2], avatar, version, true, &bones);
+        }
         let components = self.allocate(5 * 0x10);
         for (index, native) in [first].iter().chain(&natives).enumerate() {
             self.pointer(components + index as u64 * 0x10 + 8, *native);
@@ -800,6 +1001,7 @@ impl UnityMemory {
             controller: controller.1,
             override_controller: override_controller.1,
             avatars,
+            bones,
         }
     }
 

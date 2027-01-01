@@ -97,7 +97,11 @@ pub enum MemCmd {
     /// `instance_id` of its `controller` (Unity's `runtimeAnimatorController`) and `avatar`, null
     /// where none is set, or an `animator_controller_error` or `animator_avatar_error` instead. It
     /// also has `avatar_valid` and `avatar_human` (Unity's `Avatar.isValid` and `Avatar.isHuman`),
-    /// null without an avatar, or an `animator_avatar_state_error` instead of these two.
+    /// null without an avatar, or an `animator_avatar_state_error` instead of these two. Its
+    /// `human_bones` are null unless the avatar is human, and else the 55 bones in the order of
+    /// Unity's internal slots: each has its `name` in `HumanBodyBones`, its number there as
+    /// `human_body_bone`, and its native `transform`, null where none is mapped. An
+    /// `animator_human_bones_error`, as while Unity has yet to bind them, leaves the rest.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

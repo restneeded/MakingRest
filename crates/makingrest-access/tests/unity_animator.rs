@@ -54,6 +54,7 @@ const PARTS: [(&str, &str, u64); 2] = [
 ];
 
 const STATE_ERROR: &str = "animator_avatar_state_error";
+const BONES_ERROR: &str = "animator_human_bones_error";
 
 struct Scene {
     memory: UnityMemory,
@@ -107,6 +108,7 @@ impl Scene {
                 assert!(report.get(error).is_none(), "{report}");
             }
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
+            assert!(report.get(BONES_ERROR).is_none(), "{report}");
         }
         component["animator"].clone()
     }
@@ -118,11 +120,13 @@ impl Scene {
         let state = wanted.as_object_mut().unwrap();
         state.remove("avatar_valid").unwrap();
         state.remove("avatar_human").unwrap();
+        state.remove("human_bones").unwrap();
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
             for (_, error, _) in PARTS {
                 assert!(report.get(error).is_none(), "{report}");
             }
+            assert!(report.get(BONES_ERROR).is_none(), "{report}");
             assert!(report[STATE_ERROR].is_object(), "{report}");
             report[STATE_ERROR].clone()
         })
@@ -134,13 +138,14 @@ impl Scene {
         let (_, error, _) = PARTS[part];
         let (other, other_error, _) = PARTS[1 - part];
         let mut wanted = Scene::new().state(index);
-        // The flags of an avatar are only there with it.
+        // The flags and the bones of an avatar are only there with it.
         let state = wanted.as_object_mut().unwrap();
-        state.retain(|name, _| name.starts_with(other));
+        state.retain(|name, _| name.starts_with(other) || part == 0 && name == "human_bones");
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
             assert!(report.get(other_error).is_none(), "{report}");
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
+            assert!(report.get(BONES_ERROR).is_none(), "{report}");
             assert!(report[error].is_object(), "{report}");
             report[error].clone()
         })
@@ -152,6 +157,7 @@ impl Scene {
         self.reports(index, hole).map(|report| {
             assert!(report.get("animator").is_none(), "{report}");
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
+            assert!(report.get(BONES_ERROR).is_none(), "{report}");
             let [controller, avatar] = PARTS.map(|(_, error, _)| &report[error]);
             assert!(controller.is_object(), "{report}");
             assert_eq!(controller, avatar);
@@ -181,6 +187,7 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "avatar": {"address": hex(made.avatars[version / 2]), "instance_id": AVATAR_ID},
             "avatar_valid": true,
             "avatar_human": version == 0,
+            "human_bones": (version == 0).then(|| scene.bones()),
         });
         assert_eq!(scene.state(version), plain);
         // One of a class of the game, with an override controller.
@@ -192,6 +199,7 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "avatar": null,
             "avatar_valid": null,
             "avatar_human": null,
+            "human_bones": null,
         });
         assert_eq!(scene.state(version + 1), custom);
         let [component, _] = scene.reports(version + 1, 0..0);
@@ -214,6 +222,7 @@ fn what_is_not_set_is_null() {
             "avatar": null,
             "avatar_valid": null,
             "avatar_human": null,
+            "human_bones": null,
         });
         assert_eq!(scene.state(index), none);
         // Nothing is looked up then, so that the map does not matter.
@@ -433,6 +442,7 @@ fn an_avatar_is_valid_with_its_data_and_human_with_a_human_skeleton() {
             let mut wanted = good.state(index);
             wanted["avatar_valid"] = json!(valid);
             wanted["avatar_human"] = json!(human);
+            wanted["human_bones"] = json!(human.then(|| good.bones()));
             assert_eq!(scene.state(index), wanted, "{nodes} {zero:x?}");
         }
     }
@@ -521,8 +531,470 @@ fn another_behaviour_has_nothing_of_an_animator() {
             "animator_controller_error",
             "animator_avatar_error",
             STATE_ERROR,
+            BONES_ERROR,
         ] {
             assert!(report.get(name).is_none(), "{report}");
         }
+    }
+}
+
+/// The Animator of each version that has an Avatar, with each form of bindings.
+const FORMS: [(usize, bool); 4] = [(0, true), (0, false), (2, true), (2, false)];
+const BONES_STAGE: &str = "animator_human_bones";
+const BONE_STAGE: &str = "animator_human_bone";
+
+/// A scene where the Animator at `index` has a human Avatar and this form of bindings.
+fn bound_scene(index: usize, whole: bool) -> (Scene, Bindings) {
+    let mut scene = Scene::new();
+    let bindings = scene.bind(index, whole);
+    (scene, bindings)
+}
+
+impl Scene {
+    fn bind(&mut self, index: usize, whole: bool) -> Bindings {
+        let Animators {
+            natives,
+            avatars,
+            bones,
+            ..
+        } = &self.animators;
+        let (version, avatar) = (index / 2, avatars[index / 2]);
+        let nodes = avatar_chain(&self.memory, avatar)[3];
+        self.memory.put(nodes, &25u32.to_le_bytes());
+        self.memory
+            .bind(natives[index], avatar, version, whole, bones)
+    }
+
+    /// The `human_bones` that an Animator with a human Avatar has.
+    fn bones(&self) -> Value {
+        let bone = |(slot, (name, number)): (usize, (String, usize))| {
+            let transform = human_bone(slot).map(|(_, node)| hex(self.animators.bones[node]));
+            json!({"name": name, "human_body_bone": number, "transform": transform})
+        };
+        slots().into_iter().enumerate().map(bone).collect()
+    }
+
+    /// The error of the human bones, which is the same in both reports. The rest is as it should be.
+    #[track_caller]
+    fn bones_error(&self, index: usize, hole: Range<u64>) -> Value {
+        let mut wanted = Scene::new().state(index);
+        wanted["avatar_human"] = json!(true);
+        let state = wanted.as_object_mut().unwrap();
+        state.remove("human_bones").unwrap();
+        let [error, other] = self.reports(index, hole).map(|report| {
+            assert_eq!(report["animator"], wanted, "{report}");
+            for error in [PARTS[0].1, PARTS[1].1, STATE_ERROR] {
+                assert!(report.get(error).is_none(), "{report}");
+            }
+            report[BONES_ERROR].clone()
+        });
+        assert!(error.is_object(), "{error}");
+        assert_eq!(error, other);
+        error
+    }
+}
+
+/// The name and the number of `UnityEngine.HumanBodyBones` for each internal slot.
+fn slots() -> Vec<(String, usize)> {
+    let body = "Hips LeftUpperLeg RightUpperLeg LeftLowerLeg RightLowerLeg LeftFoot RightFoot \
+        Spine Chest Neck Head LeftShoulder RightShoulder LeftUpperArm RightUpperArm LeftLowerArm \
+        RightLowerArm LeftHand RightHand LeftToes RightToes LeftEye RightEye Jaw";
+    let mut names: Vec<_> = body.split_whitespace().map(String::from).collect();
+    for side in ["Left", "Right"] {
+        for finger in ["Thumb", "Index", "Middle", "Ring", "Little"] {
+            for part in ["Proximal", "Intermediate", "Distal"] {
+                names.push(format!("{side}{finger}{part}"));
+            }
+        }
+    }
+    let mut slots: Vec<_> = names.into_iter().zip(0..).collect();
+    // The enum has it last, and the slots have it after Chest.
+    slots.insert(9, ("UpperChest".into(), 54));
+    slots
+}
+
+/// Where an Avatar has the human bone of an internal slot.
+fn bone_place(memory: &UnityMemory, avatar: u64, slot: usize) -> u64 {
+    let follow = |at: u64| at.wrapping_add(memory.word(at));
+    let human = avatar_chain(memory, avatar)[2] - 0x30;
+    let (array, first) = match slot {
+        0..25 => (human + 0x50, 0),
+        25..40 => (follow(human + 0x40), 25),
+        _ => (follow(human + 0x48), 40),
+    };
+    array + (slot - first) as u64 * 4
+}
+
+/// Where an Avatar has the node of the human bone of an internal slot.
+fn node_place(memory: &UnityMemory, avatar: u64, slot: usize) -> u64 {
+    let nodes = memory.word(avatar + 0x58) + 0x38;
+    nodes.wrapping_add(memory.word(nodes)) + human_bone(slot).unwrap().0 as u64 * 4
+}
+
+/// Where the bindings have the Transform of an internal slot.
+fn item_place(bindings: &Bindings, whole: bool, slot: usize) -> u64 {
+    let (_, node) = human_bone(slot).unwrap();
+    match whole {
+        true => bindings.items + node as u64 * 8,
+        false => bindings.items + (SKELETON_NODES - node) as u64 * 0x10,
+    }
+}
+
+#[test]
+fn every_slot_has_the_name_of_its_bone_and_its_transform() {
+    for (index, whole) in FORMS {
+        let (scene, _) = bound_scene(index, whole);
+        let bones = scene.state(index)["human_bones"].clone();
+        assert_eq!(bones, scene.bones(), "{index} {whole}");
+        assert_eq!(bones.as_array().unwrap().len(), 55);
+        for (slot, name, number) in [
+            (0, "Hips", 0),
+            (8, "Chest", 8),
+            (9, "UpperChest", 54),
+            (10, "Neck", 9),
+            (24, "Jaw", 23),
+            (25, "LeftThumbProximal", 24),
+            (39, "LeftLittleDistal", 38),
+            (40, "RightThumbProximal", 39),
+            (54, "RightLittleDistal", 53),
+        ] {
+            assert_eq!(bones[slot]["name"], name);
+            assert_eq!(bones[slot]["human_body_bone"], number);
+            let unmapped = UNMAPPED_SLOTS.contains(&slot);
+            assert_eq!(bones[slot]["transform"].is_null(), unmapped);
+        }
+    }
+}
+
+#[test]
+fn each_slot_has_a_bone_of_its_own_in_the_avatar() {
+    for (index, whole) in FORMS {
+        let (mut scene, _) = bound_scene(index, whole);
+        let avatar = scene.animators.avatars[index / 2];
+        for slot in 0..HUMAN_BONES {
+            let at = bone_place(&scene.memory, avatar, slot);
+            let old = scene.memory.word(at) as i32;
+            // That of another slot, and none.
+            let (bone, node) = human_bone((slot + 1) % 9).unwrap();
+            let other = hex(scene.animators.bones[node]);
+            for (bone, transform) in [(bone as i32, other), (-1, Value::Null)] {
+                scene.memory.put(at, &bone.to_le_bytes());
+                let mut wanted = scene.bones();
+                wanted[slot]["transform"] = transform;
+                assert_eq!(scene.state(index)["human_bones"], wanted, "{slot}");
+            }
+            scene.memory.put(at, &old.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn a_bone_that_is_not_bound_is_null() {
+    for (index, whole) in FORMS {
+        let (mut scene, bindings) = bound_scene(index, whole);
+        let avatar = scene.animators.avatars[index / 2];
+        let mut wanted = scene.bones();
+        wanted[3]["transform"] = Value::Null;
+        // The bone has no node.
+        let at = node_place(&scene.memory, avatar, 3);
+        let node = scene.memory.word(at) as i32;
+        scene.memory.put(at, &(-1i32).to_le_bytes());
+        assert_eq!(scene.state(index)["human_bones"], wanted);
+        scene.memory.put(at, &node.to_le_bytes());
+        assert_eq!(scene.state(index)["human_bones"], scene.bones());
+        // Unity has destroyed the Transform.
+        scene.memory.pointer(item_place(&bindings, whole, 3), 0);
+        assert_eq!(scene.state(index)["human_bones"], wanted);
+
+        // The Avatar has no left hand, then no hands, and then no bones at all.
+        let (mut scene, _) = bound_scene(index, whole);
+        let human = avatar_chain(&scene.memory, avatar)[2] - 0x30;
+        let mut wanted = scene.bones();
+        for (offset, slots) in [(0x40, 25..40), (0x48, 40..55), (0x50, 0..25)] {
+            match offset {
+                0x50 => scene.memory.put(human + offset, &[0xff; 25 * 4]),
+                _ => scene.memory.pointer(human + offset, 0),
+            }
+            for slot in slots {
+                wanted[slot]["transform"] = Value::Null;
+            }
+            assert_eq!(scene.state(index)["human_bones"], wanted);
+        }
+    }
+}
+
+#[test]
+fn bindings_that_are_searched_can_lack_a_node() {
+    for index in [0, 2] {
+        let (mut scene, bindings) = bound_scene(index, false);
+        let node = human_bone(3).unwrap().1 as i32;
+        let entry = item_place(&bindings, false, 3);
+        scene.memory.put(entry + 8, &(-1i32).to_le_bytes());
+        let mut wanted = scene.bones();
+        wanted[3]["transform"] = Value::Null;
+        assert_eq!(scene.state(index)["human_bones"], wanted);
+        // The first with the node counts.
+        for at in [bindings.items, entry] {
+            scene.memory.put(at + 8, &node.to_le_bytes());
+        }
+        wanted[3]["transform"] = hex(scene.animators.bones[0]);
+        assert_eq!(scene.state(index)["human_bones"], wanted);
+        // There are none.
+        for offset in [0x18, 0x20] {
+            scene.memory.pointer(bindings.address + offset, 0);
+        }
+        for bone in scene.state(index)["human_bones"].as_array().unwrap() {
+            assert_eq!(bone["transform"], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn an_animator_that_has_not_bound_its_avatar_is_an_error() {
+    for (index, whole) in FORMS {
+        let (mut scene, _) = bound_scene(index, whole);
+        let native = scene.native(index);
+        let [constant, bindings] = [0x1a8, 0x1d0].map(|offset| scene.memory.word(native + offset));
+        for offset in [0x1a8, 0x1d0] {
+            scene.memory.pointer(native + offset, 0);
+        }
+        scene.memory.put(native + 0x1e1, &[0]);
+        let error = scene.bones_error(index, 0..0);
+        let code = "UninitializedUnityAnimator";
+        check(&error, BONES_STAGE, native + 0x1e1, code);
+
+        // It has the data of no Avatar, or of another one.
+        scene.memory.put(native + 0x1e1, &[1]);
+        scene.memory.pointer(native + 0x1d0, bindings);
+        for other in [0, constant + 0x10] {
+            scene.memory.pointer(native + 0x1a8, other);
+            let error = scene.bones_error(index, 0..0);
+            check(&error, BONES_STAGE, native + 0x1a8, "UnityAvatarMismatch");
+        }
+        scene.memory.pointer(native + 0x1a8, constant);
+        for bindings in [0, UNREADABLE, native + 4, u64::MAX] {
+            scene.memory.pointer(native + 0x1d0, bindings);
+            let error = scene.bones_error(index, 0..0);
+            check(&error, BONES_STAGE, native + 0x1d0, "InvalidUnityAnimator");
+        }
+
+        for at in [native + 0x1e1, native + 0x5d5] {
+            let (mut scene, _) = bound_scene(index, whole);
+            let error = scene.bones_error(index, at..at + 1);
+            check(&error, BONES_STAGE, at, "ReadFailed");
+            scene.memory.put(at, &[2]);
+            let error = scene.bones_error(index, 0..0);
+            check(&error, BONES_STAGE, at, "InvalidUnityAnimator");
+            assert_eq!(error["value"], 2, "{error}");
+        }
+    }
+}
+
+#[test]
+fn animators_share_bones_but_not_bindings() {
+    let mut scene = Scene::new();
+    let first = scene.bind(0, true);
+    let second = scene.bind(2, false);
+    for index in [0, 2] {
+        assert_eq!(scene.state(index)["human_bones"], scene.bones());
+    }
+    // Only the second still watches the hips.
+    let hips = scene.animators.bones[human_bone(0).unwrap().1];
+    let mut event = scene.memory.word(hips + 0x10);
+    while scene.memory.word(event) != first.address {
+        event = scene.memory.word(event + 8);
+    }
+    scene.memory.pointer(event, second.address);
+    let error = scene.bones_error(0, 0..0);
+    check(&error, BONE_STAGE, hips + 0x10, "UnityTransformMismatch");
+    assert_eq!(error["bone"], "Hips", "{error}");
+    assert_eq!(scene.state(2)["human_bones"], scene.bones());
+}
+
+#[test]
+fn what_is_no_transform_of_the_animator_is_an_error() {
+    const SLOT: usize = 40;
+    const INVALID: &str = "InvalidUnityAnimator";
+    const MISMATCH: &str = "UnityTransformMismatch";
+    for (index, whole) in FORMS {
+        let fails = |scene: &Scene, address: u64, code: &str| {
+            let error = scene.bones_error(index, 0..0);
+            check(&error, BONE_STAGE, address, code);
+            assert_eq!(error["bone"], "RightThumbProximal", "{error}");
+            error
+        };
+        let (mut scene, bindings) = bound_scene(index, whole);
+        let bone = scene.animators.bones[human_bone(SLOT).unwrap().1];
+        let item = item_place(&bindings, whole, SLOT);
+        assert_eq!(scene.memory.word(item), bone);
+        for pointer in [UNREADABLE, bone + 4, u64::MAX] {
+            scene.memory.pointer(item, pointer);
+            fails(&scene, pointer, INVALID);
+        }
+        // It is an object of another type, and then a Transform that its hierarchy does not have.
+        let other = scene.animators.controller;
+        scene.memory.pointer(item, other);
+        let error = fails(&scene, other, MISMATCH);
+        assert_eq!(error["type_id"], 91, "{error}");
+        let (id, hierarchy) = (scene.memory.word(other + 8), scene.memory.word(bone + 0x28));
+        let as_transform = scene.memory.native_objects(4, &[id as i32])[0].1;
+        scene.memory.pointer(as_transform + 0x28, hierarchy);
+        scene.memory.allocate(0x200);
+        scene.memory.pointer(item, as_transform);
+        let error = fails(&scene, as_transform, MISMATCH);
+        assert_eq!(error["cause"]["stage"], "hierarchy_root_identity");
+        scene.memory.pointer(item, bone);
+        assert_eq!(scene.state(index)["human_bones"], scene.bones());
+
+        // It is destroyed.
+        scene.memory.pointer(bone + 0x28, 0);
+        let error = fails(&scene, bone, MISMATCH);
+        assert!(error["cause"].is_object(), "{error}");
+        scene.memory.pointer(bone + 0x28, hierarchy);
+
+        // Another Transform is in its place by now, that nothing watches, or only something else.
+        scene.memory.pointer(bone + 0x10, 0);
+        fails(&scene, bone + 0x10, MISMATCH);
+        let event = scene.memory.allocate(0x20);
+        scene.memory.allocate(0x200);
+        scene.memory.pointer(event, bindings.address + 0x10);
+        scene.memory.pointer(bone + 0x10, event);
+        fails(&scene, bone + 0x10, MISMATCH);
+        // The events go in a circle, or to what cannot be one.
+        scene.memory.pointer(event + 8, event);
+        fails(&scene, bone + 0x10, INVALID);
+        scene.memory.pointer(event + 8, UNREADABLE);
+        fails(&scene, UNREADABLE, INVALID);
+
+        // A RectTransform is a Transform too.
+        let (mut scene, _) = bound_scene(index, whole);
+        let table = scene.memory.word(bone);
+        scene.memory.native_type(table, 224);
+        scene.memory.allocate(0x200);
+        assert_eq!(scene.state(index)["human_bones"], scene.bones());
+    }
+}
+
+#[test]
+fn bones_that_an_avatar_cannot_have_are_errors() {
+    const INVALID: &str = "InvalidUnityAvatar";
+    for (index, whole) in FORMS {
+        let (mut scene, _) = bound_scene(index, whole);
+        let avatar = scene.animators.avatars[index / 2];
+        for (slot, name) in [
+            (0, "Hips"),
+            (30, "LeftIndexDistal"),
+            (54, "RightLittleDistal"),
+        ] {
+            for (at, count) in [
+                (bone_place(&scene.memory, avatar, slot), HUMAN_BONES),
+                (node_place(&scene.memory, avatar, slot), SKELETON_NODES),
+            ] {
+                let old = scene.memory.word(at) as u32;
+                for value in [-2, count as i32, i32::MIN, i32::MAX] {
+                    scene.memory.put(at, &value.to_le_bytes());
+                    let error = scene.bones_error(index, 0..0);
+                    check(&error, BONES_STAGE, at, INVALID);
+                    assert_eq!(error["value"], value, "{error}");
+                    assert_eq!(error["bone"], name, "{error}");
+                }
+                scene.memory.put(at, &old.to_le_bytes());
+            }
+        }
+        let constant = scene.memory.word(avatar + 0x58);
+        for count in [4097, u32::MAX] {
+            scene.memory.put(constant + 0x30, &count.to_le_bytes());
+            let error = scene.bones_error(index, 0..0);
+            check(&error, BONES_STAGE, constant + 0x30, INVALID);
+            assert_eq!(error["value"], count, "{error}");
+        }
+        // There is no skeleton, or there are no nodes of the bones.
+        for at in [constant, constant + 0x38] {
+            let (mut scene, _) = bound_scene(index, whole);
+            for distance in [0, 1] {
+                scene.memory.pointer(at, distance);
+                let error = scene.bones_error(index, 0..0);
+                check(&error, BONES_STAGE, at, INVALID);
+            }
+        }
+    }
+}
+
+#[test]
+fn bindings_that_cannot_be_are_errors() {
+    const INVALID: &str = "InvalidUnityAnimator";
+    const TOO_MANY: &str = "TooManyUnityAnimatorBindings";
+    for (index, whole) in FORMS {
+        let cases: &[(u64, u64, &str)] = match whole {
+            true => &[
+                (0, SKELETON_NODES as u64 - 1, INVALID),
+                (0, u64::MAX, INVALID),
+                (8, 0, INVALID),
+                (8, UNREADABLE, INVALID),
+            ],
+            false => &[
+                (0, SKELETON_NODES as u64, INVALID),
+                (0x18, 4097, TOO_MANY),
+                (0x18, u64::MAX, TOO_MANY),
+                (0x20, 0, INVALID),
+            ],
+        };
+        for &(offset, value, code) in cases {
+            let (mut scene, bindings) = bound_scene(index, whole);
+            let at = bindings.address + offset;
+            scene.memory.pointer(at, value);
+            check(&scene.bones_error(index, 0..0), BONES_STAGE, at, code);
+        }
+        let (mut scene, bindings) = bound_scene(index, whole);
+        let items = bindings.items;
+        let error = scene.bones_error(index, items..items + 0x200);
+        check(&error, BONES_STAGE, items, "ReadFailed");
+        // One form is not taken for the other.
+        let form = scene.native(index) + 0x5d5;
+        scene.memory.put(form, &[(!whole).into()]);
+        let error = scene.bones_error(index, 0..0);
+        check(&error, BONES_STAGE, bindings.address, INVALID);
+    }
+}
+
+#[test]
+fn bindings_of_another_version_of_unity_are_not_guessed() {
+    use bone_code::*;
+    const STAGE: &str = "animator_human_bones_layout";
+    for (index, whole) in FORMS {
+        let (mut scene, bindings) = bound_scene(index, whole);
+        let code = bindings.code;
+        let texts = [
+            AWAKE, CREATE, INITIALIZE, SETUP, BIND, DIRECT, SEARCHED, CALLBACK,
+        ];
+        for (part, text) in texts.into_iter().enumerate() {
+            // The function that makes the other form does not matter.
+            let used = part != if whole { 6 } else { 5 };
+            // What is at the place of no version is an error of the whole function.
+            let start = code[if part == 4 { 3 } else { part }];
+            let mut at = code[part];
+            let mut text = text;
+            while !text.is_empty() {
+                if let Some(rest) = text.strip_prefix('|') {
+                    (at, text) = (at + 4, rest);
+                    continue;
+                }
+                let byte = scene.memory.word(at) as u8;
+                scene.memory.put(at, &[byte ^ 1]);
+                if used {
+                    let error = scene.bones_error(index, 0..0);
+                    check(&error, STAGE, start, "UnsupportedUnityAnimator");
+                } else {
+                    assert_eq!(scene.state(index)["human_bones"], scene.bones());
+                }
+                scene.memory.put(at, &[byte]);
+                (at, text) = (at + 1, &text[2..]);
+            }
+        }
+        assert_eq!(scene.state(index)["human_bones"], scene.bones());
+        let slot = scene.memory.word(scene.native(index)) + 0x10;
+        scene.memory.pointer(slot, 0);
+        let error = scene.bones_error(index, 0..0);
+        check(&error, STAGE, slot, "InvalidUnityAnimator");
     }
 }

@@ -1722,6 +1722,15 @@ fn inspect_list(
 /// `Avatar.isHuman`, null if no avatar is set. An `animator_avatar_state_error` instead of these two
 /// leaves the rest. Neither they nor that are there with an `animator_avatar_error`.
 ///
+/// `human_bones` is what Unity's `GetBoneTransform` finds for each of the 55 human bones, and null
+/// if the avatar is not human or not set. They are in the order of Unity's internal slots, each with
+/// its `name` in `HumanBodyBones`, its number there as `human_body_bone`, and its native `transform`,
+/// null if the avatar or the GameObjects have none for it. An `animator_human_bones_error` instead
+/// leaves the rest. It is `UninitializedUnityAnimator` if Unity has yet to bind the avatar to the
+/// Transforms, as for an Animator that was never active. A Transform that is not bound to this
+/// Animator is an error too, and so are more than 4096 bindings that would have to be searched. There
+/// is neither with one of the two errors of the avatar.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.

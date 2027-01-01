@@ -12,10 +12,14 @@
 //! The same is so of an Avatar. `Avatar_Get_Custom_PropIsValid` and `Avatar::IsHuman` are not virtual
 //! and have the same code in both players. Its virtual `Avatar::CheckConsistency` starts with the
 //! same checks, on the same offsets.
+//!
+//! Which Transforms are the human bones of an Animator is in `human_bones`.
+
+mod human_bones;
 
 use super::behaviour::first_base;
 use super::native::{Kind, Subject, identity};
-use super::{plausible_pointer, unity_bytes, unity_pointer};
+use super::{USER_SPACE, plausible_pointer, unity_bytes, unity_pointer};
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -146,7 +150,8 @@ pub(super) fn is_animator(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 /// Adds the `animator` state of the managed Animator at `object`, whose class is at `class`.
 /// `listed` is the native component that led to the object, if one did. A controller or an avatar
 /// that is not certain is an error of its own instead, and there is no state if neither is. An avatar
-/// that is certain has its flags beside it, null if it is not set, or an error of their own.
+/// that is certain has its flags beside it, null if it is not set, or an error of their own. With
+/// those are the human bones, null if the Avatar is not human, or an error of their own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -169,7 +174,7 @@ pub(super) fn add_state(
             Ok(found) => {
                 out["animator"][name] = found.map_or(Value::Null, |(at, id)| identity(at, id));
                 if name == AVATAR.name {
-                    add_avatar_state(root, found.map(|(at, _)| at), out);
+                    add_avatar_state(root, native, found.map(|(at, _)| at), out);
                 }
             }
             Err(error) => out[error_name] = error,
@@ -177,19 +182,39 @@ pub(super) fn add_state(
     }
 }
 
-/// Adds whether the Avatar of an Animator is valid and human, which is null without one.
-fn add_avatar_state(root: &dyn MemoryAccess, avatar: Option<u64>, out: &mut Value) {
-    match avatar.map(|native| avatar_state(root, native)).transpose() {
-        Ok(state) => {
-            out["animator"]["avatar_valid"] = json!(state.map(|(valid, _)| valid));
-            out["animator"]["avatar_human"] = json!(state.map(|(_, human)| human));
-        }
-        Err(error) => out["animator_avatar_state_error"] = error,
+/// Adds whether the Avatar of the Animator at `native` is valid and human, which is null without one,
+/// and its human bones.
+fn add_avatar_state(root: &dyn MemoryAccess, native: u64, avatar: Option<u64>, out: &mut Value) {
+    let state = match avatar.map(|at| avatar_state(root, at)).transpose() {
+        Ok(state) => state,
+        Err(error) => return out["animator_avatar_state_error"] = error,
+    };
+    out["animator"]["avatar_valid"] = json!(state.as_ref().map(|state| state.valid));
+    out["animator"]["avatar_human"] = json!(state.as_ref().map(|state| state.human.is_some()));
+    let human = state.and_then(|state| state.human);
+    match human
+        .map(|human| human_bones::read(root, native, &human))
+        .transpose()
+    {
+        Ok(bones) => out["animator"]["human_bones"] = json!(bones),
+        Err(error) => out["animator_human_bones_error"] = error,
     }
 }
 
+struct AvatarState {
+    valid: bool,
+    /// Only a human one has this.
+    human: Option<Human>,
+}
+
+/// Where a human Avatar has its `AvatarConstant`, and where that has its `Human`.
+struct Human {
+    constant: u64,
+    human: u64,
+}
+
 /// Whether the native Avatar at `native` is valid, and whether it is human.
-fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<(bool, bool), Value> {
+fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<AvatarState, Value> {
     const LAYOUT: &str = "animator_avatar_layout";
     const STAGE: &str = "animator_avatar_state";
     let check = AVATAR_STATE.virtual_method(root, native, AVATAR_CHECK, LAYOUT)?;
@@ -205,26 +230,40 @@ fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<(bool, bool), Va
 
     let constant = unity_pointer(root, native, CONSTANT, STAGE)?;
     if constant == 0 {
-        return Ok((false, false));
+        return Ok(AvatarState {
+            valid: false,
+            human: None,
+        });
     }
     if !plausible_pointer(constant) {
         let message = "the constant data is not at an aligned user-space address";
         return Err(AVATAR_STATE.invalid(STAGE, native + CONSTANT, message));
     }
-    let Some(human) = offset_pointer(root, constant + HUMAN, STAGE)? else {
-        return Ok((true, false));
+    let generic = AvatarState {
+        valid: true,
+        human: None,
     };
-    let Some(skeleton) = offset_pointer(root, human + SKELETON, STAGE)? else {
-        return Ok((true, false));
+    let Some(human) = offset_pointer(root, constant + HUMAN, 8, STAGE)? else {
+        return Ok(generic);
+    };
+    let Some(skeleton) = offset_pointer(root, human + SKELETON, 8, STAGE)? else {
+        return Ok(generic);
     };
     let nodes = unity_bytes(root, skeleton, 0, 4, STAGE)?;
-    Ok((true, nodes != [0; 4]))
+    if nodes == [0; 4] {
+        return Ok(generic);
+    }
+    Ok(AvatarState {
+        valid: true,
+        human: Some(Human { constant, human }),
+    })
 }
 
-/// Where the `OffsetPtr` at `address` leads, if it is not null.
+/// Where the `OffsetPtr` at `address` leads, if it is not null. What is there is aligned to `align`.
 fn offset_pointer(
     root: &dyn MemoryAccess,
     address: u64,
+    align: u64,
     stage: &'static str,
 ) -> Result<Option<u64>, Value> {
     let distance = unity_pointer(root, address, 0, stage)?;
@@ -232,7 +271,7 @@ fn offset_pointer(
         return Ok(None);
     }
     let target = address.wrapping_add(distance);
-    if !plausible_pointer(target) {
+    if !USER_SPACE.contains(&target) || !target.is_multiple_of(align) {
         let message = "the offset does not lead to an aligned user-space address";
         return Err(AVATAR_STATE.invalid(stage, address, message));
     }

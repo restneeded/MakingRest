@@ -3733,25 +3733,32 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn animator_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 5] = [
+    const STATES: [&str; 6] = [
         "enabled",
         "animator",
         "animator_controller_error",
         "animator_avatar_error",
         "animator_avatar_state_error",
+        "animator_human_bones_error",
     ];
-    for unsupported in [false, true] {
-        animator_states_are_the_same(&STATES, unsupported);
+    for error in [None, Some(STATES[4]), Some(STATES[5])] {
+        animator_states_are_the_same(&STATES, error);
     }
 }
 
-/// `unsupported` is whether the first Animator has an Avatar of an unknown version of Unity.
-fn animator_states_are_the_same(states: &[&str], unsupported: bool) {
+/// `error` is what the first Animator has: its Avatar is of an unknown version of Unity, or it has not
+/// bound it yet.
+fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
+    let unsupported = error == Some("animator_avatar_state_error");
+    let unbound = error == Some("animator_human_bones_error");
     let change = |memory: &mut UnityMemory| {
         let made = memory.animators();
         if unsupported {
             let check = memory.word(memory.word(made.avatars[0]) + 0x20);
             memory.put(check, &[0xcc]);
+        }
+        if unbound {
+            memory.put(made.natives[0] + 0x1e1, &[0]);
         }
         let natives = made.natives;
         // The last is destroyed, and one has an avatar that Unity does not know.
@@ -3806,6 +3813,18 @@ fn animator_states_are_the_same(states: &[&str], unsupported: bool) {
             assert_eq!(json!(flags), json!([human, human]), "{managed}");
             assert_eq!(state_error, &Value::Null, "{managed}");
         }
+        let bones = managed["animator"]["human_bones"].as_array();
+        let bones_error = &managed["animator_human_bones_error"]["error"]["code"];
+        if index == 0 && error.is_none() {
+            let bones = bones.unwrap();
+            assert_eq!(bones.len(), unity_memory::HUMAN_BONES, "{managed}");
+            let unmapped = bones.iter().filter(|bone| bone["transform"].is_null());
+            assert_eq!(unmapped.count(), unity_memory::UNMAPPED_SLOTS.len());
+        } else {
+            assert_eq!(bones, None, "{managed}");
+        }
+        let code = (index == 0 && unbound).then_some("UninitializedUnityAnimator");
+        assert_eq!(bones_error, &json!(code), "{managed}");
         let [controller, avatar] = ["controller", "avatar"]
             .map(|part| managed[format!("animator_{part}_error")]["error"]["code"].clone());
         let (ids, codes) = match index {
