@@ -21,7 +21,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use unity_memory::{BASE, GOM_POINTER, GOM_RVA, NATIVE, UnityMemory, VIEW};
+use unity_memory::{BASE, ENTRY_OBJECT, GOM, GOM_POINTER, GOM_RVA, NATIVE, UnityMemory, VIEW};
 
 /// Lies in this test's own memory, which a process handle can read.
 static MARKER: u32 = 0x5EED_CAFE;
@@ -2369,6 +2369,12 @@ fn unity_commands_on_a_dma_session_report_the_scene() {
     assert_eq!(objects.len(), 1, "{value}");
     assert_eq!(objects[0]["name"], "UnityEntry", "{value}");
     assert_eq!(objects[0]["component_count"], 1, "{value}");
+    let components = objects[0]["components"].clone();
+    assert_eq!(
+        components[0]["managed_type"],
+        json!({"name": "EntryBehaviour", "namespace": "Sample.Runtime"}),
+        "{value}"
+    );
 
     // Each address comes from the report before it, as a caller would pass it on.
     let object = objects[0]["object"].as_str().unwrap();
@@ -2381,6 +2387,7 @@ fn unity_commands_on_a_dma_session_report_the_scene() {
     assert_eq!(value["name"], "UnityEntry", "{value}");
     assert_eq!(value["component_count"], 1, "{value}");
     assert_eq!(value["components"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["components"], components, "{value}");
 
     let value = env.dma_ok(&mount, &["mem", "unity-objects", "--session"]);
     assert_eq!(value["ok"], true, "{value}");
@@ -2572,6 +2579,91 @@ fn one_batch_reports_64_unity_objects_like_65_commands() {
     env.no_local_provider_was_used();
 }
 
+/// The words of a scene in this test's own process, with its pointers moved along.
+fn local_scene(memory: &UnityMemory) -> Vec<u64> {
+    let scene = BASE..BASE + memory.0.len() as u64;
+    let mut words: Vec<u64> = memory
+        .0
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    let moved = words.as_ptr() as u64;
+    for word in &mut words {
+        if scene.contains(word) {
+            *word = *word - BASE + moved;
+        }
+    }
+    words
+}
+
+/// Makes the addresses of a report on `len` bytes at `moved` those of the scene at `BASE`.
+fn move_back(value: &mut Value, moved: u64, len: u64) {
+    match value {
+        Value::String(text) => {
+            let number = text
+                .strip_prefix("0x")
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok());
+            if let Some(number) = number
+                && (moved..moved + len).contains(&number)
+            {
+                *text = format!("0x{:x}", number - moved + BASE);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| move_back(v, moved, len)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| move_back(v, moved, len)),
+        _ => {}
+    }
+}
+
+#[test]
+fn game_object_types_read_the_same_from_a_process_and_through_dma() {
+    let (env, mount) = Env::with_unity_scene(UnityMemory::classless_component);
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    memory.classless_component();
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let mut reports = Vec::new();
+    for (command, flag, address) in [
+        ("unity-gameobjects", "--gom", GOM),
+        ("unity-gameobject", "--addr", ENTRY_OBJECT),
+    ] {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        assert_eq!(dma["ok"], true, "{dma}");
+        assert_eq!(local["components"], dma["components"]);
+        assert_eq!(local["objects"], dma["objects"]);
+        reports.push(dma);
+    }
+    std::hint::black_box(&words);
+
+    let components = &reports[1]["components"];
+    assert_eq!(reports[0]["objects"][0]["components"], *components);
+    assert_eq!(components.as_array().unwrap().len(), 2, "{components}");
+    assert!(components[0]["managed"].is_string(), "{components}");
+    assert!(components[0].get("managed_type").is_none(), "{components}");
+    let error = &components[0]["managed_type_error"];
+    assert_eq!(error["stage"], "managed_class", "{components}");
+    assert_eq!(error["error"]["code"], "InvalidManagedClass");
+    assert_eq!(
+        components[1]["managed_type"],
+        json!({"name": "EntryBehaviour", "namespace": "Sample.Runtime"}),
+        "{components}"
+    );
+    env.no_local_provider_was_used();
+}
+
 #[test]
 fn a_unity_object_reads_the_same_from_a_process_and_through_dma() {
     let (env, mount) = Env::with_unity_target();
@@ -2592,24 +2684,11 @@ fn a_unity_object_reads_the_same_from_a_process_and_through_dma() {
     let slot = unity_memory::ENTRIES + 0x48;
     let dma = run(&env, slot, &["--session"]);
 
-    // The same scene in this test's own process, with its pointers moved along.
     let mut memory = UnityMemory::new();
     memory.hierarchy();
     memory.scene();
-    let scene = BASE..BASE + memory.0.len() as u64;
-    let mut words: Vec<u64> = memory
-        .0
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|word| u64::from_le_bytes(*word))
-        .collect();
+    let words = local_scene(&memory);
     let moved = words.as_ptr() as u64;
-    for word in &mut words {
-        if scene.contains(word) {
-            *word = *word - BASE + moved;
-        }
-    }
     let local = run(
         &Env::new(),
         slot - BASE + moved,
@@ -2620,23 +2699,6 @@ fn a_unity_object_reads_the_same_from_a_process_and_through_dma() {
     assert_eq!(dma["root"]["kind"], "dma", "{dma}");
     assert_eq!(local["root"]["kind"], "process", "{local}");
     // Only the addresses differ.
-    fn move_back(value: &mut Value, moved: u64, len: u64) {
-        match value {
-            Value::String(text) => {
-                let number = text
-                    .strip_prefix("0x")
-                    .and_then(|digits| u64::from_str_radix(digits, 16).ok());
-                if let Some(number) = number
-                    && (moved..moved + len).contains(&number)
-                {
-                    *text = format!("0x{:x}", number - moved + BASE);
-                }
-            }
-            Value::Array(items) => items.iter_mut().for_each(|v| move_back(v, moved, len)),
-            Value::Object(fields) => fields.values_mut().for_each(|v| move_back(v, moved, len)),
-            _ => {}
-        }
-    }
     let mut found = local["results"][1]["value"].clone();
     move_back(&mut found, moved, memory.0.len() as u64);
     assert_eq!(found["hierarchy"]["ok"], true, "{local}");

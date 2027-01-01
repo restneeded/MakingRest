@@ -22,6 +22,11 @@ pub const DICTIONARY: u64 = BASE + 0x2e00;
 pub const ENTRIES: u64 = BASE + 0x2f00;
 pub const VIEW: u64 = BASE + 0x1000;
 pub const UNREADABLE: u64 = 0x10;
+/// The game object manager of the scene, and its one GameObject.
+pub const GOM: u64 = BASE + 0x2100;
+pub const ENTRY_OBJECT: u64 = BASE + 0x2200;
+/// The IL2CPP class of the managed component of `ENTRY_OBJECT`.
+pub const ENTRY_CLASS: u64 = BASE + 0x2500;
 
 /// The bytes from `BASE` on.
 pub struct UnityMemory(pub Vec<u8>);
@@ -46,6 +51,9 @@ impl UnityMemory {
             (components + 8, component),
             (component + 0x18, handle),
             (handle, entry),
+            (entry, ENTRY_CLASS),
+            (ENTRY_CLASS + 0x10, ENTRY_CLASS + 0x21),
+            (ENTRY_CLASS + 0x18, ENTRY_CLASS + 0x43),
             (entry + 0x28, GAME),
             (GAME, class),
             (class + 0x10, class + 0x20),
@@ -68,6 +76,8 @@ impl UnityMemory {
         }
         self.put(object + 0x30, &1u32.to_le_bytes());
         self.put(object + 0x60, b"UnityEntry\0");
+        self.put(ENTRY_CLASS + 0x21, b"EntryBehaviour\0");
+        self.put(ENTRY_CLASS + 0x43, b"Sample.Runtime\0");
         self.put(class + 0x20, b"ago\0");
         self.put(DICTIONARY + 0x20, &2i32.to_le_bytes());
         for (index, id) in [(0, 7i32), (1, 42)] {
@@ -76,6 +86,24 @@ impl UnityMemory {
             self.put(entry + 4, &(-1i32).to_le_bytes());
             self.put(entry + 8, &id.to_le_bytes());
         }
+    }
+
+    /// Puts a component whose managed object has no class before the one of `ENTRY_OBJECT`.
+    pub fn classless_component(&mut self) {
+        let [component, handle, managed] = [0x80, 0xc0, 0x100].map(|at| ENTRY_CLASS + at);
+        let components = ENTRY_OBJECT + 0x80;
+        let entry_component = components + 0x80;
+        for (address, value) in [
+            (components + 8, component),
+            (components + 0x18, entry_component),
+            (component + 0x18, handle),
+            // Readable, as the message of a failed read is not the same for every provider.
+            (component + 0x28, HIERARCHY),
+            (handle, managed),
+        ] {
+            self.pointer(address, value);
+        }
+        self.put(ENTRY_OBJECT + 0x30, &2u32.to_le_bytes());
     }
 
     /// Gives the scene `count` views instead, each with its own Transform. View `n` has the id

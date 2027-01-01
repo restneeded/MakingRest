@@ -35,9 +35,12 @@ pub(crate) fn read_i32(root: &dyn MemoryAccess, address: u64) -> WbResult<i32> {
     ))
 }
 
+/// The addresses that a process can use for its own memory.
+const USER_SPACE: std::ops::Range<u64> = 0x1_0000..0x7fff_ffff_0000;
+
 /// Whether a value can be the address of an object: aligned, and in user space.
 pub fn plausible_pointer(pointer: u64) -> bool {
-    (0x1_0000..0x7fff_ffff_0000).contains(&pointer) && pointer.is_multiple_of(8)
+    USER_SPACE.contains(&pointer) && pointer.is_multiple_of(8)
 }
 
 /// Reads a pointer, or `None` if it cannot be read or is not plausible.
@@ -45,6 +48,84 @@ pub fn read_plausible_pointer(root: &dyn MemoryAccess, address: u64) -> Option<u
     read_u64(root, address)
         .ok()
         .filter(|pointer| plausible_pointer(*pointer))
+}
+
+/// How much of a managed class's name or namespace is read, with its terminating zero.
+const CLASS_TEXT_SIZE: usize = 64;
+
+/// The name of the IL2CPP class at `class`, which is never empty.
+fn class_name(root: &dyn MemoryAccess, class: u64) -> Result<String, Value> {
+    const STAGE: &str = "managed_type_name";
+    let (name, address) = class_text(root, class, 0x10, STAGE)?;
+    if name.is_empty() {
+        return Err(invalid_class(STAGE, address, "the class name is empty"));
+    }
+    Ok(name)
+}
+
+/// The namespace of the IL2CPP class at `class`, which is empty for the global one.
+fn class_namespace(root: &dyn MemoryAccess, class: u64) -> Result<String, Value> {
+    Ok(class_text(root, class, 0x18, "managed_type_namespace")?.0)
+}
+
+/// The string that a class points to at `offset`, and its address. Such strings are not aligned.
+fn class_text(
+    root: &dyn MemoryAccess,
+    class: u64,
+    offset: u64,
+    stage: &'static str,
+) -> Result<(String, u64), Value> {
+    let address = unity_pointer(root, class, offset, stage)?;
+    let invalid = |message: &str| invalid_class(stage, address, message);
+    if !USER_SPACE.contains(&address) {
+        return Err(invalid("the string pointer is not a user-space address"));
+    }
+    // The string can be closer to the end of its region than the limit.
+    let bytes = root
+        .read(address, CLASS_TEXT_SIZE)
+        .map_err(|error| staged_error(stage, address, error))?;
+    let length = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or_else(|| invalid(&format!("the string has no end in {} bytes", bytes.len())))?;
+    let text = std::str::from_utf8(&bytes[..length])
+        .map_err(|_| invalid("the string is not valid UTF-8"))?;
+    if text.chars().any(char::is_control) {
+        return Err(invalid("the string has control characters"));
+    }
+    Ok((text.to_owned(), address))
+}
+
+fn invalid_class(stage: &'static str, address: u64, message: &str) -> Value {
+    json!({
+        "stage": stage,
+        "address": format!("0x{address:x}"),
+        "error": {"code": "InvalidManagedClass", "message": message},
+    })
+}
+
+/// The name of the concrete class of the managed object at `object`, and its namespace unless that
+/// is the global one. An error about the namespace has the `name` that was read before it.
+fn managed_type(root: &dyn MemoryAccess, object: u64) -> Result<Value, Value> {
+    const STAGE: &str = "managed_class";
+    let class = unity_pointer(root, object, 0, STAGE)?;
+    if !plausible_pointer(class) {
+        return Err(invalid_class(
+            STAGE,
+            class,
+            "the class pointer is not an aligned user-space address",
+        ));
+    }
+    let name = class_name(root, class)?;
+    let namespace = class_namespace(root, class).map_err(|mut error| {
+        error["name"] = json!(name);
+        error
+    })?;
+    let mut out = json!({"name": name});
+    if !namespace.is_empty() {
+        out["namespace"] = json!(namespace);
+    }
+    Ok(out)
 }
 
 /// The pointer-aligned offsets of the fields that a managed class and its parents declare, sorted.
@@ -56,18 +137,12 @@ pub fn declared_field_offsets(root: &dyn MemoryAccess, class: u64) -> Option<Vec
     const FIELD_SIZE: usize = 0x28;
     const MAX_OFFSET: u64 = 0x2000;
 
-    let text = |address: u64| {
-        let bytes = root.read(address, 64).ok()?;
-        let length = bytes.iter().position(|byte| *byte == 0)?;
-        let text = std::str::from_utf8(&bytes[..length]).ok()?;
-        (!text.chars().any(char::is_control)).then(|| text.to_owned())
-    };
-    let name = text(read_u64(root, class + 0x10).ok()?)?;
-    if name.is_empty() || name == "String" || name.ends_with("[]") {
+    let name = class_name(root, class).ok()?;
+    if name == "String" || name.ends_with("[]") {
         return None;
     }
-    let namespace = read_u64(root, class + 0x18).ok().and_then(text);
-    if namespace.is_some_and(|name| name.starts_with("System") || name.starts_with("UnityEngine")) {
+    let namespace = class_namespace(root, class);
+    if namespace.is_ok_and(|name| name.starts_with("System") || name.starts_with("UnityEngine")) {
         return None;
     }
 
@@ -610,12 +685,15 @@ pub(crate) fn unity_bytes(
             "error": {"code": "InvalidArgument", "message": "Unity address overflows"},
         })
     })?;
-    root.read_exact(target, len).map_err(|error| {
-        json!({
-            "stage": stage,
-            "address": format!("0x{target:x}"),
-            "error": ErrorValue::from(error),
-        })
+    root.read_exact(target, len)
+        .map_err(|error| staged_error(stage, target, error))
+}
+
+fn staged_error(stage: &'static str, address: u64, error: TypedFailure) -> Value {
+    json!({
+        "stage": stage,
+        "address": format!("0x{address:x}"),
+        "error": ErrorValue::from(error),
     })
 }
 
@@ -1176,8 +1254,9 @@ fn inspect_list(
 }
 
 /// Reports the native GameObject at `object`: its name, and the native and managed address of each
-/// component with whether it is a native Transform. `ok` is false if the name or the component array
-/// could not be read; what was read before that is kept.
+/// component with whether it is a native Transform. A managed object has its `managed_type`, or a
+/// `managed_type_error` that leaves the rest of the report as it is. `ok` is false if the name or
+/// the component array could not be read; what was read before that is kept.
 pub fn inspect_game_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = game_object_report(root, object, game_object_name(root, object));
     out["ok"] = json!(out.get("name_error").is_none() && out.get("components_error").is_none());
@@ -1229,7 +1308,13 @@ fn component_report(root: &dyn MemoryAccess, index: u32, native: u64) -> Value {
         managed_object(root, handle)
     });
     match managed {
-        Ok(Some(managed)) => out["managed"] = json!(format!("0x{managed:x}")),
+        Ok(Some(managed)) => {
+            out["managed"] = json!(format!("0x{managed:x}"));
+            match managed_type(root, managed) {
+                Ok(found) => out["managed_type"] = found,
+                Err(error) => out["managed_type_error"] = error,
+            }
+        }
         Ok(None) => {}
         Err(error) => out["managed_error"] = error,
     }
@@ -1806,6 +1891,160 @@ mod tests {
             assert_eq!(report["ok"], false);
             assert_eq!(report["name_error"]["stage"], "gameobject_name");
             assert_eq!(report["components_error"]["stage"], "component_array");
+        }
+    }
+
+    /// The parts of component `index` of [`typed_components`]: its managed object, its class, and
+    /// the name and namespace of that.
+    fn typed(index: usize) -> [u64; 4] {
+        let class = BASE + 0xc400 + index as u64 * 0x400;
+        [class + 0x380, class, class + 0x201, class + 0x283]
+    }
+
+    /// One GameObject whose components are of these classes, each a namespace and a name, and its
+    /// address.
+    fn typed_components(types: &[(&str, &str)]) -> (Memory, u64) {
+        let mut memory = game_objects(&["Player"]);
+        let object = parts(0)[1];
+        let array = BASE + 0xc000;
+        memory.pointer(object + 0x20, array);
+        memory.put(object + 0x30, &(types.len() as u32).to_le_bytes());
+        for (index, (namespace, name)) in types.iter().enumerate() {
+            let [managed, class, name_at, namespace_at] = typed(index);
+            let (native, handle) = (class + 0x300, class + 0x340);
+            memory.pointer(array + index as u64 * 0x10 + 8, native);
+            memory.pointer(native + 0x18, handle | 1);
+            memory.pointer(handle, managed);
+            memory.pointer(managed, class);
+            memory.pointer(class + 0x10, name_at);
+            memory.pointer(class + 0x18, namespace_at);
+            memory.put(name_at, name.as_bytes());
+            memory.put(namespace_at, namespace.as_bytes());
+        }
+        (memory, object)
+    }
+
+    #[test]
+    fn components_have_the_concrete_class_of_their_managed_object() {
+        let (mut memory, object) = typed_components(&[
+            ("UnityEngine", "Transform"),
+            ("Game.Units", "PlayerView"),
+            ("", "ALIJAHKIDKB"),
+            ("\u{5f0a}", "\u{e001}\u{e002}"),
+            ("System", "String"),
+            ("System.Collections.Generic", "List`1"),
+        ]);
+        // The parent of a class is not what its object is.
+        memory.pointer(typed(1)[1] + 0x58, typed(0)[1]);
+        memory.pointer(typed(2)[1] + 0x58, typed(1)[1]);
+        let report = inspect_game_object(&memory, object);
+        assert_eq!(report["ok"], true, "{report}");
+        let components = report["components"].as_array().unwrap();
+        let types: Vec<_> = components
+            .iter()
+            .map(|component| component["managed_type"].clone())
+            .collect();
+        assert_eq!(
+            json!(types),
+            json!([
+                {"name": "Transform", "namespace": "UnityEngine"},
+                {"name": "PlayerView", "namespace": "Game.Units"},
+                {"name": "ALIJAHKIDKB"},
+                {"name": "\u{e001}\u{e002}", "namespace": "\u{5f0a}"},
+                {"name": "String", "namespace": "System"},
+                {"name": "List`1", "namespace": "System.Collections.Generic"},
+            ])
+        );
+        for (index, component) in components.iter().enumerate() {
+            assert_eq!(component["managed"], hex(typed(index)[0]));
+            assert!(component.get("managed_type_error").is_none(), "{component}");
+        }
+
+        let listed = inspect_game_objects(&memory, &query(&[0x18], None)).unwrap();
+        assert_eq!(listed["objects"][0]["components"], report["components"]);
+    }
+
+    #[test]
+    fn a_bad_managed_class_is_an_error_of_its_component_only() {
+        const CLASS: &str = "managed_class";
+        const NAME: &str = "managed_type_name";
+        const NAMESPACE: &str = "managed_type_namespace";
+        const INVALID: &str = "InvalidManagedClass";
+        let [managed, class, name, namespace] = typed(1);
+        let (name_slot, namespace_slot) = (class + 0x10, class + 0x18);
+        let end = BASE + 0x10000 - 4;
+        let gone = BASE + 0x20000;
+        let pointer = |value: u64| value.to_le_bytes().to_vec();
+        let endless = vec![b'x'; CLASS_TEXT_SIZE];
+        for (at, bytes, stage, code, address) in [
+            (managed, pointer(0), CLASS, INVALID, 0),
+            (managed, pointer(class + 4), CLASS, INVALID, class + 4),
+            (managed, pointer(u64::MAX), CLASS, INVALID, u64::MAX),
+            (managed, pointer(gone), NAME, "ReadFailed", gone + 0x10),
+            (name_slot, pointer(0), NAME, INVALID, 0),
+            (name_slot, pointer(gone), NAME, "ReadFailed", gone),
+            (name_slot, pointer(end), NAME, INVALID, end),
+            (name, endless.clone(), NAME, INVALID, name),
+            (name, vec![0xff, 0], NAME, INVALID, name),
+            (name, vec![b'a', 7, 0], NAME, INVALID, name),
+            (name, vec![0], NAME, INVALID, name),
+            (namespace_slot, pointer(0), NAMESPACE, INVALID, 0),
+            (namespace_slot, pointer(gone), NAMESPACE, "ReadFailed", gone),
+            (namespace_slot, pointer(end), NAMESPACE, INVALID, end),
+            (namespace, endless, NAMESPACE, INVALID, namespace),
+        ] {
+            let (mut memory, object) =
+                typed_components(&[("UnityEngine", "Transform"), ("Game", "Bad"), ("", "Last")]);
+            memory.put(end, b"tail");
+            memory.put(at, &bytes);
+            let report = inspect_game_object(&memory, object);
+            assert_eq!(report["ok"], true, "{report}");
+            let components = report["components"].as_array().unwrap();
+            assert_eq!(components.len(), 3, "{report}");
+            assert_eq!(components[0]["managed_type"]["name"], "Transform");
+            assert_eq!(components[2]["managed_type"], json!({"name": "Last"}));
+            let bad = &components[1];
+            assert_eq!(bad["managed"], hex(managed));
+            assert!(bad.get("managed_type").is_none(), "{bad}");
+            let error = &bad["managed_type_error"];
+            assert_eq!(error["stage"], stage, "{bad}");
+            assert_eq!(error["error"]["code"], code, "{bad}");
+            assert_eq!(error["address"], hex(address), "{bad}");
+            let name = (stage == NAMESPACE).then_some("Bad");
+            assert_eq!(error.get("name").and_then(Value::as_str), name, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_class_text_can_fill_the_limit_or_end_its_region() {
+        let (mut memory, object) = typed_components(&[("", "a")]);
+        let longest = "x".repeat(CLASS_TEXT_SIZE - 1);
+        memory.put(typed(0)[2], longest.as_bytes());
+        let end = BASE + 0x10000 - 4;
+        memory.put(end, b"End\0");
+        memory.pointer(typed(0)[1] + 0x18, end);
+        let report = inspect_game_object(&memory, object);
+        assert_eq!(
+            report["components"][0]["managed_type"],
+            json!({"name": longest, "namespace": "End"})
+        );
+    }
+
+    #[test]
+    fn only_a_readable_engine_namespace_hides_declared_fields() {
+        let mut memory = Memory::new();
+        memory.declare(0, OBJECTS, "View", &[0x18]);
+        let namespace = CLASSES + 0x1c1;
+        // `declare` leaves the namespace pointer null.
+        assert_eq!(declared_field_offsets(&memory, CLASSES), Some(vec![0x18]));
+        memory.pointer(CLASSES + 0x18, namespace);
+        for (text, found) in [
+            ("Game\0", Some(vec![0x18])),
+            ("System.IO\0", None),
+            ("UnityEngine.UI\0", None),
+        ] {
+            memory.put(namespace, text.as_bytes());
+            assert_eq!(declared_field_offsets(&memory, CLASSES), found, "{text}");
         }
     }
 
