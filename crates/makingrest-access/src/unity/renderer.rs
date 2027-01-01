@@ -1,5 +1,6 @@
 //! Whether a native Renderer is enabled and visible, as `Renderer.enabled` and `Renderer.isVisible`
-//! say, its world `Renderer.bounds`, and the bones of a SkinnedMeshRenderer.
+//! say, its world `Renderer.bounds`, and the bones and `updateWhenOffscreen` of a
+//! SkinnedMeshRenderer.
 //!
 //! Neither follows from the state of its GameObject, and a Renderer is no Behaviour. Where it keeps
 //! the two depends on the version of Unity. Its own code tells which one that is: the getter of the
@@ -43,6 +44,12 @@ const AWAKE: u64 = 0x10;
 const AWAKE_CALL: u64 = 0xf;
 /// Where it has `GetRayTracingMesh`, whose code only a SkinnedMeshRenderer has with this offset.
 const GET_MESH: u64 = 0x130;
+/// Where it has `SkinnedMeshRenderer::RendererBecameVisible`, and how that starts up to the distance
+/// of its call: push rbx; sub rsp, 0x20; mov rbx, rcx; call. It then compares what
+/// `SkinnedMeshRenderer_Get_Custom_PropUpdateWhenOffscreen` returns. That getter is not virtual, so
+/// that nothing in the native object leads to it.
+const BECOME_VISIBLE: u64 = 0xd8;
+const BECOME_VISIBLE_CODE: [u8; 10] = [0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0xe8];
 /// Where a SkinnedMeshRenderer has the instance ID of its root bone, after the start of its vector
 /// of those of its bones.
 const ROOT_BONE: usize = 0x20;
@@ -71,6 +78,9 @@ struct Layout {
     mesh: u32,
     /// The vector of bones, as `SkinnedMeshRenderer_Get_Custom_PropBones` reads it.
     bones: u64,
+    /// Whether it is updated when offscreen (u8), from the one instruction of
+    /// `SkinnedMeshRenderer_Get_Custom_PropUpdateWhenOffscreen`.
+    offscreen: u32,
     /// Where `HandleOldSkinnedFilter` loads the map of instance IDs, and its code before and after
     /// the distance to that.
     objects: u64,
@@ -87,6 +97,7 @@ const LAYOUTS: [Layout; 2] = [
         types: 19,
         mesh: 0x1d8,
         bones: 0x1e8,
+        offscreen: 0x27c,
         objects: 0xf1,
         // mov rbp, [rip + distance]; mov [rsp + 0x20], r14; mov [rsp + 0x40], ebx; test rbp, rbp; je
         objects_code: (
@@ -105,6 +116,7 @@ const LAYOUTS: [Layout; 2] = [
         types: 20,
         mesh: 0x1e8,
         bones: 0x1f8,
+        offscreen: 0x28c,
         objects: 0x2c0,
         // mov r14, [rip + distance]; mov [rsp + 0x40], ebx; test r14, r14; je
         objects_code: (
@@ -121,7 +133,8 @@ pub(super) fn is_renderer(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 
 /// Adds the `renderer` state of the managed Renderer at `object`, whose class is at `class`, or the
 /// `renderer_error` that keeps it unknown. `listed` is the native component that led to the object,
-/// if one did. Bounds or a skin that are not certain are an error of their own beside the state.
+/// if one did. Bounds, a skin or an `update_when_offscreen` that are not certain are each an error of
+/// their own beside the state.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -145,12 +158,21 @@ pub(super) fn add_state(
         Err(error) => out["renderer_bounds_error"] = error,
     }
     match find_base(root, class, "SkinnedMeshRenderer", "renderer_skin_class") {
-        Ok(Some(_)) => match skin(root, native, layout) {
-            Ok(skin) => state["skin"] = skin,
-            Err(error) => out["renderer_skin_error"] = error,
-        },
+        Ok(Some(_)) => {
+            match skin(root, native, layout) {
+                Ok(skin) => state["skin"] = skin,
+                Err(error) => out["renderer_skin_error"] = error,
+            }
+            match update_when_offscreen(root, native, layout) {
+                Ok(update) => state["update_when_offscreen"] = json!(update),
+                Err(error) => out["renderer_offscreen_error"] = error,
+            }
+        }
         Ok(None) => {}
-        Err(error) => out["renderer_skin_error"] = error,
+        Err(error) => {
+            out["renderer_skin_error"] = error.clone();
+            out["renderer_offscreen_error"] = error;
+        }
     }
     out["renderer"] = state;
 }
@@ -406,6 +428,31 @@ fn own_transform(root: &dyn MemoryAccess, native: u64) -> Result<(u64, i32), Val
         return Err(active_error(STAGE, transform + 0x20, code, message));
     }
     Ok((place.hierarchy, place.index))
+}
+
+/// Whether the SkinnedMeshRenderer at `native` is updated when offscreen.
+fn update_when_offscreen(
+    root: &dyn MemoryAccess,
+    native: u64,
+    layout: &Layout,
+) -> Result<bool, Value> {
+    const LAYOUT: &str = "renderer_offscreen_layout";
+    const STAGE: &str = "renderer_offscreen";
+    let method = virtual_method(root, native, BECOME_VISIBLE, LAYOUT)?;
+    // cmp byte ptr [rbx + offscreen], 0
+    let [a, b, c, d] = layout.offscreen.to_le_bytes();
+    let compare = [0x80, 0xbb, a, b, c, d, 0];
+    relative(root, method, &BECOME_VISIBLE_CODE, &compare, LAYOUT)?;
+
+    let offset = u64::from(layout.offscreen);
+    let state = unity_bytes(root, native, offset, 1, STAGE)?[0];
+    if state > 1 {
+        let message = "an update when offscreen state is 0 or 1";
+        let mut error = invalid(STAGE, native + offset, message);
+        error["value"] = json!(state);
+        return Err(error);
+    }
+    Ok(state == 1)
 }
 
 /// The root bone and the bones of the SkinnedMeshRenderer at `native`, in their order and with null

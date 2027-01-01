@@ -86,8 +86,9 @@ pub enum MemCmd {
     /// `instance_id_error`, `enabled_error` or `renderer_error` instead. `renderer` also has the
     /// world `bounds` (`center` and `extents`), and for a SkinnedMeshRenderer a `skin` with the
     /// native Transforms `root_bone` and up to 512 `bones` in Unity's order, null where none is set.
-    /// A `renderer_bounds_error`, as while Unity has yet to update them, or `renderer_skin_error`
-    /// leaves the rest of it.
+    /// The latter also has `update_when_offscreen` (Unity's `updateWhenOffscreen`). A
+    /// `renderer_bounds_error`, as while Unity has yet to update them, `renderer_skin_error` or
+    /// `renderer_offscreen_error` leaves the rest of it.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

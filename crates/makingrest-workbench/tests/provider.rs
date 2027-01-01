@@ -3733,11 +3733,12 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 4] = [
+    const STATES: [&str; 5] = [
         "renderer",
         "renderer_error",
         "renderer_bounds_error",
         "renderer_skin_error",
+        "renderer_offscreen_error",
     ];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.renderers();
@@ -3745,7 +3746,13 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
         memory.pointer(memory.managed_of(natives[7]) + 0x10, 0);
         memory.set_bounds(natives[2], [f32::NAN; 6]);
         let bones = [unity_memory::RENDERER_BONES[0], 5];
-        memory.set_bones(natives[4], unity_memory::RENDERER_LAYOUTS[1], 0, &bones);
+        let layout = unity_memory::RENDERER_LAYOUTS[1];
+        memory.set_bones(natives[4], layout, 0, &bones);
+        // Another is skinned too, and its offscreen state is none.
+        let class = memory.word(memory.managed_of(natives[4]));
+        memory.pointer(memory.managed_of(natives[6]), class);
+        memory.skin(natives[6], layout, &[], 0, &[]);
+        memory.put(natives[6] + u64::from(layout.offscreen), &[2]);
         natives
     };
     let (env, mount) = Env::with_unity_scene(|memory| {
@@ -3790,13 +3797,21 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
             assert_eq!(state["enabled"], index & 2 != 0, "{managed}");
             assert_eq!(state["visible"], index & 1 != 0, "{managed}");
             assert_eq!(state.get("bounds").is_some(), index != 2, "{managed}");
-            assert_eq!(state.get("skin").is_some(), index == 0, "{managed}");
+            assert_eq!(state.get("skin").is_some(), index % 6 == 0, "{managed}");
+            let update = match index {
+                0 => json!(false),
+                4 => json!(true),
+                _ => Value::Null,
+            };
+            assert_eq!(state["update_when_offscreen"], update, "{managed}");
             let code =
                 |part: &str| managed[format!("renderer_{part}_error")]["error"]["code"].clone();
             let wanted = (index == 2).then_some("InvalidUnityRenderer");
             assert_eq!(code("bounds"), json!(wanted), "{managed}");
             let wanted = (index == 4).then_some("MissingUnityBone");
             assert_eq!(code("skin"), json!(wanted), "{managed}");
+            let wanted = (index == 6).then_some("InvalidUnityRenderer");
+            assert_eq!(code("offscreen"), json!(wanted), "{managed}");
         }
     }
     std::hint::black_box(&words);

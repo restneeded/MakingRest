@@ -105,12 +105,19 @@ impl Scene {
         ];
         reports.map(|report| {
             assert_eq!(report["renderer"], wanted, "{report}");
-            for (name, here) in [("bounds", part == "bounds"), ("skin", part == "skin")] {
-                let error = report.get(format!("renderer_{name}_error"));
-                assert_eq!(error.is_some(), here, "{report}");
+            let mut found = Value::Null;
+            for (name, key) in [
+                ("bounds", "renderer_bounds_error"),
+                ("skin", "renderer_skin_error"),
+                ("update_when_offscreen", "renderer_offscreen_error"),
+            ] {
+                assert_eq!(report.get(key).is_some(), part == name, "{report}");
+                if part == name {
+                    found = report[key].clone();
+                }
             }
             assert!(report.get("renderer_error").is_none(), "{report}");
-            report[format!("renderer_{part}_error")].clone()
+            found
         })
     }
 
@@ -137,6 +144,7 @@ impl Scene {
             assert!(report["renderer_error"].is_object(), "{report}");
             assert!(report.get("renderer_bounds_error").is_none(), "{report}");
             assert!(report.get("renderer_skin_error").is_none(), "{report}");
+            assert!(report.get("renderer_offscreen_error").is_none(), "{report}");
             report["renderer_error"].clone()
         })
     }
@@ -514,6 +522,81 @@ fn the_slots_of_a_skin_keep_their_order() {
             assert_eq!(skin["bones_truncated"], count > 512, "{count}");
             assert_eq!(skin["root_bone"], of(-2));
         }
+    }
+}
+
+#[test]
+fn only_a_skinned_renderer_says_whether_it_is_updated_when_offscreen() {
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let offset = u64::from(layout.offscreen);
+        for index in version * 4..version * 4 + 4 {
+            let skinned = index % 4 == 0;
+            for value in [0, 1] {
+                let mut scene = Scene::new();
+                let at = scene.natives[index] + offset;
+                // What is next to it is not looked at.
+                scene.memory.put(at - 1, &[0xff, value, 0xff]);
+                let state = scene.state(index);
+                let wanted = skinned.then(|| json!(value == 1));
+                assert_eq!(
+                    state.get("update_when_offscreen"),
+                    wanted.as_ref(),
+                    "{state}"
+                );
+                for report in [scene.component(index, 0..0), scene.managed(index, 0..0)] {
+                    let error = report.get("renderer_offscreen_error");
+                    assert!(error.is_none(), "{report}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_offscreen_state_that_is_not_certain_is_an_error() {
+    const PART: &str = "update_when_offscreen";
+    const STAGE: &str = "renderer_offscreen";
+    const LAYOUT: &str = "renderer_offscreen_layout";
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let index = version * 4;
+        let good = Scene::new();
+        let native = good.natives[index];
+        let at = native + u64::from(layout.offscreen);
+        for value in [2, 0xff] {
+            let mut scene = Scene::new();
+            scene.memory.put(at, &[value]);
+            let wanted = (STAGE, at, "InvalidUnityRenderer");
+            scene.part_fails(index, PART, 0..0, wanted);
+            for error in scene.part_errors(index, PART, 0..0) {
+                assert_eq!(error["value"], value, "{error}");
+            }
+        }
+        good.part_fails(index, PART, at..at + 1, (STAGE, at, "ReadFailed"));
+
+        let slot = good.memory.word(native) + 0xd8;
+        let method = good.memory.word(slot);
+        for hole in [slot, method] {
+            let wanted = (LAYOUT, hole, "ReadFailed");
+            good.part_fails(index, PART, hole..hole + 1, wanted);
+        }
+        // All but the distance of the call, with the offset of the state from 16 on.
+        for byte in (0..10).chain(14..21) {
+            let mut scene = Scene::new();
+            scene.memory.put(method + byte, &[0xcc]);
+            let wanted = (LAYOUT, method, "UnsupportedUnityRenderer");
+            scene.part_fails(index, PART, 0..0, wanted);
+        }
+        // The offset of the other version.
+        let mut scene = Scene::new();
+        let other = RENDERER_LAYOUTS[1 - version].offscreen;
+        scene.memory.put(method + 16, &other.to_le_bytes());
+        let wanted = (LAYOUT, method, "UnsupportedUnityRenderer");
+        scene.part_fails(index, PART, 0..0, wanted);
+
+        let mut scene = Scene::new();
+        scene.memory.pointer(slot, 0);
+        let wanted = (LAYOUT, slot, "InvalidUnityRenderer");
+        scene.part_fails(index, PART, 0..0, wanted);
     }
 }
 

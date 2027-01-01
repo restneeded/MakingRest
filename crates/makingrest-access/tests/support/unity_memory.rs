@@ -70,6 +70,8 @@ pub struct RendererLayout {
     /// What the mesh getter reads, and the vector of bones.
     pub mesh: u32,
     pub bones: u64,
+    /// Whether a skinned one is updated when offscreen.
+    pub offscreen: u32,
     /// Where the map of instance IDs is used, and the code around the distance to it.
     pub objects: u64,
     pub objects_code: (&'static [u8], &'static [u8]),
@@ -91,6 +93,7 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         reset_bounds: 0x69,
         mesh: 0x1d8,
         bones: 0x1e8,
+        offscreen: 0x27c,
         objects: 0xf1,
         objects_code: (
             b"\x48\x8b\x2d",
@@ -104,6 +107,7 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         reset_bounds: 0x70,
         mesh: 0x1e8,
         bones: 0x1f8,
+        offscreen: 0x28c,
         objects: 0x2c0,
         objects_code: (b"\x4c\x8b\x35", b"\x89\x5c\x24\x40\x4d\x85\xf6\x74"),
     },
@@ -267,7 +271,7 @@ impl UnityMemory {
     ) -> u64 {
         let native = self.component(object, class, 1);
         // It is larger than another component, and the last byte of its state is not at its end.
-        let large = self.allocate(0x240);
+        let large = self.allocate(0x300);
         for offset in [0x18, 0x20, 0x28] {
             self.pointer(large + offset, self.word(native + offset));
         }
@@ -367,6 +371,17 @@ impl UnityMemory {
         let (before, after) = layout.objects_code;
         self.relative(filter + layout.objects, before, global, after);
 
+        // It calls that of a Renderer and then looks at whether it is updated when offscreen.
+        let become_visible = self.allocate(0x20);
+        self.pointer(table + 0xd8, become_visible);
+        let offset = layout.offscreen.to_le_bytes();
+        self.relative(
+            become_visible,
+            b"\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xe8",
+            getter,
+            &[b"\x80\xbb", &offset[..], b"\x00"].concat(),
+        );
+
         // It is nearly full, so that many of them are not in their first bucket.
         let capacity = (objects.len() + 1).next_power_of_two();
         let buckets = self.allocate(capacity * 0x18);
@@ -415,7 +430,8 @@ impl UnityMemory {
 
     /// Makes what [`Self::scene`] has one GameObject with a Renderer of each pair of flags, in both
     /// layouts. The first of each layout has a skin: one has the class SkinnedMeshRenderer, and the
-    /// other one of the game that inherits from it. The others have a class that does not.
+    /// other one of the game that inherits from it. Only the latter is updated when offscreen. The
+    /// others have a class that is not skinned.
     pub fn renderers(&mut self) -> Vec<u64> {
         let [.., renderer] = self.engine_classes();
         let skinned = self.class("UnityEngine", "SkinnedMeshRenderer", renderer);
@@ -437,6 +453,8 @@ impl UnityMemory {
                 if class != custom {
                     let [a, b, c] = RENDERER_BONES;
                     self.skin(native, layout, &bones, b, &[c, 0, a, c, b]);
+                    let update = u8::from(class == custom_skin);
+                    self.put(native + u64::from(layout.offscreen), &[update]);
                 }
                 natives.push(native);
             }
