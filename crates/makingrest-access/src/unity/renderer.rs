@@ -1,19 +1,20 @@
 //! Whether a native Renderer is enabled and visible, as `Renderer.enabled` and `Renderer.isVisible`
-//! say, its world `Renderer.bounds`, which native Materials its `Renderer.sharedMaterials` are, and
-//! the bones and `updateWhenOffscreen` of a SkinnedMeshRenderer.
+//! say, its world `Renderer.bounds`, which native Materials its `Renderer.sharedMaterials` are, the
+//! bones and `updateWhenOffscreen` of a SkinnedMeshRenderer, and which native Mesh is the
+//! `sharedMesh` of that or of the MeshFilter beside a MeshRenderer.
 //!
 //! Neither follows from the state of its GameObject, and a Renderer is no Behaviour. Where it keeps
 //! the two depends on the version of Unity. Its own code tells which one that is: the getter of the
 //! enabled state is virtual, and has the offset of that state in its one instruction. The bounds, the
-//! materials and the bones also need globals of UnityPlayer.dll. Those are found through other
+//! materials, the bones and the mesh also need globals of UnityPlayer.dll. Those are found through other
 //! virtual methods, whose code has to be exactly that of the same version.
 
 use super::behaviour::find_base;
 use super::managed::cached_pointer_offset;
 use super::{
-    INSTANCE_ID, USER_SPACE, active_error, check_native_transform, component_array, component_at,
-    component_count, hierarchy_place, managed_handle, managed_object, plausible_pointer,
-    staged_error, unity_bytes, unity_floats, unity_pointer,
+    INSTANCE_ID, MAX_COMPONENTS, USER_SPACE, active_error, check_native_transform, component_array,
+    component_at, component_count, hierarchy_place, managed_handle, managed_object,
+    plausible_pointer, staged_error, unity_bytes, unity_floats, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
@@ -68,8 +69,47 @@ const LOOKUP_CODE: (&[u8], &[u8]) = (
 /// `TypeManager::RegisterType` gives it.
 const GET_TYPE: u64 = 0x40;
 const TYPE_ID: u64 = 0x28;
-/// Those of Material and of ProceduralMaterial, the one native class that inherits from it.
-const MATERIAL_TYPES: [u32; 2] = [21, 185];
+/// What an object that Unity has for an instance ID has to be, and how the errors call it.
+struct Kind {
+    name: &'static str,
+    class: &'static str,
+    /// The persistent type IDs of the native class and of those that inherit from it.
+    types: &'static [u32],
+    stage: &'static str,
+    type_stage: &'static str,
+    missing: &'static str,
+    mismatch: &'static str,
+}
+
+/// A Material, or the ProceduralMaterial that inherits from it.
+const MATERIAL: Kind = Kind {
+    name: "material",
+    class: "Material",
+    types: &[21, 185],
+    stage: "renderer_material",
+    type_stage: "renderer_material_type",
+    missing: "MissingUnityMaterial",
+    mismatch: "UnityMaterialMismatch",
+};
+/// A Mesh, which no native class inherits from.
+const MESH: Kind = Kind {
+    name: "mesh",
+    class: "Mesh",
+    types: &[43],
+    stage: "renderer_mesh",
+    type_stage: "renderer_mesh_type",
+    missing: "MissingUnityMesh",
+    mismatch: "UnityMeshMismatch",
+};
+/// The persistent type ID of MeshFilter, which no native class inherits from.
+const MESH_FILTER: u32 = 33;
+/// Where a MeshFilter has the instance ID of its mesh, as `MeshFilter_Get_Custom_PropSharedMesh`
+/// reads it. `MeshFilter.mesh` starts with the same one, but can make a copy of that Mesh.
+const FILTER_MESH: u64 = 0x28;
+/// How `MeshFilter::AssignMeshToRenderer` starts, and where it copies that instance ID to the
+/// MeshRenderer: cmp qword ptr [rcx + 0x20], 0; mov r9, rcx; je
+const ASSIGN_CODE: [u8; 10] = [0x48, 0x83, 0x79, 0x20, 0, 0x4c, 0x8b, 0xc9, 0x74, 0x5d];
+const ASSIGN_COPY: u64 = 0x4c;
 /// The most materials that are reported.
 const MAX_MATERIALS: usize = 256;
 
@@ -77,7 +117,8 @@ const MAX_MATERIALS: usize = 256;
 /// `HandleOldSkinnedFilter`, which uses the global `Object::ms_IDToPointer`.
 const AWAKE: u64 = 0x10;
 const AWAKE_CALL: u64 = 0xf;
-/// Where it has `GetRayTracingMesh`, whose code only a SkinnedMeshRenderer has with this offset.
+/// Where it has `GetRayTracingMesh`, whose code only a SkinnedMeshRenderer has with the offset
+/// `Layout::mesh`, and only a MeshRenderer with `Layout::filtered_mesh`.
 const GET_MESH: u64 = 0x130;
 /// Where it has `SkinnedMeshRenderer::RendererBecameVisible`, and how that starts up to the distance
 /// of its call: push rbx; sub rsp, 0x20; mov rbx, rcx; call. It then compares what
@@ -114,8 +155,17 @@ struct Layout {
     /// What `GetTransform` adds to the Renderer for its call, which is no more than part of its code
     /// here.
     transform: u32,
-    /// What `GetRayTracingMesh` of a SkinnedMeshRenderer reads.
+    /// What `GetRayTracingMesh` of a SkinnedMeshRenderer reads: the Mesh that `UpdateCachedMesh`
+    /// found for the instance ID (i32) 8 bytes before it, which is what
+    /// `SkinnedMeshRenderer_Get_Custom_PropSharedMesh` reads.
     mesh: u32,
+    /// What that of a MeshRenderer reads, and where that has the instance ID of the same Mesh.
+    filtered_mesh: u32,
+    filtered_mesh_id: u32,
+    /// How `MeshFilter::AwakeFromLoad` starts, and where it ends with a jump to
+    /// `AssignMeshToRenderer` and the code of that up to the distance.
+    filter_awake: &'static [u8],
+    filter_assign: (u64, &'static [u8]),
     /// The vector of bones, as `SkinnedMeshRenderer_Get_Custom_PropBones` reads it.
     bones: u64,
     /// Whether it is updated when offscreen (u8), from the one instruction of
@@ -138,6 +188,11 @@ const LAYOUTS: [Layout; 2] = [
         materials: 0x138,
         transform: 0x178,
         mesh: 0x1d8,
+        filtered_mesh: 0x1b0,
+        filtered_mesh_id: 0x210,
+        filter_awake: &[],
+        // jmp distance
+        filter_assign: (0, &[0xe9]),
         bones: 0x1e8,
         offscreen: 0x27c,
         objects: 0xf1,
@@ -159,6 +214,18 @@ const LAYOUTS: [Layout; 2] = [
         materials: 0x140,
         transform: 0x188,
         mesh: 0x1e8,
+        filtered_mesh: 0x1c0,
+        filtered_mesh_id: 0x220,
+        // push rdi; sub rsp, 0x20; shr edx, 3; mov rdi, rcx; test dl, 1; je to the code below
+        filter_awake: &[
+            0x40, 0x57, 0x48, 0x83, 0xec, 0x20, 0xc1, 0xea, 3, 0x48, 0x8b, 0xf9, 0xf6, 0xc2, 1,
+            0x74, 0x51,
+        ],
+        // mov rcx, rdi; add rsp, 0x20; pop rdi; jmp distance
+        filter_assign: (
+            0x62,
+            &[0x48, 0x8b, 0xcf, 0x48, 0x83, 0xc4, 0x20, 0x5f, 0xe9],
+        ),
         bones: 0x1f8,
         offscreen: 0x28c,
         objects: 0x2c0,
@@ -177,8 +244,8 @@ pub(super) fn is_renderer(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 
 /// Adds the `renderer` state of the managed Renderer at `object`, whose class is at `class`, or the
 /// `renderer_error` that keeps it unknown. `listed` is the native component that led to the object,
-/// if one did. Bounds, materials, a skin or an `update_when_offscreen` that are not certain are each
-/// an error of their own beside the state.
+/// if one did. Bounds, materials, a skin, an `update_when_offscreen` or a mesh that are not certain
+/// are each an error of their own beside the state.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -207,6 +274,11 @@ pub(super) fn add_state(
             state["materials_truncated"] = json!(truncated);
         }
         Err(error) => out["renderer_materials_error"] = error,
+    }
+    match mesh(root, native, class, layout) {
+        Ok(Some(mesh)) => state["mesh"] = mesh,
+        Ok(None) => {}
+        Err(error) => out["renderer_mesh_error"] = error,
     }
     match find_base(root, class, "SkinnedMeshRenderer", "renderer_skin_class") {
         Ok(Some(_)) => {
@@ -520,82 +592,278 @@ fn materials(
     let wanted = distinct(&ids);
     let mut found = HashMap::new();
     if !wanted.is_empty() {
-        let set_bounds = virtual_method(root, native, SET_BOUNDS, LAYOUT)?;
-        let (before, after) = SET_BOUNDS_CODE;
-        let transform = relative(root, set_bounds, before, after, LAYOUT)?;
-        // add rcx, transform; call distance; mov rcx, [rip + ...]
-        let call = [
-            &[0x48, 0x81, 0xc1][..],
-            &layout.transform.to_le_bytes(),
-            &[0xe8],
-        ]
-        .concat();
-        let code = transform + TRANSFORM_CALL;
-        let lookup = relative(root, code, &call, &[0x48, 0x8b, 0x0d], LAYOUT)?;
-        let (before, after) = LOOKUP_CODE;
-        let objects = relative(root, lookup + LOOKUP, before, after, LAYOUT)?;
-        let map = global(root, objects, LAYOUT)?;
+        let map = object_map(root, native, layout, LAYOUT)?;
         let ids = wanted.iter().map(|(_, id)| *id);
         found = find_objects(root, map, ids, "renderer_materials_objects")?;
     }
     // The virtual tables that are known to be those of a Material.
     let mut tables = HashSet::new();
     for (slot, id) in wanted {
-        check_material(root, id, found.get(&id).copied(), &mut tables).map_err(|mut error| {
-            error["instance_id"] = json!(id);
+        let object = found.get(&id).copied();
+        check_object(root, id, object, &MATERIAL, &mut tables).map_err(|mut error| {
             error["material"] = json!(slot);
             error
         })?;
     }
-    let materials = ids.iter().map(|id| {
-        found
-            .get(id)
-            .map(|native| json!({"address": format!("0x{native:x}"), "instance_id": id}))
-    });
+    let materials = ids
+        .iter()
+        .map(|id| found.get(id).map(|native| identity(*native, *id)));
     Ok((json!(materials.collect::<Vec<_>>()), truncated))
 }
 
-/// Fails unless the object that Unity has for an instance ID is a Material that has it.
-fn check_material(
+/// How a native object that is known by its instance ID is reported.
+fn identity(native: u64, id: i32) -> Value {
+    json!({"address": format!("0x{native:x}"), "instance_id": id})
+}
+
+/// Unity's map of its objects by their instance IDs, which the code of any Renderer leads to.
+fn object_map(
+    root: &dyn MemoryAccess,
+    native: u64,
+    layout: &Layout,
+    stage: &'static str,
+) -> Result<u64, Value> {
+    let set_bounds = virtual_method(root, native, SET_BOUNDS, stage)?;
+    let (before, after) = SET_BOUNDS_CODE;
+    let transform = relative(root, set_bounds, before, after, stage)?;
+    // add rcx, transform; call distance; mov rcx, [rip + ...]
+    let call = [
+        &[0x48, 0x81, 0xc1][..],
+        &layout.transform.to_le_bytes(),
+        &[0xe8],
+    ]
+    .concat();
+    let code = transform + TRANSFORM_CALL;
+    let lookup = relative(root, code, &call, &[0x48, 0x8b, 0x0d], stage)?;
+    let (before, after) = LOOKUP_CODE;
+    let objects = relative(root, lookup + LOOKUP, before, after, stage)?;
+    global(root, objects, stage)
+}
+
+/// Returns the object that Unity has for an instance ID if it has that ID itself and is of this
+/// kind. `tables` are the virtual tables that are known to be those of one.
+fn check_object(
     root: &dyn MemoryAccess,
     id: i32,
     native: Option<u64>,
+    kind: &Kind,
     tables: &mut HashSet<u64>,
-) -> Result<(), Value> {
-    const STAGE: &str = "renderer_material";
-    const TYPE: &str = "renderer_material_type";
-    let failed = |address, code, message: &str| active_error(STAGE, address, code, message.into());
+) -> Result<u64, Value> {
+    let name = kind.name;
+    let failed = |address, code, message: String| {
+        let mut error = active_error(kind.stage, address, code, message);
+        error["instance_id"] = json!(id);
+        error
+    };
+    let with_id = |mut error: Value| {
+        error["instance_id"] = json!(id);
+        error
+    };
     let Some(native) = native else {
         // Unity would look for it in its files, which also finds nothing for a destroyed one.
-        let message = "the material is destroyed or not loaded";
-        return Err(failed(0, "MissingUnityMaterial", message));
+        let message = format!("the {name} is destroyed or not loaded");
+        return Err(failed(0, kind.missing, message));
     };
     if !plausible_pointer(native) {
-        let message = "the material is not at an aligned user-space address";
-        return Err(invalid(STAGE, native, message));
+        let message = format!("the {name} is not at an aligned user-space address");
+        return Err(with_id(invalid(kind.stage, native, &message)));
     }
-    let own = unity_bytes(root, native, INSTANCE_ID, 4, STAGE)?;
+    let own = unity_bytes(root, native, INSTANCE_ID, 4, kind.stage).map_err(with_id)?;
     if own != id.to_le_bytes() {
-        let message = "the object has another instance ID than the material";
-        return Err(failed(native, "UnityMaterialMismatch", message));
+        let message = format!("the object has another instance ID than the {name}");
+        return Err(failed(native, kind.mismatch, message));
     }
-    let table = unity_pointer(root, native, 0, TYPE)?;
+    let table = unity_pointer(root, native, 0, kind.type_stage).map_err(with_id)?;
     if tables.contains(&table) {
-        return Ok(());
+        return Ok(native);
     }
-    let getter = virtual_method(root, native, GET_TYPE, TYPE)?;
-    // lea rax, [rip + distance]; ret
-    let class = relative(root, getter, &[0x48, 0x8d, 0x05], &[0xc3], TYPE)?;
-    let kind = unity_bytes(root, class, TYPE_ID, 4, TYPE)?;
-    let kind = u32::from_le_bytes(kind.try_into().unwrap());
-    if !MATERIAL_TYPES.contains(&kind) {
-        let message = "the object is no Material";
-        let mut error = failed(native, "UnityMaterialMismatch", message);
-        error["type_id"] = json!(kind);
+    let found = type_id(root, native, kind.type_stage).map_err(with_id)?;
+    if !kind.types.contains(&found) {
+        let message = format!("the object is no {}", kind.class);
+        let mut error = failed(native, kind.mismatch, message);
+        error["type_id"] = json!(found);
         return Err(error);
     }
     tables.insert(table);
+    Ok(native)
+}
+
+/// The persistent type ID of the class of a native object.
+fn type_id(root: &dyn MemoryAccess, native: u64, stage: &'static str) -> Result<u32, Value> {
+    let getter = virtual_method(root, native, GET_TYPE, stage)?;
+    // lea rax, [rip + distance]; ret
+    let class = relative(root, getter, &[0x48, 0x8d, 0x05], &[0xc3], stage)?;
+    let id = unity_bytes(root, class, TYPE_ID, 4, stage)?;
+    Ok(u32::from_le_bytes(id.try_into().unwrap()))
+}
+
+/// The native Mesh that is the `sharedMesh` of a SkinnedMeshRenderer, or of the MeshFilter of a
+/// MeshRenderer, and null if that is not set. Other Renderers have `None`. Nothing of a Mesh is read
+/// but what tells that it is that one.
+fn mesh(
+    root: &dyn MemoryAccess,
+    native: u64,
+    class: u64,
+    layout: &Layout,
+) -> Result<Option<Value>, Value> {
+    const CLASS: &str = "renderer_mesh_class";
+    const LAYOUT: &str = "renderer_mesh_layout";
+    const STAGE: &str = MESH.stage;
+    let skinned = find_base(root, class, "SkinnedMeshRenderer", CLASS)?.is_some();
+    if !skinned && find_base(root, class, "MeshRenderer", CLASS)?.is_none() {
+        return Ok(None);
+    }
+    let offset = if skinned {
+        layout.mesh
+    } else {
+        layout.filtered_mesh
+    };
+    check_mesh_getter(root, native, offset, LAYOUT)?;
+    let cached_at = u64::from(offset);
+    let cached = unity_pointer(root, native, cached_at, STAGE)?;
+    let id_at = if skinned {
+        native + cached_at - 8
+    } else {
+        match mesh_filter(root, native, layout)? {
+            Some(filter) => filter + FILTER_MESH,
+            None if cached == 0 => return Ok(Some(Value::Null)),
+            None => {
+                // Such as that of a TextMesh, which makes its own.
+                let message = "the MeshRenderer has a mesh that is not that of a MeshFilter";
+                let code = "MissingUnityMeshFilter";
+                return Err(active_error(
+                    STAGE,
+                    native + cached_at,
+                    code,
+                    message.into(),
+                ));
+            }
+        }
+    };
+    let id = unity_bytes(root, id_at, 0, 4, STAGE)?;
+    let id = i32::from_le_bytes(id.try_into().unwrap());
+    let mut found = None;
+    if id != 0 {
+        let map = object_map(root, native, layout, LAYOUT)?;
+        let objects = find_objects(root, map, [id].into_iter(), "renderer_mesh_objects")?;
+        let object = objects.get(&id).copied();
+        found = Some(check_object(root, id, object, &MESH, &mut HashSet::new())?);
+    }
+    // Unity changes the two together. That of a MeshRenderer can come from something else.
+    if skinned && found.unwrap_or(0) != cached {
+        let message = format!("the SkinnedMeshRenderer uses the mesh 0x{cached:x} instead");
+        let mut error = active_error(STAGE, native + cached_at, MESH.mismatch, message);
+        error["instance_id"] = json!(id);
+        return Err(error);
+    }
+    Ok(Some(
+        found.map_or(Value::Null, |native| identity(native, id)),
+    ))
+}
+
+/// Fails unless `GetRayTracingMesh` of the Renderer at `native` reads what is at `offset`.
+fn check_mesh_getter(
+    root: &dyn MemoryAccess,
+    native: u64,
+    offset: u32,
+    stage: &'static str,
+) -> Result<(), Value> {
+    let getter = virtual_method(root, native, GET_MESH, stage)?;
+    let [a, b, c, d] = offset.to_le_bytes();
+    // mov rax, [rcx + offset]; ret
+    if unity_bytes(root, getter, 0, 8, stage)? != [0x48, 0x8b, 0x81, a, b, c, d, 0xc3] {
+        let message = "the native object does not have its mesh as a known version of Unity does";
+        return Err(unsupported(stage, getter, message));
+    }
     Ok(())
+}
+
+/// The native MeshFilter of the GameObject of the MeshRenderer at `native`, if it has one. Both have
+/// to belong to that GameObject, and the code of the MeshFilter has to be that of this version.
+fn mesh_filter(
+    root: &dyn MemoryAccess,
+    native: u64,
+    layout: &Layout,
+) -> Result<Option<u64>, Value> {
+    const STAGE: &str = "renderer_mesh_filter";
+    const LAYOUT: &str = "renderer_mesh_filter_layout";
+    let object = unity_pointer(root, native, 0x20, STAGE)?;
+    if !plausible_pointer(object) {
+        let message = "the GameObject is not at an aligned user-space address";
+        return Err(invalid(STAGE, native + 0x20, message));
+    }
+    let count = component_count(root, object)?;
+    let array = component_array(root, object)?;
+    if count > MAX_COMPONENTS || !plausible_pointer(array) {
+        let message = "the components of the GameObject are invalid or too many";
+        return Err(invalid(STAGE, object, message));
+    }
+    let components = (0..count)
+        .map(|index| component_at(root, array, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !components.contains(&native) {
+        let message = "the GameObject does not have the Renderer";
+        return Err(invalid(STAGE, object, message));
+    }
+    // Unity keeps the Transform first.
+    for component in components.into_iter().skip(1) {
+        if component == native {
+            continue;
+        }
+        if !plausible_pointer(component) {
+            let message = "a component is not at an aligned user-space address";
+            return Err(invalid(STAGE, component, message));
+        }
+        if type_id(root, component, "renderer_mesh_filter_type")? != MESH_FILTER {
+            continue;
+        }
+        let owner = unity_pointer(root, component, 0x20, STAGE)?;
+        if owner != object {
+            let message = format!("the MeshFilter belongs to the GameObject 0x{owner:x}");
+            let code = "UnityMeshFilterMismatch";
+            return Err(active_error(STAGE, component + 0x20, code, message));
+        }
+        check_mesh_filter(root, component, layout, LAYOUT)?;
+        return Ok(Some(component));
+    }
+    Ok(None)
+}
+
+/// Fails unless the code of the MeshFilter at `filter` has the instance ID of its mesh at
+/// `FILTER_MESH`. The getter of that is not virtual, but `AwakeFromLoad` copies the same one.
+fn check_mesh_filter(
+    root: &dyn MemoryAccess,
+    filter: u64,
+    layout: &Layout,
+    stage: &'static str,
+) -> Result<(), Value> {
+    let check = |address, code: &[u8]| {
+        if unity_bytes(root, address, 0, code.len(), stage)? == code {
+            return Ok(());
+        }
+        let message = "the code of the MeshFilter is not that of the same version of Unity";
+        Err(unsupported(stage, address, message))
+    };
+    let awake = virtual_method(root, filter, AWAKE, stage)?;
+    if !layout.filter_awake.is_empty() {
+        check(awake, layout.filter_awake)?;
+    }
+    let (at, before) = layout.filter_assign;
+    let assign = relative(root, awake + at, before, &[], stage)?;
+    check(assign, &ASSIGN_CODE)?;
+    // mov eax, [rcx + id]; cmp eax, [r9 + 0x28]; je; mov eax, [r9 + 0x28]; mov [rcx + id], eax; jmp
+    let own = FILTER_MESH as u8;
+    let id = layout.filtered_mesh_id.to_le_bytes();
+    let copy = [
+        &[0x8b, 0x81][..],
+        &id,
+        &[0x41, 0x3b, 0x41, own, 0x74, 0x0f, 0x41, 0x8b, 0x41, own],
+        &[0x89, 0x81],
+        &id,
+        &[0xe9],
+    ]
+    .concat();
+    check(assign + ASSIGN_COPY, &copy)
 }
 
 /// The first `most` instance IDs of the `core::vector` at `address`, which starts with `fields`, and
@@ -661,13 +929,7 @@ fn update_when_offscreen(
 fn skin(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value, Value> {
     const LAYOUT: &str = "renderer_skin_layout";
     const STAGE: &str = "renderer_skin_bones";
-    let getter = virtual_method(root, native, GET_MESH, LAYOUT)?;
-    let [a, b, c, d] = layout.mesh.to_le_bytes();
-    // mov rax, [rcx + mesh]; ret
-    if unity_bytes(root, getter, 0, 8, LAYOUT)? != [0x48, 0x8b, 0x81, a, b, c, d, 0xc3] {
-        let message = "the native object is no SkinnedMeshRenderer of a known version of Unity";
-        return Err(unsupported(LAYOUT, getter, message));
-    }
+    check_mesh_getter(root, native, layout.mesh, LAYOUT)?;
 
     let fields = unity_bytes(root, native, layout.bones, ROOT_BONE + 4, STAGE)?;
     let (bones, truncated) = instance_ids(root, native + layout.bones, &fields, MAX_BONES, STAGE)?;

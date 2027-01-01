@@ -73,6 +73,12 @@ pub struct RendererLayout {
     /// What the mesh getter reads, and the vector of bones.
     pub mesh: u32,
     pub bones: u64,
+    /// What that of a MeshRenderer reads, and where a MeshFilter copies the instance ID to.
+    pub filtered_mesh: u32,
+    pub filtered_mesh_id: u32,
+    /// The code of `AwakeFromLoad` of a MeshFilter, and where it has the jump that ends it.
+    pub filter_awake: &'static [u8],
+    pub filter_assign: (u64, &'static [u8]),
     /// Whether a skinned one is updated when offscreen.
     pub offscreen: u32,
     /// Where the map of instance IDs is used, and the code around the distance to it.
@@ -103,6 +109,10 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         transform: 0x178,
         mesh: 0x1d8,
         bones: 0x1e8,
+        filtered_mesh: 0x1b0,
+        filtered_mesh_id: 0x210,
+        filter_awake: b"",
+        filter_assign: (0, b"\xe9"),
         offscreen: 0x27c,
         objects: 0xf1,
         objects_code: (
@@ -119,6 +129,10 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         transform: 0x188,
         mesh: 0x1e8,
         bones: 0x1f8,
+        filtered_mesh: 0x1c0,
+        filtered_mesh_id: 0x220,
+        filter_awake: b"\x40\x57\x48\x83\xec\x20\xc1\xea\x03\x48\x8b\xf9\xf6\xc2\x01\x74\x51",
+        filter_assign: (0x62, b"\x48\x8b\xcf\x48\x83\xc4\x20\x5f\xe9"),
         offscreen: 0x28c,
         objects: 0x2c0,
         objects_code: (b"\x4c\x8b\x35", b"\x89\x5c\x24\x40\x4d\x85\xf6\x74"),
@@ -292,6 +306,7 @@ impl UnityMemory {
         let getter = self.allocate(0x10);
         self.pointer(large, table);
         self.pointer(table + 0xc8, getter);
+        self.native_type(table, 23);
         self.put(getter, &[0x0f, 0xb6, 0x81]);
         self.put(getter + 3, &layout.enabled.to_le_bytes());
         self.put(getter + 7, &[0xc3]);
@@ -327,18 +342,81 @@ impl UnityMemory {
 
     /// Native Materials with these instance IDs, which have one virtual table.
     pub fn native_materials(&mut self, ids: &[i32]) -> Vec<(i32, u64)> {
-        let (table, getter) = (self.allocate(0x80), self.allocate(0x10));
-        let class = self.allocate(0x50);
-        self.put(class + 0x28, &21u32.to_le_bytes());
-        self.pointer(table + 0x40, getter);
-        self.relative(getter, b"\x48\x8d\x05", class, b"\xc3");
-        let material = |id: &i32| {
+        self.native_objects(21, ids)
+    }
+
+    /// Native objects of this persistent type with these instance IDs, which have one virtual table.
+    pub fn native_objects(&mut self, kind: u32, ids: &[i32]) -> Vec<(i32, u64)> {
+        let table = self.allocate(0x80);
+        self.native_type(table, kind);
+        let object = |id: &i32| {
             let native = self.allocate(0x40);
             self.pointer(native, table);
             self.put(native + 8, &id.to_le_bytes());
             (*id, native)
         };
-        ids.iter().map(material).collect()
+        ids.iter().map(object).collect()
+    }
+
+    /// Gives a virtual table the getter of this persistent type. Returns the address of the type.
+    pub fn native_type(&mut self, table: u64, kind: u32) -> u64 {
+        let (getter, class) = (self.allocate(0x10), self.allocate(0x50));
+        self.put(class + 0x28, &kind.to_le_bytes());
+        self.pointer(table + 0x40, getter);
+        self.relative(getter, b"\x48\x8d\x05", class, b"\xc3");
+        class
+    }
+
+    /// The instance ID of the mesh of a SkinnedMeshRenderer, and the Mesh that it uses.
+    pub fn set_mesh(&mut self, native: u64, layout: RendererLayout, id: i32, mesh: u64) {
+        let at = native + u64::from(layout.mesh);
+        self.put(at - 8, &id.to_le_bytes());
+        self.pointer(at, mesh);
+    }
+
+    /// Makes one of [`Self::renderers`] that has no skin a MeshRenderer, and adds a MeshFilter with
+    /// this instance ID of its mesh as the last component of its GameObject. Returns that.
+    pub fn mesh_filter(&mut self, native: u64, layout: RendererLayout, id: i32) -> u64 {
+        let object = self.word(native + 0x20);
+        let managed = self.managed_of(native);
+        let renderer = self.word(self.word(managed) + 0x58);
+        let class = self.class("UnityEngine", "MeshRenderer", renderer);
+        self.pointer(managed, class);
+        let getter = self.allocate(0x10);
+        self.pointer(self.word(native) + 0x130, getter);
+        let offset = layout.filtered_mesh.to_le_bytes();
+        self.put(getter, &[b"\x48\x8b\x81", &offset[..], b"\xc3"].concat());
+
+        let component = self.word(renderer + 0x58);
+        let class = self.class("UnityEngine", "MeshFilter", component);
+        let filter = self.component(object, class, 0);
+        self.pointer(filter + 0x28, u64::from(id as u32));
+        let table = self.allocate(0x80);
+        self.pointer(filter, table);
+        self.native_type(table, 33);
+        let (awake, assign) = (self.allocate(0x80), self.allocate(0x80));
+        self.pointer(table + 0x10, awake);
+        self.put(awake, layout.filter_awake);
+        let (at, before) = layout.filter_assign;
+        self.relative(awake + at, before, assign, b"");
+        self.put(assign, b"\x48\x83\x79\x20\x00\x4c\x8b\xc9\x74\x5d");
+        let to = layout.filtered_mesh_id.to_le_bytes();
+        let copy = [
+            b"\x8b\x81",
+            &to[..],
+            b"\x41\x3b\x41\x28\x74\x0f\x41\x8b\x41\x28\x89\x81",
+            &to,
+            b"\xe9",
+        ];
+        self.put(assign + 0x4c, &copy.concat());
+
+        let count = self.word(object + 0x30) as u32;
+        let slot = self.word(object + 0x20) + u64::from(count) * 0x10;
+        self.pointer(slot + 8, filter);
+        self.put(object + 0x30, &(count + 1).to_le_bytes());
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        filter
     }
 
     /// Gives a native Renderer the code that leads to its materials, and these instance IDs of them.
@@ -432,7 +510,7 @@ impl UnityMemory {
     }
 
     /// Makes a native Renderer a SkinnedMeshRenderer with these instance IDs of its root bone and
-    /// its bones. `objects` are those that Unity knows. Returns its map of them.
+    /// its bones, and no mesh. `objects` are those that Unity knows. Returns its map of them.
     pub fn skin(
         &mut self,
         native: u64,
@@ -519,7 +597,8 @@ impl UnityMemory {
         let skinned = self.class("UnityEngine", "SkinnedMeshRenderer", renderer);
         let custom_skin = self.class("Game", "CustomSkin", skinned);
         let custom = self.class("Game", "Custom", renderer);
-        let components = self.allocate(9 * 0x10);
+        // There is room for one more.
+        let components = self.allocate(10 * 0x10);
         let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
         self.transforms(&[(first, ENTRY_OBJECT, -1)]);
         let bones = self.bones(&RENDERER_BONES);

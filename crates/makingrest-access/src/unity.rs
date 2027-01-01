@@ -1705,7 +1705,11 @@ fn inspect_list(
 /// the native Transforms `root_bone` and `bones`, where the order is that of Unity and null is a
 /// bone that is not set. There are at most 512, and `bones_truncated` says whether it has more. If
 /// one of them is not certain, there is a `renderer_skin_error` instead. It also has
-/// `update_when_offscreen`, or a `renderer_offscreen_error`. None of these errors changes the rest.
+/// `update_when_offscreen`, or a `renderer_offscreen_error`. That one and one that is or inherits
+/// from `MeshRenderer` have a `mesh`: the `address` and `instance_id` of the native Mesh that is
+/// Unity's `sharedMesh` of it, or of the MeshFilter of the same GameObject, and null if none is set.
+/// It is a `renderer_mesh_error` if it is not certain, or if a MeshRenderer without a MeshFilter has
+/// a mesh, as that of a TextMesh does. None of these errors changes the rest.
 ///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,

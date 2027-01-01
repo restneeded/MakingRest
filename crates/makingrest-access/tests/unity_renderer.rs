@@ -97,11 +97,26 @@ impl Scene {
     /// without `hole`.
     #[track_caller]
     fn part_errors(&self, index: usize, part: &str, hole: Range<u64>) -> [Value; 2] {
-        let mut wanted = Scene::new().state(index);
+        let reports = self.without(&Scene::new().state(index), index, &[part], hole);
+        reports.map(|mut errors| errors.remove(0))
+    }
+
+    /// The errors of these parts in both reports of one Renderer, which has all else of `good`.
+    #[track_caller]
+    fn without(
+        &self,
+        good: &Value,
+        index: usize,
+        parts: &[&str],
+        hole: Range<u64>,
+    ) -> [Vec<Value>; 2] {
+        let mut wanted = good.clone();
         let fields = wanted.as_object_mut().unwrap();
-        fields.remove(part).unwrap();
-        if part == "materials" {
-            fields.remove("materials_truncated").unwrap();
+        for part in parts {
+            fields.remove(*part).unwrap();
+            if *part == "materials" {
+                fields.remove("materials_truncated").unwrap();
+            }
         }
         let reports = [
             self.component(index, hole.clone()),
@@ -109,16 +124,18 @@ impl Scene {
         ];
         reports.map(|report| {
             assert_eq!(report["renderer"], wanted, "{report}");
-            let mut found = Value::Null;
+            let mut found = Vec::new();
             for (name, key) in [
                 ("bounds", "renderer_bounds_error"),
                 ("materials", "renderer_materials_error"),
                 ("skin", "renderer_skin_error"),
                 ("update_when_offscreen", "renderer_offscreen_error"),
+                ("mesh", "renderer_mesh_error"),
             ] {
-                assert_eq!(report.get(key).is_some(), part == name, "{report}");
-                if part == name {
-                    found = report[key].clone();
+                let missing = parts.contains(&name);
+                assert_eq!(report.get(key).is_some(), missing, "{report}");
+                if missing {
+                    found.push(report[key].clone());
                 }
             }
             assert!(report.get("renderer_error").is_none(), "{report}");
@@ -151,6 +168,7 @@ impl Scene {
             assert!(report.get("renderer_materials_error").is_none(), "{report}");
             assert!(report.get("renderer_skin_error").is_none(), "{report}");
             assert!(report.get("renderer_offscreen_error").is_none(), "{report}");
+            assert!(report.get("renderer_mesh_error").is_none(), "{report}");
             report["renderer_error"].clone()
         })
     }
@@ -946,21 +964,19 @@ fn code_of_another_version_leaves_the_flags() {
         let index = version * 4;
         let good = Scene::new();
         let table = good.memory.word(good.natives[index]);
-        let [reset, mesh, awake] = [0x128, 0x130, 0x10].map(|slot| good.memory.word(table + slot));
+        let [reset, awake] = [0x128, 0x10].map(|slot| good.memory.word(table + slot));
         let reset = reset + layout.reset_bounds;
         for (at, part, stage, address) in [
             (reset, "bounds", "renderer_bounds_layout", reset),
             (reset + 2, "bounds", "renderer_bounds_layout", reset),
             (reset + 16, "bounds", "renderer_bounds_layout", reset),
-            (mesh + 3, "skin", "renderer_skin_layout", mesh),
-            (mesh + 7, "skin", "renderer_skin_layout", mesh),
             (awake + 0xf, "skin", "renderer_skin_layout", awake + 0xf),
         ] {
             let mut scene = Scene::new();
             scene.memory.put(at, &[0xcc]);
             scene.part_fails(index, part, 0..0, (stage, address, CODE));
         }
-        for (slot, part) in [(0x128, "bounds"), (0x130, "skin"), (0x10, "skin")] {
+        for (slot, part) in [(0x128, "bounds"), (0x10, "skin")] {
             let mut scene = Scene::new();
             scene.memory.pointer(table + slot, 0);
             let stage = format!("renderer_{part}_layout");
@@ -978,5 +994,329 @@ fn code_of_another_version_leaves_the_flags() {
             let wanted = ("renderer_skin_layout", code, CODE);
             scene.part_fails(index, "skin", 0..0, wanted);
         }
+    }
+}
+
+/// A Renderer with a mesh of its own, and what leads to that.
+struct Meshed {
+    scene: Scene,
+    index: usize,
+    layout: RendererLayout,
+    native: u64,
+    /// The MeshFilter, if it is not skinned.
+    filter: Option<u64>,
+    /// Where the instance ID of the mesh is.
+    id_at: u64,
+    mesh: u64,
+    map: u64,
+}
+
+const MESH: i32 = -7300;
+
+impl Meshed {
+    /// A SkinnedMeshRenderer and a MeshRenderer in each version.
+    fn each() -> impl Iterator<Item = (usize, bool)> {
+        [(0, true), (1, false), (0, false), (1, true)].into_iter()
+    }
+
+    fn new(version: usize, skinned: bool) -> Self {
+        let mut scene = Scene::new();
+        let layout = RENDERER_LAYOUTS[version];
+        let index = version * 4 + if skinned { 0 } else { 3 };
+        let native = scene.natives[index];
+        let memory = &mut scene.memory;
+        let mut objects = memory.native_materials(&[940, -52]);
+        let mesh = memory.native_objects(43, &[MESH])[0];
+        objects.push(mesh);
+        let map = memory.materials(native, layout, &objects, &RENDERER_MATERIALS);
+        let filter = if skinned {
+            memory.set_mesh(native, layout, MESH, mesh.1);
+            None
+        } else {
+            memory.pointer(native + u64::from(layout.filtered_mesh), mesh.1);
+            Some(memory.mesh_filter(native, layout, MESH))
+        };
+        let id_at = filter.map_or(native + u64::from(layout.mesh) - 8, |filter| filter + 0x28);
+        Self {
+            scene,
+            index,
+            layout,
+            native,
+            filter,
+            id_at,
+            mesh: mesh.1,
+            map,
+        }
+    }
+
+    fn state(&self) -> Value {
+        self.scene.state(self.index)
+    }
+
+    /// Checks the only error of a changed copy of `self`.
+    #[track_caller]
+    fn fails(
+        &self,
+        change: impl FnOnce(&mut UnityMemory),
+        hole: Range<u64>,
+        (stage, address, code): (&str, u64, &str),
+    ) -> Value {
+        let mut other = Self::new(self.index / 4, self.filter.is_none());
+        change(&mut other.scene.memory);
+        let [component, managed] = other
+            .scene
+            .without(&self.state(), self.index, &["mesh"], hole);
+        for error in [&component[0], &managed[0]] {
+            assert_eq!(error["stage"], stage, "{error}");
+            assert_eq!(error["address"], hex(address), "{error}");
+            assert_eq!(error["error"]["code"], code, "{error}");
+        }
+        managed[0].clone()
+    }
+}
+
+#[test]
+fn a_renderer_has_the_mesh_of_its_own_or_of_its_mesh_filter() {
+    for (version, skinned) in Meshed::each() {
+        let mut good = Meshed::new(version, skinned);
+        let wanted = json!({"address": hex(good.mesh), "instance_id": MESH});
+        assert_eq!(good.state()["mesh"], wanted);
+
+        // It is null if none is set.
+        let cached = if skinned {
+            good.layout.mesh
+        } else {
+            good.layout.filtered_mesh
+        };
+        let cached = good.native + u64::from(cached);
+        good.scene.memory.put(good.id_at, &[0; 4]);
+        good.scene.memory.pointer(cached, 0);
+        let state = good.state();
+        assert_eq!(state.get("mesh"), Some(&Value::Null), "{state}");
+
+        let Some(filter) = good.filter else {
+            continue;
+        };
+        // What the MeshRenderer draws, as that of a TextMesh, is not the mesh of the MeshFilter.
+        good.scene.memory.pointer(cached, good.mesh);
+        assert_eq!(good.state().get("mesh"), Some(&Value::Null));
+
+        // There is no MeshFilter.
+        let memory = &mut good.scene.memory;
+        memory.put(ENTRY_OBJECT + 0x30, &9u32.to_le_bytes());
+        memory.pointer(filter + 0x20, 0);
+        let good_state = Meshed::new(version, skinned).state();
+        for errors in good.scene.without(&good_state, good.index, &["mesh"], 0..0) {
+            let error = &errors[0];
+            assert_eq!(error["address"], hex(cached), "{error}");
+            assert_eq!(error["error"]["code"], "MissingUnityMeshFilter", "{error}");
+        }
+        good.scene.memory.pointer(cached, 0);
+        assert_eq!(good.state().get("mesh"), Some(&Value::Null));
+    }
+
+    // Others say nothing of a mesh.
+    let scene = Scene::new();
+    for index in [1, 2, 3, 5, 6, 7] {
+        for report in [scene.component(index, 0..0), scene.managed(index, 0..0)] {
+            assert!(report["renderer"].get("mesh").is_none(), "{report}");
+            assert!(report.get("renderer_mesh_error").is_none(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_that_is_not_certain_is_an_error() {
+    const STAGE: &str = "renderer_mesh";
+    const TYPE: &str = "renderer_mesh_type";
+    const MISMATCH: &str = "UnityMeshMismatch";
+    for (version, skinned) in Meshed::each() {
+        let good = Meshed::new(version, skinned);
+        let memory = &good.scene.memory;
+        let (mesh, id_at) = (good.mesh, good.id_at);
+
+        // Unity does not have it, as when it is destroyed.
+        let wanted = (STAGE, 0, "MissingUnityMesh");
+        let error = good.fails(
+            |memory| memory.put(id_at, &999i32.to_le_bytes()),
+            0..0,
+            wanted,
+        );
+        assert_eq!(error["instance_id"], 999, "{error}");
+
+        // Its memory is that of another object now.
+        let wanted = (STAGE, mesh, MISMATCH);
+        let change = |memory: &mut UnityMemory| memory.put(mesh + 8, &5i32.to_le_bytes());
+        let error = good.fails(change, 0..0, wanted);
+        assert_eq!(error["instance_id"], MESH, "{error}");
+
+        // It has the instance ID, but is a Material, a MeshFilter or nothing.
+        let getter = memory.word(memory.word(mesh) + 0x40);
+        let distance = memory.word(getter + 3) as i32;
+        let class = (getter + 7).wrapping_add_signed(distance.into());
+        for kind in [21u32, 33, u32::MAX] {
+            let change = |memory: &mut UnityMemory| memory.put(class + 0x28, &kind.to_le_bytes());
+            let error = good.fails(change, 0..0, wanted);
+            assert_eq!(error["type_id"], kind, "{error}");
+        }
+        // The ID is that of a real Material.
+        let change = |memory: &mut UnityMemory| memory.put(id_at, &940i32.to_le_bytes());
+        let material = good.state()["materials"][2]["address"].clone();
+        let material = u64::from_str_radix(&material.as_str().unwrap()[2..], 16).unwrap();
+        good.fails(change, 0..0, (STAGE, material, MISMATCH));
+
+        for byte in [0, 1, 2, 7] {
+            let change = |memory: &mut UnityMemory| memory.put(getter + byte, &[0xcc]);
+            good.fails(change, 0..0, (TYPE, getter, "UnsupportedUnityRenderer"));
+        }
+        let change = |memory: &mut UnityMemory| memory.pointer(mesh, 0);
+        good.fails(change, 0..0, (TYPE, mesh, "InvalidUnityRenderer"));
+        for (at, stage) in [
+            (id_at, STAGE),
+            (mesh + 8, STAGE),
+            (mesh, TYPE),
+            (getter, TYPE),
+            (class + 0x28, TYPE),
+        ] {
+            good.fails(|_| {}, at..at + 1, (stage, at, "ReadFailed"));
+        }
+
+        // The materials use the same map.
+        let mut other = Meshed::new(version, skinned);
+        other.scene.memory.pointer(good.map + 8, 9);
+        let parts = ["materials", "mesh"];
+        for errors in other.scene.without(&good.state(), good.index, &parts, 0..0) {
+            assert_eq!(errors[1]["stage"], "renderer_mesh_objects");
+            assert_eq!(errors[1]["address"], hex(good.map));
+        }
+
+        if skinned {
+            // What it uses is not what it is said to have.
+            let at = good.native + u64::from(good.layout.mesh);
+            for value in [0, mesh + 0x10] {
+                let change = |memory: &mut UnityMemory| memory.pointer(at, value);
+                good.fails(change, 0..0, (STAGE, at, MISMATCH));
+            }
+            let change = |memory: &mut UnityMemory| memory.put(id_at, &[0; 4]);
+            good.fails(change, 0..0, (STAGE, at, MISMATCH));
+        }
+    }
+}
+
+#[test]
+fn a_mesh_filter_has_to_be_that_of_the_same_game_object() {
+    const STAGE: &str = "renderer_mesh_filter";
+    for version in [0, 1] {
+        let good = Meshed::new(version, false);
+        let filter = good.filter.unwrap();
+        // It is detached, or belongs to another.
+        for owner in [0, OBJECT] {
+            let change = |memory: &mut UnityMemory| memory.pointer(filter + 0x20, owner);
+            let wanted = (STAGE, filter + 0x20, "UnityMeshFilterMismatch");
+            good.fails(change, 0..0, wanted);
+        }
+        let hole = filter + 0x20..filter + 0x28;
+        good.fails(|_| {}, hole, (STAGE, filter + 0x20, "ReadFailed"));
+
+        // A component whose type is not known could be the MeshFilter.
+        let table = good.scene.memory.word(filter);
+        let change = |memory: &mut UnityMemory| memory.pointer(table + 0x40, 0);
+        let wanted = (
+            "renderer_mesh_filter_type",
+            table + 0x40,
+            "InvalidUnityRenderer",
+        );
+        good.fails(change, 0..0, wanted);
+
+        // The GameObject does not have the MeshRenderer, or has too many components.
+        for count in [2u32, 257] {
+            let mut other = Meshed::new(version, false);
+            let memory = &mut other.scene.memory;
+            memory.put(ENTRY_OBJECT + 0x30, &count.to_le_bytes());
+            let managed = other.scene.managed(other.index, 0..0);
+            let error = &managed["renderer_mesh_error"];
+            assert_eq!(error["stage"], STAGE, "{managed}");
+            assert_eq!(error["address"], hex(ENTRY_OBJECT), "{managed}");
+            assert!(managed["renderer"].get("mesh").is_none(), "{managed}");
+            let materials = &managed["renderer"]["materials"];
+            assert_eq!(*materials, good.state()["materials"], "{managed}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_is_not_guessed_in_another_version_of_unity() {
+    const CODE: &str = "UnsupportedUnityRenderer";
+    for (version, skinned) in Meshed::each() {
+        let good = Meshed::new(version, skinned);
+        let other = RENDERER_LAYOUTS[1 - version];
+        let slot = good.scene.memory.word(good.native) + 0x130;
+        let getter = good.scene.memory.word(slot);
+        // The skin has the same getter.
+        let parts: &[&str] = if skinned {
+            &["mesh", "skin"]
+        } else {
+            &["mesh"]
+        };
+        // The offset of the other version, and that of the other kind of Renderer.
+        let offsets = if skinned {
+            [other.mesh, good.layout.filtered_mesh]
+        } else {
+            [other.filtered_mesh, good.layout.mesh]
+        };
+        let codes = [0u64, 1, 2, 7].map(|byte| (getter + byte, vec![0xcc]));
+        let codes = codes
+            .into_iter()
+            .chain(offsets.map(|offset| (getter + 3, offset.to_le_bytes().to_vec())))
+            .map(|(at, bytes)| (at, bytes, getter, CODE))
+            .chain([(slot, vec![0; 8], slot, "InvalidUnityRenderer")]);
+        for (at, bytes, address, code) in codes {
+            let mut changed = Meshed::new(version, skinned);
+            changed.scene.memory.put(at, &bytes);
+            let errors = changed
+                .scene
+                .without(&good.state(), good.index, parts, 0..0);
+            for error in errors.iter().flatten() {
+                assert_eq!(error["address"], hex(address), "{error}");
+                assert_eq!(error["error"]["code"], code, "{error}");
+            }
+            for errors in &errors {
+                let stages: Vec<_> = errors.iter().map(|error| &error["stage"]).collect();
+                assert!(stages.contains(&&json!("renderer_mesh_layout")));
+            }
+        }
+
+        let Some(filter) = good.filter else {
+            continue;
+        };
+        const LAYOUT: &str = "renderer_mesh_filter_layout";
+        let slot = good.scene.memory.word(filter) + 0x10;
+        let awake = good.scene.memory.word(slot);
+        let (at, before) = good.layout.filter_assign;
+        let jump = awake + at;
+        let distance = jump + before.len() as u64;
+        let by = good.scene.memory.word(distance) as i32;
+        let assign = (distance + 4).wrapping_add_signed(by.into());
+        for (code, len) in [
+            (awake, good.layout.filter_awake.len()),
+            (jump, before.len()),
+            (assign, 10),
+            (assign + 0x4c, 23),
+        ] {
+            for byte in 0..len as u64 {
+                let change = |memory: &mut UnityMemory| memory.put(code + byte, &[0xcc]);
+                good.fails(change, 0..0, (LAYOUT, code, CODE));
+            }
+            if len > 0 {
+                good.fails(|_| {}, code..code + 1, (LAYOUT, code, "ReadFailed"));
+            }
+        }
+        // Where the other version has the instance ID in the MeshRenderer.
+        let change = |memory: &mut UnityMemory| {
+            memory.put(assign + 0x4e, &other.filtered_mesh_id.to_le_bytes());
+        };
+        good.fails(change, 0..0, (LAYOUT, assign + 0x4c, CODE));
+        let change = |memory: &mut UnityMemory| memory.pointer(slot, 0);
+        good.fails(change, 0..0, (LAYOUT, slot, "InvalidUnityRenderer"));
     }
 }

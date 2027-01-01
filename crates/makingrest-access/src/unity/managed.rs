@@ -129,9 +129,10 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// does a class that is not loaded, and changes nothing else.
 ///
 /// An object whose class is or inherits from `UnityEngine.Renderer` has a `renderer` with whether its
-/// native object is `enabled` and `visible`, its `bounds` and shared `materials`, and the `skin` and
-/// `update_when_offscreen` of a SkinnedMeshRenderer, or a `renderer_error`, `renderer_bounds_error`,
-/// `renderer_materials_error`, `renderer_skin_error` or `renderer_offscreen_error`, like a component in the report of
+/// native object is `enabled` and `visible`, its `bounds` and shared `materials`, the `skin` and
+/// `update_when_offscreen` of a SkinnedMeshRenderer, and the shared `mesh` of that or a MeshRenderer,
+/// or a `renderer_error`, `renderer_bounds_error`, `renderer_materials_error`, `renderer_skin_error`,
+/// `renderer_offscreen_error` or `renderer_mesh_error`, like a component in the report of
 /// [`inspect_game_object`](super::inspect_game_object). None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())

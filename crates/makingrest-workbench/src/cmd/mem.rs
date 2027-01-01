@@ -88,9 +88,12 @@ pub enum MemCmd {
     /// `materials` (Unity's `sharedMaterials`) in the order of their slots, null where none is set,
     /// with `materials_truncated` if there are more, and for a SkinnedMeshRenderer a `skin` with the
     /// native Transforms `root_bone` and up to 512 `bones` in Unity's order, null where none is set.
-    /// The latter also has `update_when_offscreen` (Unity's `updateWhenOffscreen`). A
+    /// The latter also has `update_when_offscreen` (Unity's `updateWhenOffscreen`). It and a
+    /// MeshRenderer have the `address` and `instance_id` of their `mesh` (Unity's `sharedMesh`, for
+    /// a MeshRenderer that of the MeshFilter beside it), null where none is set. A
     /// `renderer_bounds_error`, as while Unity has yet to update them, `renderer_materials_error`,
-    /// `renderer_skin_error` or `renderer_offscreen_error` leaves the rest of it.
+    /// `renderer_skin_error`, `renderer_offscreen_error` or `renderer_mesh_error` leaves the rest
+    /// of it.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

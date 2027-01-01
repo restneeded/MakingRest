@@ -3733,13 +3733,14 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 6] = [
+    const STATES: [&str; 7] = [
         "renderer",
         "renderer_error",
         "renderer_bounds_error",
         "renderer_materials_error",
         "renderer_skin_error",
         "renderer_offscreen_error",
+        "renderer_mesh_error",
     ];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.renderers();
@@ -3757,6 +3758,17 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
         // A material of one is not known to Unity either.
         let materials = unity_memory::RENDERER_LAYOUTS[0].materials;
         memory.set_ids(natives[3] + u64::from(materials), &[0, 5]);
+        // One that is skinned and one with a MeshFilter have a mesh, and that of another is missing.
+        let ids = unity_memory::RENDERER_MATERIALS;
+        let mut objects = memory.native_materials(&[ids[0], ids[2]]);
+        objects.extend(memory.native_objects(43, &[-7300]));
+        let mesh = objects[2].1;
+        let first = unity_memory::RENDERER_LAYOUTS[0];
+        memory.materials(natives[0], first, &objects, &ids);
+        memory.set_mesh(natives[0], first, -7300, mesh);
+        memory.materials(natives[5], layout, &objects, &ids);
+        memory.mesh_filter(natives[5], layout, -7300);
+        memory.set_mesh(natives[4], layout, 7, 0);
         natives
     };
     let (env, mount) = Env::with_unity_scene(|memory| {
@@ -3829,6 +3841,13 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
             assert_eq!(code("skin"), json!(wanted), "{managed}");
             let wanted = (index == 6).then_some("InvalidUnityRenderer");
             assert_eq!(code("offscreen"), json!(wanted), "{managed}");
+            let wanted = (index == 4).then_some("MissingUnityMesh");
+            assert_eq!(code("mesh"), json!(wanted), "{managed}");
+            let mesh = state.get("mesh");
+            assert_eq!(mesh.is_some(), [0, 5, 6].contains(&index), "{managed}");
+            let id = mesh.and_then(|mesh| mesh["instance_id"].as_i64());
+            let wanted = [0, 5].contains(&index).then_some(-7300);
+            assert_eq!(id, wanted, "{managed}");
         }
     }
     std::hint::black_box(&words);
