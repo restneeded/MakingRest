@@ -2,6 +2,7 @@
 
 use super::array::read_array;
 use super::inline_struct::Reader;
+use super::list::read_list;
 use super::value_type::{ClassKind, ValueClass, read_value_type};
 use super::{
     FieldInfo, TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, TypeInfo, managed_class,
@@ -60,10 +61,19 @@ pub(super) fn read_field(
     if ty.code() == TYPE_SZARRAY {
         return read_array(reader, address, ty);
     }
-    match Stored::of(reader, ty, field.has_generic_class())? {
-        Ok(stored) => stored.read(reader, address),
-        Err(reason) => Ok(Skipped(reason)),
+    let stored = match Stored::of(reader, ty, field.has_generic_class())? {
+        Ok(stored) => stored,
+        Err(reason) => return Ok(Skipped(reason)),
+    };
+    // Only the list of a field is read. One that is an item is a reference like any other.
+    if matches!(stored, Stored::Reference)
+        && ty.code() == TYPE_GENERIC_INSTANCE
+        && let Some(class) = reader.value_class(ty)?
+        && let Some(list) = read_list(reader, address, &class)?
+    {
+        return Ok(list);
     }
+    stored.read(reader, address)
 }
 
 /// How a field or an array element of some type is stored.

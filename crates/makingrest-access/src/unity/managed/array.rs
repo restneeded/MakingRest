@@ -49,7 +49,7 @@ impl Budget {
 
 /// The type of the elements of an array.
 pub(super) struct Element {
-    ty: TypeInfo,
+    pub(super) ty: TypeInfo,
     report: Value,
 }
 
@@ -86,29 +86,61 @@ pub(super) fn read_array(
     })
 }
 
-fn read_elements(reader: &mut Reader, array: u64, ty: &TypeInfo) -> Result<FieldValue, Value> {
-    const CLASS_STAGE: &str = "managed_array_class";
-    let root = reader.root;
-    // Without this, any object with a zero at the right place would be an empty array.
-    let class = managed_class(root, array)?;
-    let own_type = TypeInfo::read(root, class + BYVAL_ARG as u64, CLASS_STAGE)?;
-    if own_type.code() != TYPE_SZARRAY {
-        let message = "the class of the object is not that of a one-dimensional array";
-        return Err(invalid(CLASS_STAGE, class, CODE, message));
+/// The header of an array, and the type that its class embeds.
+pub(super) struct Array {
+    pub(super) address: u64,
+    class: u64,
+    pub(super) own_type: TypeInfo,
+    pub(super) length: u64,
+}
+
+impl Array {
+    pub(super) fn read(root: &dyn MemoryAccess, address: u64) -> Result<Self, Value> {
+        const CLASS_STAGE: &str = "managed_array_class";
+        // Without this, any object with a zero at the right place would be an empty array.
+        let class = managed_class(root, address)?;
+        let own_type = TypeInfo::read(root, class + BYVAL_ARG as u64, CLASS_STAGE)?;
+        if own_type.code() != TYPE_SZARRAY {
+            let message = "the class of the object is not that of a one-dimensional array";
+            return Err(invalid(CLASS_STAGE, class, CODE, message));
+        }
+        Ok(Self {
+            address,
+            class,
+            own_type,
+            length: read_length(root, address)?,
+        })
     }
-    let length = read_length(root, array)?;
+}
+
+fn read_elements(reader: &mut Reader, array: u64, ty: &TypeInfo) -> Result<FieldValue, Value> {
+    let array = Array::read(reader.root, array)?;
     let mut out = json!({
-        "address": format!("0x{array:x}"),
-        "managed_class": format!("0x{class:x}"),
-        "length": length,
+        "address": format!("0x{:x}", array.address),
+        "managed_class": format!("0x{:x}", array.class),
+        "length": array.length,
     });
-    match reader.identity(class) {
+    match reader.identity(array.class) {
         Ok(identity) => out["managed_type"] = identity,
         Err(error) => out["managed_type_error"] = error,
     }
-    let deferred = |state, out| Ok(FieldValue::Deferred(state, "array", out));
+    read_items(reader, &array, ty.data, array.length, out, "array")
+}
 
-    let element = match reader.element(ty.data) {
+/// Adds the type at `element_type` and the first of `length` elements to `out`, which is what is
+/// known about the collection that has them in `array`. If they cannot be read, the field gets
+/// `out` under `key`.
+pub(super) fn read_items(
+    reader: &mut Reader,
+    array: &Array,
+    element_type: u64,
+    length: u64,
+    mut out: Value,
+    key: &'static str,
+) -> Result<FieldValue, Value> {
+    let deferred = |state, out| Ok(FieldValue::Deferred(state, key, out));
+    let own_type = &array.own_type;
+    let element = match reader.element(element_type) {
         Ok(element) => element,
         Err(error) => {
             out["element_type_error"] = error;
@@ -149,14 +181,17 @@ fn read_elements(reader: &mut Reader, array: u64, ty: &TypeInfo) -> Result<Field
             }
         }
     };
-    let elements = array + ELEMENTS_OFFSET;
-    let end = length
+    let elements = array.address + ELEMENTS_OFFSET;
+    let end = array
+        .length
         .checked_mul(stride as u64)
         .and_then(|size| elements.checked_add(size));
     if end.is_none_or(|end| end > USER_SPACE.end) {
-        let message =
-            format!("{length} elements of {stride} bytes do not end at a user-space address");
-        let at = array + LENGTH_OFFSET;
+        let message = format!(
+            "{} elements of {stride} bytes do not end at a user-space address",
+            array.length
+        );
+        let at = array.address + LENGTH_OFFSET;
         return Err(invalid("managed_array_length", at, CODE, &message));
     }
 

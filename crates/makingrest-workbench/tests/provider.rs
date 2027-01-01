@@ -2651,6 +2651,8 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("names", 0x80, 0x1d << 16, 0),
             ("modes", 0x88, 0x1d << 16, 0),
             ("spots", 0x90, 0x1d << 16, 0),
+            ("list", 0x98, 0x15 << 16, 0),
+            ("bad_list", 0xa0, 0x15 << 16, 0),
         ],
     );
     let value = memory.class("System", "ValueType", 0);
@@ -2712,6 +2714,18 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
         memory.pointer(arrays[1] + 0x20 + index * 8, pointer);
     }
     memory.put(arrays[2] + 0x20, &[1, 0, 2, 0, 3, 0, 4, 0, 0xff, 0xff]);
+    // A list of strings with a bad one, and one whose size is more than its capacity.
+    let system = memory.class("System", "Object", 0);
+    let (list_class, generic) = memory.list_class(system, text);
+    let ty = memory.managed_type(0x15 << 16, generic);
+    let words: Vec<u8> = [string, 0x13, string]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let lists = [(13, 2), (14, 4)].map(|(index, size)| {
+        memory.field_type(class, index, ty);
+        memory.list(list_class, text, size, 3, &words).0
+    });
     // The last name is right at the end of the memory, which is that of a page.
     let array = memory.field_array(class);
     let end = memory.0.len().next_multiple_of(0x1000);
@@ -2734,6 +2748,9 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     memory.pointer(object + 0x78, object);
     for (offset, array) in [0x28, 0x80, 0x88, 0x90].into_iter().zip(arrays) {
         memory.pointer(object + offset, array);
+    }
+    for (offset, list) in [0x98, 0xa0].into_iter().zip(lists) {
+        memory.pointer(object + offset, list);
     }
     object
 }
@@ -2777,7 +2794,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     }
     assert_eq!(dma["ok"], true, "{dma}");
     assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
-    assert_eq!(dma["field_count"], 15, "{dma}");
+    assert_eq!(dma["field_count"], 17, "{dma}");
     assert_eq!(dma["field_errors"], 1, "{dma}");
     let fields = &dma["fields"];
     assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
@@ -2825,9 +2842,20 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(modes[4]["value"]["enum_type"]["name"], "\u{e000}a");
     assert_eq!(fields[14]["value_state"], "struct_array", "{dma}");
     assert_eq!(fields[14]["array"]["length"], 5, "{dma}");
+    let list = &fields[15]["value"];
+    assert_eq!(list["managed_type"]["name"], "List`1", "{dma}");
+    assert_eq!(list["length"], 2, "{dma}");
+    assert_eq!(list["capacity"], 3, "{dma}");
+    assert_eq!(list["returned"], 2, "{dma}");
+    assert_eq!(list["items"][0]["value"]["text"], "H\u{e9}", "{dma}");
+    assert_eq!(list["items"][1]["error"]["stage"], "managed_string");
+    let error = &fields[16]["value_error"];
+    assert_eq!(error["stage"], "managed_list_size", "{dma}");
+    assert_eq!(error["list"]["count"], 4, "{dma}");
+    assert_eq!(error["list"]["capacity"], 3, "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 10, "metadata_only": 4, "errors": 1})
+        json!({"decoded": 11, "metadata_only": 4, "errors": 2})
     );
     env.no_local_provider_was_used();
 }

@@ -81,6 +81,11 @@ impl ValueClass {
         &self.chain[0].1
     }
 
+    /// The class, then its parents.
+    pub(super) fn classes(&self) -> impl Iterator<Item = u64> {
+        self.chain.iter().map(|(class, _)| *class)
+    }
+
     /// The size of an enum, which is that of its integer. `None` for other classes.
     pub(super) fn enum_size(&self) -> Result<Option<usize>, Value> {
         let Some(integer) = &self.integer else {

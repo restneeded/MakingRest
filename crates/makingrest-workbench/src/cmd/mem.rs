@@ -78,8 +78,10 @@ pub enum MemCmd {
     /// identified, not followed. The members of a struct are its `value.fields`, up to 4 structs
     /// deep and 512 per field of the object, with offsets that count a 0x10-byte object header.
     /// A one-dimensional array has its `length` and up to 64 `items`, and all arrays together up to
-    /// 1024 items and 128 KiB. Static fields, multidimensional arrays and arrays of structs are not
-    /// read, nor enums and structs whose class is not found, as `value_state` says.
+    /// 1024 items and 128 KiB. A `List<T>` field is read like an array, with its size as `length`
+    /// and its `capacity`. Static fields, other collections, multidimensional arrays and arrays or
+    /// lists of structs are not read, nor enums and structs whose class is not found, as
+    /// `value_state` says.
     UnityManaged(MemUnityManagedArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),

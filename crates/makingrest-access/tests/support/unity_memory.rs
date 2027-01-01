@@ -173,6 +173,58 @@ impl UnityMemory {
         class
     }
 
+    /// The class of a `List<T>` of the core library, and its generic instance. `object` is the class
+    /// of System.Object, and `element` the address of the type of the elements.
+    pub fn list_class(&mut self, object: u64, element: u64) -> (u64, u64) {
+        const INT: u32 = 0x08 << 16;
+        const ARRAY: u32 = 0x1d << 16;
+        let class = self.class("System.Collections.Generic", "List`1", object);
+        self.image(class, "mscorlib.dll");
+        let generic = self.allocate(0x20);
+        self.pointer(generic + 0x18, class);
+        self.pointer(class + 0x60, generic);
+        self.fields(
+            class,
+            &[
+                ("_defaultCapacity", 0, INT | 0x50, 0),
+                ("_items", 0x10, ARRAY, element),
+                ("_size", 0x18, INT, 0),
+                ("_version", 0x1c, INT, 0),
+                ("_syncRoot", 0x20, 0x1c << 16, 0),
+                ("s_emptyArray", 0, ARRAY | 0x10, element),
+            ],
+        );
+        (class, generic)
+    }
+
+    /// Makes a new image with this name that of a class.
+    pub fn image(&mut self, class: u64, name: &str) {
+        let (image, name) = (self.allocate(0x10), self.text(name));
+        self.pointer(image, name);
+        self.pointer(class, image);
+    }
+
+    /// A list of a class from `list_class`, and its array, which has these bytes for its elements.
+    pub fn list(
+        &mut self,
+        class: u64,
+        element: u64,
+        size: i32,
+        capacity: u64,
+        bytes: &[u8],
+    ) -> (u64, u64) {
+        let array_class = self.class("", "Item[]", 0);
+        self.own_type(array_class, 0x1d << 16, element);
+        let array = self.allocate(0x20 + bytes.len());
+        self.instance_at(array, array_class);
+        self.pointer(array + 0x18, capacity);
+        self.put(array + 0x20, bytes);
+        let list = self.instance(class);
+        self.pointer(list + 0x10, array);
+        self.put(list + 0x18, &size.to_le_bytes());
+        (list, array)
+    }
+
     /// An object of this class.
     pub fn instance(&mut self, class: u64) -> u64 {
         let object = self.allocate(0x80);

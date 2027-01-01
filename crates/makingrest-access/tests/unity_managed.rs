@@ -742,7 +742,7 @@ fn a_generic_instance_is_read_only_if_its_class_is_a_reference_type() {
     let mut memory = UnityMemory::new();
     let root = memory.class("System", "Object", 0);
     let value_type = memory.class("System", "ValueType", root);
-    let list = memory.class("System.Collections.Generic", "List`1", root);
+    let queue = memory.class("System.Collections.Generic", "Queue`1", root);
     let nullable = memory.class("System", "Nullable`1", value_type);
     let interface = memory.class("System.Collections.Generic", "IList`1", 0);
     let mut generic = |class: u64| {
@@ -753,14 +753,14 @@ fn a_generic_instance_is_read_only_if_its_class_is_a_reference_type() {
         }
         generic
     };
-    let [list_of, nullable_of, interface_of, unmade] =
-        [list, nullable, interface, 0].map(&mut generic);
+    let [queue_of, nullable_of, interface_of, unmade] =
+        [queue, nullable, interface, 0].map(&mut generic);
     let class = memory.class("", "Unit", root);
     memory.fields(
         class,
         &[
-            ("list", 0x10, GENERIC, list_of),
-            ("none", 0x18, GENERIC, list_of),
+            ("queue", 0x10, GENERIC, queue_of),
+            ("none", 0x18, GENERIC, queue_of),
             ("old_nullable", 0x20, GENERIC, nullable_of),
             ("new_nullable", 0x20, GENERIC | VALUE_TYPE, nullable_of),
             ("interface", 0x10, GENERIC, interface_of),
@@ -769,12 +769,12 @@ fn a_generic_instance_is_read_only_if_its_class_is_a_reference_type() {
         ],
     );
     let object = memory.instance(class);
-    let target = memory.instance(list);
+    let target = memory.instance(queue);
     memory.pointer(object + 0x10, target);
     let report = inspect_managed_object(&memory, object);
     let fields = report["fields"].as_array().unwrap();
     assert_eq!(fields[0]["value"]["address"], hex(target), "{report}");
-    assert_eq!(fields[0]["value"]["managed_type"]["name"], "List`1");
+    assert_eq!(fields[0]["value"]["managed_type"]["name"], "Queue`1");
     assert_eq!(fields[1].get("value"), Some(&Value::Null));
     for field in &fields[2..4] {
         let identity = &field["type"]["class"];
@@ -2116,5 +2116,546 @@ fn the_class_of_repeated_items_is_read_once() {
     let memory = Counted(inline.memory, class + 0x10, Default::default());
     let report = inspect_managed_object(&memory, inline.object);
     assert_eq!(report["fields"][0]["value"]["returned"], 64, "{report}");
+    assert_eq!(memory.2.get(), 1);
+}
+
+/// An object whose first field is a `List<T>`, and `next` stays.
+struct Listed {
+    inline: Inline,
+    class: u64,
+    generic: u64,
+    element: u64,
+    list: u64,
+    array: u64,
+}
+
+impl Listed {
+    fn new(mut inline: Inline, element: u64, size: i32, capacity: u64, bytes: &[u8]) -> Self {
+        let memory = &mut inline.memory;
+        let (class, generic) = memory.list_class(inline.system[0], element);
+        let (list, array) = memory.list(class, element, size, capacity, bytes);
+        let ty = memory.managed_type(GENERIC, generic);
+        memory.field_type(inline.owner, 0, ty);
+        memory.pointer(inline.object + 0x18, list);
+        Self {
+            inline,
+            class,
+            generic,
+            element,
+            list,
+            array,
+        }
+    }
+
+    /// A list of integers that count from 1, which are in the whole array.
+    fn of_ints(size: i32, capacity: u64) -> Self {
+        let mut inline = Inline::new("Unused", 1);
+        let element = inline.memory.managed_type(INT, 3);
+        let bytes: Vec<u8> = (1..=capacity as i32).flat_map(i32::to_le_bytes).collect();
+        Self::new(inline, element, size, capacity, &bytes)
+    }
+
+    fn of_pointers(mut inline: Inline, bits: u32, data: u64, pointers: &[u64]) -> Self {
+        let element = inline.memory.managed_type(bits, data);
+        let bytes: Vec<u8> = pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let length = pointers.len();
+        Self::new(inline, element, length as i32, length as u64, &bytes)
+    }
+
+    fn memory(&mut self) -> &mut UnityMemory {
+        &mut self.inline.memory
+    }
+
+    fn value(&self) -> Value {
+        let field = self.inline.field();
+        assert!(field.get("value").is_some(), "{field}");
+        field["value"].clone()
+    }
+
+    /// The error of the list, which always has its address.
+    fn error(&self, stage: &str) -> Value {
+        let error = self.inline.assert_error(stage, "InvalidManagedList");
+        assert_eq!(error["list"]["address"], hex(self.list), "{error}");
+        error
+    }
+
+    /// Makes the object one of a class that inherits the list and has these fields.
+    fn inherit(&mut self, fields: &[(&str, i32, u32, u64)]) -> u64 {
+        let parent = self.class;
+        let class = self.memory().class("Game", "\u{e000}\u{200b}l", parent);
+        self.memory().fields(class, fields);
+        let list = self.list;
+        self.memory().instance_at(list, class);
+        class
+    }
+}
+
+#[test]
+fn a_list_has_its_size_as_length_and_nothing_past_it() {
+    let listed = Listed::of_ints(2, 4);
+    assert_eq!(
+        listed.value(),
+        json!({
+            "address": hex(listed.list),
+            "managed_class": hex(listed.class),
+            "managed_type": {"name": "List`1", "namespace": "System.Collections.Generic"},
+            "length": 2,
+            "capacity": 4,
+            "backing_array": hex(listed.array),
+            "returned": 2,
+            "truncated": false,
+            "element_type": {
+                "address": hex(listed.element), "code": "0x8", "kind": "i4", "data": "0x3",
+                "bits": "0x00080000", "byref": false, "value_type": true,
+            },
+            "items": [{"index": 0, "value": 1}, {"index": 1, "value": 2}],
+        })
+    );
+}
+
+#[test]
+fn null_empty_and_full_lists_differ() {
+    for (size, capacity) in [(0, 0), (0, 4), (4, 4)] {
+        let value = Listed::of_ints(size, capacity).value();
+        assert_eq!(value["length"], size);
+        assert_eq!(value["capacity"], capacity);
+        assert_eq!(value["truncated"], false);
+        assert_eq!(item_values(&value).len(), size as usize);
+    }
+    let mut listed = Listed::of_ints(1, 1);
+    let field = listed.inline.object + 0x18;
+    listed.memory().pointer(field, 0);
+    assert_eq!(listed.value(), Value::Null);
+    // Also if the class of the field could not be checked.
+    let class = listed.class;
+    listed.memory().pointer(class, 0);
+    assert_eq!(listed.value(), Value::Null);
+}
+
+#[test]
+fn lists_of_strings_enums_and_references_decode() {
+    let mut inline = Inline::new("Unused", 1);
+    let text = string(&mut inline.memory, 2, &[0x48, 0xe9]);
+    let value = Listed::of_pointers(inline, STRING, 0, &[text, 0]).value();
+    assert_eq!(value["items"][0]["value"]["text"], "H\u{e9}");
+    assert_eq!(value["items"][1].get("value"), Some(&Value::Null));
+
+    let inline = Inline::new("Unused", 1);
+    let object = inline.object;
+    let value = Listed::of_pointers(inline, CLASS, 5, &[object, 0]).value();
+    assert_eq!(value["items"][0]["value"]["managed_type"]["name"], "Unit");
+    assert_eq!(value["items"][1].get("value"), Some(&Value::Null));
+
+    let inline = Inline::of_enum("Mode", 0x06 << 16);
+    let element = inline.class + 0x20;
+    let mut listed = Listed::new(inline, element, 2, 3, &[1, 0, 0xff, 0xff, 9, 0]);
+    // The type in the metadata of the list is not the one that the class of the enum embeds.
+    for copied in [false, true] {
+        if copied {
+            let copy = listed.memory().managed_type(VALUE, HANDLE);
+            let ty = listed.memory().managed_type(SZARRAY, copy);
+            let class = listed.class;
+            listed.memory().field_type(class, 1, ty);
+        }
+        let values = item_values(&listed.value());
+        assert_eq!(values.len(), 2);
+        assert_eq!([&values[0]["value"], &values[1]["value"]], [1, -1]);
+        assert_eq!(values[0]["enum_type"]["name"], "Mode");
+    }
+}
+
+#[test]
+fn a_bad_item_of_a_list_is_an_error_of_that_item() {
+    let mut inline = Inline::new("Unused", 1);
+    let text = string(&mut inline.memory, 1, &[0x61]);
+    let value = Listed::of_pointers(inline, STRING, 0, &[0x13, text, HANDLE]).value();
+    assert_eq!(value["returned"], 3);
+    assert_eq!(value["item_errors"], 2, "{value}");
+    assert_eq!(value["items"][0]["error"]["stage"], "managed_string");
+    assert_eq!(value["items"][1]["value"]["text"], "a");
+    assert_eq!(value["items"][2]["error"]["stage"], "managed_string_length");
+}
+
+#[test]
+fn lists_are_cut_at_64_items_of_their_size() {
+    for (size, capacity) in [(63, 128), (64, 128), (65, 128), (100, 100)] {
+        let value = Listed::of_ints(size, capacity).value();
+        let expected: Vec<_> = (1..=size.min(64)).map(|v| json!(v)).collect();
+        assert_eq!(item_values(&value), expected);
+        assert_eq!(value["length"], size);
+        assert_eq!(value["capacity"], capacity);
+        assert_eq!(value["truncated"], size > 64);
+        assert!(value.get("budget_exhausted").is_none(), "{value}");
+    }
+}
+
+#[test]
+fn lists_and_arrays_share_the_limits_of_the_report() {
+    let report = |bits: u32, fields: usize, strings: bool| {
+        let mut inline = Inline::new("Unused", 1);
+        let long = string(&mut inline.memory, 1024, &[0x61; 1024]);
+        let mut listed = if strings {
+            Listed::of_pointers(inline, bits, 0, &[long; 64])
+        } else {
+            Listed::of_ints(64, 64)
+        };
+        let (list, array) = (listed.list, listed.array);
+        let (generic, element) = (listed.generic, listed.element);
+        let pair = [
+            ("list", 0x10, GENERIC, generic),
+            ("array", 0x18, SZARRAY, element),
+        ];
+        let all: Vec<_> = pair.into_iter().cycle().take(fields).collect();
+        let class = listed.memory().class("", "Many", 0);
+        listed.memory().fields(class, &all);
+        let object = listed.memory().instance(class);
+        listed.memory().pointer(object + 0x10, list);
+        listed.memory().pointer(object + 0x18, array);
+        inspect_managed_object(&listed.inline.memory, object)
+    };
+    let many = report(INT, 18, false);
+    for (index, field) in many["fields"].as_array().unwrap().iter().enumerate() {
+        let value = &field["value"];
+        assert_eq!(
+            value["returned"],
+            if index < 16 { 64 } else { 0 },
+            "{field}"
+        );
+        assert_eq!(value["truncated"], index >= 16);
+        assert_eq!(value.get("budget_exhausted").is_some(), index >= 16);
+        assert_eq!(value["length"], 64);
+    }
+    let large = report(STRING, 3, true);
+    let size: usize = (0..3)
+        .flat_map(|index| large["fields"][index]["value"]["items"].as_array().unwrap())
+        .map(|item| item.to_string().len())
+        .sum();
+    assert!((120 * 1024..=128 * 1024).contains(&size), "{size}");
+    assert_eq!(large["fields"][2]["value"]["budget_exhausted"], true);
+}
+
+#[test]
+fn an_invalid_list_size_keeps_what_is_known() {
+    for size in [-1, i32::MIN, 5, i32::MAX] {
+        let listed = Listed::of_ints(size, 4);
+        let error = listed.error("managed_list_size");
+        assert_eq!(error["address"], hex(listed.list + 0x18));
+        assert_eq!(
+            error["list"],
+            json!({
+                "address": hex(listed.list),
+                "managed_class": hex(listed.class),
+                "managed_type": {"name": "List`1", "namespace": "System.Collections.Generic"},
+                "count": size,
+                "capacity": 4,
+                "backing_array": hex(listed.array),
+            })
+        );
+    }
+    // The array is not valid either.
+    let mut listed = Listed::of_ints(-1, 4);
+    let list = listed.list;
+    listed.memory().pointer(list + 0x10, 0);
+    let error = listed.error("managed_list_size");
+    assert!(error["list"].get("capacity").is_none(), "{error}");
+}
+
+#[test]
+fn a_list_without_a_valid_array_is_never_empty() {
+    for size in [0, 2] {
+        let mut listed = Listed::of_ints(size, 4);
+        let (list, object) = (listed.list, listed.inline.object);
+        for pointer in [0, 8, list + 4] {
+            listed.memory().pointer(list + 0x10, pointer);
+            let error = listed.error("managed_list_items");
+            assert_eq!(error["list"]["count"], size);
+            assert_eq!(error["list"]["backing_array"], hex(pointer));
+        }
+        for (pointer, stage, code) in [
+            (object, "managed_array_class", "InvalidManagedArray"),
+            (HANDLE, "managed_class", "ReadFailed"),
+        ] {
+            listed.memory().pointer(list + 0x10, pointer);
+            let error = listed.inline.assert_error(stage, code);
+            assert_eq!(error["list"]["count"], size);
+            assert!(error["list"].get("capacity").is_none(), "{error}");
+        }
+        // An impossible length of the array.
+        let array = listed.array;
+        listed.memory().pointer(list + 0x10, array);
+        listed.memory().pointer(array + 0x18, 1 << 31);
+        let error = listed
+            .inline
+            .assert_error("managed_array_length", "InvalidManagedArray");
+        assert_eq!(error["list"]["count"], size);
+    }
+    // An array with elements of another type.
+    let mut listed = Listed::of_ints(2, 4);
+    let (class, list) = (listed.class, listed.list);
+    let bytes = listed.memory().managed_type(0x05 << 16, 0);
+    let (_, other) = listed.memory().list(class, bytes, 4, 4, &[1; 4]);
+    listed.memory().pointer(list + 0x10, other);
+    assert_eq!(listed.error("managed_list_items")["list"]["capacity"], 4);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_an_error() {
+    let mut listed = Listed::of_ints(1, 1);
+    let field = listed.inline.object + 0x18;
+    listed.memory().pointer(field, 0x13);
+    let error = listed
+        .inline
+        .assert_error("managed_list", "InvalidManagedList");
+    assert_eq!(error["list"], json!({"address": "0x13"}));
+    listed.memory().pointer(field, HANDLE);
+    let error = listed.inline.assert_error("managed_class", "ReadFailed");
+    assert_eq!(error["list"], json!({"address": hex(HANDLE)}));
+
+    // The size is past the end of the memory, and the array is not.
+    let mut listed = Listed::of_ints(1, 7);
+    let fields = listed.inline.memory.field_array(listed.class);
+    let far = 0x7fff_0000i32.to_le_bytes();
+    listed.memory().put(fields + 2 * 0x28 + 0x18, &far);
+    let error = listed
+        .inline
+        .assert_error("managed_list_size", "ReadFailed");
+    assert!(error["list"].get("count").is_none(), "{error}");
+    assert_eq!(error["list"]["capacity"], 7);
+}
+
+#[test]
+fn the_storage_of_a_list_is_found_by_its_declared_fields() {
+    const ITEMS: (&str, i32, u32) = ("_items", 0x28, SZARRAY);
+    const SIZE: (&str, i32, u32) = ("_size", 0x14, INT);
+    let run = |fields: &[(&str, i32, u32)]| {
+        let mut listed = Listed::of_ints(2, 4);
+        let (class, element) = (listed.class, listed.element);
+        let (list, array) = (listed.list, listed.array);
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|&(name, offset, bits)| (name, offset, bits, element))
+            .collect();
+        listed.memory().fields(class, &fields);
+        // What is at the usual offsets is wrong.
+        listed.memory().pointer(list + 0x10, 0);
+        listed.memory().put(list + 0x14, &3i32.to_le_bytes());
+        listed.memory().put(list + 0x18, &(-1i32).to_le_bytes());
+        listed.memory().pointer(list + 0x28, array);
+        listed
+    };
+    let shared = ("_items", 0, SZARRAY | STATIC);
+    for fields in [&[SIZE, ITEMS][..], &[shared, ITEMS, SIZE]] {
+        assert_eq!(item_values(&run(fields).value()), [1, 2, 3]);
+    }
+    let cases: [&[(&str, i32, u32)]; 12] = [
+        &[],
+        &[ITEMS],
+        &[SIZE],
+        &[("\u{e000}", 0x28, SZARRAY), ("\u{e001}", 0x14, INT)],
+        &[ITEMS, ("size", 0x14, INT)],
+        &[ITEMS, ITEMS, SIZE],
+        &[ITEMS, SIZE, SIZE],
+        &[shared, SIZE],
+        &[("_items", 0x28, CLASS), SIZE],
+        &[ITEMS, ("_size", 0x14, 0x09 << 16)],
+        &[ITEMS, ("_size", 8, INT)],
+        &[ITEMS, ("_size", 0x14, INT | 0x40 << 24)],
+    ];
+    for fields in cases {
+        let listed = run(fields);
+        let error = listed.error("managed_list_fields");
+        assert_eq!(error["list"]["managed_class"], hex(listed.class));
+    }
+    // A field without a name could be the second of one of them.
+    let mut listed = run(&[ITEMS, SIZE, ("lost", 0x30, INT)]);
+    let fields = listed.inline.memory.field_array(listed.class);
+    listed.memory().pointer(fields + 2 * 0x28, 0);
+    listed
+        .inline
+        .assert_error("managed_field_name", "InvalidManagedClass");
+    let class = listed.class;
+    listed.memory().pointer(class + 0x80, 0);
+    let error = listed
+        .inline
+        .assert_error("managed_fields", "InvalidManagedClass");
+    assert_eq!(error["list"]["address"], hex(listed.list));
+}
+
+#[test]
+fn a_class_that_inherits_a_list_needs_its_storage_to_be_the_only_one() {
+    let mut listed = Listed::of_ints(2, 4);
+    let class = listed.inherit(&[("\u{e000}", 0x28, INT, 0), ("_size", 0, INT | STATIC, 0)]);
+    let value = listed.value();
+    assert_eq!(item_values(&value), [1, 2]);
+    assert_eq!(value["managed_class"], hex(class));
+    assert_eq!(value["managed_type"]["name"], "\u{e000}\u{200b}l");
+    // Such a class as the type of the field.
+    let generic = listed.memory().allocate(0x20);
+    listed.memory().pointer(generic + 0x18, class);
+    listed.memory().pointer(class + 0x60, generic);
+    let ty = listed.memory().managed_type(GENERIC, generic);
+    let owner = listed.inline.owner;
+    listed.memory().field_type(owner, 0, ty);
+    assert_eq!(item_values(&listed.value()), [1, 2]);
+
+    for field in [("_size", 0x28, INT, 0), ("_items", 0x28, SZARRAY, 0)] {
+        let mut listed = Listed::of_ints(2, 4);
+        let class = listed.inherit(&[field]);
+        let error = listed.error("managed_list_fields");
+        assert_eq!(error["list"]["managed_class"], hex(class));
+
+        // The one that the list should have itself.
+        let (list, element) = (listed.class, listed.element);
+        let other = if field.0 == "_size" {
+            ("_items", 0x10, SZARRAY, element)
+        } else {
+            ("_size", 0x18, INT, 0)
+        };
+        listed.memory().fields(list, &[other]);
+        listed.error("managed_list_fields");
+    }
+}
+
+#[test]
+fn only_a_list_of_the_core_library_is_read() {
+    // These are certainly something else, so they are references.
+    let mut other_image = Listed::of_ints(2, 4);
+    let class = other_image.class;
+    other_image.memory().image(class, "Assembly-CSharp.dll");
+    let renamed = |offset: u64, name: &[u8]| {
+        let mut listed = Listed::of_ints(2, 4);
+        let text = listed.memory().allocate(0x40);
+        listed.memory().put(text, name);
+        let class = listed.class;
+        listed.memory().pointer(class + offset, text);
+        listed
+    };
+    for listed in [
+        other_image,
+        renamed(0x10, "\u{e000}`1".as_bytes()),
+        renamed(0x10, b"Dictionary`2"),
+        renamed(0x18, b"Game"),
+    ] {
+        let value = listed.value();
+        assert_eq!(value["address"], hex(listed.list));
+        assert_eq!(value["managed_class"], hex(listed.class));
+        assert_eq!(value.as_object().unwrap().len(), 3, "{value}");
+    }
+
+    // Nothing says which library this is from.
+    let mut listed = Listed::of_ints(2, 4);
+    let class = listed.class;
+    listed.memory().pointer(class, 0);
+    listed.error("managed_list_image");
+    listed.memory().pointer(class, HANDLE);
+    let error = listed
+        .inline
+        .assert_error("managed_list_image", "ReadFailed");
+    assert_eq!(error["list"]["managed_class"], hex(class));
+
+    // The object is not the list that the type of the field promises.
+    let mut listed = Listed::of_ints(2, 4);
+    let (list, owner) = (listed.list, listed.inline.owner);
+    listed.memory().instance_at(list, owner);
+    let error = listed.error("managed_list_class");
+    assert_eq!(error["list"]["managed_type"]["name"], "Unit");
+
+    // Nor one of a generic instance, or of the core library.
+    let element = listed.element;
+    let object_class = listed.inline.system[0];
+    let (other, generic) = listed.memory().list_class(object_class, element);
+    listed.memory().instance_at(list, other);
+    assert_eq!(listed.value()["managed_class"], hex(other));
+    for cached in [0, owner] {
+        listed.memory().pointer(generic + 0x18, cached);
+        listed.error("managed_list_class");
+    }
+    listed.memory().pointer(generic + 0x18, other);
+    listed.memory().image(other, "Assembly-CSharp.dll");
+    listed.error("managed_list_class");
+}
+
+#[test]
+fn lists_of_structs_and_of_unknown_types_are_deferred() {
+    let inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    let (class, element) = (inline.class, inline.class + 0x20);
+    let mut listed = Listed::new(inline, element, 2, 4, &[0; 16]);
+    let offset = 0x18i32.to_le_bytes();
+    let fields = listed.inline.memory.field_array(listed.inline.owner);
+    listed.memory().put(fields + 0x18, &offset);
+    let field = listed.inline.field();
+    assert_eq!(field["value_state"], "struct_array", "{field}");
+    let list = &field["list"];
+    assert_eq!(list["address"], hex(listed.list));
+    assert_eq!(list["length"], 2);
+    assert_eq!(list["capacity"], 4);
+    assert_eq!(list["element_type"]["class"]["class"], hex(class));
+    assert!(list.get("items").is_none() && field.get("array").is_none());
+
+    let mut inline = Inline::new("Unused", 1);
+    let element = inline.memory.managed_type(VALUE, 3);
+    let field = Listed::new(inline, element, 1, 1, &[0; 8]).inline.field();
+    assert_eq!(field["value_state"], "element_type_unresolved", "{field}");
+    assert_eq!(field["list"]["length"], 1);
+}
+
+#[test]
+fn a_list_in_a_struct_is_read() {
+    let mut inline = Inline::of_struct(&[("items", 0x10, GENERIC, 0), ("after", 0x18, INT, 0)]);
+    let element = inline.memory.managed_type(INT, 3);
+    let (class, generic) = inline.memory.list_class(inline.system[0], element);
+    let (list, _) = inline
+        .memory
+        .list(class, element, 1, 2, &[5, 0, 0, 0, 6, 0, 0, 0]);
+    let ty = inline.memory.managed_type(GENERIC, generic);
+    inline.memory.field_type(inline.class, 0, ty);
+    inline.memory.pointer(inline.member(0x10), list);
+    inline.memory.put(inline.member(0x18), &[8]);
+    let field = inline.field();
+    let members = &field["value"]["fields"];
+    assert_eq!(item_values(&members[0]["value"]), [5], "{field}");
+    assert_eq!(members[0]["value"]["capacity"], 2);
+    assert_eq!(members[1]["value"], 8);
+}
+
+#[test]
+fn lists_that_are_items_are_references() {
+    let mut inline = Inline::new("Unused", 1);
+    let int = inline.memory.managed_type(INT, 3);
+    let (class, generic) = inline.memory.list_class(inline.system[0], int);
+    let (inner, _) = inline.memory.list(class, int, 1, 1, &[5, 0, 0, 0]);
+    let expected = json!({
+        "address": hex(inner),
+        "managed_class": hex(class),
+        "managed_type": {"name": "List`1", "namespace": "System.Collections.Generic"},
+    });
+    let listed = Listed::of_pointers(inline, GENERIC, generic, &[inner, 0]);
+    assert_eq!(
+        item_values(&listed.value()),
+        [expected.clone(), Value::Null]
+    );
+
+    let mut inline = listed.inline;
+    let element = inline.memory.managed_type(GENERIC, generic);
+    inline.pointers(element, &[inner]);
+    assert_eq!(item_values(&inline.field()["value"]), [expected]);
+}
+
+#[test]
+fn the_fields_of_a_repeated_list_class_are_read_once() {
+    let mut listed = Listed::of_ints(1, 1);
+    let (owner, generic, list) = (listed.inline.owner, listed.generic, listed.list);
+    let object = listed.inline.object;
+    listed.memory().fields(
+        owner,
+        &[("a", 0x18, GENERIC, generic), ("b", 0x20, GENERIC, generic)],
+    );
+    listed.memory().pointer(object + 0x20, list);
+    let fields = listed.inline.memory.field_array(listed.class);
+    let memory = Counted(listed.inline.memory, fields, Default::default());
+    let report = inspect_managed_object(&memory, object);
+    for index in [0, 1] {
+        assert_eq!(item_values(&report["fields"][index]["value"]), [1]);
+    }
     assert_eq!(memory.2.get(), 1);
 }

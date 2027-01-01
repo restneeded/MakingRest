@@ -1,6 +1,7 @@
 //! Reads the members of structs that are inline in a managed object, within fixed limits.
 
 use super::array::{Budget, Element};
+use super::list::ListClass;
 use super::value::FieldValue;
 use super::value_type::{ValueClass, embedding_class};
 use super::{
@@ -33,6 +34,7 @@ pub(super) struct Reader<'a> {
     types: HashMap<u64, Resolved>,
     identities: HashMap<u64, Result<Value, Value>>,
     elements: HashMap<u64, Result<Rc<Element>, Value>>,
+    lists: HashMap<u64, Result<Rc<ListClass>, Value>>,
     /// What is left for the items of all arrays of the object.
     pub(super) budget: Budget,
 }
@@ -48,6 +50,7 @@ impl<'a> Reader<'a> {
             types: HashMap::new(),
             identities: HashMap::new(),
             elements: HashMap::new(),
+            lists: HashMap::new(),
             budget: Budget::default(),
         }
     }
@@ -64,13 +67,35 @@ impl<'a> Reader<'a> {
     }
 
     fn field(&mut self, object: u64, field: &RawField, declaring: &Value) -> Value {
+        self.info(field, declaring).report(self, object)
+    }
+
+    /// The metadata of a field that the class `declaring` declares.
+    pub(super) fn info(&mut self, field: &RawField, declaring: &Value) -> Rc<FieldInfo> {
         let root = self.root;
-        let info = self
-            .infos
+        self.infos
             .entry(field.address)
             .or_insert_with(|| Rc::new(FieldInfo::read(root, field, declaring)))
-            .clone();
-        info.report(self, object)
+            .clone()
+    }
+
+    /// The fields that `class` declares.
+    pub(super) fn class_fields(&mut self, class: u64) -> Rc<ClassFields> {
+        let root = self.root;
+        self.classes
+            .entry(class)
+            .or_insert_with(|| Rc::new(class_fields(root, class, MAX_FIELDS)))
+            .clone()
+    }
+
+    /// Where the objects of `class` have the storage of the `List<T>` that they are.
+    pub(super) fn list_class(&mut self, class: u64) -> Result<Rc<ListClass>, Value> {
+        if let Some(known) = self.lists.get(&class) {
+            return known.clone();
+        }
+        let list = ListClass::read(self, class).map(Rc::new);
+        self.lists.insert(class, list.clone());
+        list
     }
 
     /// The name and namespace of a class.
@@ -136,16 +161,11 @@ impl<'a> Reader<'a> {
             ));
         }
 
-        let root = self.root;
         let mut truncated = false;
         let mut errors = Vec::new();
         let mut members = Vec::new();
         for (class, declaring) in chain.iter().rev() {
-            let found = self
-                .classes
-                .entry(*class)
-                .or_insert_with(|| Rc::new(class_fields(root, *class, MAX_FIELDS)))
-                .clone();
+            let found = self.class_fields(*class);
             if let Some(error) = &found.error {
                 let mut error = error.clone();
                 error["declaring_class"] = declaring.clone();

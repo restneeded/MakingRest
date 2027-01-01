@@ -12,6 +12,7 @@ use value::FieldValue;
 
 mod array;
 mod inline_struct;
+mod list;
 mod value;
 mod value_type;
 
@@ -67,6 +68,14 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// If the elements cannot be read, the field has what is known about the `array` and the state
 /// `struct_array`, `element_type_unknown` (the type could not be read), `element_type_unresolved`
 /// (its class is not known for certain) or `element_type_unsupported`.
+///
+/// A field whose type is a `List<T>` of the core library, or a generic class that inherits one, has
+/// a `value` like that of an array. Its `address` and class are those of the list, its `length` is
+/// the size of the list, and its `capacity` the length of the `backing_array`, whose elements past
+/// the size are not reported. The states of the elements are those of an array, with what is known
+/// under `list`. A list whose class, storage fields, size or array is not valid is a `value_error`,
+/// which has the address, class, `count` and `capacity` under `list` as far as they were read.
+/// Lists that are items are references.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
