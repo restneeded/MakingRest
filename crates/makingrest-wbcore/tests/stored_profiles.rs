@@ -82,6 +82,31 @@ fn stored_profiles_load_as_this_version_resolves_them() {
     }
 }
 
+/// A profile that held every tool of its version is resumed with every tool of this one.
+#[test]
+fn a_whole_profile_gains_the_tools_added_since() {
+    let current = resolve(&ProfileInputs::default());
+    let added = [
+        "re_evidence_query",
+        "re_analysis_schema",
+        "re_analysis_compose",
+    ];
+    // Stored before any of them, with the query only, and with the query and the schema.
+    for had in 0..added.len() {
+        let mut stored = serde_json::to_value(&current).unwrap();
+        stored["re_tools"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|name| !added[had..].iter().any(|added| name == added));
+        assert_eq!(
+            stored["re_tools"].as_array().unwrap().len(),
+            current.re_tools.len() - added.len() + had
+        );
+        let read: ToolProfile = serde_json::from_value(stored).unwrap();
+        assert_eq!(read, current);
+    }
+}
+
 #[test]
 fn a_cut_down_profile_keeps_the_rest_of_its_own_choices() {
     let mut stored: Value = serde_json::from_str::<Vec<Value>>(STORED)

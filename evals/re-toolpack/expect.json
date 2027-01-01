@@ -1,9 +1,9 @@
 {
   "about": "Offline checks of the direct analysis toolpack. No model, no network, and no external agent runtime: the tools are answered by an in-process fake Analysis engine and local files.",
   "schema": {
-    "tools": 9,
-    "native_tool_count": 9,
-    "dotnet_tool_count": 9,
+    "tools": 11,
+    "native_tool_count": 11,
+    "dotnet_tool_count": 11,
     "max_tool_definition_bytes": 14000,
     "forbidden_words": ["REA", "rea-agents", "re_discover_tools", "re_call"]
   },
@@ -13,6 +13,12 @@
     "max_warm_call_ms": 25,
     "max_model_calls_for_a_crash_diagnosis": 2,
     "min_engine_calls_behind_correlation": 3
+  },
+  "compose": {
+    "model_calls_one_by_one": 2,
+    "max_model_calls": 1,
+    "engine_calls": 2,
+    "max_answer_bytes": 4096
   },
   "binary": "bin/game.dll",
   "crashes": [

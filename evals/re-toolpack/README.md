@@ -6,13 +6,15 @@ to run.
 cargo test -p makingrest-re --test re_eval -- --nocapture
 ```
 
-It checks five things against the limits in `expect.json` and prints the numbers:
+It checks six things against the limits in `expect.json` and prints the numbers:
 
-* Schema size: the bytes of the nine tool definitions the model sees, the same
+* Schema size: the bytes of the eleven tool definitions the model sees, the same
   for .NET and native profiles, with no stale vendor wording.
 * Routing: how fast the first and warm tool calls run through an in-process fake
   `Analysis` engine, how many engine calls each model call costs, and how many model
   calls a crash diagnosis takes.
+* Composition: a search and the decompilation of what it found, as two model calls and as
+  one `re_analysis_compose`. Both must give the same result from the same engine calls.
 * Crash extraction: exception, faulting and blamed module, RVA, nearest export, and
   signature from the two dumps in `dumps/`, mapped onto `bin/game.dll`.
 * Stored queries: page bytes and time for a plain, top, distinct, and group query over

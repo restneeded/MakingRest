@@ -43,153 +43,18 @@ impl Tool for ReTool {
         );
         if out.ok {
             ToolResult::ok(out.content)
+        } else if out.is_envelope() {
+            ToolResult::error(out.content)
         } else {
             failure(out.content).into()
         }
     }
 }
 
-/// The toolpack gives its errors as text alone, so what kind each is has to be read from
-/// it. A text none of these know is an `AnalysisFailed`, which is never retryable.
+/// A toolpack error as the envelope every tool answers its errors with.
 fn failure(message: String) -> ToolFailure {
-    let has = |marks: &[&str]| marks.iter().any(|mark| message.contains(mark));
-    // The join and diff errors come first: they quote keys, which may hold any of the other marks.
-    let (code, fix, retryable) = if message.starts_with("join found a duplicate right key") {
-        (
-            "DuplicateKey",
-            "set `many` to true in `join` to get every match, or join on a key that is unique",
-            false,
-        )
-    } else if message.starts_with("join is too large") {
-        (
-            "JoinTooLarge",
-            "filter the left rows with `where`, join a saved, filtered right result, or select fewer fields",
-            false,
-        )
-    } else if message.starts_with("diff found a duplicate ") {
-        (
-            "DuplicateKey",
-            "compare on a key that is unique on both sides, or save a filtered side without the repeats and compare that",
-            false,
-        )
-    } else if message.starts_with("diff is too large") {
-        (
-            "DiffTooLarge",
-            "name fewer fields in `compare` and `select`, or save a filtered query of each side and compare those",
-            false,
-        )
-    } else if has(&["was cancelled"]) {
-        (
-            "Cancelled",
-            "make no more calls; if the run goes on, make this one again",
-            false,
-        )
-    } else if has(&["timed out", "did not finish in"]) {
-        ("Timeout", "try again, or ask for a narrower view", true)
-    } else if has(&["is locked"]) {
-        (
-            "StoreBusy",
-            "another process holds the evidence store; try again in a moment",
-            true,
-        )
-    } else if has(&[
-        "is not available in the payload",
-        "was not found in the payload",
-        "console was not found",
-        "could not start ",
-        "could not run ",
-    ]) {
-        (
-            "AnalyzerUnavailable",
-            "go on with what needs no such program: re_inspect, re_search with kind `strings` or `bytes`, and re_decompile with view `assembly`; reinstalling MakingRest restores it",
-            false,
-        )
-    } else if has(&["no evidence store is configured"]) {
-        (
-            "StoreUnavailable",
-            "write the findings in your report instead",
-            false,
-        )
-    } else if has(&["(os error 2)", "(os error 3)"]) {
-        (
-            "NotFound",
-            "check the path; relative ones start in the working directory",
-            false,
-        )
-    } else if cfg!(windows) && has(&["(os error 32)", "(os error 33)"]) {
-        (
-            "FileBusy",
-            "another program has the file open; try again once it lets go",
-            true,
-        )
-    } else if has(&["(os error 5)", "(os error 13)"]) {
-        (
-            "AccessDenied",
-            "copy the file to a place that can be read, and use the copy",
-            false,
-        )
-    } else if message.starts_with("missing ")
-        || message.starts_with("malformed ")
-        || message.starts_with("unknown view ")
-        || message.starts_with("unknown search kind ")
-        || message.starts_with("unknown trace mode ")
-        || message.starts_with("unknown direction ")
-        || has(&[
-            "needs `",
-            "give dump, or module and rva",
-            "is not a hex address",
-            "is not a hex byte",
-            "empty signature",
-            "matches more than one",
-        ])
-    {
-        (
-            "InvalidArgument",
-            "correct the argument the message names, then call again",
-            false,
-        )
-    } else if message.starts_with("stored result ") {
-        (
-            "UnsupportedSource",
-            "read it by line or with `grep` through re_evidence",
-            false,
-        )
-    } else if has(&[
-        "no MZ header",
-        "no PE signature",
-        "unknown optional header magic",
-        "read past the end",
-        "is not a readable",
-        "is not a .NET assembly",
-        "supports x86/x64 PE files",
-    ]) {
-        (
-            "UnsupportedTarget",
-            "see what the file is with re_probe, then use a view that fits it",
-            false,
-        )
-    } else if has(&[
-        "no function or export named",
-        "no .NET method",
-        "no stored result",
-        "no stored evidence",
-        "is unmapped",
-        "outside the analysed range",
-        "no faulting module",
-    ]) {
-        (
-            "NotFound",
-            "follow what the message says, or look for it with re_search",
-            false,
-        )
-    } else {
-        (
-            "AnalysisFailed",
-            "check with re_probe that this is the right file, or use another view",
-            false,
-        )
-    };
-    ToolFailure::new(code, message, fix).retryable(retryable)
+    let class = classify(&message);
+    ToolFailure::new(class.code, message, class.fix).retryable(class.retryable)
 }
 
 impl Toolbox {
@@ -313,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn every_profile_selects_the_nine_re_tools() {
+    fn every_profile_selects_all_re_tools() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = ReConfig::new(dir.path().join("scratch"));
         cfg.cache_dir = dir.path().join("cache");
@@ -329,7 +194,7 @@ mod tests {
                 .iter()
                 .filter(|n| n.starts_with("re_"))
                 .count(),
-            9
+            TOOL_NAMES.len()
         );
         let dotnet = resolve(&ProfileInputs {
             mode: Mode::External,
@@ -343,7 +208,7 @@ mod tests {
                 .iter()
                 .filter(|n| n.starts_with("re_"))
                 .count(),
-            9
+            TOOL_NAMES.len()
         );
     }
 }

@@ -150,8 +150,12 @@ pub struct ToolProfile {
 const RETIRED_CAPABILITIES: [&str; 2] = ["analysis_call_graph", "memory_ce_bridge"];
 const RETIRED_RE_TOOL: &str = "re_trace";
 const RETIRED_HELPER: &str = "ce";
-/// A tool added since profiles were first stored.
-const ADDED_RE_TOOL: &str = "re_evidence_query";
+/// The tools added since profiles were first stored.
+const ADDED_RE_TOOLS: [&str; 3] = [
+    "re_evidence_query",
+    "re_analysis_schema",
+    "re_analysis_compose",
+];
 
 /// A profile as stored, before retired names are dropped.
 #[derive(Deserialize)]
@@ -202,8 +206,8 @@ impl TryFrom<StoredProfile> for ToolProfile {
         // A profile that held every tool of its time still holds every tool.
         let held_all = ALL_RE_TOOLS
             .iter()
-            .all(|name| *name == ADDED_RE_TOOL || re_tools.iter().any(|held| held == name));
-        if held_all && !re_tools.iter().any(|held| held == ADDED_RE_TOOL) {
+            .all(|name| ADDED_RE_TOOLS.contains(name) || re_tools.iter().any(|held| held == name));
+        if held_all {
             re_tools = current.re_tools.clone();
         }
         let helper_commands = without(
@@ -279,7 +283,7 @@ pub struct ProfileItem {
 }
 
 /// All analysis tools, in display order.
-pub const ALL_RE_TOOLS: [&str; 9] = [
+pub const ALL_RE_TOOLS: [&str; 11] = [
     "re_probe",
     "re_inspect",
     "re_search",
@@ -289,6 +293,8 @@ pub const ALL_RE_TOOLS: [&str; 9] = [
     "re_crash_analyze",
     "re_crash_logs",
     "re_crash_correlate",
+    "re_analysis_schema",
+    "re_analysis_compose",
 ];
 
 /// The mode a game profile suggests when its preferred mode is set.
@@ -1043,7 +1049,13 @@ mod tests {
         ];
         for (engine, native) in cases {
             let p = resolve(&inputs(Mode::External, engine.clone()));
-            assert_eq!(p.re_tools.len(), 9, "engine {:?}: {:?}", engine, p.re_tools);
+            assert_eq!(
+                p.re_tools.len(),
+                11,
+                "engine {:?}: {:?}",
+                engine,
+                p.re_tools
+            );
             assert_eq!(
                 p.capabilities.contains(&Capability::AnalysisNative),
                 native,
@@ -1060,6 +1072,8 @@ mod tests {
                 "re_crash_analyze",
                 "re_crash_logs",
                 "re_crash_correlate",
+                "re_analysis_schema",
+                "re_analysis_compose",
             ] {
                 assert!(p.re_tools.contains(&base.to_string()), "{base}");
             }
@@ -1080,14 +1094,14 @@ mod tests {
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::DotNet);
-        assert_eq!(p.re_tools.len(), 9);
+        assert_eq!(p.re_tools.len(), 11);
 
         // A named engine wins over the target kind.
         let mut i = inputs(Mode::External, Some(EngineFamily::UnityIl2Cpp));
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::UnityIl2Cpp);
-        assert_eq!(p.re_tools.len(), 9);
+        assert_eq!(p.re_tools.len(), 11);
 
         assert_eq!(TargetKindHint::parse("pe"), Some(TargetKindHint::NativePe));
         assert_eq!(
@@ -1128,7 +1142,7 @@ mod tests {
         assert!(ids.contains(&"overlay_menu"));
         assert!(ids.contains(&"desktop_capture"));
         assert!(ids.contains(&"desktop_control"));
-        assert_eq!(v.tool_count, 9);
+        assert_eq!(v.tool_count, 11);
     }
 
     #[test]
@@ -1186,7 +1200,7 @@ mod tests {
         let v = view(&p);
         assert_eq!(v.mode, Mode::Dma);
         assert_eq!(v.engine, EngineFamily::Unreal);
-        assert_eq!(v.tool_count, 9);
+        assert_eq!(v.tool_count, 11);
         let group_ids: Vec<&str> = v.groups.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(group_ids, ["analysis", "memory", "build", "extras"]);
         assert!(v.groups[0].items.iter().any(|i| i.id == "analysis_native"));
@@ -1317,7 +1331,7 @@ mod tests {
     ];
 
     /// The analysis tools every run is offered, whatever is known about its target.
-    const STABLE_RE_TOOLS: [&str; 9] = [
+    const STABLE_RE_TOOLS: [&str; 11] = [
         "re_probe",
         "re_inspect",
         "re_search",
@@ -1327,6 +1341,8 @@ mod tests {
         "re_crash_analyze",
         "re_crash_logs",
         "re_crash_correlate",
+        "re_analysis_schema",
+        "re_analysis_compose",
     ];
 
     fn assert_every_re_tool(p: &ToolProfile) {

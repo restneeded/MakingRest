@@ -1,4 +1,6 @@
-//! The nine model-facing analysis tools and how each is answered by the direct engine.
+//! The model-facing analysis tools and how each is answered by the direct engine.
+
+mod compose;
 
 use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
 use crate::crash::{self, CrashAnalysis, Site};
@@ -18,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Every analysis tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "re_probe",
     "re_inspect",
     "re_search",
@@ -28,6 +30,8 @@ pub const TOOL_NAMES: [&str; 9] = [
     "re_crash_analyze",
     "re_crash_logs",
     "re_crash_correlate",
+    "re_analysis_schema",
+    "re_analysis_compose",
 ];
 
 /// A tool definition, independent of the agent's own tool types.
@@ -58,6 +62,12 @@ impl ReOutput {
             ok: false,
             content: message.into(),
         }
+    }
+
+    /// Whether an error is already in the envelope tools answer with, and not plain text.
+    /// A composition that stopped is, since it also carries what succeeded.
+    pub fn is_envelope(&self) -> bool {
+        !self.ok && self.content.starts_with('{')
     }
 }
 
@@ -109,8 +119,15 @@ const DECOMPILE_DESC_NATIVE: &str = "Read one native PE function: Zword C pseudo
 const DECOMPILE_DESC_DOTNET: &str = "Read one .NET method with dnSpyEx: C# pseudocode, IL assembly, callers, or callees, with the calls it makes and fields it uses. Give function as Type.Method, Namespace.Type::Method, or a type name. callers of Type.field lists its reads and writes.";
 const DECOMPILE_DESC_BOTH: &str = "Read one function by address or name. .NET: dnSpyEx C# and IL. Native: Zword C pseudocode, callers, and callees, and capstone assembly; without Zword, assembly still works and callers/callees use a local scan of direct calls and references.";
 
-/// The full nine-tool specification, independent of a run's profile.
+/// The full specification, independent of a run's profile.
 pub fn specs() -> Vec<ReSpec> {
+    let mut all = operation_specs();
+    all.extend(compose::tool_specs());
+    all
+}
+
+/// The specification of each tool that does one operation.
+fn operation_specs() -> Vec<ReSpec> {
     let path = json!({"type": "string", "description": "File or folder, absolute or relative to the working directory."});
     let limit = json!({"type": "integer", "description": "Max items."});
     let view_all: Vec<&str> = INSPECT_VIEWS_DOTNET.to_vec();
@@ -443,6 +460,24 @@ impl ReToolkit {
         workdir: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> ReOutput {
+        if name == compose::COMPOSE {
+            return self.compose(finder, args, workdir, cancel);
+        }
+        match self.run(finder, name, args, workdir, cancel).0 {
+            Ok(value) => ReOutput::ok(value),
+            Err(message) => ReOutput::err(message),
+        }
+    }
+
+    /// Runs one operation. Also gives the hash of the target it was about.
+    fn run(
+        &self,
+        finder: Option<&str>,
+        name: &str,
+        args: &Value,
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> (Result<Value, String>, Option<String>) {
         let mut inner = self.lock();
         inner.finder = finder.map(str::to_string);
         inner.current = None;
@@ -457,12 +492,10 @@ impl ReToolkit {
             "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
             "re_crash_logs" => self.re_crash_logs(&mut inner, args, workdir),
             "re_crash_correlate" => self.re_crash_correlate(&mut inner, args, workdir, cancel),
+            compose::SCHEMA => compose::schema(args),
             other => Err(format!("unknown reverse engineering tool `{other}`")),
         };
-        match result {
-            Ok(value) => ReOutput::ok(value),
-            Err(message) => ReOutput::err(message),
-        }
+        (result, inner.current.take())
     }
 
     fn probe_target(
@@ -1724,9 +1757,9 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct FakeAnalysis {
+    pub(super) struct FakeAnalysis {
         stats: Mutex<AnalysisCounters>,
-        calls: Mutex<Vec<String>>,
+        pub(super) calls: Mutex<Vec<String>>,
         fail_view: Option<&'static str>,
     }
 
@@ -1845,14 +1878,14 @@ mod tests {
         }
     }
 
-    struct Fixture {
-        dir: tempfile::TempDir,
-        kit: ReToolkit,
+    pub(super) struct Fixture {
+        pub(super) dir: tempfile::TempDir,
+        pub(super) kit: ReToolkit,
         exe: PathBuf,
-        fake: Arc<FakeAnalysis>,
+        pub(super) fake: Arc<FakeAnalysis>,
     }
 
-    fn fixture(cap: usize) -> Fixture {
+    pub(super) fn fixture(cap: usize) -> Fixture {
         fixture_with(cap, Arc::new(FakeAnalysis::new()))
     }
 
@@ -1874,7 +1907,7 @@ mod tests {
         }
     }
 
-    fn call(f: &Fixture, name: &str, args: Value) -> (bool, Value) {
+    pub(super) fn call(f: &Fixture, name: &str, args: Value) -> (bool, Value) {
         let out = f.kit.call(name, &args, f.dir.path(), &never);
         let value = serde_json::from_str(&out.content).unwrap_or(Value::String(out.content));
         (out.ok, value)

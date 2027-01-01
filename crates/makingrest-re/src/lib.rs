@@ -5,12 +5,14 @@
 //! runs in process or on bundled tools only: no Node.js and no external agent runtime.
 //! Large results spill to the run's scratch folder behind `rs_...` handles,
 //! which `re_evidence` reads by line and `re_evidence_query` by JSON path.
+//! `re_analysis_compose` runs several of these operations in one call.
 
 pub mod analysis;
 pub mod backends;
 pub mod crash;
 pub mod crashlogs;
 pub mod dotnet;
+mod failure;
 mod managed;
 pub mod probe;
 pub mod query;
@@ -21,6 +23,7 @@ mod zword;
 pub use analysis::{Analysis, DecompileRequest, DirectAnalysis, LocalAnalysis, dotnet_target};
 pub use backends::AnalysisTools;
 pub use dotnet::{DotnetAnalysis, DotnetIndex};
+pub use failure::{Failure, classify};
 pub use router::{ReOutput, ReSpec, ReStats, ReToolkit, TOOL_NAMES, specs, specs_for};
 
 use std::path::PathBuf;

@@ -46,10 +46,10 @@ enum Step {
 
 /// A JSON path: `frames[*].actors[0].name`, with `["a.b"]` for keys that are not plain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct JsonPath(Vec<Step>);
+pub(crate) struct JsonPath(Vec<Step>);
 
 impl JsonPath {
-    fn parse(text: &str) -> Result<Self, String> {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
         let bad = |why: &str| {
             format!(
                 "malformed JSON path `{}`: {why}. Use keys, [0], [*], and [\"odd.key\"], as in frames[*].actors[0].name",
@@ -102,7 +102,7 @@ impl JsonPath {
         Ok(Self(steps))
     }
 
-    fn has_wildcard(&self) -> bool {
+    pub(crate) fn has_wildcard(&self) -> bool {
         self.0.contains(&Step::All)
     }
 
@@ -115,8 +115,36 @@ impl JsonPath {
         out
     }
 
-    fn values<'a>(&self, root: &'a Value) -> Vec<&'a Value> {
+    pub(crate) fn values<'a>(&self, root: &'a Value) -> Vec<&'a Value> {
         values_at(root, &self.0)
+    }
+
+    /// The path as text that parses back to it.
+    pub(crate) fn text(&self) -> String {
+        render(&self.0)
+    }
+
+    pub(crate) fn starts_with(&self, key: &str) -> bool {
+        matches!(self.0.first(), Some(Step::Key(first)) if first == key)
+    }
+
+    /// For a path that names nothing: how far it gets, and what is there.
+    pub(crate) fn nearest(&self, root: &Value) -> String {
+        for n in (0..=self.0.len()).rev() {
+            let Some(value) = values_at(root, &self.0[..n]).first().copied() else {
+                continue;
+            };
+            let what = match value {
+                Value::Object(map) => {
+                    let keys: Vec<&str> = map.keys().take(20).map(String::as_str).collect();
+                    format!("an object with {}", clip(&keys.join(", "), 200))
+                }
+                Value::Array(items) => format!("an array of {}", items.len()),
+                other => clip(&other.to_string(), 60),
+            };
+            return format!("`{}` is {what}", clip(&render(&self.0[..n]), 120));
+        }
+        "the result is empty".into()
     }
 }
 
@@ -507,6 +535,11 @@ pub struct Matches {
 }
 
 impl Matches {
+    /// Every row of the answer.
+    pub fn into_rows(self) -> Vec<Value> {
+        self.rows
+    }
+
     /// Adds the source paths of the answer's rows, in their order.
     fn note_places(&mut self, rows: &[Row], budget: &mut Budget) -> Result<(), String> {
         let joined = budget.is_joined();

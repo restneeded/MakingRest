@@ -771,6 +771,14 @@ fn reverse_engineering_errors_are_envelopes() {
                 "NotFound",
                 false,
             ),
+            ("re_analysis_schema", json!({"op": "re_x"}), INVALID, false),
+            ("re_analysis_compose", json!({}), INVALID, false),
+            (
+                "re_analysis_compose",
+                json!({"steps": [{"id": "a", "op": "re_probe", "args": {"path": "$b.path"}}]}),
+                INVALID,
+                false,
+            ),
             ("re_crash_analyze", json!({}), INVALID, false),
             (
                 "re_crash_analyze",
@@ -792,6 +800,17 @@ fn reverse_engineering_errors_are_envelopes() {
         .filter(|name| !covered.contains(name))
         .collect();
     assert_eq!(missing, ["re_crash_logs"], "it has no errors of its own");
+
+    // A failed composition is an envelope beside what it did, and so is the step's error.
+    let steps = json!({"steps": [
+        {"id": "a", "op": "re_probe", "args": {"path": "a.txt"}},
+        {"id": "b", "op": "re_probe", "args": {"path": "none.exe"}},
+    ]});
+    let result = tools.call(&ctx, "re_analysis_compose", &steps.to_string());
+    let value = check::error_with_results(&result, "StepFailed", false);
+    assert_eq!(value["steps"][0]["status"], "ok");
+    assert_eq!(value["steps"][1]["failure"]["code"], "NotFound");
+    assert_eq!(value["steps"][1]["failure"]["ok"], false);
 }
 
 /// The built-in engine, not a stand-in, turns down work once the run is stopped.

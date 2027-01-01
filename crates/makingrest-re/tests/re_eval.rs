@@ -310,6 +310,68 @@ fn routing_speed() {
     );
 }
 
+/// Two operations, the second about what the first found: one model call instead of two,
+/// with the same engine work and the same answer.
+#[test]
+fn composition() {
+    let e = expect();
+    let limits = &e["compose"];
+    let dir = tempfile::tempdir().unwrap();
+    let binary = fixture(e["binary"].as_str().unwrap());
+    let search = json!({"path": binary, "query": "sub", "kind": "procedures"});
+
+    let (kit, fake) = kit_with_fake(config(dir.path(), "one-by-one"));
+    let mut answers = Vec::new();
+    let start = Instant::now();
+    answers.push(call(&kit, "re_search", search.clone()));
+    let rva = answers[0]["result"]["procedures"][0]["rva"].clone();
+    answers.push(call(
+        &kit,
+        "re_decompile",
+        json!({"path": binary, "address": rva}),
+    ));
+    let apart_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let apart_engine = fake.calls.lock().unwrap().clone();
+    let apart_bytes: usize = answers.iter().map(|a| a.to_string().len()).sum();
+    let apart_calls = answers.len();
+
+    let (kit, fake) = kit_with_fake(config(dir.path(), "composed"));
+    let start = Instant::now();
+    let composed = [call(
+        &kit,
+        "re_analysis_compose",
+        json!({"steps": [
+            {"id": "find", "op": "re_search", "args": search},
+            {"id": "read", "op": "re_decompile",
+                "args": {"path": binary, "address": "$find.procedures[0].rva"}},
+        ]}),
+    )];
+    let composed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let composed_engine = fake.calls.lock().unwrap().clone();
+    let bytes = composed[0].to_string().len();
+
+    report(
+        "compose",
+        json!({
+            "model_calls_one_by_one": apart_calls,
+            "model_calls_composed": composed.len(),
+            "engine_calls_one_by_one": apart_engine.len(),
+            "engine_calls_composed": composed_engine.len(),
+            "answer_bytes_one_by_one": apart_bytes,
+            "answer_bytes_composed": bytes,
+            "ms_one_by_one": format!("{apart_ms:.2}"),
+            "ms_composed": format!("{composed_ms:.2}"),
+        }),
+    );
+    let limit = |name: &str| limits[name].as_u64().unwrap() as usize;
+    assert_eq!(composed[0]["result"], answers[1]["result"]);
+    assert_eq!(apart_calls, limit("model_calls_one_by_one"));
+    assert!(composed.len() <= limit("max_model_calls"));
+    assert_eq!(composed_engine, apart_engine, "no analysis runs twice");
+    assert_eq!(composed_engine.len(), limit("engine_calls"));
+    assert!(bytes <= limit("max_answer_bytes"));
+}
+
 #[test]
 fn crash_extraction() {
     let e = expect();
