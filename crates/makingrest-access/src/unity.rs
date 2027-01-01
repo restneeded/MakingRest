@@ -1750,6 +1750,18 @@ fn inspect_list(
 /// of them leaves the rest. It is `UnityAnimatorChanged` if one of them changed each time while they
 /// were read, as one that an animation drives can.
 ///
+/// `clips` are the AnimationClips that the same layers play, as Unity's `GetCurrentAnimatorClipInfo`
+/// and `GetNextAnimatorClipInfo` have them, and null if no controller plays. They are in the order of
+/// the layers, those of the `current` state before those of the `next`, and then in that of Unity, and
+/// one can be there more than once. Each has its `layer`, its `state`, which is `current` or `next`,
+/// the `address` and `instance_id` of the native `clip`, which is the one that an
+/// AnimatorOverrideController has put there, its `weight` in the layer, and the `leaf`, the native
+/// playable of it. Those without a weight are left out, as in Unity. There are at most 64 of each
+/// state, and `clips_truncated` says whether one has more. While a transition is interrupted, the
+/// current state has none. An `animator_clips_error` instead of them leaves the rest. It has the
+/// `layer` and the `state` where they are known, and is `UnityAnimatorChanged` if what plays changed
+/// each time while they were read.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.

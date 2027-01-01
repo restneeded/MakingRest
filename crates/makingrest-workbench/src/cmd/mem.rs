@@ -110,7 +110,12 @@ pub enum MemCmd {
     /// no state yet, leaves the rest. Its `parameters` are up to 256 of the same controller, with
     /// `parameters_truncated` if there are more, and null if none plays. Each has its `index`,
     /// `name_hash`, `type` (`float`, `int`, `bool` or `trigger`) and current `value`, and a null
-    /// `name`. An `animator_parameters_error`, as while they keep changing, leaves the rest.
+    /// `name`. An `animator_parameters_error`, as while they keep changing, leaves the rest. Its
+    /// `clips` are the AnimationClips that these layers play (Unity's `GetCurrentAnimatorClipInfo`
+    /// and `GetNextAnimatorClipInfo`), up to 64 of each state, with `clips_truncated` if one has
+    /// more, and null if no controller plays. Each has its `layer`, its `state` (`current` or
+    /// `next`), the `address` and `instance_id` of the `clip`, its `weight`, and the address of its
+    /// playable as `leaf`. An `animator_clips_error` leaves the rest.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

@@ -136,10 +136,10 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// [`inspect_game_object`](super::inspect_game_object). One that is or inherits from
 /// `UnityEngine.Animator` likewise has an `animator` with its `controller` and `avatar`, and the
 /// `avatar_valid`, `avatar_human` and `human_bones` of the latter, the `layers` that it plays with
-/// `layers_truncated` and the `parameters` with `parameters_truncated`, or an
-/// `animator_controller_error`, `animator_avatar_error`, `animator_avatar_state_error`,
-/// `animator_human_bones_error`, `animator_layers_error` or `animator_parameters_error`. None changes
-/// `ok`.
+/// `layers_truncated`, the `parameters` with `parameters_truncated` and the `clips` with
+/// `clips_truncated`, or an `animator_controller_error`, `animator_avatar_error`,
+/// `animator_avatar_state_error`, `animator_human_bones_error`, `animator_layers_error`,
+/// `animator_parameters_error` or `animator_clips_error`. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }

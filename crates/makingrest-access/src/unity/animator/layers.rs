@@ -18,7 +18,7 @@ use crate::unity::{
 use serde_json::{Value, json};
 
 /// The most layers that are reported.
-const MAX_LAYERS: u32 = 32;
+pub(super) const MAX_LAYERS: u32 = 32;
 /// How often it is read until nothing has changed meanwhile.
 pub(super) const ATTEMPTS: usize = 3;
 
@@ -38,7 +38,7 @@ const MEMORY: usize = 0x28;
 /// Each array here is an `OffsetPtr` to `OffsetPtr`s. Where the constant has those of the layers, each
 /// of which starts with the index (u32) of its state machine, and of the state machines. Its count
 /// (u32) of layers is at 0.
-const LAYERS: u64 = 8;
+pub(super) const LAYERS: u64 = 8;
 const MACHINES: u64 = 0x18;
 /// Where the constant of a state machine has those of its states. Their count (u32) is at 0.
 const STATES: u64 = 8;
@@ -47,7 +47,7 @@ const NAME: u64 = 0x30;
 const FULL_PATH: u64 = 0x38;
 const LOOP: u64 = 0x5a;
 /// Where the memory has the memories of the state machines, and the `OffsetPtr` to the weights (f32).
-const MACHINE_MEMORIES: u64 = 8;
+pub(super) const MACHINE_MEMORIES: u64 = 8;
 const WEIGHTS: u64 = 0x18;
 /// Where the memory of a state machine has the index (u32) and the normalized time (f32) of the
 /// current and the next state, then what a transition has.
@@ -83,7 +83,7 @@ pub(super) const CACHE_CODE: [&[u8]; 4] = [
 /// `AnimatorControllerPlayable::IsInitialized`: cmp qword ptr [rcx + 0x28], 0; setne al; ret
 pub(super) const INITIALIZED_CODE: [&[u8]; 1] = [b"\x48\x83\x79\x28\x00\x0f\x95\xc0\xc3"];
 /// `ValidateLayerIndex`, up to where it returns true for an index below the count of layers.
-const VALIDATE_CODE: [&[u8]; 1] = [
+pub(super) const VALIDATE_CODE: [&[u8]; 1] = [
     b"\x48\x89\x5c\x24\x18\x57\x48\x81\xec\xd0\x00\x00\x00\x48\x8b\x81\x00\x01\x00\x00\
       \x48\x8b\xd9\x48\x81\xc1\x00\x01\x00\x00\x8b\xfa\xff\x10\x84\xc0\x0f\x84\x4b\x01\
       \x00\x00\x85\xff\x78\x32\x48\x8b\x83\x00\x01\x00\x00\x48\x8d\x8b\x00\x01\x00\x00\
@@ -195,7 +195,7 @@ const STATE_CODE: [[&[u8]; 2]; 2] = [
 pub(super) struct Places {
     pub(super) cache: u64,
     pub(super) initialized: u64,
-    validate: u64,
+    pub(super) validate: u64,
     weight: u64,
     state: u64,
     transition: u64,
@@ -299,7 +299,7 @@ pub(super) struct Playing {
     handles: u64,
     node: u64,
     version: u32,
-    playable: u64,
+    pub(super) playable: u64,
     pub(super) constant: u64,
     pub(super) memory: u64,
 }

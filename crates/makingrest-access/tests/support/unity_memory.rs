@@ -190,6 +190,8 @@ pub struct Animators {
     pub avatars: [u64; 2],
     /// The Transform for each node of the skeleton of an Avatar. Both Animators with one share them.
     pub bones: Vec<u64>,
+    /// The AnimationClips of [`CLIPS`].
+    pub clips: Vec<(i32, u64)>,
     /// What each Animator plays, which is [`played`].
     pub playing: Vec<Playing>,
 }
@@ -381,6 +383,112 @@ pub mod parameter_code {
     ];
 }
 
+/// The code that uses the clips of an Animator, like [`layer_code`].
+pub mod clip_code {
+    /// `GetAnimatorClipInfo` and `GetAnimatorClipInfoCount` in 6000.0 and 6000.3.
+    pub const TEXTS: [[&str; 2]; 2] = [
+        [
+            "48895c241048896c2418488974242057415641574883ec604863f2498bf90f297c24408bd6440f2944243045\
+             0fb6f0488bd9e8|84c00f846f0200004c8b931801000033ed4983c208498b02488d14f04903d2488b02448b0\
+             c02488b93280100004883c208488b024e8d04c84c03c249392875048bc5eb06498b004903c04584f6740a403\
+             868780f851e020000488b8330010000488b9318010000f3440f1005|4883c208488b40084a8b0cc8488b0244\
+             0fb6511b4c8d04f04c03c2488b93180100004883c208488b024c8d0cf0498b004c03ca488b93b0010000458b\
+             0400498b014d03c0428b4c08044a8b04c2488b14c8488b4230483968307706410f28c8eb09488b4820f30f10\
+             4908488b9318010000488b8b180100004883c208f30f103d|4883c1080f28c7f30f5cc1488b024c8d0cf14c0\
+             3094c8d04f04c03c2488b93b0010000498b00458b0400498b014d03c0428b4c08044a8b04c2488b04c84584f\
+             6740e4584d27509f30f5cf84c8bfdeb090f28f841bf10000000488b4030488b48204d8b3c0f4d85ff0f84150\
+             100004584f675094584d20f85070100004d8b7730488b471848d1e8498b5630483bd07608488bcfe8|49837e\
+             30010f84dc000000440f294c2420488bdd4c89a42480000000488bf50f29742450450f57c90f1f440000498b\
+             4620488b0c06488b01ff50284885c0747b8b480cc1e9152b0d|3b0d|7367448b60080f28f7498b4730483b58\
+             307207f3410f59f0eb18488b4820f30f10443108410f2ec1f30f597431087a027437488b5f10488b471848ff\
+             c348d1e8483bd87608488bcfe8|488b0f4883c1f848895f10488d0cd94885c97408f30f117104448921498b4\
+             630ffc54863dd48ffc84883c610483bd80f8259ffffff440f284c24200f287424504c8ba42480000000b001e\
+             b0232c00f287c24404c8d5c2460498b5b28498b6b30498b7338450f2843d0498be3415f415e5fc3",
+            "48895c24084889742410574883ec204863fa410fb6f08bd7488bd9e8|84c00f84e10100004c8b93180100004\
+             88b93180100004983c2084883c208498b024c8d1cf8488b024d03da4c8d04f84c03c2488b93180100004883c\
+             208488b024c8d0cf8498b004c03ca488b93b0010000468b0400498b014d03c0428b4c08044a8b04c24c8b0cc\
+             84183b958010000000f84730100004533c04084f6741f498b03428b1418488b8330010000488b4808488b04d\
+             1418bd04438401b7405ba10000000498b4130488b4820488b140a4885d20f8432010000488b4230418bf00f5\
+             7c98b5830ffcb83fb040f8cc60000004c8b5030488d50208d43fc4d8bc8c1e802b902000000ffc08bf88d348\
+             5000000004c8d1c85000000000f1f840000000000488d41fe493bc27311488b02f3410f104401080f2ec17a0\
+             2740341ffc0488d41ff493bc27311488b02f3410f104401180f2ec17a02740341ffc0493bca7311488b02f34\
+             10f104401280f2ec17a02740341ffc0488d4101493bc27311488b02f3410f104401380f2ec17a02740341ffc\
+             04983c1404883c1044883ef0175823bf37c22418bc0488b5c2430488b7424384883c4205fc385db7e3d4c8b5\
+             030488d50204d8bd849c1e3042bde4863ce448bcb493bca7311488b02f3410f104403080f2ec17a02740341f\
+             fc04983c31048ffc14983e90175da418bc0488b5c2430488b7424384883c4205fc3488b5c243033c0488b742\
+             4384883c4205fc3",
+        ],
+        [
+            "48895c241048896c2418488974242057415641574883ec604863f2498bf90f297c24408bd6440f2944243045\
+             0fb6f0488bd9e8|84c00f846f0200004c8b931801000033ed4983c208498b02488d14f04903d2488b02448b0\
+             c02488b93280100004883c208488b024e8d04c84c03c249392875048bc5eb06498b004903c04584f6740a403\
+             868780f851e020000488b8330010000488b9318010000f3440f1005|4883c208488b40084a8b0cc8488b0244\
+             0fb6511b488b8b180100004c8d0cf04c03ca4883c108488b93b00100004c8d04f14c0301498b00458b040049\
+             8b014d03c0428b4c08044a8b04c2488b14c8488b4230483968307706410f28c8eb09488b4820f30f10490848\
+             8b8b18010000488b93180100004883c108f30f103d|4883c2080f28c7f30f5cc14c8d04f14c0301488b024c8\
+             d0cf0498b004c03ca488b93b0010000468b0400498b014d03c0428b4c08044a8b04c2488b04c84584f6740e4\
+             584d27509f30f5cf84c8bfdeb090f28f841bf10000000488b4030488b48204d8b3c0f4d85ff0f84180100004\
+             584f675094584d20f850a0100004d8b7730488b471848d1e8498b5630483bd07608488bcfe8|49837e30010f\
+             84df000000440f294c2420488bdd4c89a42480000000488bf50f29742450450f57c90f1f840000000000498b\
+             4620488b0c06488b01ff50284885c0747b8b480cc1e9152b0d|3b0d|7367448b60080f28f7498b4730483b58\
+             307207f3410f59f0eb18488b4820f30f10443108410f2ec1f30f597431087a027437488b5f10488b471848ff\
+             c348d1e8483bd87608488bcfe8|488b0f4883c1f848895f10488d0cd94885c97408448921f30f117104498b4\
+             630ffc54863dd48ffc84883c610483bd80f8259ffffff440f284c24200f287424504c8ba42480000000b001e\
+             b0232c00f287c24404c8d5c2460498b5b28498b6b30498b7338450f2843d0498be3415f415e5fc3",
+            "48895c24084889742410574883ec204863fa410fb6f08bd7488bd9e8|84c00f84e10100004c8b93180100004\
+             88b93180100004983c2084883c208498b024c8d1cf8488b024d03da4c8d04f84c03c2488b93180100004883c\
+             208488b024c8d0cf8498b004c03ca488b93b0010000468b0400498b014d03c0428b4c08044a8b04c24c8b0cc\
+             84183b958010000000f84730100004533c04084f6741f498b03428b1418488b8330010000488b4808488b04d\
+             1418bd04438401b7405ba10000000498b4130488b4820488b140a4885d20f8432010000488b4230418bf00f5\
+             7c98b5830ffcb83fb040f8cc60000004c8b5030488d50208d43fc4d8bc8c1e802b902000000ffc08bf88d348\
+             5000000004c8d1c85000000000f1f840000000000488d41fe493bc27311488b02f3420f104408080f2ec17a0\
+             2740341ffc0488d41ff493bc27311488b02f3420f104408180f2ec17a02740341ffc0493bca7311488b02f34\
+             20f104408280f2ec17a02740341ffc0488d4101493bc27311488b02f3420f104408380f2ec17a02740341ffc\
+             04983c1404883c1044883ef0175823bf37c22418bc0488b5c2430488b7424384883c4205fc385db7e3d4c8b5\
+             030488d50204d8bd849c1e3042bde4863ce448bcb493bca7311488b02f3420f104418080f2ec17a02740341f\
+             fc04983c31048ffc14983e90175da418bc0488b5c2430488b7424384883c4205fc3488b5c243033c0488b742\
+             4384883c4205fc3",
+        ],
+    ];
+    /// Where these are from `Animator::CheckConsistency` on.
+    pub const PLACES: [[u64; 2]; 2] = [[0x42e40, 0x42c20], [0x45560, 0x45340]];
+    /// What the virtual table of the playable of a clip has.
+    pub const GET_CLIP: &[u8] = b"\x48\x8b\x81\xc0\x01\x00\x00\xc3";
+}
+
+/// The instance IDs of the AnimationClips that there are.
+pub const CLIPS: [i32; 4] = [7400, -7401, i32::MIN + 74, 7403];
+
+/// A playable with inputs.
+#[derive(Clone)]
+pub struct Mixer {
+    pub playable: u64,
+    /// What has the pointer to the inputs at 0x20 and their count at 0x30.
+    pub connections: u64,
+    pub inputs: u64,
+    /// The playable that each input had at first.
+    pub playables: Vec<u64>,
+}
+
+/// The mixer of a layer, and those of the clips of its current and of its next state.
+#[derive(Clone)]
+pub struct LayerClips {
+    pub mixer: Mixer,
+    pub states: [Mixer; 2],
+}
+
+/// The clips of the current and of the next state of a layer with their weights, and the weight of the
+/// first. `moves` is whether it is in a transition, and `set` its motion set. A clip that is left of the
+/// last state has no weight.
+fn layer_clips(moves: bool, set: usize) -> ([Vec<(i32, f32)>; 2], f32) {
+    let [a, b, c, d] = CLIPS;
+    match (moves, set) {
+        (true, _) => ([vec![(a, 0.25), (b, 0.75)], vec![(c, 1.0)]], 0.625),
+        (_, 0) => ([vec![(a, 1.0)], vec![(b, 0.0)]], 1.0),
+        _ => ([vec![(d, 1.0)], vec![(b, 0.0)]], 1.0),
+    }
+}
+
 /// A parameter of a controller and its value.
 #[derive(Clone, Copy)]
 pub enum Parameter {
@@ -449,6 +557,10 @@ pub struct Playing {
     /// The memory, the constant and the constants of the states of each state machine.
     pub machines: Vec<(u64, u64, Vec<u64>)>,
     pub parameters: Parameters,
+    /// What has the flag of each state machine whether the inputs for its states are swapped, at 0x1b.
+    pub workspaces: Vec<u64>,
+    /// The mixers of each layer.
+    pub clips: Vec<LayerClips>,
 }
 
 /// The layers that each of [`UnityMemory::animators`] plays, which are the index of a state machine
@@ -1193,6 +1305,13 @@ impl UnityMemory {
             let calls = vec![check; text.split('|').count() - 1];
             self.hex_code(check + place, text, &calls);
         }
+        let one = self.allocate(8);
+        self.put(one, &1f32.to_le_bytes());
+        let [info, count] = clip_code::PLACES[version].map(|place| check + place);
+        let [info_text, count_text] = clip_code::TEXTS[version];
+        let calls = [validate, check, one, check, check, check, check];
+        self.hex_code(info, info_text, &calls);
+        self.hex_code(count, count_text, &[validate]);
     }
 
     /// Makes what is at `at` the distance to `target`.
@@ -1256,8 +1375,59 @@ impl UnityMemory {
         }
     }
 
+    /// The object with this instance ID that Unity knows, where the Animator at `native` looks it up,
+    /// or 0.
+    fn known_object(&self, native: u64, id: i32) -> u64 {
+        let target = |at: u64| (at + 4).wrapping_add_signed((self.word(at) as i32).into());
+        let lookup = target(self.word(self.word(native) + 0x20) + 27);
+        let map = self.word(target(lookup + 32));
+        let (buckets, last) = (self.word(map), u64::from(self.word(map + 8) as u32) / 8);
+        (0..=last)
+            .map(|index| buckets + index * 0x18)
+            .filter(|at| self.word(*at) as u32 != u32::MAX)
+            .find(|at| self.word(at + 8) as i32 == id)
+            .map_or(0, |at| self.word(at + 0x10))
+    }
+
+    /// A playable with these inputs and their weights.
+    pub fn mixer(&mut self, all: &[(u64, f32)]) -> Mixer {
+        let [playable, connections, inputs] =
+            [0x40, 0x40, (all.len() * 0x10).max(8)].map(|size| self.allocate(size));
+        self.pointer(playable + 0x30, connections);
+        self.pointer(connections + 0x20, inputs);
+        self.pointer(connections + 0x30, all.len() as u64);
+        for (at, (input, weight)) in (inputs..).step_by(0x10).zip(all) {
+            self.pointer(at, *input);
+            self.put(at + 8, &weight.to_le_bytes());
+        }
+        Mixer {
+            playable,
+            connections,
+            inputs,
+            playables: all.iter().map(|(input, _)| *input).collect(),
+        }
+    }
+
+    /// The mixer of a state of the Animator at `native`, which plays the clips with these instance IDs.
+    pub fn clip_mixer(&mut self, native: u64, clips: &[(i32, f32)]) -> Mixer {
+        let [table, getter] = [0x30, 0x10].map(|size| self.allocate(size));
+        self.pointer(table + 0x28, getter);
+        self.put(getter, clip_code::GET_CLIP);
+        let mut inputs = Vec::new();
+        for (id, weight) in clips {
+            let leaf = self.allocate(0x1c8);
+            self.pointer(leaf, table);
+            self.pointer(leaf + 0x1c0, self.known_object(native, *id));
+            inputs.push((leaf, *weight));
+        }
+        // The last input is that of no clip.
+        inputs.push((0, 0.0));
+        self.mixer(&inputs)
+    }
+
     /// Lets the Animator at `native` with the code of 6000.0 or 6000.3 play a controller with these
-    /// layers and state machines, like those of [`played`], and with [`played_parameters`].
+    /// layers and state machines, like those of [`played`], with [`played_parameters`] and with the
+    /// clips of [`layer_clips`].
     pub fn play(
         &mut self,
         native: u64,
@@ -1311,6 +1481,36 @@ impl UnityMemory {
             self.offset_pointers(constant + 8, &states);
             made.push((at, constant, states));
         }
+        // Layers with the same state machine have a motion set each.
+        let mut sets = vec![Vec::new(); machines.len()];
+        let mut clips = Vec::new();
+        for (layer, (machine, _)) in constants.iter().zip(layers) {
+            let machine = *machine as usize;
+            let set = sets[machine].len();
+            self.put(layer + 4, &(set as u32).to_le_bytes());
+            let (states, weight) = layer_clips(machines[machine].transition.is_some(), set);
+            let states = states.map(|clips| self.clip_mixer(native, &clips));
+            let [current, next] = [0, 1].map(|state: usize| states[state].playable);
+            let mixer = self.mixer(&[(current, weight), (next, 1.0 - weight)]);
+            sets[machine].push(mixer.playable);
+            clips.push(LayerClips { mixer, states });
+        }
+        let [workspace, workspace_list, motion_sets] =
+            [0x10, machines.len() * 8, machines.len() * 0x10]
+                .map(|size| self.allocate(size.max(8)));
+        self.pointer(workspace + 8, workspace_list);
+        let mut workspaces = Vec::new();
+        for (index, mixers) in sets.iter().enumerate() {
+            let [of_machine, list] =
+                [0x20, mixers.len() * 8].map(|size| self.allocate(size.max(8)));
+            self.pointer(workspace_list + index as u64 * 8, of_machine);
+            self.pointer(motion_sets + index as u64 * 0x10, list);
+            for (at, mixer) in (list..).step_by(8).zip(mixers) {
+                self.pointer(at, *mixer);
+            }
+            workspaces.push(of_machine);
+        }
+
         let constant = self.allocate(0x40);
         self.put(constant, &(layers.len() as u32).to_le_bytes());
         self.offset_pointers(constant + 8, &constants);
@@ -1322,7 +1522,7 @@ impl UnityMemory {
         let parameters = self.parameters(constant, memory, &played_parameters());
 
         let [handles, node, table, playable] =
-            [0x10, 0x30, 0x10, 0x140].map(|size| self.allocate(size));
+            [0x10, 0x30, 0x10, 0x1c0].map(|size| self.allocate(size));
         let check = self.word(self.word(native) + 0x20);
         for (at, value) in [
             (native + 0x168, 1),
@@ -1337,6 +1537,8 @@ impl UnityMemory {
             (table, check + layer_code::PLACES[version][1]),
             (playable + 0x118, constant),
             (playable + 0x128, memory),
+            (playable + 0x130, workspace),
+            (playable + 0x1b0, motion_sets),
         ] {
             self.pointer(at, value);
         }
@@ -1351,6 +1553,8 @@ impl UnityMemory {
             weights,
             machines: made,
             parameters,
+            workspaces,
+            clips,
         }
     }
 
@@ -1380,10 +1584,12 @@ impl UnityMemory {
         self.transforms(&[(first, ENTRY_OBJECT, -1)]);
         let [controller, override_controller] = [(91, CONTROLLER_ID), (221, OVERRIDE_ID)]
             .map(|(kind, id)| self.native_objects(kind, &[id])[0]);
+        let clips = self.native_objects(74, &CLIPS);
         let avatars = [self.avatar(0, 25), self.avatar(1, 0)];
         let mut natives = Vec::new();
         for (version, avatar) in avatars.into_iter().enumerate() {
-            let objects = [controller, override_controller, (AVATAR_ID, avatar)];
+            let mut objects = vec![controller, override_controller, (AVATAR_ID, avatar)];
+            objects.extend(&clips);
             for (class, ids) in [
                 (animator, [CONTROLLER_ID, AVATAR_ID]),
                 (custom, [OVERRIDE_ID, 0]),
@@ -1424,6 +1630,7 @@ impl UnityMemory {
             override_controller: override_controller.1,
             avatars,
             bones,
+            clips,
             playing,
         }
     }
