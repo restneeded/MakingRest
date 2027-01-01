@@ -491,7 +491,7 @@ macro_rules! native_update {
 /// How both Unity runtimes acquire a rig: they share the native Transform hierarchy.
 macro_rules! unity_rigs {
     () => {
-        " Live: `mem unity-gameobjects --help`, `mem unity-objects`, `mem unity-object --addr <view>`, `mem unity-transform --addr <transform>`. Rigs: parent hierarchy + all ancestor TRS; cached named bones; coherent samples; active camera separately; typed metadata; discover layouts."
+        " Live: `mem unity-gameobjects --help`, `mem unity-objects`, `mem unity-object|unity-managed --addr <object>`, `mem unity-transform --addr <transform>`. Rigs: parent hierarchy + all ancestor TRS; cached named bones; coherent samples; active camera separately; typed metadata; discover layouts."
     };
 }
 
@@ -1554,6 +1554,7 @@ mod tests {
         use EngineFamily as E;
         let unity = [
             "`mem unity-gameobjects --help`",
+            "`mem unity-object|unity-managed --addr <object>`",
             "`mem unity-objects`",
             "`mem unity-transform --addr <transform>`",
             "all ancestor TRS",

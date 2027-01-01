@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::unity::{
     GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_game_object,
-    inspect_game_objects,
+    inspect_game_objects, inspect_managed_object, plausible_pointer,
 };
 use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
 use makingrest_bindb::Feature;
@@ -73,6 +73,9 @@ pub enum MemCmd {
     /// Inspect one native Unity GameObject and its components.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
+    /// Describe the class of a managed IL2CPP object and its declared and inherited fields. Reads
+    /// metadata only, no field values.
+    UnityManaged(MemUnityManagedArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),
     /// Inspect one Unity character view and its native transform.
@@ -245,6 +248,15 @@ pub struct MemUnityGameObjectArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityManagedArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Managed object address, such as `managed` of a component of `mem unity-gameobject`.
+    #[arg(long)]
+    pub addr: String,
+}
+
+#[derive(Args)]
 pub struct MemUnityObjectsArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -349,6 +361,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
+        MemCmd::UnityManaged(args) => unity_managed(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
         MemCmd::UnityObject(args) => unity_object(args),
         MemCmd::UnityTransform(args) => unity_transform(args),
@@ -414,6 +427,27 @@ fn unity_game_object(args: MemUnityGameObjectArgs) -> Result<ExitCode, TypedFail
     let (_, root) = args.target.open()?;
     common::print_json(&inspect_game_object(root.as_ref(), address))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn unity_managed(args: MemUnityManagedArgs) -> Result<ExitCode, TypedFailure> {
+    let report = managed_report(&args.addr, || Ok(args.target.open()?.1))?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Opens the target only once the address is known to be one that an object can have.
+fn managed_report(
+    address: &str,
+    open: impl FnOnce() -> WbResult<Box<dyn MemoryAccess>>,
+) -> WbResult<Value> {
+    let object = parse_num(address)?;
+    if !plausible_pointer(object) {
+        return Err(TypedFailure::invalid_argument(
+            format!("0x{object:x} is not an aligned user-space address"),
+            "pass the `managed` address of a component from `mem unity-gameobject`",
+        ));
+    }
+    Ok(inspect_managed_object(open()?.as_ref(), object))
 }
 
 fn unity_scene_role() -> WbResult<ReadyRole> {
@@ -2326,6 +2360,14 @@ mod tests {
         assert_eq!(report["gom"], "0x9000");
         assert!(report.get("gom_pointer").is_none(), "{report}");
         assert_eq!(offsets(&report), ["0x30", "0x18"]);
+    }
+
+    #[test]
+    fn a_bad_managed_address_does_not_open_the_target() {
+        for address in ["", "zz", "0", "0x10", "0x10004", "0x7fffffff0000"] {
+            let failure = managed_report(address, || panic!("opened for {address:?}"));
+            assert_eq!(failure.unwrap_err().code, "InvalidArgument", "{address:?}");
+        }
     }
 
     #[test]

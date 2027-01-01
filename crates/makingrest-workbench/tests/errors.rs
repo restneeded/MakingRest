@@ -88,6 +88,7 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["menu"],
         &["menu", "check", "--bogus"],
         &["mem", "unity-gameobject"],
+        &["mem", "unity-managed"],
         &["mem", "unity-gameobjects", "--gom", "1", "--rva", "1"],
     ] {
         let value = env.fails(args, 2, "InvalidArgument");
@@ -156,6 +157,14 @@ fn every_command_family_fails_with_the_envelope() {
         (&["mem", "unity-gameobjects"], "InvalidArgument"),
         (
             &["mem", "unity-gameobject", "--addr", "1"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-managed", "--pid", "1", "--addr", "zz"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-managed", "--pid", "1", "--addr", "0x10004"],
             "InvalidArgument",
         ),
         (&["mem", "scan", "--value", "1"], "InvalidArgument"),

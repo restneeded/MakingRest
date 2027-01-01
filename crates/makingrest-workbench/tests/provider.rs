@@ -21,7 +21,9 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use unity_memory::{BASE, ENTRY_OBJECT, GOM, GOM_POINTER, GOM_RVA, NATIVE, UnityMemory, VIEW};
+use unity_memory::{
+    BASE, ENTRY_CLASS, ENTRY_OBJECT, GOM, GOM_POINTER, GOM_RVA, NATIVE, UnityMemory, VIEW,
+};
 
 /// Lies in this test's own memory, which a process handle can read.
 static MARKER: u32 = 0x5EED_CAFE;
@@ -2615,6 +2617,86 @@ fn move_back(value: &mut Value, moved: u64, len: u64) {
         Value::Object(fields) => fields.values_mut().for_each(|v| move_back(v, moved, len)),
         _ => {}
     }
+}
+
+/// A managed object with inherited, static, generic and array fields, and one without a name.
+fn managed_object(memory: &mut UnityMemory) -> u64 {
+    const INT: u32 = 0x08 << 16;
+    let list = memory.class("System.Collections.Generic", "List`1", 0);
+    let generic = memory.allocate(0x20);
+    memory.pointer(generic + 0x18, list);
+    memory.pointer(list + 0x60, generic);
+    let element = memory.managed_type(INT, 3);
+    let base = memory.class("", "BaseUnit", 0);
+    let class = memory.class("Game", "Unit", base);
+    memory.fields(base, &[("health", 0x10, INT, 3), ("", 0x14, INT, 3)]);
+    memory.fields(
+        class,
+        &[
+            ("health", 0x18, INT, 3),
+            ("items", 0x20, 0x15 << 16, generic),
+            ("slots", 0x28, 0x1d << 16, element),
+            ("cache", -1, INT | 0x10, 3),
+        ],
+    );
+    // The last name is right at the end of the memory, which is that of a page.
+    let array = memory.field_array(class);
+    let end = memory.0.len().next_multiple_of(0x1000);
+    memory.0.resize(end, 0);
+    let name = BASE + end as u64 - 6;
+    memory.put(name, b"cache\0");
+    memory.pointer(array + 3 * 0x28, name);
+    memory.instance_at(ENTRY_CLASS + 0x180, class)
+}
+
+#[test]
+fn managed_fields_read_the_same_from_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = managed_object(memory));
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(managed_object(&mut memory), object);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let pid = pid();
+
+    let at = format!("0x{object:x}");
+    let dma = env.dma_ok(
+        &mount,
+        &["mem", "unity-managed", "--session", "--addr", &at],
+    );
+    let at = format!("0x{:x}", object - BASE + moved);
+    let args = [
+        "mem",
+        "unity-managed",
+        "--pid",
+        &pid,
+        "--root",
+        "process",
+        "--addr",
+        &at,
+    ];
+    let mut local = Env::new().dma_ok(&mount, &args);
+    move_back(&mut local, moved, memory.0.len() as u64);
+    std::hint::black_box(&words);
+
+    for key in ["ok", "object", "class", "type", "classes", "fields"] {
+        assert_eq!(local[key], dma[key], "{key}");
+    }
+    assert_eq!(dma["ok"], true, "{dma}");
+    assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
+    assert_eq!(dma["field_count"], 6, "{dma}");
+    assert_eq!(dma["field_errors"], 1, "{dma}");
+    let fields = &dma["fields"];
+    assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
+    assert_eq!(fields[1]["name_error"]["stage"], "managed_field_name");
+    assert_eq!(fields[2]["name"], "health", "{dma}");
+    assert_eq!(fields[3]["type"]["class"]["name"], "List`1", "{dma}");
+    assert_eq!(fields[4]["type"]["element"]["kind"], "i4", "{dma}");
+    assert_eq!(fields[5]["name"], "cache", "{dma}");
+    assert_eq!(fields[5]["placement"], "thread_static", "{dma}");
+    env.no_local_provider_was_used();
 }
 
 #[test]

@@ -150,6 +150,69 @@ impl UnityMemory {
         }
     }
 
+    /// The address of `size` new zero bytes, aligned to 16, at the end of the memory.
+    pub fn allocate(&mut self, size: usize) -> u64 {
+        let at = self.0.len().next_multiple_of(16);
+        self.0.resize(at + size.next_multiple_of(8), 0);
+        BASE + at as u64
+    }
+
+    fn text(&mut self, text: &str) -> u64 {
+        let at = self.allocate(text.len() + 1);
+        self.put(at, text.as_bytes());
+        at
+    }
+
+    /// An IL2CPP class without fields.
+    pub fn class(&mut self, namespace: &str, name: &str, parent: u64) -> u64 {
+        let class = self.allocate(0x140);
+        let (name, namespace) = (self.text(name), self.text(namespace));
+        self.pointer(class + 0x10, name);
+        self.pointer(class + 0x18, namespace);
+        self.pointer(class + 0x58, parent);
+        class
+    }
+
+    /// An object of this class.
+    pub fn instance(&mut self, class: u64) -> u64 {
+        let object = self.allocate(0x80);
+        self.instance_at(object, class)
+    }
+
+    /// Makes what is at `object` an object of this class.
+    pub fn instance_at(&mut self, object: u64, class: u64) -> u64 {
+        self.pointer(object, class);
+        object
+    }
+
+    /// An `Il2CppType` with these attribute, type code and flag bits.
+    pub fn managed_type(&mut self, bits: u32, data: u64) -> u64 {
+        let ty = self.allocate(0x10);
+        self.pointer(ty, data);
+        self.put(ty + 8, &bits.to_le_bytes());
+        ty
+    }
+
+    /// Gives a class these fields: name, offset, and the bits and data of the type.
+    pub fn fields(&mut self, class: u64, fields: &[(&str, i32, u32, u64)]) {
+        let array = self.allocate(fields.len() * 0x28);
+        self.pointer(class + 0x80, array);
+        self.put(class + 0x11a, &(fields.len() as u16).to_le_bytes());
+        for (index, &(name, offset, bits, data)) in fields.iter().enumerate() {
+            let field = array + index as u64 * 0x28;
+            let (name, ty) = (self.text(name), self.managed_type(bits, data));
+            self.pointer(field, name);
+            self.pointer(field + 8, ty);
+            self.pointer(field + 0x10, class);
+            self.put(field + 0x18, &offset.to_le_bytes());
+        }
+    }
+
+    pub fn field_array(&self, class: u64) -> u64 {
+        let at = (class + 0x80 - BASE) as usize;
+        u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+    }
+
     pub fn put(&mut self, address: u64, bytes: &[u8]) {
         let at = (address - BASE) as usize;
         self.0[at..at + bytes.len()].copy_from_slice(bytes);

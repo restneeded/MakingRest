@@ -7,6 +7,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod managed;
+pub use managed::inspect_managed_object;
+
 const POINTER_SIZE: usize = 8;
 /// How many references away from the first object [`find_reference`] looks.
 const MAX_REFERENCE_DEPTH: usize = 3;
@@ -76,14 +79,58 @@ fn class_text(
     stage: &'static str,
 ) -> Result<(String, u64), Value> {
     let address = unity_pointer(root, class, offset, stage)?;
+    Ok((
+        managed_text(root, address, CLASS_TEXT_SIZE, stage)?,
+        address,
+    ))
+}
+
+/// Reads up to `size` bytes at a user-space `address`, and the failure that ended that early.
+///
+/// Memory ends at a page, and some providers fail a read that goes past its end instead of
+/// returning the part before it. So each page is read on its own.
+fn read_pages(
+    root: &dyn MemoryAccess,
+    address: u64,
+    size: usize,
+) -> (Vec<u8>, Option<TypedFailure>) {
+    const PAGE_SIZE: u64 = 0x1000;
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
+        let at = address + bytes.len() as u64;
+        let len = (size - bytes.len()).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+        match root.read(at, len) {
+            Ok(page) => {
+                let got = page.len();
+                bytes.extend(page);
+                if got < len {
+                    return (bytes, Some(TypedFailure::partial_read(len, got, at)));
+                }
+            }
+            Err(error) => return (bytes, Some(error)),
+        }
+    }
+    (bytes, None)
+}
+
+/// The string at `address`, which ends within `size` bytes.
+fn managed_text(
+    root: &dyn MemoryAccess,
+    address: u64,
+    size: usize,
+    stage: &'static str,
+) -> Result<String, Value> {
     let invalid = |message: &str| invalid_class(stage, address, message);
     if !USER_SPACE.contains(&address) {
         return Err(invalid("the string pointer is not a user-space address"));
     }
     // The string can be closer to the end of its region than the limit.
-    let bytes = root
-        .read(address, CLASS_TEXT_SIZE)
-        .map_err(|error| staged_error(stage, address, error))?;
+    let bytes = match read_pages(root, address, size) {
+        (bytes, Some(error)) if bytes.is_empty() => {
+            return Err(staged_error(stage, address, error));
+        }
+        (bytes, _) => bytes,
+    };
     let length = bytes
         .iter()
         .position(|byte| *byte == 0)
@@ -93,7 +140,7 @@ fn class_text(
     if text.chars().any(char::is_control) {
         return Err(invalid("the string has control characters"));
     }
-    Ok((text.to_owned(), address))
+    Ok(text.to_owned())
 }
 
 fn invalid_class(stage: &'static str, address: u64, message: &str) -> Value {
@@ -104,9 +151,13 @@ fn invalid_class(stage: &'static str, address: u64, message: &str) -> Value {
     })
 }
 
-/// The name of the concrete class of the managed object at `object`, and its namespace unless that
-/// is the global one. An error about the namespace has the `name` that was read before it.
+/// The identity of the concrete class of the managed object at `object`, as in [`class_identity`].
 fn managed_type(root: &dyn MemoryAccess, object: u64) -> Result<Value, Value> {
+    class_identity(root, managed_class(root, object)?)
+}
+
+/// The address of the concrete class of the managed object at `object`.
+fn managed_class(root: &dyn MemoryAccess, object: u64) -> Result<u64, Value> {
     const STAGE: &str = "managed_class";
     let class = unity_pointer(root, object, 0, STAGE)?;
     if !plausible_pointer(class) {
@@ -116,6 +167,12 @@ fn managed_type(root: &dyn MemoryAccess, object: u64) -> Result<Value, Value> {
             "the class pointer is not an aligned user-space address",
         ));
     }
+    Ok(class)
+}
+
+/// The name of the IL2CPP class at `class`, and its namespace unless that is the global one. An
+/// error about the namespace has the `name` that was read before it.
+fn class_identity(root: &dyn MemoryAccess, class: u64) -> Result<Value, Value> {
     let name = class_name(root, class)?;
     let namespace = class_namespace(root, class).map_err(|mut error| {
         error["name"] = json!(name);

@@ -1,0 +1,384 @@
+//! Describes the class of a managed IL2CPP object and the fields that it declares and inherits.
+//! Only metadata is read: no field value, and nothing in the target is called.
+
+use super::{
+    class_identity, invalid_class, managed_class, managed_text, plausible_pointer, read_pages,
+    staged_error, unity_bytes, unity_pointer,
+};
+use crate::roots::MemoryAccess;
+use serde_json::{Value, json};
+
+/// The most parents that are followed from the class of the object.
+const MAX_PARENTS: usize = 8;
+/// The most fields of one class, and of one report.
+const MAX_FIELDS: usize = 512;
+/// The size of an IL2CPP `FieldInfo`.
+const FIELD_SIZE: usize = 0x28;
+/// How much of a field name is read, with its terminating zero. Obfuscated names can be long.
+const FIELD_NAME_SIZE: usize = 256;
+/// The header of a managed object, which comes before its fields.
+const OBJECT_HEADER_SIZE: i32 = 0x10;
+/// The offset that IL2CPP gives every `[ThreadStatic]` field.
+const THREAD_STATIC_OFFSET: i32 = -1;
+
+const FIELD_ATTRIBUTE_STATIC: u32 = 0x10;
+const FIELD_ATTRIBUTE_LITERAL: u32 = 0x40;
+
+const TYPE_PTR: u8 = 0x0f;
+const TYPE_GENERIC_INSTANCE: u8 = 0x15;
+const TYPE_SZARRAY: u8 = 0x1d;
+
+/// Reports the concrete class of the managed object at `object`, and the fields of that class and
+/// of up to 8 parents, in declaration order from the base down.
+///
+/// `ok` is false when the class, a parent or a field array could not be read or is not valid.
+/// What was read before that is kept. A name or type that fails is an error of its field only,
+/// counted in `field_errors`.
+pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
+    let mut out = json!({
+        "ok": false,
+        "object": format!("0x{object:x}"),
+        "classes": [],
+        "fields": [],
+        "field_count": 0,
+        "field_errors": 0,
+    });
+    let identity = managed_class(root, object).and_then(|class| {
+        out["class"] = json!(format!("0x{class:x}"));
+        Ok((class, class_identity(root, class)?))
+    });
+    let (class, identity) = match identity {
+        Ok(found) => found,
+        Err(error) => {
+            out["type_error"] = error;
+            return out;
+        }
+    };
+    out["type"] = identity.clone();
+
+    let mut ok = true;
+    let mut chain = vec![(class, identity)];
+    match add_parents(root, &mut chain) {
+        Ok(false) => {}
+        Ok(true) => out["parents_truncated"] = json!(true),
+        Err(error) => {
+            ok = false;
+            out["parents_error"] = error;
+        }
+    }
+
+    let mut classes = Vec::new();
+    let mut fields = Vec::new();
+    for (class, mut identity) in chain.into_iter().rev() {
+        identity["class"] = json!(format!("0x{class:x}"));
+        let mut report = identity.clone();
+        let before = fields.len();
+        match add_fields(root, class, &identity, &mut report, &mut fields) {
+            Ok(false) => {}
+            Ok(true) => out["fields_truncated"] = json!(true),
+            Err(error) => {
+                ok = false;
+                report["fields_error"] = error;
+            }
+        }
+        report["returned"] = json!(fields.len() - before);
+        classes.push(report);
+    }
+    let failed = |field: &&Value| {
+        field.get("name_error").is_some()
+            || field.get("type_error").is_some()
+            || field["type"].get("class_error").is_some()
+            || field["type"].get("element_error").is_some()
+    };
+    out["ok"] = json!(ok);
+    out["field_count"] = json!(fields.len());
+    out["field_errors"] = json!(fields.iter().filter(failed).count());
+    out["classes"] = json!(classes);
+    out["fields"] = json!(fields);
+    out
+}
+
+/// Adds the parents of the one class in `chain`, nearest first. True if there are more of them.
+fn add_parents(root: &dyn MemoryAccess, chain: &mut Vec<(u64, Value)>) -> Result<bool, Value> {
+    const STAGE: &str = "managed_parent";
+    loop {
+        let class = chain[chain.len() - 1].0;
+        let parent = unity_pointer(root, class, 0x58, STAGE)?;
+        if parent == 0 {
+            return Ok(false);
+        }
+        if !plausible_pointer(parent) {
+            let message = "the parent pointer is not an aligned user-space address";
+            return Err(invalid_class(STAGE, parent, message));
+        }
+        if chain.iter().any(|(class, _)| *class == parent) {
+            return Err(invalid_class(STAGE, parent, "the parents form a cycle"));
+        }
+        if chain.len() > MAX_PARENTS {
+            return Ok(true);
+        }
+        let identity = class_identity(root, parent)?;
+        chain.push((parent, identity));
+    }
+}
+
+/// Adds the fields that `class` declares. True if [`MAX_FIELDS`] left some of them out.
+///
+/// A field that another class declares shows that the array or its count is wrong, so the fields
+/// from there on are refused.
+fn add_fields(
+    root: &dyn MemoryAccess,
+    class: u64,
+    identity: &Value,
+    report: &mut Value,
+    fields: &mut Vec<Value>,
+) -> Result<bool, Value> {
+    const COUNT_STAGE: &str = "managed_field_count";
+    const ARRAY_STAGE: &str = "managed_fields";
+    let count = unity_bytes(root, class, 0x11a, 2, COUNT_STAGE)?;
+    let count = usize::from(u16::from_le_bytes(count.try_into().unwrap()));
+    report["declared"] = json!(count);
+    if count > MAX_FIELDS {
+        let message = format!("the class has {count} fields, more than {MAX_FIELDS}");
+        return Err(invalid_class(COUNT_STAGE, class + 0x11a, &message));
+    }
+    if count == 0 {
+        return Ok(false);
+    }
+    let array = unity_pointer(root, class, 0x80, ARRAY_STAGE)?;
+    if !plausible_pointer(array) {
+        let message = "the field array is not at an aligned user-space address";
+        return Err(invalid_class(ARRAY_STAGE, array, message));
+    }
+    let wanted = count.min(MAX_FIELDS - fields.len());
+    if wanted == 0 {
+        return Ok(true);
+    }
+    let size = wanted * FIELD_SIZE;
+    let (bytes, failure) = read_pages(root, array, size);
+    for (index, field) in bytes.as_chunks::<FIELD_SIZE>().0.iter().enumerate() {
+        let address = array + (index * FIELD_SIZE) as u64;
+        let declaring = word(field, 0x10);
+        if declaring != class {
+            let message = format!("field {index} has the declaring class 0x{declaring:x}");
+            let mut error = invalid_class("managed_field_class", address + 0x10, &message);
+            error["index"] = json!(index);
+            return Err(error);
+        }
+        fields.push(field_report(root, index, address, field, identity));
+    }
+    if let Some(error) = failure {
+        return Err(staged_error(ARRAY_STAGE, array, error));
+    }
+    Ok(wanted < count)
+}
+
+fn word(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+fn field_report(
+    root: &dyn MemoryAccess,
+    index: usize,
+    address: u64,
+    field: &[u8; FIELD_SIZE],
+    declaring: &Value,
+) -> Value {
+    const NAME_STAGE: &str = "managed_field_name";
+    let offset = i32::from_le_bytes(field[0x18..0x1c].try_into().unwrap());
+    let mut out = json!({
+        "index": index,
+        "field": format!("0x{address:x}"),
+        "offset": offset,
+        "declaring_class": declaring,
+    });
+    if offset < 0 {
+        out["raw_offset"] = json!(format!("0x{offset:x}"));
+    }
+    let name = word(field, 0);
+    match managed_text(root, name, FIELD_NAME_SIZE, NAME_STAGE) {
+        Ok(text) if text.is_empty() => {
+            out["name_error"] = invalid_class(NAME_STAGE, name, "the field name is empty");
+        }
+        Ok(text) => out["name"] = json!(text),
+        Err(error) => out["name_error"] = error,
+    }
+    let pointer = word(field, 8);
+    out["type_address"] = json!(format!("0x{pointer:x}"));
+    let ty = TypeInfo::read(root, pointer, "managed_field_type");
+    if let Some(placement) = placement(offset, ty.as_ref().ok()) {
+        out["placement"] = json!(placement);
+    }
+    match ty {
+        Ok(ty) => out["type"] = ty.report(root),
+        Err(error) => out["type_error"] = error,
+    }
+    out
+}
+
+/// Where a field is, or `None` if its offset and attributes do not settle that.
+fn placement(offset: i32, ty: Option<&TypeInfo>) -> Option<&'static str> {
+    if ty.is_some_and(|ty| ty.attributes() & FIELD_ATTRIBUTE_LITERAL != 0) {
+        return Some("literal");
+    }
+    if offset == THREAD_STATIC_OFFSET {
+        return Some("thread_static");
+    }
+    let is_static = ty?.attributes() & FIELD_ATTRIBUTE_STATIC != 0;
+    match is_static {
+        true if offset >= 0 => Some("static"),
+        false if offset >= OBJECT_HEADER_SIZE => Some("instance"),
+        _ => None,
+    }
+}
+
+/// An `Il2CppType`: a word whose meaning depends on the type code, then a word of bits.
+struct TypeInfo {
+    address: u64,
+    data: u64,
+    bits: u32,
+}
+
+impl TypeInfo {
+    fn read(root: &dyn MemoryAccess, address: u64, stage: &'static str) -> Result<Self, Value> {
+        if !plausible_pointer(address) {
+            let message = "the type pointer is not an aligned user-space address";
+            return Err(invalid_class(stage, address, message));
+        }
+        let bytes = unity_bytes(root, address, 0, 12, stage)?;
+        Ok(Self {
+            address,
+            data: word(&bytes, 0),
+            bits: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        })
+    }
+
+    fn attributes(&self) -> u32 {
+        self.bits & 0xffff
+    }
+
+    fn code(&self) -> u8 {
+        (self.bits >> 16) as u8
+    }
+
+    /// Whether this is a by-reference type and a value type, each `None` if not established.
+    ///
+    /// The last byte differs between IL2CPP versions. Older ones have 6 bits of modifiers, then
+    /// `byref` and `pinned`. Newer ones have 5, then `byref`, `pinned` and `valuetype`. A field is
+    /// never pinned, so the top bit is only set in the newer layout, which sets it for every value
+    /// type. A value type without it is thus in the older layout.
+    fn flags(&self) -> (Option<bool>, Option<bool>) {
+        let bit = |at: u32| self.bits >> (24 + at) & 1 != 0;
+        if bit(7) {
+            return (Some(bit(5)), Some(true));
+        }
+        let value_type = match self.code() {
+            // The primitives, VALUETYPE, TYPEDBYREF, I and U.
+            0x02..=0x0d | 0x11 | 0x16 | 0x18 | 0x19 => return (Some(bit(6)), Some(true)),
+            // STRING, PTR, CLASS, ARRAY, FNPTR, OBJECT and SZARRAY.
+            0x0e | TYPE_PTR | 0x12 | 0x14 | 0x1b | 0x1c | TYPE_SZARRAY => Some(false),
+            _ => None,
+        };
+        let by_ref = (!bit(5) && !bit(6)).then_some(false);
+        (by_ref, value_type)
+    }
+
+    /// The raw metadata, and what it says for certain.
+    fn summary(&self) -> Value {
+        let mut out = json!({
+            "code": format!("0x{:x}", self.code()),
+            "data": format!("0x{:x}", self.data),
+            "bits": format!("0x{:08x}", self.bits),
+        });
+        if let Some(kind) = kind(self.code()) {
+            out["kind"] = json!(kind);
+        }
+        let (by_ref, value_type) = self.flags();
+        if let Some(by_ref) = by_ref {
+            out["byref"] = json!(by_ref);
+        }
+        if let Some(value_type) = value_type {
+            out["value_type"] = json!(value_type);
+        }
+        out
+    }
+
+    /// The summary, with the class of a generic instance, or the element of an array or pointer.
+    /// For the other types `data` is an index or handle into the metadata, which names no class.
+    fn report(&self, root: &dyn MemoryAccess) -> Value {
+        let mut out = self.summary();
+        match self.code() {
+            TYPE_GENERIC_INSTANCE => match self.generic_class(root) {
+                Ok(Some(class)) => out["class"] = class,
+                Ok(None) => {}
+                Err(error) => out["class_error"] = error,
+            },
+            TYPE_PTR | TYPE_SZARRAY => {
+                match Self::read(root, self.data, "managed_field_element_type") {
+                    Ok(element) => {
+                        out["element"] = element.summary();
+                        out["element"]["address"] = json!(format!("0x{:x}", element.address));
+                    }
+                    Err(error) => out["element_error"] = error,
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The class that IL2CPP made for this generic instance, or `None` if it has not yet.
+    fn generic_class(&self, root: &dyn MemoryAccess) -> Result<Option<Value>, Value> {
+        const STAGE: &str = "managed_field_generic_class";
+        if !plausible_pointer(self.data) {
+            let message = "the generic class is not at an aligned user-space address";
+            return Err(invalid_class(STAGE, self.data, message));
+        }
+        let class = unity_pointer(root, self.data, 0x18, STAGE)?;
+        if class == 0 {
+            return Ok(None);
+        }
+        // The class points back to the instance it was made for.
+        if !plausible_pointer(class) || unity_pointer(root, class, 0x60, STAGE)? != self.data {
+            let message = "the cached class is not one of this generic instance";
+            return Err(invalid_class(STAGE, class, message));
+        }
+        let mut identity = class_identity(root, class)?;
+        identity["class"] = json!(format!("0x{class:x}"));
+        Ok(Some(identity))
+    }
+}
+
+/// The ECMA-335 element type of a type code.
+fn kind(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0x01 => "void",
+        0x02 => "boolean",
+        0x03 => "char",
+        0x04 => "i1",
+        0x05 => "u1",
+        0x06 => "i2",
+        0x07 => "u2",
+        0x08 => "i4",
+        0x09 => "u4",
+        0x0a => "i8",
+        0x0b => "u8",
+        0x0c => "r4",
+        0x0d => "r8",
+        0x0e => "string",
+        TYPE_PTR => "ptr",
+        0x11 => "valuetype",
+        0x12 => "class",
+        0x13 => "var",
+        0x14 => "array",
+        TYPE_GENERIC_INSTANCE => "genericinst",
+        0x16 => "typedbyref",
+        0x18 => "i",
+        0x19 => "u",
+        0x1b => "fnptr",
+        0x1c => "object",
+        TYPE_SZARRAY => "szarray",
+        0x1e => "mvar",
+        _ => return None,
+    })
+}
