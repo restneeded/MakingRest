@@ -29,11 +29,11 @@ pub(super) fn add_enabled(
     out: &mut Value,
 ) {
     let state = class.and_then(|class| {
-        if !is_behaviour(root, class)? {
+        if find_base(root, class, "Behaviour", PARENT_STAGE)?.is_none() {
             return Ok(None);
         }
         // The one Behaviour with a `GetEnabled` of its own, which is always true. It is sealed.
-        if class_is(root, class, "CompositeCollider2D")? {
+        if class_is(root, class, "CompositeCollider2D", PARENT_STAGE)? {
             return Ok(Some(true));
         }
         enabled(root, native).map(Some)
@@ -59,8 +59,13 @@ fn enabled(root: &dyn MemoryAccess, native: u64) -> Result<bool, Value> {
     }
 }
 
-/// Whether the IL2CPP class at `class` is `UnityEngine.Behaviour` or inherits from it.
-fn is_behaviour(root: &dyn MemoryAccess, mut class: u64) -> Result<bool, Value> {
+/// The class called `name` in `UnityEngine` that the IL2CPP class at `class` is or inherits from.
+pub(super) fn find_base(
+    root: &dyn MemoryAccess,
+    mut class: u64,
+    name: &str,
+    stage: &'static str,
+) -> Result<Option<u64>, Value> {
     let mut visited = HashSet::new();
     while class != 0 {
         let problem = if !plausible_pointer(class) {
@@ -73,37 +78,47 @@ fn is_behaviour(root: &dyn MemoryAccess, mut class: u64) -> Result<bool, Value> 
             ""
         };
         if !problem.is_empty() {
-            return Err(invalid_class(PARENT_STAGE, class, problem));
+            return Err(invalid_class(stage, class, problem));
         }
         visited.insert(class);
-        if class_is(root, class, "Behaviour")? {
-            return Ok(true);
+        if class_is(root, class, name, stage)? {
+            return Ok(Some(class));
         }
-        class = unity_pointer(root, class, 0x58, PARENT_STAGE)?;
+        class = unity_pointer(root, class, 0x58, stage)?;
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether the IL2CPP class at `class` is the one of this name in `UnityEngine`.
-fn class_is(root: &dyn MemoryAccess, class: u64, name: &str) -> Result<bool, Value> {
-    Ok(text_is(root, class, 0x10, name)? && text_is(root, class, 0x18, "UnityEngine")?)
+fn class_is(
+    root: &dyn MemoryAccess,
+    class: u64,
+    name: &str,
+    stage: &'static str,
+) -> Result<bool, Value> {
+    Ok(text_is(root, class, 0x10, name, stage)?
+        && text_is(root, class, 0x18, "UnityEngine", stage)?)
 }
 
 /// Whether the string that a class points to at `offset` is `wanted`. Any other bytes are only
 /// different, as the name of an obfuscated class can be long or no valid text.
-fn text_is(root: &dyn MemoryAccess, class: u64, offset: u64, wanted: &str) -> Result<bool, Value> {
-    let address = unity_pointer(root, class, offset, PARENT_STAGE)?;
+fn text_is(
+    root: &dyn MemoryAccess,
+    class: u64,
+    offset: u64,
+    wanted: &str,
+    stage: &'static str,
+) -> Result<bool, Value> {
+    let address = unity_pointer(root, class, offset, stage)?;
     if !USER_SPACE.contains(&address) {
         let message = "the string pointer is not a user-space address";
-        return Err(invalid_class(PARENT_STAGE, address, message));
+        return Err(invalid_class(stage, address, message));
     }
     let wanted = [wanted.as_bytes(), &[0]].concat();
     let (bytes, error) = read_pages(root, address, wanted.len());
     match error {
         // What was read before the failure can already be different.
-        Some(error) if wanted.starts_with(&bytes) => {
-            Err(staged_error(PARENT_STAGE, address, error))
-        }
+        Some(error) if wanted.starts_with(&bytes) => Err(staged_error(stage, address, error)),
         _ => Ok(bytes == wanted),
     }
 }

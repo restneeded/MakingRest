@@ -320,7 +320,7 @@ pub fn managed_snapshot(
 }
 
 /// The code and message of an error in `report` that is one of the bridge itself.
-fn bridge_failure(report: &Value) -> Option<(&str, &str)> {
+pub(crate) fn bridge_failure(report: &Value) -> Option<(&str, &str)> {
     match report {
         Value::Object(fields) => {
             if let (Some(code), Some(message)) = (

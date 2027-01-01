@@ -40,6 +40,8 @@ const FIELD_ATTRIBUTE_LITERAL: u32 = 0x40;
 
 const TYPE_PTR: u8 = 0x0f;
 const TYPE_GENERIC_INSTANCE: u8 = 0x15;
+/// An `IntPtr`.
+const TYPE_I: u8 = 0x18;
 const TYPE_SZARRAY: u8 = 0x1d;
 
 /// Reports the concrete class of the managed object at `object`, and the fields of that class and
@@ -315,6 +317,36 @@ fn add_fields(
         return Err(staged_error(ARRAY_STAGE, array, error));
     }
     Ok(wanted < count)
+}
+
+/// Where a managed object has the address of its native one. `class` is `UnityEngine.Object`, which
+/// declares the field.
+pub(super) fn cached_pointer_offset(root: &dyn MemoryAccess, class: u64) -> Result<u64, Value> {
+    const STAGE: &str = "cached_pointer_field";
+    let found = class_fields(root, class, MAX_FIELDS);
+    // A field whose name cannot be read may be the one.
+    let mut unnamed = None;
+    for field in &found.fields {
+        match managed_text(root, word(&field.bytes, 0), FIELD_NAME_SIZE, STAGE) {
+            Ok(name) if name == "m_CachedPtr" => {}
+            Ok(_) => continue,
+            Err(error) => {
+                unnamed.get_or_insert(error);
+                continue;
+            }
+        }
+        let offset = i32::from_le_bytes(field.bytes[0x18..0x1c].try_into().unwrap());
+        let ty = TypeInfo::read(root, word(&field.bytes, 8), STAGE)?;
+        if placement(offset, Some(&ty)) != Some("instance") || ty.code() != TYPE_I {
+            let message = "m_CachedPtr is not an IntPtr in the object";
+            return Err(invalid_class(STAGE, field.address, message));
+        }
+        return Ok(offset as u64);
+    }
+    Err(found
+        .error
+        .or(unnamed)
+        .unwrap_or_else(|| invalid_class(STAGE, class, "UnityEngine.Object has no m_CachedPtr")))
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {

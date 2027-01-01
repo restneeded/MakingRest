@@ -92,6 +92,9 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
         &["mem", "unity-diff", "--before", "a"],
+        &["mem", "unity-watch", "--addr", "0x10000"],
+        &["mem", "unity-watch", "--frames", "2"],
+        &["mem", "unity-watch", "--addr", "0x10000", "--frames", "-1"],
         &["mem", "unity-gameobjects", "--gom", "1", "--rva", "1"],
     ] {
         let value = env.fails(args, 2, "InvalidArgument");
@@ -219,6 +222,56 @@ fn every_command_family_fails_with_the_envelope() {
         (
             &["mem", "unity-diff", "--before", "a", "--after", "b"],
             "SnapshotReadFailed",
+        ),
+        (
+            &["mem", "unity-watch", "--addr", "0x10000", "--frames", "0"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-watch", "--addr", "0x10000", "--frames", "65"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem",
+                "unity-watch",
+                "--addr",
+                "0x10000",
+                "--frames",
+                "2",
+                "--interval-ms",
+                "60001",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-watch", "--addr", "0x10004", "--frames", "2"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem",
+                "unity-watch",
+                "--addr",
+                "0x10000",
+                "--frames",
+                "2",
+                "--select",
+                "fields[",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem",
+                "unity-watch",
+                "--session",
+                "--addr",
+                "0x10000",
+                "--frames",
+                "2",
+            ],
+            "SessionMissing",
         ),
         (&["mem", "scan", "--value", "1"], "InvalidArgument"),
         (&["mem", "snap", "--tag", "../x"], "InvalidArgument"),

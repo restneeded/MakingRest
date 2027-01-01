@@ -3142,6 +3142,133 @@ fn managed_snapshots_of_a_dma_target_are_compared() {
     env.no_local_provider_was_used();
 }
 
+/// A managed object of a class that inherits `UnityEngine.Object`, with a native one.
+fn native_object(memory: &mut UnityMemory) -> u64 {
+    let system = memory.class("System", "Object", 0);
+    let engine = memory.class("UnityEngine", "Object", system);
+    memory.fields(engine, &[("m_CachedPtr", 0x10, 0x18 << 16, 0)]);
+    let class = memory.class("Game", "Unit", engine);
+    memory.fields(class, &[("health", 0x18, 0x08 << 16, 0)]);
+    let native = memory.allocate(0x40);
+    memory.put(native + 8, &(-70i32).to_le_bytes());
+    let object = memory.instance(class);
+    memory.pointer(object + 0x10, native);
+    memory.allocate(0x200);
+    object
+}
+
+#[test]
+fn a_managed_watch_is_the_same_from_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = native_object(memory));
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(native_object(&mut memory), object);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let watch = |env: &Env, object: u64, target: &[&str]| {
+        let at = format!("0x{object:x}");
+        let args = ["mem", "unity-watch", "--frames", "3", "--addr", &at];
+        env.dma_ok(&mount, &[&args, target].concat())
+    };
+    let pid = pid();
+    for select in [&[][..], &["--select", "fields[1].value"]] {
+        let dma = watch(&env, object, &[&["--session"], select].concat());
+        assert_eq!(dma["provider"], "dma", "{dma}");
+        assert_eq!(dma["warning"], Value::Null, "{dma}");
+        assert_eq!(dma["interval_ms"], 0, "{dma}");
+        assert_eq!(
+            dma["result"]["events"],
+            json!({"baseline": 1, "unchanged": 2})
+        );
+        let identity = &dma["result"]["frames"][2]["identity"];
+        assert_eq!(identity["native"]["instance_id"], -70, "{dma}");
+
+        let target = ["--pid", &pid, "--root", "process"];
+        let mut local = watch(
+            &Env::new(),
+            object - BASE + moved,
+            &[&target, select].concat(),
+        );
+        assert_eq!(local["provider"], "process", "{local}");
+        assert!(local["process_start_time"].is_u64(), "{local}");
+        move_back(&mut local, moved, memory.0.len() as u64);
+        let untimed = |report: &Value| {
+            let mut result = report["result"].clone();
+            for frame in result["frames"].as_array_mut().unwrap() {
+                let frame = frame.as_object_mut().unwrap();
+                for key in ["started_at", "taken_at"] {
+                    assert!(frame.remove(key).unwrap().is_u64());
+                }
+            }
+            result
+        };
+        assert_eq!(untimed(&local), untimed(&dma));
+    }
+    std::hint::black_box(&words);
+
+    // The object has no native one any more, and then no class.
+    write_remote(&mount, object + 0x10, &[0; 8]);
+    let gone = watch(&env, object, &["--session"]);
+    assert_eq!(gone["result"]["terminated"]["reason"], "native_null");
+    assert!(gone["warning"].is_string(), "{gone}");
+    write_remote(&mount, object, &[0; 8]);
+    let at = format!("0x{object:x}");
+    let args = [
+        "mem",
+        "unity-watch",
+        "--session",
+        "--frames",
+        "3",
+        "--addr",
+        &at,
+    ];
+    env.dma_fails(&mount, &args, "ManagedObjectUnreadable");
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_managed_watch_opens_its_target_once() {
+    let args = [
+        "mem",
+        "unity-watch",
+        "--session",
+        "--addr",
+        "0x11000",
+        "--frames",
+        "8",
+        "--interval-ms",
+        "1",
+    ];
+    let env = Env::with_bridge("managed");
+    env.select_bridge();
+    let before = env.requests().matches("hello").count();
+    let (exit, value) = env.wb(&args);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["provider"], BRIDGE, "{value}");
+    assert_eq!(
+        value["result"]["events"],
+        json!({"baseline": 1, "changed": 7}),
+        "{value}"
+    );
+    assert_eq!(value["result"]["class_only"], true, "{value}");
+    assert_eq!(env.requests().matches("hello").count(), before + 1);
+
+    // A bridge that ends is not an object that disappears, and is not started again.
+    let env = Env::with_bridge("managed-exits");
+    env.select_bridge();
+    let before = env.requests().matches("hello").count();
+    let (exit, value) = env.wb(&args);
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert!(
+        value["code"].as_str().unwrap().starts_with("Bridge"),
+        "{value}"
+    );
+    assert_eq!(env.requests().matches("hello").count(), before + 1);
+}
+
 #[test]
 fn a_failed_managed_snapshot_keeps_the_one_with_its_tag() {
     let mut object = 0;

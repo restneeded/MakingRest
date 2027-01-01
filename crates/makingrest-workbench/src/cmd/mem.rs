@@ -15,7 +15,10 @@ use makingrest_access::unity::{
     GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_game_object,
     inspect_game_objects, inspect_managed_object, plausible_pointer,
 };
-use makingrest_access::{DiffFilter, ManagedSnapshot, Snapshot, decode, parse_path_offsets};
+use makingrest_access::{
+    DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, decode, parse_path_offsets,
+    watch_managed,
+};
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
 use makingrest_static::same_file;
@@ -114,6 +117,17 @@ pub enum MemCmd {
     /// but are `replaced`. Those of another target, launch, provider or class are refused.
     #[command(name = "unity-diff")]
     UnityDiff(MemUnityDiffArgs),
+    /// Sample one managed object 1 to 64 times and report what changed from each sample to the next,
+    /// as `mem unity-diff` does. Nothing is saved. Each of the `frames` has its index, `started_at`,
+    /// `taken_at` and an `event`. An object is known by its class and, if it inherits
+    /// `UnityEngine.Object`, by its native address and instance ID. Another one at the address is
+    /// `replaced`, one that is null or unreadable has `disappeared`, and the same instance ID with
+    /// another native object has `moved`. Nothing is compared across these. Sampling goes on after
+    /// an object disappears, and `terminated` says that it was still gone at the end. Up to 256
+    /// changes are listed in all, and `changes_truncated` counts the others. Without a native
+    /// object, another one of the same class is not noticed, as `class_only` says.
+    #[command(name = "unity-watch")]
+    UnityWatch(MemUnityWatchArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),
     /// Inspect one Unity character view and its native transform.
@@ -344,6 +358,24 @@ pub struct MemUnityDiffArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityWatchArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Managed object address, as for `mem unity-managed`.
+    #[arg(long)]
+    pub addr: String,
+    /// How many samples to take, 1 to 64.
+    #[arg(long)]
+    pub frames: usize,
+    /// How long to wait between two samples, up to 60000.
+    #[arg(long, default_value_t = 0)]
+    pub interval_ms: u64,
+    /// Up to 32 paths to compare instead of the whole report, as for `mem unity-snapshot`.
+    #[arg(long, num_args = 1.., value_name = "PATH")]
+    pub select: Vec<String>,
+}
+
+#[derive(Args)]
 pub struct MemUnityObjectsArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -451,6 +483,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::UnityManaged(args) => unity_managed(args),
         MemCmd::UnitySnapshot(args) => unity_snapshot(args),
         MemCmd::UnityDiff(args) => unity_diff(args),
+        MemCmd::UnityWatch(args) => unity_watch(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
         MemCmd::UnityObject(args) => unity_object(args),
         MemCmd::UnityTransform(args) => unity_transform(args),
@@ -630,6 +663,54 @@ fn unity_diff(args: MemUnityDiffArgs) -> Result<ExitCode, TypedFailure> {
         "object": after.object,
         "class": after.class,
         "type": after.ty,
+        "warning": warning,
+        "result": result,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_watch(args: MemUnityWatchArgs) -> Result<ExitCode, TypedFailure> {
+    let plan = WatchPlan::new(args.frames, args.interval_ms)?;
+    let object = managed_address(parse_num(&args.addr)?)?;
+    let select = match args.select.as_slice() {
+        [] => Vec::new(),
+        texts => select_argument(texts)?,
+    };
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let result = watch_managed(
+        target.root.as_ref(),
+        object,
+        &select,
+        plan,
+        std::thread::sleep,
+    )?;
+    let incomplete = |frame: &WatchFrame| frame.complete == Some(false);
+    let warning = if result.terminated.is_some() {
+        Some("the object was gone at the end, as `terminated` says; find the live object again")
+    } else if !result.missing.is_empty() {
+        Some(
+            "the report does not have the paths in `missing`; compare them with `mem unity-managed`",
+        )
+    } else if result.frames.iter().any(incomplete) {
+        Some(
+            "the classes or fields of the object could not all be read, so changes of some are not seen",
+        )
+    } else if result.class_only {
+        Some(
+            "the object has no native Unity object, so another one of its class at the address would look like changes",
+        )
+    } else {
+        None
+    };
+    common::print_json(&json!({
+        "ok": true,
+        "pid": pid,
+        "process_start_time": target.start_time,
+        "provider": target.provider,
+        "interval_ms": args.interval_ms,
+        "selected": select.len(),
         "warning": warning,
         "result": result,
     }))?;

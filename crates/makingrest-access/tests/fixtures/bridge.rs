@@ -10,6 +10,8 @@ use std::time::Duration;
 const BASE: u64 = 0x1000;
 /// How much the `large` modes serve instead of 64 bytes.
 const LARGE: usize = 10_000;
+/// The managed object of the `managed` modes, which has its one field at 0x10.
+const OBJECT: u64 = BASE + 0x1_0000;
 
 pub fn run(mode: &str, lock: Option<&str>) {
     let mut lock = lock.map(|path| {
@@ -20,6 +22,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
     let mut memory: Vec<u8> = match mode {
         "blank" => vec![0; 64],
         "image" => image(),
+        "managed" | "managed-exits" => managed(),
         _ if mode.starts_with("scene") => scene(mode),
         "large" | "large-gap" => (0..LARGE).map(|i| (i % 251) as u8).collect(),
         _ => (0..64).collect(),
@@ -41,6 +44,7 @@ pub fn run(mode: &str, lock: Option<&str>) {
                 hang();
             }
             _ => {
+                let mut ends = false;
                 let version = if mode == "old-version" { 1 } else { 2 };
                 let id = message["id"].as_u64().unwrap() + u64::from(mode == "wrong-id");
                 let response = answer(mode, op, request, &mut memory);
@@ -59,10 +63,21 @@ pub fn run(mode: &str, lock: Option<&str>) {
                         _ => {}
                     }
                 }
+                // The field of the managed object counts its reads.
+                if op == "read"
+                    && mode.starts_with("managed")
+                    && request["address"] == OBJECT + 0x10
+                {
+                    memory[0x1_0010] += 1;
+                    ends = mode == "managed-exits";
+                }
                 println!(
                     "{}",
                     json!({"version": version, "id": id, "response": response})
                 );
+                if ends {
+                    return;
+                }
             }
         }
     }
@@ -101,6 +116,34 @@ fn scene(mode: &str) -> Vec<u8> {
     for (axis, value) in [1f32, 1.0, depth].into_iter().enumerate() {
         put(0x130 + axis * 4, &value.to_le_bytes());
     }
+    memory
+}
+
+/// An object of a class `Unit` without a parent, whose field `health` is an `int`.
+fn managed() -> Vec<u8> {
+    let mut memory = vec![0; 0x1_0800];
+    let [class, names, field, ty] = [0x100, 0x280, 0x2c0, 0x300].map(|at| OBJECT + at);
+    let mut put = |at: u64, bytes: &[u8]| {
+        let at = (at - BASE) as usize;
+        memory[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    for (at, pointer) in [
+        (OBJECT, class),
+        (class + 0x10, names),
+        (class + 0x18, names + 0x10),
+        (class + 0x80, field),
+        (field, names + 0x20),
+        (field + 8, ty),
+        (field + 0x10, class),
+    ] {
+        put(at, &pointer.to_le_bytes());
+    }
+    put(class + 0x11a, &1u16.to_le_bytes());
+    put(names, b"Unit\0");
+    put(names + 0x10, b"Game\0");
+    put(names + 0x20, b"health\0");
+    put(field + 0x18, &0x10i32.to_le_bytes());
+    put(ty + 8, &(0x08u32 << 16).to_le_bytes());
     memory
 }
 

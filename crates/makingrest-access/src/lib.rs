@@ -4,6 +4,7 @@ pub mod classify;
 pub mod driver;
 pub mod evaluate;
 pub mod managed_snapshot;
+pub mod managed_watch;
 pub mod roots;
 pub mod scene;
 pub mod snapshot;
@@ -19,6 +20,7 @@ pub use evaluate::{
 pub use managed_snapshot::{
     ManagedChange, ManagedDiff, ManagedSnapshot, PathStep, diff_managed, managed_snapshot,
 };
+pub use managed_watch::{ManagedWatch, WatchEvent, WatchFrame, WatchPlan, watch_managed};
 pub use roots::process::ProcessRoot;
 pub use roots::{
     AttemptOutcome, AttemptStage, KnownBytes, MemoryAccess, ModuleInfo, ProviderAttempt,
