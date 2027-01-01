@@ -143,7 +143,7 @@ fn inspect_cmd(binary: &std::path::Path, want_die: bool) -> Result<ExitCode, Typ
 }
 
 /// The JSON of `--batch` or `--batch-file`, when one was given.
-fn batch_text(batch: Option<String>, file: Option<&Path>) -> WbResult<Option<String>> {
+pub(crate) fn batch_text(batch: Option<String>, file: Option<&Path>) -> WbResult<Option<String>> {
     let Some(file) = file else {
         return Ok(batch);
     };

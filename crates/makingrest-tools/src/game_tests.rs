@@ -771,6 +771,7 @@ const BATCHES: &[&str] = &[
     "db find",
     "static sig make --binary build/a.dll",
     "static sig find --module game.exe",
+    "mem batch --session",
 ];
 
 #[test]

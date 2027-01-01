@@ -460,6 +460,37 @@ fn a_batch_read_with_no_valid_entry_fails_before_the_target_is_opened() {
     }
 }
 
+#[test]
+fn a_bad_memory_batch_fails_before_the_target_is_opened() {
+    let env = Env::new();
+    let run = |text: &str| {
+        let file = env.file("ops.json", text);
+        // No target is given, which would be the failure if one was looked for.
+        let value = env.fails(
+            &["mem", "batch", "--batch-file", &file],
+            1,
+            "InvalidArgument",
+        );
+        value["message"].as_str().unwrap().to_string()
+    };
+    assert!(run("nope").contains("not a JSON array"));
+    assert!(run("[]").contains("no operations"));
+    let write = r#"[{"op":"modules"},{"op":"write","addr":"0x10"}]"#;
+    assert!(run(write).contains("batch operation 1: unknown variant"));
+    let many = vec![r#"{"op":"modules"}"#; 33].join(",");
+    assert!(run(&format!("[{many}]")).contains("33 operations"));
+    // A good batch is what gets the target looked for.
+    assert!(run(r#"[{"op":"modules"}]"#).contains("pid"));
+
+    let gone = env.path("gone.json").to_string_lossy().into_owned();
+    env.fails(
+        &["mem", "batch", "--batch-file", &gone],
+        1,
+        "FileReadFailed",
+    );
+    env.fails(&["mem", "batch", "--pid", "1"], 2, "InvalidArgument");
+}
+
 /// Reads this test's own process, so no target has to be started.
 #[test]
 #[cfg(windows)]

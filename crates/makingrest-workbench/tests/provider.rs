@@ -2118,6 +2118,43 @@ fn commands_on_a_dma_session_read_its_process_through_dma() {
 }
 
 #[test]
+fn a_memory_batch_on_a_dma_session_reads_through_dma() {
+    let (env, mount) = Env::with_dma_target();
+    let file = env.dir.path().join("ops.json");
+    let file = file.to_str().unwrap();
+    let args = ["mem", "batch", "--session", "--batch-file", file];
+    let ops = json!([
+        {"op": "read", "addr": "0x1130", "type": "f32"},
+        {"op": "read", "addr": "0x900000"},
+        {"op": "ptr", "base": "0x1060", "offsets": ["0x0"], "type": "u64"},
+        {"op": "struct", "addr": "0x1130", "layout": "x=0:f32,z=8:f32"},
+        {"op": "modules"},
+        {"op": "regions"},
+    ]);
+    // Windows PowerShell starts its UTF-8 files with a byte order mark.
+    std::fs::write(file, format!("\u{feff}{ops}")).unwrap();
+    let value = env.dma_ok(&mount, &args);
+    assert_eq!(value["pid"], REMOTE_PID, "{value}");
+    assert_eq!(value["root"]["kind"], "dma", "{value}");
+    assert_eq!(value["succeeded"], 5, "{value}");
+    assert_eq!(value["failed"], 1, "{value}");
+    let results = &value["results"];
+    assert_eq!(results[0]["value"]["value"], 1.0, "{value}");
+    assert_eq!(results[1]["ok"], false, "{value}");
+    assert_eq!(results[2]["value"]["value"], 0x1100, "{value}");
+    assert_eq!(results[3]["value"]["fields"][1]["value"], 2.0, "{value}");
+    assert_eq!(results[4]["value"]["modules"][0]["name"], "game.exe");
+    assert_eq!(results[5]["value"]["count"], 1, "{value}");
+
+    std::fs::write(file, r#"[{"op": "read", "addr": "0x900000"}]"#).unwrap();
+    let (exit, value) = env.wb_dma(&mount, &args);
+    assert_eq!(exit, 1, "{value}");
+    assert_eq!(value["code"], "BatchReadFailed", "{value}");
+    assert_eq!(value["results"][0]["ok"], false, "{value}");
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn a_stale_or_missing_dma_process_is_a_typed_error_for_every_command() {
     let (env, mount) = Env::with_dma_target();
     let process = mount.join("pid").join(REMOTE_PID.to_string());

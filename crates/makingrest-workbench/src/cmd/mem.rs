@@ -1,6 +1,7 @@
 //! `makingrest-wb mem ...`
 
 use crate::cmd::layout::Layouts;
+use crate::cmd::statics::batch_text;
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use crate::remote_target::local_copy;
@@ -18,7 +19,8 @@ use makingrest_static::signature::find_all;
 use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{BinaryId, BinaryInfo, TypedFailure, WbResult, now_ms};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -59,6 +61,8 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
+    /// Run up to 32 read, ptr, struct, modules and regions operations on one open target.
+    Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
@@ -159,6 +163,20 @@ pub struct MemStructArgs {
     pub rva: Option<String>,
     #[arg(long)]
     pub addr: Option<String>,
+}
+
+#[derive(Args)]
+pub struct MemBatchArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// UTF-8 JSON array of operations. Each has `op` and the options of that command:
+    /// `{"op":"read","module":"game.exe","rva":"0x10","type":"u32"}` (or `addr`; `len`),
+    /// `{"op":"ptr","base":"game.exe+0x10","offsets":["0x8"],"type":"f32"}`,
+    /// `{"op":"struct","addr":"0x1000","layout":"health=0x4:u32"}` (or `ptr`; `struct`),
+    /// `{"op":"modules"}`, `{"op":"regions"}`. The whole file is checked before the target is
+    /// opened. Results keep its order, and an operation that fails does not stop the others.
+    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
+    pub batch_file: PathBuf,
 }
 
 #[derive(Args)]
@@ -300,6 +318,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Modules(target) => modules(target),
         MemCmd::Ptr(args) => ptr(args),
         MemCmd::Struct(args) => read_struct(args),
+        MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
@@ -612,32 +631,63 @@ impl MemoryAccess for ListedOnce {
     }
 }
 
+/// The binaries behind the modules of a batch. Checking or identifying a module hashes its
+/// file, so each is done once.
+struct Binaries<'a> {
+    session: Option<&'a BinaryInfo>,
+    checked: HashMap<String, WbResult<()>>,
+    ids: HashMap<String, Option<String>>,
+}
+
+impl<'a> Binaries<'a> {
+    fn new(session: Option<&'a BinaryInfo>) -> Self {
+        Self {
+            session,
+            checked: HashMap::new(),
+            ids: HashMap::new(),
+        }
+    }
+
+    /// The virtual address of `address`, unless its module is no longer the session's binary.
+    fn resolve(&mut self, root: &ListedOnce, address: &AddressRef) -> WbResult<u64> {
+        if let Some(module) = address.module() {
+            self.checked
+                .entry(module.to_string())
+                .or_insert_with(|| {
+                    common::resolve_address(root, Some(module), Some(0), None).map(drop)
+                })
+                .clone()?;
+        }
+        makingrest_access::roots::resolve_address(root, address)
+    }
+
+    /// The binary that a finding in `module` belongs to.
+    fn id(&mut self, module: Option<&ModuleInfo>) -> Option<String> {
+        let Some(m) = module else {
+            return common::module_binary_id(None, self.session);
+        };
+        self.ids
+            .entry(m.path.clone())
+            .or_insert_with(|| common::module_binary_id(module, self.session))
+            .clone()
+    }
+}
+
 /// Resolves every entry, then reads those that resolved. The results are in entry order.
 fn read_entries(
     root: &ListedOnce,
     entries: &[(String, WbResult<BatchEntry>)],
     session_binary: Option<&BinaryInfo>,
 ) -> Vec<Value> {
-    // Checking a module against the session hashes its file, so each is checked once.
-    let mut checked: HashMap<&str, WbResult<()>> = HashMap::new();
+    let mut binaries = Binaries::new(session_binary);
     let resolved: Vec<WbResult<(u64, &BatchEntry)>> = entries
         .iter()
         .map(|(_, entry)| {
             let entry = entry.as_ref().map_err(Clone::clone)?;
-            if let Some(module) = entry.address.module() {
-                checked
-                    .entry(module)
-                    .or_insert_with(|| {
-                        common::resolve_address(root, Some(module), Some(0), None).map(drop)
-                    })
-                    .clone()?;
-            }
-            let va = makingrest_access::roots::resolve_address(root, &entry.address)?;
-            Ok((va, entry))
+            Ok((binaries.resolve(root, &entry.address)?, entry))
         })
         .collect();
 
-    let mut binary_ids: HashMap<String, Option<String>> = HashMap::new();
     entries
         .iter()
         .zip(resolved)
@@ -645,13 +695,7 @@ fn read_entries(
         .map(|(index, ((text, parsed), resolved))| {
             let read = resolved.and_then(|(va, entry)| {
                 read_typed(root, va, &entry.address, entry.ty, entry.len, |module| {
-                    let Some(m) = module else {
-                        return common::module_binary_id(None, session_binary);
-                    };
-                    binary_ids
-                        .entry(m.path.clone())
-                        .or_insert_with(|| common::module_binary_id(module, session_binary))
-                        .clone()
+                    binaries.id(module)
                 })
             });
             let mut result = read.unwrap_or_else(|e| {
@@ -791,38 +835,42 @@ fn write(args: MemWriteArgs) -> Result<ExitCode, TypedFailure> {
 
 fn regions(target: TargetArgs) -> Result<ExitCode, TypedFailure> {
     let (pid, root) = target.open()?;
-    let regions = root.regions()?;
-    common::print_json(&json!({
-        "ok": true,
-        "pid": pid,
-        "root": root.info(),
-        "count": regions.len(),
-        "regions": regions,
-    }))?;
+    let mut report = regions_report(root.as_ref())?;
+    report["pid"] = json!(pid);
+    report["root"] = json!(root.info());
+    common::print_json(&report)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn regions_report(root: &dyn MemoryAccess) -> WbResult<Value> {
+    let regions = root.regions()?;
+    Ok(json!({"ok": true, "count": regions.len(), "regions": regions}))
 }
 
 fn modules(target: TargetArgs) -> Result<ExitCode, TypedFailure> {
     let (pid, root) = target.open()?;
-    let modules = root.modules()?;
-    common::print_json(&json!({
-        "ok": true,
-        "pid": pid,
-        "root": root.info(),
-        "count": modules.len(),
-        "modules": modules,
-    }))?;
+    let mut report = modules_report(root.as_ref())?;
+    report["pid"] = json!(pid);
+    report["root"] = json!(root.info());
+    common::print_json(&report)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn modules_report(root: &dyn MemoryAccess) -> WbResult<Value> {
+    let modules = root.modules()?;
+    Ok(json!({"ok": true, "count": modules.len(), "modules": modules}))
 }
 
 /// Passes reads on to `root` and keeps the address and value of every pointer read, so that
 /// `mem ptr` can show the steps of a path.
-struct PointerLog {
-    root: Box<dyn MemoryAccess>,
+struct PointerLog<'a> {
+    /// Borrowed as mutable because a shared borrow of a root is not `Send`, which
+    /// `MemoryAccess` asks for.
+    root: &'a mut dyn MemoryAccess,
     pointers: RefCell<Vec<(u64, u64)>>,
 }
 
-impl MemoryAccess for PointerLog {
+impl MemoryAccess for PointerLog<'_> {
     fn info(&self) -> RootInfo {
         self.root.info()
     }
@@ -850,18 +898,37 @@ impl MemoryAccess for PointerLog {
 }
 
 fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
-    let (_pid, root) = args.target.open()?;
+    let (_pid, mut root) = args.target.open()?;
     let ty = parse_type(&args.ty)?;
     let offsets = parse_path_offsets(&args.offsets)?;
-    let base_ref = AddressRef::parse_loose(&args.base, args.module.as_deref()).map_err(|e| {
-        TypedFailure::invalid_argument(e, "write the base as module+0xRVA or 0xADDRESS")
+    let path = PointerPath::new(parse_base(&args.base, args.module.as_deref())?, offsets);
+    let report = ptr_report(root.as_mut(), &path, ty, args.len, |module| {
+        let session = common::load_session().ok().flatten();
+        common::module_binary_id(module, session.as_ref().and_then(|s| s.binary.as_ref()))
     })?;
-    let path = PointerPath::new(base_ref, offsets);
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_base(text: &str, module: Option<&str>) -> WbResult<AddressRef> {
+    AddressRef::parse_loose(text, module).map_err(|e| {
+        TypedFailure::invalid_argument(e, "write the base as module+0xRVA or 0xADDRESS")
+    })
+}
+
+/// Follows `path`, records the value at its end as a finding, and reports every step.
+fn ptr_report(
+    root: &mut dyn MemoryAccess,
+    path: &PointerPath,
+    ty: ValueType,
+    len: usize,
+    binary_id: impl FnOnce(Option<&ModuleInfo>) -> Option<String>,
+) -> WbResult<Value> {
     let log = PointerLog {
         root,
         pointers: RefCell::default(),
     };
-    let value_va = makingrest_access::resolve_pointer_path(&log, &path)?;
+    let value_va = makingrest_access::resolve_pointer_path(&log, path)?;
     let pointers = log.pointers.into_inner();
     let base_va = pointers.first().map_or(value_va, |(addr, _)| *addr);
     let mut steps: Vec<Value> = pointers
@@ -879,12 +946,8 @@ fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
         step["offset"] = json!(format!("0x{offset:x}"));
     }
     let (decoded, _raw, region, module) =
-        makingrest_access::read_value_at(log.root.as_ref(), value_va, ty, args.len)?;
-    let session = common::load_session().ok().flatten();
-    let binary_id = common::module_binary_id(
-        module.as_ref(),
-        session.as_ref().and_then(|s| s.binary.as_ref()),
-    );
+        makingrest_access::read_value_at(root, value_va, ty, len)?;
+    let binary_id = binary_id(module.as_ref());
     let finding = common::record_discovery(
         binary_id.as_deref(),
         "finding",
@@ -900,7 +963,7 @@ fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
         }),
         Some("mem ptr".into()),
     )?;
-    common::print_json(&json!({
+    Ok(json!({
         "ok": true,
         "base": path.base,
         "base_address": format!("0x{base_va:x}"),
@@ -914,8 +977,7 @@ fn ptr(args: MemPtrArgs) -> Result<ExitCode, TypedFailure> {
         "module": module,
         "binary_sha256": binary_id,
         "fact_id": finding,
-    }))?;
-    Ok(ExitCode::SUCCESS)
+    }))
 }
 
 fn parse_layout(text: &str) -> WbResult<Vec<(String, u64, ValueType)>> {
@@ -1100,9 +1162,7 @@ fn stored_class(
 fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
     let (_pid, root) = args.target.open()?;
     let base_ref = if let Some(ptr) = &args.ptr {
-        AddressRef::parse_loose(ptr, args.module.as_deref()).map_err(|e| {
-            TypedFailure::invalid_argument(e, "write the base as module+0xRVA or 0xADDRESS")
-        })?
+        parse_base(ptr, args.module.as_deref())?
     } else {
         resolve_from_args(
             root.as_ref(),
@@ -1112,22 +1172,42 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         )?
         .1
     };
-    let base_va = makingrest_access::roots::resolve_address(root.as_ref(), &base_ref)?;
-    let session = common::load_session().ok().flatten();
-    let binary_id = session
-        .as_ref()
-        .and_then(|s| s.binary.as_ref().map(|b| b.sha256.clone()));
+    let report = struct_report(
+        root.as_ref(),
+        &base_ref,
+        args.layout.as_deref(),
+        args.struct_name.as_deref(),
+        || {
+            let session = common::load_session().ok().flatten()?;
+            session.binary.map(|b| b.sha256)
+        },
+    )?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Reads the fields of `layout`, or those stored for `struct_name`, from the struct at
+/// `base_ref`. A field that cannot be read is reported beside the others.
+fn struct_report(
+    root: &dyn MemoryAccess,
+    base_ref: &AddressRef,
+    layout: Option<&str>,
+    struct_name: Option<&str>,
+    binary_id: impl FnOnce() -> Option<String>,
+) -> WbResult<Value> {
+    let base_va = makingrest_access::roots::resolve_address(root, base_ref)?;
+    let binary_id = binary_id();
 
     let mut statics = Vec::new();
     let mut known: Option<StoredClass> = None;
     let mut layouts = None;
     let mut missing = None;
-    let fields: Vec<StructField> = if let Some(layout) = &args.layout {
+    let fields: Vec<StructField> = if let Some(layout) = layout {
         parse_layout(layout)?
             .into_iter()
             .map(|(name, offset, ty)| StructField {
                 name,
-                class: args.struct_name.clone().unwrap_or_default(),
+                class: struct_name.unwrap_or_default().to_string(),
                 offset,
                 ty,
                 len: 256,
@@ -1135,7 +1215,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
                 confirms: Some(json!({"offset": offset, "ty": ty.to_string()})),
             })
             .collect()
-    } else if let Some(class) = &args.struct_name {
+    } else if let Some(class) = struct_name {
         let id = binary_id.as_deref().ok_or_else(|| {
             TypedFailure::new(
                 "SessionMissing",
@@ -1180,7 +1260,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
 
     let mut results = Vec::new();
     let mut confirmed = 0usize;
-    let mut db = if args.struct_name.is_some() {
+    let mut db = if struct_name.is_some() {
         Some(common::open_db()?)
     } else {
         None
@@ -1196,7 +1276,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
                 "check the struct base and field offsets",
             )
         })?;
-        let entry = match makingrest_access::read_value_at(root.as_ref(), va, *ty, field.len) {
+        let entry = match makingrest_access::read_value_at(root, va, *ty, field.len) {
             Ok((decoded, raw, _region, _module)) => {
                 if let (Some(db), Some(id), Some(value)) =
                     (db.as_mut(), binary_id.as_deref(), &field.confirms)
@@ -1235,7 +1315,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
                 if field.about["bit"].is_u64() {
                     entry["bit"] = field.about["bit"].clone();
                 }
-                if layouts.is_some() && args.struct_name.as_ref() != Some(&field.class) {
+                if layouts.is_some() && struct_name != Some(field.class.as_str()) {
                     entry["declared_by"] = field.class.clone().into();
                 }
                 if field.confirms.is_none() {
@@ -1262,7 +1342,7 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         "ok": true,
         "base": base_ref,
         "base_address": format!("0x{base_va:x}"),
-        "struct": args.struct_name,
+        "struct": struct_name,
         "confirmed": confirmed,
         "fields": results,
         "skipped_static": statics,
@@ -1283,8 +1363,336 @@ fn read_struct(args: MemStructArgs) -> Result<ExitCode, TypedFailure> {
         // Its fields are left out, as no dump that has it was imported.
         out["missing_base"] = base.into();
     }
-    common::print_json(&out)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(out)
+}
+
+/// The most operations of one `mem batch`.
+const MAX_BATCH_OPS: usize = 32;
+
+/// An address or offset of a batch file: `"0x10"`, `"16"`, or `16`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BatchNumber {
+    Number(u64),
+    Text(String),
+}
+
+impl BatchNumber {
+    fn get(&self) -> WbResult<u64> {
+        match self {
+            Self::Number(number) => Ok(*number),
+            Self::Text(text) => parse_num(text),
+        }
+    }
+}
+
+fn default_type() -> String {
+    "u32".into()
+}
+
+fn default_len() -> u64 {
+    256
+}
+
+/// One operation as a batch file gives it. The fields are the options of the command it is
+/// named after. The variants without fields have braces so that serde refuses extra ones.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum RawOp {
+    Read {
+        module: Option<String>,
+        rva: Option<BatchNumber>,
+        addr: Option<BatchNumber>,
+        #[serde(rename = "type", default = "default_type")]
+        ty: String,
+        #[serde(default = "default_len")]
+        len: u64,
+    },
+    Ptr {
+        base: String,
+        module: Option<String>,
+        #[serde(default)]
+        offsets: Vec<BatchNumber>,
+        #[serde(rename = "type", default = "default_type")]
+        ty: String,
+        #[serde(default = "default_len")]
+        len: u64,
+    },
+    Struct {
+        layout: Option<String>,
+        #[serde(rename = "struct")]
+        struct_name: Option<String>,
+        ptr: Option<String>,
+        module: Option<String>,
+        rva: Option<BatchNumber>,
+        addr: Option<BatchNumber>,
+    },
+    Modules {},
+    Regions {},
+}
+
+/// One checked operation. Only what the target holds can still make it fail.
+enum BatchOp {
+    Read(BatchEntry),
+    Ptr {
+        path: PointerPath,
+        ty: ValueType,
+        len: usize,
+    },
+    Struct {
+        base: AddressRef,
+        /// Whether the base was given as a module and an RVA, which `mem struct` checks
+        /// against the session's binary.
+        checked: bool,
+        layout: Option<String>,
+        struct_name: Option<String>,
+    },
+    Modules,
+    Regions,
+}
+
+impl BatchOp {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Read(_) => "read",
+            Self::Ptr { .. } => "ptr",
+            Self::Struct { .. } => "struct",
+            Self::Modules => "modules",
+            Self::Regions => "regions",
+        }
+    }
+
+    fn check(raw: RawOp) -> WbResult<Self> {
+        Ok(match raw {
+            RawOp::Read {
+                module,
+                rva,
+                addr,
+                ty,
+                len,
+            } => Self::Read(BatchEntry {
+                ty: parse_type(&ty)?,
+                address: batch_address(module, rva, addr)?,
+                len: batch_len(len)?,
+            }),
+            RawOp::Ptr {
+                base,
+                module,
+                offsets,
+                ty,
+                len,
+            } => Self::Ptr {
+                path: PointerPath::new(
+                    parse_base(&base, module.as_deref())?,
+                    offsets
+                        .iter()
+                        .map(BatchNumber::get)
+                        .collect::<WbResult<_>>()?,
+                ),
+                ty: parse_type(&ty)?,
+                len: batch_len(len)?,
+            },
+            RawOp::Struct {
+                layout,
+                struct_name,
+                ptr,
+                module,
+                rva,
+                addr,
+            } => {
+                match (&layout, &struct_name) {
+                    (Some(layout), _) => drop(parse_layout(layout)?),
+                    (None, Some(class)) if !class.trim().is_empty() => {}
+                    _ => {
+                        return Err(TypedFailure::invalid_argument(
+                            "no struct layout was given",
+                            "give `layout` as name=offset:type,... or `struct` as a class",
+                        ));
+                    }
+                }
+                let checked = ptr.is_none();
+                let base = match ptr {
+                    Some(_) if rva.is_some() || addr.is_some() => {
+                        return Err(TypedFailure::invalid_argument(
+                            "`ptr` was given with `rva` or `addr`",
+                            "give one base",
+                        ));
+                    }
+                    Some(ptr) => parse_base(&ptr, module.as_deref())?,
+                    None => batch_address(module, rva, addr)?,
+                };
+                Self::Struct {
+                    base,
+                    checked,
+                    layout,
+                    struct_name,
+                }
+            }
+            RawOp::Modules {} => Self::Modules,
+            RawOp::Regions {} => Self::Regions,
+        })
+    }
+
+    fn run(&self, root: &mut ListedOnce, binaries: &mut Binaries) -> WbResult<Value> {
+        match self {
+            Self::Read(entry) => {
+                let va = binaries.resolve(root, &entry.address)?;
+                read_typed(root, va, &entry.address, entry.ty, entry.len, |module| {
+                    binaries.id(module)
+                })
+            }
+            Self::Ptr { path, ty, len } => {
+                ptr_report(root, path, *ty, *len, |module| binaries.id(module))
+            }
+            Self::Struct {
+                base,
+                checked,
+                layout,
+                struct_name,
+            } => {
+                if *checked {
+                    binaries.resolve(root, base)?;
+                }
+                struct_report(
+                    root,
+                    base,
+                    layout.as_deref(),
+                    struct_name.as_deref(),
+                    || binaries.session.map(|b| b.sha256.clone()),
+                )
+            }
+            Self::Modules => modules_report(root),
+            Self::Regions => regions_report(root),
+        }
+    }
+}
+
+fn batch_address(
+    module: Option<String>,
+    rva: Option<BatchNumber>,
+    addr: Option<BatchNumber>,
+) -> WbResult<AddressRef> {
+    match (module, rva, addr) {
+        (Some(module), Some(rva), None) if !module.trim().is_empty() => {
+            Ok(AddressRef::module_rva(module, rva.get()?))
+        }
+        (None, None, Some(addr)) => Ok(AddressRef::absolute(addr.get()?)),
+        _ => Err(TypedFailure::invalid_argument(
+            "the address is incomplete or ambiguous",
+            "give `module` and `rva`, or `addr` without `module`",
+        )),
+    }
+}
+
+fn batch_len(len: u64) -> WbResult<usize> {
+    if !(1..=MAX_ENTRY_LEN).contains(&len) {
+        return Err(TypedFailure::invalid_argument(
+            format!("length {len} is not between 1 and {MAX_ENTRY_LEN}"),
+            "give a shorter `len`",
+        ));
+    }
+    Ok(len as usize)
+}
+
+/// Parses and checks the whole batch, so that a mistake in it is found before the target is
+/// opened.
+fn parse_batch(text: &str) -> WbResult<Vec<BatchOp>> {
+    let invalid = |message: String| {
+        TypedFailure::invalid_argument(
+            message,
+            "pass a file with a JSON array like [{\"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"struct\", \"addr\": \"0x1000\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"modules\"}, {\"op\": \"regions\"}]",
+        )
+    };
+    // Objects first: serde would also take an array for an operation.
+    let raw: Vec<Map<String, Value>> = serde_json::from_str(text)
+        .map_err(|e| invalid(format!("the batch is not a JSON array of objects: {e}")))?;
+    if raw.is_empty() {
+        return Err(invalid("the batch has no operations".into()));
+    }
+    if raw.len() > MAX_BATCH_OPS {
+        return Err(invalid(format!(
+            "the batch has {} operations, and at most {MAX_BATCH_OPS} are allowed",
+            raw.len()
+        )));
+    }
+    raw.into_iter()
+        .enumerate()
+        .map(|(index, op)| {
+            let raw: RawOp = serde_json::from_value(Value::Object(op))
+                .map_err(|e| invalid(format!("batch operation {index}: {e}")))?;
+            BatchOp::check(raw).map_err(|e| {
+                TypedFailure::invalid_argument(
+                    format!("batch operation {index}: {}", e.message),
+                    e.fix,
+                )
+            })
+        })
+        .collect()
+}
+
+/// Runs the operations of a batch in order on one open target. When none succeeds the report
+/// is a `BatchReadFailed` envelope with the same fields.
+fn batch_report(
+    text: &str,
+    open: impl FnOnce() -> WbResult<(u32, Box<dyn MemoryAccess>)>,
+    session_binary: impl FnOnce() -> Option<BinaryInfo>,
+) -> WbResult<Value> {
+    let ops = parse_batch(text)?;
+    let (pid, root) = open()?;
+    let mut root = ListedOnce::new(root);
+    let session_binary = session_binary();
+    let mut binaries = Binaries::new(session_binary.as_ref());
+    let mut succeeded = 0usize;
+    let results: Vec<Value> = ops
+        .iter()
+        .enumerate()
+        .map(|(index, op)| {
+            let about = json!({"index": index, "op": op.name()});
+            match op.run(&mut root, &mut binaries) {
+                Ok(value) => {
+                    succeeded += 1;
+                    let mut result = about;
+                    result["ok"] = true.into();
+                    result["value"] = value;
+                    result
+                }
+                Err(e) => ErrorEnvelope::from(e).with_result(about),
+            }
+        })
+        .collect();
+    let report = json!({
+        "ok": true,
+        "pid": pid,
+        "root": root.info(),
+        "count": results.len(),
+        "succeeded": succeeded,
+        "failed": results.len() - succeeded,
+        "results": results,
+    });
+    if succeeded == 0 {
+        let failure = TypedFailure::new(
+            "BatchReadFailed",
+            "no operation of the batch succeeded",
+            "see `results` for what is wrong with each",
+        );
+        return Ok(ErrorEnvelope::from(failure).with_result(report));
+    }
+    Ok(report)
+}
+
+fn batch(args: MemBatchArgs) -> Result<ExitCode, TypedFailure> {
+    let text = batch_text(None, Some(&args.batch_file))?.unwrap_or_default();
+    let report = batch_report(
+        &text,
+        || args.target.open(),
+        || common::load_session().ok().flatten().and_then(|s| s.binary),
+    )?;
+    common::print_json(&report)?;
+    Ok(if report["ok"] == true {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn scan(args: MemScanArgs) -> Result<ExitCode, TypedFailure> {
@@ -1725,6 +2133,140 @@ mod tests {
             assert_eq!(results[index]["code"], code, "{}", results[index]);
         }
         assert_eq!(results[3]["address_ref"]["module"], "missing.dll");
+    }
+
+    #[test]
+    fn a_mixed_batch_opens_the_target_once_and_keeps_the_order() {
+        let calls = Arc::new(Calls::default());
+        let opened = AtomicUsize::new(0);
+        let ops = json!([
+            {"op": "regions"},
+            {"op": "read", "module": "fake.dll", "rva": "0x3", "type": "u8"},
+            {"op": "read", "addr": "0x9000"},
+            {"op": "ptr", "base": "fake.dll+0x4", "type": "u16"},
+            {"op": "ptr", "base": "0x1000", "offsets": ["0x8", 16]},
+            {"op": "struct", "addr": 0x1000, "layout": "a=0x1:u8,b=0x100:u8"},
+            {"op": "struct", "ptr": "missing.dll+0x0", "layout": "a=0:u8"},
+            {"op": "modules"},
+        ]);
+        let report = batch_report(
+            &ops.to_string(),
+            || {
+                opened.fetch_add(1, Ordering::Relaxed);
+                Ok((7, Box::new(FakeRoot(calls.clone()))))
+            },
+            || None,
+        )
+        .unwrap();
+
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.modules.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.regions.load(Ordering::Relaxed), 1);
+        let keys: Vec<&String> = report.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "count",
+                "failed",
+                "ok",
+                "pid",
+                "results",
+                "root",
+                "succeeded"
+            ]
+        );
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["pid"], 7);
+        assert_eq!(report["count"], 8);
+        assert_eq!(report["succeeded"], 5);
+        assert_eq!(report["failed"], 3);
+        let results = report["results"].as_array().unwrap();
+        for (index, (result, op)) in results.iter().zip(ops.as_array().unwrap()).enumerate() {
+            assert_eq!(result["index"], index);
+            assert_eq!(result["op"], op["op"]);
+        }
+        assert_eq!(results[0]["value"]["count"], 1);
+        assert_eq!(results[1]["value"]["value"], 3);
+        assert_eq!(results[3]["value"]["value"], 0x0504);
+        let fields = &results[5]["value"]["fields"];
+        assert_eq!(fields[0]["value"], 1);
+        assert_failed_result(&fields[1]);
+        assert_eq!(results[7]["value"]["modules"][0]["name"], "fake.dll");
+        for (index, code) in [
+            (2, "ReadFailed"),
+            (4, "PointerUnreadable"),
+            (6, "ModuleNotFound"),
+        ] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], code, "{}", results[index]);
+            assert!(results[index].get("value").is_none());
+        }
+    }
+
+    #[test]
+    fn a_batch_where_everything_fails_keeps_its_results() {
+        let calls = Arc::new(Calls::default());
+        let report = batch_report(
+            r#"[{"op": "read", "addr": "0x10"}, {"op": "ptr", "base": "no.dll+0x1"}]"#,
+            || Ok((7, Box::new(FakeRoot(calls)))),
+            || None,
+        )
+        .unwrap();
+        assert_failed_result(&report);
+        assert_eq!(report["code"], "BatchReadFailed");
+        assert_eq!(report["pid"], 7);
+        assert_eq!(report["succeeded"], 0);
+        assert_eq!(report["failed"], 2);
+        assert_eq!(report["results"][0]["code"], "ReadFailed");
+        assert_eq!(report["results"][1]["code"], "ModuleNotFound");
+    }
+
+    #[test]
+    fn a_bad_batch_does_not_open_the_target() {
+        let refused = |text: &str| {
+            let failure = batch_report(text, || panic!("opened for {text}"), || None);
+            let failure = failure.unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument", "{text}");
+            failure.message
+        };
+        for text in ["", "{", "{}", "[]", "[1]", r#"[["modules"]]"#] {
+            refused(text);
+        }
+        for op in [
+            json!({}),
+            json!({"op": "write", "addr": "0x10", "value": "1"}),
+            json!({"op": "snap", "tag": "a"}),
+            json!({"op": "Read", "addr": "0x10"}),
+            json!({"op": "modules", "pid": 1}),
+            json!({"op": "regions", "x": 1}),
+            json!({"op": "read"}),
+            json!({"op": "read", "addr": "zz"}),
+            json!({"op": "read", "addr": -1}),
+            json!({"op": "read", "module": "a.dll"}),
+            json!({"op": "read", "module": "", "rva": 1}),
+            json!({"op": "read", "module": "a.dll", "rva": 1, "addr": 1}),
+            json!({"op": "read", "addr": 1, "type": "nope"}),
+            json!({"op": "read", "addr": 1, "len": 0}),
+            json!({"op": "read", "addr": 1, "len": MAX_ENTRY_LEN + 1}),
+            json!({"op": "read", "addr": 1, "value": 1}),
+            json!({"op": "ptr"}),
+            json!({"op": "ptr", "base": "+0x1"}),
+            json!({"op": "ptr", "base": "0x1", "offsets": ["zz"]}),
+            json!({"op": "ptr", "base": "0x1", "type": "nope"}),
+            json!({"op": "struct", "addr": 1}),
+            json!({"op": "struct", "addr": 1, "struct": " "}),
+            json!({"op": "struct", "addr": 1, "layout": "a"}),
+            json!({"op": "struct", "layout": "a=0:u8"}),
+            json!({"op": "struct", "ptr": "0x1", "addr": 1, "layout": "a=0:u8"}),
+        ] {
+            // A good operation before it does not get the target opened either.
+            let message = refused(&json!([{"op": "modules"}, op]).to_string());
+            assert!(message.starts_with("batch operation 1: "), "{message}");
+        }
+
+        let many = |count: usize| json!(vec![json!({"op": "modules"}); count]).to_string();
+        assert!(refused(&many(MAX_BATCH_OPS + 1)).contains("33"));
+        assert_eq!(parse_batch(&many(MAX_BATCH_OPS)).unwrap().len(), 32);
     }
 
     #[test]

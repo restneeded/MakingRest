@@ -948,6 +948,80 @@ fn one_batch_read_reports_each_entry_like_a_single_read() {
 
 #[test]
 #[cfg(windows)]
+fn a_memory_batch_reports_what_the_single_commands_do() {
+    let env = Env::new();
+    let fixture = Fixture::start();
+    let pid = fixture.pid().to_string();
+    let module = "makingrest-target-fixture.exe";
+    let rva = fixture.rva("HEALTH_RVA");
+    let base = format!("{module}+{rva}");
+    let layout = "health=0:u32";
+    env.ok_json(&["session", "init", "--pid", &pid]);
+
+    let file = env.dir.path().join("ops.json");
+    let ops = serde_json::json!([
+        {"op": "struct", "module": module, "rva": rva, "layout": layout},
+        {"op": "read", "module": module, "rva": rva},
+        {"op": "read", "module": "no-such.dll", "rva": 0},
+        {"op": "ptr", "base": base},
+        {"op": "modules"},
+    ]);
+    std::fs::write(&file, ops.to_string()).unwrap();
+    let batch = [
+        "mem",
+        "batch",
+        "--session",
+        "--batch-file",
+        file.to_str().unwrap(),
+    ];
+    let report = env.ok_json(&batch);
+    assert_eq!(report["pid"], fixture.pid());
+    assert_eq!(report["succeeded"], 4);
+    assert_eq!(report["failed"], 1);
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results[2]["code"], "ModuleNotFound");
+    assert_eq!(results[1]["value"]["value"], 100);
+
+    let singles: [(usize, &[&str]); 4] = [
+        (
+            0,
+            &[
+                "struct", "--module", module, "--rva", &rva, "--layout", layout,
+            ],
+        ),
+        (1, &["read", "--module", module, "--rva", &rva]),
+        (3, &["ptr", "--base", &base]),
+        (4, &["modules"]),
+    ];
+    for (index, command) in singles {
+        let mut args = vec!["mem"];
+        args.extend(command);
+        args.push("--session");
+        let single = env.ok_json(&args);
+        // The batch has the target once, and each finding is stored anew.
+        for (key, value) in single.as_object().unwrap() {
+            match key.as_str() {
+                "pid" | "root" => assert_eq!(&report[key], value, "{command:?} {key}"),
+                "source" => {}
+                "fact_id" => assert!(results[index]["value"][key].is_i64()),
+                _ => assert_eq!(&results[index]["value"][key], value, "{command:?} {key}"),
+            }
+        }
+    }
+
+    // An updated module stops what `mem read` and `mem struct` check against the session.
+    let path = env.workbench.join("session.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stored["binary"]["sha256"] = "00".repeat(32).into();
+    std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let report = env.ok_json(&batch);
+    assert_eq!(report["results"][0]["code"], "BinaryChanged");
+    assert_eq!(report["results"][1]["code"], "BinaryChanged");
+    assert_eq!(report["results"][4]["ok"], true);
+}
+
+#[test]
+#[cfg(windows)]
 fn snapshot_comparisons_say_whether_they_are_of_one_launch() {
     let env = Env::new();
     let fixture = Fixture::start();
