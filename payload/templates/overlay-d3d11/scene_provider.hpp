@@ -620,7 +620,7 @@ void draw(DrawList& list, const std::vector<ScenePoint>& points) {
                 ? (y - top > 40.0f ? (y - top) * 0.25f : 10.0f)
                 : 32.0f;
             list.AddRect({x - half_width, top}, {x + half_width, y},
-                         color(point.visibility, kWorldColor), 0.0f, 0, 2.0f);
+                         color(point.visibility, kWorldColor), 0.0f, 2.0f);
         }
         if (point.head) {
             list.AddCircle({point.head->x, point.head->y}, 5.0f,

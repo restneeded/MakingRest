@@ -1,5 +1,6 @@
 #pragma once
 // Interactive semantic candidate finishing. The ordinary scene Provider remains independent.
+#include "imgui.h"
 #include "scene_provider.hpp"
 #include <array>
 #include <cstdio>
@@ -16,7 +17,7 @@ using Links = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
 namespace detail {
 using makingrest_scene::detail::Cursor;
 using makingrest_scene::detail::Handle;
-using makingrest_scene::detail::LineReader;
+using makingrest_scene::LineReader;
 using makingrest_scene::detail::read_point;
 
 bool read_joint(Cursor& cursor, std::vector<Candidate>& joints) {

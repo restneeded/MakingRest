@@ -1068,6 +1068,12 @@ mod live {
         }
         if let Some(main) = main {
             std::fs::copy(main, dir.join("main.cpp")).unwrap();
+            // With no sources listed, the build uses the standard scaffold instead of the probe.
+            let spec = dir.join("cheat.toml");
+            let text = std::fs::read_to_string(&spec).unwrap();
+            let custom = text.replace("sources = []", "sources = [\"main.cpp\"]");
+            assert_ne!(text, custom);
+            std::fs::write(spec, custom).unwrap();
         }
         std::fs::copy(menu, env.workbench.join("menu.json")).unwrap();
         let out = dir.join("build");
@@ -1462,6 +1468,8 @@ mod live {
             .arg(sysroot.join("lib"))
             .arg("-I")
             .arg(repo().join("payload/templates/overlay-d3d11"))
+            .arg("-isystem")
+            .arg(staged.join("lib/imgui"))
             .arg(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/support/scene_provider_probe.cpp"),

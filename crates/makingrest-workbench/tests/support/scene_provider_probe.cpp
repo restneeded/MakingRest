@@ -136,8 +136,8 @@ struct FakeDrawList {
         calls.emplace_back(text);
     }
     void AddLine(Vec2 a, Vec2 b, std::uint32_t color) { add("line", a, b, color); }
-    void AddRect(Vec2 a, Vec2 b, std::uint32_t color, float = 0.0f, int = 0,
-                 float = 1.0f) {
+    void AddRect(Vec2 a, Vec2 b, std::uint32_t color, float = 0.0f, float = 1.0f,
+                 int = 0) {
         add("rect", a, b, color);
     }
     void AddCircle(Vec2 center, float radius, std::uint32_t color) {
@@ -180,7 +180,7 @@ static std::string bones_frame(const std::string& bones, const std::string& link
 }
 
 static Calls markers(const std::string& world, const std::string& head) {
-    return {"rect 95,95 105,105 " + world, "circle 100,50 5,5 " + head};
+    return {"rect 87.5,50 112.5,100 " + world, "circle 100,50 5,5 " + head};
 }
 
 static Calls with_lines(Calls lines) {
@@ -340,7 +340,7 @@ struct Stream {
         for (const ScenePoint& point : points) {
             if (!all.empty()) all += " ";
             const Calls calls = drawn(std::vector<ScenePoint>{point});
-            const std::string rect = point.world ? "rect -5,-5 5,5 " : "";
+            const std::string rect = point.world ? "rect -32,-150 32,0 " : "";
             Calls fresh{"line 0,0 5,10 visible", "line 5,10 10,20 occluded"};
             Calls stale{"line 0,0 10,20 unknown"};
             if (point.world) {
@@ -507,7 +507,7 @@ static void check_clock() {
         Stream stream;
         stream(timed("1000", unbound));
         stream.after(1000);
-        check(drawn(stream.points) == Calls{"rect -5,-5 5,5 world"},
+        check(drawn(stream.points) == Calls{"rect -32,-150 32,0 world"},
               "an unbound visibility keeps the default color");
     }
     {
@@ -539,6 +539,11 @@ static void check_finishing_parser() {
               joints[0].name == "head" && joints[0].screen && joints[0].screen->x == 4 &&
               selected[4] == std::optional<std::uint64_t>(1234) && links.size() == 1,
           "a finishing frame has candidates, selection and semantic links");
+    const std::string candidates =
+        R"({"sequence":0,"timestamp_ms":1,"entity":99,"hierarchy":8,"joints":[{"id":1234,"index":0,)"
+        R"("name":"head","screen":{"x":4,"y":5},"status":"OnScreen"}],"proposal":[1234],"links":[]})";
+    check(drawn(line) == Calls{"malformed"} && drawn(candidates) == Calls{"malformed"},
+          "the ordinary scene draws nothing from candidates");
     const bool kept = !makingrest_finishing::detail::read_line(
         R"({"frame":{"entity":99,"joints":[]},"selected":[],"semantic_links":[]})",
         entity, joints, selected, links);
