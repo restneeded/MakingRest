@@ -3178,6 +3178,62 @@ fn game_object_types_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn component_states_read_the_same_from_a_process_and_through_dma() {
+    let change = |memory: &mut UnityMemory| {
+        memory.classless_component();
+        memory.behaviours();
+    };
+    let (env, mount) = Env::with_unity_scene(change);
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let mut reports = Vec::new();
+    for (command, flag, address) in [
+        ("unity-gameobjects", "--gom", GOM),
+        ("unity-gameobject", "--addr", ENTRY_OBJECT),
+    ] {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for name in ["objects", "instance_id", "components"] {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+        }
+        reports.push(dma);
+    }
+    std::hint::black_box(&words);
+
+    let (listed, single) = (&reports[0]["objects"][0], &reports[1]);
+    assert_eq!(single["instance_id"], -70000, "{single}");
+    for name in ["instance_id", "components"] {
+        assert_eq!(listed[name], single[name], "{name}");
+    }
+    let of_each = |name: &str| -> Vec<Value> {
+        let components = single["components"].as_array().unwrap();
+        components.iter().map(|one| one[name].clone()).collect()
+    };
+    assert_eq!(
+        json!(of_each("instance_id")),
+        json!([0, 4242, -12, i32::MAX, i32::MIN])
+    );
+    assert_eq!(
+        json!(of_each("enabled")),
+        json!([null, true, false, null, null])
+    );
+    assert_eq!(of_each("enabled_error")[4]["value"], 7, "{single}");
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn hierarchy_states_read_the_same_from_a_process_and_through_dma() {
     let (env, mount) = Env::with_unity_scene(UnityMemory::family);
     let mut memory = UnityMemory::new();

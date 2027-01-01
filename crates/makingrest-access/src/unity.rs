@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod behaviour;
 mod managed;
 pub use managed::inspect_managed_object;
 mod scene;
@@ -153,11 +154,6 @@ fn invalid_class(stage: &'static str, address: u64, message: &str) -> Value {
         "address": format!("0x{address:x}"),
         "error": {"code": "InvalidManagedClass", "message": message},
     })
-}
-
-/// The identity of the concrete class of the managed object at `object`, as in [`class_identity`].
-fn managed_type(root: &dyn MemoryAccess, object: u64) -> Result<Value, Value> {
-    class_identity(root, managed_class(root, object)?)
 }
 
 /// The address of the concrete class of the managed object at `object`.
@@ -1098,6 +1094,19 @@ fn add_properties(root: &dyn MemoryAccess, object: u64, out: &mut Value) {
     }
 }
 
+/// Where a native GameObject or component has its instance ID (i32), as every Unity object. The
+/// Windows x64 players of Unity 6000.0 and 6000.3 both say so themselves, in
+/// `Object.GetOffsetOfInstanceIDInCPlusPlusObject`. 6000.3 calls it an `EntityId`.
+const INSTANCE_ID: u64 = 0x8;
+
+/// Adds the `instance_id` of the native Unity object at `object`, or an `instance_id_error`.
+fn add_instance_id(root: &dyn MemoryAccess, object: u64, out: &mut Value) {
+    match unity_bytes(root, object, INSTANCE_ID, 4, "instance_id") {
+        Ok(id) => out["instance_id"] = json!(i32::from_le_bytes(id.try_into().unwrap())),
+        Err(error) => out["instance_id_error"] = error,
+    }
+}
+
 /// Where a native GameObject has the flags (u32) of every Unity object. They are the same in the
 /// Windows x64 players of Unity 6000.0 and 6000.3, as are the two below.
 const OBJECT_FLAGS: u64 = 0xc;
@@ -1670,6 +1679,16 @@ fn inspect_list(
 /// `managed_type_error` that leaves the rest of the report as it is. `ok` is false if the name or
 /// the component array could not be read; what was read before that is kept.
 ///
+/// The GameObject and each component have the `instance_id` of the native object as Unity keeps it:
+/// signed, and 0 for one that is not registered, or an `instance_id_error`.
+///
+/// A component whose managed class is or inherits from `UnityEngine.Behaviour`, as every script
+/// does, also has its own state `enabled`, whatever that of its GameObject is. It is an
+/// `enabled_error` if the class, one of its parents or the state cannot be read or is invalid. Other
+/// components have neither, also those with an enabled state of another kind such as a Renderer, and
+/// so has one without a managed object, of which this is not known. No error of a component changes
+/// `ok`.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.
@@ -1698,6 +1717,7 @@ fn game_object_report(root: &dyn MemoryAccess, object: u64, name: Result<String,
         Ok(name) => out["name"] = json!(name),
         Err(error) => out["name_error"] = error,
     }
+    add_instance_id(root, object, &mut out);
     add_properties(root, object, &mut out);
     let mut components = Vec::new();
     let mut transform = None;
@@ -1744,6 +1764,8 @@ fn component_report(
         "native": format!("0x{native:x}"),
         "transform": false,
     });
+    add_instance_id(root, native, &mut out);
+    let mut class = None;
     let managed = managed_handle(root, native).and_then(|handle| {
         out["managed_handle"] = json!(format!("0x{handle:x}"));
         managed_object(root, handle)
@@ -1751,7 +1773,8 @@ fn component_report(
     match managed {
         Ok(Some(managed)) => {
             out["managed"] = json!(format!("0x{managed:x}"));
-            match managed_type(root, managed) {
+            let found = class.insert(managed_class(root, managed));
+            match found.clone().and_then(|class| class_identity(root, class)) {
                 Ok(found) => out["managed_type"] = found,
                 Err(error) => out["managed_type_error"] = error,
             }
@@ -1765,6 +1788,12 @@ fn component_report(
         // Unity keeps the Transform first, so only there is it a surprise that this is none.
         Err(error) if index == 0 => out["transform_error"] = error.clone(),
         Err(_) => {}
+    }
+    // A native Transform has something else where a Behaviour has its state.
+    if place.is_err()
+        && let Some(class) = class
+    {
+        behaviour::add_enabled(root, native, class, &mut out);
     }
     (out, place.ok())
 }

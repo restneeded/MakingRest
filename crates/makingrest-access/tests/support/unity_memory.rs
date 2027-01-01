@@ -151,6 +151,60 @@ impl UnityMemory {
         self.put(ENTRY_OBJECT + 0x30, &2u32.to_le_bytes());
     }
 
+    /// Gives `ENTRY_OBJECT`, after [`Self::classless_component`], instance IDs and three more
+    /// components. Its second is now an enabled Behaviour, then there is a disabled one, a Renderer,
+    /// and one whose state is the invalid 7.
+    pub fn behaviours(&mut self) {
+        let [behaviour, mono, renderer] = self.engine_classes();
+        self.pointer(ENTRY_CLASS + 0x58, mono);
+        let components = self.allocate(5 * 0x10);
+        let old = self.word(ENTRY_OBJECT + 0x20);
+        let [first, second] = [8, 0x18].map(|offset| self.word(old + offset));
+        let mut natives = vec![first, second];
+        let script = self.class("", "\u{e000}\u{200b}", mono);
+        for (class, state) in [(script, 0), (renderer, 1), (behaviour, 7)] {
+            natives.push(self.component(ENTRY_OBJECT, class, state));
+        }
+        self.put(second + 0x28, &[1]);
+        for (index, native) in natives.iter().enumerate() {
+            self.pointer(components + index as u64 * 0x10 + 8, *native);
+        }
+        for (index, id) in [0i32, 4242, -12, i32::MAX, i32::MIN]
+            .into_iter()
+            .enumerate()
+        {
+            self.put(natives[index] + 8, &id.to_le_bytes());
+        }
+        self.put(ENTRY_OBJECT + 8, &(-70000i32).to_le_bytes());
+        self.pointer(ENTRY_OBJECT + 0x20, components);
+        self.put(ENTRY_OBJECT + 0x30, &5u32.to_le_bytes());
+    }
+
+    /// The classes `Behaviour`, `MonoBehaviour` and `Renderer` of UnityEngine, with their parents.
+    pub fn engine_classes(&mut self) -> [u64; 3] {
+        let system = self.class("System", "Object", 0);
+        let object = self.class("UnityEngine", "Object", system);
+        let component = self.class("UnityEngine", "Component", object);
+        let behaviour = self.class("UnityEngine", "Behaviour", component);
+        let mono = self.class("UnityEngine", "MonoBehaviour", behaviour);
+        let renderer = self.class("UnityEngine", "Renderer", component);
+        [behaviour, mono, renderer]
+    }
+
+    /// A native component of a GameObject, with a managed object of this class and this byte where
+    /// a Behaviour has its enabled state.
+    pub fn component(&mut self, object: u64, class: u64, state: u8) -> u64 {
+        let native = self.allocate(0xb0);
+        let handle = self.allocate(8);
+        let managed = self.instance(class);
+        self.pointer(managed + 0x10, native);
+        self.pointer(handle, managed);
+        self.pointer(native + 0x18, handle);
+        self.pointer(native + 0x20, object);
+        self.put(native + 0x28, &[state, 1]);
+        native
+    }
+
     /// Makes native components the Transforms of GameObjects in one new hierarchy. Each is the
     /// component, its GameObject, and the index of its parent here or -1.
     pub fn transforms(&mut self, nodes: &[(u64, u64, i32)]) {

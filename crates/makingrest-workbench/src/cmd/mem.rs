@@ -75,10 +75,14 @@ pub enum MemCmd {
     /// `scene` is the one that the root of its hierarchy is in, also that of `DontDestroyOnLoad`:
     /// its `handle`, `name`, `path`, `build_index`, `loading_state` (0 is unloaded, 2 loaded) and
     /// whether it is `loaded`. A `scene_error` has those of them that could be read.
+    /// It and its components have the signed `instance_id` of their native objects. A component
+    /// whose managed class inherits from `UnityEngine.Behaviour` has its own state `enabled`; no
+    /// other has one. Each can be an `instance_id_error` or `enabled_error` instead.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
-    /// `active_self`, `active_in_hierarchy` and `scene` as in `mem unity-gameobjects`.
+    /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id` and
+    /// `enabled` of components, as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -237,7 +241,8 @@ pub struct MemBatchArgs {
     /// managed object fails alone. For one component of each GameObject, inspect
     /// `$all.objects[*].object` and refer to `$go.items[*].value.components[1].managed`.
     /// `"select":["name","layer","tag","active_in_hierarchy","scene.name","scene.loaded"]` shows
-    /// only these of each GameObject.
+    /// only these of each GameObject, and `"select":["components[1].enabled"]` the state of one
+    /// component, which is missing if that is no Behaviour.
     ///
     /// The `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes every item
     /// of a list, up to 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
@@ -3591,6 +3596,56 @@ mod tests {
         assert_eq!(
             results[3]["value"],
             json!({"objects[1].layer_error.value": 32, "objects[2].active_self": false})
+        );
+    }
+
+    #[test]
+    fn a_batch_projects_the_identity_and_state_of_components() {
+        let scene = || {
+            let mut memory = unity_scene();
+            memory.classless_component();
+            memory.behaviours();
+            memory
+        };
+        let select = [
+            "instance_id",
+            "components[1].instance_id",
+            "components[1].enabled",
+            "components[2].enabled",
+            "components[3].enabled",
+            "components[4].enabled_error.value",
+        ];
+        let ops = json!([
+            {"id": "all", "op": "unity_gameobjects", "gom": GOM},
+            {"op": "unity_gameobject", "addr": "$all.objects[0].object"},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": select},
+            {"op": "unity_gameobjects", "gom": GOM, "select": ["objects[0].components[2].enabled"]},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(scene()), no_scene_role());
+        assert_eq!(report["succeeded"], 4, "{report:#}");
+        let results = &report["results"];
+        let single = inspect_game_object(&scene(), ENTRY_OBJECT);
+        assert_eq!(results[1]["value"], single);
+        let listed = &results[0]["value"]["objects"][0];
+        for name in ["instance_id", "components"] {
+            assert_eq!(listed[name], single[name], "{name}");
+        }
+        let picked = &results[2]["value"]["items"][0];
+        assert_eq!(
+            picked["value"],
+            json!({
+                select[0]: -70000,
+                select[1]: 4242,
+                select[2]: true,
+                select[3]: false,
+                select[5]: 7,
+            })
+        );
+        // The fourth is a Renderer.
+        assert_eq!(picked["missing"][0]["path"], select[4], "{picked}");
+        assert_eq!(
+            results[3]["value"],
+            json!({"objects[0].components[2].enabled": false})
         );
     }
 
