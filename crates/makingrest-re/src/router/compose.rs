@@ -16,6 +16,7 @@ use crate::{clip, failure};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
+pub(super) mod job;
 #[cfg(test)]
 mod tests;
 
@@ -46,7 +47,7 @@ pub(super) fn tool_specs() -> [ReSpec; 2] {
     [
         ReSpec {
             name: SCHEMA,
-            description: "Argument schema of the operations re_analysis_compose runs: every other re_* tool. Without op, each one's argument names and types.",
+            description: "Argument schema of the operations re_analysis_compose runs. Without op, each one's argument names and types.",
             parameters: object(
                 json!({"op": {"type": "string", "description": "One operation, for its full schema."}}),
                 &[],
@@ -63,7 +64,7 @@ pub(super) fn tool_specs() -> [ReSpec; 2] {
                             "type": "object",
                             "properties": {
                                 "id": {"type": "string", "description": "Unique: a letter, then letters, digits, _ or -."},
-                                "op": {"type": "string", "description": "Such as re_search."},
+                                "op": {"type": "string"},
                                 "foreach": {"anyOf": [{"type": "string"}, {"type": "object"}], "description": "An array, such as \"$find.procedures\" or {from, path}."},
                                 "args": {"type": "object", "description": "As for the tool itself."}
                             },
@@ -73,9 +74,9 @@ pub(super) fn tool_specs() -> [ReSpec; 2] {
                     },
                     "result": {
                         "type": "object",
-                        "description": "What to return. Default the last step's whole result.",
+                        "description": "Step to return. Default the last one's whole result.",
                         "properties": {
-                            "from": {"type": "string", "description": "Step id."},
+                            "from": {"type": "string"},
                             "select": {"type": "array", "items": {"type": "string"}, "description": "Only these paths of it, or after foreach of each item's result."}
                         },
                         "additionalProperties": false
@@ -629,10 +630,36 @@ struct Fan {
     total: usize,
     /// The items that were started, in order. None of them is a `Fan`.
     items: Vec<Run>,
-    /// Whether the last of them was cancelled, so that the rest were not started.
+    /// Whether one of them was cancelled, so that the rest were not started.
     stopped: bool,
     /// Set when the array of all results was stored for a later step.
     handle: Option<String>,
+}
+
+/// What a composition has done before it goes on.
+#[derive(Default)]
+struct Progress {
+    /// The steps that are done.
+    runs: Vec<Run>,
+    /// The `foreach` step after them, when some of its items are done.
+    open: Option<Fan>,
+}
+
+/// Is told how far a composition got: the steps that are done, and the one being done.
+type Keep<'a> = dyn FnMut(&mut [Run], Option<&Fan>) -> Result<(), String> + 'a;
+
+/// The calls a step makes.
+enum Calls {
+    One(Value),
+    /// The arguments without the item's, and the items.
+    Each(Value, Vec<Value>),
+}
+
+fn unlike_saved(step: &Step) -> String {
+    format!(
+        "corrupt job checkpoint: step `{}` is not the one its saved items belong to",
+        step.id
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +697,12 @@ impl Run {
             || matches!(&self.outcome, Outcome::Each(fan) if fan.stopped)
     }
 
+    /// Whether it failed because the run was stopped.
+    fn cancelled(&self) -> bool {
+        self.error()
+            .is_some_and(|(_, message)| failure::classify(message).code == "Cancelled")
+    }
+
     /// The error that speaks for the step, and the item it is of.
     fn error(&self) -> Option<(Option<usize>, &str)> {
         match &self.outcome {
@@ -677,7 +710,7 @@ impl Run {
             Outcome::Each(fan) => {
                 let mut errors = fan.errors();
                 let first = if fan.stopped {
-                    errors.last()
+                    errors.find(|(i, _)| fan.items[*i].cancelled())
                 } else {
                     errors.next()
                 };
@@ -782,44 +815,68 @@ impl ReToolkit {
             Ok(plan) => plan,
             Err(message) => return ReOutput::err(message),
         };
-        let mut runs: Vec<Run> = Vec::with_capacity(plan.steps.len());
-        for step in &plan.steps {
-            let run = if cancel() {
+        let from = Progress::default();
+        match self.execute(finder, &plan, from, workdir, cancel, &mut |_, _| Ok(())) {
+            Ok(mut runs) => {
+                let kept = self.record(&plan, &mut runs);
+                self.answer(&plan, &runs, kept, Map::new())
+            }
+            Err(message) => ReOutput::err(message),
+        }
+    }
+
+    /// Runs the steps that `from` does not have yet. `keep` is told after each item, with
+    /// its step so far, and after each step; when it fails, nothing more runs.
+    fn execute(
+        &self,
+        finder: Option<&str>,
+        plan: &Plan,
+        from: Progress,
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+        keep: &mut Keep<'_>,
+    ) -> Result<Vec<Run>, String> {
+        let Progress { mut runs, mut open } = from;
+        for step in &plan.steps[runs.len()..] {
+            let once = |args: Value| {
+                let (answer, target) = self.run(finder, step.op, &args, workdir, cancel);
+                Run {
+                    args: Some(args),
+                    target,
+                    outcome: Outcome::One(answer.map(Output::of)),
+                }
+            };
+            let open = open.take();
+            let run = if open.is_none() && cancel() {
                 Run::failed("the composition was cancelled before this step")
             } else {
-                self.start(finder, step, &mut runs, workdir, cancel)
-                    .unwrap_or_else(Run::failed)
+                match (self.calls(step, &mut runs), open) {
+                    (Ok(Calls::One(args)), None) => once(args),
+                    (Ok(Calls::Each(args, values)), open) => {
+                        self.each(step, &args, &values, open, &once, cancel, &mut |fan| {
+                            keep(&mut runs, Some(fan))
+                        })?
+                    }
+                    (Err(message), None) => Run::failed(message),
+                    (_, Some(_)) => return Err(unlike_saved(step)),
+                }
             };
             let ends = run.ends();
             runs.push(run);
+            keep(&mut runs, None)?;
             if ends {
                 break;
             }
         }
-        self.answer(&plan, runs)
+        Ok(runs)
     }
 
-    /// Runs a step once, or once for each item. Fails when it could not be started.
-    fn start(
-        &self,
-        finder: Option<&str>,
-        step: &Step,
-        runs: &mut [Run],
-        workdir: &Path,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Run, String> {
-        let once = |args: Value| {
-            let (answer, target) = self.run(finder, step.op, &args, workdir, cancel);
-            Run {
-                args: Some(args),
-                target,
-                outcome: Outcome::One(answer.map(Output::of)),
-            }
-        };
+    /// The calls a step makes. Fails when it cannot be started.
+    fn calls(&self, step: &Step, runs: &mut [Run]) -> Result<Calls, String> {
         let Some(source) = &step.foreach else {
             let args = self.fill_in(step, runs)?;
             step.check(&args, &[])?;
-            return Ok(once(args));
+            return Ok(Calls::One(args));
         };
         let values = self.items(source, runs)?;
         let args = self.fill_in(step, runs)?;
@@ -827,23 +884,52 @@ impl ReToolkit {
         let places = step.references.iter().filter(|r| r.from.is_none());
         let places: Vec<&str> = places.map(|r| r.at.as_str()).collect();
         step.check(&args, &places)?;
+        Ok(Calls::Each(args, values))
+    }
+
+    /// Runs a step for each item that did not succeed in `open`, in order.
+    #[allow(clippy::too_many_arguments)]
+    fn each(
+        &self,
+        step: &Step,
+        args: &Value,
+        values: &[Value],
+        open: Option<Fan>,
+        once: &dyn Fn(Value) -> Run,
+        cancel: &dyn Fn() -> bool,
+        keep: &mut dyn FnMut(&Fan) -> Result<(), String>,
+    ) -> Result<Run, String> {
         let mut fan = Fan {
             total: values.len(),
             items: Vec::with_capacity(values.len()),
             stopped: false,
             handle: None,
         };
-        for value in &values {
+        if let Some(open) = open {
+            if open.total != fan.total {
+                return Err(unlike_saved(step));
+            }
+            fan.items = open.items;
+        }
+        for (i, value) in values.iter().enumerate() {
+            if let Some(done) = fan.items.get(i).filter(|item| item.output().is_some()) {
+                if done.args != step.with_item(args, value).ok() {
+                    return Err(unlike_saved(step));
+                }
+                continue;
+            }
             let mut item = if cancel() {
                 Run::failed("the composition was cancelled before this item")
             } else {
-                step.with_item(&args, value).map_or_else(Run::failed, &once)
+                step.with_item(args, value).map_or_else(Run::failed, once)
             };
             self.store_large(step.op, &mut item);
-            fan.stopped = item
-                .error()
-                .is_some_and(|(_, message)| failure::classify(message).code == "Cancelled");
-            fan.items.push(item);
+            fan.stopped = item.cancelled();
+            match fan.items.get_mut(i) {
+                Some(place) => *place = item,
+                None => fan.items.push(item),
+            }
+            keep(&fan)?;
             if fan.stopped {
                 break;
             }
@@ -1005,52 +1091,18 @@ impl ReToolkit {
         Ok((handle, bytes))
     }
 
-    /// Writes the record and builds the answer, which stays within the inline limit.
-    fn answer(&self, plan: &Plan, mut runs: Vec<Run>) -> ReOutput {
-        let (record, kept, target) = self.record(plan, &mut runs);
+    /// Builds the answer, which stays within the inline limit. `out` has what else it says.
+    fn answer(
+        &self,
+        plan: &Plan,
+        runs: &[Run],
+        (record, kept, target): (Value, Value, Option<String>),
+        mut out: Map<String, Value>,
+    ) -> ReOutput {
         let count = |status: Status| runs.iter().filter(|run| run.status() == status).count();
         let (done, partial) = (count(Status::Ok), count(Status::Partial));
-        let ended = runs.iter().position(Run::ends);
-        // A step that ended the composition speaks for it, or else the first incomplete one.
-        let wrong = ended.or_else(|| runs.iter().position(|r| r.status() != Status::Ok));
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(wrong.is_none()));
         out.insert("record".into(), kept);
-        if let Some((i, (item, message))) = wrong.and_then(|i| Some((i, runs[i].error()?))) {
-            let step = &plan.steps[i];
-            let class = failure::classify(message);
-            let mut retryable = class.retryable;
-            let mut what = "failed".to_string();
-            let mut error = clip(message, MAX_ERROR_CHARS);
-            if let (Outcome::Each(fan), Some(item)) = (&runs[i].outcome, item) {
-                what = match fan.succeeded() {
-                    0 => "failed for every item it ran".into(),
-                    ok => format!("succeeded for only {ok} of {} items", fan.total),
-                };
-                error = format!("item {item}: {error}");
-                retryable = fan
-                    .errors()
-                    .all(|(_, message)| failure::classify(message).retryable);
-            }
-            let code = match ended {
-                Some(_) => "StepFailed",
-                None => "ItemsFailed",
-            };
-            out.insert("code".into(), json!(code));
-            out.insert(
-                "message".into(),
-                json!(format!(
-                    "step `{}` ({}) {what}: {error}. {done} of {} steps succeeded; {} not run",
-                    step.id,
-                    step.op,
-                    plan.steps.len(),
-                    plan.steps.len() - runs.len(),
-                )),
-            );
-            out.insert("fix".into(), json!(class.fix));
-            out.insert("retryable".into(), json!(retryable));
-        }
+        let ok = verdict(plan, runs, &mut out);
 
         let mut list: Vec<Value> = record["steps"]
             .as_array()
@@ -1116,7 +1168,7 @@ impl ReToolkit {
             }
         }
         ReOutput {
-            ok: wrong.is_none(),
+            ok,
             content: Value::Object(out).to_string(),
         }
     }
@@ -1197,6 +1249,50 @@ impl ReToolkit {
         };
         (record, kept, target)
     }
+}
+
+/// Says in `out` whether every step succeeded, and if not, what went wrong.
+fn verdict(plan: &Plan, runs: &[Run], out: &mut Map<String, Value>) -> bool {
+    let ended = runs.iter().position(Run::ends);
+    // A step that ended the composition speaks for it, or else the first incomplete one.
+    let wrong = ended.or_else(|| runs.iter().position(|r| r.status() != Status::Ok));
+    out.insert("ok".into(), json!(wrong.is_none()));
+    if let Some((i, (item, message))) = wrong.and_then(|i| Some((i, runs[i].error()?))) {
+        let step = &plan.steps[i];
+        let class = failure::classify(message);
+        let mut retryable = class.retryable;
+        let mut what = "failed".to_string();
+        let mut error = clip(message, MAX_ERROR_CHARS);
+        if let (Outcome::Each(fan), Some(item)) = (&runs[i].outcome, item) {
+            what = match fan.succeeded() {
+                0 => "failed for every item it ran".into(),
+                ok => format!("succeeded for only {ok} of {} items", fan.total),
+            };
+            error = format!("item {item}: {error}");
+            retryable = fan
+                .errors()
+                .all(|(_, message)| failure::classify(message).retryable);
+        }
+        let code = match ended {
+            Some(_) => "StepFailed",
+            None => "ItemsFailed",
+        };
+        let done = runs.iter().filter(|r| r.status() == Status::Ok).count();
+        out.insert("code".into(), json!(code));
+        out.insert(
+            "message".into(),
+            json!(format!(
+                "step `{}` ({}) {what}: {error}. {done} of {} steps succeeded; {} not run",
+                step.id,
+                step.op,
+                plan.steps.len(),
+                plan.steps.len() - runs.len(),
+            )),
+        );
+        out.insert("fix".into(), json!(class.fix));
+        out.insert("retryable".into(), json!(retryable));
+    }
+    wrong.is_none()
 }
 
 /// Sets what the next indexed file is said to be about.

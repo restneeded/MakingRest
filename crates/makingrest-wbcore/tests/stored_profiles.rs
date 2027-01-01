@@ -91,6 +91,8 @@ fn a_whole_profile_gains_the_tools_added_since() {
         "re_analysis_schema",
         "re_analysis_compose",
         "re_analysis_case",
+        "re_analysis_start",
+        "re_analysis_collect",
     ];
     // Stored before any of them, and by each version that had only the first few.
     for had in 0..added.len() {

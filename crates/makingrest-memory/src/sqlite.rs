@@ -489,6 +489,8 @@ impl SqliteStore {
             .map_err(backend)?;
         conn.execute_batch(crate::re_case::CASE_SCHEMA)
             .map_err(backend)?;
+        conn.execute_batch(crate::re_job::JOB_SCHEMA)
+            .map_err(backend)?;
         conn.execute_batch(GAME_SCHEMA).map_err(backend)?;
         // A store written before the feedback columns existed still opens: each column
         // is added when it is missing and the migration is a no-op otherwise.

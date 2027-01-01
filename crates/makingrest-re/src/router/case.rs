@@ -19,7 +19,7 @@ pub(super) fn spec() -> ReSpec {
         parameters: object(
             json!({
                 "action": {"type": "string", "enum": ["create", "show", "list", "update"]},
-                "path": {"type": "string", "description": "Target binary."},
+                "path": {"type": "string"},
                 "title": {"type": "string", "description": "Max 200 characters."},
                 "case_id": {"type": "string"},
                 "expected_revision": {"type": "integer"},
@@ -178,7 +178,13 @@ impl ReToolkit {
         }
         .map_err(|e| e.to_string())?;
         inner.current = Some(case.target_hash.clone());
-        let mut out = self.spilled(inner, CASE, &whole(&case));
+        let job = self.case_store(inner)?.re_unfinished_job(&case.case_id);
+        let job = job.ok().flatten().map(|job| compose::job::outline(&job));
+        let mut value = whole(&case);
+        if let Some(job) = &job {
+            value["job"] = job.clone();
+        }
+        let mut out = self.spilled(inner, CASE, &value);
         // The case itself says which evidence it links.
         if let Some(out) = out.as_object_mut() {
             out.remove("evidence_ids");
@@ -189,6 +195,9 @@ impl ReToolkit {
             out["case_id"] = json!(case.case_id);
             out["revision"] = json!(case.revision);
             out["next_action"] = json!(case.document.next_action);
+            if let Some(job) = job {
+                out["job"] = job;
+            }
         }
         Ok(out)
     }

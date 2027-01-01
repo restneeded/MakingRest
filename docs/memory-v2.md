@@ -64,7 +64,7 @@ The card's quotas are commands 120, layout 120, conventions 80, gotchas and deci
 
 ## Surviving compaction
 
-Nothing lives only in the context window. Before a reset, capture and tier 1 run. The brief after it has a carry block of at most 800 tokens: open requirements, game facts, binary findings, scratch notes, result handles, and the tool profile, read fresh from the store. A binary under investigation has its `re_analysis_case` there: id, revision, and exact next action are placed before everything else, then completed stages, what was ruled out, and what is open. Summaries are never a source of memory.
+Nothing lives only in the context window. Before a reset, capture and tier 1 run. The brief after it has a carry block of at most 800 tokens: open requirements, game facts, binary findings, scratch notes, result handles, and the tool profile, read fresh from the store. A binary under investigation has its `re_analysis_case` there: id, revision, and exact next action are placed before everything else, then completed stages, what was ruled out, and what is open. An analysis job of the case that did not finish is named with its id and progress, and `re_analysis_collect` resumes it. Summaries are never a source of memory.
 
 ## Safety
 

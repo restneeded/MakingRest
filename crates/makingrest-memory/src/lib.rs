@@ -158,6 +158,7 @@ macro_rules! text_enum {
 // Declared after `text_enum` so it can use it.
 mod re_case;
 mod re_evidence;
+mod re_job;
 pub use re_case::{
     RE_CASE_CHANGES, RE_CASE_ITEMS, RE_CASE_LINKS, ReCase, ReCaseChange, ReCaseDocument,
     ReCaseError, ReCaseItem, ReCaseStance, ReCaseStatus,
@@ -166,6 +167,9 @@ pub use re_evidence::{
     CrashRecord, CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, RE_VALUE_CHARS,
     ReDigestLine, ReEvidence, ReFact, ReFactKind, ReFactRevision, ReSpill, ReStatus, ReTarget,
     ReTargetSeen, ReTargetSummary, normalize_key,
+};
+pub use re_job::{
+    NewReJob, RE_JOB_STALE_MS, ReJob, ReJobError, ReJobProgress, ReJobStatus, ReJobUnit,
 };
 
 /// Identifier a store assigns to a record when it is first written.

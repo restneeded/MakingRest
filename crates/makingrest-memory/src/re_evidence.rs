@@ -1697,9 +1697,14 @@ impl SqliteStore {
                 .sum();
             let short = &hash[..hash.len().min(12)];
             let name = self.re_target_name(hash)?;
+            let job = match case {
+                Some((case, _)) => self.re_unfinished_job(&case.case_id)?,
+                None => None,
+            };
             let case = case.as_ref().map(|(case, others)| {
                 let target = if name.is_empty() { short } else { &name };
-                (&case.case_id, case.checkpoint(target, *others))
+                let checkpoint = case.checkpoint(target, *others, job.as_ref());
+                (&case.case_id, checkpoint)
             });
             // With one line left, the case says more than the target's totals.
             if case.is_none() || left > 1 {

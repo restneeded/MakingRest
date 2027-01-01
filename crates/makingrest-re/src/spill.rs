@@ -179,7 +179,7 @@ impl Spill {
 }
 
 /// The handle of a stored text: the start of its content hash.
-fn handle_for(text: &str) -> String {
+pub(crate) fn handle_for(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
     format!("rs_{hex}")

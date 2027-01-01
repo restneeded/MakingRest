@@ -5,7 +5,8 @@
 //! runs in process or on bundled tools only: no Node.js and no external agent runtime.
 //! Large results spill to the run's scratch folder behind `rs_...` handles,
 //! which `re_evidence` reads by line and `re_evidence_query` by JSON path.
-//! `re_analysis_compose` runs several of these operations in one call.
+//! `re_analysis_compose` runs several of these operations in one call. `re_analysis_start` runs
+//! them as a job that is saved as it goes, which `re_analysis_collect` resumes.
 
 pub mod analysis;
 pub mod backends;

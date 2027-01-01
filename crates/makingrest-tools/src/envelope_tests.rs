@@ -792,6 +792,20 @@ fn reverse_engineering_errors_are_envelopes() {
                 INVALID,
                 false,
             ),
+            ("re_analysis_start", json!({}), INVALID, false),
+            (
+                "re_analysis_start",
+                json!({"steps": [{"id": "a", "op": "re_probe", "args": {"path": "a.txt"}}]}),
+                "StoreUnavailable",
+                false,
+            ),
+            ("re_analysis_collect", json!({}), INVALID, false),
+            (
+                "re_analysis_collect",
+                json!({"job_id": "job_x"}),
+                "StoreUnavailable",
+                false,
+            ),
             ("re_crash_analyze", json!({}), INVALID, false),
             (
                 "re_crash_analyze",

@@ -1,10 +1,10 @@
 {
   "about": "Offline checks of the direct analysis toolpack. No model, no network, and no external agent runtime: the tools are answered by an in-process fake Analysis engine and local files.",
   "schema": {
-    "tools": 12,
-    "native_tool_count": 12,
-    "dotnet_tool_count": 12,
-    "max_tool_definition_bytes": 14000,
+    "tools": 14,
+    "native_tool_count": 14,
+    "dotnet_tool_count": 14,
+    "max_tool_definition_bytes": 14700,
     "forbidden_words": ["REA", "rea-agents", "re_discover_tools", "re_call"]
   },
   "routing": {

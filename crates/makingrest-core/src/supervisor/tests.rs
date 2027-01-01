@@ -396,6 +396,8 @@ fn a_declared_engine_keeps_every_other_choice_of_the_profile() {
                         "re_analysis_case",
                         "re_analysis_schema",
                         "re_analysis_compose",
+                        "re_analysis_start",
+                        "re_analysis_collect",
                     ] {
                         assert!(merged.re_tools.iter().any(|t| t == tool), "{tool}");
                     }
@@ -3233,6 +3235,8 @@ fn a_planner_can_probe_the_workbench_but_delegates_changes() {
     assert!(planner_tool_kept("re_analysis_case"));
     assert!(planner_tool_kept("re_analysis_schema"));
     assert!(planner_tool_kept("re_analysis_compose"));
+    assert!(planner_tool_kept("re_analysis_start"));
+    assert!(planner_tool_kept("re_analysis_collect"));
 }
 
 #[test]
@@ -13047,7 +13051,7 @@ fn a_session_engine_updates_the_profile_without_rewriting_the_system_prompt() {
     assert_eq!(profiles[0]["anti_cheat"], "kernel");
     assert_eq!(profiles[0]["target_kind"], "dotnet");
     let tools = profiles[0]["re_tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12, "{profiles:?}");
+    assert_eq!(tools.len(), 14, "{profiles:?}");
     assert!(profiles[0]["note"].as_str().is_some());
     assert!(profiles[0]["tokens"].as_u64().unwrap() > 0);
 }

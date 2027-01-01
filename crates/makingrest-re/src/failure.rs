@@ -26,10 +26,34 @@ pub fn classify(message: &str) -> Failure {
             "correct the step the message names, then call again; re_analysis_schema gives each operation's arguments",
             false,
         )
-    } else if message.starts_with("malformed case ") {
+    } else if message.starts_with("malformed case ") || message.starts_with("malformed job ") {
         (
             "InvalidArgument",
             "correct the argument the message names, then call again",
+            false,
+        )
+    } else if message.starts_with("unknown job ") {
+        (
+            "NotFound",
+            "use the job_id re_analysis_start gave; re_analysis_case shows a case's unfinished job",
+            false,
+        )
+    } else if message.starts_with("busy job") {
+        (
+            "JobBusy",
+            "wait for the call that runs it; if that was killed, collect works half a minute later",
+            true,
+        )
+    } else if message.starts_with("corrupt job checkpoint") {
+        (
+            "CorruptCheckpoint",
+            "start a new job with the same steps; stored results stay readable by handle",
+            false,
+        )
+    } else if message.starts_with("changed job target") {
+        (
+            "TargetChanged",
+            "put the original file back and collect again, or start a new job for the new file",
             false,
         )
     } else if message.starts_with("stale case revision") {

@@ -8,7 +8,7 @@ cargo test -p makingrest-re --test re_eval -- --nocapture
 
 It checks six things against the limits in `expect.json` and prints the numbers:
 
-* Schema size: the bytes of the twelve tool definitions the model sees, the same
+* Schema size: the bytes of the fourteen tool definitions the model sees, the same
   for .NET and native profiles, with no stale vendor wording.
 * Routing: how fast the first and warm tool calls run through an in-process fake
   `Analysis` engine, how many engine calls each model call costs, and how many model

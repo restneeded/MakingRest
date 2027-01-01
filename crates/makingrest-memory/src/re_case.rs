@@ -10,6 +10,7 @@
 //! removes an item or a link: what was eliminated, and evidence on both sides, stays.
 
 use crate::re_evidence::{RE_VALUE_CHARS, clip, immediate, touch_target};
+use crate::re_job::ReJob;
 use crate::sqlite::backend;
 use crate::{MemoryError, SqliteStore};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -199,10 +200,16 @@ impl ReCaseItem {
 }
 
 impl ReCase {
-    /// `others` is how many more cases the target has.
-    pub(crate) fn checkpoint(&self, target: &str, others: usize) -> CaseCheckpoint {
+    /// `others` is how many more cases the target has, and `job` the one left unfinished.
+    pub(crate) fn checkpoint(
+        &self,
+        target: &str,
+        others: usize,
+        job: Option<&ReJob>,
+    ) -> CaseCheckpoint {
         let document = &self.document;
         let id = format!("case {} revision {}", self.case_id, self.revision);
+        let job = job.map_or(String::new(), |job| format!(", {}", job.line()));
         let next = document.next_action.as_deref();
         let mut head = format!(
             "{id} on {target} ({}): {}, {}, {} stages completed",
@@ -214,12 +221,13 @@ impl ReCase {
         if others > 0 {
             head.push_str(&format!(", {others} other cases on this binary"));
         }
+        head.push_str(&job);
         let short = match next {
             Some(text) => format!(
-                "{id}; its next_action ({} characters) did not fit: re_analysis_case show",
+                "{id}{job}; its next_action ({} characters) did not fit: re_analysis_case show",
                 text.chars().count()
             ),
-            None => format!("{id}; next_action: not set"),
+            None => format!("{id}{job}; next_action: not set"),
         };
 
         let mut details = Vec::new();

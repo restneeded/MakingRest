@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(inputs.preferred_mode, Some(Mode::Dma));
         assert!(inputs.menu_template && inputs.visual_goal && inputs.allow_control);
         let profile = resolve(&inputs);
-        assert_eq!(profile.re_tools.len(), 12);
+        assert_eq!(profile.re_tools.len(), 14);
         assert!(
             profile
                 .capabilities
@@ -202,7 +202,7 @@ mod tests {
                 .iter()
                 .filter(|spec| spec.name.starts_with("re_"))
                 .collect();
-            assert_eq!(re.len(), 12, "profile {profile:?}");
+            assert_eq!(re.len(), 14, "profile {profile:?}");
             let inspect = re.iter().find(|spec| spec.name == "re_inspect").unwrap();
             let views = inspect.parameters["properties"]["view"]["enum"]
                 .as_array()
@@ -474,6 +474,8 @@ mod tests {
             "re_analysis_case",
             "re_analysis_schema",
             "re_analysis_compose",
+            "re_analysis_start",
+            "re_analysis_collect",
         ];
         let names: Vec<&str> = re
             .iter()

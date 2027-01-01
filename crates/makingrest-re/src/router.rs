@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Every analysis tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 14] = [
     "re_probe",
     "re_inspect",
     "re_search",
@@ -34,6 +34,8 @@ pub const TOOL_NAMES: [&str; 12] = [
     "re_analysis_case",
     "re_analysis_schema",
     "re_analysis_compose",
+    "re_analysis_start",
+    "re_analysis_collect",
 ];
 
 /// A tool definition, independent of the agent's own tool types.
@@ -125,6 +127,7 @@ const DECOMPILE_DESC_BOTH: &str = "Read one function by address or name. .NET: d
 pub fn specs() -> Vec<ReSpec> {
     let mut all = operation_specs();
     all.extend(compose::tool_specs());
+    all.extend(compose::job::specs());
     all
 }
 
@@ -465,6 +468,12 @@ impl ReToolkit {
     ) -> ReOutput {
         if name == compose::COMPOSE {
             return self.compose(finder, args, workdir, cancel);
+        }
+        if name == compose::job::START {
+            return self.start_job(finder, args, workdir, cancel);
+        }
+        if name == compose::job::COLLECT {
+            return self.collect_job(finder, args, cancel);
         }
         match self.run(finder, name, args, workdir, cancel).0 {
             Ok(value) => ReOutput::ok(value),
@@ -1476,7 +1485,11 @@ impl ReToolkit {
             .re_active_case(&probe.sha256, active_run.as_deref())
             .ok()?
         {
-            out.insert("case".into(), case::outline(&case));
+            let mut outline = case::outline(&case);
+            if let Ok(Some(job)) = store.re_unfinished_job(&case.case_id) {
+                outline["job"] = compose::job::outline(&job);
+            }
+            out.insert("case".into(), outline);
             out.insert("other_cases".into(), json!(others));
         }
         if summary.facts == 0 && summary.evidence == 0 && summary.crashes == 0 {
@@ -1773,6 +1786,8 @@ mod tests {
         stats: Mutex<AnalysisCounters>,
         pub(super) calls: Mutex<Vec<String>>,
         fail_view: Option<&'static str>,
+        /// Functions that cannot be read for now.
+        pub(super) broken: Mutex<Vec<u64>>,
     }
 
     impl FakeAnalysis {
@@ -1781,6 +1796,7 @@ mod tests {
                 stats: Mutex::new(AnalysisCounters::default()),
                 calls: Mutex::new(Vec::new()),
                 fail_view: None,
+                broken: Mutex::default(),
             }
         }
     }
@@ -1857,6 +1873,9 @@ mod tests {
             }
             let rva = req.address.unwrap_or(0x1010) & 0xffff;
             let rva_s = format!("{rva:#x}");
+            if self.broken.lock().unwrap().contains(&rva) {
+                return Err(format!("no procedure at {rva_s} was found"));
+            }
             match rva {
                 0xdead => return Err("no procedure at 0xdead was found".into()),
                 0xcace => return Err("Zword analysis was cancelled".into()),
