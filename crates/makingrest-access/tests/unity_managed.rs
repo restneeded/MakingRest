@@ -1894,12 +1894,14 @@ fn the_class_of_an_array_settles_its_element_type_if_that_is_the_same() {
 }
 
 #[test]
-fn arrays_of_structs_and_of_other_types_are_deferred() {
+fn arrays_of_structs_without_a_size_and_of_other_types_are_deferred() {
     let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
     for length in [0, 3] {
         inline.array(inline.class + 0x20, length, &[0; 12]);
         let array = inline.assert_array_state("struct_array", length);
         assert_eq!(array["element_type"]["class"]["class"], hex(inline.class));
+        let error = &array["element_size_error"];
+        assert_eq!(error["stage"], "managed_struct_size_layout", "{error}");
     }
     for bits in [
         0x14 << 16,
@@ -2576,7 +2578,7 @@ fn only_a_list_of_the_core_library_is_read() {
 }
 
 #[test]
-fn lists_of_structs_and_of_unknown_types_are_deferred() {
+fn lists_of_structs_without_a_size_and_of_unknown_types_are_deferred() {
     let inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
     let (class, element) = (inline.class, inline.class + 0x20);
     let mut listed = Listed::new(inline, element, 2, 4, &[0; 16]);
@@ -2658,4 +2660,382 @@ fn the_fields_of_a_repeated_list_class_are_read_once() {
         assert_eq!(item_values(&report["fields"][index]["value"]), [1]);
     }
     assert_eq!(memory.2.get(), 1);
+}
+
+/// Where the known versions of an `Il2CppClass` have `instance_size` and `element_size`.
+const SIZE_LAYOUTS: [(u64, u64); 6] = [
+    (0xe8, 0xf0),
+    (0xec, 0xf4),
+    (0xf0, 0xf8),
+    (0xf4, 0xfc),
+    (0xf8, 0x100),
+    (0xf8, 0x104),
+];
+const SIZES: (u64, u64) = SIZE_LAYOUTS[4];
+
+impl Inline {
+    /// Gives the classes around `array` the sizes that they have if its structs have `size` bytes.
+    fn sized(&mut self, array: u64, layout: (u64, u64), size: u32) -> u64 {
+        for class in [self.system[0], self.system[1]] {
+            self.memory.sizes(class, layout, 0x10, 0, 0);
+        }
+        self.memory.sizes(self.class, layout, 0x10 + size, 0, 0);
+        let class = self.class_of(array);
+        self.memory.sizes(class, layout, 0x20, size, -1);
+        class
+    }
+
+    fn class_of(&self, object: u64) -> u64 {
+        let at = (object - BASE) as usize;
+        u64::from_le_bytes(self.memory.0[at..at + 8].try_into().unwrap())
+    }
+
+    /// An array of the struct of `of_struct`, each with `size` of these bytes.
+    fn structs(&mut self, length: u64, size: u32, bytes: &[u8]) -> u64 {
+        let array = self.array(self.class + 0x20, length, bytes);
+        self.sized(array, SIZES, size);
+        array
+    }
+
+    fn size_error(&self, stage: &str) -> Value {
+        let array = self.assert_array_state("struct_array", 2);
+        assert!(array.get("element_size").is_none(), "{array}");
+        let error = array["element_size_error"].clone();
+        assert_eq!(error["stage"], stage, "{error}");
+        error
+    }
+}
+
+fn ints(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
+    values.into_iter().flat_map(i32::to_le_bytes).collect()
+}
+
+/// A struct of 0x30 bytes with a member of every kind, and the bytes of three of them. The string
+/// of the second is not one.
+fn mixed() -> (Inline, Vec<u8>) {
+    let mut inline = Inline::of_struct(&[
+        ("id", 0x10, INT, 0),
+        ("name", 0x18, STRING, 0),
+        ("mode", 0x20, VALUE, 0),
+        ("owner", 0x28, CLASS, 0),
+        ("inner", 0x30, VALUE, 0),
+        ("last", 0x38, INT, 0),
+    ]);
+    let (value, parent) = (inline.system[1], inline.system[2]);
+    let (_, mode) = inline.value_class("Mode", parent, &[("value__", 0x10, INT, 0)]);
+    let (_, inner) = inline.value_class("Inner", value, &[("x", 0x10, INT, 0)]);
+    inline.memory.field_type(inline.class, 2, mode);
+    inline.memory.field_type(inline.class, 4, inner);
+    let text = string(&mut inline.memory, 2, &[0x48, 0x69]);
+    let mut bytes = Vec::new();
+    for index in 0..3u64 {
+        let name = if index == 1 { 0x13 } else { text };
+        for word in [
+            index,
+            name,
+            10 + index,
+            inline.object,
+            20 + index,
+            30 + index,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+    }
+    (inline, bytes)
+}
+
+fn assert_mixed(inline: &Inline, value: &Value) {
+    assert_eq!(value["element_size"], 0x30, "{value}");
+    assert_eq!(value["truncated"], false, "{value}");
+    let items = item_values(value);
+    assert_eq!(items.len(), 3);
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item["struct_type"]["class"], hex(inline.class), "{item}");
+        let fields = &item["fields"];
+        assert_eq!(fields[0]["value"], index, "{item}");
+        if index == 1 {
+            assert_eq!(fields[1]["value_error"]["stage"], "managed_string");
+        } else {
+            assert_eq!(fields[1]["value"]["text"], "Hi", "{item}");
+        }
+        assert_eq!(fields[2]["value"]["value"], 10 + index, "{item}");
+        assert_eq!(fields[2]["value"]["enum_type"]["name"], "Mode");
+        assert_eq!(fields[3]["value"]["address"], hex(inline.object), "{item}");
+        assert_eq!(fields[4]["value"]["fields"][0]["value"], 20 + index);
+        assert_eq!(fields[5]["value"], 30 + index, "{item}");
+    }
+}
+
+#[test]
+fn structs_in_arrays_and_lists_decode_with_every_known_layout() {
+    for layout in SIZE_LAYOUTS {
+        let (mut inline, bytes) = mixed();
+        let array = inline.array(inline.class + 0x20, 3, &bytes);
+        inline.sized(array, layout, 0x30);
+        assert_mixed(&inline, &inline.field()["value"]);
+
+        let (inline, mut bytes) = mixed();
+        let element = inline.class + 0x20;
+        // What is after the size of the list is not read.
+        bytes.extend([0xff; 0x30]);
+        let mut listed = Listed::new(inline, element, 3, 4, &bytes);
+        let fields = listed.inline.memory.field_array(listed.inline.owner);
+        listed.memory().put(fields + 0x18, &0x18i32.to_le_bytes());
+        let array = listed.array;
+        listed.inline.sized(array, layout, 0x30);
+        let value = listed.value();
+        assert_eq!(value["capacity"], 4);
+        assert_mixed(&listed.inline, &value);
+    }
+}
+
+#[test]
+fn inherited_members_of_structs_in_arrays_decode() {
+    let mut inline = Inline::of_struct(&[("\u{e000}\u{200b}y", 0x14, INT, 0)]);
+    let parent = inline.system[1];
+    let (base, _) = inline.value_class("\u{e001}", parent, &[("x", 0x10, INT, 0)]);
+    inline.memory.pointer(inline.class + 0x58, base);
+    inline.structs(2, 8, &ints(1..=4));
+    let items = item_values(&inline.field()["value"]);
+    for (item, [x, y]) in items.iter().zip([[1, 2], [3, 4]]) {
+        assert_eq!(item["struct_type"]["name"], "\u{e000}\u{200b}s");
+        assert_eq!(names(item), ["x", "\u{e000}\u{200b}y"]);
+        assert_eq!(item["fields"][0]["value"], x, "{item}");
+        assert_eq!(item["fields"][1]["value"], y, "{item}");
+    }
+}
+
+#[test]
+fn items_whose_fields_cannot_be_listed_count_as_errors() {
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    inline.structs(2, 4, &ints([1, 2]));
+    inline.memory.pointer(inline.class + 0x80, UNREADABLE);
+    let value = inline.field()["value"].clone();
+    assert_eq!(value["item_errors"], 2, "{value}");
+    assert_eq!(item_values(&value).len(), 2);
+}
+
+#[test]
+fn structs_of_a_size_that_is_not_certain_are_not_read() {
+    const LAYOUT: &str = "managed_struct_size_layout";
+    let new = || {
+        let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+        let array = inline.structs(2, 4, &ints([1, 2]));
+        let class = inline.class_of(array);
+        (inline, class)
+    };
+    assert_eq!(item_values(&new().0.field()["value"]).len(), 2);
+
+    // Both classes agree on these sizes, but no struct has them.
+    for instance in [0, 8, 0xf, 0x10, 0x10 + 64 * 1024 + 1, 1 << 31, u32::MAX] {
+        let (mut inline, array) = new();
+        let class = inline.class;
+        inline.memory.sizes(class, SIZES, instance, 0, 0);
+        let size = instance.wrapping_sub(0x10);
+        inline.memory.sizes(array, SIZES, 0x20, size, -1);
+        inline.size_error("managed_struct_size");
+    }
+    for size in [0, 3, 8, 0x14, u32::MAX] {
+        let (mut inline, array) = new();
+        inline.memory.sizes(array, SIZES, 0x20, size, -1);
+        let error = inline.size_error("managed_array_element_size");
+        assert_eq!(error["error"]["code"], "InvalidManagedElementSize");
+    }
+
+    // No layout is right.
+    let (mut inline, array) = new();
+    inline.memory.sizes(array, SIZES, 0x20, 4, 0);
+    inline.size_error(LAYOUT);
+    for index in [0, 1] {
+        let (mut inline, _) = new();
+        let class = inline.system[index];
+        inline.memory.sizes(class, SIZES, 0x18, 0, 0);
+        inline.size_error(LAYOUT);
+    }
+    // Two are.
+    let (mut inline, array) = new();
+    inline.memory.put(array + 0x108, &[0xff; 4]);
+    inline.size_error(LAYOUT);
+    // The parents do not show one.
+    let (mut inline, _) = new();
+    let value_type = inline.system[1];
+    inline.memory.pointer(value_type + 0x58, 0);
+    inline.size_error(LAYOUT);
+}
+
+#[test]
+fn the_largest_structs_are_64_kib() {
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    let mut bytes = vec![0; 2 * 64 * 1024];
+    bytes[64 * 1024] = 9;
+    inline.structs(2, 64 * 1024, &bytes);
+    let items = item_values(&inline.field()["value"]);
+    assert_eq!(items[1]["fields"][0]["value"], 9);
+
+    // With the longest array they still have to end at a user-space address.
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    inline.structs(i32::MAX as u64, 64 * 1024, &[0; 8]);
+    inline.assert_error("managed_array_length", "InvalidManagedArray");
+}
+
+#[test]
+fn the_array_has_to_be_one_of_the_declared_struct() {
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    let array = inline.structs(2, 4, &ints([1, 2]));
+    let array_class = inline.class_of(array);
+    let parent = inline.system[1];
+    let (_, other) = inline.value_class("Other", parent, &[("x", 0x10, INT, 0)]);
+    let int = inline.memory.managed_type(INT, 3);
+    for element in [other, int] {
+        inline.memory.own_type(array_class, SZARRAY, element);
+        inline.size_error("managed_array_element_class");
+    }
+
+    // A type that only refers to the metadata is known if the class of the array has the same.
+    inline
+        .memory
+        .own_type(array_class, SZARRAY, inline.class + 0x20);
+    for (data, resolved) in [(HANDLE, true), (HANDLE + 8, false)] {
+        let element = inline.memory.managed_type(VALUE | VALUE_TYPE, data);
+        let ty = inline.memory.managed_type(SZARRAY, element);
+        inline.memory.field_type(inline.owner, 0, ty);
+        if resolved {
+            assert_eq!(item_values(&inline.field()["value"]).len(), 2);
+        } else {
+            inline.assert_array_state("element_type_unresolved", 2);
+        }
+    }
+}
+
+#[test]
+fn at_most_64_structs_of_an_array_are_read() {
+    for length in [0, 64, 65] {
+        let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+        inline.structs(length, 4, &ints(0..length as i32));
+        let value = &inline.field()["value"];
+        let items = item_values(value);
+        assert_eq!(items.len() as u64, length.min(64));
+        assert_eq!(value["truncated"], length == 65);
+        assert!(value.get("budget_exhausted").is_none());
+        for (index, item) in items.iter().enumerate() {
+            assert_eq!(item["fields"][0]["value"], index);
+        }
+    }
+}
+
+#[test]
+fn structs_in_arrays_share_the_limits_of_the_report() {
+    // The same array of 64 structs in two fields.
+    let report = |members: usize| {
+        let mut inline = Inline::of_struct(&vec![("x", 0x10, INT, 0); members]);
+        let array = inline.structs(64, 4, &ints(0..64));
+        let class = inline.memory.class("", "Many", 0);
+        let fields = vec![("a", 0x10, SZARRAY, inline.class + 0x20); 2];
+        inline.memory.fields(class, &fields);
+        let object = inline.memory.instance(class);
+        inline.memory.pointer(object + 0x10, array);
+        let report = inspect_managed_object(&inline.memory, object);
+        assert_eq!(report, inspect_managed_object(&inline.memory, object));
+        report
+    };
+    for members in [1, 40, 100, 512] {
+        let report = report(members);
+        let values = [0, 1].map(|index| &report["fields"][index]["value"]);
+        let size: usize = values
+            .iter()
+            .flat_map(|value| value["items"].as_array().unwrap())
+            .map(|item| item.to_string().len())
+            .sum();
+        assert!(size <= 128 * 1024, "{size}");
+        assert!(report.to_string().len() < 160 * 1024);
+        for value in values {
+            let all = item_values(value).len() == 64;
+            assert_eq!(value["truncated"], !all);
+            assert_eq!(value.get("budget_exhausted").is_some(), !all);
+            assert!(all == (members == 1), "{members}");
+        }
+    }
+}
+
+#[test]
+fn large_structs_that_are_not_reported_use_up_the_members() {
+    // Each struct is too large for what an array may add, so only the members limit the work.
+    let mut fields = vec![("x", 0x10, INT, 0); 512];
+    let long = "n".repeat(250);
+    fields.iter_mut().for_each(|field| field.0 = &long);
+    let mut inline = Inline::of_struct(&fields);
+    let array = inline.structs(1, 4, &[0; 4]);
+    let class = inline.memory.class("", "Many", 0);
+    let element = inline.class + 0x20;
+    inline
+        .memory
+        .fields(class, &vec![("a", 0x10, SZARRAY, element); 20]);
+    let object = inline.memory.instance(class);
+    inline.memory.pointer(object + 0x10, array);
+    let memory = Counted(inline.memory, array + 0x20, Default::default());
+    let report = inspect_managed_object(&memory, object);
+    for field in report["fields"].as_array().unwrap() {
+        assert_eq!(field["value"]["returned"], 0);
+        assert_eq!(field["value"]["budget_exhausted"], true);
+    }
+    assert_eq!(memory.2.get(), 4096);
+}
+
+#[test]
+fn arrays_in_structs_in_arrays_are_read_to_the_depth_limit() {
+    let mut inline = Inline::of_struct(&[
+        ("next", 0x10, SZARRAY, 0),
+        ("ints", 0x18, SZARRAY, 0),
+        ("id", 0x20, INT, 0),
+    ]);
+    let int = inline.memory.managed_type(INT, 3);
+    let int_class = inline.memory.class("", "Int32[]", 0);
+    inline.memory.own_type(int_class, SZARRAY, int);
+    let numbers = inline.memory.allocate(0x28);
+    inline.memory.instance_at(numbers, int_class);
+    inline.memory.pointer(numbers + 0x18, 2);
+    inline.memory.put(numbers + 0x20, &ints([5, 6]));
+    for (index, element) in [(0, inline.class + 0x20), (1, int)] {
+        let ty = inline.memory.managed_type(SZARRAY, element);
+        inline.memory.field_type(inline.class, index, ty);
+    }
+    let array = inline.structs(2, 0x18, &[0; 0x30]);
+    for index in 0..2 {
+        let item = array + 0x20 + index * 0x18;
+        // The array is in its own items.
+        inline.memory.pointer(item, array);
+        inline.memory.pointer(item + 8, numbers);
+        inline.memory.put(item + 0x10, &[7 + index as u8]);
+    }
+    let field = inline.field();
+    let mut value = &field["value"];
+    for _ in 0..4 {
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{value}");
+        for (index, item) in items.iter().enumerate() {
+            let fields = &item["value"]["fields"];
+            assert_eq!(item_values(&fields[1]["value"]), [5, 6], "{item}");
+            assert_eq!(fields[2]["value"], 7 + index, "{item}");
+        }
+        value = &items[1]["value"]["fields"][0]["value"];
+    }
+    for (index, item) in value["items"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(item["index"], index);
+        assert_eq!(item["value_state"], "struct_depth_limit", "{item}");
+        assert_eq!(item["struct_type"]["class"], hex(inline.class));
+    }
+
+    // With many items the report stays within its limits.
+    let bytes: Vec<u8> = [array, numbers, 1]
+        .map(u64::to_le_bytes)
+        .concat()
+        .repeat(64);
+    let many = inline.structs(64, 0x18, &bytes);
+    for index in 0..64 {
+        inline.memory.pointer(many + 0x20 + index * 0x18, many);
+    }
+    let field = inline.field();
+    assert!(field.to_string().len() < 160 * 1024);
+    assert!(field["value"]["returned"].as_u64().unwrap() > 0);
+    assert_eq!(field["value"]["budget_exhausted"], true);
 }

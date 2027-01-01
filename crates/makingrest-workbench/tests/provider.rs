@@ -2655,8 +2655,12 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("bad_list", 0xa0, 0x15 << 16, 0),
         ],
     );
-    let value = memory.class("System", "ValueType", 0);
+    let system = memory.class("System", "Object", 0);
+    let value = memory.class("System", "ValueType", system);
     let parent = memory.class("System", "Enum", value);
+    const SIZES: (u64, u64) = (0xf8, 0x100);
+    memory.sizes(system, SIZES, 0x10, 0, 0);
+    memory.sizes(value, SIZES, 0x10, 0, 0);
     let (mut mode, mut spot) = (0, 0);
     for (index, name, parent) in [(7, "\u{e000}a", parent), (8, "Spot", value)] {
         let inline = memory.class("Game", name, parent);
@@ -2689,6 +2693,7 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             );
             memory.field_type(inline, 3, mode);
             memory.field_type(inline, 4, inner);
+            memory.sizes(inline, SIZES, 0x40, 0, 0);
             spot = ty;
         } else {
             mode = ty;
@@ -2701,6 +2706,9 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
         memory.field_type(class, index, ty);
         let array_class = memory.class("", "Item[]", 0);
         memory.own_type(array_class, 0x1d << 16, element);
+        if index == 12 {
+            memory.sizes(array_class, SIZES, 0x20, 0x30, -1);
+        }
         let end = (memory.0.len() + 0x28).next_multiple_of(0x1000);
         memory.0.resize(end + 0x100, 0);
         let array = memory.instance_at(BASE + end as u64 - 0x28, array_class);
@@ -2715,7 +2723,12 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     }
     memory.put(arrays[2] + 0x20, &[1, 0, 2, 0, 3, 0, 4, 0, 0xff, 0xff]);
     // A list of strings with a bad one, and one whose size is more than its capacity.
-    let system = memory.class("System", "Object", 0);
+    for (index, text) in [(0, string), (1, 0x13), (4, string)] {
+        let spot = arrays[3] + 0x20 + index * 0x30;
+        memory.put(spot, &[index as u8 + 1]);
+        memory.pointer(spot + 8, text);
+        memory.put(spot + 0x18, &[index as u8 + 11]);
+    }
     let (list_class, generic) = memory.list_class(system, text);
     let ty = memory.managed_type(0x15 << 16, generic);
     let words: Vec<u8> = [string, 0x13, string]
@@ -2840,8 +2853,21 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     let modes = &fields[13]["value"]["items"];
     assert_eq!(modes[4]["value"]["value"], -1, "{dma}");
     assert_eq!(modes[4]["value"]["enum_type"]["name"], "\u{e000}a");
-    assert_eq!(fields[14]["value_state"], "struct_array", "{dma}");
-    assert_eq!(fields[14]["array"]["length"], 5, "{dma}");
+    let spots = &fields[14]["value"];
+    assert_eq!(spots["element_size"], 0x30, "{dma}");
+    assert_eq!(spots["returned"], 5, "{dma}");
+    for (index, id) in [(0, 1), (1, 2), (2, 0), (3, 0), (4, 5)] {
+        let members = &spots["items"][index]["value"]["fields"];
+        assert_eq!(members[0]["value"], id, "{dma}");
+        let x = &members[4]["value"]["fields"][0]["value"];
+        assert_eq!(*x, if id == 0 { 0 } else { id + 10 }, "{dma}");
+        let text = &members[2];
+        match index {
+            1 => assert_eq!(text["value_error"]["stage"], "managed_string"),
+            2 | 3 => assert_eq!(text["value"], Value::Null),
+            _ => assert_eq!(text["value"]["text"], "H\u{e9}", "{dma}"),
+        }
+    }
     let list = &fields[15]["value"];
     assert_eq!(list["managed_type"]["name"], "List`1", "{dma}");
     assert_eq!(list["length"], 2, "{dma}");
@@ -2855,7 +2881,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(error["list"]["capacity"], 3, "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 11, "metadata_only": 4, "errors": 2})
+        json!({"decoded": 12, "metadata_only": 3, "errors": 2})
     );
     env.no_local_provider_was_used();
 }

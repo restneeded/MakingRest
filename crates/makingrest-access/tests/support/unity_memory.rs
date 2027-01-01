@@ -173,6 +173,21 @@ impl UnityMemory {
         class
     }
 
+    /// Gives a class an `instance_size`, `element_size` and `native_size`, where the first two are
+    /// at these offsets.
+    pub fn sizes(
+        &mut self,
+        class: u64,
+        layout: (u64, u64),
+        instance: u32,
+        element: u32,
+        native: i32,
+    ) {
+        self.put(class + layout.0, &instance.to_le_bytes());
+        self.put(class + layout.1, &element.to_le_bytes());
+        self.put(class + layout.1 + 4, &native.to_le_bytes());
+    }
+
     /// The class of a `List<T>` of the core library, and its generic instance. `object` is the class
     /// of System.Object, and `element` the address of the type of the elements.
     pub fn list_class(&mut self, object: u64, element: u64) -> (u64, u64) {

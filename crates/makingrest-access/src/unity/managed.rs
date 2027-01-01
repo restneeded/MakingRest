@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use value::FieldValue;
 
 mod array;
+mod element_size;
 mod inline_struct;
 mod list;
 mod value;
@@ -65,9 +66,16 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// share a limit of 1024 items and 128 KiB of JSON, and `budget_exhausted` says that it left some
 /// out. Items that are references, also to arrays, are identified and not followed.
 ///
+/// Items that are structs are `element_size` bytes apart. Each has its own limit of 512 members,
+/// which the arrays in it share, and counts as one of the 4 structs that members are read below. An
+/// item that is deeper has the `value_state` and `struct_type` of such a field. The structs of all
+/// arrays together have at most 4096 members, also those of items that were then too large to be
+/// reported. An array inside an item gets at most half of the JSON that is left.
+///
 /// If the elements cannot be read, the field has what is known about the `array` and the state
-/// `struct_array`, `element_type_unknown` (the type could not be read), `element_type_unresolved`
-/// (its class is not known for certain) or `element_type_unsupported`.
+/// `struct_array` (the size of the structs is not known for certain, and `element_size_error` says
+/// why), `element_type_unknown` (the type could not be read), `element_type_unresolved` (its class
+/// is not known for certain) or `element_type_unsupported`.
 ///
 /// A field whose type is a `List<T>` of the core library, or a generic class that inherits one, has
 /// a `value` like that of an array. Its `address` and class are those of the list, its `length` is

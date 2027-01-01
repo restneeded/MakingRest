@@ -27,7 +27,11 @@ pub(super) struct Reader<'a> {
     pub(super) root: &'a dyn MemoryAccess,
     /// The class of the object, then those of the structs around the current field.
     path: Vec<u64>,
-    /// How many more members may be reported below the current field of the object.
+    /// Where in `path` the structs begin that are inline in the current array item, 0 outside of
+    /// one.
+    item_start: usize,
+    /// How many more members may be reported below the current field of the object, or below the
+    /// current item of an array that is in no other item.
     remaining: usize,
     infos: HashMap<u64, Rc<FieldInfo>>,
     classes: HashMap<u64, Rc<ClassFields>>,
@@ -44,6 +48,7 @@ impl<'a> Reader<'a> {
         Self {
             root,
             path: vec![class],
+            item_start: 0,
             remaining: 0,
             infos: HashMap::new(),
             classes: HashMap::new(),
@@ -134,6 +139,33 @@ impl<'a> Reader<'a> {
             .clone()
     }
 
+    /// Whether what is read now is inside an array item.
+    pub(super) fn in_item(&self) -> bool {
+        self.item_start > 0
+    }
+
+    /// Calls `read` for an array item that is a struct. Returns `None` if the structs of all arrays
+    /// have too few members left for another one.
+    pub(super) fn struct_item<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let outermost = !self.in_item();
+        if outermost && self.budget.members < MAX_STRUCT_FIELDS {
+            return None;
+        }
+        let (start, remaining) = (self.item_start, self.remaining);
+        // An array is elsewhere, so the struct that has it can be the class of its items.
+        self.item_start = self.path.len();
+        if outermost {
+            self.remaining = MAX_STRUCT_FIELDS;
+        }
+        let out = read(self);
+        self.item_start = start;
+        if outermost {
+            self.budget.members -= MAX_STRUCT_FIELDS - self.remaining;
+            self.remaining = remaining;
+        }
+        Some(out)
+    }
+
     /// Reads the members of the struct at `address`, those of its parents first.
     ///
     /// All members of a struct count towards the limit before those of the structs in it, so that
@@ -147,7 +179,7 @@ impl<'a> Reader<'a> {
         parents_truncated: bool,
     ) -> Result<FieldValue, Value> {
         // A struct has a fixed size, so none can contain itself, at whatever address.
-        if self.path.contains(&class) {
+        if self.path[self.item_start..].contains(&class) {
             let message = format!("the struct at 0x{address:x} is inside one of its own class");
             let mut error = invalid_class("managed_struct_cycle", class, &message);
             error["struct_type"] = identity.clone();

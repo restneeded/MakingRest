@@ -81,6 +81,19 @@ impl ValueClass {
         &self.chain[0].1
     }
 
+    pub(super) fn class(&self) -> u64 {
+        self.class
+    }
+
+    /// The classes System.Object and System.ValueType, if this has both as parents.
+    pub(super) fn system_bases(&self) -> Option<[u64; 2]> {
+        let find = |name: &str| {
+            let is = |(_, it): &&(u64, Value)| it["namespace"] == "System" && it["name"] == name;
+            self.chain[1..].iter().find(is).map(|(class, _)| *class)
+        };
+        Some([find("Object")?, find("ValueType")?])
+    }
+
     /// The class, then its parents.
     pub(super) fn classes(&self) -> impl Iterator<Item = u64> {
         self.chain.iter().map(|(class, _)| *class)
