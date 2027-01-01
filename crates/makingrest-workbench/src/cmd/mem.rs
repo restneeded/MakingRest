@@ -107,7 +107,10 @@ pub enum MemCmd {
     /// `weight`, `current` state (`name_hash`, `full_path_hash`, `normalized_time` and `loop`) and
     /// `in_transition`, and in one the `next` state and the `transition` (`normalized_time`,
     /// `duration` and `has_fixed_duration`). An `animator_layers_error`, as while the controller has
-    /// no state yet, leaves the rest.
+    /// no state yet, leaves the rest. Its `parameters` are up to 256 of the same controller, with
+    /// `parameters_truncated` if there are more, and null if none plays. Each has its `index`,
+    /// `name_hash`, `type` (`float`, `int`, `bool` or `trigger`) and current `value`, and a null
+    /// `name`. An `animator_parameters_error`, as while they keep changing, leaves the rest.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

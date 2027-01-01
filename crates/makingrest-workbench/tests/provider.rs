@@ -3733,7 +3733,7 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn animator_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 7] = [
+    const STATES: [&str; 8] = [
         "enabled",
         "animator",
         "animator_controller_error",
@@ -3741,18 +3741,21 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
         "animator_avatar_state_error",
         "animator_human_bones_error",
         "animator_layers_error",
+        "animator_parameters_error",
     ];
-    for error in [None, Some(STATES[4]), Some(STATES[5]), Some(STATES[6])] {
-        animator_states_are_the_same(&STATES, error);
+    animator_states_are_the_same(&STATES, None);
+    for error in &STATES[4..] {
+        animator_states_are_the_same(&STATES, Some(error));
     }
 }
 
 /// `error` is what the first Animator has: its Avatar is of an unknown version of Unity, it has not
-/// bound it yet, or its controller has no state yet.
+/// bound it yet, its controller has no state yet, or a parameter of that has an unknown type.
 fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
     let unsupported = error == Some("animator_avatar_state_error");
     let unbound = error == Some("animator_human_bones_error");
     let unplayed = error == Some("animator_layers_error");
+    let unknown = error == Some("animator_parameters_error");
     let change = |memory: &mut UnityMemory| {
         let made = memory.animators();
         if unsupported {
@@ -3764,6 +3767,10 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         }
         if unplayed {
             memory.pointer(made.playing[0].playable + 0x128, 0);
+        }
+        if unknown {
+            let entries = made.playing[0].parameters.entries;
+            memory.put(entries + 4, &2u32.to_le_bytes());
         }
         let natives = made.natives;
         // The last is destroyed, and one has an avatar that Unity does not know.
@@ -3843,6 +3850,17 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         let code = (index == 0 && unplayed).then_some("UninitializedUnityAnimator");
         let layers_error = &managed["animator_layers_error"]["error"]["code"];
         assert_eq!(layers_error, &json!(code), "{managed}");
+        let code = match index {
+            0 if unknown => Some("InvalidUnityAnimator"),
+            _ => code,
+        };
+        let parameters_error = &managed["animator_parameters_error"]["error"]["code"];
+        assert_eq!(parameters_error, &json!(code), "{managed}");
+        let parameters = managed["animator"]["parameters"].as_array();
+        let values = parameters.map(|all| all.iter().map(|one| &one["value"]).collect::<Vec<_>>());
+        let wanted = json!([0.5, -7, false, true, -1.25, true, i32::MAX, false]);
+        let wanted = (index < 3 && code.is_none()).then_some(wanted);
+        assert_eq!(json!(values), json!(wanted), "{managed}");
         let [controller, avatar] = ["controller", "avatar"]
             .map(|part| managed[format!("animator_{part}_error")]["error"]["code"].clone());
         let (ids, codes) = match index {

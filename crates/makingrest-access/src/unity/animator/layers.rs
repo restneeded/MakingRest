@@ -20,12 +20,12 @@ use serde_json::{Value, json};
 /// The most layers that are reported.
 const MAX_LAYERS: u32 = 32;
 /// How often it is read until nothing has changed meanwhile.
-const ATTEMPTS: usize = 3;
+pub(super) const ATTEMPTS: usize = 3;
 
 /// Where a native Animator has the count of the playables that are bound to it, and the array of the
 /// handles of those that play a controller, with its count after 0x10.
 const BOUND_COUNT: u64 = 0x168;
-const HANDLES: u64 = 0x488;
+pub(super) const HANDLES: u64 = 0x488;
 /// Where the node that a handle leads to has the version (u32) that the handle has to have, followed
 /// after 8 by the playable. The lowest bit of that in the handle does not count.
 const NODE_VERSION: u64 = 0x20;
@@ -62,7 +62,7 @@ const MACHINE_MEMORY: usize = 0x80;
 /// `Animator::BuildControllerPlayableCache`: it fills the handles at 0x488, count at 0x498, from the
 /// playables at 0x158, count at 0x168. Then it goes from each handle to its playable, asks that whether
 /// it is initialized, and takes the count of layers from the constant at 0x118 of it.
-const CACHE_CODE: [&[u8]; 4] = [
+pub(super) const CACHE_CODE: [&[u8]; 4] = [
     b"\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xd9\x48\x81\
       \xc1\x88\x04\x00\x00\xe8",
     b"\x48\x8b\xb3\x58\x01\x00\x00\x48\x8b\x83\x68\x01\x00\x00\x48\x8d\x14\x80\x48\x8d\
@@ -81,7 +81,7 @@ const CACHE_CODE: [&[u8]; 4] = [
       \x48\x8b\x74\x24\x40\x48\x83\xc4\x20\x5f\xc3",
 ];
 /// `AnimatorControllerPlayable::IsInitialized`: cmp qword ptr [rcx + 0x28], 0; setne al; ret
-const INITIALIZED_CODE: [&[u8]; 1] = [b"\x48\x83\x79\x28\x00\x0f\x95\xc0\xc3"];
+pub(super) const INITIALIZED_CODE: [&[u8]; 1] = [b"\x48\x83\x79\x28\x00\x0f\x95\xc0\xc3"];
 /// `ValidateLayerIndex`, up to where it returns true for an index below the count of layers.
 const VALIDATE_CODE: [&[u8]; 1] = [
     b"\x48\x89\x5c\x24\x18\x57\x48\x81\xec\xd0\x00\x00\x00\x48\x8b\x81\x00\x01\x00\x00\
@@ -192,9 +192,9 @@ const STATE_CODE: [[&[u8]; 2]; 2] = [
     ],
 ];
 /// Where a player has this code, from `Animator::CheckConsistency` on.
-struct Places {
-    cache: u64,
-    initialized: u64,
+pub(super) struct Places {
+    pub(super) cache: u64,
+    pub(super) initialized: u64,
     validate: u64,
     weight: u64,
     state: u64,
@@ -202,7 +202,7 @@ struct Places {
 }
 
 /// Those of 6000.0.85f2 and 6000.3.31f1.
-const PLACES: [Places; 2] = [
+pub(super) const PLACES: [Places; 2] = [
     Places {
         cache: 0xbf80,
         initialized: 0x417d0,
@@ -234,12 +234,12 @@ pub(super) struct Layers {
 pub(super) fn read(root: &dyn MemoryAccess, native: u64) -> Result<Option<Layers>, Value> {
     let initialized = check_code(root, native)?;
     for _ in 0..ATTEMPTS {
-        let Some(playing) = playing(root, native, initialized)? else {
+        let Some(playing) = playing(root, native, initialized, STAGE)? else {
             return Ok(None);
         };
         let found = layers(root, &playing);
         // What was read can be of a controller that was replaced meanwhile, as can an error.
-        let now = self::playing(root, native, initialized);
+        let now = self::playing(root, native, initialized, STAGE);
         if !now.is_ok_and(|now| now.as_ref() == Some(&playing)) {
             continue;
         }
@@ -295,56 +295,57 @@ fn check_code(root: &dyn MemoryAccess, native: u64) -> Result<u64, Value> {
 
 /// What leads to the state of the controller that an Animator plays.
 #[derive(PartialEq)]
-struct Playing {
+pub(super) struct Playing {
     handles: u64,
     node: u64,
     version: u32,
     playable: u64,
-    constant: u64,
-    memory: u64,
+    pub(super) constant: u64,
+    pub(super) memory: u64,
 }
 
-fn playing(
+pub(super) fn playing(
     root: &dyn MemoryAccess,
     native: u64,
     initialized: u64,
+    stage: &'static str,
 ) -> Result<Option<Playing>, Value> {
     let aligned = |pointer, at| {
         if plausible_pointer(pointer) {
             return Ok(pointer);
         }
         let message = "what plays is not at an aligned user-space address";
-        Err(ANIMATOR.invalid(STAGE, at, message))
+        Err(ANIMATOR.invalid(stage, at, message))
     };
     let uninitialized = |at, message: &str| {
         let code = "UninitializedUnityAnimator";
-        active_error(STAGE, at, code, message.into())
+        active_error(stage, at, code, message.into())
     };
-    let bound = unity_pointer(root, native, BOUND_COUNT, STAGE)?;
-    let array = unity_bytes(root, native, HANDLES, 0x18, STAGE)?;
+    let bound = unity_pointer(root, native, BOUND_COUNT, stage)?;
+    let array = unity_bytes(root, native, HANDLES, 0x18, stage)?;
     if bound == 0 || u64_at(&array, 0x10) == 0 {
         return Ok(None);
     }
     let handles = aligned(u64_at(&array, 0), native + HANDLES)?;
-    let handle = unity_bytes(root, handles, 0, 0x10, STAGE)?;
+    let handle = unity_bytes(root, handles, 0, 0x10, stage)?;
     let (node, version) = (u64_at(&handle, 0), u32_at(&handle, 8) & !1);
     if node == 0 {
         let message = "the Animator has an empty handle to what plays its controller";
         return Err(uninitialized(handles, message));
     }
     aligned(node, handles)?;
-    let found = unity_bytes(root, node, NODE_VERSION, 0x10, STAGE)?;
+    let found = unity_bytes(root, node, NODE_VERSION, 0x10, stage)?;
     if u32_at(&found, 0) != version {
         let message = "what played the controller of the Animator is destroyed";
         return Err(uninitialized(node + NODE_VERSION, message));
     }
     let playable = aligned(u64_at(&found, 8), node + NODE_VERSION + 8)?;
-    let state = unity_bytes(root, playable, PLAYABLE, MEMORY + 8, STAGE)?;
+    let state = unity_bytes(root, playable, PLAYABLE, MEMORY + 8, stage)?;
     let state_at = playable + PLAYABLE;
     let table = aligned(u64_at(&state, 0), state_at)?;
-    if unity_pointer(root, table, 0, STAGE)? != initialized {
+    if unity_pointer(root, table, 0, stage)? != initialized {
         let message = "what plays is no AnimatorControllerPlayable";
-        return Err(ANIMATOR.invalid(STAGE, table, message));
+        return Err(ANIMATOR.invalid(stage, table, message));
     }
     let memory = u64_at(&state, MEMORY);
     if memory == 0 {
@@ -367,7 +368,7 @@ type Machine = (u64, Vec<u8>);
 /// The layers of what plays, and the memory of the state machine of each. Layers can share one.
 fn layers(root: &dyn MemoryAccess, playing: &Playing) -> Result<(Layers, Vec<Machine>), Value> {
     let (constant, memory) = (playing.constant, playing.memory);
-    let all = read_u32s(root, [constant])?[0];
+    let all = read_u32s(root, [constant], STAGE)?[0];
     if all > i32::MAX as u32 {
         let error = ANIMATOR.invalid(STAGE, constant, "the count of layers is negative");
         return Err(with_value(error, (all as i32).into()));
@@ -385,31 +386,36 @@ fn layers(root: &dyn MemoryAccess, playing: &Playing) -> Result<(Layers, Vec<Mac
         constant + MACHINES,
         memory + MACHINE_MEMORIES,
     ];
-    let arrays = follow(root, arrays, 8)?;
-    let layers = follow(root, (0..count).map(|index| arrays[0] + index * 8), 4)?;
-    let indices = read_u32s(root, layers)?;
+    let arrays = follow(root, arrays, 8, STAGE)?;
+    let layers = follow(
+        root,
+        (0..count).map(|index| arrays[0] + index * 8),
+        4,
+        STAGE,
+    )?;
+    let indices = read_u32s(root, layers, STAGE)?;
     let entries = |array: u64| {
         indices
             .iter()
             .map(move |index| array + u64::from(*index) * 8)
     };
-    let machines = follow(root, entries(arrays[1]), 8)?;
-    let memories = follow(root, entries(arrays[2]), 4)?;
-    let counts = read_u32s(root, machines.iter().copied())?;
+    let machines = follow(root, entries(arrays[1]), 8, STAGE)?;
+    let memories = follow(root, entries(arrays[2]), 4, STAGE)?;
+    let counts = read_u32s(root, machines.iter().copied(), STAGE)?;
     // Unity does not read that of the first layer.
     let mut weights = vec![(0, 1.0f32.to_bits())];
     if count > 1 {
-        let array = follow(root, [memory + WEIGHTS], 4)?[0];
+        let array = follow(root, [memory + WEIGHTS], 4, STAGE)?[0];
         let places = (1..count).map(|index| array + index * 4);
-        weights.extend(places.clone().zip(read_u32s(root, places)?));
+        weights.extend(places.clone().zip(read_u32s(root, places, STAGE)?));
     }
 
     let bytes = machine_memories(root, memories.iter().copied())?;
     let memories: Vec<_> = memories.into_iter().zip(bytes).collect();
     for (index, (at, memory)) in memories.iter().enumerate() {
         let layer = || {
-            let weight = finite(weights[index].0, weights[index].1)?;
-            let time = |offset| finite(at + offset as u64, u32_at(memory, offset));
+            let weight = finite(weights[index].0, weights[index].1, STAGE)?;
+            let time = |offset| finite(at + offset as u64, u32_at(memory, offset), STAGE);
             let state = |which: usize| {
                 let place = at + INDICES[which] as u64;
                 let found = u32_at(memory, INDICES[which]);
@@ -422,12 +428,12 @@ fn layers(root: &dyn MemoryAccess, playing: &Playing) -> Result<(Layers, Vec<Mac
                 }
                 state(root, machines[index], found, time(TIMES[which])?)
             };
-            let in_transition = flag(at + IN_TRANSITION as u64, memory[IN_TRANSITION])?;
+            let in_transition = flag(at + IN_TRANSITION as u64, memory[IN_TRANSITION], STAGE)?;
             // A state machine without states plays nothing.
             let current = (counts[index] > 0).then(|| state(0)).transpose()?;
             let next = in_transition.then(|| state(1)).transpose()?;
             let transition = in_transition.then(|| {
-                let fixed = flag(at + FIXED_DURATION as u64, memory[FIXED_DURATION])?;
+                let fixed = flag(at + FIXED_DURATION as u64, memory[FIXED_DURATION], STAGE)?;
                 Ok::<_, Value>(json!({
                     "normalized_time": time(TRANSITION_TIME)?,
                     "duration": time(TRANSITION_DURATION)?,
@@ -454,8 +460,8 @@ fn layers(root: &dyn MemoryAccess, playing: &Playing) -> Result<(Layers, Vec<Mac
 
 /// A state of the state machine whose constant is at `machine`.
 fn state(root: &dyn MemoryAccess, machine: u64, index: u32, time: f32) -> Result<Value, Value> {
-    let states = follow(root, [machine + STATES], 8)?[0];
-    let at = follow(root, [states + u64::from(index) * 8], 4)?[0];
+    let states = follow(root, [machine + STATES], 8, STAGE)?[0];
+    let at = follow(root, [states + u64::from(index) * 8], 4, STAGE)?[0];
     let bytes = unity_bytes(root, at, NAME, (LOOP + 1 - NAME) as usize, STAGE)?;
     // Unity has them as an int, like `Animator.StringToHash`.
     let hash = |offset| u32_at(&bytes, (offset - NAME) as usize) as i32;
@@ -463,7 +469,7 @@ fn state(root: &dyn MemoryAccess, machine: u64, index: u32, time: f32) -> Result
         "name_hash": hash(NAME),
         "full_path_hash": hash(FULL_PATH),
         "normalized_time": time,
-        "loop": flag(at + LOOP, bytes[(LOOP - NAME) as usize])?,
+        "loop": flag(at + LOOP, bytes[(LOOP - NAME) as usize], STAGE)?,
     }))
 }
 
@@ -471,73 +477,76 @@ fn machine_memories(
     root: &dyn MemoryAccess,
     places: impl IntoIterator<Item = u64>,
 ) -> Result<Vec<Vec<u8>>, Value> {
-    read_each(root, places.into_iter().collect(), MACHINE_MEMORY)
+    read_each(root, places.into_iter().collect(), MACHINE_MEMORY, STAGE)
 }
 
 /// Where the `OffsetPtr`s at these places lead, none of which can be null. What is there is aligned to
 /// `align`.
-fn follow(
+pub(super) fn follow(
     root: &dyn MemoryAccess,
     places: impl IntoIterator<Item = u64>,
     align: u64,
+    stage: &'static str,
 ) -> Result<Vec<u64>, Value> {
     let places: Vec<_> = places.into_iter().collect();
-    let read = read_each(root, places.clone(), 8)?;
+    let read = read_each(root, places.clone(), 8, stage)?;
     let target = |(at, bytes): (u64, Vec<u8>)| {
         let distance = u64_at(&bytes, 0);
         let target = at.wrapping_add(distance);
         if distance == 0 || !USER_SPACE.contains(&target) || !target.is_multiple_of(align) {
             let message = "the offset does not lead to an aligned user-space address";
-            return Err(ANIMATOR.invalid(STAGE, at, message));
+            return Err(ANIMATOR.invalid(stage, at, message));
         }
         Ok(target)
     };
     places.into_iter().zip(read).map(target).collect()
 }
 
-fn read_u32s(
+pub(super) fn read_u32s(
     root: &dyn MemoryAccess,
     places: impl IntoIterator<Item = u64>,
+    stage: &'static str,
 ) -> Result<Vec<u32>, Value> {
-    let read = read_each(root, places.into_iter().collect(), 4)?;
+    let read = read_each(root, places.into_iter().collect(), 4, stage)?;
     Ok(read.iter().map(|bytes| u32_at(bytes, 0)).collect())
 }
 
-fn read_each(
+pub(super) fn read_each(
     root: &dyn MemoryAccess,
     places: Vec<u64>,
     size: usize,
+    stage: &'static str,
 ) -> Result<Vec<Vec<u8>>, Value> {
     let reads: Vec<_> = places.iter().map(|at| (*at, size)).collect();
     root.read_batch(&reads)
-        .map_err(|error| staged_error(STAGE, places[0], error))
+        .map_err(|error| staged_error(stage, places[0], error))
 }
 
 /// The number with these bits, which are at `address`.
-fn finite(address: u64, bits: u32) -> Result<f32, Value> {
+pub(super) fn finite(address: u64, bits: u32, stage: &'static str) -> Result<f32, Value> {
     let value = f32::from_bits(bits);
     if value.is_finite() {
         return Ok(value);
     }
-    let error = ANIMATOR.invalid(STAGE, address, "the number is not finite");
+    let error = ANIMATOR.invalid(stage, address, "the number is not finite");
     Err(with_value(error, value.to_string().into()))
 }
 
-fn flag(address: u64, byte: u8) -> Result<bool, Value> {
+pub(super) fn flag(address: u64, byte: u8, stage: &'static str) -> Result<bool, Value> {
     match byte {
         0 => Ok(false),
         1 => Ok(true),
         other => {
-            let error = ANIMATOR.invalid(STAGE, address, "the state is 0 or 1");
+            let error = ANIMATOR.invalid(stage, address, "the state is 0 or 1");
             Err(with_value(error, other.into()))
         }
     }
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub(super) fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
+pub(super) fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }

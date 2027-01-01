@@ -13,11 +13,12 @@
 //! and have the same code in both players. Its virtual `Avatar::CheckConsistency` starts with the
 //! same checks, on the same offsets.
 //!
-//! Which Transforms are the human bones of an Animator is in `human_bones`, and which states its
-//! layers play in `layers`.
+//! Which Transforms are the human bones of an Animator is in `human_bones`, which states its
+//! layers play in `layers`, and the parameters of its controller in `parameters`.
 
 mod human_bones;
 mod layers;
+mod parameters;
 
 use super::behaviour::first_base;
 use super::native::{Kind, Subject, identity};
@@ -153,8 +154,8 @@ pub(super) fn is_animator(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 /// `listed` is the native component that led to the object, if one did. A controller or an avatar
 /// that is not certain is an error of its own instead. An avatar that is certain has its flags beside
 /// it, null if it is not set, or an error of their own. With those are the human bones, null if the
-/// Avatar is not human, or an error of their own. The layers depend on none of these. They are null if
-/// no controller plays, or an error of their own.
+/// Avatar is not human, or an error of their own. The layers and the parameters depend on none of these
+/// and not on each other. Either is null if no controller plays, or an error of its own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -190,6 +191,14 @@ pub(super) fn add_state(
         }
         Ok(None) => out["animator"]["layers"] = Value::Null,
         Err(error) => out["animator_layers_error"] = error,
+    }
+    match parameters::read(root, native) {
+        Ok(Some(found)) => {
+            out["animator"]["parameters"] = json!(found.parameters);
+            out["animator"]["parameters_truncated"] = json!(found.truncated);
+        }
+        Ok(None) => out["animator"]["parameters"] = Value::Null,
+        Err(error) => out["animator_parameters_error"] = error,
     }
 }
 

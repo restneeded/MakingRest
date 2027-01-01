@@ -1742,6 +1742,14 @@ fn inspect_list(
 /// `UnityAnimatorChanged` if the states changed each time while they were read. There is neither if
 /// the native object or the version of Unity is not certain.
 ///
+/// `parameters` are those of the same controller in its order, and null if none plays. There are at
+/// most 256, and `parameters_truncated` says whether it has more. Each has its `index`, its
+/// `name_hash` as `Animator.StringToHash` has it, its `type`, which is `float`, `int`, `bool` or
+/// `trigger`, and its `value` now, a bool for a trigger. Its `name` is always null, as only the hash
+/// is with the parameter. They all had these values at once. An `animator_parameters_error` instead
+/// of them leaves the rest. It is `UnityAnimatorChanged` if one of them changed each time while they
+/// were read, as one that an animation drives can.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.

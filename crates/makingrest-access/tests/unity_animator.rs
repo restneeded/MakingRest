@@ -57,6 +57,7 @@ const PARTS: [(&str, &str, u64); 2] = [
 const STATE_ERROR: &str = "animator_avatar_state_error";
 const BONES_ERROR: &str = "animator_human_bones_error";
 const LAYERS_ERROR: &str = "animator_layers_error";
+const PARAMETERS_ERROR: &str = "animator_parameters_error";
 
 struct Scene {
     memory: UnityMemory,
@@ -112,6 +113,7 @@ impl Scene {
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+            assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
         }
         component["animator"].clone()
     }
@@ -131,6 +133,7 @@ impl Scene {
             }
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+            assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report[STATE_ERROR].is_object(), "{report}");
             report[STATE_ERROR].clone()
         })
@@ -142,11 +145,13 @@ impl Scene {
         let (_, error, _) = PARTS[part];
         let (other, other_error, _) = PARTS[1 - part];
         let mut wanted = Scene::new().state(index);
-        // The flags and the bones of an avatar are only there with it, and the layers always.
+        // The flags and the bones of an avatar are only there with it, and the layers and the
+        // parameters always.
         let state = wanted.as_object_mut().unwrap();
         state.retain(|name, _| {
             let bones = part == 0 && name == "human_bones";
-            name.starts_with(other) || name.starts_with("layers") || bones
+            let played = name.starts_with("layers") || name.starts_with("parameters");
+            name.starts_with(other) || played || bones
         });
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
@@ -154,6 +159,7 @@ impl Scene {
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+            assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report[error].is_object(), "{report}");
             report[error].clone()
         })
@@ -167,6 +173,7 @@ impl Scene {
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+            assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             let [controller, avatar] = PARTS.map(|(_, error, _)| &report[error]);
             assert!(controller.is_object(), "{report}");
             assert_eq!(controller, avatar);
@@ -199,6 +206,8 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "human_bones": (version == 0).then(|| scene.bones()),
             "layers": played_layers(),
             "layers_truncated": false,
+            "parameters": reported(&played_parameters()),
+            "parameters_truncated": false,
         });
         assert_eq!(scene.state(version), plain);
         // One of a class of the game, with an override controller.
@@ -213,6 +222,8 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "human_bones": null,
             "layers": played_layers(),
             "layers_truncated": false,
+            "parameters": reported(&played_parameters()),
+            "parameters_truncated": false,
         });
         assert_eq!(scene.state(version + 1), custom);
         let [component, _] = scene.reports(version + 1, 0..0);
@@ -238,6 +249,8 @@ fn what_is_not_set_is_null() {
             "human_bones": null,
             "layers": played_layers(),
             "layers_truncated": false,
+            "parameters": reported(&played_parameters()),
+            "parameters_truncated": false,
         });
         assert_eq!(scene.state(index), none);
         // Nothing is looked up then, so that the map does not matter.
@@ -327,8 +340,13 @@ fn only_the_right_native_types_are_accepted() {
     scene.set(0, ANIMATOR_CONTROLLER, AVATAR_ID);
     scene.set(0, ANIMATOR_AVATAR, CONTROLLER_ID);
     for report in scene.reports(0, 0..0) {
-        let layers = json!({"layers": played_layers(), "layers_truncated": false});
-        assert_eq!(report["animator"], layers, "{report}");
+        let played = json!({
+            "layers": played_layers(),
+            "layers_truncated": false,
+            "parameters": reported(&played_parameters()),
+            "parameters_truncated": false,
+        });
+        assert_eq!(report["animator"], played, "{report}");
         assert_eq!(report["animator_controller_error"]["type_id"], 90);
         assert_eq!(report["animator_avatar_error"]["type_id"], 91);
         assert!(report.get(STATE_ERROR).is_none(), "{report}");
@@ -1073,6 +1091,35 @@ fn without_layers(mut state: Value) -> Value {
     state
 }
 
+/// The state of an Animator without its parameters.
+fn without_parameters(mut state: Value) -> Value {
+    let all = state.as_object_mut().unwrap();
+    all.remove("parameters").unwrap();
+    all.remove("parameters_truncated");
+    state
+}
+
+/// The error of the layers or of the parameters in a report, which has the rest of `good`. Only what
+/// leads to both is an error of the other too, and then the same.
+#[track_caller]
+fn playing_error(report: &Value, name: &str, good: &Value) -> Value {
+    let error = report[name].clone();
+    assert!(error.is_object(), "{report}");
+    let mut wanted = good.clone();
+    for (part, without) in [
+        (LAYERS_ERROR, without_layers as fn(Value) -> Value),
+        (PARAMETERS_ERROR, without_parameters),
+    ] {
+        if let Some(found) = report.get(part) {
+            assert_eq!(found["address"], error["address"], "{report}");
+            assert_eq!(found["error"]["code"], error["error"]["code"], "{report}");
+            wanted = without(wanted);
+        }
+    }
+    assert_eq!(report["animator"], wanted, "{report}");
+    error
+}
+
 impl Scene {
     fn playing(&self, index: usize) -> &Playing {
         &self.animators.playing[index]
@@ -1088,15 +1135,18 @@ impl Scene {
     /// The error of the layers, which is the same in both reports. The rest is as in a good scene.
     #[track_caller]
     fn layers_error(&self, index: usize, hole: Range<u64>) -> Value {
-        let wanted = without_layers(Scene::new().state(index));
+        self.playing_error(index, hole, LAYERS_ERROR)
+    }
+
+    #[track_caller]
+    fn playing_error(&self, index: usize, hole: Range<u64>, name: &str) -> Value {
+        let good = Scene::new().state(index);
         let [error, other] = self.reports(index, hole).map(|report| {
-            assert_eq!(report["animator"], wanted, "{report}");
             for error in [PARTS[0].1, PARTS[1].1, STATE_ERROR, BONES_ERROR] {
                 assert!(report.get(error).is_none(), "{report}");
             }
-            report[LAYERS_ERROR].clone()
+            playing_error(&report, name, &good)
         });
-        assert!(error.is_object(), "{error}");
         assert_eq!(error, other);
         error
     }
@@ -1240,8 +1290,9 @@ fn an_animator_that_plays_no_controller_has_null() {
     for index in 0..4 {
         for offset in [0x168, 0x498] {
             let mut scene = Scene::new();
-            let mut wanted = without_layers(scene.state(index));
+            let mut wanted = without_parameters(without_layers(scene.state(index)));
             wanted["layers"] = Value::Null;
+            wanted["parameters"] = Value::Null;
             scene.memory.pointer(scene.native(index) + offset, 0);
             assert_eq!(scene.state(index), wanted);
         }
@@ -1396,9 +1447,8 @@ fn layers_of_another_version_of_unity_are_not_guessed() {
         let report = |scene: &Scene| inspect_managed_object(&Target(&scene.memory, 0..0), managed);
         let fails = |scene: &Scene, address: u64| {
             let report = report(scene);
-            assert_eq!(report["animator"], without_layers(good.clone()), "{report}");
-            let error = &report[LAYERS_ERROR];
-            check(error, LAYOUT, address, "UnsupportedUnityAnimator");
+            let error = playing_error(&report, LAYERS_ERROR, &good);
+            check(&error, LAYOUT, address, "UnsupportedUnityAnimator");
         };
         let texts = [
             CACHE,
@@ -1485,8 +1535,19 @@ fn while_changing(
     index: usize,
     change: impl Fn(usize, &mut UnityMemory) + Send + Sync,
 ) -> (Value, usize) {
+    let at = scene.playing(index).machines[1].0;
+    changing_after(scene, index, at, change)
+}
+
+/// The same when this changes each time that `at` was read.
+fn changing_after(
+    scene: Scene,
+    index: usize,
+    at: u64,
+    change: impl Fn(usize, &mut UnityMemory) + Send + Sync,
+) -> (Value, usize) {
     let root = Changing {
-        at: scene.playing(index).machines[1].0,
+        at,
         memory: Mutex::new((scene.memory, 0)),
         change,
     };
@@ -1587,5 +1648,348 @@ fn a_controller_that_is_replaced_while_it_is_read_is_not_mixed() {
         let error = &report[LAYERS_ERROR];
         check(error, LAYERS, native + 0x488, "UnityAnimatorChanged");
         assert_eq!(count, 3);
+    }
+}
+
+const PARAMETERS: &str = "animator_parameters";
+
+/// What the reader has to say of these parameters.
+fn reported(parameters: &[Parameter]) -> Value {
+    let report = |(index, parameter): (usize, &Parameter)| {
+        let (kind, value) = match *parameter {
+            Parameter::Float(value) => ("float", json!(value)),
+            Parameter::Int(value) => ("int", json!(value)),
+            Parameter::Bool(value) => ("bool", json!(value)),
+            Parameter::Trigger(value) => ("trigger", json!(value)),
+        };
+        json!({
+            "index": index,
+            "name": null,
+            "name_hash": parameter_hash(index),
+            "type": kind,
+            "value": value,
+        })
+    };
+    parameters.iter().enumerate().map(report).collect()
+}
+
+impl Scene {
+    /// Gives the controller that an Animator plays other parameters.
+    fn set_parameters(&mut self, index: usize, all: &[Parameter]) {
+        let Playing {
+            constant, memory, ..
+        } = *self.playing(index);
+        self.animators.playing[index].parameters = self.memory.parameters(constant, memory, all);
+        self.memory.allocate(0x200);
+    }
+
+    /// The error of the parameters, like that of the layers.
+    #[track_caller]
+    fn parameters_error(&self, index: usize, hole: Range<u64>) -> Value {
+        self.playing_error(index, hole, PARAMETERS_ERROR)
+    }
+}
+
+#[test]
+fn every_parameter_has_its_type_and_value_in_each_version() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        let state = scene.state(index);
+        assert_eq!(state["parameters"], reported(&played_parameters()));
+        assert_eq!(state["parameters_truncated"], false);
+        assert_eq!(state["parameters"][1]["value"], -7);
+        assert_eq!(state["parameters"][2]["value"], false);
+        assert_eq!(state["parameters"][5]["value"], true);
+
+        use Parameter::*;
+        let others = [
+            Int(i32::MIN),
+            Int(-1),
+            Int(0),
+            Float(-0.5),
+            Float(1e-40),
+            Float(f32::MAX),
+            Float(f32::MIN),
+            Trigger(true),
+            Trigger(false),
+        ];
+        scene.set_parameters(index, &others);
+        assert_eq!(scene.state(index)["parameters"], reported(&others));
+        // One type is enough.
+        for parameter in [Float(1.5), Int(-2), Bool(true), Trigger(true)] {
+            scene.set_parameters(index, &[parameter]);
+            assert_eq!(scene.state(index)["parameters"], reported(&[parameter]));
+        }
+    }
+}
+
+#[test]
+fn at_most_256_parameters_are_read() {
+    for index in [0, 2] {
+        for count in [0, 1, 255, 256, 257, 1000] {
+            let all = played_parameters().into_iter().cycle().take(count);
+            let all: Vec<_> = all.collect();
+            let mut scene = Scene::new();
+            scene.set_parameters(index, &all);
+            let state = scene.state(index);
+            assert_eq!(state["parameters"], reported(&all[..count.min(256)]));
+            assert_eq!(state["parameters_truncated"], count > 256);
+        }
+        // A controller without the list has none either.
+        let mut scene = Scene::new();
+        let constant = scene.playing(index).constant;
+        scene.memory.pointer(constant + 0x20, 0);
+        assert_eq!(scene.state(index)["parameters"], json!([]));
+
+        let mut scene = Scene::new();
+        let at = scene.playing(index).parameters.constant;
+        for count in [-1, i32::MIN] {
+            scene.memory.put(at, &count.to_le_bytes());
+            let error = scene.parameters_error(index, 0..0);
+            check(&error, PARAMETERS, at, INVALID);
+            assert_eq!(error["value"], count, "{error}");
+        }
+    }
+}
+
+#[test]
+fn parameters_that_cannot_be_are_errors() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let parameters = &scene.playing(index).parameters;
+        let (entries, values) = (parameters.entries, parameters.values.clone());
+        let fails = |scene: &Scene, parameter: usize, at: u64, value: Value| {
+            let error = scene.parameters_error(index, 0..0);
+            check(&error, PARAMETERS, at, INVALID);
+            assert_eq!(error["value"], value, "{error}");
+            assert_eq!(error["parameter"], parameter, "{error}");
+        };
+        for (value, text) in NOT_FINITE {
+            scene.memory.put(values[4], &value.to_le_bytes());
+            fails(&scene, 4, values[4], json!(text));
+        }
+        scene.memory.put(values[4], &(-1.25f32).to_le_bytes());
+        for parameter in [2, 3] {
+            let old = scene.memory.word(values[parameter]) as u8;
+            for value in [2, 0xff] {
+                scene.memory.put(values[parameter], &[value]);
+                fails(&scene, parameter, values[parameter], json!(value));
+            }
+            scene.memory.put(values[parameter], &[old]);
+        }
+        let at = entries + 3 * 0xc;
+        for kind in [0u32, 2, 5, 8, 10, u32::MAX] {
+            scene.memory.put(at + 4, &kind.to_le_bytes());
+            fails(&scene, 3, at + 4, json!(kind));
+        }
+        scene.memory.put(at + 4, &4u32.to_le_bytes());
+        // The bools and the triggers are 4 together.
+        let old = scene.memory.word(at + 8) as u32;
+        for value in [4, u32::MAX] {
+            scene.memory.put(at + 8, &value.to_le_bytes());
+            fails(&scene, 3, at + 8, json!(value));
+        }
+        scene.memory.put(at + 8, &old.to_le_bytes());
+        assert_eq!(scene.state(index), Scene::new().state(index));
+    }
+}
+
+#[test]
+fn what_cannot_lead_to_the_parameters_is_an_error() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let playing = scene.playing(index);
+        let Parameters {
+            constant,
+            entries,
+            arrays,
+            ref values,
+        } = playing.parameters;
+        let first = values[0];
+        let (native, node, playable) = (scene.native(index), playing.node, playing.playable);
+        let places = [
+            (playing.constant + 0x20, false),
+            (constant + 8, true),
+            (playing.memory + 0x20, true),
+            (arrays + 0x38, true),
+            (arrays + 0x48, true),
+            (arrays + 0x58, true),
+        ];
+        for (at, needed) in places {
+            let old = scene.memory.word(at);
+            for distance in [0, UNREADABLE.wrapping_sub(at), u64::MAX - at] {
+                // Without a list there are no parameters.
+                if distance == 0 && !needed {
+                    continue;
+                }
+                scene.memory.pointer(at, distance);
+                let error = scene.parameters_error(index, 0..0);
+                check(&error, PARAMETERS, at, INVALID);
+            }
+            scene.memory.pointer(at, old);
+            let error = scene.parameters_error(index, at..at + 1);
+            check(&error, PARAMETERS, at, "ReadFailed");
+        }
+        for at in [constant, entries, arrays + 0x30, first] {
+            let error = scene.parameters_error(index, at..at + 1);
+            check(&error, PARAMETERS, at, "ReadFailed");
+        }
+        // What leads to the layers too is an error of both.
+        for (at, value) in [(node + 0x20, 8), (playable + 0x128, 0)] {
+            let old = scene.memory.word(at);
+            scene.memory.pointer(at, value);
+            let error = scene.parameters_error(index, 0..0);
+            check(&error, PARAMETERS, at, UNINITIALIZED);
+            scene.memory.pointer(at, old);
+        }
+        let at = native + 0x488;
+        check(
+            &scene.parameters_error(index, at..at + 1),
+            PARAMETERS,
+            at,
+            "ReadFailed",
+        );
+        assert_eq!(scene.state(index), Scene::new().state(index));
+    }
+}
+
+#[test]
+fn parameters_of_another_version_of_unity_are_not_guessed() {
+    use parameter_code::*;
+    const LAYOUT: &str = "animator_parameters_layout";
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let good = scene.state(index);
+        let managed = scene.memory.managed_of(scene.native(index));
+        let start = scene.method(index, 0x20);
+        let report = |scene: &Scene| inspect_managed_object(&Target(&scene.memory, 0..0), managed);
+        for (place, text) in PLACES[index / 2].into_iter().zip(TEXTS[index / 2]) {
+            let code = start + place;
+            let mut at = code;
+            for (number, bytes) in text.split('|').enumerate() {
+                if number > 0 {
+                    // Where the call leads does not matter.
+                    let distance = scene.memory.word(at) as u32;
+                    scene.memory.put(at, &(distance + 1).to_le_bytes());
+                    assert_eq!(report(&scene)["animator"], good);
+                    scene.memory.put(at, &distance.to_le_bytes());
+                    at += 4;
+                }
+                for _ in 0..bytes.len() / 2 {
+                    let byte = scene.memory.word(at) as u8;
+                    scene.memory.put(at, &[byte ^ 1]);
+                    let report = report(&scene);
+                    let error = playing_error(&report, PARAMETERS_ERROR, &good);
+                    check(&error, LAYOUT, code, "UnsupportedUnityAnimator");
+                    assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+                    scene.memory.put(at, &[byte]);
+                    at += 1;
+                }
+            }
+            let error = scene.parameters_error(index, code..code + 1);
+            check(&error, LAYOUT, code, "ReadFailed");
+        }
+        // Nor is what both need.
+        for place in &layer_code::PLACES[index / 2][..2] {
+            let at = start + place;
+            let byte = scene.memory.word(at) as u8;
+            scene.memory.put(at, &[byte ^ 1]);
+            let error = scene.parameters_error(index, 0..0);
+            assert_eq!(error["stage"], LAYOUT, "{error}");
+            assert_eq!(error["error"]["code"], "UnsupportedUnityAnimator");
+            scene.memory.put(at, &[byte]);
+        }
+        assert_eq!(scene.state(index), good);
+    }
+}
+
+#[test]
+fn parameters_that_change_while_they_are_read_are_not_mixed() {
+    for index in [0, 2] {
+        let good = Scene::new();
+        let native = good.native(index);
+        let parameters = &good.playing(index).parameters;
+        let (entries, values) = (parameters.entries, parameters.values.clone());
+        let state = good.state(index);
+
+        // Two change together once, after the values or only the entries were read.
+        for at in [values[0], entries] {
+            let (report, count) = changing_after(Scene::new(), index, at, |count, target| {
+                if count == 1 {
+                    target.put(values[0], &0.75f32.to_le_bytes());
+                    target.put(values[5], &[0]);
+                }
+            });
+            let mut wanted = state.clone();
+            wanted["parameters"][0]["value"] = json!(0.75);
+            wanted["parameters"][5]["value"] = json!(false);
+            assert_eq!(report["animator"], wanted, "{report}");
+            assert_eq!(count, if at == entries { 2 } else { 4 });
+        }
+
+        // A value, a type or a hash is another one each time.
+        let float = |count: usize| (count as f32).to_le_bytes();
+        let hash = |count: usize| (count as u32).to_le_bytes();
+        let kind = |count: usize| (if count.is_multiple_of(2) { 9u32 } else { 4 }).to_le_bytes();
+        let unknown = |count: usize| (count as u32 + 100).to_le_bytes();
+        for (at, value) in [
+            (values[0], &float as &(dyn Fn(usize) -> [u8; 4] + Sync)),
+            (entries, &hash),
+            (entries + 2 * 0xc + 4, &kind),
+            (entries + 2 * 0xc + 4, &unknown),
+        ] {
+            let change = |count: usize, target: &mut UnityMemory| target.put(at, &value(count));
+            let (report, count) = changing_after(Scene::new(), index, entries, change);
+            let error = playing_error(&report, PARAMETERS_ERROR, &state);
+            check(&error, PARAMETERS, native + 0x488, "UnityAnimatorChanged");
+            assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+            assert_eq!(count, 6);
+        }
+    }
+}
+
+#[test]
+fn a_controller_that_is_replaced_while_its_parameters_are_read_is_not_mixed() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let native = scene.native(index);
+        let old = scene.playing(index);
+        let (handles, node, entries) = (old.handles, old.node, old.parameters.entries);
+        let fields = [0x168, 0x488, 0x498].map(|at| (native + at, scene.memory.word(native + at)));
+        let (layers, machines) = played();
+        let new = scene.memory.play(native, index / 2, &layers, &machines);
+        let others = [Parameter::Int(-3), Parameter::Trigger(true)];
+        scene.memory.parameters(new.constant, new.memory, &others);
+        scene.memory.allocate(0x200);
+        for (at, value) in fields {
+            scene.memory.pointer(at, value);
+        }
+        // What is left of the first does not change, so that only the controller says so.
+        let (report, count) = changing_after(scene, index, entries, |_, target| {
+            target.pointer(node + 0x28, new.playable);
+        });
+        assert_eq!(report["animator"]["parameters"], reported(&others));
+        assert_eq!(count, 2);
+
+        // None plays any more.
+        let (report, count) = changing_after(Scene::new(), index, entries, |_, target| {
+            target.pointer(native + 0x498, 0);
+        });
+        assert_eq!(report["animator"]["parameters"], Value::Null, "{report}");
+        assert!(report["animator"].get("parameters_truncated").is_none());
+        assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
+        assert_eq!(count, 2);
+
+        // It is a new one each time.
+        let state = Scene::new().state(index);
+        let (report, count) = changing_after(Scene::new(), index, entries, |count, target| {
+            let version = 6 + 2 * count as u32;
+            for at in [handles + 8, node + 0x20] {
+                target.put(at, &version.to_le_bytes());
+            }
+        });
+        let error = playing_error(&report, PARAMETERS_ERROR, &state);
+        check(&error, PARAMETERS, native + 0x488, "UnityAnimatorChanged");
+        assert_eq!(count, 6);
     }
 }

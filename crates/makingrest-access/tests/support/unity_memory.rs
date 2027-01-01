@@ -309,6 +309,119 @@ pub mod layer_code {
     ];
 }
 
+/// The code that uses the parameters of an Animator, like [`layer_code`].
+pub mod parameter_code {
+    /// `GetParameters` around its call, `GetFloat`, `GetInteger` and `GetBool` in 6000.0 and 6000.3.
+    pub const TEXTS: [[&str; 4]; 2] = [
+        [
+            "48894c2408555641554156488d6c24c14881ece80000004533f6488bf14c89324c8bea66c742084d004c8972\
+             1048c7421801000000488b81000100004881c100010000ff1084c00f849b08000048899c24e00000004c89bc\
+             24c80000004c8bbe180100004889bc24d80000004c897d87498b5f20498d4f284803cb4c39317505418bfeeb\
+             06488b394803f9498b4518418b541f2048d1e848897d9f483bd07608498bcde8|4963441f204889450f4885c\
+             00f8e05080000",
+            "48895c24084889742410574883ec20488b8100010000488bf94881c100010000498bf08bdaff1084c07507b8\
+             08000000eb43488b8f180100004883c12048833900742d4c8b014c03c17425418b104533d285d2741b498b48\
+             084883c1084903c83919742841ffc24883c10c443bd272f0b8040000000f57c0f30f1106488b5c2430488b74\
+             24384883c4205fc34183faff74de488b8f180100004883c1204963c2488b114803d1488d0c40488b4208488d\
+             0c88837c110c017407b802000000ebb5488b9728010000b801000000488b8f180100004883c1204c8b4a2048\
+             83c2584c8b014c03c14963ca4c03ca488d1449498b4808488d1491428b4c0210498d1489498b09f30f10040a\
+             e96bffffff",
+            "48895c24084889742410574883ec20488b8100010000488bf94881c100010000498bf08bdaff104533c984c0\
+             7517418d410844890e488b5c2430488b7424384883c4205fc3488b8f180100004883c1204c3909742d488b11\
+             4803d17425448b02418bc14585c0741a488b4a084883c2084803d1391a7423ffc04883c20c413bc072f1b804\
+             00000044890e488b5c2430488b7424384883c4205fc383f8ff74e3488b97180100004883c2204863c84c8b02\
+             4c03c2488d1449498b4808488d149142837c020c037418b80200000044890e488b5c2430488b7424384883c4\
+             205fc34c8b8f28010000488b9718010000488b5c24304883c220498b49204983c1684c8b024c03c24c03c948\
+             63c8498b4008488d1449488d0c90428b440110498d0c81498b018b1401b8010000008916488b7424384883c4\
+             205fc3",
+            "48895c24084889742410574883ec20488b8100010000488bf94881c100010000498bf08bdaff1084c07518b8\
+             08000000c60600488b5c2430488b7424384883c4205fc3488b8f180100004883c12048833900742c488b1148\
+             03d17424448b0233c04585c0741a488b4a084883c2084803d1391a7423ffc04883c20c413bc072f1b8040000\
+             00c60600488b5c2430488b7424384883c4205fc383f8ff74e3488b97180100004883c2204863c84c8b024c03\
+             c2488d1449498b48084c8d0c9143837c010c04742043837c010c097418b802000000c60600488b5c2430488b\
+             7424384883c4205fc34c8b8f28010000488b97180100004883c220498b49204983c1784c03c94863c84c8b02\
+             b8010000004c03c2488d1449498b4808488d1491498b09428b5402104903d10fb6140a8816488b5c2430488b\
+             7424384883c4205fc3",
+        ],
+        [
+            "48894c2408555741554156488d6c24c14881ecf80000004533f6488bf94c89324c8bea66c742084d004c8972\
+             1048c7421801000000488b81000100004881c100010000ff1084c00f840c09000048899c24f00000004889b4\
+             24e8000000488bb7180100004c89bc24d80000004889742430488b5e20488d4e284803cb4c39317505458bfe\
+             eb064c8b394c03f9498b45188b541e2048d1e84c897d87483bd07608498bcde8|4863441e20488945074885c\
+             00f8e76080000",
+            "48895c24084889742410574883ec20488b8100010000488bf94881c100010000498bf08bdaff1084c07507b8\
+             08000000eb43488b8f180100004883c12048833900742d4c8b014c03c17425418b104533d285d2741b498b48\
+             084883c1084903c83919742841ffc24883c10c443bd272f0b8040000000f57c0f30f1106488b5c2430488b74\
+             24384883c4205fc34183faff74de488b8f180100004883c1204963c2488b114803d1488d0c40488b4208488d\
+             0c88837c110c017407b802000000ebb5488b8f18010000b801000000488b97280100004883c1204883c2204c\
+             8b014c8b0a4c03c14c03ca4963ca488d1449498b4808488d1491498b4938468b4402104a8d1481f3420f1044\
+             0a38e969ffffff",
+            "48895c24084889742410574883ec20488b8100010000488bf94881c100010000498bf08bdaff104533c984c0\
+             7518b80800000044890e488b5c2430488b7424384883c4205fc3488b8f180100004883c1204c3909742d488b\
+             114803d17425448b02418bc14585c0741a488b4a084883c2084803d1391a7423ffc04883c20c413bc072f1b8\
+             0400000044890e488b5c2430488b7424384883c4205fc383f8ff74e3488b97180100004883c2204863c84c8b\
+             024c03c2488d1449498b4808488d149142837c020c037418b80200000044890e488b5c2430488b7424384883\
+             c4205fc3488b97180100004c8b8f280100004883c220488b5c24304983c1204863c84c8b024c03c24d030948\
+             8d1449498b4008488d0c90498b4148428b540110488d0c90b801000000428b5409488916488b7424384883c4\
+             205fc3",
+            "48895c24084889742410574883ec20488b8100010000488bf94881c100010000498bf08bdaff1084c07518b8\
+             08000000c60600488b5c2430488b7424384883c4205fc3488b8f180100004883c12048833900742d4c8b014c\
+             03c17425418b104533d285d2741b498b48084883c1084903c83919742441ffc24883c10c443bd272f0b80400\
+             0000c60600488b5c2430488b7424384883c4205fc34183faff74e2488b8f180100004883c1204963c2488b11\
+             4803d1488d0c40488b42084c8d048841837c100c04742041837c100c097418b802000000c60600488b5c2430\
+             488b7424384883c4205fc3488b8f18010000b801000000488b97280100004883c1204883c2204c8b014c8b0a\
+             4c03c14c03ca4963ca488d1449498b4808488d1491428b4c021049034958420fb64c0958880e488b5c243048\
+             8b7424384883c4205fc3",
+        ],
+    ];
+    /// Where these are from `Animator::CheckConsistency` on.
+    pub const PLACES: [[u64; 4]; 2] = [
+        [0x42080, 0x41400, 0x41650, 0x41510],
+        [0x44730, 0x43ac0, 0x43d10, 0x43bd0],
+    ];
+}
+
+/// A parameter of a controller and its value.
+#[derive(Clone, Copy)]
+pub enum Parameter {
+    Float(f32),
+    Int(i32),
+    Bool(bool),
+    Trigger(bool),
+}
+
+/// What [`UnityMemory::parameters`] has made.
+pub struct Parameters {
+    pub constant: u64,
+    /// The entries of 0xc bytes: the hash of the name, the type and the index of the value.
+    pub entries: u64,
+    /// What leads to the values of each type.
+    pub arrays: u64,
+    /// Where the value of each parameter is.
+    pub values: Vec<u64>,
+}
+
+/// The parameters that each of [`UnityMemory::animators`] has.
+pub fn played_parameters() -> Vec<Parameter> {
+    use Parameter::*;
+    vec![
+        Float(0.5),
+        Int(-7),
+        Trigger(false),
+        Bool(true),
+        Float(-1.25),
+        Trigger(true),
+        Int(i32::MAX),
+        Bool(false),
+    ]
+}
+
+/// The hash of the name of a parameter. Those with an odd index are negative.
+pub fn parameter_hash(index: usize) -> i32 {
+    let hash = 7000 + index as i32;
+    if index % 2 == 1 { -hash } else { hash }
+}
+
 /// A state machine that an Animator plays, and where it is in it.
 #[derive(Clone)]
 pub struct Machine {
@@ -335,6 +448,7 @@ pub struct Playing {
     pub weights: u64,
     /// The memory, the constant and the constants of the states of each state machine.
     pub machines: Vec<(u64, u64, Vec<u64>)>,
+    pub parameters: Parameters,
 }
 
 /// The layers that each of [`UnityMemory::animators`] plays, which are the index of a state machine
@@ -900,7 +1014,7 @@ impl UnityMemory {
         let table = self.allocate(0x110);
         self.pointer(native, table);
         self.native_type(table, 95);
-        // The functions that use the layers are in the same place from `check` on as in Unity.
+        // The functions that use the layers and the parameters are in the same place from `check` on as in Unity.
         let (redirect, check) = (self.allocate(0xa0), self.allocate(0x46000));
         let lookup = self.allocate(0x40);
         self.pointer(table + 0x88, redirect);
@@ -1074,6 +1188,11 @@ impl UnityMemory {
         ] {
             self.hex_code(at, text, calls);
         }
+        let places = parameter_code::PLACES[version].into_iter();
+        for (place, text) in places.zip(parameter_code::TEXTS[version]) {
+            let calls = vec![check; text.split('|').count() - 1];
+            self.hex_code(check + place, text, &calls);
+        }
     }
 
     /// Makes what is at `at` the distance to `target`.
@@ -1090,8 +1209,55 @@ impl UnityMemory {
         self.offset_pointer(at, array);
     }
 
+    /// Gives the constant and the memory of a controller these parameters.
+    pub fn parameters(&mut self, constant: u64, memory: u64, all: &[Parameter]) -> Parameters {
+        // The values are before the entries, so that some of the distances are negative. Those of each
+        // type are backwards.
+        let arrays = self.allocate(0x80);
+        let parts = all.iter().map(|parameter| match *parameter {
+            Parameter::Float(value) => (1u32, 0, value.to_le_bytes().to_vec()),
+            Parameter::Int(value) => (3, 1, value.to_le_bytes().to_vec()),
+            Parameter::Bool(value) => (4, 2, vec![value.into()]),
+            Parameter::Trigger(value) => (9, 2, vec![value.into()]),
+        });
+        let parts: Vec<_> = parts.collect();
+        let mut left = [0, 1, 2].map(|kind| parts.iter().filter(|part| part.1 == kind).count());
+        let starts = [0, 1, 2].map(|kind| {
+            let at = arrays + 0x30 + kind as u64 * 0x10;
+            self.put(at, &(left[kind] as u32).to_le_bytes());
+            let start = self.allocate((left[kind] * 4).max(4));
+            if left[kind] > 0 {
+                self.offset_pointer(at + 8, start);
+            }
+            start
+        });
+        let entries = self.allocate((parts.len() * 0xc).max(4));
+        let mut values = Vec::new();
+        for (index, (id, kind, bytes)) in parts.iter().enumerate() {
+            left[*kind] -= 1;
+            let value = starts[*kind] + (left[*kind] * bytes.len()) as u64;
+            self.put(value, bytes);
+            values.push(value);
+            let at = entries + index as u64 * 0xc;
+            self.put(at, &parameter_hash(index).to_le_bytes());
+            self.put(at + 4, &id.to_le_bytes());
+            self.put(at + 8, &(left[*kind] as u32).to_le_bytes());
+        }
+        let list = self.allocate(0x10);
+        self.put(list, &(parts.len() as u32).to_le_bytes());
+        self.offset_pointer(list + 8, entries);
+        self.offset_pointer(constant + 0x20, list);
+        self.offset_pointer(memory + 0x20, arrays);
+        Parameters {
+            constant: list,
+            entries,
+            arrays,
+            values,
+        }
+    }
+
     /// Lets the Animator at `native` with the code of 6000.0 or 6000.3 play a controller with these
-    /// layers and state machines, like those of [`played`].
+    /// layers and state machines, like those of [`played`], and with [`played_parameters`].
     pub fn play(
         &mut self,
         native: u64,
@@ -1153,6 +1319,7 @@ impl UnityMemory {
         self.offset_pointers(constant + 0x18, &machines);
         self.offset_pointers(memory + 8, &memories);
         self.offset_pointer(memory + 0x18, weights);
+        let parameters = self.parameters(constant, memory, &played_parameters());
 
         let [handles, node, table, playable] =
             [0x10, 0x30, 0x10, 0x140].map(|size| self.allocate(size));
@@ -1183,6 +1350,7 @@ impl UnityMemory {
             layers: constants,
             weights,
             machines: made,
+            parameters,
         }
     }
 
