@@ -1718,6 +1718,9 @@ fn inspect_list(
 /// are Unity's `runtimeAnimatorController`, which can be an AnimatorOverrideController, and `avatar`,
 /// each null if it is not set. One that is not certain is an `animator_controller_error` or an
 /// `animator_avatar_error` instead. Both are if the native object or the version of Unity is not.
+/// Beside an `avatar` are `avatar_valid` and `avatar_human`, Unity's `Avatar.isValid` and
+/// `Avatar.isHuman`, null if no avatar is set. An `animator_avatar_state_error` instead of these two
+/// leaves the rest. Neither they nor that are there with an `animator_avatar_error`.
 ///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,

@@ -3733,14 +3733,27 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn animator_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 4] = [
+    const STATES: [&str; 5] = [
         "enabled",
         "animator",
         "animator_controller_error",
         "animator_avatar_error",
+        "animator_avatar_state_error",
     ];
+    for unsupported in [false, true] {
+        animator_states_are_the_same(&STATES, unsupported);
+    }
+}
+
+/// `unsupported` is whether the first Animator has an Avatar of an unknown version of Unity.
+fn animator_states_are_the_same(states: &[&str], unsupported: bool) {
     let change = |memory: &mut UnityMemory| {
-        let natives = memory.animators().natives;
+        let made = memory.animators();
+        if unsupported {
+            let check = memory.word(memory.word(made.avatars[0]) + 0x20);
+            memory.put(check, &[0xcc]);
+        }
+        let natives = made.natives;
         // The last is destroyed, and one has an avatar that Unity does not know.
         memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
         let avatar = natives[2] + unity_memory::ANIMATOR_AVATAR;
@@ -3767,7 +3780,7 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
         ];
         let mut local = local_env.dma_ok(&mount, &args);
         move_back(&mut local, moved, memory.0.len() as u64);
-        for name in ["objects", "components"].iter().chain(&STATES) {
+        for name in ["objects", "components"].iter().chain(states) {
             assert_eq!(local.get(name), dma.get(name), "{name}");
         }
         dma
@@ -3779,10 +3792,20 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
     for (index, native) in natives.iter().enumerate() {
         let component = &single["components"][index + 1];
         let managed = read("unity-managed", "--addr", memory.managed_of(*native));
-        for name in &STATES[1..] {
+        for name in &states[1..] {
             assert_eq!(component.get(name), managed.get(name), "{name}");
         }
         assert_eq!(component["enabled"], true, "{component}");
+        let flags = ["avatar_valid", "avatar_human"].map(|name| managed["animator"][name].clone());
+        let state_error = &managed["animator_avatar_state_error"]["error"]["code"];
+        if index == 0 && unsupported {
+            assert_eq!(json!(flags), json!([null, null]), "{managed}");
+            assert_eq!(state_error, "UnsupportedUnityAvatar", "{managed}");
+        } else {
+            let human = (index == 0).then_some(true);
+            assert_eq!(json!(flags), json!([human, human]), "{managed}");
+            assert_eq!(state_error, &Value::Null, "{managed}");
+        }
         let [controller, avatar] = ["controller", "avatar"]
             .map(|part| managed[format!("animator_{part}_error")]["error"]["code"].clone());
         let (ids, codes) = match index {

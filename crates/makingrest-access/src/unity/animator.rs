@@ -1,5 +1,6 @@
 //! Which native RuntimeAnimatorController and Avatar an Animator has, as
-//! `Animator.runtimeAnimatorController` and `Animator.avatar` say. Nothing of either is read but what
+//! `Animator.runtimeAnimatorController` and `Animator.avatar` say, and whether that Avatar is valid
+//! and human, as `Avatar.isValid` and `Avatar.isHuman` say. Nothing else of either is read but what
 //! tells that it is that one.
 //!
 //! An Animator keeps both as instance IDs. Where is the same in the Windows x64 players of Unity
@@ -7,10 +8,14 @@
 //! `Animator_Get_Custom_PropAvatar` of their symbols say. Those getters are not virtual, so that
 //! nothing in the native object leads to them. Virtual methods that use the same two have to be
 //! exactly those of one of these players.
+//!
+//! The same is so of an Avatar. `Avatar_Get_Custom_PropIsValid` and `Avatar::IsHuman` are not virtual
+//! and have the same code in both players. Its virtual `Avatar::CheckConsistency` starts with the
+//! same checks, on the same offsets.
 
 use super::behaviour::first_base;
 use super::native::{Kind, Subject, identity};
-use super::unity_bytes;
+use super::{plausible_pointer, unity_bytes, unity_pointer};
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -50,6 +55,41 @@ const AVATAR: Kind = Kind {
     missing: "MissingUnityAvatar",
     mismatch: "UnityAvatarMismatch",
 };
+
+/// How the errors call an Avatar whose own state is read.
+const AVATAR_STATE: Subject = Subject {
+    name: "Avatar",
+    class_stage: "animator_avatar_class",
+    native_stage: "animator_avatar_native",
+    null: "NullUnityAvatar",
+    invalid: "InvalidUnityAvatar",
+    unsupported: "UnsupportedUnityAvatar",
+};
+
+/// Where a native Avatar has the pointer to its `mecanim::animation::AvatarConstant`, which it has
+/// only if it is valid.
+const CONSTANT: u64 = 0x58;
+/// Where that has the `OffsetPtr` to its `mecanim::human::Human`, and where this has the one to its
+/// `mecanim::skeleton::Skeleton`, which starts with the count (u32) of its nodes. An `OffsetPtr` is
+/// the distance (i64) from itself, and 0 if it is null.
+const HUMAN: u64 = 0x28;
+const SKELETON: u64 = 0x30;
+/// Where the virtual table of an Avatar has `Avatar::CheckConsistency`. This is its code in each
+/// player up to where it returns if the human skeleton has no nodes.
+const AVATAR_CHECK: u64 = 0x20;
+const AVATAR_CHECK_CODE: [&[u8]; 2] = [
+    // 6000.0.85f2: push rbx; sub rsp, 0x20; mov rbx, [rcx + 0x58]; mov r8, rcx; test rbx, rbx; je;
+    // cmp qword ptr [rbx + 0x28], 0; je; mov rdx, [rbx + 0x28]; add rdx, rbx; mov rax, [rdx + 0x58];
+    // cmp dword ptr [rdx + rax + 0x58], 0; jbe
+    b"\x40\x53\x48\x83\xec\x20\x48\x8b\x59\x58\x4c\x8b\xc1\x48\x85\xdb\x0f\x84\xc1\x00\
+      \x00\x00\x48\x83\x7b\x28\x00\x0f\x84\xb6\x00\x00\x00\x48\x8b\x53\x28\x48\x03\xd3\
+      \x48\x8b\x42\x58\x83\x7c\x02\x58\x00\x0f\x86\xa0\x00\x00\x00",
+    // 6000.3.31f1: the same with r12 for rbx, after a longer start.
+    b"\x4c\x8b\xdc\x49\x89\x4b\x08\x55\x41\x54\x49\x8d\xab\x68\xff\xff\xff\x48\x81\xec\
+      \x88\x01\x00\x00\x4c\x8b\x61\x58\x4d\x85\xe4\x0f\x84\xe3\x07\x00\x00\x49\x83\x7c\
+      \x24\x28\x00\x0f\x84\xd7\x07\x00\x00\x49\x8b\x54\x24\x28\x49\x03\xd4\x48\x8b\x42\
+      \x58\x83\x7c\x02\x58\x00\x0f\x86\xc0\x07\x00\x00",
+];
 
 /// Where the virtual table of an Animator has `Animator::VirtualRedirectTransfer`, which replaces
 /// the instance ID of the Avatar and then that of the controller. This is its code up to the distance
@@ -105,7 +145,8 @@ pub(super) fn is_animator(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 
 /// Adds the `animator` state of the managed Animator at `object`, whose class is at `class`.
 /// `listed` is the native component that led to the object, if one did. A controller or an avatar
-/// that is not certain is an error of its own instead, and there is no state if neither is.
+/// that is not certain is an error of its own instead, and there is no state if neither is. An avatar
+/// that is certain has its flags beside it, null if it is not set, or an error of their own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -125,10 +166,77 @@ pub(super) fn add_state(
         ("avatar", AVATAR_ERROR, AVATAR_ID, AVATAR),
     ] {
         match referenced(root, native + offset, objects, &kind) {
-            Ok(found) => out["animator"][name] = found,
+            Ok(found) => {
+                out["animator"][name] = found.map_or(Value::Null, |(at, id)| identity(at, id));
+                if name == AVATAR.name {
+                    add_avatar_state(root, found.map(|(at, _)| at), out);
+                }
+            }
             Err(error) => out[error_name] = error,
         }
     }
+}
+
+/// Adds whether the Avatar of an Animator is valid and human, which is null without one.
+fn add_avatar_state(root: &dyn MemoryAccess, avatar: Option<u64>, out: &mut Value) {
+    match avatar.map(|native| avatar_state(root, native)).transpose() {
+        Ok(state) => {
+            out["animator"]["avatar_valid"] = json!(state.map(|(valid, _)| valid));
+            out["animator"]["avatar_human"] = json!(state.map(|(_, human)| human));
+        }
+        Err(error) => out["animator_avatar_state_error"] = error,
+    }
+}
+
+/// Whether the native Avatar at `native` is valid, and whether it is human.
+fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<(bool, bool), Value> {
+    const LAYOUT: &str = "animator_avatar_layout";
+    const STAGE: &str = "animator_avatar_state";
+    let check = AVATAR_STATE.virtual_method(root, native, AVATAR_CHECK, LAYOUT)?;
+    let most = AVATAR_CHECK_CODE.iter().map(|code| code.len()).max();
+    let code = unity_bytes(root, check, 0, most.unwrap_or(0), LAYOUT)?;
+    if !AVATAR_CHECK_CODE
+        .iter()
+        .any(|known| code.starts_with(known))
+    {
+        let message = "the native object is no Avatar of a known version of Unity";
+        return Err(AVATAR_STATE.unsupported(LAYOUT, check, message));
+    }
+
+    let constant = unity_pointer(root, native, CONSTANT, STAGE)?;
+    if constant == 0 {
+        return Ok((false, false));
+    }
+    if !plausible_pointer(constant) {
+        let message = "the constant data is not at an aligned user-space address";
+        return Err(AVATAR_STATE.invalid(STAGE, native + CONSTANT, message));
+    }
+    let Some(human) = offset_pointer(root, constant + HUMAN, STAGE)? else {
+        return Ok((true, false));
+    };
+    let Some(skeleton) = offset_pointer(root, human + SKELETON, STAGE)? else {
+        return Ok((true, false));
+    };
+    let nodes = unity_bytes(root, skeleton, 0, 4, STAGE)?;
+    Ok((true, nodes != [0; 4]))
+}
+
+/// Where the `OffsetPtr` at `address` leads, if it is not null.
+fn offset_pointer(
+    root: &dyn MemoryAccess,
+    address: u64,
+    stage: &'static str,
+) -> Result<Option<u64>, Value> {
+    let distance = unity_pointer(root, address, 0, stage)?;
+    if distance == 0 {
+        return Ok(None);
+    }
+    let target = address.wrapping_add(distance);
+    if !plausible_pointer(target) {
+        let message = "the offset does not lead to an aligned user-space address";
+        return Err(AVATAR_STATE.invalid(stage, address, message));
+    }
+    Ok(Some(target))
 }
 
 const CONTROLLER_ERROR: &str = "animator_controller_error";
@@ -171,23 +279,23 @@ fn objects(root: &dyn MemoryAccess, native: u64) -> Result<u64, Value> {
     ANIMATOR.relative(root, lookup, before, after, STAGE)
 }
 
-/// The object whose instance ID is at `address`, and null if that is 0. `objects` is the address of
-/// the global pointer to the map that has it.
+/// The object whose instance ID is at `address`, with that ID, and `None` if that is 0. `objects` is
+/// the address of the global pointer to the map that has it.
 fn referenced(
     root: &dyn MemoryAccess,
     address: u64,
     objects: u64,
     kind: &Kind,
-) -> Result<Value, Value> {
+) -> Result<Option<(u64, i32)>, Value> {
     const STAGE: &str = "animator_objects";
     let id = unity_bytes(root, address, 0, 4, kind.stage)?;
     let id = i32::from_le_bytes(id.try_into().unwrap());
     if id == 0 {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     let map = ANIMATOR.global(root, objects, STAGE)?;
     let found = ANIMATOR.find_objects(root, map, [id].into_iter(), STAGE)?;
     let found = found.get(&id).copied();
     let native = ANIMATOR.check_object(root, id, found, kind, &mut HashSet::new())?;
-    Ok(identity(native, id))
+    Ok(Some((native, id)))
 }

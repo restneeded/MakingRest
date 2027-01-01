@@ -134,8 +134,9 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// or a `renderer_error`, `renderer_bounds_error`, `renderer_materials_error`, `renderer_skin_error`,
 /// `renderer_offscreen_error` or `renderer_mesh_error`, like a component in the report of
 /// [`inspect_game_object`](super::inspect_game_object). One that is or inherits from
-/// `UnityEngine.Animator` likewise has an `animator` with its `controller` and `avatar`, or an
-/// `animator_controller_error` or `animator_avatar_error`. None changes `ok`.
+/// `UnityEngine.Animator` likewise has an `animator` with its `controller` and `avatar`, and the
+/// `avatar_valid` and `avatar_human` of the latter, or an `animator_controller_error`,
+/// `animator_avatar_error` or `animator_avatar_state_error`. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }

@@ -185,8 +185,27 @@ pub struct Animators {
     pub natives: Vec<u64>,
     pub controller: u64,
     pub override_controller: u64,
-    pub avatar: u64,
+    /// The Avatar of each version, which have the same instance ID. That of 6000.0 is human, and
+    /// that of 6000.3 is only valid.
+    pub avatars: [u64; 2],
 }
+
+/// How `Avatar::CheckConsistency` starts in 6000.0 and in 6000.3.
+pub const AVATAR_CODE: [&[&[u8]]; 2] = [
+    &[
+        b"\x40\x53\x48\x83\xec\x20\x48\x8b\x59\x58\x4c\x8b\xc1\x48\x85\xdb",
+        b"\x0f\x84\xc1\x00\x00\x00\x48\x83\x7b\x28\x00\x0f\x84\xb6\x00\x00\x00",
+        b"\x48\x8b\x53\x28\x48\x03\xd3\x48\x8b\x42\x58",
+        b"\x83\x7c\x02\x58\x00\x0f\x86\xa0\x00\x00\x00",
+    ],
+    &[
+        b"\x4c\x8b\xdc\x49\x89\x4b\x08\x55\x41\x54\x49\x8d\xab\x68\xff\xff\xff",
+        b"\x48\x81\xec\x88\x01\x00\x00\x4c\x8b\x61\x58\x4d\x85\xe4",
+        b"\x0f\x84\xe3\x07\x00\x00\x49\x83\x7c\x24\x28\x00\x0f\x84\xd7\x07\x00\x00",
+        b"\x49\x8b\x54\x24\x28\x49\x03\xd4\x48\x8b\x42\x58",
+        b"\x83\x7c\x02\x58\x00\x0f\x86\xc0\x07\x00\x00",
+    ],
+];
 
 /// Where the classes around a dictionary have their `instance_size` and `element_size`.
 const DICTIONARY_SIZES: (u64, u64) = (0xf8, 0x100);
@@ -727,6 +746,27 @@ impl UnityMemory {
         native
     }
 
+    /// A native Avatar with the code of 6000.0 or 6000.3, whose human skeleton has this many nodes.
+    pub fn avatar(&mut self, version: usize, nodes: u32) -> u64 {
+        let table = self.allocate(0x80);
+        self.native_type(table, 90);
+        let check = self.allocate(0x50);
+        self.put(check, &AVATAR_CODE[version].concat());
+        self.pointer(table + 0x20, check);
+        let native = self.allocate(0x130);
+        self.pointer(native, table);
+        self.put(native + 8, &AVATAR_ID.to_le_bytes());
+        // The skeleton is before what leads to it, so that one of the distances is negative.
+        let skeleton = self.allocate(0x10);
+        self.put(skeleton, &nodes.to_le_bytes());
+        let (constant, human) = (self.allocate(0x80), self.allocate(0x140));
+        self.pointer(native + 0x58, constant);
+        for (at, target) in [(constant + 0x28, human), (human + 0x30, skeleton)] {
+            self.pointer(at, target.wrapping_sub(at));
+        }
+        native
+    }
+
     /// Makes what [`Self::scene`] has one GameObject with the Animators of [`Animators`].
     pub fn animators(&mut self) -> Animators {
         let [behaviour, ..] = self.engine_classes();
@@ -734,10 +774,12 @@ impl UnityMemory {
         let custom = self.class("Game", "CustomAnimator", animator);
         let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
         self.transforms(&[(first, ENTRY_OBJECT, -1)]);
-        let objects = [(91, CONTROLLER_ID), (221, OVERRIDE_ID), (90, AVATAR_ID)]
+        let [controller, override_controller] = [(91, CONTROLLER_ID), (221, OVERRIDE_ID)]
             .map(|(kind, id)| self.native_objects(kind, &[id])[0]);
+        let avatars = [self.avatar(0, 25), self.avatar(1, 0)];
         let mut natives = Vec::new();
-        for version in 0..2 {
+        for (version, avatar) in avatars.into_iter().enumerate() {
+            let objects = [controller, override_controller, (AVATAR_ID, avatar)];
             for (class, ids) in [
                 (animator, [CONTROLLER_ID, AVATAR_ID]),
                 (custom, [OVERRIDE_ID, 0]),
@@ -753,12 +795,11 @@ impl UnityMemory {
         self.put(ENTRY_OBJECT + 0x30, &5u32.to_le_bytes());
         // A name is read with what is after it.
         self.allocate(0x200);
-        let [controller, override_controller, avatar] = objects.map(|(_, native)| native);
         Animators {
             natives,
-            controller,
-            override_controller,
-            avatar,
+            controller: controller.1,
+            override_controller: override_controller.1,
+            avatars,
         }
     }
 

@@ -95,7 +95,9 @@ pub enum MemCmd {
     /// `renderer_skin_error`, `renderer_offscreen_error` or `renderer_mesh_error` leaves the rest
     /// of it. One that inherits from `UnityEngine.Animator` has an `animator` with the `address` and
     /// `instance_id` of its `controller` (Unity's `runtimeAnimatorController`) and `avatar`, null
-    /// where none is set, or an `animator_controller_error` or `animator_avatar_error` instead.
+    /// where none is set, or an `animator_controller_error` or `animator_avatar_error` instead. It
+    /// also has `avatar_valid` and `avatar_human` (Unity's `Avatar.isValid` and `Avatar.isHuman`),
+    /// null without an avatar, or an `animator_avatar_state_error` instead of these two.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

@@ -53,6 +53,8 @@ const PARTS: [(&str, &str, u64); 2] = [
     ("avatar", "animator_avatar_error", ANIMATOR_AVATAR),
 ];
 
+const STATE_ERROR: &str = "animator_avatar_state_error";
+
 struct Scene {
     memory: UnityMemory,
     animators: Animators,
@@ -104,8 +106,26 @@ impl Scene {
             for (_, error, _) in PARTS {
                 assert!(report.get(error).is_none(), "{report}");
             }
+            assert!(report.get(STATE_ERROR).is_none(), "{report}");
         }
         component["animator"].clone()
+    }
+
+    /// The errors of the flags of the avatar in both reports. The rest is as in a good scene.
+    #[track_caller]
+    fn state_errors(&self, index: usize, hole: Range<u64>) -> [Value; 2] {
+        let mut wanted = Scene::new().state(index);
+        let state = wanted.as_object_mut().unwrap();
+        state.remove("avatar_valid").unwrap();
+        state.remove("avatar_human").unwrap();
+        self.reports(index, hole).map(|report| {
+            assert_eq!(report["animator"], wanted, "{report}");
+            for (_, error, _) in PARTS {
+                assert!(report.get(error).is_none(), "{report}");
+            }
+            assert!(report[STATE_ERROR].is_object(), "{report}");
+            report[STATE_ERROR].clone()
+        })
     }
 
     /// The errors of one part in both reports. The other part is as in a good scene.
@@ -113,10 +133,14 @@ impl Scene {
     fn part_errors(&self, index: usize, part: usize, hole: Range<u64>) -> [Value; 2] {
         let (_, error, _) = PARTS[part];
         let (other, other_error, _) = PARTS[1 - part];
-        let wanted = json!({other: Scene::new().state(index)[other]});
+        let mut wanted = Scene::new().state(index);
+        // The flags of an avatar are only there with it.
+        let state = wanted.as_object_mut().unwrap();
+        state.retain(|name, _| name.starts_with(other));
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
             assert!(report.get(other_error).is_none(), "{report}");
+            assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report[error].is_object(), "{report}");
             report[error].clone()
         })
@@ -127,6 +151,7 @@ impl Scene {
     fn errors(&self, index: usize, hole: Range<u64>) -> [Value; 2] {
         self.reports(index, hole).map(|report| {
             assert!(report.get("animator").is_none(), "{report}");
+            assert!(report.get(STATE_ERROR).is_none(), "{report}");
             let [controller, avatar] = PARTS.map(|(_, error, _)| &report[error]);
             assert!(controller.is_object(), "{report}");
             assert_eq!(controller, avatar);
@@ -153,7 +178,9 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
     for version in [0, 2] {
         let plain = json!({
             "controller": {"address": hex(made.controller), "instance_id": CONTROLLER_ID},
-            "avatar": {"address": hex(made.avatar), "instance_id": AVATAR_ID},
+            "avatar": {"address": hex(made.avatars[version / 2]), "instance_id": AVATAR_ID},
+            "avatar_valid": true,
+            "avatar_human": version == 0,
         });
         assert_eq!(scene.state(version), plain);
         // One of a class of the game, with an override controller.
@@ -163,6 +190,8 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
                 "instance_id": OVERRIDE_ID,
             },
             "avatar": null,
+            "avatar_valid": null,
+            "avatar_human": null,
         });
         assert_eq!(scene.state(version + 1), custom);
         let [component, _] = scene.reports(version + 1, 0..0);
@@ -180,7 +209,12 @@ fn what_is_not_set_is_null() {
         assert_eq!(avatar.is_null(), index % 2 == 1);
         assert_eq!(scene.state(index)["controller"], Value::Null);
         scene.set(index, ANIMATOR_AVATAR, 0);
-        let none = json!({"controller": null, "avatar": null});
+        let none = json!({
+            "controller": null,
+            "avatar": null,
+            "avatar_valid": null,
+            "avatar_human": null,
+        });
         assert_eq!(scene.state(index), none);
         // Nothing is looked up then, so that the map does not matter.
         let lookup = target(&scene.memory, scene.method(index, 0x20) + 27);
@@ -222,7 +256,7 @@ fn an_object_that_is_another_by_now_is_an_error() {
         ] {
             let mut scene = Scene::new();
             let made = &scene.animators;
-            let object = [made.controller, made.avatar][part];
+            let object = [made.controller, made.avatars[index / 2]][part];
             scene.memory.put(object + 8, &77i32.to_le_bytes());
             let stage = format!("animator_{}", PARTS[part].0);
             for error in scene.part_errors(index, part, 0..0) {
@@ -249,11 +283,11 @@ fn only_the_right_native_types_are_accepted() {
         for &kind in good.iter().chain(bad) {
             let mut scene = Scene::new();
             let made = &scene.animators;
-            let object = [made.controller, made.avatar][part];
+            let object = [made.controller, made.avatars[1]][part];
             let table = scene.memory.word(object);
             scene.memory.native_type(table, kind);
             if good.contains(&kind) {
-                assert_eq!(scene.state(0), Scene::new().state(0), "{kind}");
+                assert_eq!(scene.state(2), Scene::new().state(2), "{kind}");
                 continue;
             }
             let code = ["UnityAnimatorControllerMismatch", "UnityAvatarMismatch"][part];
@@ -272,6 +306,7 @@ fn only_the_right_native_types_are_accepted() {
         assert!(report.get("animator").is_none(), "{report}");
         assert_eq!(report["animator_controller_error"]["type_id"], 90);
         assert_eq!(report["animator_avatar_error"]["type_id"], 91);
+        assert!(report.get(STATE_ERROR).is_none(), "{report}");
     }
 }
 
@@ -365,6 +400,102 @@ fn another_version_of_unity_is_not_guessed() {
     }
 }
 
+/// Where an Avatar leads to the count of the nodes of its human skeleton: the pointer to its constant
+/// data, the two distances that follow, and the count.
+fn avatar_chain(memory: &UnityMemory, avatar: u64) -> [u64; 4] {
+    let follow = |at: u64| at.wrapping_add(memory.word(at));
+    let human = memory.word(avatar + 0x58) + 0x28;
+    let skeleton = follow(human) + 0x30;
+    [avatar + 0x58, human, skeleton, follow(skeleton)]
+}
+
+#[test]
+fn an_avatar_is_valid_with_its_data_and_human_with_a_human_skeleton() {
+    for index in [0, 2] {
+        let good = Scene::new();
+        let avatar = good.animators.avatars[index / 2];
+        let chain = avatar_chain(&good.memory, avatar);
+        // What is not zero, with what follows from that.
+        for (nodes, zero, valid, human) in [
+            (1u32, None, true, true),
+            (25, None, true, true),
+            (u32::MAX, None, true, true),
+            (0, None, true, false),
+            (25, Some(chain[2]), true, false),
+            (25, Some(chain[1]), true, false),
+            (25, Some(chain[0]), false, false),
+        ] {
+            let mut scene = Scene::new();
+            scene.memory.put(chain[3], &nodes.to_le_bytes());
+            if let Some(at) = zero {
+                scene.memory.pointer(at, 0);
+            }
+            let mut wanted = good.state(index);
+            wanted["avatar_valid"] = json!(valid);
+            wanted["avatar_human"] = json!(human);
+            assert_eq!(scene.state(index), wanted, "{nodes} {zero:x?}");
+        }
+    }
+}
+
+#[test]
+fn flags_that_are_not_certain_leave_the_avatar() {
+    for index in [0, 2] {
+        let good = Scene::new();
+        let avatar = good.animators.avatars[index / 2];
+        let chain = avatar_chain(&good.memory, avatar);
+        for (at, size) in chain.into_iter().zip([8, 8, 8, 4]) {
+            for error in good.state_errors(index, at..at + size) {
+                check(&error, "animator_avatar_state", at, "ReadFailed");
+            }
+        }
+        for (step, at) in chain[..3].iter().enumerate() {
+            // These are where it leads, which a distance is from itself.
+            for target in [UNREADABLE, avatar + 4, 0x7fff_ffff_0000, u64::MAX] {
+                let mut scene = Scene::new();
+                let from = if step == 0 { 0 } else { *at };
+                scene.memory.pointer(*at, target.wrapping_sub(from));
+                for error in scene.state_errors(index, 0..0) {
+                    check(&error, "animator_avatar_state", *at, "InvalidUnityAvatar");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_avatar_of_another_version_of_unity_has_no_flags() {
+    for index in [0, 2] {
+        let good = Scene::new();
+        let avatar = good.animators.avatars[index / 2];
+        let slot = good.memory.word(avatar) + 0x20;
+        let code = good.memory.word(slot);
+        let size = [55, 0, 72][index];
+        assert_eq!(AVATAR_CODE[index / 2].concat().len(), size);
+        for at in 0..size as u64 {
+            let mut scene = Scene::new();
+            let byte = scene.memory.word(code + at) as u8;
+            scene.memory.put(code + at, &[byte ^ 1]);
+            for error in scene.state_errors(index, 0..0) {
+                check(
+                    &error,
+                    "animator_avatar_layout",
+                    code,
+                    "UnsupportedUnityAvatar",
+                );
+            }
+        }
+        for error in good.state_errors(index, code..code + 1) {
+            check(&error, "animator_avatar_layout", code, "ReadFailed");
+        }
+        let mut scene = Scene::new();
+        scene.memory.pointer(slot, 0);
+        for error in scene.state_errors(index, 0..0) {
+            check(&error, "animator_avatar_layout", slot, "InvalidUnityAvatar");
+        }
+    }
+}
+
 #[test]
 fn another_behaviour_has_nothing_of_an_animator() {
     let mut memory = UnityMemory::new();
@@ -389,6 +520,7 @@ fn another_behaviour_has_nothing_of_an_animator() {
             "animator",
             "animator_controller_error",
             "animator_avatar_error",
+            STATE_ERROR,
         ] {
             assert!(report.get(name).is_none(), "{report}");
         }
