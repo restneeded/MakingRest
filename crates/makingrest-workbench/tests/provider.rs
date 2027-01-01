@@ -2307,6 +2307,10 @@ const UNITY_BINARY: &str = "70cf467457f22a15dfb1a8707e0ce2fa99eb630ecd891dac6b93
 impl Env {
     /// A DMA session on `REMOTE_PID` with a mount that has the synthetic Unity scene.
     fn with_unity_target() -> (Self, PathBuf) {
+        Self::with_unity_scene(|_| {})
+    }
+
+    fn with_unity_scene(change: impl FnOnce(&mut UnityMemory)) -> (Self, PathBuf) {
         let env = Self::with_dma_scene();
         env.change_session(|s| {
             s.process.as_mut().unwrap().pid = REMOTE_PID;
@@ -2315,6 +2319,7 @@ impl Env {
         let mut memory = UnityMemory::new();
         memory.hierarchy();
         memory.scene();
+        change(&mut memory);
 
         let mount = env.dir.path().join("mount");
         let process = mount.join("pid").join(REMOTE_PID.to_string());
@@ -2466,6 +2471,105 @@ fn a_memory_batch_reports_unity_objects_like_the_single_commands() {
     for field in ["code", "message", "fix"] {
         assert_eq!(report["results"][0][field], single[field], "{report}");
     }
+}
+
+/// Run with `--nocapture` for the sizes.
+#[test]
+fn one_batch_reports_64_unity_objects_like_65_commands() {
+    const UNITS: usize = 64;
+    let (env, mount) = Env::with_unity_scene(|memory| memory.crowd(UNITS as u64));
+    let calls = std::cell::Cell::new(0);
+    // Each call starts the helper once, which opens the target once.
+    let run = |args: &[&str]| {
+        calls.set(calls.get() + 1);
+        let out = env
+            .command(args)
+            .env("MAKINGREST_DMA_ROOT", &mount)
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{args:?}: {value}");
+        (value, out.stdout.len())
+    };
+
+    let (listed, mut single_bytes) = run(&["mem", "unity-objects", "--session", "--limit", "64"]);
+    let views = listed["objects"].as_array().unwrap();
+    assert_eq!(views.len(), UNITS);
+    let singles: Vec<Value> = views
+        .iter()
+        .map(|entry| {
+            let view = entry["view"].as_str().unwrap();
+            let (object, bytes) = run(&["mem", "unity-object", "--session", "--addr", view]);
+            single_bytes += bytes;
+            object
+        })
+        .collect();
+    let single_calls = calls.replace(0);
+
+    let file = env.dir.path().join("ops.json");
+    let batch = |ops: Value| {
+        std::fs::write(&file, ops.to_string()).unwrap();
+        let file = file.to_str().unwrap();
+        run(&["mem", "batch", "--session", "--batch-file", file])
+    };
+    let (report, batch_bytes) = batch(json!([
+        {"id": "units", "op": "unity_objects", "limit": UNITS, "select": ["view_count"]},
+        {"op": "unity_object", "addr": "$units.objects[*].view", "select": [
+            "view", "native_transform", "hierarchy.nodes[0].name", "hierarchy.nodes[0].translation",
+        ]},
+    ]));
+    let batch_calls = calls.get();
+
+    assert_eq!((single_calls, batch_calls), (UNITS + 1, 1));
+    let fewer = 100.0 * (1.0 - batch_calls as f64 / single_calls as f64);
+    assert_eq!(format!("{fewer:.2}"), "98.46");
+    assert_eq!(report["root"]["kind"], "dma");
+    assert_eq!(report["succeeded"], 2, "{report}");
+    let results = &report["results"];
+    assert_eq!(results[0]["value"], json!({"view_count": UNITS}));
+    assert_eq!(results[1]["references"][0]["count"], UNITS);
+    assert_eq!(results[1]["value"]["succeeded"], UNITS);
+    // Nothing but the selected parts, and those are what the single commands report.
+    let rows: Vec<Value> = singles
+        .iter()
+        .enumerate()
+        .map(|(index, object)| {
+            let node = &object["hierarchy"]["nodes"][0];
+            assert_eq!(node["name"], format!("unit_{index}"));
+            assert_eq!(node["translation"], json!([index as f64, 2.0, 3.0]));
+            json!({"index": index, "ok": true, "value": {
+                "view": object["view"],
+                "native_transform": object["native_transform"],
+                "hierarchy.nodes[0].name": node["name"],
+                "hierarchy.nodes[0].translation": node["translation"],
+            }})
+        })
+        .collect();
+    assert_eq!(results[1]["value"]["items"], json!(rows));
+
+    let (whole, whole_bytes) = batch(json!([
+        {"id": "units", "op": "unity_objects", "limit": UNITS},
+        {"op": "unity_object", "addr": "$units.objects[*].view"},
+    ]));
+    assert_eq!(whole["results"][0]["value"], listed);
+    for (item, object) in whole["results"][1]["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&singles)
+    {
+        assert_eq!(&item["value"], object);
+    }
+    println!(
+        "calls: {single_calls} single, {batch_calls} batch ({fewer:.2}% fewer); printed bytes: \
+         {single_bytes} single, {whole_bytes} batch, {batch_bytes} batch with select; compact \
+         JSON: {} batch, {} with select",
+        whole.to_string().len(),
+        report.to_string().len()
+    );
+    assert!(batch_bytes * 4 < single_bytes);
+    assert!(batch_bytes * 4 < whole_bytes);
+    env.no_local_provider_was_used();
 }
 
 #[test]

@@ -78,6 +78,50 @@ impl UnityMemory {
         }
     }
 
+    /// Gives the scene `count` views instead, each with its own Transform. View `n` has the id
+    /// `1000 + n`, the name `unit_n`, and the translation `[n, 2, 3]`.
+    pub fn crowd(&mut self, count: u64) {
+        const SIZE: u64 = 0x200;
+        let entries = BASE + self.0.len() as u64;
+        let first = entries + (0x20 + count * 0x18).next_multiple_of(SIZE);
+        self.0
+            .resize((first + count * SIZE - BASE) as usize, Default::default());
+        self.pointer(DICTIONARY + 0x18, entries);
+        self.put(DICTIONARY + 0x20, &(count as i32).to_le_bytes());
+        for index in 0..count {
+            let view = first + index * SIZE;
+            let [movement, transform, native, hierarchy, object, trs] =
+                [0x30, 0x60, 0x80, 0xc0, 0x100, 0x180].map(|offset| view + offset);
+            let (parents, pointers, name) = (trs + 0x30, trs + 0x38, trs + 0x40);
+            let entry = entries + 0x20 + index * 0x18;
+            let id = 1000 + index as i32;
+            self.put(entry, &id.to_le_bytes());
+            self.put(entry + 4, &(-1i32).to_le_bytes());
+            self.put(entry + 8, &id.to_le_bytes());
+            for (address, value) in [
+                (entry + 0x10, view),
+                (view + 0x20, movement),
+                (movement + 0x20, transform),
+                (transform + 0x10, native),
+                (native + 0x20, object),
+                (native + 0x28, hierarchy),
+                (object + 0x50, name),
+                (hierarchy + 0x18, trs),
+                (hierarchy + 0x20, parents),
+                (hierarchy + 0x30, pointers),
+                (pointers, native),
+            ] {
+                self.pointer(address, value);
+            }
+            self.put(hierarchy + 0x10, &1i32.to_le_bytes());
+            self.put(parents, &(-1i32).to_le_bytes());
+            self.put(name, format!("unit_{index}\0").as_bytes());
+            for (slot, value) in [index as f32, 2.0, 3.0].into_iter().enumerate() {
+                self.put(trs + slot as u64 * 4, &value.to_le_bytes());
+            }
+        }
+    }
+
     pub fn put(&mut self, address: u64, bytes: &[u8]) {
         let at = (address - BASE) as usize;
         self.0[at..at + bytes.len()].copy_from_slice(bytes);

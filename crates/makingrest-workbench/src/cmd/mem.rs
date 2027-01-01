@@ -1,6 +1,8 @@
 //! `makingrest-wb mem ...`
 
-use crate::cmd::batch_refs::{Reference, bad_reference, take_id, take_references};
+use crate::cmd::batch_refs::{
+    Done, Reference, Selection, bad_reference, take_id, take_references, take_selection,
+};
 use crate::cmd::layout::Layouts;
 use crate::cmd::statics::batch_text;
 use crate::common;
@@ -189,6 +191,18 @@ pub struct MemBatchArgs {
     /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`,
     /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
     /// `unity_object`. Without that number the operation fails with `BadReference`.
+    ///
+    /// The `addr` of `unity_object` also takes every item of a list, up to 256, with one `[*]`:
+    /// `{"id":"units","op":"unity_objects"}`, then
+    /// `{"op":"unity_object","addr":"$units.objects[*].view"}`. Its `value` is
+    /// `{count, succeeded, failed, items}`, where each of `items` has `index`, `ok`, and `value`
+    /// or an error. It succeeds if one item does. An empty list fails with `BadReference`, and
+    /// a longer one with `TooManyItems`.
+    ///
+    /// Any operation can have a `select` of up to 32 paths in its `value`, or in that of each
+    /// item: `"select":["view","native_transform","hierarchy.nodes[0].name"]`. Only those are
+    /// reported, as `"value":{"view":...,"hierarchy.nodes[0].name":...}`, and `missing` has a
+    /// `path` and a `message` for each that is not there. References still see the whole `value`.
     #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     pub batch_file: PathBuf,
 }
@@ -1668,25 +1682,36 @@ struct Planned {
     /// The same operation as JSON, which is checked again with the numbers filled in.
     fields: Map<String, Value>,
     references: Vec<Reference>,
+    /// The parts of its value to report, or none for all of it.
+    select: Option<Selection>,
 }
 
 impl Planned {
-    /// Runs the operation with the numbers its references name in the earlier `results`.
+    /// The reference that stands for every item of a list. Only `unity_object` can have one, and
+    /// then it has no other.
+    fn wildcard(&self) -> Option<&Reference> {
+        self.references.iter().find(|r| r.is_wildcard())
+    }
+
+    /// Runs the operation with the numbers its references name in what was `done` earlier.
     fn run(
         &self,
-        results: &[Value],
+        done: &[Done],
         root: &mut ListedOnce,
         binaries: &mut Binaries,
         scene: &SceneRole,
-    ) -> Value {
-        let mut about = json!({"index": results.len(), "op": self.op.name()});
+    ) -> Done {
+        let mut about = json!({"index": done.len(), "op": self.op.name()});
         if let Some(id) = &self.id {
             about["id"] = id.as_str().into();
+        }
+        if let Some(each) = self.wildcard() {
+            return self.run_each(each, about, done, root, binaries, scene);
         }
         let outcome = if self.references.is_empty() {
             self.op.run(root, binaries, scene)
         } else {
-            let resolved: Vec<_> = self.references.iter().map(|r| r.resolve(results)).collect();
+            let resolved: Vec<_> = self.references.iter().map(|r| r.resolve(done)).collect();
             let mut pairs = self.references.iter().zip(&resolved);
             about["references"] = pairs.clone().map(|(r, found)| r.report(found)).collect();
             let mut fields = self.fields.clone();
@@ -1698,13 +1723,108 @@ impl Planned {
                 })
                 .and_then(|op| op.run(root, binaries, scene))
         };
-        match outcome {
-            Ok(value) => {
-                about["ok"] = true.into();
-                about["value"] = value;
-                about
+        self.done(about, outcome)
+    }
+
+    /// Runs the operation once for every item that `each` stands for, in order.
+    fn run_each(
+        &self,
+        each: &Reference,
+        mut about: Value,
+        done: &[Done],
+        root: &mut ListedOnce,
+        binaries: &mut Binaries,
+        scene: &SceneRole,
+    ) -> Done {
+        let resolved = each.resolve_each(done);
+        about["references"] = json!([each.report_each(&resolved)]);
+        let numbers = match resolved {
+            Ok(numbers) => numbers,
+            Err(e) => {
+                return Done {
+                    result: ErrorEnvelope::from(e.failure()).with_result(about),
+                    full: None,
+                };
             }
-            Err(e) => ErrorEnvelope::from(e).with_result(about),
+        };
+        let mut fields = self.fields.clone();
+        let items: Vec<Done> = numbers
+            .iter()
+            .enumerate()
+            .map(|(index, number)| {
+                let outcome = each
+                    .put(&mut fields, number)
+                    .and_then(|()| checked_op(fields.clone()).map_err(|e| bad_reference(e.message)))
+                    .and_then(|op| op.run(root, binaries, scene));
+                self.done(json!({"index": index}), outcome)
+            })
+            .collect();
+        let count = items.len();
+        let succeeded = items.iter().filter(|i| i.result["ok"] == true).count();
+        let report = |items: Vec<Value>| {
+            json!({
+                "count": count,
+                "succeeded": succeeded,
+                "failed": count - succeeded,
+                "items": items,
+            })
+        };
+        let full = self.select.is_some().then(|| {
+            let whole = items.iter().map(|item| {
+                let mut result = item.result.clone();
+                if let Some(full) = &item.full {
+                    result["value"] = full.clone();
+                }
+                result
+            });
+            report(whole.collect())
+        });
+        about["value"] = report(items.into_iter().map(|item| item.result).collect());
+        if succeeded == 0 {
+            let failure = TypedFailure::new(
+                "BatchItemsFailed",
+                format!("none of the {count} items succeeded"),
+                "see `value.items` for what is wrong with each",
+            );
+            return Done {
+                result: ErrorEnvelope::from(failure).with_result(about),
+                full: None,
+            };
+        }
+        about["ok"] = true.into();
+        Done {
+            result: about,
+            full,
+        }
+    }
+
+    /// Adds the outcome to `about`, with only the selected parts of a value.
+    fn done(&self, mut about: Value, outcome: WbResult<Value>) -> Done {
+        let value = match outcome {
+            Ok(value) => value,
+            Err(e) => {
+                return Done {
+                    result: ErrorEnvelope::from(e).with_result(about),
+                    full: None,
+                };
+            }
+        };
+        about["ok"] = true.into();
+        let Some(select) = &self.select else {
+            about["value"] = value;
+            return Done {
+                result: about,
+                full: None,
+            };
+        };
+        let (selected, missing) = select.of(&value);
+        about["value"] = selected;
+        if !missing.is_empty() {
+            about["missing"] = missing.into();
+        }
+        Done {
+            result: about,
+            full: Some(value),
         }
     }
 }
@@ -1715,7 +1835,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[0].view\"}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -1748,18 +1868,25 @@ fn parse_batch(text: &str) -> WbResult<Vec<Planned>> {
         }
         ids.push(id);
     }
-    raw.into_iter()
-        .enumerate()
-        .map(|(index, mut fields)| {
-            let references = take_references(&mut fields, index, &ids).map_err(|e| at(index, e))?;
-            Ok(Planned {
-                id: ids[index].clone(),
-                op: checked_op(fields.clone()).map_err(|e| at(index, e))?,
-                fields,
-                references,
-            })
-        })
-        .collect()
+    let mut planned: Vec<Planned> = Vec::with_capacity(raw.len());
+    for (index, mut fields) in raw.into_iter().enumerate() {
+        let select = take_selection(&mut fields).map_err(|e| at(index, e))?;
+        let references = take_references(&mut fields, index, &ids).map_err(|e| at(index, e))?;
+        for reference in &references {
+            let source = &planned[reference.from()];
+            reference
+                .check_list(source.op.name(), source.wildcard().is_some())
+                .map_err(|e| at(index, e))?;
+        }
+        planned.push(Planned {
+            id: ids[index].clone(),
+            op: checked_op(fields.clone()).map_err(|e| at(index, e))?,
+            fields,
+            references,
+            select,
+        });
+    }
+    Ok(planned)
 }
 
 /// Runs the operations of a batch in order on one open target. When none succeeds the report
@@ -1776,11 +1903,12 @@ fn batch_report(
     let session_binary = session_binary();
     let mut binaries = Binaries::new(session_binary.as_ref());
     let scene: SceneRole = LazyCell::new(Box::new(scene_role));
-    let mut results: Vec<Value> = Vec::with_capacity(ops.len());
+    let mut done: Vec<Done> = Vec::with_capacity(ops.len());
     for op in &ops {
-        let result = op.run(&results, &mut root, &mut binaries, &scene);
-        results.push(result);
+        let result = op.run(&done, &mut root, &mut binaries, &scene);
+        done.push(result);
     }
+    let results: Vec<Value> = done.into_iter().map(|d| d.result).collect();
     let succeeded = results.iter().filter(|r| r["ok"] == true).count();
     let report = json!({
         "ok": true,
@@ -2359,6 +2487,10 @@ mod tests {
         panic!("the scene role was loaded")
     }
 
+    fn no_scene_role() -> WbResult<ReadyRole> {
+        Err(TypedFailure::unsupported("no scene is bound", "bind one"))
+    }
+
     fn scene_role() -> ReadyRole {
         let location = Location::Address {
             address: AddressRef::absolute(BASE),
@@ -2568,13 +2700,281 @@ mod tests {
             {"id": "units", "op": "unity_objects", "name": "head"},
             {"op": "unity_object", "addr": "$units.objects[0].view"},
             {"op": "unity_object", "addr": "$units.objects[1].view"},
+            {"op": "unity_object", "addr": "$units.objects[*].view", "select": SELECTED},
         ]);
         let (dma, _) = unity_batch(&ops, target.open().unwrap().1, Ok(scene_role()));
         let (local, _) = unity_batch(&ops, Box::new(memory), Ok(scene_role()));
         assert_eq!(dma["root"]["kind"], "dma");
         assert_eq!(local["root"]["kind"], "process");
-        assert_eq!(local["succeeded"], 2, "{local:#}");
+        assert_eq!(local["succeeded"], 3, "{local:#}");
         assert_eq!(dma["results"], local["results"]);
+    }
+
+    /// What the enumerate, inspect and select workflow asks for.
+    const SELECTED: [&str; 4] = [
+        "view",
+        "native_transform",
+        "hierarchy.nodes[0].name",
+        "hierarchy.nodes[0].translation",
+    ];
+
+    /// What `select` leaves of the report on a healthy object.
+    fn selected(object: &Value) -> Value {
+        let node = &object["hierarchy"]["nodes"][0];
+        json!({
+            "view": object["view"],
+            "native_transform": object["native_transform"],
+            "hierarchy.nodes[0].name": node["name"],
+            "hierarchy.nodes[0].translation": node["translation"],
+        })
+    }
+
+    #[test]
+    fn a_wildcard_inspects_every_object_on_one_target() {
+        let crowd = || {
+            let mut memory = unity_scene();
+            memory.crowd(64);
+            memory
+        };
+        let ops = json!([
+            {"id": "units", "op": "unity_objects", "limit": 64, "select": ["view_count"]},
+            {"id": "all", "op": "unity_object", "addr": "$units.objects[*].view", "select": SELECTED},
+            {"op": "unity_object", "addr": {"from": "units", "path": "objects[*].view"}},
+            // The parts that were not selected can still be referred to.
+            {"op": "unity_object", "addr": "$all.items[*].value.view", "select": ["transform"]},
+            {"op": "read", "addr": "$all.items[63].value.transform", "type": "u8"},
+        ]);
+        // This also asserts that the target is opened once.
+        let (report, loaded) = unity_batch(&ops, Box::new(crowd()), Ok(scene_role()));
+        assert_eq!(loaded, 1);
+        assert_eq!(report["succeeded"], 5, "{report:#}");
+        let results = &report["results"];
+        assert_eq!(results[0]["value"], json!({"view_count": 64}));
+        assert_eq!(
+            results[1]["references"],
+            json!([{"at": "addr", "from": "units", "from_index": 0, "path": "objects[*].view", "count": 64}])
+        );
+
+        let memory = crowd();
+        let listed = inspect_unity_objects(&memory, &scene_role(), None, 64).unwrap();
+        let listed = listed["objects"].as_array().unwrap();
+        assert_eq!(listed.len(), 64);
+        for index in [1, 2, 3] {
+            let value = &results[index]["value"];
+            assert_eq!(value["count"], 64);
+            assert_eq!(value["succeeded"], 64);
+            assert_eq!(value["failed"], 0);
+            assert_eq!(value["items"].as_array().unwrap().len(), 64);
+        }
+        for (index, entry) in listed.iter().enumerate() {
+            let view = parse_num(entry["view"].as_str().unwrap()).unwrap();
+            let object = inspect_unity_object(&memory, view).unwrap();
+            assert_eq!(
+                object["hierarchy"]["nodes"][0]["name"],
+                format!("unit_{index}")
+            );
+            let row = |op: usize| &results[op]["value"]["items"][index];
+            let item = |value: Value| json!({"index": index, "ok": true, "value": value});
+            assert_eq!(row(1), &item(selected(&object)));
+            assert_eq!(row(3), &item(json!({"transform": object["transform"]})));
+            assert_eq!(row(2), &item(object));
+        }
+    }
+
+    #[test]
+    fn an_item_that_fails_does_not_stop_the_others() {
+        let mut memory = unity_scene();
+        // A view, null, an address with nothing there, and the same view again.
+        let table = BASE + 0x3800;
+        for (index, word) in [VIEW, 0, UNREADABLE, VIEW].into_iter().enumerate() {
+            memory.pointer(table + index as u64 * 8, word);
+        }
+        let layout = "a=0:ptr,b=8:ptr,c=0x10:ptr,d=0x18:ptr,e=0x900000:ptr,f=0:f32";
+        let ops = json!([
+            {"id": "s", "op": "struct", "addr": table, "layout": layout},
+            {"id": "each", "op": "unity_object", "addr": "$s.fields[*].value", "select": ["view", "native_transform"]},
+            {"op": "unity_object", "addr": "$each.items[*].value.view", "select": ["view"]},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(memory), no_scene_role());
+        assert_eq!(report["succeeded"], 3, "{report:#}");
+        let each = &report["results"][1];
+        assert_eq!(each["references"][0]["count"], 6);
+        let value = &each["value"];
+        assert_eq!(
+            (&value["count"], &value["succeeded"], &value["failed"]),
+            (&json!(6), &json!(3), &json!(3))
+        );
+        let good =
+            json!({"view": format!("0x{VIEW:x}"), "native_transform": format!("0x{NATIVE:x}")});
+        for (index, item) in value["items"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(item["index"], index);
+            match index {
+                0 | 3 => assert_eq!(item, &json!({"index": index, "ok": true, "value": good})),
+                // The path breaks off, which is a report as in the single command.
+                2 => {
+                    assert_eq!(item["ok"], true);
+                    assert_eq!(item["value"], json!({"view": "0x10"}));
+                    let missing = item["missing"].as_array().unwrap();
+                    assert_eq!(missing.len(), 1);
+                    assert_eq!(missing[0]["path"], "native_transform");
+                    let message = missing[0]["message"].as_str().unwrap();
+                    assert!(
+                        message.contains("broke off at `view_movement`"),
+                        "{message}"
+                    );
+                }
+                _ => {
+                    assert_failed_result(item);
+                    assert_eq!(item["code"], "BadReference");
+                    assert!(item.get("value").is_none());
+                    let message = item["message"].as_str().unwrap();
+                    assert!(
+                        message.contains(&format!("fields[{index}].value")),
+                        "{message}"
+                    );
+                }
+            }
+        }
+        // What failed there fails again here, at the same places.
+        let again = &report["results"][2]["value"];
+        assert_eq!(again["succeeded"], 3);
+        assert_eq!(again["items"][1]["code"], "BadReference");
+        assert_eq!(again["items"][3]["value"], json!({"view": good["view"]}));
+    }
+
+    #[test]
+    fn a_wildcard_without_a_good_item_fails() {
+        let mut memory = unity_scene();
+        memory.pointer(GAME + 0x88, UNREADABLE);
+        let ops = json!([
+            {"id": "units", "op": "unity_objects"},
+            {"id": "s", "op": "struct", "addr": BASE, "layout": "a=0:ptr,b=8:ptr"},
+            {"op": "unity_object", "addr": "$units.objects[*].view"},
+            {"id": "none", "op": "unity_object", "addr": "$s.fields[*].value", "select": ["view"]},
+            {"op": "unity_object", "addr": "$none.items[*].value.view"},
+            {"op": "unity_object", "addr": "$s.fields[0].name[*]"},
+            {"op": "unity_object", "addr": "$s.fields[0].list[*]"},
+            {"op": "unity_object", "addr": "$s.fields[*]"},
+            {"id": "gone", "op": "struct", "ptr": "no.dll+0x0", "layout": "a=0:ptr"},
+            {"op": "unity_object", "addr": "$gone.fields[*].value"},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(memory), Ok(scene_role()));
+        assert_eq!(report["succeeded"], 2, "{report:#}");
+        let results = &report["results"];
+        for (index, reason) in [
+            (2, "empty"),
+            (4, "source_failed"),
+            (5, "wrong_type"),
+            (6, "missing"),
+            (9, "source_failed"),
+        ] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], "BadReference");
+            let reference = &results[index]["references"][0];
+            assert_eq!(reference["reason"], reason, "{reference}");
+            assert!(reference.get("count").is_none());
+            assert!(results[index].get("value").is_none());
+        }
+        for index in [3, 7] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], "BatchItemsFailed");
+            assert_eq!(results[index]["references"][0]["count"], 2);
+            assert_eq!(results[index]["value"]["failed"], 2);
+            for item in results[index]["value"]["items"].as_array().unwrap() {
+                assert_failed_result(item);
+                assert_eq!(item["code"], "BadReference");
+            }
+        }
+    }
+
+    /// As many modules as it says, and no memory.
+    struct ManyModules(usize);
+
+    impl MemoryAccess for ManyModules {
+        fn info(&self) -> RootInfo {
+            FakeRoot(Arc::default()).info()
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            Ok(Vec::new())
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            Ok((1..=self.0)
+                .map(|number| ModuleInfo {
+                    name: format!("{number}.dll"),
+                    base: number as u64 * 0x1000,
+                    size: 16,
+                    path: String::new(),
+                })
+                .collect())
+        }
+
+        fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+            assert!(self.0 <= 256, "an item of a list that is too long was read");
+            Err(TypedFailure::read_failed(addr, len, "unmapped"))
+        }
+
+        fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
+            panic!("a read wrote memory");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_takes_256_items_and_refuses_more() {
+        let ops = json!([
+            {"id": "list", "op": "modules", "select": ["count"]},
+            {"op": "unity_object", "addr": "$list.modules[*].base", "select": ["view"]},
+        ]);
+        let run = |count| unity_batch(&ops, Box::new(ManyModules(count)), no_scene_role()).0;
+        let report = run(256);
+        let value = &report["results"][1]["value"];
+        assert_eq!(value["succeeded"], 256, "{report:#}");
+        assert_eq!(value["items"][255]["value"]["view"], "0x100000");
+
+        let report = run(257);
+        assert_eq!(report["succeeded"], 1);
+        assert_eq!(report["results"][0]["value"], json!({"count": 257}));
+        let refused = &report["results"][1];
+        assert_failed_result(refused);
+        assert_eq!(refused["code"], "TooManyItems");
+        assert_eq!(refused["references"][0]["reason"], "too_many");
+        assert!(refused["message"].as_str().unwrap().contains("257 items"));
+        assert!(refused.get("value").is_none());
+    }
+
+    #[test]
+    fn select_keeps_nulls_and_names_what_is_missing() {
+        let report = linked(&json!([
+            {"id": "s", "op": "struct", "addr": "0x1020", "layout": "n=0:u32,far=0x9000:u32",
+             "select": ["fields[0].value", "struct", "nope", "fields[1].value", "fields[2]", "fields[0]", "ok.x"]},
+            {"op": "read", "addr": "$s.fields[0].value", "select": ["value"]},
+            {"op": "read", "addr": "$s.base_address", "type": "u32", "select": ["value", "type"]},
+        ]));
+        let results = &report["results"];
+        let value = results[0]["value"].as_object().unwrap();
+        assert_eq!(value.len(), 3, "{report:#}");
+        assert_eq!(value["fields[0].value"], 7);
+        assert_eq!(value["struct"], Value::Null);
+        assert_eq!(value["fields[0]"]["value"], 7);
+        let missing = results[0]["missing"].as_array().unwrap();
+        for (entry, (path, why)) in missing.iter().zip([
+            ("nope", "its value has no `nope`"),
+            ("fields[1].value", "`fields[1]` failed with ReadFailed"),
+            ("fields[2]", "`fields` has 2 items and no [2]"),
+            ("ok.x", "`ok` is not an object"),
+        ]) {
+            assert_eq!(entry["path"], path);
+            let message = entry["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+        }
+        assert_eq!(missing.len(), 4);
+        // A failed operation has nothing to select from.
+        assert_eq!(results[1]["code"], "ReadFailed");
+        assert!(results[1].get("missing").is_none());
+        // `base_address` was not selected, but it is still there for a reference.
+        assert_eq!(results[2]["value"], json!({"value": 7, "type": "u32"}));
+        assert!(results[2].get("missing").is_none());
     }
 
     /// Words at 0x1000: a pointer to 0x1020, null, -1, and 0x10. At 0x1020: 7, a pointer to
@@ -2856,7 +3256,62 @@ mod tests {
             ),
             (
                 json!({"op": "unity_object", "addr": "$a.objects[*].view"}),
+                "a `read` operation has no list",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$a.objects[*].nodes[*].view"}),
+                "more than one index [*]",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$a[*].view"}),
+                "no operation has the id",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$a.objects.*.view"}),
+                "path",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$a.objects[**]"}),
                 "index",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$c.modules[*].base"}),
+                "runs later",
+            ),
+            (
+                json!({"op": "ptr", "base": 1, "offsets": ["$a.x[*]"]}),
+                "only `addr` of `unity_object`",
+            ),
+            (json!({"op": "modules", "select": []}), "no paths"),
+            (json!({"op": "modules", "select": null}), "not an array"),
+            (json!({"op": "modules", "select": "count"}), "not an array"),
+            (json!({"op": "modules", "select": [1]}), "not text"),
+            (json!({"op": "modules", "select": [""]}), "select[0]"),
+            (
+                json!({"op": "modules", "select": ["ok", "a..b"]}),
+                "select[1]",
+            ),
+            (json!({"op": "modules", "select": ["$a.b"]}), "select[0]"),
+            (json!({"op": "modules", "select": ["a[x]"]}), "index"),
+            (
+                json!({"op": "modules", "select": ["modules[*].base"]}),
+                "index [*]",
+            ),
+            (
+                json!({"op": "modules", "select": ["a[0]", "a[00]"]}),
+                "twice",
+            ),
+            (
+                json!({"op": "modules", "select": ["x".repeat(300)]}),
+                "longer",
+            ),
+            (
+                json!({"op": "modules", "select": [format!("x{}", "[0]".repeat(16))]}),
+                "parts",
+            ),
+            (
+                json!({"op": "modules", "select": vec!["a"; 33]}),
+                "33 paths",
             ),
             (
                 json!({"op": "unity_object", "addr": "$a.value", "limit": 1}),

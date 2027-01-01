@@ -491,6 +491,19 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
         (r#"{"id":"b","op":"read","addr":"$b.value"}"#, "its own"),
         (r#"{"op":"read","addr":"$c.value"}"#, "runs later"),
         (r#"{"op":"read","addr":"$a.value[*]"}"#, "index"),
+        (
+            r#"{"op":"unity_object","addr":"$a.objects[*].view"}"#,
+            "a `read` operation has no list",
+        ),
+        (
+            r#"{"op":"unity_object","addr":"$a.x[*].y[*]"}"#,
+            "more than one index [*]",
+        ),
+        (r#"{"op":"modules","select":[]}"#, "`select` has no paths"),
+        (
+            r#"{"op":"modules","select":["count","a["]}"#,
+            "select[1] `a[` has an index",
+        ),
         (r#"{"op":"unity_objects","limit":257}"#, "limit 257"),
         (r#"{"op":"unity_objects","limit":0}"#, "limit 0"),
         (r#"{"op":"unity_object"}"#, "missing field `addr`"),

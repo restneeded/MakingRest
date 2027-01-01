@@ -1,6 +1,9 @@
 //! References between the operations of `mem batch`: `"$id.path"` or
 //! `{"from": "id", "path": "path"}` stands for a number in the `value` of an earlier
 //! operation. Everything but that number is checked before the target is opened.
+//!
+//! In `addr` of `unity_object` one index can be `[*]`, which stands for every item of a list.
+//! `select` uses the same paths to name the parts of a `value` that are reported.
 
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde_json::{Map, Value, json};
@@ -12,13 +15,21 @@ const MAX_PATH_PARTS: usize = 16;
 /// Most keys of an object that a message about a missing one lists.
 const MAX_LISTED_KEYS: usize = 16;
 const MAX_SHOWN_CHARS: usize = 60;
+/// Most items that `[*]` stands for.
+pub(super) const MAX_ITEMS: usize = 256;
+/// Most paths of one `select`.
+const MAX_SELECTED: usize = 32;
 
-const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation";
+const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object` also takes one [*], such as \"$units.objects[*].view\"";
 
-#[derive(Debug, PartialEq, Eq)]
+const SELECT_SYNTAX: &str = "write `select` as an array of 1 to 32 different paths in the operation's `value`, such as [\"view\", \"hierarchy.nodes[0].name\"]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
     Key(String),
     Index(usize),
+    /// `[*]`, every item of an array.
+    Each,
 }
 
 impl fmt::Display for Part {
@@ -26,6 +37,7 @@ impl fmt::Display for Part {
         match self {
             Self::Key(key) => write!(f, ".{key}"),
             Self::Index(index) => write!(f, "[{index}]"),
+            Self::Each => f.write_str("[*]"),
         }
     }
 }
@@ -64,6 +76,25 @@ pub(super) struct Unresolved {
     reason: &'static str,
     message: String,
 }
+
+/// What a finished operation left behind.
+pub(super) struct Done {
+    /// As it is reported.
+    pub(super) result: Value,
+    /// The whole `value` when `select` left only parts of it in `result`, so that a later
+    /// reference does not depend on what was selected.
+    pub(super) full: Option<Value>,
+}
+
+impl Done {
+    fn value(&self) -> &Value {
+        self.full.as_ref().unwrap_or(&self.result["value"])
+    }
+}
+
+/// The checked paths of a `select`.
+#[derive(Debug)]
+pub(super) struct Selection(Vec<Vec<Part>>);
 
 fn invalid(message: String) -> TypedFailure {
     TypedFailure::invalid_argument(message, SYNTAX)
@@ -157,8 +188,18 @@ pub(super) fn take_references(
                 "`{slot}` refers to `{id}`, which is operation {from} and runs later"
             )));
         }
-        let path = parse_path(path)
-            .map_err(|why| invalid(format!("in `{slot}`, the path `{}` {why}", clip(path))))?;
+        let bad_path = |why: &str| invalid(format!("in `{slot}`, the path `{}` {why}", clip(path)));
+        let path = parse_path(path).map_err(|why| bad_path(&why))?;
+        match path.iter().filter(|part| **part == Part::Each).count() {
+            0 => {}
+            1 if op.get("op").is_some_and(|name| name == "unity_object") => {}
+            1 => {
+                return Err(bad_path(
+                    "has the index [*], which only `addr` of `unity_object` takes",
+                ));
+            }
+            _ => return Err(bad_path("has more than one index [*]")),
+        }
         found.push(Reference {
             slot,
             from,
@@ -191,7 +232,72 @@ fn split(value: &Value) -> WbResult<Option<(&str, &str)>> {
     }
 }
 
-/// Parses `steps[0].pointer`.
+/// Takes the `select` out of an operation.
+pub(super) fn take_selection(op: &mut Map<String, Value>) -> WbResult<Option<Selection>> {
+    let Some(select) = op.remove("select") else {
+        return Ok(None);
+    };
+    let invalid = |message: String| TypedFailure::invalid_argument(message, SELECT_SYNTAX);
+    let Value::Array(texts) = select else {
+        return Err(invalid("`select` is not an array of paths".into()));
+    };
+    if texts.is_empty() {
+        return Err(invalid("`select` has no paths".into()));
+    }
+    if texts.len() > MAX_SELECTED {
+        return Err(invalid(format!(
+            "`select` has {} paths, and at most {MAX_SELECTED} are allowed",
+            texts.len()
+        )));
+    }
+    let mut paths: Vec<Vec<Part>> = Vec::with_capacity(texts.len());
+    for (index, text) in texts.iter().enumerate() {
+        let bad = |why: &str| {
+            let shown = match text {
+                Value::String(text) => clip(text),
+                other => clip(&other.to_string()),
+            };
+            invalid(format!("select[{index}] `{shown}` {why}"))
+        };
+        let text = text.as_str().ok_or_else(|| bad("is not text"))?;
+        let path = parse_path(text).map_err(|why| bad(&why))?;
+        if path.contains(&Part::Each) {
+            return Err(bad("has the index [*], and only numbers are taken here"));
+        }
+        if paths.contains(&path) {
+            return Err(bad("is there twice"));
+        }
+        paths.push(path);
+    }
+    Ok(Some(Selection(paths)))
+}
+
+impl Selection {
+    /// The selected parts of `value` by their paths, and a `{path, message}` for each that is
+    /// not there. A null in `value` is there.
+    pub(super) fn of(&self, value: &Value) -> (Value, Vec<Value>) {
+        let mut found = Map::new();
+        let mut missing = Vec::new();
+        for path in &self.0 {
+            match find(value, path) {
+                Ok(part) => {
+                    found.insert(path_text(path), part.clone());
+                }
+                Err((done, parent)) => {
+                    let mut message = lacks(path, done, parent);
+                    // A Unity report says where it broke off, which is why the rest is not there.
+                    if let Some(stage) = parent["error"]["stage"].as_str() {
+                        message.push_str(&format!("; it broke off at `{stage}`"));
+                    }
+                    missing.push(json!({"path": path_text(path), "message": message}));
+                }
+            }
+        }
+        (Value::Object(found), missing)
+    }
+}
+
+/// Parses `steps[0].pointer`. It is for the caller to refuse `[*]`.
 fn parse_path(text: &str) -> Result<Vec<Part>, String> {
     if text.len() > MAX_PATH_CHARS {
         return Err(format!("is longer than {MAX_PATH_CHARS} characters"));
@@ -208,6 +314,11 @@ fn parse_path(text: &str) -> Result<Vec<Part>, String> {
         }
         parts.push(Part::Key(key.to_string()));
         while !indexes.is_empty() {
+            if let Some(rest) = indexes.strip_prefix("[*]") {
+                parts.push(Part::Each);
+                indexes = rest;
+                continue;
+            }
             let index = indexes
                 .strip_prefix('[')
                 .and_then(|rest| rest.split_once(']'))
@@ -267,36 +378,124 @@ impl Reference {
         path_text(&self.path)
     }
 
-    /// The number it names in the results so far.
-    pub(super) fn resolve(&self, results: &[Value]) -> Result<u64, Unresolved> {
-        let fail = |reason, why: String| Unresolved {
+    /// The position of the operation it reads from.
+    pub(super) fn from(&self) -> usize {
+        self.from
+    }
+
+    /// Where its `[*]` is.
+    fn each(&self) -> Option<usize> {
+        self.path.iter().position(|part| *part == Part::Each)
+    }
+
+    /// Whether it stands for every item of a list.
+    pub(super) fn is_wildcard(&self) -> bool {
+        self.each().is_some()
+    }
+
+    /// Refuses a `[*]` that no result of its source could have a list for. `source` is the name
+    /// of that operation, and `expanded` whether it has a `[*]` itself.
+    pub(super) fn check_list(&self, source: &str, expanded: bool) -> WbResult<()> {
+        if !self.is_wildcard() {
+            return Ok(());
+        }
+        let lists: &[&str] = match source {
+            "unity_object" if expanded => &["items"],
+            "unity_object" => &["hierarchy"],
+            "unity_objects" => &["objects"],
+            "modules" => &["modules"],
+            "regions" => &["regions"],
+            "struct" => &["fields"],
+            "ptr" => &["steps", "offsets"],
+            _ => &[],
+        };
+        if matches!(self.path.first(), Some(Part::Key(key)) if lists.contains(&key.as_str())) {
+            return Ok(());
+        }
+        let has = match lists {
+            [] => "has no list".to_string(),
+            _ => format!("has lists only in {}", lists.join(", ")),
+        };
+        Err(invalid(format!(
+            "`{}` takes every item of `{}` of `{}`, but a `{source}` operation {has}",
+            self.slot,
+            self.path_text(),
+            self.from_id
+        )))
+    }
+
+    fn unresolved(&self, path: &[Part], reason: &'static str, why: &str) -> Unresolved {
+        Unresolved {
             reason,
             message: format!(
                 "`{}` refers to `{}` of `{}`, {why}",
                 self.slot,
-                self.path_text(),
+                path_text(path),
                 self.from_id
             ),
+        }
+    }
+
+    /// The value of its source, if that succeeded.
+    fn source<'a>(&self, done: &'a [Done]) -> Result<&'a Value, Unresolved> {
+        let source = &done[self.from];
+        if source.result["ok"] != true {
+            let code = source.result["code"].as_str().unwrap_or("an unknown error");
+            let why = format!("which failed with {code}");
+            return Err(self.unresolved(&self.path, "source_failed", &why));
+        }
+        Ok(source.value())
+    }
+
+    /// The number it names in what was done so far.
+    pub(super) fn resolve(&self, done: &[Done]) -> Result<u64, Unresolved> {
+        self.number(self.source(done)?, &self.path)
+    }
+
+    /// The number of every item that its `[*]` stands for, in order. An item without one does
+    /// not stop the others.
+    pub(super) fn resolve_each(
+        &self,
+        done: &[Done],
+    ) -> Result<Vec<Result<u64, Unresolved>>, Unresolved> {
+        let value = self.source(done)?;
+        let at = self.each().unwrap_or(self.path.len());
+        let fail = |reason, why: &str| self.unresolved(&self.path, reason, why);
+        let list = find(value, &self.path[..at]).map_err(|(done, parent)| {
+            fail(
+                "missing",
+                &format!("but {}", lacks(&self.path, done, parent)),
+            )
+        })?;
+        let name = path_text(&self.path[..at]);
+        let Value::Array(items) = list else {
+            return Err(fail("wrong_type", &format!("but `{name}` is not an array")));
         };
-        let source = results.get(self.from).unwrap_or(&Value::Null);
-        if source["ok"] != true {
-            let code = source["code"].as_str().unwrap_or("an unknown error");
-            return Err(fail("source_failed", format!("which failed with {code}")));
+        if items.is_empty() {
+            return Err(fail("empty", &format!("but `{name}` has no items")));
         }
-        let mut value = &source["value"];
-        for (done, part) in self.path.iter().enumerate() {
-            let next = match part {
-                Part::Key(key) => value.as_object().and_then(|fields| fields.get(key)),
-                Part::Index(index) => value.as_array().and_then(|items| items.get(*index)),
-            };
-            value = next.ok_or_else(|| {
-                let parent = match done {
-                    0 => "its value".to_string(),
-                    _ => format!("`{}`", path_text(&self.path[..done])),
-                };
-                fail("missing", format!("but {parent} {}", without(value, part)))
-            })?;
+        if items.len() > MAX_ITEMS {
+            let count = items.len();
+            return Err(fail(
+                TOO_MANY,
+                &format!("but `{name}` has {count} items, and [*] takes at most {MAX_ITEMS}"),
+            ));
         }
+        let mut path = self.path.clone();
+        Ok((0..items.len())
+            .map(|index| {
+                path[at] = Part::Index(index);
+                self.number(value, &path)
+            })
+            .collect())
+    }
+
+    /// The number at `path` in `value`.
+    fn number(&self, value: &Value, path: &[Part]) -> Result<u64, Unresolved> {
+        let fail = |reason, why: String| self.unresolved(path, reason, &why);
+        let value = find(value, path).map_err(|(done, parent)| {
+            fail("missing", format!("but {}", lacks(path, done, parent)))
+        })?;
         let number = match value {
             Value::Null => return Err(fail("null", "which is null".into())),
             Value::Number(number) => number.as_u64(),
@@ -333,14 +532,30 @@ impl Reference {
 
     /// What a result says about the reference.
     pub(super) fn report(&self, resolved: &Result<u64, Unresolved>) -> Value {
+        self.describe(
+            resolved
+                .as_ref()
+                .map(|number| ("resolved", format!("0x{number:x}").into())),
+        )
+    }
+
+    /// The same for a reference with a `[*]`: how many items it stands for.
+    pub(super) fn report_each(
+        &self,
+        resolved: &Result<Vec<Result<u64, Unresolved>>, Unresolved>,
+    ) -> Value {
+        self.describe(resolved.as_ref().map(|items| ("count", items.len().into())))
+    }
+
+    fn describe(&self, found: Result<(&str, Value), &Unresolved>) -> Value {
         let mut out = json!({
             "at": self.slot.to_string(),
             "from": self.from_id,
             "from_index": self.from,
             "path": self.path_text(),
         });
-        match resolved {
-            Ok(number) => out["resolved"] = format!("0x{number:x}").into(),
+        match found {
+            Ok((key, value)) => out[key] = value,
             Err(e) => {
                 out["reason"] = e.reason.into();
                 out["message"] = e.message.as_str().into();
@@ -350,8 +565,18 @@ impl Reference {
     }
 }
 
+/// The reason of a `[*]` that stands for more than [`MAX_ITEMS`].
+const TOO_MANY: &str = "too_many";
+
 impl Unresolved {
-    fn failure(&self) -> TypedFailure {
+    pub(super) fn failure(&self) -> TypedFailure {
+        if self.reason == TOO_MANY {
+            return TypedFailure::new(
+                "TooManyItems",
+                self.message.clone(),
+                "make the list shorter, or write out the indexes that are needed instead of [*]",
+            );
+        }
         bad_reference(self.message.clone())
     }
 }
@@ -367,6 +592,29 @@ pub(super) fn bad_reference(message: String) -> TypedFailure {
 fn path_text(parts: &[Part]) -> String {
     let text: String = parts.iter().map(Part::to_string).collect();
     text.trim_start_matches('.').to_string()
+}
+
+/// Follows `path` from `value`. If a part is not there, the error is its position and the value
+/// that lacks it.
+fn find<'a>(mut value: &'a Value, path: &[Part]) -> Result<&'a Value, (usize, &'a Value)> {
+    for (done, part) in path.iter().enumerate() {
+        let next = match part {
+            Part::Key(key) => value.as_object().and_then(|fields| fields.get(key)),
+            Part::Index(index) => value.as_array().and_then(|items| items.get(*index)),
+            Part::Each => None,
+        };
+        value = next.ok_or((done, value))?;
+    }
+    Ok(value)
+}
+
+/// Says that `parent`, which the first `done` parts of `path` lead to, lacks the next one.
+fn lacks(path: &[Part], done: usize, parent: &Value) -> String {
+    let name = match done {
+        0 => "its value".to_string(),
+        _ => format!("`{}`", path_text(&path[..done])),
+    };
+    format!("{name} {}", without(parent, &path[done]))
 }
 
 /// How `value` lacks `part`.
@@ -388,6 +636,6 @@ fn without(value: &Value, part: &Part) -> String {
             format!("has {} items and no [{index}]", items.len())
         }
         (_, Part::Key(_)) => "is not an object".into(),
-        (_, Part::Index(_)) => "is not an array".into(),
+        (_, Part::Index(_) | Part::Each) => "is not an array".into(),
     }
 }
