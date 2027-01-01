@@ -28,6 +28,33 @@ pub const ENTRY_OBJECT: u64 = BASE + 0x2200;
 /// The IL2CPP class of the managed component of `ENTRY_OBJECT`.
 pub const ENTRY_CLASS: u64 = BASE + 0x2500;
 
+/// Has the base and the size of GameAssembly.dll, or zeros if it is not loaded.
+const GAME_ASSEMBLY: u64 = BASE + 0x3f00;
+
+/// What GameAssembly.dll has on the types of the metadata.
+pub struct Metadata {
+    pub module: u64,
+    /// Where the module has its pointers to `header` and, after that, to `table`.
+    pub pointers: u64,
+    pub header: u64,
+    /// The type definitions, which have all their pages to themselves.
+    pub definitions: u64,
+    /// The class of each definition. It starts just before the end of a page.
+    pub table: u64,
+    pub slots: u64,
+}
+
+impl Metadata {
+    pub fn handle(&self, slot: u64) -> u64 {
+        assert!(slot < self.slots);
+        self.definitions + slot * 0x58
+    }
+
+    pub fn slot(&self, slot: u64) -> u64 {
+        self.table + slot * 8
+    }
+}
+
 /// Where the classes around a dictionary have their `instance_size` and `element_size`.
 const DICTIONARY_SIZES: (u64, u64) = (0xf8, 0x100);
 
@@ -343,6 +370,75 @@ impl UnityMemory {
             self.put(dictionary + offset, &count.to_le_bytes());
         }
         (dictionary, array)
+    }
+
+    /// The base and the size of GameAssembly.dll.
+    pub fn game_assembly(&self) -> Option<(u64, u64)> {
+        let word = |address: u64| {
+            let at = (address - BASE) as usize;
+            u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+        };
+        let (base, size) = (word(GAME_ASSEMBLY), word(GAME_ASSEMBLY + 8));
+        (base != 0).then_some((base, size))
+    }
+
+    /// `size` new zero bytes at the start of a page.
+    pub fn allocate_page(&mut self, size: usize) -> u64 {
+        self.0.resize(self.0.len().next_multiple_of(0x1000), 0);
+        self.allocate(size)
+    }
+
+    /// Loads GameAssembly.dll, with metadata of this many type definitions and no loaded class.
+    pub fn metadata(&mut self, slots: u64) -> Metadata {
+        let module = self.allocate_page(0x2000);
+        let header = self.allocate_page(0x1000);
+        let size = slots as usize * 0x58;
+        let definitions = self.allocate_page(size.next_multiple_of(0x1000));
+        let table = self.allocate_page(0xff0 + slots as usize * 8) + 0xff0;
+        let pointers = module + 0x1800;
+        self.pointer(GAME_ASSEMBLY, module);
+        self.pointer(GAME_ASSEMBLY + 8, 0x2000);
+
+        // One section that can only be read, and a writable one at 0x1000.
+        self.put(module, b"MZ");
+        self.put(module + 0x3c, &0x80u32.to_le_bytes());
+        self.put(module + 0x80, b"PE\0\0");
+        self.put(module + 0x86, &2u16.to_le_bytes());
+        self.put(module + 0x94, &0xf0u16.to_le_bytes());
+        for (index, flags) in [(0, 0x4000_0040u32), (1, 0xc000_0040)] {
+            let section = module + 0x188 + index * 40;
+            self.put(section + 8, &0x1000u32.to_le_bytes());
+            self.put(section + 12, &(index as u32 * 0x1000).to_le_bytes());
+            self.put(section + 36, &flags.to_le_bytes());
+        }
+        self.pointer(pointers, header);
+        self.pointer(pointers + 8, table);
+
+        self.put(header, &0xfab1_1bafu32.to_le_bytes());
+        self.put(header + 4, &29u32.to_le_bytes());
+        self.put(
+            header + 0xa0,
+            &((definitions - header) as u32).to_le_bytes(),
+        );
+        self.put(header + 0xa4, &(size as u32).to_le_bytes());
+        Metadata {
+            module,
+            pointers,
+            header,
+            definitions,
+            table,
+            slots,
+        }
+    }
+
+    /// Makes `class` the loaded one of a definition, with these bits for its type. Returns the
+    /// handle of the definition.
+    pub fn load(&mut self, metadata: &Metadata, slot: u64, class: u64, bits: u32) -> u64 {
+        let handle = metadata.handle(slot);
+        self.own_type(class, bits, handle);
+        self.image(class, "Assembly-CSharp.dll");
+        self.pointer(metadata.slot(slot), class);
+        handle
     }
 
     /// An object of this class.

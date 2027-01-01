@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use value::FieldValue;
 
 mod array;
+mod class_index;
 mod collection;
 mod dictionary;
 mod element_size;
@@ -112,10 +113,17 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// constructor has run, so a value can still be the default one. The static members of a struct are
 /// read too, and count towards its limits. Those of an array item have the state `static`, as they
 /// are the same for every item. A struct that is reached through a static member of its own class,
-/// like `Vector3.zero`, has the state `static_struct_recursion` and its `struct_type`. The type of a
-/// static field has the static attribute, so it is not the one that a class embeds: static enums and
-/// structs are `value_type_unresolved` unless they are generic instances. Constants and thread-static
-/// fields have the states `literal` and `thread_static`.
+/// like `Vector3.zero`, has the state `static_struct_recursion` and its `struct_type`. Constants and
+/// thread-static fields have the states `literal` and `thread_static`.
+///
+/// The type of most fields, and of every static one, is not the one that its class embeds. The class
+/// of such a value type is looked up by the metadata handle of the type in the runtime's table of
+/// loaded classes, which GameAssembly.dll has a pointer to. `class_index` is only there if a type
+/// needed that. It has the address of the `table` and of the `metadata`, whose `metadata_version`
+/// has to be 27 to 31, the number of `slots`, how many `loaded` classes were read of at most 8192,
+/// and how many handles were `ambiguous`. Its `error` says why there is no table to use, and its
+/// `errors` why single types were not found. Either leaves the types `value_type_unresolved`, as
+/// does a class that is not loaded, and changes nothing else.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
@@ -196,6 +204,9 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
         "metadata_only": skipped,
         "errors": unread,
     });
+    if let Some(index) = reader.index_report() {
+        out["class_index"] = index;
+    }
     out["classes"] = json!(classes);
     out["fields"] = json!(fields);
     out

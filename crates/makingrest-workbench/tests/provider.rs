@@ -8,12 +8,14 @@ mod envelope_check;
 mod unity_memory;
 
 use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
+use makingrest_access::unity::inspect_managed_object;
+use makingrest_access::{MemoryAccess, ModuleInfo, ProcessRoot, Region, RootInfo};
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::provider::BRIDGE_ENV;
 use makingrest_wbcore::runtime_driver::RUNTIME_DRIVER_ENV;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{
-    BinaryId, Confidence, FactStatus, Mode, ProviderId, Source, WorkbenchSession,
+    BinaryId, Confidence, FactStatus, Mode, ProviderId, Source, WbResult, WorkbenchSession,
 };
 use serde_json::{Value, json};
 use std::ffi::c_void;
@@ -2337,11 +2339,13 @@ impl Env {
         )
         .unwrap();
         let (module, module_size) = (GOM_POINTER - GOM_RVA, GOM_RVA + 8);
-        std::fs::write(
-            process.join("modules.txt"),
-            format!("UnityPlayer.dll 0x{module:x} 0x{module_size:x} C:\\game\\UnityPlayer.dll\n"),
-        )
-        .unwrap();
+        let mut modules =
+            format!("UnityPlayer.dll 0x{module:x} 0x{module_size:x} C:\\game\\UnityPlayer.dll\n");
+        if let Some((base, size)) = memory.game_assembly() {
+            modules +=
+                &format!("GameAssembly.dll 0x{base:x} 0x{size:x} C:\\game\\GameAssembly.dll\n");
+        }
+        std::fs::write(process.join("modules.txt"), modules).unwrap();
         (env, mount)
     }
 }
@@ -2938,6 +2942,114 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
         dma["values"],
         json!({"decoded": 16, "metadata_only": 3, "errors": 4})
     );
+    env.no_local_provider_was_used();
+}
+
+/// This process, as if the GameAssembly.dll of a scene in its memory was one of its modules.
+struct WithGameAssembly(ProcessRoot, ModuleInfo);
+
+impl MemoryAccess for WithGameAssembly {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        Ok(vec![self.1.clone()])
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        self.0.read(address, len)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+/// An object with an enum, a static struct and an enum of a class that is not valid. None of their
+/// types is the one that the class embeds.
+fn indexed_object(memory: &mut UnityMemory) -> u64 {
+    const INT: u32 = 0x08 << 16;
+    const VALUE: u32 = 0x11 << 16;
+    const CLASS: u32 = 0x12 << 16;
+    let base = memory.class("System", "Object", 0);
+    let value = memory.class("System", "ValueType", base);
+    let parent = memory.class("System", "Enum", value);
+    let owner = memory.class("Game", "Unit", base);
+    let mode = memory.class("Game", "\u{e000}a", parent);
+    let spot = memory.class("Game", "Spot", value);
+    let bad = memory.class("Game", "Bad", parent);
+    let metadata = memory.metadata(600);
+    memory.load(&metadata, 0, base, 0x1c << 16);
+    memory.load(&metadata, 3, owner, CLASS);
+    let [mode_handle, spot_handle, bad_handle] = [(5, mode), (590, spot), (7, bad)]
+        .map(|(slot, class)| memory.load(&metadata, slot, class, VALUE));
+    memory.pointer(bad + 0x78, 0);
+    memory.fields(mode, &[("value__", 0x10, INT, 0)]);
+    memory.fields(spot, &[("x", 0x10, INT, 0), ("y", 0x14, INT, 0)]);
+    memory.fields(
+        owner,
+        &[
+            ("mode", 0x10, VALUE, mode_handle),
+            ("spot", 0, VALUE | 0x10, spot_handle),
+            ("bad", 0x14, VALUE, bad_handle),
+        ],
+    );
+    let storage = memory.statics(owner, 0x10);
+    memory.put(storage, &[8, 0, 0, 0, 9]);
+    let object = memory.instance(owner);
+    memory.put(object + 0x10, &[7]);
+    // A name is read with what is after it, which the DMA mount has to have.
+    memory.allocate(0x200);
+    object
+}
+
+#[test]
+fn value_types_are_found_the_same_in_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = indexed_object(memory));
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(indexed_object(&mut memory), object);
+
+    let at = format!("0x{object:x}");
+    let dma = env.dma_ok(
+        &mount,
+        &["mem", "unity-managed", "--session", "--addr", &at],
+    );
+
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let (base, size) = memory.game_assembly().unwrap();
+    let root = WithGameAssembly(
+        ProcessRoot::current().unwrap(),
+        ModuleInfo {
+            name: "GameAssembly.dll".into(),
+            base: base - BASE + moved,
+            size,
+            path: "C:\\game\\GameAssembly.dll".into(),
+        },
+    );
+    let mut local = inspect_managed_object(&root, object - BASE + moved);
+    move_back(&mut local, moved, memory.0.len() as u64);
+    std::hint::black_box(&words);
+
+    for key in ["ok", "object", "classes", "fields", "values", "class_index"] {
+        assert_eq!(local[key], dma[key], "{key}");
+    }
+    let fields = &dma["fields"];
+    assert_eq!(fields[0]["value"]["value"], 7, "{dma}");
+    assert_eq!(fields[1]["value"]["fields"][0]["value"], 8, "{dma}");
+    assert_eq!(fields[1]["value"]["fields"][1]["value"], 9, "{dma}");
+    assert_eq!(fields[2]["value_state"], "value_type_unresolved", "{dma}");
+    let index = &dma["class_index"];
+    assert_eq!(index["loaded"], 5, "{dma}");
+    assert_eq!(index["errors"][0]["stage"], "managed_class_index_class");
     env.no_local_provider_was_used();
 }
 

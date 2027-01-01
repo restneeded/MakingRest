@@ -15,8 +15,8 @@ use std::collections::HashMap;
 /// Where an `Il2CppClass` has its own by-value type and by-reference type, which it embeds, and
 /// its pointer to itself. They are valid in every class, also in one that is not initialized.
 pub(super) const BYVAL_ARG: usize = 0x20;
-const THIS_ARG: usize = 0x30;
-const KLASS: usize = 0x78;
+pub(super) const THIS_ARG: usize = 0x30;
+pub(super) const KLASS: usize = 0x78;
 
 /// The most fields of an enum, which has one for each of its members.
 const MAX_ENUM_FIELDS: usize = 4096;
@@ -117,7 +117,8 @@ impl ValueClass {
 /// The class that embeds `ty` as its own by-value type, or `None` if no class does.
 ///
 /// The `data` of a value type is an index or handle into the metadata, so it is only compared. A
-/// type that is not embedded, as most types of fields, has no pointer to its class.
+/// type that is not embedded, as most types of fields, has no pointer to its class. Those are left
+/// to the [`ClassIndex`](super::class_index::ClassIndex).
 pub(super) fn embedding_class(root: &dyn MemoryAccess, ty: &TypeInfo) -> Option<u64> {
     let class = ty.address.checked_sub(BYVAL_ARG as u64)?;
     if !plausible_pointer(class) {

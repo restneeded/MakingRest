@@ -1,6 +1,7 @@
 //! Reads the members of structs that are inline in a managed object, within fixed limits.
 
 use super::array::{Budget, Element};
+use super::class_index::ClassIndex;
 use super::dictionary::DictionaryClass;
 use super::list::ListClass;
 use super::static_storage::static_storage;
@@ -40,6 +41,8 @@ pub(super) struct Reader<'a> {
     infos: HashMap<u64, Rc<FieldInfo>>,
     classes: HashMap<u64, Rc<ClassFields>>,
     types: HashMap<u64, Resolved>,
+    /// Finds the classes of the value types that no class embeds.
+    index: ClassIndex,
     identities: HashMap<u64, Result<Value, Value>>,
     elements: HashMap<u64, Result<Rc<Element>, Value>>,
     lists: HashMap<u64, Result<Rc<ListClass>, Value>>,
@@ -60,6 +63,7 @@ impl<'a> Reader<'a> {
             infos: HashMap::new(),
             classes: HashMap::new(),
             types: HashMap::new(),
+            index: ClassIndex::default(),
             identities: HashMap::new(),
             elements: HashMap::new(),
             lists: HashMap::new(),
@@ -167,13 +171,18 @@ impl<'a> Reader<'a> {
                 let class = if ty.code() == TYPE_GENERIC_INSTANCE {
                     ty.generic_class(root)?
                 } else {
-                    embedding_class(root, ty)
+                    embedding_class(root, ty).or_else(|| self.index.find(root, self.path[0], ty))
                 };
                 class
                     .map(|class| ValueClass::read(root, class).map(Rc::new))
                     .transpose()
             })
             .clone()
+    }
+
+    /// What the search for the classes of value types found, or `None` if there was none.
+    pub(super) fn index_report(&self) -> Option<Value> {
+        self.index.report()
     }
 
     /// Whether what is read now is inside an array item.

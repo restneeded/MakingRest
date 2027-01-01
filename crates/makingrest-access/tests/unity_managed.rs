@@ -22,7 +22,13 @@ impl MemoryAccess for UnityMemory {
     }
 
     fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
-        Ok(vec![])
+        let module = self.game_assembly().map(|(base, size)| ModuleInfo {
+            name: "GameAssembly.dll".into(),
+            base,
+            size,
+            path: "C:\\game\\GameAssembly.dll".into(),
+        });
+        Ok(module.into_iter().collect())
     }
 
     fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
@@ -4339,4 +4345,462 @@ fn the_fields_of_a_repeated_dictionary_class_are_read_once() {
         }
         assert_eq!(memory.2.get(), 1);
     }
+}
+
+/// An `Inline` whose value type is only found through the metadata.
+struct Indexed {
+    inline: Inline,
+    metadata: Metadata,
+    /// The handle of the value type, which has the slot `SLOT`.
+    handle: u64,
+}
+
+const SLOT: u64 = 5;
+
+impl Indexed {
+    fn new(mut inline: Inline, slots: u64) -> Self {
+        let memory = &mut inline.memory;
+        let metadata = memory.metadata(slots);
+        let [object, value, parent] = inline.system;
+        memory.load(&metadata, 0, object, 0x1c << 16);
+        memory.load(&metadata, 1, value, CLASS);
+        memory.load(&metadata, 2, parent, CLASS);
+        memory.load(&metadata, 3, inline.owner, CLASS);
+        let handle = memory.load(&metadata, SLOT, inline.class, VALUE);
+        let ty = memory.managed_type(VALUE, handle);
+        memory.field_type(inline.owner, 0, ty);
+        Self {
+            inline,
+            metadata,
+            handle,
+        }
+    }
+
+    fn of_enum() -> Self {
+        Self::new(Inline::of_enum("\u{e000}\u{200b}m", INT), 16)
+    }
+
+    /// Loads another struct with the integer `x`, and returns its class and handle.
+    fn spot(&mut self, slot: u64) -> (u64, u64) {
+        let value = self.inline.system[1];
+        let fields = [("x", 0x10, INT, 0)];
+        let (class, _) = self.inline.value_class("\u{e000}s", value, &fields);
+        let memory = &mut self.inline.memory;
+        (class, memory.load(&self.metadata, slot, class, VALUE))
+    }
+
+    fn report(&self) -> Value {
+        let report = inspect_managed_object(&self.inline.memory, self.inline.object);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["field_errors"], 0, "{report}");
+        report
+    }
+
+    /// The index, if the value type is unresolved and the other field is still read.
+    fn unresolved(&self) -> Value {
+        self.inline.assert_unresolved();
+        self.report()["class_index"].clone()
+    }
+
+    /// Requires that there is no table to use, for this reason.
+    fn refused(&self, stage: &str) {
+        let index = self.unresolved();
+        assert_eq!(index["error"]["stage"], stage, "{index}");
+        assert!(index.get("table").is_none(), "{index}");
+    }
+
+    /// Requires that the class in the slot of the value type is not used, for this reason.
+    fn bad_class(&self, stage: &str) {
+        let index = self.unresolved();
+        assert_eq!(index["table"], hex(self.metadata.table), "{index}");
+        assert_eq!(index["errors"].as_array().unwrap().len(), 1, "{index}");
+        assert_eq!(index["errors"][0]["stage"], stage, "{index}");
+    }
+}
+
+/// Keeps the address and size of every read.
+struct Logged(UnityMemory, std::cell::RefCell<Vec<(u64, u64)>>);
+
+impl Logged {
+    /// How many reads have a part of this range.
+    fn count(&self, range: std::ops::Range<u64>) -> usize {
+        let reads = self.1.borrow();
+        let inside = |(at, len): &&(u64, u64)| *at < range.end && at + len > range.start;
+        reads.iter().filter(inside).count()
+    }
+}
+
+impl MemoryAccess for Logged {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.0.modules()
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        self.1.borrow_mut().push((address, len as u64));
+        self.0.read(address, len)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+#[test]
+fn ordinary_enums_and_structs_are_found_by_their_handles() {
+    let mut indexed = Indexed::of_enum();
+    let (spot, spot_handle) = indexed.spot(9);
+    let mode = indexed.handle;
+    let (owner, object) = (indexed.inline.owner, indexed.inline.object);
+    let memory = &mut indexed.inline.memory;
+    memory.fields(
+        owner,
+        &[
+            ("mode", 0x18, VALUE, mode),
+            ("other", 0x1c, VALUE | VALUE_TYPE, mode),
+            ("spot", 0x20, VALUE, spot_handle),
+            ("other_spot", 0x24, VALUE, spot_handle),
+        ],
+    );
+    memory.put(object + 0x18, &ints([3, -4, 5, 6]));
+    let metadata = indexed.metadata;
+    let memory = Logged(indexed.inline.memory, Default::default());
+    let report = inspect_managed_object(&memory, object);
+    let value = |index: usize| &report["fields"][index]["value"];
+    for (index, number) in [(0, 3), (1, -4)] {
+        assert_eq!(value(index)["value"], number, "{report}");
+        let ty = &value(index)["enum_type"];
+        assert_eq!(ty["class"], hex(indexed.inline.class), "{report}");
+        assert_eq!(ty["name"], "\u{e000}\u{200b}m");
+    }
+    for (index, number) in [(2, 5), (3, 6)] {
+        assert_eq!(value(index)["struct_type"]["class"], hex(spot), "{report}");
+        assert_eq!(outcomes(value(index)), [number]);
+    }
+    assert_eq!(
+        report["class_index"],
+        json!({
+            "table": hex(metadata.table),
+            "metadata": hex(metadata.header),
+            "metadata_version": 29,
+            "slots": 16,
+            "loaded": 6,
+            "ambiguous": 0,
+        })
+    );
+    // No handle is followed, and the module is searched once for all four fields.
+    assert_eq!(
+        memory.count(metadata.definitions..metadata.table - 0xff0),
+        0
+    );
+    assert_eq!(memory.count(metadata.module..metadata.module + 0x1000), 1);
+}
+
+#[test]
+fn nothing_is_searched_unless_a_value_type_needs_it() {
+    let mut indexed = Indexed::of_enum();
+    let (owner, object) = (indexed.inline.owner, indexed.inline.object);
+    let memory = &mut indexed.inline.memory;
+    memory.fields(
+        owner,
+        &[
+            ("number", 0x18, INT, 0),
+            ("owner", 0x20, CLASS, 0),
+            ("text", 0x30, STRING, 0),
+            ("embedded", 0x18, VALUE, 0),
+        ],
+    );
+    memory.field_type(owner, 3, indexed.inline.class + 0x20);
+    let metadata = indexed.metadata;
+    let memory = Logged(indexed.inline.memory, Default::default());
+    let report = inspect_managed_object(&memory, object);
+    assert_eq!(report["values"]["decoded"], 4, "{report}");
+    assert!(report.get("class_index").is_none(), "{report}");
+    assert_eq!(memory.count(metadata.module..metadata.slot(16)), 0);
+}
+
+#[test]
+fn static_enums_and_structs_are_found_by_their_handles() {
+    let mut indexed = Indexed::of_enum();
+    let (spot, spot_handle) = indexed.spot(9);
+    let (mode, owner) = (indexed.handle, indexed.inline.owner);
+    let memory = &mut indexed.inline.memory;
+    memory.fields(
+        owner,
+        &[
+            ("mode", 0x0, VALUE | STATIC, mode),
+            ("spot", 0x8, VALUE | STATIC | VALUE_TYPE, spot_handle),
+        ],
+    );
+    memory.fields(
+        spot,
+        &[
+            ("x", 0x10, INT, 0),
+            ("zero", 0, VALUE | STATIC, spot_handle),
+        ],
+    );
+    memory.statics(spot, 0x10);
+    let storage = memory.statics(owner, 0x10);
+    memory.put(storage, &ints([-7, 0, 8]));
+    let report = indexed.report();
+    let value = |index: usize| &report["fields"][index]["value"];
+    assert_eq!(report["fields"][0]["placement"], "static");
+    assert_eq!(value(0)["value"], -7, "{report}");
+    assert_eq!(value(1)["struct_type"]["class"], hex(spot), "{report}");
+    assert_eq!(
+        outcomes(value(1)),
+        [json!(8), json!("static_struct_recursion")]
+    );
+}
+
+#[test]
+fn collections_of_structs_are_found_by_their_handles() {
+    let new = || {
+        let inline = Inline::of_struct(&[("x", 0x10, INT, 0), ("y", 0x14, INT, 0)]);
+        let mut indexed = Indexed::new(inline, 16);
+        let memory = &mut indexed.inline.memory;
+        let fields = memory.field_array(indexed.inline.owner);
+        memory.put(fields + 0x18, &0x18i32.to_le_bytes());
+        let element = memory.managed_type(VALUE, indexed.handle);
+        (indexed, element)
+    };
+    let check = |item: &Value, class: u64, expected: [i32; 2]| {
+        assert_eq!(item["struct_type"]["class"], hex(class), "{item}");
+        assert_eq!(outcomes(item), expected);
+    };
+
+    let (mut indexed, element) = new();
+    let array = indexed.inline.array(element, 2, &ints([1, 2, 3, 4]));
+    indexed.inline.sized(array, SIZES, 8);
+    let field = indexed.inline.field();
+    let items = item_values(&field["value"]);
+    check(&items[0], indexed.inline.class, [1, 2]);
+    check(&items[1], indexed.inline.class, [3, 4]);
+
+    let (indexed, element) = new();
+    let mut listed = Listed::new(indexed.inline, element, 1, 2, &ints([1, 2, 3, 4]));
+    listed.inline.sized(listed.array, SIZES, 8);
+    let value = listed.value();
+    assert_eq!(value["returned"], 1, "{value}");
+    check(&value["items"][0]["value"], listed.inline.class, [1, 2]);
+
+    let (mut indexed, element) = new();
+    let key = indexed.inline.memory.managed_type(INT, 0);
+    let bytes = entry(5, -1, &ints([6, 7, 8, 0]));
+    let mut inline = indexed.inline;
+    inline.memory.sizes(inline.class, SIZES, 0x18, 0, 0);
+    let mapped = Mapped::new(inline, [key, element], (12, 24), [1, 0, -1], 1, &bytes);
+    let value = mapped.value();
+    assert_eq!(value["items"][0]["key"], 6, "{value}");
+    check(&value["items"][0]["value"], mapped.inline.class, [7, 8]);
+}
+
+#[test]
+fn a_handle_of_two_classes_is_ambiguous() {
+    let mut indexed = Indexed::of_enum();
+    let (other, spot) = indexed.spot(9);
+    let (twin, _) = indexed.spot(10);
+    let (owner, mode) = (indexed.inline.owner, indexed.handle);
+    let memory = &mut indexed.inline.memory;
+    memory.own_type(twin, VALUE, mode);
+    memory.fields(
+        owner,
+        &[
+            ("a", 0x18, VALUE, mode),
+            ("b", 0x1c, VALUE, mode),
+            ("c", 0x20, VALUE, spot),
+        ],
+    );
+    let report = indexed.report();
+    assert_eq!(outcomes(&report)[..2], ["value_type_unresolved"; 2]);
+    let third = &report["fields"][2]["value"];
+    assert_eq!(third["struct_type"]["class"], hex(other), "{report}");
+    assert_eq!(report["class_index"]["ambiguous"], 1, "{report}");
+    assert!(report["class_index"].get("errors").is_none(), "{report}");
+}
+
+#[test]
+fn without_one_proven_table_value_types_stay_unresolved() {
+    const MODULE: &str = "managed_class_index_module";
+    const METADATA: &str = "managed_class_index_metadata";
+    const TABLE: &str = "managed_class_index_table";
+    type Change = fn(&mut UnityMemory, &Metadata);
+    let cases: [(&str, Change); 13] = [
+        (MODULE, |memory, at| memory.put(at.module, b"ZM")),
+        (MODULE, |memory, at| memory.put(at.module + 0x80, b"NE")),
+        // The section is not writable, or not in the module.
+        (MODULE, |memory, at| memory.put(at.module + 0x1d7, &[0x40])),
+        (MODULE, |memory, at| memory.put(at.module + 0x1bb, &[1])),
+        (METADATA, |memory, at| memory.pointer(at.pointers, 0)),
+        (METADATA, |memory, at| memory.put(at.header, &[0])),
+        (METADATA, |memory, at| memory.put(at.header + 4, &[24])),
+        (METADATA, |memory, at| memory.put(at.header + 4, &[35])),
+        // The size is not that of whole definitions, or those of the object are not among them.
+        (METADATA, |memory, at| memory.put(at.header + 0xa4, &[1])),
+        (METADATA, |memory, at| {
+            memory.put(at.header + 0xa4, &0x58u32.to_le_bytes())
+        }),
+        (TABLE, |memory, at| memory.pointer(at.pointers + 8, 0)),
+        // The class of the object is not in its slot.
+        (TABLE, |memory, at| memory.pointer(at.slot(3), 0)),
+        // A copy of the table.
+        (TABLE, |memory, at| {
+            let start = (at.table - BASE) as usize;
+            let bytes = memory.0[start..start + at.slots as usize * 8].to_vec();
+            let copy = memory.allocate(bytes.len());
+            memory.put(copy, &bytes);
+            memory.pointer(at.pointers + 0x10, copy);
+        }),
+    ];
+    for (index, (stage, change)) in cases.into_iter().enumerate() {
+        println!("case {index}");
+        let mut indexed = Indexed::of_enum();
+        change(&mut indexed.inline.memory, &indexed.metadata);
+        indexed.refused(stage);
+    }
+
+    // The module is not loaded, as in a game without IL2CPP.
+    let inline = Inline::of_enum("Mode", INT);
+    let report = inspect_managed_object(&inline.memory, inline.object);
+    assert!(report.get("class_index").is_none(), "{report}");
+    let mut inline = inline;
+    let ty = inline.memory.managed_type(VALUE, HANDLE);
+    inline.memory.field_type(inline.owner, 0, ty);
+    for (slot, class) in [(0, inline.system[0]), (1, inline.owner)] {
+        inline.memory.own_type(class, CLASS, HANDLE + slot * 0x58);
+    }
+    inline.assert_unresolved();
+    let report = inspect_managed_object(&inline.memory, inline.object);
+    assert_eq!(report["class_index"]["error"]["stage"], MODULE, "{report}");
+
+    // One class is not enough to prove a table.
+    let mut indexed = Indexed::of_enum();
+    let object = indexed.inline.system[0];
+    indexed.inline.memory.pointer(object + 0x78, 0);
+    indexed.refused("managed_class_index_anchors");
+}
+
+#[test]
+fn a_bad_class_in_the_table_leaves_only_its_type_unresolved() {
+    const CLASS_STAGE: &str = "managed_class_index_class";
+    const IMAGE: &str = "managed_class_index_image";
+    type Change = fn(&mut UnityMemory, u64, u64);
+    let cases: [(&str, Change); 9] = [
+        (CLASS_STAGE, |memory, slot, class| {
+            memory.pointer(slot, class + 4)
+        }),
+        (CLASS_STAGE, |memory, slot, _| memory.pointer(slot, HANDLE)),
+        (CLASS_STAGE, |memory, _, class| {
+            memory.pointer(class + 0x78, 0)
+        }),
+        // The two embedded types have other codes, or both have that of a class.
+        (CLASS_STAGE, |memory, _, class| {
+            memory.put(class + 0x2a, &[0x12])
+        }),
+        (CLASS_STAGE, |memory, _, class| {
+            memory.put(class + 0x2a, &[0x12]);
+            memory.put(class + 0x3a, &[0x12]);
+        }),
+        // The class is that of another definition.
+        (CLASS_STAGE, |memory, _, class| {
+            memory.pointer(class + 0x20, HANDLE);
+            memory.pointer(class + 0x30, HANDLE);
+        }),
+        (IMAGE, |memory, _, class| memory.pointer(class, 0)),
+        (IMAGE, |memory, _, class| memory.image(class, "")),
+        ("managed_type_name", |memory, _, class| {
+            memory.pointer(class + 0x10, 0)
+        }),
+    ];
+    for (index, (stage, change)) in cases.into_iter().enumerate() {
+        println!("case {index}");
+        let mut indexed = Indexed::of_enum();
+        let (spot, handle) = indexed.spot(9);
+        let class = indexed.inline.class;
+        let slot = indexed.metadata.slot(SLOT);
+        change(&mut indexed.inline.memory, slot, class);
+        indexed.bad_class(stage);
+
+        let (owner, mode) = (indexed.inline.owner, indexed.handle);
+        let fields = [("a", 0x18, VALUE, mode), ("b", 0x1c, VALUE, handle)];
+        indexed.inline.memory.fields(owner, &fields);
+        let report = indexed.report();
+        assert_eq!(outcomes(&report)[0], "value_type_unresolved", "{report}");
+        let other = &report["fields"][1]["value"];
+        assert_eq!(other["struct_type"]["class"], hex(spot), "{report}");
+    }
+
+    // A class that is not loaded is not an error.
+    let mut indexed = Indexed::of_enum();
+    let slot = indexed.metadata.slot(SLOT);
+    indexed.inline.memory.pointer(slot, 0);
+    let index = indexed.unresolved();
+    assert!(index.get("errors").is_none(), "{index}");
+
+    // Nor is a handle one if it is between two definitions or after the last.
+    for handle in [indexed.handle + 4, indexed.metadata.handle(15) + 0x58] {
+        let ty = indexed.inline.memory.managed_type(VALUE, handle);
+        let owner = indexed.inline.owner;
+        indexed.inline.memory.field_type(owner, 0, ty);
+        indexed.bad_class("managed_class_index_metadata");
+    }
+}
+
+#[test]
+fn classes_and_their_table_may_cross_pages() {
+    // The table always starts two slots before the end of a page.
+    let mut indexed = Indexed::of_enum();
+    let memory = &mut indexed.inline.memory;
+    for offset in [0xfa0, 0xfe0, 0xff0] {
+        memory.allocate_page(offset);
+        let class = memory.class("Game", "Mode", indexed.inline.system[2]);
+        assert_eq!(class % 0x1000, offset as u64);
+        memory.fields(class, &[("value__", 0x10, INT, 0)]);
+        memory.load(&indexed.metadata, SLOT, class, VALUE);
+        let report = inspect_managed_object(memory, indexed.inline.object);
+        let value = &report["fields"][0]["value"];
+        assert_eq!(value["enum_type"]["class"], hex(class), "{report}");
+    }
+}
+
+#[test]
+fn at_most_8192_loaded_classes_are_read() {
+    const WINDOW: u64 = 1024;
+    let mut indexed = Indexed::new(Inline::of_enum("Mode", INT), 9 * WINDOW);
+    // Every slot has a class, and the value types are in one window each.
+    let filler = indexed.inline.system[0];
+    for slot in SLOT + 1..9 * WINDOW {
+        let at = indexed.metadata.slot(slot);
+        indexed.inline.memory.pointer(at, filler);
+    }
+    indexed
+        .inline
+        .memory
+        .pointer(indexed.metadata.slot(4), filler);
+    let handles: Vec<u64> = (0..9)
+        .map(|window| indexed.spot(window * WINDOW + 10).1)
+        .collect();
+    let fields: Vec<_> = handles
+        .iter()
+        .map(|handle| ("x", 0x18, VALUE, *handle))
+        .collect();
+    let owner = indexed.inline.owner;
+    indexed.inline.memory.fields(owner, &fields);
+    let report = indexed.report();
+    for index in 0..8 {
+        let value = &report["fields"][index]["value"];
+        assert_eq!(value["struct_type"]["name"], "\u{e000}s", "{report}");
+    }
+    assert_eq!(outcomes(&report)[8], "value_type_unresolved", "{report}");
+    let index = &report["class_index"];
+    assert_eq!(index["slots"], 9 * WINDOW, "{index}");
+    assert_eq!(index["loaded"], 8192, "{index}");
+    assert_eq!(index["errors"][0]["stage"], "managed_class_index_limit");
 }
