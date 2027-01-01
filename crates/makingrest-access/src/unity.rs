@@ -7,12 +7,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod animator;
 mod behaviour;
 mod lifetime;
 mod managed;
 pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
 pub use managed::inspect_managed_object;
 pub(crate) use managed::{ManagedClasses, StaticClasses};
+mod native;
 mod renderer;
 mod scene;
 
@@ -1711,6 +1713,12 @@ fn inspect_list(
 /// It is a `renderer_mesh_error` if it is not certain, or if a MeshRenderer without a MeshFilter has
 /// a mesh, as that of a TextMesh does. None of these errors changes the rest.
 ///
+/// A component whose managed class is or inherits from `UnityEngine.Animator` has an `animator`
+/// beside its `enabled`: the `address` and `instance_id` of the native `controller` and `avatar` that
+/// are Unity's `runtimeAnimatorController`, which can be an AnimatorOverrideController, and `avatar`,
+/// each null if it is not set. One that is not certain is an `animator_controller_error` or an
+/// `animator_avatar_error` instead. Both are if the native object or the version of Unity is not.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.
@@ -1818,6 +1826,15 @@ fn component_report(
         && let Some(class) = class
     {
         behaviour::add_enabled(root, native, class.clone(), &mut out);
+        if let (Some(object), Ok(class)) = (object, class.clone()) {
+            match animator::is_animator(root, class) {
+                Ok(true) => animator::add_state(root, object, class, Some(native), &mut out),
+                Ok(false) => {}
+                // A class that could not be followed is an error already.
+                Err(_) if out.get("enabled_error").is_some() => {}
+                Err(error) => animator::add_error(error, &mut out),
+            }
+        }
         // A Behaviour is no Renderer, and a class that could not be followed is an error already.
         if out.get("enabled").is_none()
             && out.get("enabled_error").is_none()

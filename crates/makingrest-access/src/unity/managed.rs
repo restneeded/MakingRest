@@ -3,8 +3,8 @@
 //! is called.
 
 use super::{
-    class_identity, invalid_class, managed_class, managed_text, plausible_pointer, read_pages,
-    renderer, staged_error, unity_bytes, unity_pointer,
+    animator, class_identity, invalid_class, managed_class, managed_text, plausible_pointer,
+    read_pages, renderer, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use class_index::ClassIndex;
@@ -133,7 +133,9 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// `update_when_offscreen` of a SkinnedMeshRenderer, and the shared `mesh` of that or a MeshRenderer,
 /// or a `renderer_error`, `renderer_bounds_error`, `renderer_materials_error`, `renderer_skin_error`,
 /// `renderer_offscreen_error` or `renderer_mesh_error`, like a component in the report of
-/// [`inspect_game_object`](super::inspect_game_object). None changes `ok`.
+/// [`inspect_game_object`](super::inspect_game_object). One that is or inherits from
+/// `UnityEngine.Animator` likewise has an `animator` with its `controller` and `avatar`, or an
+/// `animator_controller_error` or `animator_avatar_error`. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }
@@ -163,9 +165,9 @@ fn inspect_object(
         Ok(found) => found,
         Err(error) => {
             out["type_error"] = error;
-            // A class whose name is no text can still be a Renderer by its parents.
+            // A class whose name is no text can still be a Renderer or an Animator by its parents.
             if statics && let Ok(class) = managed_class(root, object) {
-                add_renderer(root, object, class, &[], &mut out);
+                add_native_state(root, object, class, &[], &mut out);
             }
             return out;
         }
@@ -184,7 +186,7 @@ fn inspect_object(
     }
     // Nothing that follows references through many objects needs this.
     if statics {
-        add_renderer(root, object, class, &chain, &mut out);
+        add_native_state(root, object, class, &chain, &mut out);
     }
 
     let mut classes = Vec::new();
@@ -246,9 +248,9 @@ fn inspect_object(
     out
 }
 
-/// Adds the state of the object if it is a Renderer. `chain` has its class and the parents that are
-/// in the report.
-fn add_renderer(
+/// Adds the state of the object if it is a Renderer or an Animator. `chain` has its class and the
+/// parents that are in the report.
+fn add_native_state(
     root: &dyn MemoryAccess,
     object: u64,
     class: u64,
@@ -257,20 +259,28 @@ fn add_renderer(
 ) {
     let failed = out.get("type_error").is_some() || out.get("parents_error").is_some();
     let whole = !failed && out.get("parents_truncated").is_none();
-    let listed = chain.iter().any(|(_, identity)| {
-        identity["name"] == "Renderer" && identity["namespace"] == "UnityEngine"
-    });
-    let found = if listed || whole {
-        Ok(listed)
-    } else {
-        renderer::is_renderer(root, class)
+    let inherits = |name: &str, look: fn(&dyn MemoryAccess, u64) -> Result<bool, Value>| {
+        let listed = chain.iter().any(|(_, identity)| {
+            identity["name"] == name && identity["namespace"] == "UnityEngine"
+        });
+        if listed || whole {
+            Ok(listed)
+        } else {
+            look(root, class)
+        }
     };
-    match found {
+    match inherits("Renderer", renderer::is_renderer) {
         Ok(true) => renderer::add_state(root, object, class, None, out),
         Ok(false) => {}
         // The report has the error of the class already.
         Err(_) if failed => {}
         Err(error) => out["renderer_error"] = error,
+    }
+    match inherits("Animator", animator::is_animator) {
+        Ok(true) => animator::add_state(root, object, class, None, out),
+        Ok(false) => {}
+        Err(_) if failed => {}
+        Err(error) => animator::add_error(error, out),
     }
 }
 

@@ -93,12 +93,14 @@ pub enum MemCmd {
     /// a MeshRenderer that of the MeshFilter beside it), null where none is set. A
     /// `renderer_bounds_error`, as while Unity has yet to update them, `renderer_materials_error`,
     /// `renderer_skin_error`, `renderer_offscreen_error` or `renderer_mesh_error` leaves the rest
-    /// of it.
+    /// of it. One that inherits from `UnityEngine.Animator` has an `animator` with the `address` and
+    /// `instance_id` of its `controller` (Unity's `runtimeAnimatorController`) and `avatar`, null
+    /// where none is set, or an `animator_controller_error` or `animator_avatar_error` instead.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
     /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id`,
-    /// `enabled` and `renderer` of components, as in `mem unity-gameobjects`.
+    /// `enabled`, `renderer` and `animator` of components, as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -116,7 +118,8 @@ pub enum MemCmd {
     /// storage of the class that declares them, and are `static_unavailable` if it has none yet.
     /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
     /// nor enums and structs whose class is not found, as `value_state` says. A Renderer also has
-    /// its `renderer` state or the errors of it, as in `mem unity-gameobjects`.
+    /// its `renderer` state and an Animator its `animator` state, or the errors of it, as in
+    /// `mem unity-gameobjects`.
     UnityManaged(MemUnityManagedArgs),
     /// Save what `mem unity-managed` reports about one managed object, or only the parts at the
     /// `--select` paths, under a tag for `mem unity-diff`. If it fails, an earlier snapshot of that

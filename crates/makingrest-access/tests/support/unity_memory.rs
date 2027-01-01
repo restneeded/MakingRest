@@ -139,6 +139,55 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
     },
 ];
 
+/// The code in which an Animator of 6000.0 and 6000.3 replaces its two instance IDs: that before the
+/// distance of a call, and the parts of that after it.
+const ANIMATOR_CODE: [(&[u8], &[&[u8]]); 2] = [
+    (
+        b"\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\xda\xc6\x42\x65\x00\x48\x8b\xf9\xe8",
+        &[
+            b"\x48\x8b\x43\x38\x48\x8b\x4b\x38\xc6\x43\x65\x00",
+            b"\x8b\x97\x88\x01\x00\x00",
+            b"\x4c\x8b\x00\x49\x8b\x00\x44\x8b\x43\x60\xff\xd0\x80\x7b\x64\x00\x74\x06",
+            b"\x89\x87\x88\x01\x00\x00",
+            b"\x48\x8b\x43\x38\x48\x8b\x4b\x38\xc6\x43\x65\x00",
+            b"\x8b\x97\x8c\x01\x00\x00",
+            b"\x4c\x8b\x00\x49\x8b\x00\x44\x8b\x43\x60\xff\xd0\x80\x7b\x64\x00\x74\x0a",
+            b"\x89\x87\x8c\x01\x00\x00",
+        ],
+    ),
+    (
+        b"\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\xda\xc6\x42\x6d\x00\x48\x8b\xf9\xe8",
+        &[
+            b"\x48\x8b\x43\x38\x48\x8d\x54\x24\x38\x44\x8b\x4b\x68\x48\x8b\xc8\xc6\x43\x6d\x00",
+            b"\x44\x8b\x87\x88\x01\x00\x00",
+            b"\x4c\x8b\x10\x41\xff\x12\x80\x7b\x6c\x00\x74\x0a\x8b\x44\x24\x38",
+            b"\x89\x87\x88\x01\x00\x00",
+            b"\x48\x8b\x43\x38\x48\x8d\x54\x24\x38\x44\x8b\x4b\x68\x48\x8b\xc8\xc6\x43\x6d\x00",
+            b"\x44\x8b\x87\x8c\x01\x00\x00",
+            b"\x4c\x8b\x10\x41\xff\x12\x80\x7b\x6c\x00\x74\x0e\x8b\x44\x24\x38",
+            b"\x89\x87\x8c\x01\x00\x00",
+        ],
+    ),
+];
+
+/// Where a native Animator has the instance IDs of its controller and its avatar.
+pub const ANIMATOR_CONTROLLER: u64 = 0x18c;
+pub const ANIMATOR_AVATAR: u64 = 0x188;
+/// The instance IDs of an AnimatorController, an AnimatorOverrideController and an Avatar.
+pub const CONTROLLER_ID: i32 = 1500;
+pub const OVERRIDE_ID: i32 = -1502;
+pub const AVATAR_ID: i32 = i32::MIN + 9;
+
+/// What [`UnityMemory::animators`] has made.
+pub struct Animators {
+    /// For each version one of the class Animator, which has a controller and an avatar, and one of
+    /// a class of the game that inherits from it, which has an override controller and no avatar.
+    pub natives: Vec<u64>,
+    pub controller: u64,
+    pub override_controller: u64,
+    pub avatar: u64,
+}
+
 /// Where the classes around a dictionary have their `instance_size` and `element_size`.
 const DICTIONARY_SIZES: (u64, u64) = (0xf8, 0x100);
 
@@ -630,6 +679,87 @@ impl UnityMemory {
         // A name is read with what is after it.
         self.allocate(0x200);
         natives.split_off(1)
+    }
+
+    /// A native Animator of a GameObject like [`Self::component`], with the code of 6000.0 or 6000.3
+    /// and the instance IDs of its controller and its avatar. `objects` are those that Unity knows.
+    pub fn animator(
+        &mut self,
+        object: u64,
+        class: u64,
+        version: usize,
+        objects: &[(i32, u64)],
+        [controller, avatar]: [i32; 2],
+    ) -> u64 {
+        let small = self.component(object, class, 1);
+        let native = self.allocate(0x600);
+        for offset in [0x18, 0x20, 0x28] {
+            self.pointer(native + offset, self.word(small + offset));
+        }
+        self.pointer(self.managed_of(small) + 0x10, native);
+        self.put(native + ANIMATOR_CONTROLLER, &controller.to_le_bytes());
+        self.put(native + ANIMATOR_AVATAR, &avatar.to_le_bytes());
+
+        let table = self.allocate(0x110);
+        self.pointer(native, table);
+        self.native_type(table, 95);
+        let (redirect, check) = (self.allocate(0xa0), self.allocate(0x40));
+        let lookup = self.allocate(0x40);
+        self.pointer(table + 0x88, redirect);
+        self.pointer(table + 0x20, check);
+        let (before, after) = ANIMATOR_CODE[version];
+        self.relative(redirect, before, lookup, &after.concat());
+        self.relative(
+            check,
+            b"\x40\x53\x48\x83\xec\x20\x48\x83\xb9\xf8\x05\x00\x00\x00\x48\x8b\xd9\x74\x29\x48\x81\xc1\x8c\x01\x00\x00\xe8",
+            lookup,
+            b"\x48\x8b\x93\xf8\x05\x00\x00\x48\x39\x82\x08\x01\x00\x00\x74\x0d",
+        );
+        let map = self.object_map(objects);
+        let global = self.allocate(8);
+        self.pointer(global, map);
+        self.relative(
+            lookup,
+            b"\x40\x56\x48\x83\xec\x20\x83\x39\x00\x48\x8b\xf1\x75\x08\x33\xc0\x48\x83\xc4\x20\x5e\xc3\x8b\x01\x48\x89\x7c\x24\x40\x48\x8b\x3d",
+            global,
+            b"\x89\x44\x24\x30\x48\x85\xff\x74\x54",
+        );
+        native
+    }
+
+    /// Makes what [`Self::scene`] has one GameObject with the Animators of [`Animators`].
+    pub fn animators(&mut self) -> Animators {
+        let [behaviour, ..] = self.engine_classes();
+        let animator = self.class("UnityEngine", "Animator", behaviour);
+        let custom = self.class("Game", "CustomAnimator", animator);
+        let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
+        self.transforms(&[(first, ENTRY_OBJECT, -1)]);
+        let objects = [(91, CONTROLLER_ID), (221, OVERRIDE_ID), (90, AVATAR_ID)]
+            .map(|(kind, id)| self.native_objects(kind, &[id])[0]);
+        let mut natives = Vec::new();
+        for version in 0..2 {
+            for (class, ids) in [
+                (animator, [CONTROLLER_ID, AVATAR_ID]),
+                (custom, [OVERRIDE_ID, 0]),
+            ] {
+                natives.push(self.animator(ENTRY_OBJECT, class, version, &objects, ids));
+            }
+        }
+        let components = self.allocate(5 * 0x10);
+        for (index, native) in [first].iter().chain(&natives).enumerate() {
+            self.pointer(components + index as u64 * 0x10 + 8, *native);
+        }
+        self.pointer(ENTRY_OBJECT + 0x20, components);
+        self.put(ENTRY_OBJECT + 0x30, &5u32.to_le_bytes());
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        let [controller, override_controller, avatar] = objects.map(|(_, native)| native);
+        Animators {
+            natives,
+            controller,
+            override_controller,
+            avatar,
+        }
     }
 
     /// The managed object of a native component.

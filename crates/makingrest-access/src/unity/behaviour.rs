@@ -62,10 +62,21 @@ fn enabled(root: &dyn MemoryAccess, native: u64) -> Result<bool, Value> {
 /// The class called `name` in `UnityEngine` that the IL2CPP class at `class` is or inherits from.
 pub(super) fn find_base(
     root: &dyn MemoryAccess,
-    mut class: u64,
+    class: u64,
     name: &str,
     stage: &'static str,
 ) -> Result<Option<u64>, Value> {
+    Ok(first_base(root, class, &[name], stage)?.map(|(_, class)| class))
+}
+
+/// The first class that has one of these names in `UnityEngine`, from the IL2CPP class at `class`
+/// up, and that name.
+pub(super) fn first_base<'a>(
+    root: &dyn MemoryAccess,
+    mut class: u64,
+    names: &[&'a str],
+    stage: &'static str,
+) -> Result<Option<(&'a str, u64)>, Value> {
     let mut visited = HashSet::new();
     while class != 0 {
         let problem = if !plausible_pointer(class) {
@@ -81,8 +92,10 @@ pub(super) fn find_base(
             return Err(invalid_class(stage, class, problem));
         }
         visited.insert(class);
-        if class_is(root, class, name, stage)? {
-            return Ok(Some(class));
+        for name in names {
+            if class_is(root, class, name, stage)? {
+                return Ok(Some((name, class)));
+            }
         }
         class = unity_pointer(root, class, 0x58, stage)?;
     }

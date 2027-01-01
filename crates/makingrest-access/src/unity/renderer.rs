@@ -10,11 +10,11 @@
 //! virtual methods, whose code has to be exactly that of the same version.
 
 use super::behaviour::find_base;
-use super::managed::cached_pointer_offset;
+use super::native::{Kind, Subject, identity};
 use super::{
     INSTANCE_ID, MAX_COMPONENTS, USER_SPACE, active_error, check_native_transform, component_array,
-    component_at, component_count, hierarchy_place, managed_handle, managed_object,
-    plausible_pointer, staged_error, unity_bytes, unity_floats, unity_pointer,
+    component_at, component_count, hierarchy_place, plausible_pointer, unity_bytes, unity_floats,
+    unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
@@ -64,22 +64,15 @@ const LOOKUP_CODE: (&[u8], &[u8]) = (
     &[0x48, 0x8b, 0x3d],
     &[0x89, 0x5c, 0x24, 0x30, 0x48, 0x85, 0xff, 0x74],
 );
-/// Where the virtual table of any native object has `GetTypeVirtualInternal`, which returns the
-/// `RTTI` of its class, and where that has the persistent type ID that
-/// `TypeManager::RegisterType` gives it.
-const GET_TYPE: u64 = 0x40;
-const TYPE_ID: u64 = 0x28;
-/// What an object that Unity has for an instance ID has to be, and how the errors call it.
-struct Kind {
-    name: &'static str,
-    class: &'static str,
-    /// The persistent type IDs of the native class and of those that inherit from it.
-    types: &'static [u32],
-    stage: &'static str,
-    type_stage: &'static str,
-    missing: &'static str,
-    mismatch: &'static str,
-}
+
+const RENDERER: Subject = Subject {
+    name: "Renderer",
+    class_stage: "renderer_class",
+    native_stage: "renderer_native",
+    null: "NullUnityRenderer",
+    invalid: "InvalidUnityRenderer",
+    unsupported: "UnsupportedUnityRenderer",
+};
 
 /// A Material, or the ProceduralMaterial that inherits from it.
 const MATERIAL: Kind = Kind {
@@ -133,8 +126,6 @@ const ROOT_BONE: usize = 0x20;
 const MAX_BONES: usize = 512;
 /// The most bones or materials that a renderer can be taken to have.
 const MAX_ID_COUNT: u64 = 1 << 20;
-/// The most buckets that are looked at for one instance ID.
-const MAX_PROBES: u32 = 128;
 
 /// Where the rest is in one version, from the code of the Windows x64 players that are named, with
 /// the symbols of the same build. `GetEnabled` reads `enabled`, and
@@ -253,10 +244,12 @@ pub(super) fn add_state(
     listed: Option<u64>,
     out: &mut Value,
 ) {
-    let found = native_renderer(root, object, class, listed).and_then(|native| {
-        let layout = layout(root, native)?;
-        Ok((native, layout, flags(root, native, layout)?))
-    });
+    let found = RENDERER
+        .native(root, object, class, listed)
+        .and_then(|native| {
+            let layout = layout(root, native)?;
+            Ok((native, layout, flags(root, native, layout)?))
+        });
     let (native, layout, mut state) = match found {
         Ok(found) => found,
         Err(error) => {
@@ -300,40 +293,6 @@ pub(super) fn add_state(
     out["renderer"] = state;
 }
 
-/// The native object of a managed Renderer. Both have to lead to each other, as what is at the
-/// address of a destroyed one can be another by now.
-fn native_renderer(
-    root: &dyn MemoryAccess,
-    object: u64,
-    class: u64,
-    listed: Option<u64>,
-) -> Result<u64, Value> {
-    const STAGE: &str = "renderer_native";
-    let Some(base) = find_base(root, class, "Object", "renderer_class")? else {
-        let message = "the class does not inherit UnityEngine.Object";
-        return Err(invalid("renderer_class", class, message));
-    };
-    let at = object.saturating_add(cached_pointer_offset(root, base)?);
-    let native = unity_pointer(root, at, 0, STAGE)?;
-    if native == 0 {
-        let message = "the native Renderer is destroyed or not made yet".into();
-        return Err(active_error(STAGE, at, "NullUnityRenderer", message));
-    }
-    if !plausible_pointer(native) {
-        let message = "the native pointer is not an aligned user-space address";
-        return Err(invalid(STAGE, at, message));
-    }
-    let linked = match listed {
-        Some(listed) => listed == native,
-        None => managed_object(root, managed_handle(root, native)?)? == Some(object),
-    };
-    if !linked {
-        let message = "the native object belongs to another managed object";
-        return Err(invalid(STAGE, native, message));
-    }
-    Ok(native)
-}
-
 fn flags(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value, Value> {
     const ENABLED_STAGE: &str = "renderer_enabled";
     const VISIBLE_STAGE: &str = "renderer_visible";
@@ -363,7 +322,7 @@ fn flags(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value,
 /// The layout whose enabled state the `GetEnabled` of the native object reads.
 fn layout(root: &dyn MemoryAccess, native: u64) -> Result<&'static Layout, Value> {
     const STAGE: &str = "renderer_layout";
-    let getter = virtual_method(root, native, GET_ENABLED, STAGE)?;
+    let getter = RENDERER.virtual_method(root, native, GET_ENABLED, STAGE)?;
     let code = unity_bytes(root, getter, 0, 8, STAGE)?;
     // movzx eax, byte ptr [rcx + offset]; ret
     let known = LAYOUTS.iter().find(|layout| {
@@ -372,60 +331,6 @@ fn layout(root: &dyn MemoryAccess, native: u64) -> Result<&'static Layout, Value
     });
     let message = "the native object is no Renderer of a known version of Unity";
     known.ok_or_else(|| unsupported(STAGE, getter, message))
-}
-
-/// The address of the code that the virtual table of `native` has at `slot`.
-fn virtual_method(
-    root: &dyn MemoryAccess,
-    native: u64,
-    slot: u64,
-    stage: &'static str,
-) -> Result<u64, Value> {
-    let table = unity_pointer(root, native, 0, stage)?;
-    if !plausible_pointer(table) {
-        let message = "the virtual table is not at an aligned user-space address";
-        return Err(invalid(stage, native, message));
-    }
-    let method = unity_pointer(root, table, slot, stage)?;
-    if !USER_SPACE.contains(&method) {
-        let message = "the virtual method is not at a user-space address";
-        return Err(invalid(stage, table + slot, message));
-    }
-    Ok(method)
-}
-
-/// Where the instruction at `code` leads that has its distance (i32) to that after `before`. It and
-/// what follows it have to be exactly this.
-fn relative(
-    root: &dyn MemoryAccess,
-    code: u64,
-    before: &[u8],
-    after: &[u8],
-    stage: &'static str,
-) -> Result<u64, Value> {
-    let end = before.len() + 4;
-    let bytes = unity_bytes(root, code, 0, end + after.len(), stage)?;
-    if !bytes.starts_with(before) || bytes[end..] != *after {
-        let message = "the code is not that of a known version of Unity";
-        return Err(unsupported(stage, code, message));
-    }
-    let distance = i32::from_le_bytes(bytes[before.len()..end].try_into().unwrap());
-    let target = (code + end as u64).wrapping_add_signed(distance.into());
-    if !USER_SPACE.contains(&target) {
-        let message = "the code does not lead to a user-space address";
-        return Err(invalid(stage, code, message));
-    }
-    Ok(target)
-}
-
-/// The object that the global pointer at `address` has.
-fn global(root: &dyn MemoryAccess, address: u64, stage: &'static str) -> Result<u64, Value> {
-    let object = unity_pointer(root, address, 0, stage)?;
-    if !plausible_pointer(object) {
-        let message = "the global pointer is not an aligned user-space address";
-        return Err(invalid(stage, address, message));
-    }
-    Ok(object)
 }
 
 /// The world bounds of the Renderer. Unity computes them when they are asked for if its Transform
@@ -456,7 +361,7 @@ fn check_bounds_current(
 ) -> Result<(), Value> {
     const LAYOUT: &str = "renderer_bounds_layout";
     const UPDATE: &str = "renderer_bounds_update";
-    let reset = virtual_method(root, native, RESET_BOUNDS, LAYOUT)?;
+    let reset = RENDERER.virtual_method(root, native, RESET_BOUNDS, LAYOUT)?;
     // cmp dword ptr [rdi + node], -1; je; mov rcx, [rip + distance]; mov rdx, rdi
     let node = (layout.node as u32).to_le_bytes();
     let before = [
@@ -466,8 +371,8 @@ fn check_bounds_current(
     ]
     .concat();
     let code = reset + layout.reset_bounds;
-    let manager = relative(root, code, &before, &[0x48, 0x8b, 0xd7], LAYOUT)?;
-    let manager = global(root, manager, LAYOUT)?;
+    let manager = RENDERER.relative(root, code, &before, &[0x48, 0x8b, 0xd7], LAYOUT)?;
+    let manager = RENDERER.global(root, manager, LAYOUT)?;
 
     let bits = unity_bytes(root, native, STATE, 4, UPDATE)?;
     let kind = u32::from_le_bytes(bits.try_into().unwrap()) & TYPE;
@@ -578,7 +483,7 @@ fn materials(
     ]
     .concat();
     for (slot, code) in [(MATERIAL_COUNT, count), (GET_MATERIAL, get)] {
-        let getter = virtual_method(root, base, slot, LAYOUT)?;
+        let getter = RENDERER.virtual_method(root, base, slot, LAYOUT)?;
         if unity_bytes(root, getter, 0, code.len(), LAYOUT)? != code {
             let message =
                 "the Renderer does not have its materials as a known version of Unity does";
@@ -594,26 +499,23 @@ fn materials(
     if !wanted.is_empty() {
         let map = object_map(root, native, layout, LAYOUT)?;
         let ids = wanted.iter().map(|(_, id)| *id);
-        found = find_objects(root, map, ids, "renderer_materials_objects")?;
+        found = RENDERER.find_objects(root, map, ids, "renderer_materials_objects")?;
     }
     // The virtual tables that are known to be those of a Material.
     let mut tables = HashSet::new();
     for (slot, id) in wanted {
         let object = found.get(&id).copied();
-        check_object(root, id, object, &MATERIAL, &mut tables).map_err(|mut error| {
-            error["material"] = json!(slot);
-            error
-        })?;
+        RENDERER
+            .check_object(root, id, object, &MATERIAL, &mut tables)
+            .map_err(|mut error| {
+                error["material"] = json!(slot);
+                error
+            })?;
     }
     let materials = ids
         .iter()
         .map(|id| found.get(id).map(|native| identity(*native, *id)));
     Ok((json!(materials.collect::<Vec<_>>()), truncated))
-}
-
-/// How a native object that is known by its instance ID is reported.
-fn identity(native: u64, id: i32) -> Value {
-    json!({"address": format!("0x{native:x}"), "instance_id": id})
 }
 
 /// Unity's map of its objects by their instance IDs, which the code of any Renderer leads to.
@@ -623,9 +525,9 @@ fn object_map(
     layout: &Layout,
     stage: &'static str,
 ) -> Result<u64, Value> {
-    let set_bounds = virtual_method(root, native, SET_BOUNDS, stage)?;
+    let set_bounds = RENDERER.virtual_method(root, native, SET_BOUNDS, stage)?;
     let (before, after) = SET_BOUNDS_CODE;
-    let transform = relative(root, set_bounds, before, after, stage)?;
+    let transform = RENDERER.relative(root, set_bounds, before, after, stage)?;
     // add rcx, transform; call distance; mov rcx, [rip + ...]
     let call = [
         &[0x48, 0x81, 0xc1][..],
@@ -634,67 +536,10 @@ fn object_map(
     ]
     .concat();
     let code = transform + TRANSFORM_CALL;
-    let lookup = relative(root, code, &call, &[0x48, 0x8b, 0x0d], stage)?;
+    let lookup = RENDERER.relative(root, code, &call, &[0x48, 0x8b, 0x0d], stage)?;
     let (before, after) = LOOKUP_CODE;
-    let objects = relative(root, lookup + LOOKUP, before, after, stage)?;
-    global(root, objects, stage)
-}
-
-/// Returns the object that Unity has for an instance ID if it has that ID itself and is of this
-/// kind. `tables` are the virtual tables that are known to be those of one.
-fn check_object(
-    root: &dyn MemoryAccess,
-    id: i32,
-    native: Option<u64>,
-    kind: &Kind,
-    tables: &mut HashSet<u64>,
-) -> Result<u64, Value> {
-    let name = kind.name;
-    let failed = |address, code, message: String| {
-        let mut error = active_error(kind.stage, address, code, message);
-        error["instance_id"] = json!(id);
-        error
-    };
-    let with_id = |mut error: Value| {
-        error["instance_id"] = json!(id);
-        error
-    };
-    let Some(native) = native else {
-        // Unity would look for it in its files, which also finds nothing for a destroyed one.
-        let message = format!("the {name} is destroyed or not loaded");
-        return Err(failed(0, kind.missing, message));
-    };
-    if !plausible_pointer(native) {
-        let message = format!("the {name} is not at an aligned user-space address");
-        return Err(with_id(invalid(kind.stage, native, &message)));
-    }
-    let own = unity_bytes(root, native, INSTANCE_ID, 4, kind.stage).map_err(with_id)?;
-    if own != id.to_le_bytes() {
-        let message = format!("the object has another instance ID than the {name}");
-        return Err(failed(native, kind.mismatch, message));
-    }
-    let table = unity_pointer(root, native, 0, kind.type_stage).map_err(with_id)?;
-    if tables.contains(&table) {
-        return Ok(native);
-    }
-    let found = type_id(root, native, kind.type_stage).map_err(with_id)?;
-    if !kind.types.contains(&found) {
-        let message = format!("the object is no {}", kind.class);
-        let mut error = failed(native, kind.mismatch, message);
-        error["type_id"] = json!(found);
-        return Err(error);
-    }
-    tables.insert(table);
-    Ok(native)
-}
-
-/// The persistent type ID of the class of a native object.
-fn type_id(root: &dyn MemoryAccess, native: u64, stage: &'static str) -> Result<u32, Value> {
-    let getter = virtual_method(root, native, GET_TYPE, stage)?;
-    // lea rax, [rip + distance]; ret
-    let class = relative(root, getter, &[0x48, 0x8d, 0x05], &[0xc3], stage)?;
-    let id = unity_bytes(root, class, TYPE_ID, 4, stage)?;
-    Ok(u32::from_le_bytes(id.try_into().unwrap()))
+    let objects = RENDERER.relative(root, lookup + LOOKUP, before, after, stage)?;
+    RENDERER.global(root, objects, stage)
 }
 
 /// The native Mesh that is the `sharedMesh` of a SkinnedMeshRenderer, or of the MeshFilter of a
@@ -745,9 +590,10 @@ fn mesh(
     let mut found = None;
     if id != 0 {
         let map = object_map(root, native, layout, LAYOUT)?;
-        let objects = find_objects(root, map, [id].into_iter(), "renderer_mesh_objects")?;
+        let objects =
+            RENDERER.find_objects(root, map, [id].into_iter(), "renderer_mesh_objects")?;
         let object = objects.get(&id).copied();
-        found = Some(check_object(root, id, object, &MESH, &mut HashSet::new())?);
+        found = Some(RENDERER.check_object(root, id, object, &MESH, &mut HashSet::new())?);
     }
     // Unity changes the two together. That of a MeshRenderer can come from something else.
     if skinned && found.unwrap_or(0) != cached {
@@ -768,7 +614,7 @@ fn check_mesh_getter(
     offset: u32,
     stage: &'static str,
 ) -> Result<(), Value> {
-    let getter = virtual_method(root, native, GET_MESH, stage)?;
+    let getter = RENDERER.virtual_method(root, native, GET_MESH, stage)?;
     let [a, b, c, d] = offset.to_le_bytes();
     // mov rax, [rcx + offset]; ret
     if unity_bytes(root, getter, 0, 8, stage)? != [0x48, 0x8b, 0x81, a, b, c, d, 0xc3] {
@@ -814,7 +660,7 @@ fn mesh_filter(
             let message = "a component is not at an aligned user-space address";
             return Err(invalid(STAGE, component, message));
         }
-        if type_id(root, component, "renderer_mesh_filter_type")? != MESH_FILTER {
+        if RENDERER.type_id(root, component, "renderer_mesh_filter_type")? != MESH_FILTER {
             continue;
         }
         let owner = unity_pointer(root, component, 0x20, STAGE)?;
@@ -844,12 +690,12 @@ fn check_mesh_filter(
         let message = "the code of the MeshFilter is not that of the same version of Unity";
         Err(unsupported(stage, address, message))
     };
-    let awake = virtual_method(root, filter, AWAKE, stage)?;
+    let awake = RENDERER.virtual_method(root, filter, AWAKE, stage)?;
     if !layout.filter_awake.is_empty() {
         check(awake, layout.filter_awake)?;
     }
     let (at, before) = layout.filter_assign;
-    let assign = relative(root, awake + at, before, &[], stage)?;
+    let assign = RENDERER.relative(root, awake + at, before, &[], stage)?;
     check(assign, &ASSIGN_CODE)?;
     // mov eax, [rcx + id]; cmp eax, [r9 + 0x28]; je; mov eax, [r9 + 0x28]; mov [rcx + id], eax; jmp
     let own = FILTER_MESH as u8;
@@ -907,11 +753,11 @@ fn update_when_offscreen(
 ) -> Result<bool, Value> {
     const LAYOUT: &str = "renderer_offscreen_layout";
     const STAGE: &str = "renderer_offscreen";
-    let method = virtual_method(root, native, BECOME_VISIBLE, LAYOUT)?;
+    let method = RENDERER.virtual_method(root, native, BECOME_VISIBLE, LAYOUT)?;
     // cmp byte ptr [rbx + offscreen], 0
     let [a, b, c, d] = layout.offscreen.to_le_bytes();
     let compare = [0x80, 0xbb, a, b, c, d, 0];
-    relative(root, method, &BECOME_VISIBLE_CODE, &compare, LAYOUT)?;
+    RENDERER.relative(root, method, &BECOME_VISIBLE_CODE, &compare, LAYOUT)?;
 
     let offset = u64::from(layout.offscreen);
     let state = unity_bytes(root, native, offset, 1, STAGE)?[0];
@@ -941,15 +787,15 @@ fn skin(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value, 
     let wanted = distinct(&ids);
     let mut found = HashMap::new();
     if !wanted.is_empty() {
-        let awake = virtual_method(root, native, AWAKE, LAYOUT)?;
+        let awake = RENDERER.virtual_method(root, native, AWAKE, LAYOUT)?;
         // test dl, 4; je; call distance
         let call = [0xf6, 0xc2, 4, 0x74, 5, 0xe8];
-        let filter = relative(root, awake + AWAKE_CALL, &call, &[], LAYOUT)?;
+        let filter = RENDERER.relative(root, awake + AWAKE_CALL, &call, &[], LAYOUT)?;
         let (before, after) = layout.objects_code;
-        let objects = relative(root, filter + layout.objects, before, after, LAYOUT)?;
-        let map = global(root, objects, LAYOUT)?;
+        let objects = RENDERER.relative(root, filter + layout.objects, before, after, LAYOUT)?;
+        let map = RENDERER.global(root, objects, LAYOUT)?;
         let ids = wanted.iter().map(|(_, id)| *id);
-        found = find_objects(root, map, ids, "renderer_skin_objects")?;
+        found = RENDERER.find_objects(root, map, ids, "renderer_skin_objects")?;
     }
     for (slot, id) in wanted {
         check_bone(root, id, found.get(&id).copied()).map_err(|mut error| {
@@ -998,72 +844,10 @@ fn check_bone(root: &dyn MemoryAccess, id: i32, native: Option<u64>) -> Result<(
     })
 }
 
-/// The objects that the `core::hash_map` at `map` has for these instance IDs. Those that it does not
-/// have are left out.
-fn find_objects(
-    root: &dyn MemoryAccess,
-    map: u64,
-    ids: impl Iterator<Item = i32>,
-    stage: &'static str,
-) -> Result<HashMap<i32, u64>, Value> {
-    const BUCKET: usize = 0x18;
-    const EMPTY: u32 = u32::MAX;
-    struct Probe {
-        id: i32,
-        hash: u32,
-        /// 8 for each bucket, as is the mask.
-        at: u32,
-    }
-    let header = unity_bytes(root, map, 0, 12, stage)?;
-    let buckets = u64::from_le_bytes(header[..8].try_into().unwrap());
-    let mask = u32::from_le_bytes(header[8..].try_into().unwrap());
-    if !plausible_pointer(buckets) || mask % 8 != 0 || !(mask / 8 + 1).is_power_of_two() {
-        let message = "the map of instance IDs is invalid";
-        return Err(invalid(stage, map, message));
-    }
-    let mut probes: Vec<_> = ids
-        .map(|id| {
-            let hash = (id as u32).wrapping_mul(0x9e37_79b1);
-            Probe {
-                id,
-                hash: hash & !3,
-                at: hash & mask,
-            }
-        })
-        .collect();
-    let mut found = HashMap::new();
-    for step in 1..=MAX_PROBES {
-        let reads: Vec<_> = probes
-            .iter()
-            .map(|probe| (buckets + u64::from(probe.at) * 3, BUCKET))
-            .collect();
-        let read = root
-            .read_batch(&reads)
-            .map_err(|error| staged_error(stage, buckets, error))?;
-        let mut rest = Vec::new();
-        for (mut probe, bucket) in probes.into_iter().zip(read) {
-            let hash = u32::from_le_bytes(bucket[..4].try_into().unwrap());
-            if hash == probe.hash && bucket[8..12] == probe.id.to_le_bytes() {
-                let object = u64::from_le_bytes(bucket[16..].try_into().unwrap());
-                found.insert(probe.id, object);
-            } else if hash != EMPTY {
-                probe.at = probe.at.wrapping_add(step * 8) & mask;
-                rest.push(probe);
-            }
-        }
-        if rest.is_empty() {
-            return Ok(found);
-        }
-        probes = rest;
-    }
-    let message = "the map of instance IDs has no end to a search";
-    Err(invalid(stage, map, message))
-}
-
 fn unsupported(stage: &'static str, address: u64, message: &str) -> Value {
-    active_error(stage, address, "UnsupportedUnityRenderer", message.into())
+    RENDERER.unsupported(stage, address, message)
 }
 
 fn invalid(stage: &str, address: u64, message: &str) -> Value {
-    active_error(stage, address, "InvalidUnityRenderer", message.into())
+    RENDERER.invalid(stage, address, message)
 }

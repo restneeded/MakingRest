@@ -3732,6 +3732,87 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn animator_states_read_the_same_from_a_process_and_through_dma() {
+    const STATES: [&str; 4] = [
+        "enabled",
+        "animator",
+        "animator_controller_error",
+        "animator_avatar_error",
+    ];
+    let change = |memory: &mut UnityMemory| {
+        let natives = memory.animators().natives;
+        // The last is destroyed, and one has an avatar that Unity does not know.
+        memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
+        let avatar = natives[2] + unity_memory::ANIMATOR_AVATAR;
+        memory.put(avatar, &5i32.to_le_bytes());
+        natives
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let natives = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |command: &str, flag: &str, address: u64| {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for name in ["objects", "components"].iter().chain(&STATES) {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+        }
+        dma
+    };
+    let listed = read("unity-gameobjects", "--gom", GOM);
+    let single = read("unity-gameobject", "--addr", ENTRY_OBJECT);
+    assert_eq!(listed["objects"][0]["components"], single["components"]);
+    let id = |state: &Value, name: &str| state["animator"][name]["instance_id"].clone();
+    for (index, native) in natives.iter().enumerate() {
+        let component = &single["components"][index + 1];
+        let managed = read("unity-managed", "--addr", memory.managed_of(*native));
+        for name in &STATES[1..] {
+            assert_eq!(component.get(name), managed.get(name), "{name}");
+        }
+        assert_eq!(component["enabled"], true, "{component}");
+        let [controller, avatar] = ["controller", "avatar"]
+            .map(|part| managed[format!("animator_{part}_error")]["error"]["code"].clone());
+        let (ids, codes) = match index {
+            0 => (
+                json!([unity_memory::CONTROLLER_ID, unity_memory::AVATAR_ID]),
+                json!([null, null]),
+            ),
+            1 => (
+                json!([unity_memory::OVERRIDE_ID, null]),
+                json!([null, null]),
+            ),
+            2 => (
+                json!([unity_memory::CONTROLLER_ID, null]),
+                json!([null, "MissingUnityAvatar"]),
+            ),
+            _ => (
+                json!([null, null]),
+                json!(["NullUnityAnimator", "NullUnityAnimator"]),
+            ),
+        };
+        assert_eq!(
+            json!([id(&managed, "controller"), id(&managed, "avatar")]),
+            ids
+        );
+        assert_eq!(json!([controller, avatar]), codes, "{managed}");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
     const STATES: [&str; 7] = [
         "renderer",
