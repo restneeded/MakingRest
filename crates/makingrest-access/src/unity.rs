@@ -698,14 +698,14 @@ fn world_position(
             return None;
         }
         let index = parent as usize - first;
-        let x = value[0] * float(index, 28);
-        let y = value[1] * float(index, 32);
-        let z = value[2] * float(index, 36);
+        let x = value[0] * float(index, 32);
+        let y = value[1] * float(index, 36);
+        let z = value[2] * float(index, 40);
         let q = [
-            float(index, 12),
             float(index, 16),
             float(index, 20),
             float(index, 24),
+            float(index, 28),
         ];
         let t = [
             2.0 * (q[1] * z - q[2] * y),
@@ -2180,7 +2180,7 @@ mod tests {
         let half = std::f32::consts::FRAC_1_SQRT_2;
         memory.floats(
             TRANSFORMS,
-            &[10.0, 20.0, 30.0, 0.0, 0.0, half, half, 2.0, 2.0, 2.0],
+            &[10.0, 20.0, 30.0, 0.0, 0.0, 0.0, half, half, 2.0, 2.0, 2.0],
         );
         let hierarchy = candidate_hierarchy(&memory, Memory::native(0)).unwrap();
         let points = sample_candidate_joints(&memory, &hierarchy).unwrap();
@@ -2225,7 +2225,7 @@ mod tests {
         let half = std::f32::consts::FRAC_1_SQRT_2;
         memory.floats(
             TRANSFORMS,
-            &[10.0, 20.0, 30.0, 0.0, 0.0, half, half, 2.0, 2.0, 2.0],
+            &[10.0, 20.0, 30.0, 0.0, 0.0, 0.0, half, half, 2.0, 2.0, 2.0],
         );
         let hierarchy = map(&memory, 0).unwrap();
         let points = sample_bones(&memory, &hierarchy).unwrap();
