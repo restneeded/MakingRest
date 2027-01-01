@@ -255,7 +255,9 @@ pub(crate) fn candidate_hierarchy(
         let parent = (index != root_index && parents[index as usize] >= 0)
             .then(|| pointers[parents[index as usize] as usize])
             .filter(|parent| *parent != 0);
-        let name = game_object_name(root, id).ok();
+        let name = unity_pointer(root, id, 0x20, "transform_gameobject")
+            .and_then(|object| game_object_name(root, object))
+            .ok();
         joints.push(CandidateJoint {
             id,
             index: index as u32,
@@ -271,6 +273,48 @@ pub(crate) fn candidate_hierarchy(
         first: root_index as usize,
         joints,
     })
+}
+
+/// Maps explicitly chosen joint names in one already owned candidate subtree.
+pub(crate) fn map_candidate_bones(
+    root: &dyn MemoryAccess,
+    native: u64,
+    names: &[&str],
+) -> Option<BoneHierarchy> {
+    let hierarchy = candidate_hierarchy(root, native)?;
+    let bones = names
+        .iter()
+        .map(|wanted| {
+            hierarchy
+                .joints
+                .iter()
+                .find(|joint| joint.name.as_deref() == Some(*wanted))
+                .map(|joint| joint.index as i32)
+                .or(Some(-1))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if bones.iter().any(|index| *index < 0) {
+        return None;
+    }
+    Some(BoneHierarchy {
+        address: hierarchy.address,
+        transforms: hierarchy.transforms,
+        parents: hierarchy.parents,
+        first: hierarchy.first,
+        bones,
+    })
+}
+
+/// Maps explicitly chosen joint names through a managed Component's native GameObject.
+pub(crate) fn map_component_candidate_bones(
+    root: &dyn MemoryAccess,
+    component: u64,
+    names: &[&str],
+) -> Option<BoneHierarchy> {
+    let native = read_plausible_pointer(root, component + 0x10)?;
+    let object = read_plausible_pointer(root, native + 0x20)?;
+    let transform = first_component(root, object)?;
+    map_candidate_bones(root, transform, names)
 }
 
 /// Samples candidate joints in one hierarchy block. A bad joint does not discard its siblings.
@@ -428,8 +472,23 @@ pub fn map_bones(
     None
 }
 
-/// Reads the world position of each bone, in the order of its names. The inner `None` is for an
-/// optional bone that is missing. If any other cannot be read, there are no positions at all.
+/// Finds the bones owned by a managed Unity Component through its native GameObject.
+///
+/// This is Unity's ordinary `component.gameObject.transform` ownership route. It works for
+/// game-specific MonoBehaviours without knowing their class, fields, or screen/view registry.
+pub fn map_component_bones(
+    root: &dyn MemoryAccess,
+    component: u64,
+    names: &[&str],
+    optional: &[&str],
+    debug: impl Fn(&str),
+) -> Option<BoneHierarchy> {
+    let native = read_plausible_pointer(root, component + 0x10)?;
+    let object = read_plausible_pointer(root, native + 0x20)?;
+    let transform = first_component(root, object)?;
+    map_bones(root, transform, names, optional, debug)
+}
+
 pub fn sample_bones(
     root: &dyn MemoryAccess,
     hierarchy: &BoneHierarchy,
@@ -1025,6 +1084,11 @@ pub fn find_bone_hierarchies(
         let Some((address, index)) = transform_place(root, native) else {
             continue;
         };
+        // Native objects can remain in the GOM after their managed Transform is gone. Those stale
+        // rigs often retain their last pose and must not compete with the live rendered character.
+        if managed_handle(root, native).unwrap_or(0) == 0 {
+            continue;
+        }
         // The search from another required bone of a known result ends at the same result.
         if found
             .iter()
@@ -1449,13 +1513,19 @@ mod tests {
         let found = candidate_hierarchy(&memory, Memory::native(0)).unwrap();
         assert_eq!(found.joints.len(), 24);
         assert_eq!(found.joints[0].id, Memory::native(0));
+        assert_eq!(found.joints[0].name.as_deref(), Some("root"));
         assert_eq!(found.joints[0].parent, None);
-        assert_eq!(found.joints[1].name, None);
+        assert_eq!(found.joints[1].name.as_deref(), Some(""));
         assert!(
             found.joints[1..]
                 .iter()
                 .all(|joint| joint.parent == Some(Memory::native(0)))
         );
+        let mapped = map_candidate_bones(&memory, Memory::native(0), &["root"]).unwrap();
+        assert_eq!(mapped.bones, [0]);
+        let mapped = map_candidate_bones(&memory, Memory::native(0), &["same"]).unwrap();
+        assert_eq!(mapped.bones, [2]);
+        assert!(map_candidate_bones(&memory, Memory::native(0), &["missing"]).is_none());
     }
 
     #[test]
@@ -1879,6 +1949,7 @@ mod tests {
                 let at = index as u64;
                 memory.put(hierarchy + 0x80 + at * 4, &parent.to_le_bytes());
                 memory.pointer(hierarchy + 0x100 + at * 8, native);
+                memory.pointer(native + 0x18, 8);
                 memory.pointer(native + 0x20, native + 0x40);
                 memory.pointer(native + 0x28, hierarchy);
                 memory.put(native + 0x30, &(index as i32).to_le_bytes());
@@ -1901,6 +1972,33 @@ mod tests {
     }
 
     const RIG: &[(&str, i32)] = &[("root", -1), ("hip", 0), ("head", 1)];
+
+    #[test]
+    fn a_managed_component_reaches_the_bones_of_its_owner() {
+        let mut memory = rigs(&[RIG]);
+        let component = BASE + 0x8000;
+        memory.pointer(component + 0x10, joint(0, 1));
+        let found = map_component_bones(
+            &memory,
+            component,
+            &["hip", "tip", "head"],
+            &["tip"],
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(found.address, rig(0));
+        assert_eq!(found.bones, [1, -1, 2]);
+    }
+
+    #[test]
+    fn a_transform_without_its_managed_object_is_not_a_live_rig() {
+        let mut memory = rigs(&[RIG, RIG]);
+        memory.pointer(joint(0, 1) + 0x18, 0);
+        memory.pointer(joint(0, 2) + 0x18, 0);
+        let found = find_rigs(&memory);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].address, rig(1));
+    }
 
     #[test]
     fn every_matching_hierarchy_is_found_in_list_order() {

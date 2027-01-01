@@ -58,6 +58,9 @@ pub enum GoalCmd {
     /// Read the camera and entities of the session's process with the READY visual data, and
     /// project their positions to a screen of this size.
     VisualCheck(visual::VisualCheckArgs),
+    /// Read the joints below one native Transform of the session's process, and project them to a
+    /// screen of this size with the camera of the READY visual data.
+    VisualCandidates(visual::VisualCandidatesArgs),
 }
 
 pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
@@ -166,5 +169,6 @@ pub fn run(args: GoalArgs) -> Result<ExitCode, TypedFailure> {
             visual::status(binary.as_deref(), feature, session.as_ref())
         }
         GoalCmd::VisualCheck(args) => visual::check_scene(args, session.as_ref()),
+        GoalCmd::VisualCandidates(args) => visual::candidates(args, session.as_ref()),
     }
 }

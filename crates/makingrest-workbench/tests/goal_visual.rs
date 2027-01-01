@@ -175,6 +175,40 @@ fn a_check_needs_a_ready_recipe_before_a_target() {
 }
 
 #[test]
+fn candidates_check_their_arguments_and_the_recipe_before_a_target() {
+    let env = Env::new();
+    let fails = |more: &[&str], code: &str, part: &str| {
+        let mut args = vec!["goal", "visual-candidates", "--width", "800"];
+        args.extend(["--height", "400"]);
+        args.extend(more);
+        let (exit, text) = env.run(&args);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_error(&value);
+        assert_eq!((exit, &value["code"]), (1, &json!(code)), "{value}");
+        assert!(value["message"].as_str().unwrap().contains(part), "{value}");
+    };
+    let bad = "InvalidArgument";
+    let addr = ["--addr", "0x20000"];
+    let with = |more: &[&'static str]| [&addr[..], more].concat();
+    fails(&["--addr", "game.exe+0x10"], bad, "addr: ");
+    fails(&["--addr", "0x10"], bad, "addr 0x10 cannot be");
+    fails(&with(&["--entity", "x"]), bad, "entity: ");
+    fails(&with(&["--links", "[[1]]"]), bad, "links: ");
+    fails(&with(&["--links", "[[1, 2, 3]]"]), bad, "links: ");
+    fails(
+        &with(&["--links", "[[5, 5]]"]),
+        bad,
+        "5 is joined to itself",
+    );
+    fails(&with(&["--frames", "0"]), bad, "frames is 0");
+    fails(&with(&["--frames", "121"]), bad, "frames is 121");
+    fails(&with(&["--interval-ms", "1001"]), bad, "interval-ms is");
+    fails(&addr, bad, "INCOMPLETE for overlay");
+    env.ok(&["goal", "visual-bind", "--batch", &recipe().to_string()]);
+    fails(&addr, "SessionMissing", "no session");
+}
+
+#[test]
 fn a_refused_or_failed_batch_changes_nothing() {
     let env = Env::new();
     let change = |at: usize, name: &str, value: Value| {

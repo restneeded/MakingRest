@@ -251,6 +251,7 @@ fn projected(artifact: &ArtifactEnvelope, artifact_key: &str) -> Option<Parts> {
             let links = recipe.links.iter().map(|&[a, b]| (a as u32, b as u32));
             let binding = RoleBinding {
                 links: Some(links.collect()),
+                joint_names: recipe.joint_names.clone(),
                 ..Default::default()
             };
             bind(&mut parts, name, binding)?;

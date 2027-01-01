@@ -292,6 +292,9 @@ pub struct SkeletonRecipeValue {
     /// 1 to [`MAX_LINKS`] different pairs of two different `joints`.
     #[serde(serialize_with = "write_links", deserialize_with = "read_links")]
     pub links: Vec<[SemanticJoint; 2]>,
+    /// Unity names chosen for joints, in [`SemanticJoint`] order. Empty uses the standard names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_names: Vec<Option<String>>,
 }
 
 impl SkeletonRecipeValue {
@@ -305,7 +308,13 @@ impl SkeletonRecipeValue {
             return Err(RestMemoryError::InvalidValue("root"));
         }
         let links = sorted_links(&self.links);
-        let valid = (1..=MAX_LINKS).contains(&links.len())
+        let valid_names = self.joint_names.is_empty()
+            || (self.joint_names.len() == SemanticJoint::ALL.len()
+                && self.joint_names.iter().flatten().all(|name| {
+                    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+                }));
+        let valid = valid_names
+            && (1..=MAX_LINKS).contains(&links.len())
             && links.windows(2).all(|w| w[0] != w[1])
             && links.iter().all(|link| distinct(link))
             && links.iter().flatten().all(|joint| joints.contains(joint));
@@ -864,12 +873,13 @@ pub fn visual_artifact(
             return unsupported("a layout cannot say that the flag is over one byte");
         }
         ArtifactRole::BoneLink => {
-            let Location::Links { links } = &main.location else {
+            let Location::Links { links, joint_names } = &main.location else {
                 return Err(ConversionError::InvalidFact(name));
             };
             match ready("skeleton_root")?.ty.as_deref() {
                 Some(visual::ROBRUN_RIG) => ArtifactValue::SkeletonRecipe(
-                    skeleton_recipe(links).ok_or(ConversionError::InvalidFact(name))?,
+                    skeleton_recipe(links, joint_names)
+                        .ok_or(ConversionError::InvalidFact(name))?,
                 ),
                 _ => ArtifactValue::BoneLinks(BoneLinksValue {
                     links: links.iter().map(|&(a, b)| [a, b]).collect(),
@@ -883,13 +893,17 @@ pub fn visual_artifact(
 
 /// The recipe of a [`visual::ROBRUN_RIG`], whose bone indexes are the places of the joints in
 /// [`SemanticJoint::ALL`]. `None` when a link has an index that is no joint.
-fn skeleton_recipe(links: &[(u32, u32)]) -> Option<SkeletonRecipeValue> {
+fn skeleton_recipe(
+    links: &[(u32, u32)],
+    joint_names: &[Option<String>],
+) -> Option<SkeletonRecipeValue> {
     let joint = |index: u32| SemanticJoint::ALL.get(index as usize).copied();
     let links = links.iter().map(|&(a, b)| Some([joint(a)?, joint(b)?]));
     Some(SkeletonRecipeValue {
         root: SemanticJoint::Spine1,
         joints: SemanticJoint::ALL.to_vec(),
         links: sorted_links(&links.collect::<Option<Vec<_>>>()?),
+        joint_names: joint_names.to_vec(),
     })
 }
 
@@ -1808,6 +1822,7 @@ mod tests {
                 [J::Neck, J::Head1],
                 [J::Neck, J::Spine1],
             ],
+            joint_names: Vec::new(),
         });
         assert_eq!(built.validate(ArtifactRole::BoneLink), Ok(()));
         assert_eq!(serde_json::to_string(&built).unwrap(), TEXT);

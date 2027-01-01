@@ -1802,6 +1802,146 @@ fn a_scene_is_not_read_through_dma_when_the_known_bytes_differ() {
     env.dma_scene_fails(Some(&mount), "KnownBytesMismatch");
 }
 
+/// The first joint of [`Env::candidate_mount`], and the one below it.
+const JOINT: u64 = 0x2_0000;
+const CHILD: u64 = JOINT + 0x80;
+
+impl Env {
+    /// The memory of [`Self::dma_mount`] with a native hierarchy of two joints.
+    fn candidate_mount(&self) -> PathBuf {
+        let mount = self.dma_mount(&pid(), 7);
+        let process = mount.join("pid").join(pid());
+        let file = process.join("memory.pmem");
+        let mut memory = std::fs::read(&file).unwrap();
+        memory.resize(JOINT as usize + 0x1000, 0);
+        let mut put = |at: u64, bytes: &[u8]| {
+            memory[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+        };
+        let [hierarchy, transforms, parents, pointers] =
+            [0x200, 0x300, 0x400, 0x500].map(|at| JOINT + at);
+        put(hierarchy + 0x10, &2i32.to_le_bytes());
+        put(hierarchy + 0x18, &transforms.to_le_bytes());
+        put(hierarchy + 0x20, &parents.to_le_bytes());
+        put(hierarchy + 0x30, &pointers.to_le_bytes());
+        for (index, joint) in [(0u32, JOINT), (1, CHILD)] {
+            let at = u64::from(index);
+            put(joint + 0x28, &hierarchy.to_le_bytes());
+            put(joint + 0x30, &index.to_le_bytes());
+            put(pointers + at * 8, &joint.to_le_bytes());
+            put(parents + at * 4, &(index as i32 - 1).to_le_bytes());
+            // A position, then a rotation and a scale of nothing.
+            for (offset, value) in [(0, 1f32), (8, 2.0), (28, 1.0), (32, 1.0), (36, 1.0)] {
+                put(transforms + at * 48 + offset, &value.to_le_bytes());
+            }
+            put(transforms + at * 48 + 24, &1f32.to_le_bytes());
+        }
+        // The first joint is at (1, 1, 2), as the entity of the scene.
+        put(transforms + 4, &1f32.to_le_bytes());
+        std::fs::write(file, memory).unwrap();
+        std::fs::write(
+            process.join("maps.txt"),
+            "0x1000 0x200 rw image\n0x20000 0x1000 rw private\n",
+        )
+        .unwrap();
+        mount
+    }
+
+    /// The exit code, stdout and stderr of `goal visual-candidates` for `JOINT`.
+    fn candidates(&self, mount: &Path, more: &[&str]) -> (i32, String, String) {
+        let mut args = vec!["goal", "visual-candidates", "--addr", "0x20000"];
+        args.extend(["--width", "800", "--height", "400"]);
+        args.extend(more);
+        let out = self
+            .command(&args)
+            .env("MAKINGREST_DMA_ROOT", mount)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+}
+
+#[test]
+fn candidates_are_projected_with_the_camera_of_the_recipe() {
+    let env = Env::with_dma_scene();
+    let mount = env.candidate_mount();
+    let links = json!([[JOINT, CHILD]]);
+    let text = links.to_string();
+    let more = ["--entity", "0x30000", "--links", &text];
+    let (exit, out, errors) = env.candidates(&mount, &more);
+    assert_eq!((exit, errors.as_str()), (0, ""), "{out}");
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["sequence"], 0, "{value}");
+    assert_eq!(value["entity"], 0x30000, "{value}");
+    assert_eq!(value["hierarchy"], JOINT + 0x200, "{value}");
+    assert_eq!(value["camera"]["address"], 0x1140, "{value}");
+    assert_eq!(value["links"], links, "{value}");
+    let joints = value["joints"].as_array().unwrap();
+    assert_eq!(joints.len(), 2, "{value}");
+    assert_eq!(
+        (&joints[0]["id"], &joints[0]["parent"]),
+        (&json!(JOINT), &Value::Null)
+    );
+    assert_eq!(
+        (&joints[1]["id"], &joints[1]["parent"]),
+        (&json!(CHILD), &json!(JOINT))
+    );
+    assert_eq!(joints[0]["world"], json!([1.0, 1.0, 2.0]), "{value}");
+    assert_eq!(
+        joints[0]["screen"],
+        json!({"x": 600.0, "y": 100.0}),
+        "{value}"
+    );
+    assert_eq!(joints[0]["status"], "on_screen", "{value}");
+
+    let (exit, out, _) = env.candidates(&mount, &["--frames", "2", "--interval-ms", "1"]);
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (exit, &value["ok"], &value["frame_count"]),
+        (0, &json!(true), &json!(2))
+    );
+    assert_stamps(value["frames"].as_array().unwrap());
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_stream_of_candidates_has_one_frame_on_each_line() {
+    let env = Env::with_dma_scene();
+    let mount = env.candidate_mount();
+    let stream = ["--stream", "--frames", "3", "--interval-ms", "1"];
+    let (exit, out, errors) = env.candidates(&mount, &stream);
+    assert_eq!((exit, errors.as_str()), (0, ""), "{out}");
+    let frames: Vec<Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert_stamps(&frames);
+    for frame in &frames {
+        assert_eq!(frame["joints"].as_array().unwrap().len(), 2, "{frame}");
+        assert!(frame.get("entities").is_none(), "{frame}");
+    }
+
+    // An unknown joint, a joint joined to itself, and a stream of one frame.
+    let unknown = format!("[[{JOINT}, 1]]");
+    let itself = format!("[[{JOINT}, {JOINT}]]");
+    for more in [
+        ["--stream", "--frames", "3", "--links", &unknown],
+        ["--stream", "--frames", "3", "--links", &itself],
+        ["--stream", "--frames", "1", "--links", "[]"],
+    ] {
+        let (exit, out, errors) = env.candidates(&mount, &more);
+        assert_eq!((exit, out.as_str()), (1, ""), "{errors}");
+        let value: Value = serde_json::from_str(&errors).unwrap();
+        assert_error(&value);
+        assert_eq!(value["code"], "InvalidArgument", "{value}");
+    }
+    env.no_local_provider_was_used();
+}
+
 /// A pid of the DMA target that no local process has.
 const REMOTE_PID: u32 = 0xdead_beef;
 

@@ -4,15 +4,18 @@ use super::bind::{batch_entries, batch_text, evidence_items, target_binary};
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Args;
+use makingrest_access::evaluate::{CandidateRequest, evaluate_candidates_at_cached};
 use makingrest_access::{
-    FrameStamp, SceneEvaluationCache, SceneFailure, SceneFrame, classify_scene,
+    FrameStamp, MemoryAccess, SceneEvaluationCache, SceneFailure, classify_scene,
     evaluate_scene_at_cached,
 };
+use makingrest_bindb::visual::VisualStatus;
 use makingrest_bindb::{FactKey, Feature, RoleBinding};
+use makingrest_wbcore::address::parse_hex;
 use makingrest_wbcore::session::WorkbenchSession;
 use makingrest_wbcore::source::Provenance;
 use makingrest_wbcore::{Source, TypedFailure, WbResult, now_ms};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
@@ -79,6 +82,8 @@ struct Request {
     max: Option<f64>,
     stride: Option<u64>,
     links: Option<Vec<(u32, u32)>>,
+    #[serde(default)]
+    joint_names: Vec<Option<String>>,
     bone: Option<u32>,
     max_age_ms: Option<u64>,
     #[serde(default)]
@@ -157,6 +162,7 @@ fn check(request: Request) -> WbResult<(RoleBinding, bool)> {
         max: request.max,
         stride: request.stride,
         links: request.links,
+        joint_names: request.joint_names,
         bone: request.bone,
         max_age_ms: request.max_age_ms,
         sparse: request.sparse,
@@ -219,7 +225,11 @@ pub fn check_scene(
     session: Option<&WorkbenchSession>,
 ) -> WbResult<ExitCode> {
     let stream = args.stream;
-    match read_scene(args, session) {
+    report(stream, read_scene(args, session))
+}
+
+fn report(stream: bool, result: WbResult<ExitCode>) -> WbResult<ExitCode> {
+    match result {
         // Only frames go to the stdout of a stream.
         Err(e) if stream => {
             eprintln!("{}", json!(ErrorEnvelope::from(e)));
@@ -239,25 +249,112 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
         interval_ms,
         stream,
     } = args;
-    if frames == 0 || (!stream && frames > 120) {
-        return Err(TypedFailure::invalid_argument(
-            format!("frames is {frames}"),
-            "pass --frames from 1 to 120, or more with --stream",
-        ));
+    let timing = Timing {
+        frames,
+        interval_ms,
+        stream,
+    };
+    timing.check()?;
+    let (visual, root) = open_ready(binary.as_deref(), session)?;
+    let captured = read_frames(timing, |stamp, cache| {
+        evaluate_scene_at_cached(root.as_ref(), &visual, width, height, maximum, stamp, cache)
+    })?;
+    // A scene that is paused or does not move is still a valid stream.
+    if stream {
+        return Ok(ExitCode::SUCCESS);
     }
-    if interval_ms > 1000 {
-        return Err(TypedFailure::invalid_argument(
-            format!("interval-ms is {interval_ms}"),
-            "pass --interval-ms from 0 to 1000",
-        ));
+    if frames == 1 {
+        common::print_json(&captured[0])?;
+        return Ok(ExitCode::SUCCESS);
     }
-    if stream && frames == 1 {
-        return Err(TypedFailure::invalid_argument(
-            "a stream needs more than 1 frame",
-            "pass --frames of at least 2 with --stream, or leave --stream out",
-        ));
+    let failure = classify_scene(&captured);
+    let result = json!({
+        "classification": failure.code(),
+        "frame_count": captured.len(),
+        "frames": captured,
+    });
+    let still = captured.iter().all(|frame| frame.same_scene(&captured[0]));
+    let error = if failure == SceneFailure::StaleVisibility {
+        // Also when nothing else changes, because the visibility is what cannot be trusted.
+        Some(TypedFailure::new(
+            "SceneValidationFailed",
+            format!("the {frames} frames of the scene show {}", failure.code()),
+            validation_fix(failure),
+        ))
+    } else if still {
+        Some(TypedFailure::new(
+            "FrameNotAdvancing",
+            format!("all {frames} frames of the scene are the same"),
+            not_advancing_fix(failure),
+        ))
+    } else if failure != SceneFailure::NoFailure {
+        Some(TypedFailure::new(
+            "SceneValidationFailed",
+            format!(
+                "the {frames} frames of the scene change, but show {}",
+                failure.code()
+            ),
+            validation_fix(failure),
+        ))
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        common::print_json(&ErrorEnvelope::from(error).with_result(result))?;
+        return Ok(ExitCode::from(1));
     }
-    let mut binary_id = target_binary(binary.as_deref(), session)?;
+    let mut out = json!({"ok": true});
+    if let (Value::Object(out), Value::Object(result)) = (&mut out, result) {
+        out.extend(result);
+    }
+    common::print_json(&out)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How many frames to read, and whether each is printed as soon as it is read.
+#[derive(Clone, Copy)]
+struct Timing {
+    frames: u32,
+    interval_ms: u64,
+    stream: bool,
+}
+
+impl Timing {
+    fn check(self) -> WbResult<()> {
+        let Self {
+            frames,
+            interval_ms,
+            stream,
+        } = self;
+        if frames == 0 || (!stream && frames > 120) {
+            return Err(TypedFailure::invalid_argument(
+                format!("frames is {frames}"),
+                "pass --frames from 1 to 120, or more with --stream",
+            ));
+        }
+        if interval_ms > 1000 {
+            return Err(TypedFailure::invalid_argument(
+                format!("interval-ms is {interval_ms}"),
+                "pass --interval-ms from 0 to 1000",
+            ));
+        }
+        if stream && frames == 1 {
+            return Err(TypedFailure::invalid_argument(
+                "a stream needs more than 1 frame",
+                "pass --frames of at least 2 with --stream, or leave --stream out",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The ready recipe of the session's binary, or of `binary`, and the session's process. The
+/// process is opened only for a recipe that is ready.
+fn open_ready(
+    binary: Option<&str>,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<(VisualStatus, Box<dyn MemoryAccess>)> {
+    let mut binary_id = target_binary(binary, session)?;
     let mut db = common::open_db()?;
     makingrest_bindb::prebuilt::apply_prebuilt_visual(&mut db, &binary_id)?;
     let mut visual = db.visual_status(&binary_id, Feature::Overlay)?;
@@ -325,103 +422,156 @@ fn read_scene(args: VisualCheckArgs, session: Option<&WorkbenchSession>) -> WbRe
     }
     crate::cmd::backend::require_ready()?;
     let (_, root) = common::open_target(None, true, "auto", None)?;
+    Ok((visual, root))
+}
+
+/// Reads the frames, and returns those that were not streamed.
+fn read_frames<F: Serialize>(
+    timing: Timing,
+    mut evaluate: impl FnMut(FrameStamp, &mut SceneEvaluationCache) -> WbResult<F>,
+) -> WbResult<Vec<F>> {
     // The system clock can be set back during the check, so it is read only once.
     let (started_ms, started) = (now_ms(), Instant::now());
     let mut cache = SceneEvaluationCache::default();
-    let mut evaluate = |sequence: u32| {
+    let mut captured = Vec::new();
+    for at in 0..timing.frames {
+        if at > 0 {
+            std::thread::sleep(Duration::from_millis(timing.interval_ms));
+        }
         let stamp = FrameStamp {
-            sequence: sequence.into(),
+            sequence: at.into(),
             timestamp_ms: started_ms + started.elapsed().as_millis() as u64,
         };
-        let frame = evaluate_scene_at_cached(
-            root.as_ref(),
-            &visual,
-            width,
-            height,
-            maximum,
-            stamp,
-            &mut cache,
-        );
-        if stream && frame.is_err() {
+        let mut frame = evaluate(stamp, &mut cache);
+        if timing.stream && frame.is_err() {
             // Live games can replace an object whose pointer was stable for earlier frames.
             // Retry one frame with every cached address refreshed instead of ending the overlay's
             // stream. A real provider or recipe failure is still returned after this retry.
             cache = SceneEvaluationCache::default();
-            evaluate_scene_at_cached(
-                root.as_ref(),
-                &visual,
-                width,
-                height,
-                maximum,
-                stamp,
-                &mut cache,
-            )
-        } else {
-            frame
+            frame = evaluate(stamp, &mut cache);
         }
-    };
-    if frames == 1 {
-        common::print_json(&evaluate(0)?)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    let mut captured: Vec<SceneFrame> = Vec::new();
-    for at in 0..frames {
-        if at > 0 {
-            std::thread::sleep(Duration::from_millis(interval_ms));
-        }
-        let frame = evaluate(at)?;
-        if stream {
+        let frame = frame?;
+        if timing.stream {
             print_line(&json!(frame))?;
         } else {
             captured.push(frame);
         }
     }
-    // A scene that is paused or does not move is still a valid stream.
-    if stream {
+    Ok(captured)
+}
+
+#[derive(Args)]
+pub struct VisualCandidatesArgs {
+    #[arg(long)]
+    binary: Option<String>,
+    /// The native Transform at the root of the candidates, such as 0x1f2a3b40.
+    #[arg(long)]
+    addr: String,
+    /// The entity the candidates belong to. It is only repeated in each frame.
+    #[arg(long)]
+    entity: Option<String>,
+    #[arg(long)]
+    width: u32,
+    #[arg(long)]
+    height: u32,
+    /// A JSON array with the pairs of joint `id`s to join, such as `[[522884928, 522885056]]`.
+    /// Both must be different joints below --addr.
+    #[arg(long, value_name = "JSON")]
+    links: Option<String>,
+    /// How many times to read them, up to 120 without --stream. More than 1 are printed together
+    /// in `frames`, except with --stream.
+    #[arg(long, default_value_t = 1)]
+    frames: u32,
+    /// The milliseconds to wait between frames, up to 1000.
+    #[arg(long, default_value_t = 16)]
+    interval_ms: u64,
+    /// Print each frame as one line of JSON as soon as it is read, and nothing else. Needs more
+    /// than 1 frame. An error is one line of JSON on stderr, after the frames already printed.
+    #[arg(long)]
+    stream: bool,
+}
+
+/// Reads the joints below one native Transform and projects them with the camera of the ready
+/// recipe. The target is opened as for [`check_scene`], but the frames are not judged.
+pub fn candidates(
+    args: VisualCandidatesArgs,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<ExitCode> {
+    let stream = args.stream;
+    report(stream, read_candidates(args, session))
+}
+
+fn read_candidates(
+    args: VisualCandidatesArgs,
+    session: Option<&WorkbenchSession>,
+) -> WbResult<ExitCode> {
+    let timing = Timing {
+        frames: args.frames,
+        interval_ms: args.interval_ms,
+        stream: args.stream,
+    };
+    timing.check()?;
+    let native = pointer_arg("addr", &args.addr)?;
+    let entity = args
+        .entity
+        .as_deref()
+        .map(|entity| pointer_arg("entity", entity))
+        .transpose()?;
+    let links = candidate_links(args.links.as_deref())?;
+    let request = CandidateRequest {
+        native,
+        entity,
+        links: &links,
+        width: args.width,
+        height: args.height,
+    };
+    let (visual, root) = open_ready(args.binary.as_deref(), session)?;
+    let captured = read_frames(timing, |stamp, cache| {
+        evaluate_candidates_at_cached(root.as_ref(), &visual, request, stamp, cache)
+    })?;
+    if timing.stream {
         return Ok(ExitCode::SUCCESS);
     }
-    let failure = classify_scene(&captured);
-    let result = json!({
-        "classification": failure.code(),
-        "frame_count": captured.len(),
-        "frames": captured,
-    });
-    let still = captured.iter().all(|frame| frame.same_scene(&captured[0]));
-    let error = if failure == SceneFailure::StaleVisibility {
-        // Also when nothing else changes, because the visibility is what cannot be trusted.
-        Some(TypedFailure::new(
-            "SceneValidationFailed",
-            format!("the {frames} frames of the scene show {}", failure.code()),
-            validation_fix(failure),
-        ))
-    } else if still {
-        Some(TypedFailure::new(
-            "FrameNotAdvancing",
-            format!("all {frames} frames of the scene are the same"),
-            not_advancing_fix(failure),
-        ))
-    } else if failure != SceneFailure::NoFailure {
-        Some(TypedFailure::new(
-            "SceneValidationFailed",
-            format!(
-                "the {frames} frames of the scene change, but show {}",
-                failure.code()
-            ),
-            validation_fix(failure),
-        ))
+    if timing.frames == 1 {
+        common::print_json(&captured[0])?;
     } else {
-        None
-    };
-    if let Some(error) = error {
-        common::print_json(&ErrorEnvelope::from(error).with_result(result))?;
-        return Ok(ExitCode::from(1));
+        common::print_json(&json!({
+            "ok": true,
+            "frame_count": captured.len(),
+            "frames": captured,
+        }))?;
     }
-    let mut out = json!({"ok": true});
-    if let (Value::Object(out), Value::Object(result)) = (&mut out, result) {
-        out.extend(result);
-    }
-    common::print_json(&out)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn pointer_arg(name: &str, text: &str) -> WbResult<u64> {
+    let fix = format!("pass --{name} as an absolute address such as 0x1f2a3b40");
+    let address = parse_hex(text)
+        .map_err(|e| TypedFailure::invalid_argument(format!("{name}: {e}"), fix.clone()))?;
+    if !makingrest_access::unity::plausible_pointer(address) {
+        return Err(TypedFailure::invalid_argument(
+            format!("{name} {address:#x} cannot be the address of an object"),
+            fix,
+        ));
+    }
+    Ok(address)
+}
+
+/// Whether the joints are known can only be said with the hierarchy.
+fn candidate_links(text: Option<&str>) -> WbResult<Vec<[u64; 2]>> {
+    let fix = "pass --links as pairs of different joint ids, such as [[522884928, 522885056]]";
+    let links: Vec<[u64; 2]> = match text {
+        None => Vec::new(),
+        Some(text) => serde_json::from_str(text)
+            .map_err(|e| TypedFailure::invalid_argument(format!("links: {e}"), fix))?,
+    };
+    if let Some([joint, _]) = links.iter().find(|[a, b]| a == b) {
+        return Err(TypedFailure::invalid_argument(
+            format!("links: {joint} is joined to itself"),
+            fix,
+        ));
+    }
+    Ok(links)
 }
 
 /// What to do about frames that are all the same.

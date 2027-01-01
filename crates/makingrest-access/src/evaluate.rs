@@ -322,6 +322,105 @@ pub fn evaluate_candidates_at(
     })
 }
 
+/// Which native candidate subtree to sample, and the screen to project it to.
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateRequest<'a> {
+    /// The native Transform at the root of the subtree.
+    pub native: u64,
+    /// Only repeated in the frame.
+    pub entity: Option<u64>,
+    /// Pairs of joint identifiers from the subtree.
+    pub links: &'a [[u64; 2]],
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Like [`evaluate_candidates_at`], with the camera of a ready recipe. The cache may be shared
+/// between the frames of one stream; the hierarchy and the camera are still read for every frame.
+pub fn evaluate_candidates_at_cached(
+    root: &dyn MemoryAccess,
+    visual: &VisualStatus,
+    request: CandidateRequest<'_>,
+    stamp: FrameStamp,
+    cache: &mut SceneEvaluationCache,
+) -> WbResult<CandidateFrame> {
+    let view_matrix = visual
+        .roles
+        .iter()
+        .find(|role| role.role == "view_matrix" && role.location != Location::Absent)
+        .ok_or_else(|| {
+            TypedFailure::invalid_argument(
+                "the visual data has no view_matrix",
+                "store the view_matrix role first",
+            )
+        })?;
+    // Found before the hierarchy is read, so that only the camera itself is read after it.
+    let battle = robrun_cached_battle(root, view_matrix, cache)?;
+    let CandidateRequest {
+        native,
+        entity,
+        links,
+        width,
+        height,
+    } = request;
+    evaluate_candidates_at(
+        root,
+        native,
+        entity,
+        links,
+        width,
+        height,
+        stamp,
+        || match battle {
+            Some(battle) => robrun_camera_at(root, view_matrix, width, height, battle),
+            None => matrix_camera(root, view_matrix),
+        },
+    )
+}
+
+/// The camera of any recipe but ROB RUN's, which needs its battle model.
+fn matrix_camera(root: &dyn MemoryAccess, view_matrix: &ReadyRole) -> WbResult<EvaluatedRole> {
+    match view_matrix.ty.as_deref() {
+        Some(UNITY_CAMERA) => unity_camera(root, view_matrix),
+        _ => evaluate_role(root, view_matrix),
+    }
+}
+
+/// ROB RUN's battle model, looked up again at most once a second. `None` for any other camera.
+fn robrun_cached_battle(
+    root: &dyn MemoryAccess,
+    view_matrix: &ReadyRole,
+    cache: &mut SceneEvaluationCache,
+) -> WbResult<Option<u64>> {
+    if view_matrix.ty.as_deref() != Some(ROBRUN_CAMERA) {
+        return Ok(None);
+    }
+    let battle = match cache.robrun_battle {
+        Some(battle) => battle,
+        None => {
+            let battle = robrun_battle_root(root, view_matrix, &[])?;
+            cache.robrun_battle = Some(battle);
+            battle
+        }
+    };
+    let now = now_ms();
+    if now.saturating_sub(cache.robrun_battle_refresh_at) < 1_000 {
+        return Ok(Some(battle));
+    }
+    cache.robrun_battle_refresh_at = now;
+    let current = robrun_battle_root(root, view_matrix, &[])?;
+    if battle != current {
+        cache.robrun_battle = Some(current);
+        cache.robrun_local = None;
+        cache.robrun_views = None;
+        cache.robrun_rigs.clear();
+        cache.robrun_retries.clear();
+        cache.robrun_native_rigs = None;
+        cache.world_addresses.clear();
+    }
+    Ok(Some(current))
+}
+
 /// Reads the camera, the entity list, and the positions, visibility and bones of each entity
 /// once, and projects the positions to a `width` by `height` screen. An entity that cannot be
 /// read is an entry in `errors`, and so is a visibility, a bone, or the visibility of a bone that
@@ -376,7 +475,7 @@ pub struct SceneEvaluationCache {
     robrun_rigs: HashMap<u64, RobRunRig>,
     robrun_retries: HashMap<u64, RobRunRetry>,
     robrun_native_rigs: Option<Vec<BoneHierarchy>>,
-    robrun_native_rigs_refresh_at: u64,
+    robrun_joint_names: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -457,36 +556,18 @@ pub fn evaluate_scene_at_cached(
     let bone_visibility = find("bone_visibility")
         .map(BoneVisibility::new)
         .transpose()?;
-
-    let mut robrun_battle = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
-        match cache.robrun_battle {
-            Some(battle) => Some(battle),
-            None => {
-                let battle = robrun_battle_root(root, view_matrix, &[])?;
-                cache.robrun_battle = Some(battle);
-                Some(battle)
-            }
-        }
-    } else {
-        None
-    };
-    if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
-        let now = now_ms();
-        if now.saturating_sub(cache.robrun_battle_refresh_at) >= 1_000 {
-            cache.robrun_battle_refresh_at = now;
-            let current = robrun_battle_root(root, view_matrix, &[])?;
-            if robrun_battle != Some(current) {
-                cache.robrun_battle = Some(current);
-                cache.robrun_local = None;
-                cache.robrun_views = None;
-                cache.robrun_rigs.clear();
-                cache.robrun_retries.clear();
-                cache.robrun_native_rigs = None;
-                cache.world_addresses.clear();
-                robrun_battle = Some(current);
-            }
-        }
+    let joint_names = skeleton
+        .as_ref()
+        .map(|skeleton| skeleton.joint_names.clone())
+        .unwrap_or_default();
+    if cache.robrun_joint_names != joint_names {
+        cache.robrun_rigs.clear();
+        cache.robrun_retries.clear();
+        cache.robrun_native_rigs = None;
+        cache.robrun_joint_names = joint_names;
     }
+
+    let mut robrun_battle = robrun_cached_battle(root, view_matrix, cache)?;
     let mut robrun_heap_entities = None;
     if let Some(battle) = robrun_battle
         && robrun_dictionary_entities(root, battle, maximum)
@@ -516,10 +597,7 @@ pub fn evaluate_scene_at_cached(
     let mut camera = if view_matrix.ty.as_deref() == Some(ROBRUN_CAMERA) {
         None
     } else {
-        Some(match view_matrix.ty.as_deref() {
-            Some(UNITY_CAMERA) => unity_camera(root, view_matrix)?,
-            _ => evaluate_role(root, view_matrix)?,
-        })
+        Some(matrix_camera(root, view_matrix)?)
     };
     let local_player = find("local_player")
         .map(|role| {
@@ -775,6 +853,7 @@ struct Skeleton<'a> {
     /// Bytes between the starts of two bone records.
     stride: usize,
     links: Vec<(u32, u32)>,
+    joint_names: Vec<Option<String>>,
     /// The distinct bones of the links and the hitbox, in the order they are named.
     bones: Vec<u32>,
 }
@@ -792,9 +871,9 @@ impl<'a> Skeleton<'a> {
         } else {
             BONE_SIZE
         };
-        let links = match links.map(|role| &role.location) {
-            Some(Location::Links { links }) => links.clone(),
-            _ => Vec::new(),
+        let (links, joint_names) = match links.map(|role| &role.location) {
+            Some(Location::Links { links, joint_names }) => (links.clone(), joint_names.clone()),
+            _ => (Vec::new(), Vec::new()),
         };
         let hitbox = match hitbox.map(|role| &role.location) {
             Some(Location::Bone { bone }) => Some(*bone),
@@ -820,6 +899,7 @@ impl<'a> Skeleton<'a> {
             pointed,
             stride,
             links,
+            joint_names,
             bones,
         })
     }
@@ -1428,6 +1508,19 @@ const ROBRUN_JOINT_NAMES: [&str; 22] = [
 /// The end of the head, which some characters do not have.
 const ROBRUN_OPTIONAL_JOINTS: [&str; 1] = ["M_head_2_jnt"];
 
+fn robrun_joint_names(overrides: &[Option<String>]) -> Vec<&str> {
+    ROBRUN_JOINT_NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, default)| {
+            overrides
+                .get(index)
+                .and_then(Option::as_deref)
+                .unwrap_or(default)
+        })
+        .collect()
+}
+
 /// Inspects one character view, retaining its movement, managed Transform and native Transform.
 pub fn inspect_unity_object(root: &dyn MemoryAccess, view: u64) -> WbResult<Value> {
     Ok(unity_view_report(root, view))
@@ -1721,6 +1814,7 @@ fn evaluate_robrun_rigs(
     const INITIAL_RETRY_MS: u64 = 100;
     const MAX_RETRY_MS: u64 = 2_000;
 
+    let joint_names = cache.robrun_joint_names.clone();
     fn retry(
         cache: &mut SceneEvaluationCache,
         entity: u64,
@@ -1871,7 +1965,7 @@ fn evaluate_robrun_rigs(
             continue;
         };
         mapped = true;
-        let Some(rig) = robrun_map_rig(root, id, view) else {
+        let Some(rig) = robrun_map_rig(root, id, view, &joint_names) else {
             retry(cache, entity, now, identity);
             continue;
         };
@@ -1894,7 +1988,7 @@ fn evaluate_robrun_rigs(
         }
     }
     if !mapped && let Some((_, entity, id)) = fallback {
-        let mut found = robrun_resolve_entity_rig(root, id, entity, &views)
+        let mut found = robrun_resolve_entity_rig(root, id, entity, &views, &joint_names)
             .filter(|rig| {
                 !cache.robrun_rigs.values().any(|other| {
                     other.bones.address == rig.bones.address && other.bones.bones == rig.bones.bones
@@ -1903,7 +1997,7 @@ fn evaluate_robrun_rigs(
             .and_then(|rig| robrun_sample_rig(root, &rig).map(|pose| (rig, pose)));
         if found.is_none() && allow_native_search {
             if cache.robrun_native_rigs.is_none() {
-                robrun_refresh_native_rigs(root, cache, now);
+                robrun_refresh_native_rigs(root, cache);
             }
             found = robrun_match_native_rig(
                 root,
@@ -1912,16 +2006,6 @@ fn evaluate_robrun_rigs(
                 cache.robrun_native_rigs.as_deref().unwrap_or_default(),
                 &cache.robrun_rigs,
             );
-            if found.is_none() && now.saturating_sub(cache.robrun_native_rigs_refresh_at) >= 2_000 {
-                robrun_refresh_native_rigs(root, cache, now);
-                found = robrun_match_native_rig(
-                    root,
-                    id,
-                    entity,
-                    cache.robrun_native_rigs.as_deref().unwrap_or_default(),
-                    &cache.robrun_rigs,
-                );
-            }
         }
         if let Some((rig, pose)) = found {
             poses.insert(entity, pose);
@@ -1936,20 +2020,30 @@ fn evaluate_robrun_rigs(
     poses
 }
 
-fn robrun_map_rig(root: &dyn MemoryAccess, id: i32, view: u64) -> Option<RobRunRig> {
+fn robrun_map_rig(
+    root: &dyn MemoryAccess,
+    id: i32,
+    view: u64,
+    joint_names: &[Option<String>],
+) -> Option<RobRunRig> {
     let movement = read_plausible_pointer(root, view + 0x20)?;
     let transform = read_plausible_pointer(root, movement + 0x20)?;
     let native = read_plausible_pointer(root, transform + 0x10)?;
     robrun_scene_debug(&format!(
         "view={view:x} movement={movement:x} transform={transform:x} native={native:x}"
     ));
-    let bones = unity::map_bones(
-        root,
-        native,
-        &ROBRUN_JOINT_NAMES,
-        &ROBRUN_OPTIONAL_JOINTS,
-        robrun_scene_debug,
-    )?;
+    let bones = if joint_names.iter().any(Option::is_some) {
+        let names = robrun_joint_names(joint_names);
+        unity::map_candidate_bones(root, native, &names)?
+    } else {
+        unity::map_bones(
+            root,
+            native,
+            &ROBRUN_JOINT_NAMES,
+            &ROBRUN_OPTIONAL_JOINTS,
+            robrun_scene_debug,
+        )?
+    };
     Some(RobRunRig { id, view, bones })
 }
 
@@ -1962,19 +2056,34 @@ fn robrun_resolve_entity_rig(
     id: i32,
     entity: u64,
     views: &HashMap<i32, u64>,
+    joint_names: &[Option<String>],
 ) -> Option<RobRunRig> {
     unity::find_reference(root, entity, views.values().copied(), |object, offsets| {
         // A character view declares its movement at 0x20.
         offsets
             .contains(&0x20)
-            .then(|| robrun_map_rig(root, id, object))
+            .then(|| robrun_map_rig(root, id, object, joint_names))
             .flatten()
+            .or_else(|| {
+                if joint_names.iter().any(Option::is_some) {
+                    let names = robrun_joint_names(joint_names);
+                    unity::map_component_candidate_bones(root, object, &names)
+                } else {
+                    unity::map_component_bones(
+                        root,
+                        object,
+                        &ROBRUN_JOINT_NAMES,
+                        &ROBRUN_OPTIONAL_JOINTS,
+                        robrun_scene_debug,
+                    )
+                }
+                .map(|bones| RobRunRig { id, view: 0, bones })
+            })
     })
 }
 
 /// Refreshes the scene's character hierarchies once; individual entities are matched by position.
-fn robrun_refresh_native_rigs(root: &dyn MemoryAccess, cache: &mut SceneEvaluationCache, now: u64) {
-    cache.robrun_native_rigs_refresh_at = now;
+fn robrun_refresh_native_rigs(root: &dyn MemoryAccess, cache: &mut SceneEvaluationCache) {
     let hierarchies = crate::roots::module_rva(
         &root.modules().unwrap_or_default(),
         "UnityPlayer.dll",
@@ -2852,6 +2961,107 @@ mod robrun_rig_tests {
     }
 
     #[test]
+    fn candidate_cameras_follow_the_type_of_the_recipe() {
+        use makingrest_wbcore::address::AddressRef;
+        const CAMERA: u64 = BASE + 0xa000;
+        let mut memory = RigMemory::new();
+        memory.add_view(1);
+        let floats = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        #[rustfmt::skip]
+        let by_rows = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        memory.put(CAMERA, &floats(&by_rows));
+        // A managed Unity camera, whose native one has its matrices by columns.
+        let (managed, native) = (CAMERA + 0x100, CAMERA + 0x200);
+        memory.pointer(managed + UNITY_NATIVE, native);
+        let mut identity = [0.0; 16];
+        let mut by_columns = [0.0; 16];
+        for at in 0..4 {
+            identity[at * 5] = 1.0;
+            for column in 0..4 {
+                by_columns[column * 4 + at] = by_rows[at * 4 + column];
+            }
+        }
+        memory.put(native + UNITY_VIEW, &floats(&identity));
+        memory.put(native + UNITY_PROJECTION, &floats(&by_columns));
+        // ROB RUN's battle and its camera model, which looks along z from behind the joints.
+        let (battle, model) = (CAMERA + 0x400, CAMERA + 0x800);
+        memory.pointer(battle + 0x360, model);
+        memory.put(model + ROBRUN_UP, &floats(&[0.0, 1.0, 0.0]));
+        memory.put(model + ROBRUN_FORWARD, &floats(&[0.0, 0.0, 1.0]));
+        memory.put(model + ROBRUN_RIGHT, &floats(&[1.0, 0.0, 0.0]));
+        memory.put(model + ROBRUN_POSITION, &floats(&[0.0, 0.0, -20.0]));
+
+        let first = RigMemory::rig(1) + 0x800;
+        let links = [[first, first + 0x80]];
+        let sample = |ty: &str, address: u64, links: &[[u64; 2]]| {
+            let visual = VisualStatus {
+                status: "READY",
+                feature: Feature::Overlay,
+                visibility: "READY",
+                features: vec![],
+                missing: vec![],
+                invalid: vec![],
+                roles: vec![ready(
+                    "view_matrix",
+                    Location::Address {
+                        address: AddressRef::absolute(address),
+                    },
+                    Some(ty),
+                )],
+            };
+            let mut cache = SceneEvaluationCache {
+                robrun_battle: Some(battle),
+                robrun_battle_refresh_at: now_ms() + 60_000,
+                ..Default::default()
+            };
+            evaluate_candidates_at_cached(
+                &memory,
+                &visual,
+                CandidateRequest {
+                    native: first,
+                    entity: None,
+                    links,
+                    width: 800,
+                    height: 600,
+                },
+                FrameStamp {
+                    sequence: 3,
+                    timestamp_ms: 4,
+                },
+                &mut cache,
+            )
+        };
+        for (ty, address, camera) in [
+            ("f32[16]", CAMERA, CAMERA),
+            (UNITY_CAMERA, managed, native),
+            (ROBRUN_CAMERA, CAMERA, model),
+        ] {
+            let frame = sample(ty, address, &links).unwrap();
+            assert_eq!((frame.sequence, frame.timestamp_ms), (3, 4), "{ty}");
+            assert_eq!(frame.camera.address, camera, "{ty}");
+            assert_eq!(frame.joints.len(), 22, "{ty}");
+            assert_eq!(frame.joints[0].status, ProjectionStatus::OnScreen, "{ty}");
+            assert_eq!(frame.links, links, "{ty}");
+        }
+        let screen = |ty, address| sample(ty, address, &[]).unwrap().joints[0].screen;
+        assert_eq!(screen("f32[16]", CAMERA), screen(UNITY_CAMERA, managed));
+        for links in [[first, first], [first, 1]] {
+            let error = sample("f32[16]", CAMERA, &[links]).unwrap_err();
+            assert_eq!(error.code, "InvalidArgument");
+        }
+    }
+
+    #[test]
     fn native_rigs_are_matched_by_position_and_never_shared() {
         let mut memory = RigMemory::new();
         memory.add_view(1);
@@ -2859,7 +3069,7 @@ mod robrun_rig_tests {
         let candidates: Vec<BoneHierarchy> = [1, 2]
             .into_iter()
             .map(|id| {
-                robrun_map_rig(&memory, id, RigMemory::view(id))
+                robrun_map_rig(&memory, id, RigMemory::view(id), &[])
                     .unwrap()
                     .bones
             })
@@ -3015,7 +3225,7 @@ mod robrun_rig_tests {
         }
 
         fn resolve(memory: &RigMemory) -> Option<RobRunRig> {
-            robrun_resolve_entity_rig(memory, 1, entity(1), &HashMap::new())
+            robrun_resolve_entity_rig(memory, 1, entity(1), &HashMap::new(), &[])
         }
 
         fn cache() -> SceneEvaluationCache {
@@ -3029,6 +3239,24 @@ mod robrun_rig_tests {
         fn declared_fields_lead_to_a_nested_view() {
             let rig = resolve(&nested()).unwrap();
             assert_eq!((rig.id, rig.view), (1, RigMemory::view(1)));
+        }
+
+        #[test]
+        fn a_referenced_component_reaches_the_rig_of_its_owner() {
+            let mut memory = nested();
+            // The view-specific chain is absent, but the intermediate object is a Unity Component.
+            memory.pointer(RigMemory::view(1) + 0x20, 0);
+            let native = RigMemory::rig(1) + 0x800;
+            let object = RigMemory::rig(1) + 0x1800;
+            let components = RigMemory::rig(1) + 0x2800;
+            memory.pointer(OBJECTS + 0x10, native);
+            memory.pointer(object + 0x20, components);
+            memory.put(object + 0x30, &1i32.to_le_bytes());
+            memory.pointer(components + 8, native);
+
+            let rig = resolve(&memory).unwrap();
+            assert_eq!((rig.id, rig.view), (1, 0));
+            assert_eq!(rig.bones.address, RigMemory::rig(1));
         }
 
         #[test]
@@ -3074,7 +3302,9 @@ mod robrun_rig_tests {
             memory.pointer(entity(2), CLASSES);
             memory.pointer(entity(2) + 0x58, entity(1));
             memory.pointer(entity(1) + 0x58, OBJECTS);
-            assert!(robrun_resolve_entity_rig(&memory, 2, entity(2), &HashMap::new()).is_none());
+            assert!(
+                robrun_resolve_entity_rig(&memory, 2, entity(2), &HashMap::new(), &[]).is_none()
+            );
         }
 
         #[test]
@@ -3227,7 +3457,7 @@ mod robrun_rig_tests {
             declare(&mut memory, 3, RigMemory::view(2), "view", &[0x20]);
             let views = HashMap::from([(2, RigMemory::view(2))]);
             assert!(resolve(&memory).is_some());
-            assert!(robrun_resolve_entity_rig(&memory, 1, entity(1), &views).is_none());
+            assert!(robrun_resolve_entity_rig(&memory, 1, entity(1), &views, &[]).is_none());
         }
 
         const BATTLE: u64 = BASE + 0x3000;
@@ -3329,6 +3559,7 @@ mod robrun_rig_tests {
         fn replayed() -> Option<Location> {
             Some(Location::Links {
                 links: LINKS.into(),
+                joint_names: Vec::new(),
             })
         }
 
@@ -3370,9 +3601,27 @@ mod robrun_rig_tests {
         }
 
         #[test]
+        fn replayed_joint_names_replace_the_default_unity_names() {
+            let mut memory = battle();
+            memory.put(RigMemory::rig(1) + 0x2000 + 4 * 0x40, b"corrected_head\0");
+            let mut joint_names = vec![None; 22];
+            joint_names[4] = Some("corrected_head".into());
+            let names = robrun_joint_names(&joint_names);
+            assert!(
+                unity::map_candidate_bones(&memory, RigMemory::rig(1) + 0x800, &names).is_some()
+            );
+            let links = Some(Location::Links {
+                links: LINKS.into(),
+                joint_names,
+            });
+            let mut cache = battle_cache();
+            assert_rig(&scene(&memory, links, &mut cache));
+        }
+
+        #[test]
         fn only_a_recipe_without_links_falls_back_to_native_rigs() {
             let mut memory = battle();
-            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1))
+            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1), &[])
                 .unwrap()
                 .bones;
             only_position(&mut memory);
@@ -3380,7 +3629,13 @@ mod robrun_rig_tests {
                 (replayed(), false),
                 (None, true),
                 (Some(Location::Absent), true),
-                (Some(Location::Links { links: vec![] }), true),
+                (
+                    Some(Location::Links {
+                        links: vec![],
+                        joint_names: Vec::new(),
+                    }),
+                    true,
+                ),
             ] {
                 // The search leaves its result in the cache, here an empty one without a module.
                 let mut cache = battle_cache();
@@ -3406,7 +3661,7 @@ mod robrun_rig_tests {
         #[test]
         fn the_direct_helper_still_falls_back_to_native_rigs() {
             let mut memory = battle();
-            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1))
+            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1), &[])
                 .unwrap()
                 .bones;
             only_position(&mut memory);

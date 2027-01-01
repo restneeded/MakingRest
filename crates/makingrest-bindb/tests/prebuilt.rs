@@ -38,7 +38,7 @@ fn the_robrun_adapter_is_exact_ready_and_idempotent() {
 fn links(db: &BinaryDb) -> BTreeSet<(u32, u32)> {
     let visual = db.visual_status(ROBRUN, Feature::Overlay).unwrap();
     let role = visual.roles.iter().find(|r| r.role == "bone_links");
-    let Location::Links { links } = &role.unwrap().location else {
+    let Location::Links { links, .. } = &role.unwrap().location else {
         panic!("bone_links has no links");
     };
     links.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect()

@@ -231,6 +231,7 @@ fn a_location_that_is_not_one_address_is_refused_before_a_read() {
         Location::Stride { stride: 8 },
         Location::Links {
             links: vec![(0, 1)],
+            joint_names: Vec::new(),
         },
         Location::Bone { bone: 8 },
         Location::Absent,
@@ -340,6 +341,7 @@ fn an_entity_role_that_cannot_be_read_is_refused_before_a_read() {
         Location::Stride { stride: 8 },
         Location::Links {
             links: vec![(0, 1)],
+            joint_names: Vec::new(),
         },
         Location::Bone { bone: 8 },
         Location::Absent,
@@ -2062,7 +2064,13 @@ fn visual_bones(root: ReadyRole, links: &[(u32, u32)], hitbox: Option<u32>) -> V
     let mut visual = visual();
     visual.roles.push(named("skeleton_root", root));
     let links = links.to_vec();
-    let links = ready(Location::Links { links }, None);
+    let links = ready(
+        Location::Links {
+            links,
+            joint_names: Vec::new(),
+        },
+        None,
+    );
     visual.roles.push(named("bone_links", links));
     if let Some(bone) = hitbox {
         let hitbox = ready(Location::Bone { bone }, None);

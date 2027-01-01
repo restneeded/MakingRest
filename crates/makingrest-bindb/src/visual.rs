@@ -212,6 +212,9 @@ pub struct RoleBinding {
     pub stride: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<(u32, u32)>>,
+    /// Unity names chosen for the semantic joints, in `SemanticJoint` order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_names: Vec<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bone: Option<u32>,
     /// How long the visibility of an entity can be used after its generation last changed.
@@ -261,6 +264,8 @@ pub enum Location {
     },
     Links {
         links: Vec<(u32, u32)>,
+        /// Unity names chosen for the semantic joints, in `SemanticJoint` order.
+        joint_names: Vec<Option<String>>,
     },
     Bone {
         bone: u32,
@@ -286,7 +291,7 @@ impl fmt::Display for Location {
             Location::AddressOperand { operand, next } => write!(f, "{next} + i32[{operand}]"),
             Location::OffsetOperand { operand, size } => write!(f, "+i{}[{operand}]", size * 8),
             Location::Stride { stride } => write!(f, "0x{stride:x}"),
-            Location::Links { links } => {
+            Location::Links { links, .. } => {
                 let links: Vec<String> = links.iter().map(|(a, b)| format!("{a}-{b}")).collect();
                 f.write_str(&links.join(" "))
             }
@@ -664,9 +669,15 @@ fn check(
             Shape::Stride => Location::Stride {
                 stride: stride(binding)?,
             },
-            Shape::Links => Location::Links {
-                links: links(binding)?,
-            },
+            Shape::Links => {
+                if !binding.joint_names.is_empty() && binding.joint_names.len() != 22 {
+                    return Err("joint_names must have one entry for each semantic joint".into());
+                }
+                Location::Links {
+                    links: links(binding)?,
+                    joint_names: binding.joint_names.clone(),
+                }
+            }
             Shape::Bone => Location::Bone {
                 bone: binding
                     .bone

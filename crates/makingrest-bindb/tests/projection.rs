@@ -322,10 +322,13 @@ fn an_artifact_of_another_binary_module_or_architecture_changes_nothing() {
 }
 
 fn skeleton_recipe() -> ArtifactEnvelope {
+    let mut joint_names = vec![Value::Null; 22];
+    joint_names[4] = json!("corrected_head");
     let value = json!({
         "root": "spine_1",
         "joints": ["spine_1", "spine_2", "neck", "head_1", "right_foot_1"],
         "links": [["neck", "head_1"], ["right_foot_1", "spine_1"], ["spine_1", "spine_2"]],
+        "joint_names": joint_names,
     });
     changed(&snapshot()[3], json!({"artifact_value": value}))
 }
@@ -364,6 +367,7 @@ fn a_skeleton_recipe_is_replayed_as_the_bone_indexes_of_a_rig() {
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].key, "visual::bone_links");
     assert_eq!(facts[0].value["links"], json!([[0, 1], [0, 21], [3, 4]]));
+    assert_eq!(facts[0].value["joint_names"][4], json!("corrected_head"));
     let all = db.facts(&id()).unwrap();
     let bound = all.iter().filter(|f| f.key == "visual::bone_links");
     assert_eq!(bound.count(), 1);
