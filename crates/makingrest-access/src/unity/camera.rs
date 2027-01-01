@@ -1,7 +1,7 @@
 //! What a Camera sees, as far as its native object has that in single numbers: `Camera.nearClipPlane`,
 //! `farClipPlane`, `fieldOfView`, `aspect`, `cullingMask`, `orthographic`, `orthographicSize` and
-//! `rect`, and how Unity makes its projection matrix. No matrix is read or made, and nothing says
-//! which Camera is the main one.
+//! `rect`, and how Unity makes its projection matrix. Its [`matrices`] are apart, so that these values
+//! do not depend on them. Nothing says which Camera is the main one.
 //!
 //! Where these are is the same in the Windows x64 players of Unity 6000.0.85f2 and 6000.3.31f1. Their
 //! getters are not virtual. But the virtual `Camera::CheckConsistency`, which differs between the two
@@ -13,9 +13,12 @@
 
 use super::behaviour::first_base;
 use super::native::Subject;
-use super::{staged_error, unity_bytes};
+use super::unity_bytes;
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
+use std::ops::Range;
+
+mod matrices;
 
 /// The persistent type ID of Camera, which no native class inherits from.
 const TYPE: u32 = 20;
@@ -45,6 +48,8 @@ const MODE: u64 = 0x504;
 const IMPLICIT_ASPECT: u64 = 0x512;
 const ORTHOGRAPHIC: u64 = 0x513;
 const STEREO: u64 = 0x528;
+/// All of these.
+const FIELDS: Range<u64> = FIELD_OF_VIEW..STEREO + 4;
 /// How the projection matrix is made, from 0 on: it was set, or comes from the field of view, or from
 /// the sensor and the lens (`Camera.usePhysicalProperties`).
 const MODES: [&str; 3] = ["custom", "implicit", "physical"];
@@ -170,7 +175,8 @@ pub(super) fn is_camera(root: &dyn MemoryAccess, class: u64) -> Result<bool, Val
 /// Adds the `camera` state of the managed Camera at `object`, whose class is at `class`, or a
 /// `camera_error` if the native object or the version of Unity is not certain. `listed` is the native
 /// component that led to the object, if one did. A value that is none that there can be is left out,
-/// and the first of those is the error, with its name as `property`.
+/// and the first of those is the error, with its name as `property`. If the Camera is certain, its
+/// [`matrices`] are added to the `camera` too, with an error of their own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -181,15 +187,27 @@ pub(super) fn add_state(
     let found = CAMERA
         .native(root, object, class, listed)
         .and_then(|native| {
-            check_layout(root, native)?;
-            Ok((native, State::read(root, native)?))
+            let version = check_layout(root, native)?;
+            // One read has all, so that the matrices match the values. If only what the matrices need
+            // cannot be read, the values still can.
+            let all = State::read(root, native, matrices::FIELDS, matrices::STATE);
+            let own = match &all {
+                Ok(_) => None,
+                Err(_) => Some(State::read(root, native, FIELDS, STATE)?),
+            };
+            Ok((native, version, all, own))
         });
-    let (native, state) = match found {
+    let (native, version, all, own) = match found {
         Ok(found) => found,
         Err(error) => {
             out[ERROR] = error;
             return;
         }
+    };
+    let (state, all) = match (&all, &own) {
+        (Ok(all), _) => (all, Ok(all)),
+        (Err(error), Some(own)) => (own, Err(error.clone())),
+        (Err(_), None) => unreachable!("the values are read if not all could be"),
     };
     let field_of_view = state.number(FIELD_OF_VIEW);
     let effective = field_of_view
@@ -200,9 +218,12 @@ pub(super) fn add_state(
         ("far", state.number(FAR)),
         ("field_of_view", field_of_view),
         ("aspect", state.number(ASPECT)),
-        ("implicit_aspect", state.flag(IMPLICIT_ASPECT)),
+        (
+            "implicit_aspect",
+            state.flag(IMPLICIT_ASPECT).map(Value::from),
+        ),
         ("culling_mask", Ok(json!(state.word(CULLING_MASK) as i32))),
-        ("orthographic", state.flag(ORTHOGRAPHIC)),
+        ("orthographic", state.flag(ORTHOGRAPHIC).map(Value::from)),
         ("orthographic_size", state.number(ORTHOGRAPHIC_SIZE)),
         ("viewport", state.viewport()),
         ("projection_mode", state.mode()),
@@ -212,9 +233,8 @@ pub(super) fn add_state(
             Ok(value) => out["camera"][name] = value,
             Err(_) if out.get(ERROR).is_some() => {}
             Err(invalid) => {
-                let mut error = CAMERA.invalid(STATE, native + invalid.offset, invalid.message);
+                let mut error = invalid.error(native, STATE);
                 error["property"] = json!(name);
-                error["value"] = invalid.value;
                 out[ERROR] = error;
             }
         }
@@ -222,10 +242,12 @@ pub(super) fn add_state(
     if let Some(effective) = effective {
         out["camera"]["field_of_view_effective"] = json!(effective);
     }
+    matrices::add(root, native, version, all, out);
 }
 
-/// Fails unless `native` is a Camera whose code is that of a known version.
-fn check_layout(root: &dyn MemoryAccess, native: u64) -> Result<(), Value> {
+/// Which of [`CHECK_CODE`] the Camera at `native` has. Fails unless it is a Camera and its code is that
+/// of a known version.
+fn check_layout(root: &dyn MemoryAccess, native: u64) -> Result<usize, Value> {
     const TYPE_STAGE: &str = "camera_type";
     let found = CAMERA.type_id(root, native, TYPE_STAGE)?;
     if found != TYPE {
@@ -234,23 +256,33 @@ fn check_layout(root: &dyn MemoryAccess, native: u64) -> Result<(), Value> {
         return Err(error);
     }
     let check = CAMERA.virtual_method(root, native, CHECK, LAYOUT)?;
-    check_code(root, check, &CHECK_CODE)?;
-    let smart = CAMERA.virtual_method(root, native, SMART_RESET, LAYOUT)?;
-    let reset = CAMERA.relative(root, smart, SMART_RESET_CODE, &[], LAYOUT)?;
-    check_code(root, reset, &[RESET_CODE])
+    let version = check_code(root, check, &CHECK_CODE, LAYOUT)?;
+    let reset = reset_function(root, native, LAYOUT)?;
+    check_code(root, reset, &[RESET_CODE], LAYOUT)?;
+    Ok(version)
 }
 
-/// Fails unless the function at `address` is one of these.
-fn check_code(root: &dyn MemoryAccess, address: u64, known: &[Code]) -> Result<(), Value> {
+/// Where `Camera::Reset` is.
+fn reset_function(root: &dyn MemoryAccess, native: u64, stage: &'static str) -> Result<u64, Value> {
+    let smart = CAMERA.virtual_method(root, native, SMART_RESET, stage)?;
+    CAMERA.relative(root, smart, SMART_RESET_CODE, &[], stage)
+}
+
+/// Which of these the function at `address` is.
+fn check_code(
+    root: &dyn MemoryAccess,
+    address: u64,
+    known: &[Code],
+    stage: &'static str,
+) -> Result<usize, Value> {
     let ends = known.iter().copied().flatten();
     let size = ends.map(|(at, part)| at + part.len()).max().unwrap_or(0);
-    let bytes = unity_bytes(root, address, 0, size, LAYOUT)?;
+    let bytes = unity_bytes(root, address, 0, size, stage)?;
     let is = |code: &Code| code.iter().all(|(at, part)| bytes[*at..].starts_with(part));
-    if known.iter().any(is) {
-        return Ok(());
-    }
-    let message = "the native object is no Camera of a known version of Unity";
-    Err(CAMERA.unsupported(LAYOUT, address, message))
+    known.iter().position(is).ok_or_else(|| {
+        let message = "the native object is no Camera of a known version of Unity";
+        CAMERA.unsupported(stage, address, message)
+    })
 }
 
 /// A value that Unity cannot have.
@@ -260,26 +292,44 @@ struct Invalid {
     message: &'static str,
 }
 
-/// What a native Camera has from its field of view to its stereo state, all from one read.
-struct State(Vec<u8>);
+impl Invalid {
+    fn error(self, native: u64, stage: &'static str) -> Value {
+        let mut error = CAMERA.invalid(stage, native + self.offset, self.message);
+        error["value"] = self.value;
+        error
+    }
+}
+
+/// What a native Camera has from one offset on, all from one read.
+struct State {
+    start: u64,
+    bytes: Vec<u8>,
+}
 
 impl State {
-    fn read(root: &dyn MemoryAccess, native: u64) -> Result<Self, Value> {
-        let size = (STEREO + 4 - FIELD_OF_VIEW) as usize;
-        let at = native.saturating_add(FIELD_OF_VIEW);
-        let bytes = root.read(at, size);
-        bytes
-            .map(Self)
-            .map_err(|error| staged_error(STATE, at, error))
+    fn read(
+        root: &dyn MemoryAccess,
+        native: u64,
+        fields: Range<u64>,
+        stage: &'static str,
+    ) -> Result<Self, Value> {
+        let start = fields.start;
+        let size = (fields.end - start) as usize;
+        let bytes = unity_bytes(root, native, start, size, stage)?;
+        Ok(Self { start, bytes })
     }
 
     fn word(&self, offset: u64) -> u32 {
-        let at = (offset - FIELD_OF_VIEW) as usize;
-        u32::from_le_bytes(self.0[at..at + 4].try_into().unwrap())
+        let at = (offset - self.start) as usize;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap())
+    }
+
+    fn float(&self, offset: u64) -> f32 {
+        f32::from_bits(self.word(offset))
     }
 
     fn number(&self, offset: u64) -> Result<Value, Invalid> {
-        let value = f32::from_bits(self.word(offset));
+        let value = self.float(offset);
         if value.is_finite() {
             return Ok(json!(value));
         }
@@ -290,10 +340,10 @@ impl State {
         })
     }
 
-    fn flag(&self, offset: u64) -> Result<Value, Invalid> {
-        match self.0[(offset - FIELD_OF_VIEW) as usize] {
-            0 => Ok(json!(false)),
-            1 => Ok(json!(true)),
+    fn flag(&self, offset: u64) -> Result<bool, Invalid> {
+        match self.bytes[(offset - self.start) as usize] {
+            0 => Ok(false),
+            1 => Ok(true),
             other => Err(Invalid {
                 offset,
                 value: json!(other),

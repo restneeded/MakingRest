@@ -978,6 +978,8 @@ struct HierarchyPlace {
     hierarchy: u64,
     index: i32,
     count: i32,
+    /// The translation, rotation and scale of each Transform.
+    transforms: u64,
     /// The index of each Transform's parent, an `i32` that is -1 for a root.
     parents: u64,
     /// The address of each Transform.
@@ -1008,6 +1010,7 @@ fn hierarchy_place(root: &dyn MemoryAccess, native: u64) -> Result<HierarchyPlac
         hierarchy,
         index,
         count,
+        transforms: header.transforms,
         parents,
         pointers,
     })
@@ -1800,8 +1803,19 @@ fn inspect_list(
 /// the stereo state lets Unity take the field of view of a device instead, whether there is one or
 /// not. A value that is not finite, no flag or no mode is left out, and a `camera_error` has the name
 /// of the first as `property`. Without a `property`, the native object or the version of Unity is not
-/// certain, and there is no `camera`. No matrix and no target texture is read, and nothing says which
-/// Camera is `Camera.main`.
+/// certain, and there is no `camera`. No target texture is read, and nothing says which Camera is
+/// `Camera.main`.
+///
+/// The `camera` also has the matrices that Unity's properties would return now: `world_to_camera`
+/// (`worldToCameraMatrix`), `projection` (`projectionMatrix`) and `non_jittered_projection`
+/// (`nonJitteredProjectionMatrix`). Each is 16 numbers, and `matrix_order` is `column_major`: row r of
+/// column c is number c * 4 + r, for column vectors, so `projection` * `world_to_camera` takes a point
+/// of the world to the clip space of OpenGL, which Unity uses for all graphics APIs here. One that
+/// Unity has stored but would make again is made in the same way from the Transform or the values
+/// above. A matrix that has a number that is not finite, or for which the field of view of a stereo
+/// device may be needed, is left out, and a `camera_matrix_error` has the name of the first as
+/// `property`. Without a `property`, no matrix is certain. It changes none of the other values, and
+/// there is none if there is no `camera`.
 ///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,

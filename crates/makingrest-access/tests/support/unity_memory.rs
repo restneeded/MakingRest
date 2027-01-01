@@ -718,6 +718,43 @@ pub mod camera_code {
         (0x150, "c782fc030000ffffffff"),
         (0x168, "c782200400000000a04048c7824001000000007042"),
     ];
+    /// The end of `AddToManager`, which leads to the next.
+    #[rustfmt::skip]
+    pub const ADD_TO_MANAGER: Parts = &[
+        (0x9c, "4883c4305be9"),
+    ];
+    /// `InitializePreviousViewProjectionMatrix`, which calls the next two.
+    #[rustfmt::skip]
+    pub const INITIALIZE: Parts = &[
+        (0x34, "e8"),
+        (0x7c, "80bb0205000000740c488d5370488bcbe8"),
+        (0x9a, "0f105370"),
+    ];
+    /// `GetProjectionMatrix`
+    #[rustfmt::skip]
+    pub const GET_PROJECTION: Parts = &[
+        (0x0, "488bc4534883ec7080b90005000000488bd90f845f01000083b90405000001488978100f2970e80f2978d8440f2940c80f85a200000080b91305000000f30f10b958040000f3440f108154040000f30f10b1e00400007526e8"),
+        (0x5d, "410f28d8f30f117c24200f28d6488d8bb00000000f28c8e8"),
+        (0x79, "e9cd000000f30f108950040000f30f59b150040000f30f109950040000f30f1081500400000f570d"),
+        (0xa5, "0f28d6f30f5989e00400004881c1b00000000f571d"),
+        (0xbe, "f30f117c2430f3440f11442428f30f11442420e8"),
+        (0xd6, "eb7383b90405000002756af30f1041604c8d4158f30f1049644c8d8c24800000008b43684881c1b000000089442438f30f11842480000000f30f1083e0040000f30f11442430f30f108354040000f30f118c2484000000f30f108b58040000f30f114c2428f30f104b40f30f11442420e8"),
+        (0x14b, "440f28442440488d83b00000000f287c24500f28742460488bbc2488000000c68300050000004883c4705bc3488d81b00000004883c4705bc3"),
+    ];
+    /// `GetImplicitWorldToCameraMatrix`
+    #[rustfmt::skip]
+    pub const IMPLICIT_VIEW: Parts = &[
+        (0x72, "488b4120488b5030488b482048c1e20448035020483bca742c448b05"),
+        (0xa0, "8b01412bc1413bc00f82"),
+        (0xae, "4883c110483bca75e9488bf5488b7e2848392f7429"),
+        (0xe6, "48892f896f080f104628488d542420488d4c24700f29442420e8"),
+    ];
+    /// What else `Reset` has, which only the matrices need.
+    pub const RESET_LENS: Parts = &[
+        (0x25, "c7411000004842"),
+        (0x6e, "894a38"),
+        (0x7c, "c742280000104248c7422c0000c04144894234"),
+    ];
 }
 
 /// The bytes from `BASE` on.
@@ -1821,24 +1858,46 @@ impl UnityMemory {
         let table = self.allocate(0x110);
         self.pointer(native, table);
         self.native_type(table, 20);
-        let [check, smart, reset] = [0x280, 0x10, 0x1b0].map(|size| {
+        let sizes = [0x280, 0x10, 0x1b0, 0xb0, 0xa0, 0x190, 0x110];
+        let [check, smart, reset, add, initialize, projection, view] = sizes.map(|size| {
             let code = self.allocate(size);
             self.put(code, &vec![0xcc; size]);
             code
         });
         self.pointer(table + 0x20, check);
         self.pointer(table + 0x28, smart);
+        self.pointer(table + 0xf0, add);
         self.relative(smart, b"\x48\x83\xc1\x30\xe9", reset, b"");
         for (code, parts) in [
             (check, camera_code::CHECK[version]),
             (reset, camera_code::RESET),
+            (reset, camera_code::RESET_LENS),
+            (add, camera_code::ADD_TO_MANAGER),
+            (initialize, camera_code::INITIALIZE),
+            (projection, camera_code::GET_PROJECTION),
+            (view, camera_code::IMPLICIT_VIEW),
         ] {
             for (at, text) in parts {
                 self.hex_code(code + at, text, &[]);
             }
         }
+        for (at, target) in [
+            (add + 0xa1, initialize),
+            (initialize + 0x34, projection),
+            (initialize + 0x8c, view),
+        ] {
+            self.relative(
+                at,
+                if at == add + 0xa1 { b"\xe9" } else { b"\xe8" },
+                target,
+                b"",
+            );
+        }
         for (offset, value) in [
-            (0x170, 60.0f32),
+            (0x40, 50.0f32),
+            (0x58, 36.0),
+            (0x5c, 24.0),
+            (0x170, 60.0),
             (0x424, 1.0),
             (0x428, 1.0),
             (0x450, 5.0),
@@ -1851,6 +1910,14 @@ impl UnityMemory {
         self.put(native + 0x42c, &(-1i32).to_le_bytes());
         self.put(native + 0x504, &1i32.to_le_bytes());
         self.put(native + 0x512, &[1]);
+        self.put(native + 0x68, &2i32.to_le_bytes());
+        // No matrix was asked for yet, and what is there is not what Unity would return.
+        self.put(native + 0x500, &[1, 1, 1]);
+        for (matrix, value) in [(0x70, 70.0f32), (0xb0, 80.0), (0x748, 90.0)] {
+            for at in 0..16 {
+                self.put(native + matrix + at * 4, &(value + at as f32).to_le_bytes());
+            }
+        }
         native
     }
 
@@ -1899,6 +1966,14 @@ impl UnityMemory {
         self.counts(hierarchy, nodes.len() as i32);
         self.pointer(hierarchy + 0x20, parents);
         self.pointer(hierarchy + 0x30, pointers);
+        // Each is where its parent is.
+        let places = self.allocate(nodes.len() * 0x30);
+        self.pointer(hierarchy + 0x18, places);
+        for index in 0..nodes.len() as u64 {
+            for offset in [0x1c, 0x20, 0x24, 0x28] {
+                self.put(places + index * 0x30 + offset, &1.0f32.to_le_bytes());
+            }
+        }
         for (index, &(native, object, parent)) in nodes.iter().enumerate() {
             self.pointer(native + 0x20, object);
             self.pointer(native + 0x28, hierarchy);

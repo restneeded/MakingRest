@@ -3994,13 +3994,17 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
 
 #[test]
 fn camera_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 3] = ["enabled", "camera", "camera_error"];
+    const STATES: [&str; 4] = ["enabled", "camera", "camera_error", "camera_matrix_error"];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.cameras();
-        // The first renders to a headset, one has no finite far plane, one is of an unknown version of
-        // Unity, and the last is destroyed.
+        // The first renders to a headset, so its outdated projection matrix is not certain, but the one
+        // without jitter was set. The second is physical, and has a field of view that is not finite,
+        // which its matrix does not need. One is of an unknown version of Unity, and the last is
+        // destroyed.
         memory.put(natives[0] + 0x528, &8u32.to_le_bytes());
-        memory.put(natives[1] + 0x458, &f32::INFINITY.to_le_bytes());
+        memory.put(natives[0] + 0x545, &[1]);
+        memory.put(natives[1] + 0x170, &f32::INFINITY.to_le_bytes());
+        memory.put(natives[1] + 0x504, &2u32.to_le_bytes());
         let check = memory.word(memory.word(natives[2]) + 0x20);
         memory.put(check, &[0xcc]);
         memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
@@ -4037,7 +4041,10 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
     let far = f64::from(1000.0f32);
     let wanted = [
         (json!([far, false]), json!([null, null])),
-        (json!([null, true]), json!(["InvalidUnityCamera", "far"])),
+        (
+            json!([far, null]),
+            json!(["InvalidUnityCamera", "field_of_view"]),
+        ),
         (json!([null, null]), json!(["UnsupportedUnityCamera", null])),
         (json!([null, null]), json!(["NullUnityCamera", null])),
     ];
@@ -4054,6 +4061,22 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
         let found = &managed["camera_error"];
         let found = json!([found["error"]["code"], found["property"]]);
         assert_eq!(found, *error, "{managed}");
+        let found = &managed["camera_matrix_error"];
+        let found = json!([found["error"]["code"], found["property"]]);
+        let wanted = match index {
+            0 => json!(["UnsupportedUnityCamera", "projection"]),
+            _ => json!([null, null]),
+        };
+        assert_eq!(found, wanted, "{managed}");
+        // The view matrix, that of the projection (made from the lens) and the stored one without jitter.
+        let names = ["world_to_camera", "projection", "non_jittered_projection"];
+        let found = names.map(|name| camera[name][0].as_f64().map(|number| number as f32));
+        let wanted = match index {
+            0 => [Some(1.0), None, Some(90.0)],
+            1 => [Some(1.0), Some(2.7777777), Some(2.7777777)],
+            _ => [None; 3],
+        };
+        assert_eq!(found, wanted, "{managed}");
     }
     env.no_local_provider_was_used();
 }
