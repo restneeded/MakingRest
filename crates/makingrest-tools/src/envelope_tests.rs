@@ -748,6 +748,12 @@ fn reverse_engineering_errors_are_envelopes() {
             ),
             (
                 "re_evidence_query",
+                json!({"handle": "rs_000000000000", "join": {"handle": "rs_000000000001"}}),
+                INVALID,
+                false,
+            ),
+            (
+                "re_evidence_query",
                 json!({"handle": "rs_000000000000"}),
                 "NotFound",
                 false,

@@ -375,6 +375,15 @@ fn stored_queries() {
     let cfg = config(dir.path(), "query");
     let db = cfg.memory_db.clone().unwrap();
     let handle = makingrest_re::spill::index_file(&db, &file, &text, "synthetic rows").unwrap();
+    // One right row for each left address, in another order and as numbers.
+    let symbols: Vec<Value> = (0..count)
+        .map(|i| json!({"at": 0x7ff6_0000_0000u64 + i * 16, "symbol": format!("sub_{i}")}))
+        .collect();
+    let symbols = json!({"symbols": symbols}).to_string();
+    let file = dir.path().join("symbols.json");
+    std::fs::write(&file, &symbols).unwrap();
+    let right =
+        makingrest_re::spill::index_file(&db, &file, &symbols, "synthetic symbols").unwrap();
     let (kit, _fake) = kit_with_fake(cfg);
     let mut numbers = Vec::new();
     for (name, args, total) in [
@@ -390,6 +399,12 @@ fn stored_queries() {
             300,
         ),
         ("group", json!({"group": "class"}), 300),
+        (
+            "join",
+            json!({"join": {"handle": right, "path": "symbols[*]", "left_key": "address", "right_key": "at"},
+                "select": ["left.id", "right.symbol"], "sort": [{"path": "right.at", "order": "asc"}]}),
+            count,
+        ),
     ] {
         let mut args = args;
         args["handle"] = json!(handle);

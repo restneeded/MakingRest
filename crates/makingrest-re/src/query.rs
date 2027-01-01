@@ -6,8 +6,14 @@
 //! nothing in a query is ever evaluated. Every row carries the concrete path it came from,
 //! and a page says how many rows matched in all, so a short answer never looks complete
 //! when it is not.
+//!
+//! The steps run in one fixed order: the filters, which read left rows; the join; then
+//! sort, distinct or group, top, and the page, which all read the joined pair.
+
+mod join;
 
 use crate::{clip, spill};
+use join::{Budget, Join, Right, Row};
 use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -107,12 +113,16 @@ impl JsonPath {
     }
 
     fn values<'a>(&self, root: &'a Value) -> Vec<&'a Value> {
-        let mut out = Vec::new();
-        walk(root, &self.0, &mut Vec::new(), &mut |_, value| {
-            out.push(value)
-        });
-        out
+        values_at(root, &self.0)
     }
+}
+
+fn values_at<'a>(root: &'a Value, steps: &[Step]) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    walk(root, steps, &mut Vec::new(), &mut |_, value| {
+        out.push(value)
+    });
+    out
 }
 
 /// Reads what follows a `[`, up to and past its `]`.
@@ -455,6 +465,7 @@ pub struct Query {
     path: JsonPath,
     select: Vec<(String, JsonPath)>,
     filters: Vec<Filter>,
+    join: Option<Join>,
     sort: Vec<SortKey>,
     /// Keep only this many rows, once they are in order.
     top: Option<usize>,
@@ -472,6 +483,9 @@ pub struct Query {
 pub struct Matches {
     /// Where each row is in the source. For a distinct value or a group, its first row.
     at: Vec<String>,
+    /// Where each row's right side is in its own source, or `None` where nothing matched.
+    /// Only for a join.
+    right_at: Option<Vec<Option<String>>>,
     rows: Vec<Value>,
     /// How many rows hold each distinct value. Only for distinct.
     counts: Option<Vec<usize>>,
@@ -481,9 +495,31 @@ pub struct Matches {
     matched: Option<usize>,
     /// Rows of the answer before `top` cut it.
     before_top: Option<usize>,
+    /// How many rows each side of a join had, and how many found a match.
+    join: Option<Value>,
 }
 
 impl Matches {
+    /// Adds the source paths of the answer's rows, in their order.
+    fn note_places(&mut self, rows: &[Row], budget: &mut Budget) -> Result<(), String> {
+        let joined = budget.is_joined();
+        let mut right_at = Vec::new();
+        for row in rows {
+            budget.charge_bytes(row.at.len())?;
+            self.at.push(row.at.to_string());
+            match row.right {
+                Right::None => {}
+                Right::Unmatched => right_at.push(None),
+                Right::Match(at, _) => {
+                    budget.charge_bytes(at.len())?;
+                    right_at.push(Some(at.to_string()));
+                }
+            }
+        }
+        self.right_at = joined.then_some(right_at);
+        Ok(())
+    }
+
     /// The sizes that say what the answer leaves out.
     fn note_sizes(&self, out: &mut Map<String, Value>) {
         out.insert("total".into(), json!(self.rows.len()));
@@ -492,6 +528,9 @@ impl Matches {
         }
         if let Some(before) = self.before_top {
             out.insert("before_top".into(), json!(before));
+        }
+        if let Some(join) = &self.join {
+            out.insert("join".into(), join.clone());
         }
     }
 }
@@ -519,6 +558,7 @@ impl Query {
             .iter()
             .map(Filter::parse)
             .collect::<Result<Vec<_>, _>>()?;
+        let join = Join::parse(&args["join"])?;
         let sort = list(args, "sort", MAX_SORT)?
             .iter()
             .map(SortKey::parse)
@@ -564,6 +604,19 @@ impl Query {
         } else if top.is_some() && sort.is_empty() {
             return Err("malformed top: it needs sort or group to say which rows are first".into());
         }
+        if join.is_some() {
+            for (_, path) in &select {
+                join::check_side("select", path)?;
+            }
+            match &group {
+                Some(by) => join::check_side("group", by)?,
+                None => {
+                    for key in &sort {
+                        join::check_side("sort", &key.path)?;
+                    }
+                }
+            }
+        }
         let limit = match &args["limit"] {
             Value::Null => DEFAULT_LIMIT,
             n => n
@@ -581,6 +634,7 @@ impl Query {
             path,
             select,
             filters,
+            join,
             sort,
             top,
             distinct,
@@ -626,6 +680,11 @@ impl Query {
         render(&self.path.0)
     }
 
+    /// The handle of the right side, which `run` then needs.
+    pub fn join_handle(&self) -> Option<&str> {
+        self.join.as_ref().map(|join| join.handle.as_str())
+    }
+
     fn described_filters(&self) -> Vec<Value> {
         self.filters.iter().map(Filter::describe).collect()
     }
@@ -637,6 +696,9 @@ impl Query {
     /// The operations past filtering, naming only those asked for.
     fn described_shaping(&self) -> Map<String, Value> {
         let mut out = Map::new();
+        if let Some(join) = &self.join {
+            out.insert("join".into(), join.describe());
+        }
         if !self.sort.is_empty() {
             let keys: Vec<Value> = self.sort.iter().map(SortKey::describe).collect();
             out.insert("sort".into(), json!(keys));
@@ -653,50 +715,76 @@ impl Query {
         out
     }
 
-    /// Filters, then sorts, then drops repeats or counts groups, then keeps the top rows.
-    pub fn run(&self, source: &Value) -> Matches {
-        let mut rows = self.path.rows(source);
-        let scanned = rows.len();
-        rows.retain(|(_, row)| self.filters.iter().all(|f| f.passes(row)));
-        let mut found = match &self.group {
-            Some(by) => self.grouped(rows, by),
+    /// Filters, then joins, then sorts, then drops repeats or counts groups, then keeps the
+    /// top rows. `right` is the source behind `join_handle`. Only a join can fail: when it
+    /// is too large, or a right key repeats.
+    pub fn run(&self, source: &Value, right: Option<&Value>) -> Result<Matches, String> {
+        let mut left = self.path.rows(source);
+        let scanned = left.len();
+        left.retain(|(_, row)| self.filters.iter().all(|f| f.passes(row)));
+        let mut budget = Budget::new(self.join.is_some());
+        let right_rows;
+        let (mut rows, sizes) = match &self.join {
             None => {
-                self.put_in_order(&mut rows);
+                let alone = left.iter().map(|(at, value)| Row {
+                    at,
+                    value,
+                    right: Right::None,
+                });
+                (alone.collect::<Vec<_>>(), None)
+            }
+            Some(join) => {
+                right_rows = join.right_rows(right.ok_or("missing the right side of the join")?)?;
+                let (rows, sizes) = join.pairs(&left, &right_rows)?;
+                (rows, Some(sizes))
+            }
+        };
+        let mut found = match &self.group {
+            Some(by) => self.grouped(&rows, by, &mut budget)?,
+            None => {
+                self.put_in_order(&mut rows, &mut budget)?;
                 if self.distinct {
-                    self.without_repeats(rows)
+                    self.without_repeats(&rows, &mut budget)?
                 } else {
                     let before = rows.len();
                     rows.truncate(self.top.unwrap_or(before));
-                    let (at, rows) = rows
-                        .into_iter()
-                        .map(|(path, row)| (path, self.project(row)))
-                        .unzip();
-                    Matches {
-                        at,
-                        rows,
+                    let mut found = Matches {
+                        rows: self.project(&rows, &mut budget)?,
                         before_top: self.top.map(|_| before),
                         ..Matches::default()
-                    }
+                    };
+                    found.note_places(&rows, &mut budget)?;
+                    found
                 }
             }
         };
         found.scanned = scanned;
-        found
+        found.join = sizes;
+        Ok(found)
     }
 
-    /// Rows come in source order: array items by index, object values by key. The sort is
-    /// stable, so rows that tie stay in the order of their source paths.
-    fn put_in_order(&self, rows: &mut Vec<(String, &Value)>) {
+    fn project(&self, rows: &[Row], budget: &mut Budget) -> Result<Vec<Value>, String> {
+        rows.iter()
+            .map(|row| row.project(&self.select, budget))
+            .collect()
+    }
+
+    /// Rows come in source order: array items by index, object values by key, and the
+    /// matches of one left row by their own source. The sort is stable, so rows that tie
+    /// stay in that order.
+    fn put_in_order(&self, rows: &mut Vec<Row>, budget: &mut Budget) -> Result<(), String> {
         if self.sort.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut keyed: Vec<_> = std::mem::take(rows)
-            .into_iter()
-            .map(|(path, row)| {
-                let places: Vec<Place> = self.sort.iter().map(|s| place(&s.path, row)).collect();
-                (places, (path, row))
-            })
-            .collect();
+        let mut keyed = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let places = self
+                .sort
+                .iter()
+                .map(|s| place(&s.path, row, budget))
+                .collect::<Result<Vec<_>, _>>()?;
+            keyed.push((places, *row));
+        }
         keyed.sort_by(|(a, _), (b, _)| {
             self.sort
                 .iter()
@@ -705,13 +793,15 @@ impl Query {
                 .find(|order| order.is_ne())
                 .unwrap_or(Ordering::Equal)
         });
-        rows.extend(keyed.into_iter().map(|(_, row)| row));
+        for (slot, (_, row)) in rows.iter_mut().zip(keyed) {
+            *slot = row;
+        }
+        Ok(())
     }
 
     /// Each projected value once, where it first comes up, with how often it does.
-    fn without_repeats(&self, rows: Vec<(String, &Value)>) -> Matches {
-        let matched = rows.len();
-        let values: Vec<Value> = rows.iter().map(|(_, row)| self.project(row)).collect();
+    fn without_repeats(&self, rows: &[Row], budget: &mut Budget) -> Result<Matches, String> {
+        let values = self.project(rows, budget)?;
         let mut known: BTreeMap<Place, usize> = BTreeMap::new();
         let mut first: Vec<usize> = Vec::new();
         let mut counts: Vec<usize> = Vec::new();
@@ -727,22 +817,24 @@ impl Query {
         let keep = self.top.unwrap_or(before);
         first.truncate(keep);
         counts.truncate(keep);
-        Matches {
-            at: first.iter().map(|i| rows[*i].0.clone()).collect(),
+        let mut found = Matches {
             rows: first.iter().map(|i| values[*i].clone()).collect(),
             counts: Some(counts),
-            matched: Some(matched),
+            matched: Some(rows.len()),
             before_top: self.top.map(|_| before),
             ..Matches::default()
-        }
+        };
+        let first: Vec<Row> = first.into_iter().map(|i| rows[i]).collect();
+        found.note_places(&first, budget)?;
+        Ok(found)
     }
 
     /// One row per value of a field, the most common first unless `sort` says otherwise.
     /// Groups that tie are in the order of their keys.
-    fn grouped(&self, rows: Vec<(String, &Value)>, by: &JsonPath) -> Matches {
+    fn grouped(&self, rows: &[Row], by: &JsonPath, budget: &mut Budget) -> Result<Matches, String> {
         let mut groups: BTreeMap<Place, (usize, usize)> = BTreeMap::new();
-        for (i, (_, row)) in rows.iter().enumerate() {
-            groups.entry(place(by, row)).or_insert((i, 0)).1 += 1;
+        for (i, row) in rows.iter().enumerate() {
+            groups.entry(place(by, row, budget)?).or_insert((i, 0)).1 += 1;
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
         if self.sort.is_empty() {
@@ -762,45 +854,24 @@ impl Query {
         });
         let before = groups.len();
         groups.truncate(self.top.unwrap_or(before));
-        let (at, counted) = groups
-            .into_iter()
-            .map(|(key, (first, count))| {
-                let row = match key.0 {
-                    Some(key) => json!({"key": key, "count": count}),
-                    None => json!({"missing": true, "count": count}),
-                };
-                (rows[first].0.clone(), row)
-            })
-            .unzip();
-        Matches {
-            at,
-            rows: counted,
+        let first: Vec<Row> = groups.iter().map(|(_, (first, _))| rows[*first]).collect();
+        let counted = groups.into_iter().map(|(key, (_, count))| match key.0 {
+            Some(key) => json!({"key": key, "count": count}),
+            None => json!({"missing": true, "count": count}),
+        });
+        let mut found = Matches {
+            rows: counted.collect(),
             matched: Some(rows.len()),
             before_top: self.top.map(|_| before),
             ..Matches::default()
-        }
-    }
-
-    /// The fields asked for, under the paths they were asked by. An absent field is left
-    /// out, so it cannot be taken for a null the source really holds.
-    fn project(&self, row: &Value) -> Value {
-        if self.select.is_empty() {
-            return row.clone();
-        }
-        let mut out = Map::new();
-        for (name, path) in &self.select {
-            let values = path.values(row);
-            if path.has_wildcard() {
-                out.insert(name.clone(), json!(values));
-            } else if let Some(value) = values.first() {
-                out.insert(name.clone(), (*value).clone());
-            }
-        }
-        Value::Object(out)
+        };
+        found.note_places(&first, budget)?;
+        Ok(found)
     }
 
     /// The whole answer as a result of its own, with the query and source it came from.
-    pub fn derived(&self, handle: &str, found: &Matches) -> Value {
+    /// A join too large to be queried again is refused.
+    pub fn derived(&self, handle: &str, found: &Matches) -> Result<Value, String> {
         let mut from = self.described_shaping();
         from.insert("handle".into(), json!(handle));
         from.insert("path".into(), json!(self.path_text()));
@@ -810,11 +881,18 @@ impl Query {
         out.insert("derived_from".into(), Value::Object(from));
         found.note_sizes(&mut out);
         out.insert("at".into(), json!(found.at));
+        if let Some(right_at) = &found.right_at {
+            out.insert("right_at".into(), json!(right_at));
+        }
         out.insert("rows".into(), json!(found.rows));
         if let Some(counts) = &found.counts {
             out.insert("counts".into(), json!(counts));
         }
-        Value::Object(out)
+        let out = Value::Object(out);
+        if self.join.is_some() {
+            join::check_saved(&out)?;
+        }
+        Ok(out)
     }
 
     /// One page that fits in `cap` bytes. `head` holds the source and any saved handle. At
@@ -826,23 +904,32 @@ impl Query {
         let used = Value::Object(out.clone()).to_string().len() + PAGE_RESERVE;
         let mut room = cap.saturating_sub(used);
         let mut at: Vec<Value> = Vec::new();
+        let mut right_at: Vec<Value> = Vec::new();
         let mut rows: Vec<Value> = Vec::new();
         let all = found.at.iter().zip(&found.rows).enumerate();
         for (i, (path, row)) in all.skip(self.offset).take(self.limit) {
             let place = json!(path);
             let count = found.counts.as_ref().map(|c| c[i].to_string().len() + 1);
-            let size = place.to_string().len() + row.to_string().len() + 2 + count.unwrap_or(0);
+            let right = found.right_at.as_ref().map(|r| &r[i]);
+            let right_place = right.map(|r| json!(r));
+            let width = |place: &Option<Value>| {
+                place.as_ref().map_or(0, |p| p.to_string().len() + 1) + count.unwrap_or(0)
+            };
+            let size = place.to_string().len() + row.to_string().len() + 2 + width(&right_place);
             if size <= room {
                 room -= size;
                 at.push(place);
+                right_at.extend(right_place);
                 rows.push(row.clone());
                 continue;
             }
             if rows.is_empty() {
                 let place = json!(clip(path, 200));
-                let left = room.saturating_sub(place.to_string().len() + 2 + count.unwrap_or(0));
+                let right_place = right.map(|r| json!(r.as_ref().map(|r| clip(r, 200))));
+                let left = room.saturating_sub(place.to_string().len() + 2 + width(&right_place));
                 rows.push(spill::shrink(row, left));
                 at.push(place);
+                right_at.extend(right_place);
                 out.insert(
                     "clipped".into(),
                     json!("this row is too large to show whole; select fewer fields or use a longer path"),
@@ -854,6 +941,9 @@ impl Query {
         out.insert("shown".into(), json!(rows.len()));
         out.insert("rows".into(), json!(rows));
         out.insert("at".into(), json!(at));
+        if found.right_at.is_some() {
+            out.insert("right_at".into(), json!(right_at));
+        }
         if let Some(counts) = &found.counts {
             let shown = counts.iter().skip(self.offset).take(rows.len());
             out.insert("counts".into(), json!(shown.collect::<Vec<_>>()));
@@ -866,8 +956,12 @@ impl Query {
 }
 
 /// Where the one value a path names in a row stands in the order.
-fn place<'a>(path: &JsonPath, row: &'a Value) -> Place<'a> {
-    Place(path.values(row).first().copied())
+fn place<'a>(path: &JsonPath, row: &Row<'a>, budget: &mut Budget) -> Result<Place<'a>, String> {
+    let value = row.values(path, budget)?.first().copied();
+    if let Some(value) = value {
+        budget.charge(value)?;
+    }
+    Ok(Place(value))
 }
 
 fn list<'a>(args: &'a Value, key: &str, most: usize) -> Result<&'a [Value], String> {
@@ -925,7 +1019,11 @@ mod tests {
 
     fn run(args: Value) -> Value {
         let q = Query::parse("rs_0", &args).unwrap();
-        q.page(Map::new(), &q.run(&frames()), MAX_INLINE_BYTES)
+        q.page(
+            Map::new(),
+            &q.run(&frames(), None).unwrap(),
+            MAX_INLINE_BYTES,
+        )
     }
 
     #[test]
@@ -1074,7 +1172,7 @@ mod tests {
         assert!(other["cursor"].is_string());
         assert!(Query::parse("rs_0", &other).is_err());
         let q = Query::parse("rs_0", &owner(false)).unwrap();
-        let derived = q.derived("rs_0", &q.run(&frames()));
+        let derived = q.derived("rs_0", &q.run(&frames(), None).unwrap()).unwrap();
         assert_eq!(
             derived["derived_from"]["where"][0]["null"],
             Value::Bool(false)
@@ -1090,7 +1188,7 @@ mod tests {
         let (mut seen, mut clipped) = (0, 0);
         loop {
             let q = Query::parse("rs_0", &args).unwrap();
-            let page = q.page(Map::new(), &q.run(&source), MAX_INLINE_BYTES);
+            let page = q.page(Map::new(), &q.run(&source, None).unwrap(), MAX_INLINE_BYTES);
             assert!(page.to_string().len() <= MAX_INLINE_BYTES, "{page}");
             assert_eq!(page["total"], 300);
             assert_eq!(page["at"][0], format!("rows[{seen}]"));
@@ -1106,7 +1204,7 @@ mod tests {
 
     fn ask(source: &Value, args: Value) -> Value {
         let q = Query::parse("rs_0", &args).unwrap();
-        let page = q.page(Map::new(), &q.run(source), MAX_INLINE_BYTES);
+        let page = q.page(Map::new(), &q.run(source, None).unwrap(), MAX_INLINE_BYTES);
         assert!(page.to_string().len() <= MAX_INLINE_BYTES, "{page}");
         page
     }
@@ -1438,7 +1536,10 @@ mod tests {
             args["path"] = json!("rows[*]");
             args["limit"] = json!(200);
             // Parsed once for each page, but run once: only the paging is under test.
-            let found = Query::parse("rs_0", &args).unwrap().run(&source);
+            let found = Query::parse("rs_0", &args)
+                .unwrap()
+                .run(&source, None)
+                .unwrap();
             let (mut seen, mut counted) = (0, 0);
             loop {
                 let q = Query::parse("rs_0", &args).unwrap();

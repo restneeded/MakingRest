@@ -15,8 +15,8 @@ pub struct EvidenceArgs {
 
 #[derive(Subcommand)]
 enum EvidenceAction {
-    /// Query a stored JSON result: pick rows by path, filter them, choose fields, and sort,
-    /// deduplicate, or count them.
+    /// Query a stored JSON result: pick rows by path, filter them, join them to another
+    /// result, choose fields, and sort, deduplicate, or count them.
     /// Prints one page as JSON, the same answer the re_evidence_query tool gives.
     Query(QueryArgs),
 }
@@ -41,6 +41,29 @@ struct QueryArgs {
     /// Keep rows where a field is present and not null. Repeat for more.
     #[arg(long, value_name = "PATH")]
     not_null: Vec<String>,
+    /// Pair each row that passes the filters with rows of this other stored result that
+    /// have an equal key. Then --select, --sort, and --group paths start with left. or
+    /// right. Whole numbers equal their 0x text; null and absent keys never match.
+    #[arg(long, value_name = "HANDLE", requires = "join_path")]
+    join: Option<String>,
+    /// Path to the other result's rows, such as rows[*].
+    #[arg(long, value_name = "PATH", requires = "join")]
+    join_path: Option<String>,
+    /// The key to join on, as a path inside both rows.
+    #[arg(long, value_name = "PATH", requires = "join", conflicts_with_all = ["left_key", "right_key"])]
+    on: Option<String>,
+    /// The key inside this result's rows, when the two differ.
+    #[arg(long, value_name = "PATH", requires_all = ["join", "right_key"])]
+    left_key: Option<String>,
+    /// The key inside the other result's rows.
+    #[arg(long, value_name = "PATH", requires_all = ["join", "left_key"])]
+    right_key: Option<String>,
+    /// inner drops rows without a match; left keeps them, with right null.
+    #[arg(long, value_name = "KIND", requires = "join", value_parser = ["inner", "left"])]
+    join_kind: Option<String>,
+    /// Allow repeated keys in the other result, and print every match.
+    #[arg(long, requires = "join")]
+    join_many: bool,
     /// Order rows by a field, as PATH=asc or PATH=desc. Repeat for later keys. Null and
     /// absent values are always last. With --group, PATH is key or count.
     #[arg(long, value_name = "PATH=ORDER")]
@@ -98,8 +121,20 @@ impl QueryArgs {
                 .ok_or_else(|| format!("--sort takes PATH=asc or PATH=desc, not `{text}`"))?;
             sort.push(json!({"path": path, "order": order}));
         }
+        let join = self.join.as_ref().map(|handle| {
+            json!({
+                "handle": handle,
+                "path": self.join_path,
+                "on": self.on,
+                "left_key": self.left_key,
+                "right_key": self.right_key,
+                "kind": self.join_kind,
+                "many": self.join_many,
+            })
+        });
         Ok(json!({
             "handle": self.handle,
+            "join": join,
             "path": self.path,
             "select": self.select,
             "where": filters,
@@ -249,6 +284,61 @@ mod tests {
             "--distinct",
         ];
         assert!(Cli::try_parse_from(line).is_err());
+
+        let text = json!([{"owner": "x", "team": 1}, {"owner": "x", "team": 2}]).to_string();
+        let file = state.join("teams.json");
+        std::fs::write(&file, &text).unwrap();
+        let teams = makingrest_tools::re::spill::index_file(&db, &file, &text, "teams").unwrap();
+        let join = ["--join", &teams, "--join-path", "$[*]"];
+        let joined = |more: &[&str]| with(&[&join[..], more].concat());
+        let out = joined(&[
+            "--on",
+            "owner",
+            "--join-kind",
+            "left",
+            "--join-many",
+            "--select",
+            "left.id",
+            "--select",
+            "right.team",
+        ])
+        .unwrap();
+        assert_eq!(
+            out["rows"],
+            json!([
+                {"left.id": 1, "right": null},
+                {"left.id": 2, "right.team": 1},
+                {"left.id": 2, "right.team": 2},
+                {"left.id": 3, "right": null},
+            ])
+        );
+        assert_eq!(out["right_source"]["tool"], "teams");
+        let repeated = joined(&["--on", "owner"]).unwrap_err();
+        assert!(repeated.contains("duplicate right key"), "{repeated}");
+        let apart = joined(&["--left-key", "id", "--right-key", "team"]).unwrap();
+        assert_eq!(apart["join"]["matched"], 2);
+        assert!(joined(&[]).is_err());
+        for bad in [
+            &["--on", "id"][..],
+            &["--join", "rs_1", "--on", "id"],
+            &["--join", "rs_1", "--join-path", "a", "--left-key", "id"],
+            &[
+                "--join",
+                "rs_1",
+                "--join-path",
+                "a",
+                "--on",
+                "id",
+                "--join-kind",
+                "outer",
+            ],
+        ] {
+            let line = ["makingrest", "evidence", "query", "rs_0"];
+            assert!(
+                Cli::try_parse_from([&line, bad].concat()).is_err(),
+                "{bad:?}"
+            );
+        }
 
         assert!(ask(state, &[&handle, "--eq", "name"]).is_err());
         assert!(ask(state, &[&handle, "--path", "rows["]).is_err());

@@ -53,7 +53,20 @@ impl Tool for ReTool {
 /// it. A text none of these know is an `AnalysisFailed`, which is never retryable.
 fn failure(message: String) -> ToolFailure {
     let has = |marks: &[&str]| marks.iter().any(|mark| message.contains(mark));
-    let (code, fix, retryable) = if has(&["was cancelled"]) {
+    // The join errors come first: they quote keys, which may hold any of the other marks.
+    let (code, fix, retryable) = if message.starts_with("join found a duplicate right key") {
+        (
+            "DuplicateKey",
+            "set `many` to true in `join` to get every match, or join on a key that is unique",
+            false,
+        )
+    } else if message.starts_with("join is too large") {
+        (
+            "JoinTooLarge",
+            "filter the left rows with `where`, join a saved, filtered right result, or select fewer fields",
+            false,
+        )
+    } else if has(&["was cancelled"]) {
         (
             "Cancelled",
             "make no more calls; if the run goes on, make this one again",
@@ -258,6 +271,16 @@ mod tests {
             (
                 "stored result `rs_000000000000` is not JSON",
                 "UnsupportedSource",
+                false,
+            ),
+            (
+                "join found a duplicate right key: \"timed out\" is at both [0] and [1]",
+                "DuplicateKey",
+                false,
+            ),
+            (
+                "join is too large: over 200000 joined rows",
+                "JoinTooLarge",
                 false,
             ),
             ("dnSpyEx exited with Some(1)", "AnalysisFailed", false),

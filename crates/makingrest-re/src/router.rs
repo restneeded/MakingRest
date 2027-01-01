@@ -194,7 +194,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_evidence_query",
-            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line: filter, sort, top, distinct, or count by group. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
+            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line: filter, join to another stored result by a stable key, sort, top, distinct, or count by group. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
@@ -212,6 +212,20 @@ pub fn specs() -> Vec<ReSpec> {
                             },
                             "required": ["path"]
                         }
+                    },
+                    "join": {
+                        "type": "object",
+                        "description": "Pair each row left by where with rows of another stored result whose key is equal. Then select, sort, and group paths start with left. or right., and right_at gives the right source path. Whole numbers match exactly and equal their 0x text; other text matches as it is, so \"42\" is not 42. Null, absent, array, and object keys never match. To filter the right side, save a filtered query and join that handle.",
+                        "properties": {
+                            "handle": {"type": "string", "description": "The right result."},
+                            "path": {"type": "string", "description": "The right rows, such as rows[*]."},
+                            "on": {"type": "string", "description": "Key path inside both rows, or give left_key and right_key."},
+                            "left_key": {"type": "string"},
+                            "right_key": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["inner", "left"], "description": "Default inner. left keeps unmatched rows, with right null."},
+                            "many": {"type": "boolean", "description": "Allow repeated right keys and return every match. Default false: a repeat is an error."}
+                        },
+                        "required": ["handle", "path"]
                     },
                     "sort": {
                         "type": "array",
@@ -638,8 +652,45 @@ impl ReToolkit {
     fn re_evidence_query(&self, inner: &mut Inner, args: &Value) -> Result<Value, String> {
         let handle = str_arg(args, "handle")?.trim();
         let query = Query::parse(handle, args)?;
+        let (data, source, target) = self.stored_json(inner, handle)?;
+        // A result joined to itself is read once.
+        let other = match query.join_handle() {
+            Some(right) if right != handle => Some(self.stored_json(inner, right)?),
+            _ => None,
+        };
+        let mut head = Map::new();
+        if query.join_handle().is_some() {
+            let right = other.as_ref().map_or(&source, |(_, source, _)| source);
+            head.insert("right_source".into(), right.clone());
+        }
+        head.insert("source".into(), source);
+        // A saved join belongs to the target of its left side.
+        if target.is_some() {
+            inner.current = target;
+        }
+        let right = other.as_ref().map_or(&data, |(data, _, _)| data);
+        let found = query.run(&data, Some(right))?;
+        if query.save {
+            let derived = query.derived(handle, &found)?;
+            let (saved, file, bytes) = self.spill.keep("re_evidence_query", &derived)?;
+            inner.asked = clip(&query.path_text(), 60);
+            self.note_spill(inner, &saved, &file, "re_evidence_query", bytes, bytes);
+            head.insert("saved".into(), json!({"handle": saved, "bytes": bytes}));
+        }
+        Ok(query.page(head, &found, self.spill.cap().min(query::MAX_INLINE_BYTES)))
+    }
+
+    /// A stored result as JSON, what an answer says of it, and the target it is about.
+    fn stored_json(
+        &self,
+        inner: &mut Inner,
+        handle: &str,
+    ) -> Result<(Value, Value, Option<String>), String> {
         let path = self.find_spill(inner, handle).ok_or_else(|| {
-            format!("no stored result `{handle}`. Handles look like rs_ and 12 hex digits")
+            format!(
+                "no stored result `{}`. Handles look like rs_ and 12 hex digits",
+                clip(handle, 80)
+            )
         })?;
         let data = query::load(handle, &path)?;
         let known = self
@@ -654,27 +705,20 @@ impl ReToolkit {
         {
             source["tool"] = json!(clip(&tool, 100));
         }
-        if let Some(hash) = known.and_then(|k| k.target_hash) {
-            source["target"] = json!(clip(&hash, 17));
-            inner.current = Some(hash);
+        let target = known.and_then(|k| k.target_hash);
+        if let Some(hash) = &target {
+            source["target"] = json!(clip(hash, 17));
         }
-        if let Some(from) = data["derived_from"]["handle"]
-            .as_str()
-            .filter(|from| spill::valid_handle(from))
-        {
-            source["derived_from"] = json!(from);
+        let from = &data["derived_from"];
+        for (name, from) in [
+            ("derived_from", &from["handle"]),
+            ("derived_from_right", &from["join"]["handle"]),
+        ] {
+            if let Some(from) = from.as_str().filter(|from| spill::valid_handle(from)) {
+                source[name] = json!(from);
+            }
         }
-        let found = query.run(&data);
-        let mut head = Map::new();
-        head.insert("source".into(), source);
-        if query.save {
-            let derived = query.derived(handle, &found);
-            let (saved, file, bytes) = self.spill.keep("re_evidence_query", &derived)?;
-            inner.asked = clip(&query.path_text(), 60);
-            self.note_spill(inner, &saved, &file, "re_evidence_query", bytes, bytes);
-            head.insert("saved".into(), json!({"handle": saved, "bytes": bytes}));
-        }
-        Ok(query.page(head, &found, self.spill.cap().min(query::MAX_INLINE_BYTES)))
+        Ok((data, source, target))
     }
 
     // ---- crash diagnosis -----------------------------------------------------------
@@ -2314,6 +2358,126 @@ mod tests {
         );
         assert_eq!(again["rows"], json!([{"key": "a"}, {"key": "b"}]));
         assert_eq!(again["source"]["derived_from"], json!(saved));
+    }
+
+    #[test]
+    fn stored_results_are_joined_saved_and_reused() {
+        let f = fixture(64 * 1024);
+        let keep = |tool: &str, value: Value| f.kit.spill.keep(tool, &value).unwrap();
+        let (actors, _, _) = keep(
+            "re_inspect",
+            json!({"actors": (0..400u64).map(|n| json!({
+                "id": n, "vtable": format!("{:#X}", 0x7ff6_0000_0000u64 + n % 50 * 8),
+            })).collect::<Vec<_>>()}),
+        );
+        // The odd vtables have no symbol.
+        let (symbols, file, bytes) = keep(
+            "re_search",
+            json!({"symbols": (0..25u64).map(|n| json!({
+                "address": 0x7ff6_0000_0000u64 + n * 16, "symbol": format!("Class{n}::vftable"),
+            })).collect::<Vec<_>>()}),
+        );
+        let store = SqliteStore::open(f.dir.path().join("memory.db")).unwrap();
+        let file = file.display().to_string();
+        store
+            .re_record_spill(&symbols, &file, "re_search", Some(&"cd".repeat(32)), bytes)
+            .unwrap();
+        let mut args = json!({
+            "handle": actors, "path": "actors[*]", "select": ["left.id", "right.symbol"],
+            "join": {"handle": symbols, "path": "symbols[*]", "left_key": "vtable",
+                "right_key": "address", "kind": "left"},
+            "sort": [{"path": "left.id", "order": "desc"}], "limit": 200, "save": true,
+        });
+        let (ok, page) = call(&f, "re_evidence_query", args.clone());
+        assert!(ok, "{page}");
+        assert!(page.to_string().len() <= 4096);
+        assert_eq!(page["source"]["handle"], json!(actors));
+        assert!(page["source"].get("target").is_none());
+        assert_eq!(page["right_source"]["handle"], json!(symbols));
+        assert_eq!(page["right_source"]["tool"], "re_search");
+        assert!(page["right_source"]["target"].is_string());
+        assert_eq!(page["total"], 400);
+        assert_eq!(
+            (&page["join"]["matched"], &page["join"]["unmatched"]),
+            (&json!(200), &json!(200))
+        );
+        assert_eq!(page["rows"][0], json!({"left.id": 399, "right": null}));
+        assert_eq!(
+            page["rows"][1],
+            json!({"left.id": 398, "right.symbol": "Class24::vftable"})
+        );
+        assert_eq!(page["right_at"][1], "symbols[24]");
+        args["cursor"] = page["next_cursor"].clone();
+        let (ok, next) = call(&f, "re_evidence_query", args.clone());
+        assert!(ok, "{next}");
+        assert_eq!(next["saved"], page["saved"]);
+        args["join"]["kind"] = json!("inner");
+        let (ok, out) = call(&f, "re_evidence_query", args.clone());
+        assert!(
+            !ok && out.as_str().unwrap().contains("another query"),
+            "{out}"
+        );
+
+        // The saved join holds every pair, names both sources, and is queried and joined
+        // like any other result.
+        let saved = page["saved"]["handle"].as_str().unwrap();
+        let text = std::fs::read_to_string(f.kit.spill.find(saved).unwrap()).unwrap();
+        let kept: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(kept["derived_from"]["handle"], json!(actors));
+        assert_eq!(
+            kept["derived_from"]["join"],
+            json!({"handle": symbols, "path": "symbols[*]", "left_key": "vtable",
+                "right_key": "address", "kind": "left", "many": false})
+        );
+        assert_eq!(kept["rows"].as_array().unwrap().len(), 400);
+        assert_eq!(kept["right_at"].as_array().unwrap().len(), 400);
+        assert_eq!(kept["join"], page["join"]);
+        let (ok, lost) = call(
+            &f,
+            "re_evidence_query",
+            json!({"handle": saved, "path": "rows[*]",
+                "where": [{"path": "[\"right.symbol\"]", "null": true}]}),
+        );
+        assert!(ok, "{lost}");
+        assert_eq!(lost["total"], 200);
+        assert_eq!(lost["source"]["derived_from"], json!(actors));
+        assert_eq!(lost["source"]["derived_from_right"], json!(symbols));
+        let (ok, again) = call(
+            &f,
+            "re_evidence_query",
+            json!({"handle": actors, "path": "actors[*]", "select": ["left.id", "right.id"],
+                "join": {"handle": actors, "path": "actors[*]", "on": "id"}}),
+        );
+        assert!(ok, "{again}");
+        assert_eq!(again["join"]["matched"], 400);
+        assert_eq!(again["right_source"], again["source"]);
+    }
+
+    #[test]
+    fn a_bad_right_side_is_refused() {
+        let f = fixture(4096);
+        let (left, _, _) = f.kit.spill.keep("t", &json!([{"id": 1}])).unwrap();
+        let (twice, _, _) = f
+            .kit
+            .spill
+            .keep("t", &json!([{"id": 1}, {"id": 1}]))
+            .unwrap();
+        let text = f.kit.spill.cap_text("t", &"plain words\n".repeat(1000));
+        for (right, wanted) in [
+            ("rs_000000000000", "no stored result `rs_000000000000`"),
+            ("../memory.db", "no stored result"),
+            (text.handle.as_deref().unwrap(), "is not JSON"),
+            (twice.as_str(), "join found a duplicate right key"),
+        ] {
+            let (ok, out) = call(
+                &f,
+                "re_evidence_query",
+                json!({"handle": left, "path": "$[*]",
+                    "join": {"handle": right, "path": "$[*]", "on": "id"}}),
+            );
+            assert!(!ok);
+            assert!(out.as_str().unwrap().contains(wanted), "{out}");
+        }
     }
 
     #[test]
