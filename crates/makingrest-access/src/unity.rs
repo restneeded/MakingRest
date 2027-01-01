@@ -280,6 +280,7 @@ pub(crate) fn map_candidate_bones(
     root: &dyn MemoryAccess,
     native: u64,
     names: &[&str],
+    optional: &[&str],
 ) -> Option<BoneHierarchy> {
     let hierarchy = candidate_hierarchy(root, native)?;
     let bones = names
@@ -290,12 +291,9 @@ pub(crate) fn map_candidate_bones(
                 .iter()
                 .find(|joint| joint.name.as_deref() == Some(*wanted))
                 .map(|joint| joint.index as i32)
-                .or(Some(-1))
+                .or_else(|| optional.contains(wanted).then_some(-1))
         })
         .collect::<Option<Vec<_>>>()?;
-    if bones.iter().any(|index| *index < 0) {
-        return None;
-    }
     Some(BoneHierarchy {
         address: hierarchy.address,
         transforms: hierarchy.transforms,
@@ -310,11 +308,12 @@ pub(crate) fn map_component_candidate_bones(
     root: &dyn MemoryAccess,
     component: u64,
     names: &[&str],
+    optional: &[&str],
 ) -> Option<BoneHierarchy> {
     let native = read_plausible_pointer(root, component + 0x10)?;
     let object = read_plausible_pointer(root, native + 0x20)?;
     let transform = first_component(root, object)?;
-    map_candidate_bones(root, transform, names)
+    map_candidate_bones(root, transform, names, optional)
 }
 
 /// Samples candidate joints in one hierarchy block. A bad joint does not discard its siblings.
@@ -1521,11 +1520,14 @@ mod tests {
                 .iter()
                 .all(|joint| joint.parent == Some(Memory::native(0)))
         );
-        let mapped = map_candidate_bones(&memory, Memory::native(0), &["root"]).unwrap();
+        let mapped = map_candidate_bones(&memory, Memory::native(0), &["root"], &[]).unwrap();
         assert_eq!(mapped.bones, [0]);
-        let mapped = map_candidate_bones(&memory, Memory::native(0), &["same"]).unwrap();
+        let mapped = map_candidate_bones(&memory, Memory::native(0), &["same"], &[]).unwrap();
         assert_eq!(mapped.bones, [2]);
-        assert!(map_candidate_bones(&memory, Memory::native(0), &["missing"]).is_none());
+        assert!(map_candidate_bones(&memory, Memory::native(0), &["missing"], &[]).is_none());
+        let optional =
+            map_candidate_bones(&memory, Memory::native(0), &["missing"], &["missing"]).unwrap();
+        assert_eq!(optional.bones, [-1]);
     }
 
     #[test]

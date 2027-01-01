@@ -2100,7 +2100,7 @@ fn robrun_map_rig(
     ));
     let bones = if joint_names.iter().any(Option::is_some) {
         let names = robrun_joint_names(joint_names);
-        unity::map_candidate_bones(root, native, &names)?
+        unity::map_candidate_bones(root, native, &names, &ROBRUN_OPTIONAL_JOINTS)?
     } else {
         unity::map_bones(
             root,
@@ -2133,7 +2133,12 @@ fn robrun_resolve_entity_rig(
             .or_else(|| {
                 if joint_names.iter().any(Option::is_some) {
                     let names = robrun_joint_names(joint_names);
-                    unity::map_component_candidate_bones(root, object, &names)
+                    unity::map_component_candidate_bones(
+                        root,
+                        object,
+                        &names,
+                        &ROBRUN_OPTIONAL_JOINTS,
+                    )
                 } else {
                     unity::map_component_bones(
                         root,
@@ -3688,7 +3693,13 @@ mod robrun_rig_tests {
             joint_names[4] = Some("corrected_head".into());
             let names = robrun_joint_names(&joint_names);
             assert!(
-                unity::map_candidate_bones(&memory, RigMemory::rig(1) + 0x800, &names).is_some()
+                unity::map_candidate_bones(
+                    &memory,
+                    RigMemory::rig(1) + 0x800,
+                    &names,
+                    &ROBRUN_OPTIONAL_JOINTS,
+                )
+                .is_some()
             );
             let links = Some(Location::Links {
                 links: LINKS.into(),
@@ -3696,6 +3707,23 @@ mod robrun_rig_tests {
             });
             let mut cache = battle_cache();
             assert_rig(&scene(&memory, links, &mut cache));
+        }
+
+        #[test]
+        fn replayed_joint_names_keep_an_optional_joint_optional() {
+            let mut memory = battle();
+            memory.put(RigMemory::rig(1) + 0x2000 + 4 * 0x40, b"corrected_head\0");
+            memory.put(RigMemory::rig(1) + 0x2000 + 5 * 0x40, &[0]);
+            let mut joint_names = vec![None; 22];
+            joint_names[4] = Some("corrected_head".into());
+            let links = Some(Location::Links {
+                links: LINKS.into(),
+                joint_names,
+            });
+            let mut cache = battle_cache();
+            let found = scene(&memory, links, &mut cache);
+            assert_eq!(found.bones.len(), ROBRUN_JOINT_NAMES.len() - 1);
+            assert!(found.bones.iter().any(|bone| bone.index == 4));
         }
 
         #[test]
