@@ -84,11 +84,13 @@ pub enum MemCmd {
     /// other has one. One that inherits from `UnityEngine.Renderer` has a `renderer` with its
     /// `enabled` and `visible` (Unity's `isVisible`), in Unity 6000.0 and 6000.3. Each can be an
     /// `instance_id_error`, `enabled_error` or `renderer_error` instead. `renderer` also has the
-    /// world `bounds` (`center` and `extents`), and for a SkinnedMeshRenderer a `skin` with the
+    /// world `bounds` (`center` and `extents`), the `address` and `instance_id` of up to 256
+    /// `materials` (Unity's `sharedMaterials`) in the order of their slots, null where none is set,
+    /// with `materials_truncated` if there are more, and for a SkinnedMeshRenderer a `skin` with the
     /// native Transforms `root_bone` and up to 512 `bones` in Unity's order, null where none is set.
     /// The latter also has `update_when_offscreen` (Unity's `updateWhenOffscreen`). A
-    /// `renderer_bounds_error`, as while Unity has yet to update them, `renderer_skin_error` or
-    /// `renderer_offscreen_error` leaves the rest of it.
+    /// `renderer_bounds_error`, as while Unity has yet to update them, `renderer_materials_error`,
+    /// `renderer_skin_error` or `renderer_offscreen_error` leaves the rest of it.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

@@ -1697,7 +1697,11 @@ fn inspect_list(
 /// `renderer_error` if its native object, the version of Unity or one of the two is not certain.
 /// It also has `bounds`, the `center` and `extents` in the world that Unity's `bounds` has. They are
 /// a `renderer_bounds_error` beside it if they are invalid or Unity has yet to compute them, as
-/// after its Transform has moved. One that is or inherits from `SkinnedMeshRenderer` has a `skin`:
+/// after its Transform has moved. Its `materials` are the native Materials of Unity's
+/// `sharedMaterials`, each with its `address` and `instance_id`, in the order of the slots and with
+/// null for one that is not set. There are at most 256, and `materials_truncated` says whether it has
+/// more. If one of them is not certain, there is a `renderer_materials_error` instead of both. One
+/// that is or inherits from `SkinnedMeshRenderer` has a `skin`:
 /// the native Transforms `root_bone` and `bones`, where the order is that of Unity and null is a
 /// bone that is not set. There are at most 512, and `bones_truncated` says whether it has more. If
 /// one of them is not certain, there is a `renderer_skin_error` instead. It also has

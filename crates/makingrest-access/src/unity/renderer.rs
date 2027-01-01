@@ -1,12 +1,12 @@
 //! Whether a native Renderer is enabled and visible, as `Renderer.enabled` and `Renderer.isVisible`
-//! say, its world `Renderer.bounds`, and the bones and `updateWhenOffscreen` of a
-//! SkinnedMeshRenderer.
+//! say, its world `Renderer.bounds`, which native Materials its `Renderer.sharedMaterials` are, and
+//! the bones and `updateWhenOffscreen` of a SkinnedMeshRenderer.
 //!
 //! Neither follows from the state of its GameObject, and a Renderer is no Behaviour. Where it keeps
 //! the two depends on the version of Unity. Its own code tells which one that is: the getter of the
-//! enabled state is virtual, and has the offset of that state in its one instruction. The bounds and
-//! the bones also need globals of UnityPlayer.dll. Those are found through other virtual methods,
-//! whose code has to be exactly that of the same version.
+//! enabled state is virtual, and has the offset of that state in its one instruction. The bounds, the
+//! materials and the bones also need globals of UnityPlayer.dll. Those are found through other
+//! virtual methods, whose code has to be exactly that of the same version.
 
 use super::behaviour::find_base;
 use super::managed::cached_pointer_offset;
@@ -38,6 +38,41 @@ const RESET_BOUNDS: u64 = 0x128;
 const TYPE: u32 = 0x3f;
 const TYPE_ENTRY: u64 = 0x48;
 
+/// Where a Renderer has its `BaseRenderer`, and where the virtual table of that has
+/// `Renderer::GetMaterialCount` and `Renderer::GetMaterial`.
+const BASE_RENDERER: u64 = 0x28;
+const MATERIAL_COUNT: u64 = 0x20;
+const GET_MATERIAL: u64 = 0x28;
+/// Where the virtual table of a Renderer has `Renderer::SetWorldAABB`, which no native class
+/// overrides, and how that starts around the distance of its call of `Renderer::GetTransform`:
+/// mov [rsp + 8], rbx; push rdi; sub rsp, 0x90; mov rbx, rdx; mov rdi, rcx; call;
+/// cmp qword ptr [rax + 0x28], 0; jne
+const SET_BOUNDS: u64 = 0x118;
+const SET_BOUNDS_CODE: (&[u8], &[u8]) = (
+    &[
+        0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x81, 0xec, 0x90, 0, 0, 0, 0x48, 0x8b, 0xda, 0x48,
+        0x8b, 0xf9, 0xe8,
+    ],
+    &[0x48, 0x83, 0x78, 0x28, 0, 0x0f, 0x85],
+);
+/// Where `GetTransform` calls `PPtrToObjectDontLoadThreadSafe`, and where that loads the global
+/// `Object::ms_IDToPointer`: mov rdi, [rip + distance]; mov [rsp + 0x30], ebx; test rdi, rdi; je
+const TRANSFORM_CALL: u64 = 0x58;
+const LOOKUP: u64 = 0x21;
+const LOOKUP_CODE: (&[u8], &[u8]) = (
+    &[0x48, 0x8b, 0x3d],
+    &[0x89, 0x5c, 0x24, 0x30, 0x48, 0x85, 0xff, 0x74],
+);
+/// Where the virtual table of any native object has `GetTypeVirtualInternal`, which returns the
+/// `RTTI` of its class, and where that has the persistent type ID that
+/// `TypeManager::RegisterType` gives it.
+const GET_TYPE: u64 = 0x40;
+const TYPE_ID: u64 = 0x28;
+/// Those of Material and of ProceduralMaterial, the one native class that inherits from it.
+const MATERIAL_TYPES: [u32; 2] = [21, 185];
+/// The most materials that are reported.
+const MAX_MATERIALS: usize = 256;
+
 /// Where the virtual table has `SkinnedMeshRenderer::AwakeFromLoad`, and where that calls
 /// `HandleOldSkinnedFilter`, which uses the global `Object::ms_IDToPointer`.
 const AWAKE: u64 = 0x10;
@@ -55,8 +90,8 @@ const BECOME_VISIBLE_CODE: [u8; 10] = [0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48,
 const ROOT_BONE: usize = 0x20;
 /// The most bones that are reported.
 const MAX_BONES: usize = 512;
-/// The most bones that a renderer can be taken to have.
-const MAX_BONE_COUNT: u64 = 1 << 20;
+/// The most bones or materials that a renderer can be taken to have.
+const MAX_ID_COUNT: u64 = 1 << 20;
 /// The most buckets that are looked at for one instance ID.
 const MAX_PROBES: u32 = 128;
 
@@ -74,6 +109,11 @@ struct Layout {
     reset_bounds: u64,
     /// How many types of Renderer the update manager has.
     types: u32,
+    /// The vector of materials, as `Renderer_CUSTOM_GetSharedMaterialArray` reads it.
+    materials: u32,
+    /// What `GetTransform` adds to the Renderer for its call, which is no more than part of its code
+    /// here.
+    transform: u32,
     /// What `GetRayTracingMesh` of a SkinnedMeshRenderer reads.
     mesh: u32,
     /// The vector of bones, as `SkinnedMeshRenderer_Get_Custom_PropBones` reads it.
@@ -95,6 +135,8 @@ const LAYOUTS: [Layout; 2] = [
         always_visible: 3,
         reset_bounds: 0x69,
         types: 19,
+        materials: 0x138,
+        transform: 0x178,
         mesh: 0x1d8,
         bones: 0x1e8,
         offscreen: 0x27c,
@@ -114,6 +156,8 @@ const LAYOUTS: [Layout; 2] = [
         always_visible: 6,
         reset_bounds: 0x70,
         types: 20,
+        materials: 0x140,
+        transform: 0x188,
         mesh: 0x1e8,
         bones: 0x1f8,
         offscreen: 0x28c,
@@ -133,8 +177,8 @@ pub(super) fn is_renderer(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 
 /// Adds the `renderer` state of the managed Renderer at `object`, whose class is at `class`, or the
 /// `renderer_error` that keeps it unknown. `listed` is the native component that led to the object,
-/// if one did. Bounds, a skin or an `update_when_offscreen` that are not certain are each an error of
-/// their own beside the state.
+/// if one did. Bounds, materials, a skin or an `update_when_offscreen` that are not certain are each
+/// an error of their own beside the state.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -156,6 +200,13 @@ pub(super) fn add_state(
     match bounds(root, native, layout) {
         Ok(bounds) => state["bounds"] = bounds,
         Err(error) => out["renderer_bounds_error"] = error,
+    }
+    match materials(root, native, layout) {
+        Ok((materials, truncated)) => {
+            state["materials"] = materials;
+            state["materials_truncated"] = json!(truncated);
+        }
+        Err(error) => out["renderer_materials_error"] = error,
     }
     match find_base(root, class, "SkinnedMeshRenderer", "renderer_skin_class") {
         Ok(Some(_)) => {
@@ -430,6 +481,156 @@ fn own_transform(root: &dyn MemoryAccess, native: u64) -> Result<(u64, i32), Val
     Ok((place.hierarchy, place.index))
 }
 
+/// The shared materials of the Renderer at `native`, in the order of its slots and with null where
+/// it has none, and whether there are more. It keeps them as instance IDs. Nothing of a Material is
+/// read but what tells that it is that one.
+fn materials(
+    root: &dyn MemoryAccess,
+    native: u64,
+    layout: &Layout,
+) -> Result<(Value, bool), Value> {
+    const LAYOUT: &str = "renderer_materials_layout";
+    const STAGE: &str = "renderer_materials";
+    let base = native + BASE_RENDERER;
+    let data = layout.materials - BASE_RENDERER as u32;
+    // mov eax, [rcx + count]; ret
+    let count = [&[0x8b, 0x81][..], &(data + 0x10).to_le_bytes(), &[0xc3]].concat();
+    // mov rax, [rcx + data]; movsxd rcx, r8d; mov ecx, [rax + rcx * 4]; mov rax, rdx;
+    // mov [rdx], ecx; ret
+    let get = [
+        &[0x48, 0x8b, 0x81][..],
+        &data.to_le_bytes(),
+        &[
+            0x49, 0x63, 0xc8, 0x8b, 0x0c, 0x88, 0x48, 0x8b, 0xc2, 0x89, 0x0a, 0xc3,
+        ],
+    ]
+    .concat();
+    for (slot, code) in [(MATERIAL_COUNT, count), (GET_MATERIAL, get)] {
+        let getter = virtual_method(root, base, slot, LAYOUT)?;
+        if unity_bytes(root, getter, 0, code.len(), LAYOUT)? != code {
+            let message =
+                "the Renderer does not have its materials as a known version of Unity does";
+            return Err(unsupported(LAYOUT, getter, message));
+        }
+    }
+
+    let at = u64::from(layout.materials);
+    let fields = unity_bytes(root, native, at, 0x18, STAGE)?;
+    let (ids, truncated) = instance_ids(root, native + at, &fields, MAX_MATERIALS, STAGE)?;
+    let wanted = distinct(&ids);
+    let mut found = HashMap::new();
+    if !wanted.is_empty() {
+        let set_bounds = virtual_method(root, native, SET_BOUNDS, LAYOUT)?;
+        let (before, after) = SET_BOUNDS_CODE;
+        let transform = relative(root, set_bounds, before, after, LAYOUT)?;
+        // add rcx, transform; call distance; mov rcx, [rip + ...]
+        let call = [
+            &[0x48, 0x81, 0xc1][..],
+            &layout.transform.to_le_bytes(),
+            &[0xe8],
+        ]
+        .concat();
+        let code = transform + TRANSFORM_CALL;
+        let lookup = relative(root, code, &call, &[0x48, 0x8b, 0x0d], LAYOUT)?;
+        let (before, after) = LOOKUP_CODE;
+        let objects = relative(root, lookup + LOOKUP, before, after, LAYOUT)?;
+        let map = global(root, objects, LAYOUT)?;
+        let ids = wanted.iter().map(|(_, id)| *id);
+        found = find_objects(root, map, ids, "renderer_materials_objects")?;
+    }
+    // The virtual tables that are known to be those of a Material.
+    let mut tables = HashSet::new();
+    for (slot, id) in wanted {
+        check_material(root, id, found.get(&id).copied(), &mut tables).map_err(|mut error| {
+            error["instance_id"] = json!(id);
+            error["material"] = json!(slot);
+            error
+        })?;
+    }
+    let materials = ids.iter().map(|id| {
+        found
+            .get(id)
+            .map(|native| json!({"address": format!("0x{native:x}"), "instance_id": id}))
+    });
+    Ok((json!(materials.collect::<Vec<_>>()), truncated))
+}
+
+/// Fails unless the object that Unity has for an instance ID is a Material that has it.
+fn check_material(
+    root: &dyn MemoryAccess,
+    id: i32,
+    native: Option<u64>,
+    tables: &mut HashSet<u64>,
+) -> Result<(), Value> {
+    const STAGE: &str = "renderer_material";
+    const TYPE: &str = "renderer_material_type";
+    let failed = |address, code, message: &str| active_error(STAGE, address, code, message.into());
+    let Some(native) = native else {
+        // Unity would look for it in its files, which also finds nothing for a destroyed one.
+        let message = "the material is destroyed or not loaded";
+        return Err(failed(0, "MissingUnityMaterial", message));
+    };
+    if !plausible_pointer(native) {
+        let message = "the material is not at an aligned user-space address";
+        return Err(invalid(STAGE, native, message));
+    }
+    let own = unity_bytes(root, native, INSTANCE_ID, 4, STAGE)?;
+    if own != id.to_le_bytes() {
+        let message = "the object has another instance ID than the material";
+        return Err(failed(native, "UnityMaterialMismatch", message));
+    }
+    let table = unity_pointer(root, native, 0, TYPE)?;
+    if tables.contains(&table) {
+        return Ok(());
+    }
+    let getter = virtual_method(root, native, GET_TYPE, TYPE)?;
+    // lea rax, [rip + distance]; ret
+    let class = relative(root, getter, &[0x48, 0x8d, 0x05], &[0xc3], TYPE)?;
+    let kind = unity_bytes(root, class, TYPE_ID, 4, TYPE)?;
+    let kind = u32::from_le_bytes(kind.try_into().unwrap());
+    if !MATERIAL_TYPES.contains(&kind) {
+        let message = "the object is no Material";
+        let mut error = failed(native, "UnityMaterialMismatch", message);
+        error["type_id"] = json!(kind);
+        return Err(error);
+    }
+    tables.insert(table);
+    Ok(())
+}
+
+/// The first `most` instance IDs of the `core::vector` at `address`, which starts with `fields`, and
+/// whether it has more.
+fn instance_ids(
+    root: &dyn MemoryAccess,
+    address: u64,
+    fields: &[u8],
+    most: usize,
+    stage: &'static str,
+) -> Result<(Vec<i32>, bool), Value> {
+    let word = |at: usize| u64::from_le_bytes(fields[at..at + 8].try_into().unwrap());
+    let (data, count) = (word(0), word(0x10));
+    if count > MAX_ID_COUNT || count != 0 && (data % 4 != 0 || !USER_SPACE.contains(&data)) {
+        let mut error = invalid(stage, address, "the vector of instance IDs is invalid");
+        error["value"] = json!(count);
+        return Err(error);
+    }
+    let shown = (count as usize).min(most);
+    if shown == 0 {
+        return Ok((vec![], false));
+    }
+    let bytes = unity_bytes(root, data, 0, shown * 4, stage)?;
+    let ids = bytes.as_chunks::<4>().0.iter();
+    let ids = ids.map(|id| i32::from_le_bytes(*id)).collect();
+    Ok((ids, count as usize > shown))
+}
+
+/// Each instance ID but 0 once, with the first slot that has it.
+fn distinct(ids: &[i32]) -> Vec<(usize, i32)> {
+    let mut seen = HashSet::from([0]);
+    let slots = ids.iter().copied().enumerate();
+    slots.filter(|(_, id)| seen.insert(*id)).collect()
+}
+
 /// Whether the SkinnedMeshRenderer at `native` is updated when offscreen.
 fn update_when_offscreen(
     root: &dyn MemoryAccess,
@@ -469,36 +670,13 @@ fn skin(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value, 
     }
 
     let fields = unity_bytes(root, native, layout.bones, ROOT_BONE + 4, STAGE)?;
-    let word = |at: usize| u64::from_le_bytes(fields[at..at + 8].try_into().unwrap());
-    let (data, count) = (word(0), word(0x10));
-    if count > MAX_BONE_COUNT || count != 0 && (data % 4 != 0 || !USER_SPACE.contains(&data)) {
-        let message = "the vector of bones is invalid";
-        let mut error = invalid(STAGE, native + layout.bones, message);
-        error["value"] = json!(count);
-        return Err(error);
-    }
-    let shown = (count as usize).min(MAX_BONES);
+    let (bones, truncated) = instance_ids(root, native + layout.bones, &fields, MAX_BONES, STAGE)?;
     // The first is the root bone.
     let root_bone = fields[ROOT_BONE..].try_into().unwrap();
     let mut ids = vec![i32::from_le_bytes(root_bone)];
-    if shown != 0 {
-        let bones = unity_bytes(root, data, 0, shown * 4, STAGE)?;
-        ids.extend(
-            bones
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|id| i32::from_le_bytes(*id)),
-        );
-    }
+    ids.extend(bones);
 
-    let mut seen = HashSet::from([0]);
-    let wanted: Vec<_> = ids
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| seen.insert(**id))
-        .map(|(slot, id)| (slot, *id))
-        .collect();
+    let wanted = distinct(&ids);
     let mut found = HashMap::new();
     if !wanted.is_empty() {
         let awake = virtual_method(root, native, AWAKE, LAYOUT)?;
@@ -508,7 +686,8 @@ fn skin(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value, 
         let (before, after) = layout.objects_code;
         let objects = relative(root, filter + layout.objects, before, after, LAYOUT)?;
         let map = global(root, objects, LAYOUT)?;
-        found = find_objects(root, map, wanted.iter().map(|(_, id)| *id))?;
+        let ids = wanted.iter().map(|(_, id)| *id);
+        found = find_objects(root, map, ids, "renderer_skin_objects")?;
     }
     for (slot, id) in wanted {
         check_bone(root, id, found.get(&id).copied()).map_err(|mut error| {
@@ -527,7 +706,7 @@ fn skin(root: &dyn MemoryAccess, native: u64, layout: &Layout) -> Result<Value, 
     Ok(json!({
         "root_bone": bones[0],
         "bones": bones[1..],
-        "bones_truncated": count as usize > shown,
+        "bones_truncated": truncated,
     }))
 }
 
@@ -563,8 +742,8 @@ fn find_objects(
     root: &dyn MemoryAccess,
     map: u64,
     ids: impl Iterator<Item = i32>,
+    stage: &'static str,
 ) -> Result<HashMap<i32, u64>, Value> {
-    const STAGE: &str = "renderer_skin_objects";
     const BUCKET: usize = 0x18;
     const EMPTY: u32 = u32::MAX;
     struct Probe {
@@ -573,12 +752,12 @@ fn find_objects(
         /// 8 for each bucket, as is the mask.
         at: u32,
     }
-    let header = unity_bytes(root, map, 0, 12, STAGE)?;
+    let header = unity_bytes(root, map, 0, 12, stage)?;
     let buckets = u64::from_le_bytes(header[..8].try_into().unwrap());
     let mask = u32::from_le_bytes(header[8..].try_into().unwrap());
     if !plausible_pointer(buckets) || mask % 8 != 0 || !(mask / 8 + 1).is_power_of_two() {
         let message = "the map of instance IDs is invalid";
-        return Err(invalid(STAGE, map, message));
+        return Err(invalid(stage, map, message));
     }
     let mut probes: Vec<_> = ids
         .map(|id| {
@@ -598,7 +777,7 @@ fn find_objects(
             .collect();
         let read = root
             .read_batch(&reads)
-            .map_err(|error| staged_error(STAGE, buckets, error))?;
+            .map_err(|error| staged_error(stage, buckets, error))?;
         let mut rest = Vec::new();
         for (mut probe, bucket) in probes.into_iter().zip(read) {
             let hash = u32::from_le_bytes(bucket[..4].try_into().unwrap());
@@ -616,7 +795,7 @@ fn find_objects(
         probes = rest;
     }
     let message = "the map of instance IDs has no end to a search";
-    Err(invalid(STAGE, map, message))
+    Err(invalid(stage, map, message))
 }
 
 fn unsupported(stage: &'static str, address: u64, message: &str) -> Value {

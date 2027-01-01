@@ -67,6 +67,9 @@ pub struct RendererLayout {
     pub always_visible: u8,
     /// Where `ResetWorldAABB` uses the update manager.
     pub reset_bounds: u64,
+    /// The vector of materials, and what `GetTransform` looks up.
+    pub materials: u32,
+    pub transform: u32,
     /// What the mesh getter reads, and the vector of bones.
     pub mesh: u32,
     pub bones: u64,
@@ -84,6 +87,11 @@ pub const RENDERER_BOUNDS: [f32; 6] = [1.5, -2.25, 1000.125, 0.5, 0.0, 3.75];
 /// The instance IDs of the bones of [`UnityMemory::renderers`].
 pub const RENDERER_BONES: [i32; 3] = [-1204, 77, i32::MIN + 5];
 
+/// The instance IDs of the materials of each of [`UnityMemory::renderers`], and of those that there
+/// are.
+pub const RENDERER_MATERIALS: [i32; 4] = [-52, 0, 940, -52];
+const MATERIALS: [i32; 2] = [940, -52];
+
 /// Those of 6000.0 and 6000.3.
 pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
     RendererLayout {
@@ -91,6 +99,8 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         node: 0x188,
         always_visible: 3,
         reset_bounds: 0x69,
+        materials: 0x138,
+        transform: 0x178,
         mesh: 0x1d8,
         bones: 0x1e8,
         offscreen: 0x27c,
@@ -105,6 +115,8 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         node: 0x198,
         always_visible: 6,
         reset_bounds: 0x70,
+        materials: 0x140,
+        transform: 0x188,
         mesh: 0x1e8,
         bones: 0x1f8,
         offscreen: 0x28c,
@@ -309,7 +321,80 @@ impl UnityMemory {
             global,
             b"\x48\x8b\xd7",
         );
+        self.materials(large, layout, &[], &[]);
         large
+    }
+
+    /// Native Materials with these instance IDs, which have one virtual table.
+    pub fn native_materials(&mut self, ids: &[i32]) -> Vec<(i32, u64)> {
+        let (table, getter) = (self.allocate(0x80), self.allocate(0x10));
+        let class = self.allocate(0x50);
+        self.put(class + 0x28, &21u32.to_le_bytes());
+        self.pointer(table + 0x40, getter);
+        self.relative(getter, b"\x48\x8d\x05", class, b"\xc3");
+        let material = |id: &i32| {
+            let native = self.allocate(0x40);
+            self.pointer(native, table);
+            self.put(native + 8, &id.to_le_bytes());
+            (*id, native)
+        };
+        ids.iter().map(material).collect()
+    }
+
+    /// Gives a native Renderer the code that leads to its materials, and these instance IDs of them.
+    /// `objects` are those that Unity knows. Returns its map of them.
+    pub fn materials(
+        &mut self,
+        native: u64,
+        layout: RendererLayout,
+        objects: &[(i32, u64)],
+        ids: &[i32],
+    ) -> u64 {
+        // What a BaseRenderer has is relative to that.
+        let (base, count, get) = (self.allocate(0x40), self.allocate(8), self.allocate(0x18));
+        self.pointer(native + 0x28, base);
+        self.pointer(base + 0x20, count);
+        self.pointer(base + 0x28, get);
+        let data = layout.materials - 0x28;
+        let size = (data + 0x10).to_le_bytes();
+        self.put(count, &[b"\x8b\x81", &size[..], b"\xc3"].concat());
+        let code = b"\x49\x63\xc8\x8b\x0c\x88\x48\x8b\xc2\x89\x0a\xc3";
+        let data = data.to_le_bytes();
+        self.put(get, &[b"\x48\x8b\x81", &data[..], code].concat());
+
+        let map = self.object_map(objects);
+        let global = self.allocate(8);
+        self.pointer(global, map);
+        let (set, transform) = (self.allocate(0x20), self.allocate(0x80));
+        let lookup = self.allocate(0x40);
+        self.pointer(self.word(native) + 0x118, set);
+        self.relative(
+            set,
+            b"\x48\x89\x5c\x24\x08\x57\x48\x81\xec\x90\x00\x00\x00\x48\x8b\xda\x48\x8b\xf9\xe8",
+            transform,
+            b"\x48\x83\x78\x28\x00\x0f\x85",
+        );
+        let offset = layout.transform.to_le_bytes();
+        let call = [b"\x48\x81\xc1", &offset[..], b"\xe8"].concat();
+        self.relative(transform + 0x58, &call, lookup, b"\x48\x8b\x0d");
+        let after = b"\x89\x5c\x24\x30\x48\x85\xff\x74";
+        self.relative(lookup + 0x21, b"\x48\x8b\x3d", global, after);
+
+        self.set_ids(native + u64::from(layout.materials), ids);
+        map
+    }
+
+    /// Makes the vector at `at` one of these instance IDs.
+    pub fn set_ids(&mut self, at: u64, ids: &[i32]) {
+        let data = match ids {
+            [] => 0,
+            _ => self.allocate(ids.len() * 4),
+        };
+        for (index, id) in ids.iter().enumerate() {
+            self.put(data + index as u64 * 4, &id.to_le_bytes());
+        }
+        self.pointer(at, data);
+        self.pointer(at + 0x10, ids.len() as u64);
     }
 
     /// The center and the extents that a native Renderer has.
@@ -362,7 +447,7 @@ impl UnityMemory {
         let offset = layout.mesh.to_le_bytes();
         self.put(getter, &[b"\x48\x8b\x81", &offset[..], b"\xc3"].concat());
 
-        let map = self.allocate(0x10);
+        let map = self.object_map(objects);
         let global = self.allocate(8);
         self.pointer(global, map);
         let (awake, filter) = (self.allocate(0x40), self.allocate(0x300));
@@ -382,6 +467,13 @@ impl UnityMemory {
             &[b"\x80\xbb", &offset[..], b"\x00"].concat(),
         );
 
+        self.set_bones(native, layout, root_bone, bones);
+        map
+    }
+
+    /// The map of the objects that Unity knows by their instance IDs.
+    fn object_map(&mut self, objects: &[(i32, u64)]) -> u64 {
+        let map = self.allocate(0x10);
         // It is nearly full, so that many of them are not in their first bucket.
         let capacity = (objects.len() + 1).next_power_of_two();
         let buckets = self.allocate(capacity * 0x18);
@@ -403,8 +495,6 @@ impl UnityMemory {
             self.put(bucket + 8, &id.to_le_bytes());
             self.pointer(bucket + 0x10, *object);
         }
-
-        self.set_bones(native, layout, root_bone, bones);
         map
     }
 
@@ -416,20 +506,12 @@ impl UnityMemory {
         root_bone: i32,
         bones: &[i32],
     ) {
-        let data = match bones {
-            [] => 0,
-            _ => self.allocate(bones.len() * 4),
-        };
-        for (index, id) in bones.iter().enumerate() {
-            self.put(data + index as u64 * 4, &id.to_le_bytes());
-        }
-        self.pointer(native + layout.bones, data);
-        self.pointer(native + layout.bones + 0x10, bones.len() as u64);
+        self.set_ids(native + layout.bones, bones);
         self.put(native + layout.bones + 0x20, &root_bone.to_le_bytes());
     }
 
     /// Makes what [`Self::scene`] has one GameObject with a Renderer of each pair of flags, in both
-    /// layouts. The first of each layout has a skin: one has the class SkinnedMeshRenderer, and the
+    /// layouts. All share their materials. The first of each layout has a skin: one has the class SkinnedMeshRenderer, and the
     /// other one of the game that inherits from it. Only the latter is updated when offscreen. The
     /// others have a class that is not skinned.
     pub fn renderers(&mut self) -> Vec<u64> {
@@ -441,6 +523,7 @@ impl UnityMemory {
         let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
         self.transforms(&[(first, ENTRY_OBJECT, -1)]);
         let bones = self.bones(&RENDERER_BONES);
+        let materials = self.native_materials(&MATERIALS);
         let mut natives = vec![first];
         for layout in RENDERER_LAYOUTS {
             for flags in [[false, false], [false, true], [true, false], [true, true]] {
@@ -450,6 +533,7 @@ impl UnityMemory {
                     _ => custom,
                 };
                 let native = self.renderer(ENTRY_OBJECT, class, layout, flags);
+                self.materials(native, layout, &materials, &RENDERER_MATERIALS);
                 if class != custom {
                     let [a, b, c] = RENDERER_BONES;
                     self.skin(native, layout, &bones, b, &[c, 0, a, c, b]);

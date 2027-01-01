@@ -3733,10 +3733,11 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 5] = [
+    const STATES: [&str; 6] = [
         "renderer",
         "renderer_error",
         "renderer_bounds_error",
+        "renderer_materials_error",
         "renderer_skin_error",
         "renderer_offscreen_error",
     ];
@@ -3753,6 +3754,9 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
         memory.pointer(memory.managed_of(natives[6]), class);
         memory.skin(natives[6], layout, &[], 0, &[]);
         memory.put(natives[6] + u64::from(layout.offscreen), &[2]);
+        // A material of one is not known to Unity either.
+        let materials = unity_memory::RENDERER_LAYOUTS[0].materials;
+        memory.set_ids(natives[3] + u64::from(materials), &[0, 5]);
         natives
     };
     let (env, mount) = Env::with_unity_scene(|memory| {
@@ -3804,10 +3808,23 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
                 _ => Value::Null,
             };
             assert_eq!(state["update_when_offscreen"], update, "{managed}");
+            let materials: Vec<_> = state["materials"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|material| material["instance_id"].as_i64().unwrap_or(0))
+                .collect();
+            let wanted = match index {
+                3 => vec![],
+                _ => unity_memory::RENDERER_MATERIALS.map(i64::from).to_vec(),
+            };
+            assert_eq!(materials, wanted, "{managed}");
             let code =
                 |part: &str| managed[format!("renderer_{part}_error")]["error"]["code"].clone();
             let wanted = (index == 2).then_some("InvalidUnityRenderer");
             assert_eq!(code("bounds"), json!(wanted), "{managed}");
+            let wanted = (index == 3).then_some("MissingUnityMaterial");
+            assert_eq!(code("materials"), json!(wanted), "{managed}");
             let wanted = (index == 4).then_some("MissingUnityBone");
             assert_eq!(code("skin"), json!(wanted), "{managed}");
             let wanted = (index == 6).then_some("InvalidUnityRenderer");

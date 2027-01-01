@@ -98,7 +98,11 @@ impl Scene {
     #[track_caller]
     fn part_errors(&self, index: usize, part: &str, hole: Range<u64>) -> [Value; 2] {
         let mut wanted = Scene::new().state(index);
-        wanted.as_object_mut().unwrap().remove(part).unwrap();
+        let fields = wanted.as_object_mut().unwrap();
+        fields.remove(part).unwrap();
+        if part == "materials" {
+            fields.remove("materials_truncated").unwrap();
+        }
         let reports = [
             self.component(index, hole.clone()),
             self.managed(index, hole),
@@ -108,6 +112,7 @@ impl Scene {
             let mut found = Value::Null;
             for (name, key) in [
                 ("bounds", "renderer_bounds_error"),
+                ("materials", "renderer_materials_error"),
                 ("skin", "renderer_skin_error"),
                 ("update_when_offscreen", "renderer_offscreen_error"),
             ] {
@@ -143,6 +148,7 @@ impl Scene {
             assert!(report.get("renderer").is_none(), "{report}");
             assert!(report["renderer_error"].is_object(), "{report}");
             assert!(report.get("renderer_bounds_error").is_none(), "{report}");
+            assert!(report.get("renderer_materials_error").is_none(), "{report}");
             assert!(report.get("renderer_skin_error").is_none(), "{report}");
             assert!(report.get("renderer_offscreen_error").is_none(), "{report}");
             report["renderer_error"].clone()
@@ -345,6 +351,8 @@ fn what_is_no_renderer_has_no_flags() {
         let class = pick(&mut memory, classes);
         // All that a Renderer has is there, so only the class says that it is none.
         let native = memory.renderer(ENTRY_OBJECT, class, RENDERER_LAYOUTS[0], [true; 2]);
+        // But a Behaviour has its state where a Renderer has the virtual table of its BaseRenderer.
+        memory.put(native + 0x28, &[1]);
         memory.pointer(memory.word(ENTRY_OBJECT + 0x20) + 8, native);
         memory.allocate(0x200);
         let component = &inspect_game_object(&Target(&memory, 0..0), ENTRY_OBJECT)["components"][0];
@@ -521,6 +529,232 @@ fn the_slots_of_a_skin_keep_their_order() {
             assert_eq!(skin["bones"], json!(bones), "{count}");
             assert_eq!(skin["bones_truncated"], count > 512, "{count}");
             assert_eq!(skin["root_bone"], of(-2));
+        }
+    }
+}
+
+#[test]
+fn the_slots_of_the_materials_keep_their_order() {
+    let good = Scene::new();
+    let shared = good.state(0)["materials"].clone();
+    let ids: Vec<_> = shared.as_array().unwrap().iter().collect();
+    assert_eq!(ids.len(), RENDERER_MATERIALS.len(), "{shared}");
+    for (entry, id) in ids.iter().zip(RENDERER_MATERIALS) {
+        let wanted = if id == 0 { Value::Null } else { json!(id) };
+        assert_eq!(entry["instance_id"], wanted, "{shared}");
+        assert_eq!(entry.is_null(), id == 0, "{shared}");
+    }
+    assert_eq!(ids[0], ids[3]);
+    for index in 0..8 {
+        let state = good.state(index);
+        assert_eq!(state["materials"], shared, "{index}");
+        assert_eq!(state["materials_truncated"], false, "{index}");
+        for report in [good.component(index, 0..0), good.managed(index, 0..0)] {
+            let error = report.get("renderer_materials_error");
+            assert!(error.is_none(), "{report}");
+        }
+    }
+
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        // One that is skinned and one that is not.
+        for index in [version * 4, version * 4 + 3] {
+            let mut scene = Scene::new();
+            let native = scene.natives[index];
+            let at = native + u64::from(layout.materials);
+            let ids: Vec<i32> = (1..=300).map(|id| id * -2).collect();
+            let objects = scene.memory.native_materials(&ids);
+            let of = |id: &i32| match *id {
+                0 => Value::Null,
+                id => json!({
+                    "address": hex(objects[(id / -2 - 1) as usize].1),
+                    "instance_id": id,
+                }),
+            };
+            scene.memory.materials(native, layout, &objects, &[]);
+            for slots in [&[][..], &[0], &[0, 0], &[-40, 0, -2, -40, 0, 0, -38, -2]] {
+                scene.memory.set_ids(at, slots);
+                let state = scene.state(index);
+                let wanted: Vec<_> = slots.iter().map(of).collect();
+                assert_eq!(state["materials"], json!(wanted), "{state}");
+                assert_eq!(state["materials_truncated"], false, "{state}");
+            }
+            for count in [255, 256, 257, 300] {
+                let mut slots: Vec<i32> = ids[..count].iter().rev().copied().collect();
+                // What is not shown is not looked at.
+                if count > 256 {
+                    slots[256] = 12345;
+                }
+                scene.memory.set_ids(at, &slots);
+                let state = scene.state(index);
+                let wanted: Vec<_> = slots.iter().take(256).map(of).collect();
+                assert_eq!(state["materials"], json!(wanted), "{count}");
+                assert_eq!(state["materials_truncated"], count > 256, "{count}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_material_that_is_not_certain_is_an_error() {
+    const PART: &str = "materials";
+    const STAGE: &str = "renderer_material";
+    const TYPE: &str = "renderer_material_type";
+    const MISMATCH: &str = "UnityMaterialMismatch";
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        for index in [version * 4, version * 4 + 3] {
+            let new = || {
+                let mut scene = Scene::new();
+                let materials = scene.memory.native_materials(&[10, -20]);
+                // This one has a virtual table of its own.
+                let other = scene.memory.native_materials(&[30])[0];
+                let objects = [materials[0], materials[1], other];
+                let native = scene.natives[index];
+                let slots = [0, 10, -20, 10, 30];
+                let map = scene.memory.materials(native, layout, &objects, &slots);
+                (scene, map, objects.map(|(_, native)| native))
+            };
+            let (good, map, objects) = new();
+            let native = good.natives[index];
+            let at = native + u64::from(layout.materials);
+            assert_eq!(good.state(index)[PART][4]["address"], hex(objects[2]));
+            let fails = |scene: &Scene, wanted, id: i32, slot: usize| {
+                scene.part_fails(index, PART, 0..0, wanted);
+                for error in scene.part_errors(index, PART, 0..0) {
+                    assert_eq!(error["instance_id"], id, "{error}");
+                    assert_eq!(error["material"], slot, "{error}");
+                }
+            };
+
+            // Unity does not have it, as when it is destroyed.
+            let (mut scene, ..) = new();
+            scene.memory.set_ids(at, &[0, 10, 999, 999]);
+            fails(&scene, (STAGE, 0, "MissingUnityMaterial"), 999, 2);
+
+            // Its memory is that of another object now.
+            let (mut scene, ..) = new();
+            scene.memory.put(objects[1] + 8, &(-21i32).to_le_bytes());
+            fails(&scene, (STAGE, objects[1], MISMATCH), -20, 2);
+
+            // It has the instance ID, but another type: a Transform, a Shader and none.
+            let table = good.memory.word(objects[2]);
+            let getter = good.memory.word(table + 0x40);
+            let distance = good.memory.word(getter + 3) as i32;
+            let class = (getter + 7).wrapping_add_signed(distance.into());
+            for kind in [4u32, 48, u32::MAX] {
+                let (mut scene, ..) = new();
+                scene.memory.put(class + 0x28, &kind.to_le_bytes());
+                fails(&scene, (STAGE, objects[2], MISMATCH), 30, 4);
+                let [error, _] = scene.part_errors(index, PART, 0..0);
+                assert_eq!(error["type_id"], kind, "{error}");
+            }
+            // A ProceduralMaterial is a Material.
+            let (mut scene, ..) = new();
+            scene.memory.put(class + 0x28, &185u32.to_le_bytes());
+            assert_eq!(scene.state(index), good.state(index));
+
+            // The code that tells the type is not known.
+            for byte in [0, 1, 2, 7] {
+                let (mut scene, ..) = new();
+                scene.memory.put(getter + byte, &[0xcc]);
+                fails(&scene, (TYPE, getter, "UnsupportedUnityRenderer"), 30, 4);
+            }
+            for at in [objects[2], table + 0x40] {
+                let (mut scene, ..) = new();
+                scene.memory.pointer(at, 0);
+                fails(&scene, (TYPE, at, "InvalidUnityRenderer"), 30, 4);
+            }
+
+            // What leads to the materials is not readable or not valid.
+            let data = good.memory.word(at);
+            for (hole, stage) in [
+                (at, "renderer_materials"),
+                (data, "renderer_materials"),
+                (map, "renderer_materials_objects"),
+                (good.memory.word(map), "renderer_materials_objects"),
+                (objects[0] + 8, STAGE),
+                (objects[0], TYPE),
+                (getter, TYPE),
+                (class + 0x28, TYPE),
+            ] {
+                // The buckets are read together, so that the first of them may be another.
+                if hole == good.memory.word(map) {
+                    for error in good.part_errors(index, PART, hole..hole + 4 * 0x18) {
+                        assert_eq!(error["stage"], stage, "{error}");
+                        assert_eq!(error["error"]["code"], "ReadFailed", "{error}");
+                    }
+                    continue;
+                }
+                let wanted = (stage, hole, "ReadFailed");
+                good.part_fails(index, PART, hole..hole + 1, wanted);
+            }
+            for (place, value, address, stage) in [
+                (at, 1, at, "renderer_materials"),
+                (at, 0, at, "renderer_materials"),
+                (at + 0x10, u64::MAX, at, "renderer_materials"),
+                (map + 8, 9, map, "renderer_materials_objects"),
+                (map + 8, 16, map, "renderer_materials_objects"),
+            ] {
+                let (mut scene, ..) = new();
+                scene.memory.pointer(place, value);
+                let wanted = (stage, address, "InvalidUnityRenderer");
+                scene.part_fails(index, PART, 0..0, wanted);
+            }
+        }
+    }
+}
+
+#[test]
+fn materials_are_not_guessed_in_another_version_of_unity() {
+    const PART: &str = "materials";
+    const STAGE: &str = "renderer_materials_layout";
+    const CODE: &str = "UnsupportedUnityRenderer";
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let index = version * 4 + 3;
+        let good = Scene::new();
+        let native = good.natives[index];
+        let follow = |distance: u64| {
+            let by = good.memory.word(distance) as i32;
+            (distance + 4).wrapping_add_signed(by.into())
+        };
+        let base = good.memory.word(native + 0x28);
+        let [count, get] = [0x20, 0x28].map(|slot| good.memory.word(base + slot));
+        let slot = good.memory.word(native) + 0x118;
+        let set = good.memory.word(slot);
+        let transform = follow(set + 20) + 0x58;
+        let lookup = follow(transform + 8) + 0x21;
+        // All of the code but the distances.
+        for (code, bytes) in [
+            (count, (0..7).chain(0..0)),
+            (get, (0..19).chain(0..0)),
+            (set, (0..20).chain(24..31)),
+            (transform, (0..8).chain(12..15)),
+            (lookup, (0..3).chain(7..15)),
+        ] {
+            for byte in bytes {
+                let mut scene = Scene::new();
+                scene.memory.put(code + byte, &[0xcc]);
+                scene.part_fails(index, PART, 0..0, (STAGE, code, CODE));
+            }
+            let wanted = (STAGE, code, "ReadFailed");
+            good.part_fails(index, PART, code..code + 1, wanted);
+        }
+        // The offsets of the other version.
+        let other = RENDERER_LAYOUTS[1 - version];
+        for (code, at, offset) in [
+            (count, 2, other.materials - 0x18),
+            (get, 3, other.materials - 0x28),
+            (transform, 3, other.transform),
+        ] {
+            assert_ne!(other.materials, layout.materials);
+            let mut scene = Scene::new();
+            scene.memory.put(code + at, &offset.to_le_bytes());
+            scene.part_fails(index, PART, 0..0, (STAGE, code, CODE));
+        }
+        for at in [base + 0x20, base + 0x28, slot, follow(lookup + 3)] {
+            let mut scene = Scene::new();
+            scene.memory.pointer(at, 0);
+            let wanted = (STAGE, at, "InvalidUnityRenderer");
+            scene.part_fails(index, PART, 0..0, wanted);
         }
     }
 }
