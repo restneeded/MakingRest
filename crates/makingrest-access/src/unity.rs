@@ -1695,6 +1695,13 @@ fn inspect_list(
 /// A component whose managed class is or inherits from `UnityEngine.Renderer` has a `renderer`
 /// instead, with its own `enabled` and with `visible`, which is what Unity's `isVisible` is. It is a
 /// `renderer_error` if its native object, the version of Unity or one of the two is not certain.
+/// It also has `bounds`, the `center` and `extents` in the world that Unity's `bounds` has. They are
+/// a `renderer_bounds_error` beside it if they are invalid or Unity has yet to compute them, as
+/// after its Transform has moved. One that is or inherits from `SkinnedMeshRenderer` has a `skin`:
+/// the native Transforms `root_bone` and `bones`, where the order is that of Unity and null is a
+/// bone that is not set. There are at most 512, and `bones_truncated` says whether it has more. If
+/// one of them is not certain, there is a `renderer_skin_error` instead. Neither error changes the
+/// flags.
 ///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
@@ -1809,7 +1816,7 @@ fn component_report(
             && let (Some(object), Ok(class)) = (object, class)
         {
             match renderer::is_renderer(root, class) {
-                Ok(true) => renderer::add_flags(root, object, class, Some(native), &mut out),
+                Ok(true) => renderer::add_state(root, object, class, Some(native), &mut out),
                 Ok(false) => {}
                 Err(error) => out["renderer_error"] = error,
             }

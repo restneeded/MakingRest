@@ -129,8 +129,9 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// does a class that is not loaded, and changes nothing else.
 ///
 /// An object whose class is or inherits from `UnityEngine.Renderer` has a `renderer` with whether its
-/// native object is `enabled` and `visible`, or a `renderer_error`, like a component in the report of
-/// [`inspect_game_object`](super::inspect_game_object). Neither changes `ok`.
+/// native object is `enabled` and `visible`, its `bounds`, and the `skin` of a SkinnedMeshRenderer, or
+/// a `renderer_error`, `renderer_bounds_error` or `renderer_skin_error`, like a component in the
+/// report of [`inspect_game_object`](super::inspect_game_object). None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }
@@ -263,7 +264,7 @@ fn add_renderer(
         renderer::is_renderer(root, class)
     };
     match found {
-        Ok(true) => renderer::add_flags(root, object, class, None, out),
+        Ok(true) => renderer::add_state(root, object, class, None, out),
         Ok(false) => {}
         // The report has the error of the class already.
         Err(_) if failed => {}

@@ -65,7 +65,22 @@ pub struct RendererLayout {
     pub node: u64,
     /// The bits at 0x11c each of which makes it visible.
     pub always_visible: u8,
+    /// Where `ResetWorldAABB` uses the update manager.
+    pub reset_bounds: u64,
+    /// What the mesh getter reads, and the vector of bones.
+    pub mesh: u32,
+    pub bones: u64,
+    /// Where the map of instance IDs is used, and the code around the distance to it.
+    pub objects: u64,
+    pub objects_code: (&'static [u8], &'static [u8]),
 }
+
+/// The type of every native Renderer here, and what its bounds are.
+pub const RENDERER_TYPE: u32 = 3;
+pub const RENDERER_BOUNDS: [f32; 6] = [1.5, -2.25, 1000.125, 0.5, 0.0, 3.75];
+
+/// The instance IDs of the bones of [`UnityMemory::renderers`].
+pub const RENDERER_BONES: [i32; 3] = [-1204, 77, i32::MIN + 5];
 
 /// Those of 6000.0 and 6000.3.
 pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
@@ -73,11 +88,24 @@ pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
         enabled: 0x1a8,
         node: 0x188,
         always_visible: 3,
+        reset_bounds: 0x69,
+        mesh: 0x1d8,
+        bones: 0x1e8,
+        objects: 0xf1,
+        objects_code: (
+            b"\x48\x8b\x2d",
+            b"\x4c\x89\x74\x24\x20\x89\x5c\x24\x40\x48\x85\xed\x74",
+        ),
     },
     RendererLayout {
         enabled: 0x1bc,
         node: 0x198,
         always_visible: 6,
+        reset_bounds: 0x70,
+        mesh: 0x1e8,
+        bones: 0x1f8,
+        objects: 0x2c0,
+        objects_code: (b"\x4c\x8b\x35", b"\x89\x5c\x24\x40\x4d\x85\xf6\x74"),
     },
 ];
 
@@ -239,12 +267,12 @@ impl UnityMemory {
     ) -> u64 {
         let native = self.component(object, class, 1);
         // It is larger than another component, and the last byte of its state is not at its end.
-        let large = self.allocate(0x200);
+        let large = self.allocate(0x240);
         for offset in [0x18, 0x20, 0x28] {
             self.pointer(large + offset, self.word(native + offset));
         }
         self.pointer(self.word(self.word(native + 0x18)) + 0x10, large);
-        let table = self.allocate(0x100);
+        let table = self.allocate(0x140);
         let getter = self.allocate(0x10);
         self.pointer(large, table);
         self.pointer(table + 0xc8, getter);
@@ -252,29 +280,165 @@ impl UnityMemory {
         self.put(getter + 3, &layout.enabled.to_le_bytes());
         self.put(getter + 7, &[0xc3]);
         self.put(large + u64::from(layout.enabled), &[u8::from(enabled)]);
-        // Every other bit there is set if this one is not.
-        let bits = if visible { 0x1000u32 } else { !0x1000 };
+        // Every other bit there is set if this one is not, but for the type.
+        let bits = if visible { 0x1000u32 } else { !0x103f } | RENDERER_TYPE;
         self.put(large + 0x118, &bits.to_le_bytes());
         self.put(large + 0x11c, &[!layout.always_visible]);
         self.put(large + layout.node, &5i32.to_le_bytes());
+
+        self.set_bounds(large, RENDERER_BOUNDS);
+        let manager = self.allocate(0x600);
+        let global = self.allocate(8);
+        self.pointer(global, manager);
+        let entry = manager + u64::from(RENDERER_TYPE) * 0x48;
+        self.put(entry, &[1]);
+        self.put(entry + 0x10, &9u32.to_le_bytes());
+        self.pointer(entry + 0x18, 0x600);
+        self.pointer(entry + 0x28, getter);
+        let reset = self.allocate(0x100);
+        self.pointer(table + 0x128, reset);
+        let node = (layout.node as u32).to_le_bytes();
+        let before = [b"\x83\xbf", &node[..], b"\xff\x74\x14\x48\x8b\x0d"].concat();
+        self.relative(
+            reset + layout.reset_bounds,
+            &before,
+            global,
+            b"\x48\x8b\xd7",
+        );
         large
     }
 
+    /// The center and the extents that a native Renderer has.
+    pub fn set_bounds(&mut self, native: u64, bounds: [f32; 6]) {
+        self.put(native + 0xb0, &bounds.map(f32::to_le_bytes).concat());
+    }
+
+    /// An instruction with its distance to `target`, and the code after it.
+    fn relative(&mut self, at: u64, before: &[u8], target: u64, after: &[u8]) {
+        let end = at + before.len() as u64 + 4;
+        let distance = (target.wrapping_sub(end) as i32).to_le_bytes();
+        self.put(at, &[before, &distance, after].concat());
+    }
+
+    /// The entry of the update manager for a native Renderer.
+    pub fn renderer_entry(&self, native: u64, layout: RendererLayout) -> u64 {
+        let distance = self.word(self.word(native) + 0x128) + layout.reset_bounds + 12;
+        let global = (distance + 4).wrapping_add_signed((self.word(distance) as i32).into());
+        self.word(global) + u64::from(RENDERER_TYPE) * 0x48
+    }
+
+    /// Transforms of one new hierarchy with these instance IDs.
+    pub fn bones(&mut self, ids: &[i32]) -> Vec<(i32, u64)> {
+        let object = self.allocate(0x80);
+        let mut bones = Vec::new();
+        let mut nodes = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            let native = self.allocate(0x40);
+            self.put(native + 8, &id.to_le_bytes());
+            bones.push((*id, native));
+            nodes.push((native, object, index as i32 - 1));
+        }
+        self.transforms(&nodes);
+        bones
+    }
+
+    /// Makes a native Renderer a SkinnedMeshRenderer with these instance IDs of its root bone and
+    /// its bones. `objects` are those that Unity knows. Returns its map of them.
+    pub fn skin(
+        &mut self,
+        native: u64,
+        layout: RendererLayout,
+        objects: &[(i32, u64)],
+        root_bone: i32,
+        bones: &[i32],
+    ) -> u64 {
+        let table = self.word(native);
+        let getter = self.allocate(0x10);
+        self.pointer(table + 0x130, getter);
+        let offset = layout.mesh.to_le_bytes();
+        self.put(getter, &[b"\x48\x8b\x81", &offset[..], b"\xc3"].concat());
+
+        let map = self.allocate(0x10);
+        let global = self.allocate(8);
+        self.pointer(global, map);
+        let (awake, filter) = (self.allocate(0x40), self.allocate(0x300));
+        self.pointer(table + 0x10, awake);
+        self.relative(awake + 0xf, b"\xf6\xc2\x04\x74\x05\xe8", filter, b"");
+        let (before, after) = layout.objects_code;
+        self.relative(filter + layout.objects, before, global, after);
+
+        // It is nearly full, so that many of them are not in their first bucket.
+        let capacity = (objects.len() + 1).next_power_of_two();
+        let buckets = self.allocate(capacity * 0x18);
+        self.pointer(map, buckets);
+        self.put(map + 8, &(capacity as u32 * 8 - 8).to_le_bytes());
+        for index in 0..capacity as u64 {
+            self.put(buckets + index * 0x18, &u32::MAX.to_le_bytes());
+        }
+        for (id, object) in objects {
+            let hash = (*id as u32).wrapping_mul(0x9e37_79b1);
+            let mut at = hash as usize / 8 % capacity;
+            let mut step = 1;
+            while self.word(buckets + at as u64 * 0x18) as u32 != u32::MAX {
+                at = (at + step) % capacity;
+                step += 1;
+            }
+            let bucket = buckets + at as u64 * 0x18;
+            self.put(bucket, &(hash & !3).to_le_bytes());
+            self.put(bucket + 8, &id.to_le_bytes());
+            self.pointer(bucket + 0x10, *object);
+        }
+
+        self.set_bones(native, layout, root_bone, bones);
+        map
+    }
+
+    /// Changes only what [`Self::skin`] has of the root bone and the bones.
+    pub fn set_bones(
+        &mut self,
+        native: u64,
+        layout: RendererLayout,
+        root_bone: i32,
+        bones: &[i32],
+    ) {
+        let data = match bones {
+            [] => 0,
+            _ => self.allocate(bones.len() * 4),
+        };
+        for (index, id) in bones.iter().enumerate() {
+            self.put(data + index as u64 * 4, &id.to_le_bytes());
+        }
+        self.pointer(native + layout.bones, data);
+        self.pointer(native + layout.bones + 0x10, bones.len() as u64);
+        self.put(native + layout.bones + 0x20, &root_bone.to_le_bytes());
+    }
+
     /// Makes what [`Self::scene`] has one GameObject with a Renderer of each pair of flags, in both
-    /// layouts. The first has the class SkinnedMeshRenderer, the others one of the game.
+    /// layouts. The first of each layout has a skin: one has the class SkinnedMeshRenderer, and the
+    /// other one of the game that inherits from it. The others have a class that does not.
     pub fn renderers(&mut self) -> Vec<u64> {
         let [.., renderer] = self.engine_classes();
         let skinned = self.class("UnityEngine", "SkinnedMeshRenderer", renderer);
+        let custom_skin = self.class("Game", "CustomSkin", skinned);
         let custom = self.class("Game", "Custom", renderer);
         let components = self.allocate(9 * 0x10);
         let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
-        // Readable, as the message of a failed read is not the same for every provider.
-        self.pointer(first + 0x28, HIERARCHY);
+        self.transforms(&[(first, ENTRY_OBJECT, -1)]);
+        let bones = self.bones(&RENDERER_BONES);
         let mut natives = vec![first];
         for layout in RENDERER_LAYOUTS {
             for flags in [[false, false], [false, true], [true, false], [true, true]] {
-                let class = if natives.len() == 1 { skinned } else { custom };
-                natives.push(self.renderer(ENTRY_OBJECT, class, layout, flags));
+                let class = match natives.len() {
+                    1 => skinned,
+                    5 => custom_skin,
+                    _ => custom,
+                };
+                let native = self.renderer(ENTRY_OBJECT, class, layout, flags);
+                if class != custom {
+                    let [a, b, c] = RENDERER_BONES;
+                    self.skin(native, layout, &bones, b, &[c, 0, a, c, b]);
+                }
+                natives.push(native);
             }
         }
         for (index, native) in natives.iter().enumerate() {
@@ -295,7 +459,16 @@ impl UnityMemory {
     /// Makes native components the Transforms of GameObjects in one new hierarchy. Each is the
     /// component, its GameObject, and the index of its parent here or -1.
     pub fn transforms(&mut self, nodes: &[(u64, u64, i32)]) {
-        let hierarchy = self.allocate(0x40);
+        let hierarchy = self.allocate(0x60);
+        // What has changed of each Transform, and the systems that want to know.
+        for offset in [0x48, 0x50] {
+            let bits = self.allocate(nodes.len() * 8);
+            self.pointer(hierarchy + offset, bits);
+        }
+        let listening = self.word(hierarchy + 0x50);
+        for index in 0..nodes.len() as u64 {
+            self.pointer(listening + index * 8, 0x200);
+        }
         let parents = self.allocate(nodes.len() * 4);
         let pointers = self.allocate(nodes.len() * 8);
         self.counts(hierarchy, nodes.len() as i32);

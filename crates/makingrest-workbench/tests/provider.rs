@@ -3733,10 +3733,19 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
+    const STATES: [&str; 4] = [
+        "renderer",
+        "renderer_error",
+        "renderer_bounds_error",
+        "renderer_skin_error",
+    ];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.renderers();
-        // The last is destroyed.
+        // The last is destroyed, one has bounds that are none, and a bone is not known to Unity.
         memory.pointer(memory.managed_of(natives[7]) + 0x10, 0);
+        memory.set_bounds(natives[2], [f32::NAN; 6]);
+        let bones = [unity_memory::RENDERER_BONES[0], 5];
+        memory.set_bones(natives[4], unity_memory::RENDERER_LAYOUTS[1], 0, &bones);
         natives
     };
     let (env, mount) = Env::with_unity_scene(|memory| {
@@ -3759,7 +3768,7 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
         ];
         let mut local = local_env.dma_ok(&mount, &args);
         move_back(&mut local, moved, memory.0.len() as u64);
-        for name in ["objects", "components", "renderer", "renderer_error"] {
+        for name in ["objects", "components"].iter().chain(&STATES) {
             assert_eq!(local.get(name), dma.get(name), "{name}");
         }
         dma
@@ -3770,15 +3779,24 @@ fn renderer_states_read_the_same_from_a_process_and_through_dma() {
     for (index, native) in natives.iter().enumerate() {
         let component = &single["components"][index + 1];
         let managed = read("unity-managed", "--addr", memory.managed_of(*native));
-        for name in ["renderer", "renderer_error"] {
+        for name in STATES {
             assert_eq!(component.get(name), managed.get(name), "{name}");
         }
         if index == 7 {
             let code = &managed["renderer_error"]["error"]["code"];
             assert_eq!(code, "NullUnityRenderer", "{managed}");
         } else {
-            let wanted = json!({"enabled": index & 2 != 0, "visible": index & 1 != 0});
-            assert_eq!(managed["renderer"], wanted, "{managed}");
+            let state = &managed["renderer"];
+            assert_eq!(state["enabled"], index & 2 != 0, "{managed}");
+            assert_eq!(state["visible"], index & 1 != 0, "{managed}");
+            assert_eq!(state.get("bounds").is_some(), index != 2, "{managed}");
+            assert_eq!(state.get("skin").is_some(), index == 0, "{managed}");
+            let code =
+                |part: &str| managed[format!("renderer_{part}_error")]["error"]["code"].clone();
+            let wanted = (index == 2).then_some("InvalidUnityRenderer");
+            assert_eq!(code("bounds"), json!(wanted), "{managed}");
+            let wanted = (index == 4).then_some("MissingUnityBone");
+            assert_eq!(code("skin"), json!(wanted), "{managed}");
         }
     }
     std::hint::black_box(&words);

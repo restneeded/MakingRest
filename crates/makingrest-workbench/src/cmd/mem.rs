@@ -83,7 +83,11 @@ pub enum MemCmd {
     /// whose managed class inherits from `UnityEngine.Behaviour` has its own state `enabled`; no
     /// other has one. One that inherits from `UnityEngine.Renderer` has a `renderer` with its
     /// `enabled` and `visible` (Unity's `isVisible`), in Unity 6000.0 and 6000.3. Each can be an
-    /// `instance_id_error`, `enabled_error` or `renderer_error` instead.
+    /// `instance_id_error`, `enabled_error` or `renderer_error` instead. `renderer` also has the
+    /// world `bounds` (`center` and `extents`), and for a SkinnedMeshRenderer a `skin` with the
+    /// native Transforms `root_bone` and up to 512 `bones` in Unity's order, null where none is set.
+    /// A `renderer_bounds_error`, as while Unity has yet to update them, or `renderer_skin_error`
+    /// leaves the rest of it.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
@@ -106,7 +110,7 @@ pub enum MemCmd {
     /// storage of the class that declares them, and are `static_unavailable` if it has none yet.
     /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
     /// nor enums and structs whose class is not found, as `value_state` says. A Renderer also has
-    /// its `renderer` state or a `renderer_error`, as in `mem unity-gameobjects`.
+    /// its `renderer` state or the errors of it, as in `mem unity-gameobjects`.
     UnityManaged(MemUnityManagedArgs),
     /// Save what `mem unity-managed` reports about one managed object, or only the parts at the
     /// `--select` paths, under a tag for `mem unity-diff`. If it fails, an earlier snapshot of that

@@ -73,9 +73,16 @@ impl Scene {
         report
     }
 
+    /// Only the flags of [`Self::state`].
+    #[track_caller]
+    fn flags(&self, index: usize) -> Value {
+        let state = self.state(index);
+        json!({"enabled": state["enabled"], "visible": state["visible"]})
+    }
+
     /// The state in both reports of one Renderer.
     #[track_caller]
-    fn states(&self, index: usize) -> Value {
+    fn state(&self, index: usize) -> Value {
         let [component, managed] = [self.component(index, 0..0), self.managed(index, 0..0)];
         assert_eq!(component["renderer"], managed["renderer"], "{managed}");
         for report in [&component, &managed] {
@@ -84,6 +91,38 @@ impl Scene {
             assert!(report.get("enabled_error").is_none(), "{report}");
         }
         component["renderer"].clone()
+    }
+
+    /// What is an error of its own in both reports of one Renderer, which has all else that it has
+    /// without `hole`.
+    #[track_caller]
+    fn part_errors(&self, index: usize, part: &str, hole: Range<u64>) -> [Value; 2] {
+        let mut wanted = Scene::new().state(index);
+        wanted.as_object_mut().unwrap().remove(part).unwrap();
+        let reports = [
+            self.component(index, hole.clone()),
+            self.managed(index, hole),
+        ];
+        reports.map(|report| {
+            assert_eq!(report["renderer"], wanted, "{report}");
+            for (name, here) in [("bounds", part == "bounds"), ("skin", part == "skin")] {
+                let error = report.get(format!("renderer_{name}_error"));
+                assert_eq!(error.is_some(), here, "{report}");
+            }
+            assert!(report.get("renderer_error").is_none(), "{report}");
+            report[format!("renderer_{part}_error")].clone()
+        })
+    }
+
+    /// Checks the stage, address and code of [`Self::part_errors`].
+    #[track_caller]
+    fn part_fails(&self, index: usize, part: &str, hole: Range<u64>, wanted: (&str, u64, &str)) {
+        let (stage, address, code) = wanted;
+        for error in self.part_errors(index, part, hole) {
+            assert_eq!(error["stage"], stage, "{error}");
+            assert_eq!(error["address"], hex(address), "{error}");
+            assert_eq!(error["error"]["code"], code, "{error}");
+        }
     }
 
     /// The error in both reports of one Renderer.
@@ -96,6 +135,8 @@ impl Scene {
         reports.map(|report| {
             assert!(report.get("renderer").is_none(), "{report}");
             assert!(report["renderer_error"].is_object(), "{report}");
+            assert!(report.get("renderer_bounds_error").is_none(), "{report}");
+            assert!(report.get("renderer_skin_error").is_none(), "{report}");
             report["renderer_error"].clone()
         })
     }
@@ -117,7 +158,7 @@ fn a_renderer_has_its_own_flags_in_each_version() {
                 scene.memory.put(scene.natives[index] + 0x28, &[behaviour]);
                 let [enabled, visible] = FLAGS[index % 4];
                 let wanted = json!({"enabled": enabled, "visible": visible});
-                assert_eq!(scene.states(index), wanted, "{index}");
+                assert_eq!(scene.flags(index), wanted, "{index}");
             }
         }
         let skinned = scene.component(0, 0..0);
@@ -137,18 +178,18 @@ fn visible_is_what_the_getter_of_each_version_says() {
         for bit in (0..8).map(|bit| 1u8 << bit) {
             scene.memory.put(native + 0x11c, &[bit]);
             let visible = layout.always_visible & bit != 0;
-            assert_eq!(scene.states(index)["visible"], visible, "{bit}");
+            assert_eq!(scene.flags(index)["visible"], visible, "{bit}");
         }
         // What is not in the renderer scene is not visible whatever the bits are.
         scene.memory.put(native + 0x118, &[0xff; 5]);
-        assert_eq!(scene.states(index)["visible"], true);
+        assert_eq!(scene.flags(index)["visible"], true);
         scene
             .memory
             .put(native + layout.node, &(-1i32).to_le_bytes());
         let wanted = json!({"enabled": true, "visible": false});
-        assert_eq!(scene.states(index), wanted);
+        assert_eq!(scene.flags(index), wanted);
         scene.memory.put(native + layout.node, &0i32.to_le_bytes());
-        assert_eq!(scene.states(index)["visible"], true);
+        assert_eq!(scene.flags(index)["visible"], true);
     }
 }
 
@@ -315,4 +356,310 @@ fn what_is_no_renderer_has_no_flags() {
     let component = scene.component(3, 0..0);
     assert!(component.get("renderer").is_none(), "{component}");
     assert!(component.get("renderer_error").is_none(), "{component}");
+}
+
+#[test]
+fn a_renderer_has_its_world_bounds_and_only_a_skinned_one_has_bones() {
+    let scene = Scene::new();
+    for index in 0..8 {
+        let state = scene.state(index);
+        let wanted = json!({"center": [1.5, -2.25, 1000.125], "extents": [0.5, 0.0, 3.75]});
+        assert_eq!(state["bounds"], wanted, "{state}");
+        for report in [scene.component(index, 0..0), scene.managed(index, 0..0)] {
+            assert!(report.get("renderer_bounds_error").is_none(), "{report}");
+            assert!(report.get("renderer_skin_error").is_none(), "{report}");
+        }
+        let Some(skin) = state.get("skin") else {
+            assert!(index % 4 != 0, "{state}");
+            continue;
+        };
+        assert!(index % 4 == 0, "{state}");
+        // The native Transforms, in the order of the slots.
+        let id = |bone: &Value| {
+            let text = bone.as_str()?.strip_prefix("0x").unwrap();
+            let native = u64::from_str_radix(text, 16).unwrap();
+            Some(scene.memory.word(native + 8) as i32)
+        };
+        let [a, b, c] = RENDERER_BONES;
+        assert_eq!(id(&skin["root_bone"]), Some(b), "{skin}");
+        let bones: Vec<_> = skin["bones"].as_array().unwrap().iter().map(id).collect();
+        assert_eq!(bones, [Some(c), None, Some(a), Some(c), Some(b)], "{skin}");
+        assert_eq!(skin["bones_truncated"], false, "{skin}");
+        assert_eq!(skin.as_object().unwrap().len(), 3, "{skin}");
+    }
+    let class = json!({"name": "CustomSkin", "namespace": "Game"});
+    assert_eq!(scene.component(4, 0..0)["managed_type"], class);
+}
+
+#[test]
+fn bounds_that_are_invalid_or_unreadable_are_an_error() {
+    for index in [0, 7] {
+        for (slot, value) in [
+            (0, f32::NAN),
+            (1, f32::INFINITY),
+            (2, f32::NEG_INFINITY),
+            (3, f32::NAN),
+            (4, f32::INFINITY),
+            (5, -0.5),
+        ] {
+            let mut scene = Scene::new();
+            let at = scene.natives[index] + 0xb0;
+            let mut bounds = RENDERER_BOUNDS;
+            bounds[slot] = value;
+            scene.memory.set_bounds(scene.natives[index], bounds);
+            scene.part_fails(
+                index,
+                "bounds",
+                0..0,
+                ("renderer_bounds", at, "InvalidUnityRenderer"),
+            );
+            let [error, _] = scene.part_errors(index, "bounds", 0..0);
+            assert_eq!(error["value"][slot], value.to_string(), "{error}");
+        }
+        let scene = Scene::new();
+        let at = scene.natives[index] + 0xb0;
+        let wanted = ("renderer_bounds", at, "ReadFailed");
+        scene.part_fails(index, "bounds", at + 20..at + 24, wanted);
+    }
+}
+
+#[test]
+fn bounds_that_unity_has_yet_to_compute_are_an_error() {
+    const PENDING: &str = "PendingUnityRendererBounds";
+    const STAGE: &str = "renderer_bounds_update";
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let index = version * 4 + 3;
+        let good = Scene::new();
+        let native = good.natives[index];
+        let entry = good.memory.renderer_entry(native, layout);
+        let hierarchy = good
+            .memory
+            .word(good.memory.transform_of(ENTRY_OBJECT) + 0x28);
+        let [changed, listening] = [0x48, 0x50].map(|offset| good.memory.word(hierarchy + offset));
+
+        for (at, value, address) in [
+            // Either of what the entry looks for.
+            (changed, 0x200, changed),
+            (changed, 0x400, changed),
+            (listening, !0x200, listening),
+            (hierarchy, entry, hierarchy),
+            (entry, 0, native + 0xb0),
+        ] {
+            let mut scene = Scene::new();
+            scene.memory.pointer(at, value);
+            scene.part_fails(index, "bounds", 0..0, (STAGE, address, PENDING));
+            // Unity has nothing to compute them with.
+            scene.memory.pointer(entry + 0x28, 0);
+            assert_eq!(scene.state(index), good.state(index));
+        }
+
+        // What has changed for another system does not matter.
+        let mut scene = Scene::new();
+        scene.memory.pointer(changed, !0x600);
+        assert_eq!(scene.state(index), good.state(index));
+
+        // One of these that is not readable is not taken for one that is up to date.
+        for at in [changed, listening, hierarchy, entry] {
+            good.part_fails(index, "bounds", at..at + 1, (STAGE, at, "ReadFailed"));
+        }
+        let mut scene = Scene::new();
+        scene.memory.put(native + 0x118, &0x103fu32.to_le_bytes());
+        let wanted = (STAGE, native + 0x118, "InvalidUnityRenderer");
+        scene.part_fails(index, "bounds", 0..0, wanted);
+    }
+}
+
+#[test]
+fn the_slots_of_a_skin_keep_their_order() {
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let index = version * 4;
+        let mut scene = Scene::new();
+        let native = scene.natives[index];
+        let ids: Vec<i32> = (1..=600).map(|id| id * -2).collect();
+        let objects = scene.memory.bones(&ids);
+        let of = |id: i32| hex(objects[(id / -2 - 1) as usize].1);
+        scene.memory.skin(native, layout, &objects, 0, &[]);
+        let wanted = json!({"root_bone": null, "bones": [], "bones_truncated": false});
+        assert_eq!(scene.state(index)["skin"], wanted);
+
+        let slots = [-40, 0, -2, -40, 0, 0, -38, -2];
+        scene.memory.set_bones(native, layout, 0, &slots);
+        let bones: Vec<_> = slots
+            .iter()
+            .map(|id| if *id == 0 { Value::Null } else { of(*id) })
+            .collect();
+        let wanted = json!({"root_bone": null, "bones": bones, "bones_truncated": false});
+        assert_eq!(scene.state(index)["skin"], wanted);
+
+        // Another Renderer shares them, and has a root that is none of its bones.
+        let other = if index == 0 { 4 } else { 0 };
+        let other_layout = RENDERER_LAYOUTS[1 - version];
+        let other_native = scene.natives[other];
+        scene
+            .memory
+            .skin(other_native, other_layout, &objects, -1200, &slots);
+        let wanted = json!({"root_bone": of(-1200), "bones": bones, "bones_truncated": false});
+        assert_eq!(scene.state(other)["skin"], wanted);
+
+        for count in [511, 512, 513, 600] {
+            let mut slots: Vec<i32> = ids[..count].iter().rev().copied().collect();
+            // What is not shown is not looked at.
+            if count > 512 {
+                slots[512] = 12345;
+            }
+            scene.memory.set_bones(native, layout, -2, &slots);
+            let skin = &scene.state(index)["skin"];
+            let bones: Vec<_> = slots.iter().take(512).map(|id| of(*id)).collect();
+            assert_eq!(skin["bones"], json!(bones), "{count}");
+            assert_eq!(skin["bones_truncated"], count > 512, "{count}");
+            assert_eq!(skin["root_bone"], of(-2));
+        }
+    }
+}
+
+#[test]
+fn a_bone_that_is_not_certain_is_an_error() {
+    const STAGE: &str = "renderer_skin_bone";
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let index = version * 4;
+        let new = || {
+            let mut scene = Scene::new();
+            let bones = scene.memory.bones(&[10, 20, 30]);
+            let native = scene.natives[index];
+            let map = scene
+                .memory
+                .skin(native, layout, &bones, 10, &[0, 30, 20, 30]);
+            let bones: Vec<u64> = bones.iter().map(|(_, native)| *native).collect();
+            (scene, map, bones)
+        };
+        let (good, map, bones) = new();
+        let native = good.natives[index];
+        assert_eq!(good.state(index)["skin"]["bones"][1], hex(bones[2]));
+
+        // Unity does not have it, as when it is destroyed.
+        for (root, slots, name, value) in [
+            (999, &[20][..], "root_bone", json!(true)),
+            (10, &[0, 20, 999, 999], "bone", json!(2)),
+        ] {
+            let (mut scene, ..) = new();
+            scene.memory.set_bones(native, layout, root, slots);
+            let wanted = (STAGE, 0, "MissingUnityBone");
+            scene.part_fails(index, "skin", 0..0, wanted);
+            let [error, _] = scene.part_errors(index, "skin", 0..0);
+            assert_eq!(error["instance_id"], 999, "{error}");
+            assert_eq!(error[name], value, "{error}");
+        }
+
+        // The memory of the bone is that of another object now.
+        let (mut scene, ..) = new();
+        scene.memory.put(bones[1] + 8, &21i32.to_le_bytes());
+        let wanted = (STAGE, bones[1], "UnityTransformMismatch");
+        scene.part_fails(index, "skin", 0..0, wanted);
+        // It has no hierarchy, or has the place of another Transform there.
+        for (at, value) in [(0x28, 0), (0x30, 0)] {
+            let (mut scene, ..) = new();
+            scene.memory.pointer(bones[1] + at, value);
+            scene.part_fails(index, "skin", 0..0, wanted);
+            let [error, _] = scene.part_errors(index, "skin", 0..0);
+            assert!(error["cause"].is_object(), "{error}");
+            assert_eq!(error["bone"], 2, "{error}");
+        }
+        // It is a component, but no Transform.
+        let (mut scene, ..) = new();
+        let renderer = scene.natives[index + 1];
+        scene.memory.put(renderer + 8, &40i32.to_le_bytes());
+        scene
+            .memory
+            .skin(native, layout, &[(40, renderer)], 40, &[]);
+        let wanted = (STAGE, renderer, "UnityTransformMismatch");
+        scene.part_fails(index, "skin", 0..0, wanted);
+
+        // What leads to the bones is not readable or not valid.
+        let data = good.memory.word(native + layout.bones);
+        for (at, address, stage) in [
+            (
+                native + layout.bones,
+                native + layout.bones,
+                "renderer_skin_bones",
+            ),
+            (data, data, "renderer_skin_bones"),
+            (map, map, "renderer_skin_objects"),
+            (bones[2] + 8, bones[2] + 8, STAGE),
+        ] {
+            good.part_fails(index, "skin", at..at + 1, (stage, address, "ReadFailed"));
+        }
+        for (at, value, address, stage) in [
+            (
+                layout.bones,
+                1,
+                native + layout.bones,
+                "renderer_skin_bones",
+            ),
+            (
+                layout.bones + 0x10,
+                u64::MAX,
+                native + layout.bones,
+                "renderer_skin_bones",
+            ),
+            (map + 8 - native, 9, map, "renderer_skin_objects"),
+            (map + 8 - native, 16, map, "renderer_skin_objects"),
+        ] {
+            let (mut scene, ..) = new();
+            scene.memory.pointer(native + at, value);
+            let wanted = (stage, address, "InvalidUnityRenderer");
+            scene.part_fails(index, "skin", 0..0, wanted);
+        }
+
+        // All buckets had another object once, so that none ends the search.
+        let (mut scene, ..) = new();
+        let buckets = scene.memory.word(map);
+        for bucket in 0..4 {
+            let deleted = (-2i32).to_le_bytes();
+            scene.memory.put(buckets + bucket * 0x18, &deleted);
+        }
+        let wanted = ("renderer_skin_objects", map, "InvalidUnityRenderer");
+        scene.part_fails(index, "skin", 0..0, wanted);
+    }
+}
+
+#[test]
+fn code_of_another_version_leaves_the_flags() {
+    const CODE: &str = "UnsupportedUnityRenderer";
+    for (version, layout) in RENDERER_LAYOUTS.into_iter().enumerate() {
+        let index = version * 4;
+        let good = Scene::new();
+        let table = good.memory.word(good.natives[index]);
+        let [reset, mesh, awake] = [0x128, 0x130, 0x10].map(|slot| good.memory.word(table + slot));
+        let reset = reset + layout.reset_bounds;
+        for (at, part, stage, address) in [
+            (reset, "bounds", "renderer_bounds_layout", reset),
+            (reset + 2, "bounds", "renderer_bounds_layout", reset),
+            (reset + 16, "bounds", "renderer_bounds_layout", reset),
+            (mesh + 3, "skin", "renderer_skin_layout", mesh),
+            (mesh + 7, "skin", "renderer_skin_layout", mesh),
+            (awake + 0xf, "skin", "renderer_skin_layout", awake + 0xf),
+        ] {
+            let mut scene = Scene::new();
+            scene.memory.put(at, &[0xcc]);
+            scene.part_fails(index, part, 0..0, (stage, address, CODE));
+        }
+        for (slot, part) in [(0x128, "bounds"), (0x130, "skin"), (0x10, "skin")] {
+            let mut scene = Scene::new();
+            scene.memory.pointer(table + slot, 0);
+            let stage = format!("renderer_{part}_layout");
+            let wanted = (&stage[..], table + slot, "InvalidUnityRenderer");
+            scene.part_fails(index, part, 0..0, wanted);
+        }
+
+        // The code around the map, which is not the same in the two.
+        let call = (awake + 0x15) as i64;
+        let distance = good.memory.word(awake + 0x15) as i32;
+        let code = (call + 4 + i64::from(distance)) as u64 + layout.objects;
+        for at in [code, code + 7] {
+            let mut scene = Scene::new();
+            scene.memory.put(at, &[0xcc]);
+            let wanted = ("renderer_skin_layout", code, CODE);
+            scene.part_fails(index, "skin", 0..0, wanted);
+        }
+    }
 }
