@@ -3,6 +3,7 @@
 // for makingrest-wb and prints the frames that PROBE_MODE asks for.
 #include "scene_provider.hpp"
 #include "scene_provider.hpp"
+#include "finishing_provider.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -523,6 +524,28 @@ static void check_clock() {
     }
 }
 
+static void check_finishing_parser() {
+    std::uint64_t entity = 0;
+    std::vector<makingrest_finishing::Candidate> joints;
+    std::array<std::optional<std::uint64_t>, 22> selected;
+    makingrest_finishing::Links links;
+    std::string line = R"({"frame":{"entity":99,"joints":[{"id":1234,"name":"head","screen":{"x":4,"y":5}}]},)"
+                       R"("selected":[)";
+    for (int index = 0; index < 22; ++index) line += index == 4 ? "1234," : "null,";
+    line.pop_back();
+    line += R"(],"semantic_links":[[0,4]]})";
+    const bool read = makingrest_finishing::detail::read_line(line, entity, joints, selected, links);
+    check(read && entity == 99 && joints.size() == 1 && joints[0].id == 1234 &&
+              joints[0].name == "head" && joints[0].screen && joints[0].screen->x == 4 &&
+              selected[4] == std::optional<std::uint64_t>(1234) && links.size() == 1,
+          "a finishing frame has candidates, selection and semantic links");
+    const bool kept = !makingrest_finishing::detail::read_line(
+        R"({"frame":{"entity":99,"joints":[]},"selected":[],"semantic_links":[]})",
+        entity, joints, selected, links);
+    check(kept && joints.size() == 1 && links.size() == 1,
+          "a malformed finishing frame changes nothing");
+}
+
 static const wchar_t kAlive[] = L"Local\\makingrest-scene-probe";
 
 static std::string environment(const char* name) {
@@ -825,6 +848,7 @@ int main(int argc, char** argv) {
     check_drawing();
     check_generations();
     check_clock();
+    check_finishing_parser();
     check_process();
     return g_failed;
 }

@@ -4,8 +4,10 @@
 #ifdef MAKINGREST_OVERLAY
 #include "overlay.hpp"
 #include "scene_provider.hpp"
+#include "finishing_provider.hpp"
 
 static makingrest_scene::Provider g_scene;
+static makingrest_finishing::Provider g_finishing;
 
 // Runs once per frame after the generated menu is drawn. `state` holds its widget values.
 static void on_frame(makingrest_overlay::State& state) {
@@ -15,6 +17,12 @@ static void on_frame(makingrest_overlay::State& state) {
     // The world and head markers and the skeleton of each entity, colored by its visibility.
     makingrest_scene::draw(*ImGui::GetBackgroundDrawList(),
                            g_scene.update(pixels(display.x), pixels(display.y)));
+    if (ImGui::IsKeyPressed(ImGuiKey_F6)) g_finishing.toggle();
+    g_finishing.update(pixels(display.x), pixels(display.y), g_scene);
+    if (g_finishing.active()) {
+        makingrest_overlay_menu_visible() = true;
+        g_finishing.draw();
+    }
 }
 #endif
 

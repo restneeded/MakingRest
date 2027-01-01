@@ -624,10 +624,31 @@ impl Finishing {
                 _ => None,
             })
             .unwrap_or_default();
-        Self {
-            selected: frame.proposal.clone(),
-            links,
+        let mut selected = frame.proposal.clone();
+        let overrides = visual
+            .roles
+            .iter()
+            .find(|role| role.role == "bone_links")
+            .and_then(|role| match &role.location {
+                Location::Links { joint_names, .. } => Some(joint_names),
+                _ => None,
+            });
+        if let Some(overrides) = overrides {
+            for (index, name) in overrides.iter().enumerate().take(22) {
+                if let Some(name) = name {
+                    let mut matches = frame
+                        .joints
+                        .iter()
+                        .filter(|joint| joint.name.as_deref() == Some(name))
+                        .map(|joint| joint.id);
+                    selected[index] = match matches.next() {
+                        Some(id) if matches.next().is_none() => Some(id),
+                        _ => None,
+                    };
+                }
+            }
         }
+        Self { selected, links }
     }
 
     fn select(&mut self, joint: u32, id: Option<u64>) -> WbResult<()> {

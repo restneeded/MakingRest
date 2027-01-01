@@ -697,6 +697,31 @@ public:
         return points_;
     }
 
+    static std::wstring workbench_path() { return workbench(); }
+
+    // The visible entity nearest to a pointer, for candidate finishing.
+    std::optional<std::uint64_t> pick(float x, float y) const {
+        std::optional<std::uint64_t> found;
+        float nearest = 30.0f * 30.0f;
+        for (const ScenePoint& point : points_) {
+            const auto test = [&](const ScreenPoint& screen) {
+                const float dx = screen.x - x, dy = screen.y - y;
+                const float distance = dx * dx + dy * dy;
+                if (distance <= nearest) {
+                    nearest = distance;
+                    found = point.entity;
+                }
+            };
+            if (point.world) test(*point.world);
+            if (point.head) test(*point.head);
+            for (const SceneLink& link : point.links) {
+                test(link.from.screen);
+                test(link.to.screen);
+            }
+        }
+        return found;
+    }
+
 private:
     static constexpr ULONGLONG kRetryMs = 500;
     static constexpr DWORD kPipeBytes = 1u << 20;
