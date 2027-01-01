@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 /// Where an `Il2CppClass` has its own by-value type and by-reference type, which it embeds, and
 /// its pointer to itself. They are valid in every class, also in one that is not initialized.
-const BYVAL_ARG: usize = 0x20;
+pub(super) const BYVAL_ARG: usize = 0x20;
 const THIS_ARG: usize = 0x30;
 const KLASS: usize = 0x78;
 
@@ -75,6 +75,25 @@ impl ValueClass {
             integer: (kind == ClassKind::Enum).then(|| enum_integer(root, class)),
         })
     }
+
+    /// The identity of an enum or a struct, null for other classes.
+    pub(super) fn identity(&self) -> &Value {
+        &self.chain[0].1
+    }
+
+    /// The size of an enum, which is that of its integer. `None` for other classes.
+    pub(super) fn enum_size(&self) -> Result<Option<usize>, Value> {
+        let Some(integer) = &self.integer else {
+            return Ok(None);
+        };
+        integer
+            .clone()
+            .map(|ty| ty.fixed_size())
+            .map_err(|mut error| {
+                error["enum_type"] = self.identity().clone();
+                error
+            })
+    }
 }
 
 /// The class that embeds `ty` as its own by-value type, or `None` if no class does.
@@ -103,7 +122,7 @@ pub(super) fn read_value_type(
     address: u64,
     class: &ValueClass,
 ) -> Result<FieldValue, Value> {
-    let identity = &class.chain[0].1;
+    let identity = class.identity();
     let integer = match (class.kind, &class.integer) {
         (ClassKind::Unknown, _) => return Ok(FieldValue::Skipped("value_type_unresolved")),
         (ClassKind::Enum, Some(integer)) => integer.clone(),
@@ -121,7 +140,7 @@ pub(super) fn read_value_type(
             return Err(invalid_class("managed_value_class", class.class, message));
         }
     };
-    match integer.and_then(|ty| read_scalar(reader.root, address, 0, ty)) {
+    match integer.and_then(|ty| read_scalar(reader.root, address, ty)) {
         Ok(value) => Ok(FieldValue::Read(
             json!({"enum_type": identity, "value": value}),
         )),

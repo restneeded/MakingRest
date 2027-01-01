@@ -649,7 +649,7 @@ fn references_name_their_concrete_class_only() {
         &[
             ("class", 0x10, CLASS, 0),
             ("object", 0x18, OBJECT_TYPE, 0),
-            ("array", 0x20, SZARRAY, element),
+            ("base", 0x20, CLASS, 0),
             ("null", 0x28, CLASS, 0),
             ("pointer", 0x30, 0x0f << 16, element),
             ("function", 0x38, 0x1b << 16, 0),
@@ -1637,5 +1637,484 @@ fn the_fields_of_a_repeated_struct_are_read_once() {
         let leaf = &middle["fields"][b]["value"];
         assert_eq!(leaf["fields"][0]["value"], 0, "{report}");
     }
+    assert_eq!(memory.2.get(), 1);
+}
+
+impl Inline {
+    /// Makes the first field an array with elements of the type at `element`, and `next` stays.
+    /// Returns the array, which has these bytes for its elements.
+    fn array(&mut self, element: u64, length: u64, bytes: &[u8]) -> u64 {
+        let memory = &mut self.memory;
+        let class = memory.class("Game", "Item[]", self.system[0]);
+        memory.own_type(class, SZARRAY, element);
+        let array = memory.allocate(0x20 + bytes.len());
+        memory.instance_at(array, class);
+        memory.pointer(array + 0x18, length);
+        memory.put(array + 0x20, bytes);
+        let ty = memory.managed_type(SZARRAY, element);
+        memory.field_type(self.owner, 0, ty);
+        let fields = memory.field_array(self.owner);
+        memory.put(fields + 0x18, &0x18i32.to_le_bytes());
+        memory.pointer(self.object + 0x18, array);
+        array
+    }
+
+    /// An array of pointers.
+    fn pointers(&mut self, element: u64, pointers: &[u64]) -> u64 {
+        let bytes: Vec<u8> = pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
+        self.array(element, pointers.len() as u64, &bytes)
+    }
+
+    /// The state of an array whose elements are not read. It has its length, and no items.
+    fn assert_array_state(&self, state: &str, length: u64) -> Value {
+        let field = self.field();
+        assert_eq!(field["value_state"], state, "{field}");
+        assert_eq!(field["array"]["length"], length, "{field}");
+        assert!(field["array"].get("items").is_none(), "{field}");
+        field["array"].clone()
+    }
+}
+
+/// An array of elements with this type code.
+fn elements_of(bits: u32, length: u64, bytes: &[u8]) -> Inline {
+    let mut inline = Inline::new("Unused", 1);
+    let element = inline.memory.managed_type(bits, 3);
+    inline.array(element, length, bytes);
+    inline
+}
+
+/// The values of the items, whose indexes have to be right.
+fn item_values(array: &Value) -> Vec<Value> {
+    let items = array["items"].as_array().unwrap();
+    assert_eq!(array["returned"], items.len(), "{array}");
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item["index"], index, "{array}");
+        assert_eq!(item.as_object().unwrap().len(), 2, "{array}");
+    }
+    items.iter().map(|item| item["value"].clone()).collect()
+}
+
+#[test]
+fn arrays_of_every_primitive_decode() {
+    macro_rules! check {
+        ($($code:literal: $ty:ty),*) => {$(
+            let values = [<$ty>::MIN, 0 as $ty, 1 as $ty, <$ty>::MAX];
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            for flags in [0, VALUE_TYPE] {
+                let field = elements_of($code << 16 | flags, 4, &bytes).field();
+                let expected: Vec<_> = values.iter().map(|v| json!(v)).collect();
+                assert_eq!(item_values(&field["value"]), expected, "{field}");
+            }
+        )*};
+    }
+    check!(
+        0x04: i8, 0x05: u8, 0x06: i16, 0x07: u16, 0x08: i32, 0x09: u32, 0x0a: i64, 0x0b: u64,
+        0x0d: f64, 0x18: i64, 0x19: u64
+    );
+    let bytes: Vec<u8> = [-0.5f32, f32::NAN, 2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let field = elements_of(0x0c << 16, 3, &bytes).field();
+    let values = item_values(&field["value"]);
+    assert_eq!(values, [json!(-0.5), json!("NaN"), json!(2.0)]);
+    let field = elements_of(0x02 << 16, 3, &[0, 1, 2]).field();
+    assert_eq!(item_values(&field["value"]), [false, true, true]);
+    let field = elements_of(0x03 << 16, 2, &[0xac, 0x20, 0, 0xd8]).field();
+    assert_eq!(
+        item_values(&field["value"]),
+        [
+            json!({"code_unit": 0x20ac, "text": "€"}),
+            json!({"code_unit": 0xd800})
+        ]
+    );
+}
+
+#[test]
+fn an_array_has_its_address_class_length_and_element_type() {
+    let mut inline = Inline::new("Unused", 1);
+    let element = inline.memory.managed_type(INT, 3);
+    let array = inline.array(element, 1, &[7, 0, 0, 0]);
+    let class = u64::from_le_bytes(inline.memory.read(array, 8).unwrap().try_into().unwrap());
+    assert_eq!(
+        inline.field()["value"],
+        json!({
+            "address": hex(array),
+            "managed_class": hex(class),
+            "managed_type": {"name": "Item[]", "namespace": "Game"},
+            "length": 1,
+            "returned": 1,
+            "truncated": false,
+            "element_type": {
+                "address": hex(element), "code": "0x8", "kind": "i4", "data": "0x3",
+                "bits": "0x00080000", "byref": false, "value_type": true,
+            },
+            "items": [{"index": 0, "value": 7}],
+        })
+    );
+}
+
+#[test]
+fn null_and_empty_arrays_differ() {
+    let mut inline = elements_of(INT, 0, &[]);
+    let value = inline.field()["value"].clone();
+    assert_eq!(value["length"], 0);
+    assert_eq!(value["truncated"], false);
+    assert_eq!(value["items"], json!([]));
+    inline.memory.pointer(inline.object + 0x18, 0);
+    assert_eq!(inline.field().get("value"), Some(&Value::Null));
+}
+
+#[test]
+fn arrays_are_cut_at_64_items() {
+    for length in [63, 64, 65, 1000] {
+        let bytes: Vec<u8> = (0..length as i32).flat_map(i32::to_le_bytes).collect();
+        let value = elements_of(INT, length, &bytes).field()["value"].clone();
+        let expected: Vec<_> = (0..length.min(64)).map(|v| json!(v)).collect();
+        assert_eq!(item_values(&value), expected);
+        assert_eq!(value["length"], length);
+        assert_eq!(value["truncated"], length > 64);
+        assert!(value.get("budget_exhausted").is_none(), "{value}");
+    }
+}
+
+#[test]
+fn a_bad_string_does_not_stop_the_items_after_it() {
+    let mut inline = Inline::new("Unused", 1);
+    let element = inline.memory.managed_type(STRING, 0);
+    let units: Vec<u16> = "Ü😀".encode_utf16().collect();
+    let text = string(&mut inline.memory, 3, &units);
+    let empty = string(&mut inline.memory, 0, &[]);
+    let negative = string(&mut inline.memory, -1, &[]);
+    inline.pointers(element, &[text, 0, 0x13, HANDLE, negative, empty]);
+    let value = inline.field()["value"].clone();
+    let items = &value["items"];
+    assert_eq!(value["returned"], 6, "{value}");
+    assert_eq!(value["item_errors"], 3, "{value}");
+    assert_eq!(items[0]["value"]["text"], "Ü😀");
+    assert_eq!(items[1].get("value"), Some(&Value::Null));
+    for (index, stage) in [
+        (2, "managed_string"),
+        (3, "managed_string_length"),
+        (4, "managed_string_length"),
+    ] {
+        assert_eq!(items[index]["error"]["stage"], stage, "{value}");
+        assert!(items[index].get("value").is_none());
+    }
+    assert_eq!(items[5]["value"]["text"], "");
+}
+
+#[test]
+fn arrays_of_references_identify_each_object() {
+    let mut inline = Inline::new("Unused", 1);
+    let list = inline
+        .memory
+        .class("System.Collections.Generic", "List`1", inline.system[0]);
+    let generic = inline.memory.allocate(0x20);
+    inline.memory.pointer(generic + 0x18, list);
+    inline.memory.pointer(list + 0x60, generic);
+    let inner = inline.memory.managed_type(INT, 3);
+    let classless = inline.memory.instance(0);
+    for (bits, data) in [
+        (CLASS, 5),
+        (OBJECT_TYPE, 0),
+        (GENERIC, generic),
+        (SZARRAY, inner),
+    ] {
+        let element = inline.memory.managed_type(bits, data);
+        let object = inline.object;
+        inline.pointers(element, &[object, 0, object + 1, classless, object]);
+        let value = inline.field()["value"].clone();
+        let items = &value["items"];
+        assert_eq!(value["item_errors"], 2, "{value}");
+        for index in [0, 4] {
+            let item = &items[index]["value"];
+            assert_eq!(item["address"], hex(object), "{value}");
+            assert_eq!(item["managed_type"]["name"], "Unit");
+        }
+        assert_eq!(items[1].get("value"), Some(&Value::Null));
+        assert_eq!(items[2]["error"]["stage"], "managed_reference");
+        assert_eq!(items[3]["value"]["address"], hex(classless));
+        let error = &items[3]["value"]["managed_type_error"];
+        assert_eq!(error["stage"], "managed_class", "{value}");
+    }
+    // Raw pointers are not followed.
+    for code in [0x0f << 16, 0x1b << 16] {
+        let element = inline.memory.managed_type(code, inner);
+        inline.pointers(element, &[0x1235, 0]);
+        let value = inline.field()["value"].clone();
+        assert_eq!(
+            item_values(&value),
+            [json!({"address": "0x1235"}), Value::Null]
+        );
+    }
+}
+
+#[test]
+fn arrays_of_enums_have_the_stride_of_their_integer() {
+    macro_rules! check {
+        ($($code:literal: $ty:ty),*) => {$(
+            let mut inline = Inline::of_enum("Mode", $code << 16);
+            let values = [<$ty>::MIN, 1 as $ty, <$ty>::MAX];
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            inline.array(inline.class + 0x20, 3, &bytes);
+            let field = inline.field();
+            let identity = json!({"name": "Mode", "namespace": "Game", "class": hex(inline.class)});
+            assert_eq!(field["value"]["element_type"]["class"], identity, "{field}");
+            let expected = values.map(|value| json!({"enum_type": identity, "value": value}));
+            assert_eq!(item_values(&field["value"]), expected, "{field}");
+        )*};
+    }
+    check!(
+        0x04: i8, 0x05: u8, 0x06: i16, 0x07: u16, 0x08: i32, 0x09: u32, 0x0a: i64, 0x0b: u64
+    );
+
+    let mut inline = Inline::new("Mode", 2);
+    let array = inline.array(inline.class + 0x20, 1, &[0; 4]);
+    let error = inline.assert_error("managed_enum_value_field", "InvalidManagedClass");
+    assert_eq!(error["array"], hex(array));
+    assert_eq!(error["enum_type"]["name"], "Mode");
+}
+
+#[test]
+fn the_class_of_an_array_settles_its_element_type_if_that_is_the_same() {
+    let mut inline = Inline::of_enum("Mode", INT);
+    inline.array(inline.class + 0x20, 1, &[6, 0, 0, 0]);
+    for (data, resolved) in [(HANDLE, true), (HANDLE + 8, false)] {
+        let element = inline.memory.managed_type(VALUE, data);
+        let ty = inline.memory.managed_type(SZARRAY, element);
+        inline.memory.field_type(inline.owner, 0, ty);
+        if resolved {
+            let field = inline.field();
+            assert_eq!(field["value"]["items"][0]["value"]["value"], 6, "{field}");
+        } else {
+            inline.assert_array_state("element_type_unresolved", 1);
+        }
+    }
+}
+
+#[test]
+fn arrays_of_structs_and_of_other_types_are_deferred() {
+    let mut inline = Inline::of_struct(&[("x", 0x10, INT, 0)]);
+    for length in [0, 3] {
+        inline.array(inline.class + 0x20, length, &[0; 12]);
+        let array = inline.assert_array_state("struct_array", length);
+        assert_eq!(array["element_type"]["class"]["class"], hex(inline.class));
+    }
+    for bits in [
+        0x14 << 16,
+        0x13 << 16,
+        0x01 << 16,
+        0x77 << 16,
+        INT | 0x40 << 24,
+    ] {
+        let array =
+            elements_of(bits, 2, &[0; 16]).assert_array_state("element_type_unsupported", 2);
+        assert_eq!(array["element_type"]["bits"], format!("0x{bits:08x}"));
+    }
+    elements_of(VALUE, 2, &[0; 16]).assert_array_state("element_type_unresolved", 2);
+
+    for element in [0, BASE + 4, HANDLE] {
+        let mut inline = Inline::new("Unused", 1);
+        inline.array(element, 2, &[0; 16]);
+        let report = inspect_managed_object(&inline.memory, inline.object);
+        let field = &report["fields"][0];
+        assert_eq!(field["value_state"], "element_type_unknown", "{field}");
+        assert_eq!(field["array"]["length"], 2);
+        let error = &field["array"]["element_type_error"];
+        assert_eq!(error["stage"], "managed_array_element_type");
+        assert_eq!(report["fields"][1]["value"], 77);
+    }
+}
+
+#[test]
+fn an_impossible_length_or_array_is_an_error() {
+    const INVALID: &str = "InvalidManagedArray";
+    for length in [-1i64 as u64, i64::MIN as u64, 1 << 31, 1 << 32, 1 << 61] {
+        let error = elements_of(INT, length, &[0; 8]).assert_error("managed_array_length", INVALID);
+        assert!(error["array"].is_string(), "{error}");
+    }
+    // The longest array is possible, and what is not there is an error of its items.
+    let value = elements_of(INT, i32::MAX as u64, &[0; 8]).field()["value"].clone();
+    assert_eq!(value["length"], i32::MAX);
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["returned"], 64);
+    let items = value["items"].as_array().unwrap();
+    let failed = items.iter().filter(|item| item.get("error").is_some());
+    assert_eq!(value["item_errors"], failed.count(), "{value}");
+    assert_eq!(items[1]["value"], 0);
+    assert_eq!(items[63]["error"]["stage"], "managed_field_value");
+
+    let mut inline = elements_of(INT, 1, &[0; 4]);
+    let object = inline.object;
+    for (pointer, stage, code) in [
+        (8, "managed_array", INVALID),
+        (object + 4, "managed_array", INVALID),
+        (HANDLE, "managed_class", "ReadFailed"),
+        // An object that is no array.
+        (object, "managed_array_class", INVALID),
+    ] {
+        inline.memory.pointer(object + 0x18, pointer);
+        inline.assert_error(stage, code);
+    }
+}
+
+/// Has what is at the second address also at the first, where the user space ends.
+struct High(UnityMemory, u64, u64);
+
+impl MemoryAccess for High {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.0.modules()
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        match address.checked_sub(self.1) {
+            Some(offset) => self.0.read(self.2 + offset, len),
+            None => self.0.read(address, len),
+        }
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+#[test]
+fn an_array_ends_in_the_user_space() {
+    const HIGH: u64 = 0x7fff_fffe_ffd0;
+    // There is room for 4 integers after the header.
+    for (length, fits) in [(4, true), (5, false), (i32::MAX as u64, false)] {
+        let mut inline = Inline::new("Unused", 1);
+        let element = inline.memory.managed_type(INT, 3);
+        let array = inline.array(element, length, &[0; 32]);
+        inline.memory.pointer(inline.object + 0x18, HIGH);
+        let memory = High(inline.memory, HIGH, array);
+        let report = inspect_managed_object(&memory, inline.object);
+        let field = &report["fields"][0];
+        if fits {
+            assert_eq!(field["value"]["returned"], 4, "{field}");
+        } else {
+            let error = &field["value_error"];
+            assert_eq!(error["stage"], "managed_array_length", "{field}");
+            assert_eq!(error["error"]["code"], "InvalidManagedArray");
+        }
+    }
+}
+
+#[test]
+fn arrays_are_read_across_pages() {
+    let mut inline = Inline::new("Unused", 1);
+    let element = inline.memory.managed_type(INT, 3);
+    let array = inline.array(element, 4, &[0; 16]);
+    let moved = inline.memory.allocate(0x2000).next_multiple_of(0x1000) + 0x1000 - 0x28;
+    let header = inline.memory.read(array, 0x20).unwrap();
+    inline.memory.put(moved, &header);
+    for index in 0..4 {
+        inline
+            .memory
+            .put(moved + 0x20 + index * 4, &[index as u8 + 1]);
+    }
+    inline.memory.pointer(inline.object + 0x18, moved);
+    let mut memory = Paged(inline.memory);
+    let report = inspect_managed_object(&memory, inline.object);
+    assert_eq!(item_values(&report["fields"][0]["value"]), [1, 2, 3, 4]);
+
+    // Without the second page, the items of the first one are kept.
+    memory.0.0.truncate((moved + 0x28 - BASE) as usize);
+    let report = inspect_managed_object(&memory, inline.object);
+    let value = &report["fields"][0]["value"];
+    assert_eq!(value["item_errors"], 2, "{value}");
+    assert_eq!(value["items"][1]["value"], 2);
+    for index in [2, 3] {
+        let error = &value["items"][index]["error"];
+        assert_eq!(error["stage"], "managed_field_value");
+        assert_eq!(error["address"], hex(moved + 0x20 + index as u64 * 4));
+    }
+}
+
+#[test]
+fn all_arrays_of_an_object_share_their_limits() {
+    // The same array in each of these fields.
+    let report = |bits: u32, fields: usize, pointers: bool| {
+        let mut inline = Inline::new("Unused", 1);
+        let element = inline.memory.managed_type(bits, 0);
+        let long = string(&mut inline.memory, 1024, &[0x61; 1024]);
+        let array = if pointers {
+            inline.pointers(element, &[long; 64])
+        } else {
+            inline.array(element, 64, &[0; 256])
+        };
+        let class = inline.memory.class("", "Many", 0);
+        inline
+            .memory
+            .fields(class, &vec![("a", 0x10, SZARRAY, element); fields]);
+        let object = inline.memory.instance(class);
+        inline.memory.pointer(object + 0x10, array);
+        inspect_managed_object(&inline.memory, object)
+    };
+    let many = report(INT, 18, false);
+    for (index, field) in many["fields"].as_array().unwrap().iter().enumerate() {
+        let value = &field["value"];
+        assert_eq!(value["returned"], if index < 16 { 64 } else { 0 });
+        assert_eq!(value["truncated"], index >= 16);
+        assert_eq!(value.get("budget_exhausted").is_some(), index >= 16);
+        assert_eq!(value["length"], 64);
+    }
+
+    let large = report(STRING, 4, true);
+    let values = [0, 1, 2, 3].map(|index| &large["fields"][index]["value"]);
+    assert_eq!(values[0]["returned"], 64);
+    assert!(values[0].get("budget_exhausted").is_none());
+    for value in &values[1..] {
+        assert!(value["returned"].as_u64().unwrap() < 64);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["budget_exhausted"], true);
+    }
+    let size: usize = values
+        .iter()
+        .flat_map(|value| value["items"].as_array().unwrap())
+        .map(|item| item.to_string().len())
+        .sum();
+    assert!((120 * 1024..=128 * 1024).contains(&size), "{size}");
+}
+
+#[test]
+fn an_array_in_a_struct_is_read() {
+    let mut inline = Inline::of_struct(&[("items", 0x10, SZARRAY, 0), ("after", 0x18, INT, 0)]);
+    let element = inline.memory.managed_type(INT, 3);
+    let class = inline.memory.class("", "Int32[]", 0);
+    inline.memory.own_type(class, SZARRAY, element);
+    let array = inline.memory.allocate(0x28);
+    inline.memory.instance_at(array, class);
+    inline
+        .memory
+        .put(array + 0x18, &[2, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 6]);
+    let ty = inline.memory.managed_type(SZARRAY, element);
+    inline.memory.field_type(inline.class, 0, ty);
+    inline.memory.pointer(inline.member(0x10), array);
+    let field = inline.field();
+    let members = &field["value"]["fields"];
+    assert_eq!(item_values(&members[0]["value"]), [5, 6], "{field}");
+    assert_eq!(members[1]["value"], 0);
+}
+
+#[test]
+fn the_class_of_repeated_items_is_read_once() {
+    let mut inline = Inline::new("Unused", 1);
+    let class = inline.memory.class("Game", "Item", inline.system[0]);
+    let items = [0; 64].map(|_| inline.memory.instance(class));
+    let element = inline.memory.managed_type(CLASS, 5);
+    inline.pointers(element, &items);
+    let memory = Counted(inline.memory, class + 0x10, Default::default());
+    let report = inspect_managed_object(&memory, inline.object);
+    assert_eq!(report["fields"][0]["value"]["returned"], 64, "{report}");
     assert_eq!(memory.2.get(), 1);
 }

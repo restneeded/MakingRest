@@ -10,6 +10,7 @@ use inline_struct::Reader;
 use serde_json::{Value, json};
 use value::FieldValue;
 
+mod array;
 mod inline_struct;
 mod value;
 mod value_type;
@@ -55,6 +56,17 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// classes whose fields could not all be read, which makes the struct one of the `errors`. A struct
 /// below 4 others has the state `struct_depth_limit` and its `struct_type`. The counts of the
 /// report are of the fields of the object only, so an error of a member is only in that member.
+///
+/// The `value` of a one-dimensional array has its `address`, class, `length`, `element_type` and
+/// the first `items`, each with its `index` and either a `value` like that of a field or an
+/// `error`. `returned` counts the items, of which `item_errors` could not be read completely, and
+/// `truncated` says that there are more. An array has at most 64 items. All arrays of the report
+/// share a limit of 1024 items and 128 KiB of JSON, and `budget_exhausted` says that it left some
+/// out. Items that are references, also to arrays, are identified and not followed.
+///
+/// If the elements cannot be read, the field has what is known about the `array` and the state
+/// `struct_array`, `element_type_unknown` (the type could not be read), `element_type_unresolved`
+/// (its class is not known for certain) or `element_type_unsupported`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
@@ -309,9 +321,9 @@ impl FieldInfo {
         match value::read_field(reader, object, self) {
             Ok(FieldValue::Read(value)) => out["value"] = value,
             Ok(FieldValue::Skipped(reason)) => out["value_state"] = json!(reason),
-            Ok(FieldValue::TooDeep(identity)) => {
-                out["value_state"] = json!("struct_depth_limit");
-                out["struct_type"] = identity;
+            Ok(FieldValue::Deferred(reason, key, known)) => {
+                out["value_state"] = json!(reason);
+                out[key] = known;
             }
             Err(error) => out["value_error"] = error,
         }

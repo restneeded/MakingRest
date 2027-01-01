@@ -1,10 +1,11 @@
 //! Reads the members of structs that are inline in a managed object, within fixed limits.
 
+use super::array::{Budget, Element};
 use super::value::FieldValue;
 use super::value_type::{ValueClass, embedding_class};
 use super::{
     ClassFields, FieldInfo, MAX_FIELDS, OBJECT_HEADER_SIZE, RawField, TYPE_GENERIC_INSTANCE,
-    TypeInfo, class_fields, invalid_class,
+    TypeInfo, class_fields, class_identity, invalid_class,
 };
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
@@ -30,6 +31,10 @@ pub(super) struct Reader<'a> {
     infos: HashMap<u64, Rc<FieldInfo>>,
     classes: HashMap<u64, Rc<ClassFields>>,
     types: HashMap<u64, Resolved>,
+    identities: HashMap<u64, Result<Value, Value>>,
+    elements: HashMap<u64, Result<Rc<Element>, Value>>,
+    /// What is left for the items of all arrays of the object.
+    pub(super) budget: Budget,
 }
 
 impl<'a> Reader<'a> {
@@ -41,6 +46,9 @@ impl<'a> Reader<'a> {
             infos: HashMap::new(),
             classes: HashMap::new(),
             types: HashMap::new(),
+            identities: HashMap::new(),
+            elements: HashMap::new(),
+            budget: Budget::default(),
         }
     }
 
@@ -63,6 +71,24 @@ impl<'a> Reader<'a> {
             .or_insert_with(|| Rc::new(FieldInfo::read(root, field, declaring)))
             .clone();
         info.report(self, object)
+    }
+
+    /// The name and namespace of a class.
+    pub(super) fn identity(&mut self, class: u64) -> Result<Value, Value> {
+        let root = self.root;
+        self.identities
+            .entry(class)
+            .or_insert_with(|| class_identity(root, class))
+            .clone()
+    }
+
+    /// The type at `address`, which is that of the elements of an array.
+    pub(super) fn element(&mut self, address: u64) -> Result<Rc<Element>, Value> {
+        let root = self.root;
+        self.elements
+            .entry(address)
+            .or_insert_with(|| Element::read(root, address).map(Rc::new))
+            .clone()
     }
 
     /// The class of a field whose type is a value type or a generic instance.
@@ -103,7 +129,11 @@ impl<'a> Reader<'a> {
             return Err(error);
         }
         if self.path.len() > MAX_STRUCT_DEPTH {
-            return Ok(FieldValue::TooDeep(identity.clone()));
+            return Ok(FieldValue::Deferred(
+                "struct_depth_limit",
+                "struct_type",
+                identity.clone(),
+            ));
         }
 
         let root = self.root;

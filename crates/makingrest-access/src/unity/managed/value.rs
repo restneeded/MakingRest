@@ -1,15 +1,17 @@
 //! Reads what an instance field of a managed object holds. A reference is identified, not followed.
 
+use super::array::read_array;
 use super::inline_struct::Reader;
-use super::value_type::{ClassKind, read_value_type};
+use super::value_type::{ClassKind, ValueClass, read_value_type};
 use super::{
-    FieldInfo, TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, class_identity, managed_class,
+    FieldInfo, TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, TypeInfo, managed_class,
     plausible_pointer, read_pages, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use crate::value::decode;
 use makingrest_wbcore::ids::ValueType;
 use serde_json::{Value, json};
+use std::rc::Rc;
 
 /// The most UTF-16 code units of a string that are read.
 const MAX_STRING_UNITS: usize = 1024;
@@ -19,14 +21,15 @@ const STRING_UNITS_OFFSET: u64 = 0x14;
 /// The runtime keeps the size of a string, with its header and terminating zero, in an `i32`.
 const MAX_STRING_LENGTH: i32 = (i32::MAX - STRING_UNITS_OFFSET as i32 - 2) / 2;
 
-const VALUE_STAGE: &str = "managed_field_value";
+pub(super) const VALUE_STAGE: &str = "managed_field_value";
 
 pub(super) enum FieldValue {
     Read(Value),
     /// Only the metadata of the field is reported, for this reason.
     Skipped(&'static str),
-    /// A struct of this class, which is inside too many others for its members to be read.
-    TooDeep(Value),
+    /// What the value holds is not read, for this reason. The report of the field gets the value
+    /// under the key, which says what is known.
+    Deferred(&'static str, &'static str, Value),
 }
 
 use FieldValue::{Read, Skipped};
@@ -37,7 +40,6 @@ pub(super) fn read_field(
     object: u64,
     field: &FieldInfo,
 ) -> Result<FieldValue, Value> {
-    let root = reader.root;
     let placement = field.placement;
     match placement {
         Some("instance") | None => {}
@@ -54,55 +56,98 @@ pub(super) fn read_field(
         Some(true) => return Ok(Skipped("byref")),
         None => return Ok(Skipped("byref_unknown")),
     }
-    let offset = field.offset as u64;
-    let scalar = |ty| read_scalar(root, object, offset, ty);
-    if let Some(integer) = integer(ty.code()) {
-        return Ok(Read(scalar(integer)?));
+    let address = object + field.offset as u64;
+    if ty.code() == TYPE_SZARRAY {
+        return read_array(reader, address, ty);
     }
-    let value = match ty.code() {
-        0x02 => scalar(ValueType::Bool)?,
-        0x03 => character(&scalar(ValueType::U16)?),
-        0x0c => scalar(ValueType::F32)?,
-        0x0d => scalar(ValueType::F64)?,
-        0x0e => match unity_pointer(root, object, offset, VALUE_STAGE)? {
-            0 => Value::Null,
-            string => read_string(root, string)?,
-        },
-        TYPE_PTR | 0x1b => match unity_pointer(root, object, offset, VALUE_STAGE)? {
-            0 => Value::Null,
-            pointer => json!({"address": format!("0x{pointer:x}")}),
-        },
-        0x12 | 0x1c | TYPE_SZARRAY => read_reference(root, object, offset)?,
-        TYPE_GENERIC_INSTANCE => {
-            let value_type = ty.flags().1 == Some(true);
-            let class = if field.has_generic_class() {
-                reader.value_class(ty)?
-            } else {
-                None
-            };
-            let Some(class) = class else {
-                return Ok(Skipped(if value_type {
-                    "value_type_unresolved"
+    match Stored::of(reader, ty, field.has_generic_class())? {
+        Ok(stored) => stored.read(reader, address),
+        Err(reason) => Ok(Skipped(reason)),
+    }
+}
+
+/// How a field or an array element of some type is stored.
+pub(super) enum Stored {
+    Scalar(ValueType),
+    Character,
+    String,
+    /// A pointer to something that is no managed object.
+    Pointer,
+    Reference,
+    Value(Rc<ValueClass>),
+}
+
+impl Stored {
+    /// How values of type `ty` are stored, or the reason that they are not read.
+    ///
+    /// `has_generic_class` says whether the class of a generic instance was read and is valid.
+    pub(super) fn of(
+        reader: &mut Reader,
+        ty: &TypeInfo,
+        has_generic_class: bool,
+    ) -> Result<Result<Self, &'static str>, Value> {
+        if let Some(integer) = integer(ty.code()) {
+            return Ok(Ok(Self::Scalar(integer)));
+        }
+        Ok(Ok(match ty.code() {
+            0x02 => Self::Scalar(ValueType::Bool),
+            0x03 => Self::Character,
+            0x0c => Self::Scalar(ValueType::F32),
+            0x0d => Self::Scalar(ValueType::F64),
+            0x0e => Self::String,
+            TYPE_PTR | 0x1b => Self::Pointer,
+            0x12 | 0x1c | TYPE_SZARRAY => Self::Reference,
+            TYPE_GENERIC_INSTANCE => {
+                let value_type = ty.flags().1 == Some(true);
+                let class = if has_generic_class {
+                    reader.value_class(ty)?
                 } else {
-                    "generic_class_unresolved"
-                }));
-            };
-            match class.kind {
-                ClassKind::Reference if !value_type => read_reference(root, object, offset)?,
-                ClassKind::Unknown if !value_type => return Ok(Skipped("generic_kind_unknown")),
-                _ => return read_value_type(reader, object + offset, &class),
+                    None
+                };
+                let Some(class) = class else {
+                    return Ok(Err(if value_type {
+                        "value_type_unresolved"
+                    } else {
+                        "generic_class_unresolved"
+                    }));
+                };
+                match class.kind {
+                    ClassKind::Reference if !value_type => Self::Reference,
+                    ClassKind::Unknown if !value_type => return Ok(Err("generic_kind_unknown")),
+                    _ => Self::Value(class),
+                }
             }
-        }
-        0x11 => {
-            let Some(class) = reader.value_class(ty)? else {
-                return Ok(Skipped("value_type_unresolved"));
-            };
-            return read_value_type(reader, object + offset, &class);
-        }
-        0x14 => return Ok(Skipped("array")),
-        _ => return Ok(Skipped("unsupported_type")),
-    };
-    Ok(Read(value))
+            0x11 => match reader.value_class(ty)? {
+                Some(class) => Self::Value(class),
+                None => return Ok(Err("value_type_unresolved")),
+            },
+            0x14 => return Ok(Err("array")),
+            _ => return Ok(Err("unsupported_type")),
+        }))
+    }
+
+    /// Reads what is stored at `address`.
+    pub(super) fn read(&self, reader: &mut Reader, address: u64) -> Result<FieldValue, Value> {
+        let root = reader.root;
+        let pointer = || unity_pointer(root, address, 0, VALUE_STAGE);
+        Ok(Read(match self {
+            Self::Scalar(ty) => read_scalar(root, address, *ty)?,
+            Self::Character => character(&read_scalar(root, address, ValueType::U16)?),
+            Self::String => match pointer()? {
+                0 => Value::Null,
+                string => read_string(root, string)?,
+            },
+            Self::Pointer => match pointer()? {
+                0 => Value::Null,
+                pointer => json!({"address": format!("0x{pointer:x}")}),
+            },
+            Self::Reference => match pointer()? {
+                0 => Value::Null,
+                object => read_reference(reader, object)?,
+            },
+            Self::Value(class) => return read_value_type(reader, address, class),
+        }))
+    }
 }
 
 /// The integer with this type code, if it is one.
@@ -122,15 +167,14 @@ pub(super) fn integer(code: u8) -> Option<ValueType> {
 
 pub(super) fn read_scalar(
     root: &dyn MemoryAccess,
-    object: u64,
-    offset: u64,
+    address: u64,
     ty: ValueType,
 ) -> Result<Value, Value> {
     let size = ty.fixed_size().expect("a scalar has a fixed size");
-    let bytes = unity_bytes(root, object, offset, size, VALUE_STAGE)?;
+    let bytes = unity_bytes(root, address, 0, size, VALUE_STAGE)?;
     decode(ty, &bytes)
         .map(|decoded| decoded.value)
-        .map_err(|error| staged_error(VALUE_STAGE, object + offset, error))
+        .map_err(|error| staged_error(VALUE_STAGE, address, error))
 }
 
 /// A UTF-16 code unit, with its text unless it is half of a surrogate pair.
@@ -145,7 +189,7 @@ fn character(unit: &Value) -> Value {
     out
 }
 
-fn invalid(stage: &str, address: u64, code: &str, message: &str) -> Value {
+pub(super) fn invalid(stage: &str, address: u64, code: &str, message: &str) -> Value {
     json!({
         "stage": stage,
         "address": format!("0x{address:x}"),
@@ -206,21 +250,17 @@ fn read_string(root: &dyn MemoryAccess, string: u64) -> Result<Value, Value> {
     Ok(out)
 }
 
-/// The object that a field refers to, and its concrete class. Nothing else of it is read.
-fn read_reference(root: &dyn MemoryAccess, object: u64, offset: u64) -> Result<Value, Value> {
-    let pointer = unity_pointer(root, object, offset, VALUE_STAGE)?;
-    if pointer == 0 {
-        return Ok(Value::Null);
-    }
+/// The object that a reference points to, and its concrete class. Nothing else of it is read.
+fn read_reference(reader: &mut Reader, pointer: u64) -> Result<Value, Value> {
     if !plausible_pointer(pointer) {
         let message = "the reference is not an aligned user-space address";
         let code = "InvalidManagedReference";
         return Err(invalid("managed_reference", pointer, code, message));
     }
     let mut out = json!({"address": format!("0x{pointer:x}")});
-    let identity = managed_class(root, pointer).and_then(|class| {
+    let identity = managed_class(reader.root, pointer).and_then(|class| {
         out["managed_class"] = json!(format!("0x{class:x}"));
-        class_identity(root, class)
+        reader.identity(class)
     });
     match identity {
         Ok(identity) => out["managed_type"] = identity,

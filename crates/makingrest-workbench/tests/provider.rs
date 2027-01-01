@@ -2648,11 +2648,14 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("mode", 0x48, VALUE, 0),
             ("spot", 0x50, VALUE, 0),
             ("unresolved", 0x50, VALUE, 5),
+            ("names", 0x80, 0x1d << 16, 0),
+            ("modes", 0x88, 0x1d << 16, 0),
+            ("spots", 0x90, 0x1d << 16, 0),
         ],
     );
     let value = memory.class("System", "ValueType", 0);
     let parent = memory.class("System", "Enum", value);
-    let mut mode = 0;
+    let (mut mode, mut spot) = (0, 0);
     for (index, name, parent) in [(7, "\u{e000}a", parent), (8, "Spot", value)] {
         let inline = memory.class("Game", name, parent);
         memory.fields(
@@ -2684,10 +2687,31 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             );
             memory.field_type(inline, 3, mode);
             memory.field_type(inline, 4, inner);
+            spot = ty;
         } else {
             mode = ty;
         }
     }
+    // The elements of each array begin 8 bytes before the end of a page.
+    let text = memory.managed_type(0x0e << 16, 0);
+    let arrays = [(2, element), (10, text), (11, mode), (12, spot)].map(|(index, element)| {
+        let ty = memory.managed_type(0x1d << 16, element);
+        memory.field_type(class, index, ty);
+        let array_class = memory.class("", "Item[]", 0);
+        memory.own_type(array_class, 0x1d << 16, element);
+        let end = (memory.0.len() + 0x28).next_multiple_of(0x1000);
+        memory.0.resize(end + 0x100, 0);
+        let array = memory.instance_at(BASE + end as u64 - 0x28, array_class);
+        memory.pointer(array + 0x18, if index == 2 { 65 } else { 5 });
+        array
+    });
+    for index in 0..65u8 {
+        memory.put(arrays[0] + 0x20 + u64::from(index) * 4, &[index]);
+    }
+    for (index, pointer) in [(0, string), (2, 0x13), (4, string)] {
+        memory.pointer(arrays[1] + 0x20 + index * 8, pointer);
+    }
+    memory.put(arrays[2] + 0x20, &[1, 0, 2, 0, 3, 0, 4, 0, 0xff, 0xff]);
     // The last name is right at the end of the memory, which is that of a page.
     let array = memory.field_array(class);
     let end = memory.0.len().next_multiple_of(0x1000);
@@ -2708,6 +2732,9 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     memory.put(object + 0x68, &(-4i32).to_le_bytes());
     memory.pointer(object + 0x70, 0x13);
     memory.pointer(object + 0x78, object);
+    for (offset, array) in [0x28, 0x80, 0x88, 0x90].into_iter().zip(arrays) {
+        memory.pointer(object + offset, array);
+    }
     object
 }
 
@@ -2750,7 +2777,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     }
     assert_eq!(dma["ok"], true, "{dma}");
     assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
-    assert_eq!(dma["field_count"], 12, "{dma}");
+    assert_eq!(dma["field_count"], 15, "{dma}");
     assert_eq!(dma["field_errors"], 1, "{dma}");
     let fields = &dma["fields"];
     assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
@@ -2762,7 +2789,11 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(fields[5]["placement"], "thread_static", "{dma}");
     assert_eq!(fields[0]["value"], -5, "{dma}");
     assert_eq!(fields[3]["value_state"], "generic_kind_unknown", "{dma}");
-    assert_eq!(fields[4]["value"], Value::Null, "{dma}");
+    let slots = &fields[4]["value"];
+    assert_eq!(slots["length"], 65, "{dma}");
+    assert_eq!(slots["returned"], 64, "{dma}");
+    assert_eq!(slots["truncated"], true, "{dma}");
+    assert_eq!(slots["items"][63], json!({"index": 63, "value": 63}));
     assert_eq!(fields[5]["value_state"], "thread_static", "{dma}");
     assert_eq!(fields[6]["value"]["text"], "H\u{e9}", "{dma}");
     assert_eq!(fields[7]["value"]["address"], dma["object"], "{dma}");
@@ -2784,9 +2815,19 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(error["stage"], "managed_string", "{dma}");
     assert_eq!(members[5]["value"]["address"], dma["object"], "{dma}");
     assert_eq!(fields[11]["value_state"], "value_type_unresolved", "{dma}");
+    let texts = &fields[12]["value"];
+    assert_eq!(texts["item_errors"], 1, "{dma}");
+    assert_eq!(texts["items"][1], json!({"index": 1, "value": null}));
+    assert_eq!(texts["items"][2]["error"]["stage"], "managed_string");
+    assert_eq!(texts["items"][4]["value"]["text"], "H\u{e9}", "{dma}");
+    let modes = &fields[13]["value"]["items"];
+    assert_eq!(modes[4]["value"]["value"], -1, "{dma}");
+    assert_eq!(modes[4]["value"]["enum_type"]["name"], "\u{e000}a");
+    assert_eq!(fields[14]["value_state"], "struct_array", "{dma}");
+    assert_eq!(fields[14]["array"]["length"], 5, "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 8, "metadata_only": 3, "errors": 1})
+        json!({"decoded": 10, "metadata_only": 4, "errors": 1})
     );
     env.no_local_provider_was_used();
 }
