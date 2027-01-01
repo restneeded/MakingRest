@@ -3732,6 +3732,60 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn renderer_states_read_the_same_from_a_process_and_through_dma() {
+    let change = |memory: &mut UnityMemory| {
+        let natives = memory.renderers();
+        // The last is destroyed.
+        memory.pointer(memory.managed_of(natives[7]) + 0x10, 0);
+        natives
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let natives = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |command: &str, flag: &str, address: u64| {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for name in ["objects", "components", "renderer", "renderer_error"] {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+        }
+        dma
+    };
+    let listed = read("unity-gameobjects", "--gom", GOM);
+    let single = read("unity-gameobject", "--addr", ENTRY_OBJECT);
+    assert_eq!(listed["objects"][0]["components"], single["components"]);
+    for (index, native) in natives.iter().enumerate() {
+        let component = &single["components"][index + 1];
+        let managed = read("unity-managed", "--addr", memory.managed_of(*native));
+        for name in ["renderer", "renderer_error"] {
+            assert_eq!(component.get(name), managed.get(name), "{name}");
+        }
+        if index == 7 {
+            let code = &managed["renderer_error"]["error"]["code"];
+            assert_eq!(code, "NullUnityRenderer", "{managed}");
+        } else {
+            let wanted = json!({"enabled": index & 2 != 0, "visible": index & 1 != 0});
+            assert_eq!(managed["renderer"], wanted, "{managed}");
+        }
+    }
+    std::hint::black_box(&words);
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn hierarchy_states_read_the_same_from_a_process_and_through_dma() {
     let (env, mount) = Env::with_unity_scene(UnityMemory::family);
     let mut memory = UnityMemory::new();

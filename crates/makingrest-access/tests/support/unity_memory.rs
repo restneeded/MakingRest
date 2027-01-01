@@ -58,6 +58,29 @@ impl Metadata {
     }
 }
 
+/// Where a native Renderer has what its flags are made of, in one version of Unity.
+#[derive(Clone, Copy)]
+pub struct RendererLayout {
+    pub enabled: u32,
+    pub node: u64,
+    /// The bits at 0x11c each of which makes it visible.
+    pub always_visible: u8,
+}
+
+/// Those of 6000.0 and 6000.3.
+pub const RENDERER_LAYOUTS: [RendererLayout; 2] = [
+    RendererLayout {
+        enabled: 0x1a8,
+        node: 0x188,
+        always_visible: 3,
+    },
+    RendererLayout {
+        enabled: 0x1bc,
+        node: 0x198,
+        always_visible: 6,
+    },
+];
+
 /// Where the classes around a dictionary have their `instance_size` and `element_size`.
 const DICTIONARY_SIZES: (u64, u64) = (0xf8, 0x100);
 
@@ -184,6 +207,7 @@ impl UnityMemory {
     pub fn engine_classes(&mut self) -> [u64; 3] {
         let system = self.class("System", "Object", 0);
         let object = self.class("UnityEngine", "Object", system);
+        self.fields(object, &[("m_CachedPtr", 0x10, 0x18 << 16, 0)]);
         let component = self.class("UnityEngine", "Component", object);
         let behaviour = self.class("UnityEngine", "Behaviour", component);
         let mono = self.class("UnityEngine", "MonoBehaviour", behaviour);
@@ -203,6 +227,69 @@ impl UnityMemory {
         self.pointer(native + 0x20, object);
         self.put(native + 0x28, &[state, 1]);
         native
+    }
+
+    /// A native Renderer of a GameObject like [`Self::component`], which is in the renderer scene.
+    pub fn renderer(
+        &mut self,
+        object: u64,
+        class: u64,
+        layout: RendererLayout,
+        [enabled, visible]: [bool; 2],
+    ) -> u64 {
+        let native = self.component(object, class, 1);
+        // It is larger than another component, and the last byte of its state is not at its end.
+        let large = self.allocate(0x200);
+        for offset in [0x18, 0x20, 0x28] {
+            self.pointer(large + offset, self.word(native + offset));
+        }
+        self.pointer(self.word(self.word(native + 0x18)) + 0x10, large);
+        let table = self.allocate(0x100);
+        let getter = self.allocate(0x10);
+        self.pointer(large, table);
+        self.pointer(table + 0xc8, getter);
+        self.put(getter, &[0x0f, 0xb6, 0x81]);
+        self.put(getter + 3, &layout.enabled.to_le_bytes());
+        self.put(getter + 7, &[0xc3]);
+        self.put(large + u64::from(layout.enabled), &[u8::from(enabled)]);
+        // Every other bit there is set if this one is not.
+        let bits = if visible { 0x1000u32 } else { !0x1000 };
+        self.put(large + 0x118, &bits.to_le_bytes());
+        self.put(large + 0x11c, &[!layout.always_visible]);
+        self.put(large + layout.node, &5i32.to_le_bytes());
+        large
+    }
+
+    /// Makes what [`Self::scene`] has one GameObject with a Renderer of each pair of flags, in both
+    /// layouts. The first has the class SkinnedMeshRenderer, the others one of the game.
+    pub fn renderers(&mut self) -> Vec<u64> {
+        let [.., renderer] = self.engine_classes();
+        let skinned = self.class("UnityEngine", "SkinnedMeshRenderer", renderer);
+        let custom = self.class("Game", "Custom", renderer);
+        let components = self.allocate(9 * 0x10);
+        let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
+        // Readable, as the message of a failed read is not the same for every provider.
+        self.pointer(first + 0x28, HIERARCHY);
+        let mut natives = vec![first];
+        for layout in RENDERER_LAYOUTS {
+            for flags in [[false, false], [false, true], [true, false], [true, true]] {
+                let class = if natives.len() == 1 { skinned } else { custom };
+                natives.push(self.renderer(ENTRY_OBJECT, class, layout, flags));
+            }
+        }
+        for (index, native) in natives.iter().enumerate() {
+            self.pointer(components + index as u64 * 0x10 + 8, *native);
+        }
+        self.pointer(ENTRY_OBJECT + 0x20, components);
+        self.put(ENTRY_OBJECT + 0x30, &9u32.to_le_bytes());
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        natives.split_off(1)
+    }
+
+    /// The managed object of a native component.
+    pub fn managed_of(&self, native: u64) -> u64 {
+        self.word(self.word(native + 0x18))
     }
 
     /// Makes native components the Transforms of GameObjects in one new hierarchy. Each is the

@@ -81,12 +81,14 @@ pub enum MemCmd {
     /// whether it is `loaded`. A `scene_error` has those of them that could be read.
     /// It and its components have the signed `instance_id` of their native objects. A component
     /// whose managed class inherits from `UnityEngine.Behaviour` has its own state `enabled`; no
-    /// other has one. Each can be an `instance_id_error` or `enabled_error` instead.
+    /// other has one. One that inherits from `UnityEngine.Renderer` has a `renderer` with its
+    /// `enabled` and `visible` (Unity's `isVisible`), in Unity 6000.0 and 6000.3. Each can be an
+    /// `instance_id_error`, `enabled_error` or `renderer_error` instead.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
-    /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id` and
-    /// `enabled` of components, as in `mem unity-gameobjects`.
+    /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id`,
+    /// `enabled` and `renderer` of components, as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -103,7 +105,8 @@ pub enum MemCmd {
     /// `element_size_error` or `entry_size_error` says why not. Static fields are read from the
     /// storage of the class that declares them, and are `static_unavailable` if it has none yet.
     /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
-    /// nor enums and structs whose class is not found, as `value_state` says.
+    /// nor enums and structs whose class is not found, as `value_state` says. A Renderer also has
+    /// its `renderer` state or a `renderer_error`, as in `mem unity-gameobjects`.
     UnityManaged(MemUnityManagedArgs),
     /// Save what `mem unity-managed` reports about one managed object, or only the parts at the
     /// `--select` paths, under a tag for `mem unity-diff`. If it fails, an earlier snapshot of that

@@ -4,7 +4,7 @@
 
 use super::{
     class_identity, invalid_class, managed_class, managed_text, plausible_pointer, read_pages,
-    staged_error, unity_bytes, unity_pointer,
+    renderer, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use class_index::ClassIndex;
@@ -127,6 +127,10 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// and how many handles were `ambiguous`. Its `error` says why there is no table to use, and its
 /// `errors` why single types were not found. Either leaves the types `value_type_unresolved`, as
 /// does a class that is not loaded, and changes nothing else.
+///
+/// An object whose class is or inherits from `UnityEngine.Renderer` has a `renderer` with whether its
+/// native object is `enabled` and `visible`, or a `renderer_error`, like a component in the report of
+/// [`inspect_game_object`](super::inspect_game_object). Neither changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }
@@ -156,6 +160,10 @@ fn inspect_object(
         Ok(found) => found,
         Err(error) => {
             out["type_error"] = error;
+            // A class whose name is no text can still be a Renderer by its parents.
+            if statics && let Ok(class) = managed_class(root, object) {
+                add_renderer(root, object, class, &[], &mut out);
+            }
             return out;
         }
     };
@@ -170,6 +178,10 @@ fn inspect_object(
             ok = false;
             out["parents_error"] = error;
         }
+    }
+    // Nothing that follows references through many objects needs this.
+    if statics {
+        add_renderer(root, object, class, &chain, &mut out);
     }
 
     let mut classes = Vec::new();
@@ -229,6 +241,34 @@ fn inspect_object(
     out["classes"] = json!(classes);
     out["fields"] = json!(fields);
     out
+}
+
+/// Adds the state of the object if it is a Renderer. `chain` has its class and the parents that are
+/// in the report.
+fn add_renderer(
+    root: &dyn MemoryAccess,
+    object: u64,
+    class: u64,
+    chain: &[(u64, Value)],
+    out: &mut Value,
+) {
+    let failed = out.get("type_error").is_some() || out.get("parents_error").is_some();
+    let whole = !failed && out.get("parents_truncated").is_none();
+    let listed = chain.iter().any(|(_, identity)| {
+        identity["name"] == "Renderer" && identity["namespace"] == "UnityEngine"
+    });
+    let found = if listed || whole {
+        Ok(listed)
+    } else {
+        renderer::is_renderer(root, class)
+    };
+    match found {
+        Ok(true) => renderer::add_flags(root, object, class, None, out),
+        Ok(false) => {}
+        // The report has the error of the class already.
+        Err(_) if failed => {}
+        Err(error) => out["renderer_error"] = error,
+    }
 }
 
 /// The loaded classes that have static storage.

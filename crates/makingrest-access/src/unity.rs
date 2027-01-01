@@ -13,6 +13,7 @@ mod managed;
 pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
 pub use managed::inspect_managed_object;
 pub(crate) use managed::{ManagedClasses, StaticClasses};
+mod renderer;
 mod scene;
 
 const POINTER_SIZE: usize = 8;
@@ -1688,9 +1689,12 @@ fn inspect_list(
 /// A component whose managed class is or inherits from `UnityEngine.Behaviour`, as every script
 /// does, also has its own state `enabled`, whatever that of its GameObject is. It is an
 /// `enabled_error` if the class, one of its parents or the state cannot be read or is invalid. Other
-/// components have neither, also those with an enabled state of another kind such as a Renderer, and
-/// so has one without a managed object, of which this is not known. No error of a component changes
-/// `ok`.
+/// components have neither, also those with an enabled state of another kind, and so has one without
+/// a managed object, of which this is not known. No error of a component changes `ok`.
+///
+/// A component whose managed class is or inherits from `UnityEngine.Renderer` has a `renderer`
+/// instead, with its own `enabled` and with `visible`, which is what Unity's `isVisible` is. It is a
+/// `renderer_error` if its native object, the version of Unity or one of the two is not certain.
 ///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
@@ -1769,6 +1773,7 @@ fn component_report(
     });
     add_instance_id(root, native, &mut out);
     let mut class = None;
+    let mut object = None;
     let managed = managed_handle(root, native).and_then(|handle| {
         out["managed_handle"] = json!(format!("0x{handle:x}"));
         managed_object(root, handle)
@@ -1776,6 +1781,7 @@ fn component_report(
     match managed {
         Ok(Some(managed)) => {
             out["managed"] = json!(format!("0x{managed:x}"));
+            object = Some(managed);
             let found = class.insert(managed_class(root, managed));
             match found.clone().and_then(|class| class_identity(root, class)) {
                 Ok(found) => out["managed_type"] = found,
@@ -1796,7 +1802,18 @@ fn component_report(
     if place.is_err()
         && let Some(class) = class
     {
-        behaviour::add_enabled(root, native, class, &mut out);
+        behaviour::add_enabled(root, native, class.clone(), &mut out);
+        // A Behaviour is no Renderer, and a class that could not be followed is an error already.
+        if out.get("enabled").is_none()
+            && out.get("enabled_error").is_none()
+            && let (Some(object), Ok(class)) = (object, class)
+        {
+            match renderer::is_renderer(root, class) {
+                Ok(true) => renderer::add_flags(root, object, class, Some(native), &mut out),
+                Ok(false) => {}
+                Err(error) => out["renderer_error"] = error,
+            }
+        }
     }
     (out, place.ok())
 }
