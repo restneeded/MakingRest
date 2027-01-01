@@ -246,6 +246,27 @@ pub mod bone_code {
     pub const PLACES: [[u64; 3]; 2] = [[0x47f, 0x160, 0x1cb], [0x488, 0x170, 0xf6]];
 }
 
+/// The getters of the root motion and of the modes of an Animator, in hexadecimal. They are the same in
+/// 6000.0 and 6000.3.
+pub mod motion_code {
+    pub const APPLY: &str = "0fb68172040000c3";
+    pub const UPDATE_MODE: &str = "8b8180010000c3";
+    pub const CULLING_MODE: &str = "8b817c010000c3";
+    pub const INITIALIZED: &str = "0fb68178010000c3";
+    /// With its two calls of what makes an object of a `PPtr`.
+    pub const HAS: &str = "40534883ec20488bd94881c188010000e8|4885c0743e488d8b88010000e8|48837858\
+        00742b488b505848837a28007412488b4a284803ca488b4158837c015800770e837a50ff7408b0014883c4205bc3\
+        32c04883c4205bc3";
+    pub const TEXTS: [&str; 5] = [APPLY, UPDATE_MODE, CULLING_MODE, INITIALIZED, HAS];
+    /// How far before `Animator::CheckConsistency` they are in 6000.0 and in 6000.3.
+    pub const PLACES: [[u64; 5]; 2] = [
+        [0x9f42d0, 0x9f4150, 0x9f1b40, 0x9f4470, 0x9f4570],
+        [0xa30920, 0xa30770, 0xa2e060, 0xa30ad0, 0xa30bd0],
+    ];
+    /// More than all of these.
+    pub const ROOM: usize = 0xa31000;
+}
+
 /// The code that leads to the playback state of an Animator, in hexadecimal with a `|` for each distance.
 pub mod layer_code {
     pub const CACHE: &str = "48895c24104889742418574883ec20488bd94881c188040000e8|488bb358010000488b8368010000488\
@@ -1126,6 +1147,16 @@ impl UnityMemory {
         let table = self.allocate(0x110);
         self.pointer(native, table);
         self.native_type(table, 95);
+        // The getters are far before `check`. All Animators share the room for them.
+        if self.0.len() < motion_code::ROOM {
+            // Memory that is zero from the start, with a capacity for the rest, as it is much faster
+            // than to grow what there is.
+            let used = self.0.len();
+            let mut memory = vec![0; used + motion_code::ROOM + 0x100000];
+            memory[..used].copy_from_slice(&self.0);
+            memory.truncate(used + motion_code::ROOM);
+            self.0 = memory;
+        }
         // The functions that use the layers and the parameters are in the same place from `check` on as in Unity.
         let (redirect, check) = (self.allocate(0xa0), self.allocate(0x46000));
         let lookup = self.allocate(0x40);
@@ -1149,6 +1180,12 @@ impl UnityMemory {
             b"\x89\x44\x24\x30\x48\x85\xff\x74\x54",
         );
         self.layer_code(check, version);
+        for (place, text) in motion_code::PLACES[version].iter().zip(motion_code::TEXTS) {
+            let calls = vec![lookup; text.split('|').count() - 1];
+            self.hex_code(check - place, text, &calls);
+        }
+        // It is initialized.
+        self.put(native + 0x178, &[1]);
         native
     }
 
@@ -1180,6 +1217,8 @@ impl UnityMemory {
             }
         }
         self.put(constant + 0x30, &(HUMAN_BONES as u32).to_le_bytes());
+        // The node of its root motion.
+        self.put(constant + 0x50, &3i32.to_le_bytes());
         self.put(all, &(SKELETON_NODES as u32).to_le_bytes());
         for (at, target) in [
             (constant, all),

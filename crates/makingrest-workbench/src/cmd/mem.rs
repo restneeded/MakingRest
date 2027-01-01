@@ -115,7 +115,11 @@ pub enum MemCmd {
     /// and `GetNextAnimatorClipInfo`), up to 64 of each state, with `clips_truncated` if one has
     /// more, and null if no controller plays. Each has its `layer`, its `state` (`current` or
     /// `next`), the `address` and `instance_id` of the `clip`, its `weight`, and the address of its
-    /// playable as `leaf`. An `animator_clips_error` leaves the rest.
+    /// playable as `leaf`. An `animator_clips_error` leaves the rest. Its `root_motion` has `apply`
+    /// (Unity's `applyRootMotion`) and `has` (`hasRootMotion`), or an `animator_motion_error` for one
+    /// that is not known. Its `update_mode` and `culling_mode` each have a `name` and a `value`, and
+    /// `initialized` is Unity's `isInitialized`, or there is an `animator_schedule_error` for one that
+    /// is not known. Both errors name it as `property`.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

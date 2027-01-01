@@ -59,6 +59,8 @@ const BONES_ERROR: &str = "animator_human_bones_error";
 const LAYERS_ERROR: &str = "animator_layers_error";
 const PARAMETERS_ERROR: &str = "animator_parameters_error";
 const CLIPS_ERROR: &str = "animator_clips_error";
+const MOTION_ERROR: &str = "animator_motion_error";
+const SCHEDULE_ERROR: &str = "animator_schedule_error";
 
 struct Scene {
     memory: UnityMemory,
@@ -116,6 +118,8 @@ impl Scene {
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
+            assert!(report.get(MOTION_ERROR).is_none(), "{report}");
+            assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
         }
         component["animator"].clone()
     }
@@ -128,6 +132,7 @@ impl Scene {
         state.remove("avatar_valid").unwrap();
         state.remove("avatar_human").unwrap();
         state.remove("human_bones").unwrap();
+        state["root_motion"] = json!({"apply": false});
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
             for (_, error, _) in PARTS {
@@ -138,6 +143,8 @@ impl Scene {
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
             assert!(report[STATE_ERROR].is_object(), "{report}");
+            assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
+            has_no_root_motion(&report, &report[STATE_ERROR]);
             report[STATE_ERROR].clone()
         })
     }
@@ -153,10 +160,21 @@ impl Scene {
         let state = wanted.as_object_mut().unwrap();
         state.retain(|name, _| {
             let bones = part == 0 && name == "human_bones";
-            let played = ["layers", "parameters", "clips"];
+            let played = [
+                "layers",
+                "parameters",
+                "clips",
+                "root_motion",
+                "update_mode",
+                "culling_mode",
+                "initialized",
+            ];
             let played = played.iter().any(|played| name.starts_with(played));
             name.starts_with(other) || played || bones
         });
+        if part == 1 {
+            state["root_motion"] = json!({"apply": false});
+        }
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
             assert!(report.get(other_error).is_none(), "{report}");
@@ -166,6 +184,12 @@ impl Scene {
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
             assert!(report[error].is_object(), "{report}");
+            assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
+            if part == 1 {
+                has_no_root_motion(&report, &report[error]);
+            } else {
+                assert!(report.get(MOTION_ERROR).is_none(), "{report}");
+            }
             report[error].clone()
         })
     }
@@ -180,12 +204,22 @@ impl Scene {
             assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report.get(PARAMETERS_ERROR).is_none(), "{report}");
             assert!(report.get(CLIPS_ERROR).is_none(), "{report}");
+            assert!(report.get(MOTION_ERROR).is_none(), "{report}");
+            assert!(report.get(SCHEDULE_ERROR).is_none(), "{report}");
             let [controller, avatar] = PARTS.map(|(_, error, _)| &report[error]);
             assert!(controller.is_object(), "{report}");
             assert_eq!(controller, avatar);
             controller.clone()
         })
     }
+}
+
+/// Whether an Animator has root motion is unknown because of this error of its avatar.
+#[track_caller]
+fn has_no_root_motion(report: &Value, error: &Value) {
+    let mut wanted = error.clone();
+    wanted["property"] = json!("has");
+    assert_eq!(report[MOTION_ERROR], wanted, "{report}");
 }
 
 fn hex(address: u64) -> Value {
@@ -216,6 +250,10 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "parameters_truncated": false,
             "clips": scene.clips(version, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "root_motion": {"apply": false, "has": version == 2},
+            "update_mode": {"name": "Normal", "value": 0},
+            "culling_mode": {"name": "AlwaysAnimate", "value": 0},
+            "initialized": true,
         });
         assert_eq!(scene.state(version), plain);
         // One of a class of the game, with an override controller.
@@ -234,6 +272,10 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "parameters_truncated": false,
             "clips": scene.clips(version + 1, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "root_motion": {"apply": false, "has": false},
+            "update_mode": {"name": "Normal", "value": 0},
+            "culling_mode": {"name": "AlwaysAnimate", "value": 0},
+            "initialized": true,
         });
         assert_eq!(scene.state(version + 1), custom);
         let [component, _] = scene.reports(version + 1, 0..0);
@@ -263,6 +305,10 @@ fn what_is_not_set_is_null() {
             "parameters_truncated": false,
             "clips": scene.clips(index, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "root_motion": {"apply": false, "has": false},
+            "update_mode": {"name": "Normal", "value": 0},
+            "culling_mode": {"name": "AlwaysAnimate", "value": 0},
+            "initialized": true,
         });
         assert_eq!(scene.state(index), none);
         // Only the clips are looked up then, so that the map does not matter for the rest.
@@ -368,6 +414,10 @@ fn only_the_right_native_types_are_accepted() {
             "parameters_truncated": false,
             "clips": scene.clips(0, &PLAYED_CLIPS),
             "clips_truncated": false,
+            "root_motion": {"apply": false},
+            "update_mode": {"name": "Normal", "value": 0},
+            "culling_mode": {"name": "AlwaysAnimate", "value": 0},
+            "initialized": true,
         });
         assert_eq!(report["animator"], played, "{report}");
         assert_eq!(report["animator_controller_error"]["type_id"], 90);
@@ -500,6 +550,7 @@ fn an_avatar_is_valid_with_its_data_and_human_with_a_human_skeleton() {
             wanted["avatar_valid"] = json!(valid);
             wanted["avatar_human"] = json!(human);
             wanted["human_bones"] = json!(human.then(|| good.bones()));
+            wanted["root_motion"]["has"] = json!(valid && !human);
             assert_eq!(scene.state(index), wanted, "{nodes} {zero:x?}");
         }
     }
@@ -592,6 +643,8 @@ fn another_behaviour_has_nothing_of_an_animator() {
             LAYERS_ERROR,
             PARAMETERS_ERROR,
             CLIPS_ERROR,
+            MOTION_ERROR,
+            SCHEDULE_ERROR,
         ] {
             assert!(report.get(name).is_none(), "{report}");
         }
@@ -639,6 +692,7 @@ impl Scene {
     fn bones_error(&self, index: usize, hole: Range<u64>) -> Value {
         let mut wanted = Scene::new().state(index);
         wanted["avatar_human"] = json!(true);
+        wanted["root_motion"]["has"] = json!(false);
         let state = wanted.as_object_mut().unwrap();
         state.remove("human_bones").unwrap();
         let [error, other] = self.reports(index, hole).map(|report| {
@@ -2649,5 +2703,234 @@ fn a_controller_that_is_replaced_while_its_clips_are_read_is_not_mixed() {
         let error = playing_error(&report, CLIPS_ERROR, &state);
         check(&error, CLIPS_STAGE, native + 0x488, "UnityAnimatorChanged");
         assert_eq!(count, 3);
+    }
+}
+
+const MOTION: &str = "animator_motion";
+const SCHEDULE: &str = "animator_schedule";
+/// Each property that an Animator has of its own: where, its size, its error and the stage of that, its
+/// name, and where the report has it.
+const PROPERTIES: [(u64, usize, &str, &str, &str, &str); 4] = [
+    (
+        0x472,
+        1,
+        MOTION_ERROR,
+        MOTION,
+        "apply",
+        "/root_motion/apply",
+    ),
+    (
+        0x180,
+        4,
+        SCHEDULE_ERROR,
+        SCHEDULE,
+        "update_mode",
+        "/update_mode",
+    ),
+    (
+        0x17c,
+        4,
+        SCHEDULE_ERROR,
+        SCHEDULE,
+        "culling_mode",
+        "/culling_mode",
+    ),
+    (
+        0x178,
+        1,
+        SCHEDULE_ERROR,
+        SCHEDULE,
+        "initialized",
+        "/initialized",
+    ),
+];
+
+impl Scene {
+    /// The error `name` of `property`, which is the same in both reports and the only one. The rest is
+    /// that of `good`.
+    #[track_caller]
+    fn property_error(
+        &self,
+        index: usize,
+        hole: Range<u64>,
+        [name, property]: [&str; 2],
+        good: &Value,
+    ) -> Value {
+        let mut wanted = good.clone();
+        let all = wanted.as_object_mut().unwrap();
+        let removed = match name {
+            MOTION_ERROR => all["root_motion"].as_object_mut().unwrap().remove(property),
+            _ => all.remove(property),
+        };
+        assert!(removed.is_some());
+        let [error, other] = self.reports(index, hole).map(|report| {
+            assert_eq!(report["animator"], wanted, "{report}");
+            let errors = report.as_object().unwrap().keys();
+            let errors: Vec<_> = errors
+                .filter(|key| key.starts_with("animator_") && key.ends_with("_error"))
+                .collect();
+            assert_eq!(errors, [name], "{report}");
+            report[name].clone()
+        });
+        assert_eq!(error, other);
+        assert_eq!(error["property"], property, "{error}");
+        error
+    }
+}
+
+#[test]
+fn root_motion_and_modes_have_each_of_their_states() {
+    let flags = [json!(false), json!(true)];
+    let modes = |names: [&str; 3]| {
+        let mode = |(value, name)| json!({"name": name, "value": value});
+        names.iter().enumerate().map(mode).collect::<Vec<_>>()
+    };
+    let states = [
+        flags.to_vec(),
+        modes(["Normal", "AnimatePhysics", "UnscaledTime"]),
+        modes(["AlwaysAnimate", "CullUpdateTransforms", "CullCompletely"]),
+        flags.to_vec(),
+    ];
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        let (native, good) = (scene.native(index), scene.state(index));
+        for ((offset, size, _, _, _, path), states) in PROPERTIES.into_iter().zip(&states) {
+            let old = scene.memory.word(native + offset).to_le_bytes();
+            for (value, state) in states.iter().enumerate() {
+                let bytes = (value as u32).to_le_bytes();
+                scene.memory.put(native + offset, &bytes[..size]);
+                let mut wanted = good.clone();
+                *wanted.pointer_mut(path).unwrap() = state.clone();
+                assert_eq!(scene.state(index), wanted, "{path} {value}");
+            }
+            scene.memory.put(native + offset, &old[..size]);
+        }
+        // Whether it is enabled is something else, and so is what is beside the fields.
+        for (offset, value) in [(0x28, 0), (0x179, 1), (0x473, 1), (0x475, 1)] {
+            scene.memory.put(native + offset, &[value]);
+        }
+        let [component, _] = scene.reports(index, 0..0);
+        assert_eq!(component["enabled"], false, "{component}");
+        assert_eq!(scene.state(index), good);
+    }
+}
+
+#[test]
+fn a_flag_or_a_mode_that_cannot_be_leaves_the_rest() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        let (native, good) = (scene.native(index), scene.state(index));
+        for (offset, size, name, stage, property, _) in PROPERTIES {
+            let at = native + offset;
+            let old = scene.memory.word(at).to_le_bytes();
+            let values: &[i32] = match size {
+                1 => &[2, 0x80, 0xff],
+                _ => &[3, 256, -1, i32::MIN, i32::MAX],
+            };
+            for value in values {
+                scene.memory.put(at, &value.to_le_bytes()[..size]);
+                let error = scene.property_error(index, 0..0, [name, property], &good);
+                check(&error, stage, at, INVALID);
+                assert_eq!(error["value"], *value, "{error}");
+            }
+            scene.memory.put(at, &old[..size]);
+            let hole = at..at + size as u64;
+            let error = scene.property_error(index, hole, [name, property], &good);
+            check(&error, stage, at, "ReadFailed");
+        }
+        // The first of two is the error, and both are missing.
+        for offset in [0x180, 0x17c] {
+            scene.memory.put(native + offset, &9u32.to_le_bytes());
+        }
+        for report in scene.reports(index, 0..0) {
+            let error = &report[SCHEDULE_ERROR];
+            check(error, SCHEDULE, native + 0x180, INVALID);
+            assert_eq!(error["property"], "update_mode", "{report}");
+            assert!(report["animator"].get("update_mode").is_none());
+            assert!(report["animator"].get("culling_mode").is_none());
+            assert_eq!(report["animator"]["initialized"], true, "{report}");
+            assert_eq!(report["animator"]["root_motion"], good["root_motion"]);
+        }
+    }
+}
+
+#[test]
+fn only_a_generic_avatar_with_a_node_for_it_has_root_motion() {
+    let property = [MOTION_ERROR, "has"];
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let avatar = scene.animators.avatars[index / 2];
+        let nodes = avatar_chain(&scene.memory, avatar)[3];
+        let at = scene.memory.word(avatar + 0x58) + 0x50;
+        // A human one has none, whatever its index is, which is not looked at.
+        scene.memory.put(nodes, &25u32.to_le_bytes());
+        for node in [-1i32, 0, 3, -2] {
+            scene.memory.put(at, &node.to_le_bytes());
+            for report in scene.reports(index, at..at + 4) {
+                assert_eq!(report["animator"]["avatar_human"], true, "{report}");
+                let wanted = json!({"apply": false, "has": false});
+                assert_eq!(report["animator"]["root_motion"], wanted, "{report}");
+                assert!(report.get(MOTION_ERROR).is_none(), "{report}");
+            }
+        }
+        scene.memory.put(nodes, &0u32.to_le_bytes());
+        for (node, has) in [(-1i32, false), (0, true), (3, true), (i32::MAX, true)] {
+            scene.memory.put(at, &node.to_le_bytes());
+            let state = scene.state(index);
+            assert_eq!(state["avatar_human"], false);
+            let wanted = json!({"apply": false, "has": has});
+            assert_eq!(state["root_motion"], wanted, "{node}");
+        }
+        let good = scene.state(index);
+        let error = scene.property_error(index, at..at + 4, property, &good);
+        check(&error, MOTION, at, "ReadFailed");
+        for node in [-2, i32::MIN] {
+            scene.memory.put(at, &node.to_le_bytes());
+            let error = scene.property_error(index, 0..0, property, &good);
+            check(&error, MOTION, at, "InvalidUnityAvatar");
+            assert_eq!(error["value"], node, "{error}");
+        }
+    }
+}
+
+#[test]
+fn motion_and_modes_of_another_version_of_unity_are_not_guessed() {
+    use motion_code::*;
+    const UNSUPPORTED: &str = "UnsupportedUnityAnimator";
+    let layouts = ["animator_motion_layout", "animator_schedule_layout"];
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        let good = scene.state(index);
+        let start = scene.method(index, 0x20);
+        let properties = PROPERTIES.map(|(_, _, name, _, property, _)| [name, property]);
+        let properties = properties.into_iter().chain([[MOTION_ERROR, "has"]]);
+        let places = PLACES[index / 2].into_iter().zip(TEXTS);
+        for (property, (place, text)) in properties.zip(places) {
+            let layout = layouts[usize::from(property[0] == SCHEDULE_ERROR)];
+            let code = start - place;
+            let mut at = code;
+            for (number, bytes) in text.split('|').enumerate() {
+                if number > 0 {
+                    // It calls something else.
+                    let distance = scene.memory.word(at) as u32;
+                    scene.memory.put(at, &(distance + 1).to_le_bytes());
+                    let error = scene.property_error(index, 0..0, property, &good);
+                    check(&error, layout, code, UNSUPPORTED);
+                    scene.memory.put(at, &distance.to_le_bytes());
+                    at += 4;
+                }
+                for _ in 0..bytes.len() / 2 {
+                    let byte = scene.memory.word(at) as u8;
+                    scene.memory.put(at, &[byte ^ 1]);
+                    let error = scene.property_error(index, 0..0, property, &good);
+                    check(&error, layout, start, UNSUPPORTED);
+                    scene.memory.put(at, &[byte]);
+                    at += 1;
+                }
+            }
+            let error = scene.property_error(index, code..code + 1, property, &good);
+            check(&error, layout, code, "ReadFailed");
+        }
+        assert_eq!(scene.state(index), good);
     }
 }

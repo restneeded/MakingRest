@@ -14,12 +14,13 @@
 //! same checks, on the same offsets.
 //!
 //! Which Transforms are the human bones of an Animator is in `human_bones`, which states its
-//! layers play in `layers`, the clips of those in `clips`, and the parameters of its controller in
-//! `parameters`.
+//! layers play in `layers`, the clips of those in `clips`, the parameters of its controller in
+//! `parameters`, and its root motion and when it is evaluated in `motion`.
 
 mod clips;
 mod human_bones;
 mod layers;
+mod motion;
 mod parameters;
 
 use super::behaviour::first_base;
@@ -158,6 +159,8 @@ pub(super) fn is_animator(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 /// it, null if it is not set, or an error of their own. With those are the human bones, null if the
 /// Avatar is not human, or an error of their own. The layers, their clips and the parameters depend on
 /// none of these and not on each other. Each is null if no controller plays, or an error of its own.
+/// The modes depend on none of these either, and the root motion only on the avatar for whether it
+/// has any.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -183,9 +186,15 @@ pub(super) fn add_state(
                     add_avatar_state(root, native, found.map(|(at, _)| at), out);
                 }
             }
-            Err(error) => out[error_name] = error,
+            Err(error) => {
+                if name == AVATAR.name {
+                    motion::add_root_motion(root, native, Err(error.clone()), out);
+                }
+                out[error_name] = error;
+            }
         }
     }
+    motion::add_schedule(root, native, out);
     match layers::read(root, native) {
         Ok(Some(found)) => {
             out["animator"]["layers"] = json!(found.layers);
@@ -213,13 +222,19 @@ pub(super) fn add_state(
 }
 
 /// Adds whether the Avatar of the Animator at `native` is valid and human, which is null without one,
-/// and its human bones.
+/// its human bones, and the root motion.
 fn add_avatar_state(root: &dyn MemoryAccess, native: u64, avatar: Option<u64>, out: &mut Value) {
     let state = match avatar.map(|at| avatar_state(root, at)).transpose() {
         Ok(state) => state,
-        Err(error) => return out["animator_avatar_state_error"] = error,
+        Err(error) => {
+            motion::add_root_motion(root, native, Err(error.clone()), out);
+            out["animator_avatar_state_error"] = error;
+            return;
+        }
     };
-    out["animator"]["avatar_valid"] = json!(state.as_ref().map(|state| state.valid));
+    motion::add_root_motion(root, native, Ok(state.as_ref()), out);
+    let valid = state.as_ref().map(|state| state.constant.is_some());
+    out["animator"]["avatar_valid"] = json!(valid);
     out["animator"]["avatar_human"] = json!(state.as_ref().map(|state| state.human.is_some()));
     let human = state.and_then(|state| state.human);
     match human
@@ -232,7 +247,8 @@ fn add_avatar_state(root: &dyn MemoryAccess, native: u64, avatar: Option<u64>, o
 }
 
 struct AvatarState {
-    valid: bool,
+    /// Where it has its `AvatarConstant`. Only a valid one has this.
+    constant: Option<u64>,
     /// Only a human one has this.
     human: Option<Human>,
 }
@@ -261,7 +277,7 @@ fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<AvatarState, Val
     let constant = unity_pointer(root, native, CONSTANT, STAGE)?;
     if constant == 0 {
         return Ok(AvatarState {
-            valid: false,
+            constant: None,
             human: None,
         });
     }
@@ -270,7 +286,7 @@ fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<AvatarState, Val
         return Err(AVATAR_STATE.invalid(STAGE, native + CONSTANT, message));
     }
     let generic = AvatarState {
-        valid: true,
+        constant: Some(constant),
         human: None,
     };
     let Some(human) = offset_pointer(root, constant + HUMAN, 8, STAGE)? else {
@@ -284,7 +300,7 @@ fn avatar_state(root: &dyn MemoryAccess, native: u64) -> Result<AvatarState, Val
         return Ok(generic);
     }
     Ok(AvatarState {
-        valid: true,
+        constant: Some(constant),
         human: Some(Human { constant, human }),
     })
 }

@@ -3733,7 +3733,7 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn animator_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 9] = [
+    const STATES: [&str; 11] = [
         "enabled",
         "animator",
         "animator_controller_error",
@@ -3743,6 +3743,8 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
         "animator_layers_error",
         "animator_parameters_error",
         "animator_clips_error",
+        "animator_motion_error",
+        "animator_schedule_error",
     ];
     animator_states_are_the_same(&STATES, None);
     for error in &STATES[4..] {
@@ -3751,14 +3753,16 @@ fn animator_states_read_the_same_from_a_process_and_through_dma() {
 }
 
 /// `error` is what the first Animator has: its Avatar is of an unknown version of Unity, it has not
-/// bound it yet, its controller has no state yet, a parameter of that has an unknown type, or Unity
-/// does not know a clip that it plays.
+/// bound it yet, its controller has no state yet, a parameter of that has an unknown type, Unity does
+/// not know a clip that it plays, or its `applyRootMotion` or its `updateMode` is none that there is.
 fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
     let unsupported = error == Some("animator_avatar_state_error");
     let unbound = error == Some("animator_human_bones_error");
     let unplayed = error == Some("animator_layers_error");
     let unknown = error == Some("animator_parameters_error");
     let missing = error == Some("animator_clips_error");
+    let unmoved = error == Some("animator_motion_error");
+    let unscheduled = error == Some("animator_schedule_error");
     let change = |memory: &mut UnityMemory| {
         let made = memory.animators();
         if unsupported {
@@ -3782,6 +3786,16 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
             let leaf = made.playing[0].clips[1].states[1].playables[0];
             memory.pointer(leaf + 0x1c0, clip);
         }
+        if unmoved {
+            memory.put(made.natives[0] + 0x472, &[2]);
+        }
+        if unscheduled {
+            memory.put(made.natives[0] + 0x180, &3u32.to_le_bytes());
+        }
+        // The second has other modes and applies root motion, but its avatar is not set.
+        memory.put(made.natives[1] + 0x472, &[1]);
+        memory.put(made.natives[1] + 0x17c, &2u32.to_le_bytes());
+        memory.put(made.natives[1] + 0x180, &1u32.to_le_bytes());
         let natives = made.natives;
         // The last is destroyed, and one has an avatar that Unity does not know.
         memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
@@ -3847,6 +3861,35 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         }
         let code = (index == 0 && unbound).then_some("UninitializedUnityAnimator");
         assert_eq!(bones_error, &json!(code), "{managed}");
+        let motion = &managed["animator"]["root_motion"];
+        let wanted = match index {
+            0 if unmoved => json!({"has": false}),
+            0 if unsupported => json!({"apply": false}),
+            0 => json!({"apply": false, "has": false}),
+            1 => json!({"apply": true, "has": false}),
+            2 => json!({"apply": false}),
+            _ => Value::Null,
+        };
+        assert_eq!(motion, &wanted, "{managed}");
+        let code = match index {
+            0 if unmoved => json!("InvalidUnityAnimator"),
+            0 if unsupported => json!("UnsupportedUnityAvatar"),
+            2 => json!("MissingUnityAvatar"),
+            _ => Value::Null,
+        };
+        let motion_error = &managed["animator_motion_error"]["error"]["code"];
+        assert_eq!(motion_error, &code, "{managed}");
+        let modes = ["update_mode", "culling_mode"].map(|name| &managed["animator"][name]["name"]);
+        let wanted = match index {
+            0 if unscheduled => json!([null, "AlwaysAnimate"]),
+            1 => json!(["AnimatePhysics", "CullCompletely"]),
+            3 => json!([null, null]),
+            _ => json!(["Normal", "AlwaysAnimate"]),
+        };
+        assert_eq!(json!(modes), wanted, "{managed}");
+        let schedule_error = &managed["animator_schedule_error"]["value"];
+        let value = (index == 0 && unscheduled).then_some(3);
+        assert_eq!(schedule_error, &json!(value), "{managed}");
         // The last has no native object, which is no error of its layers.
         let plays = index < 3 && !(index == 0 && unplayed);
         let layers = managed["animator"]["layers"].as_array();

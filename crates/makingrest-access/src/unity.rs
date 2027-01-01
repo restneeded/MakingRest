@@ -1762,6 +1762,19 @@ fn inspect_list(
 /// `layer` and the `state` where they are known, and is `UnityAnimatorChanged` if what plays changed
 /// each time while they were read.
 ///
+/// `root_motion` is whether the Animator is set to `apply` it (Unity's `applyRootMotion`), and whether
+/// it `has` any (`hasRootMotion`), which is only so of a valid avatar that is not human and has a root
+/// motion node. It has nothing to do with the root of the Transforms. An `animator_motion_error` is why
+/// one of the two is missing. With an error of the avatar or its state, `has` is.
+///
+/// `update_mode` and `culling_mode` are Unity's `updateMode` and `cullingMode`, each with the `name` in
+/// the enum (`Normal`, `AnimatePhysics` or `UnscaledTime`, and `AlwaysAnimate`, `CullUpdateTransforms`
+/// or `CullCompletely`) and its `value`. `AnimatePhysics` is evaluated with each step of the physics,
+/// the others once a frame. `initialized` is Unity's `isInitialized`: if it is false, Unity has to
+/// bind the Animator again before it evaluates it. An `animator_schedule_error` is why one of the three
+/// is missing. Both of these errors have the name of the first that is as `property`, and leave the
+/// rest. There is none of this if the native object or the version of Unity is not certain.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.
