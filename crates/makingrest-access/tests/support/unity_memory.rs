@@ -114,6 +114,9 @@ impl UnityMemory {
             self.pointer(address, value);
         }
         self.put(object + 0x30, &1u32.to_le_bytes());
+        self.put(object + 0x40, &5u32.to_le_bytes());
+        self.put(object + 0x44, &20001u16.to_le_bytes());
+        self.put(object + 0x46, &[1]);
         self.put(object + 0x60, b"UnityEntry\0");
         self.put(ENTRY_CLASS + 0x21, b"EntryBehaviour\0");
         self.put(ENTRY_CLASS + 0x43, b"Sample.Runtime\0");

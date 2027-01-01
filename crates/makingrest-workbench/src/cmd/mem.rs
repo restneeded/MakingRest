@@ -68,9 +68,13 @@ pub enum MemCmd {
     /// unity_objects, unity_object and unity_managed operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
+    /// Each also has its `layer` (0 to 31), its `tag` as the numeric ID that Unity keeps, and
+    /// `active_self`, which does not say whether its parents are active. One that cannot be read
+    /// or is invalid is a `layer_error`, `tag_error` or `active_error` and leaves the rest.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
-    /// Inspect one native Unity GameObject and its components.
+    /// Inspect one native Unity GameObject and its components, with its `layer`, `tag` and
+    /// `active_self` as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -228,6 +232,7 @@ pub struct MemBatchArgs {
     /// `{"op":"unity_managed","addr":"$go.components[*].managed"}`. A component without a
     /// managed object fails alone. For one component of each GameObject, inspect
     /// `$all.objects[*].object` and refer to `$go.items[*].value.components[1].managed`.
+    /// `"select":["name","layer","tag","active_self"]` shows only these of each GameObject.
     ///
     /// The `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes every item
     /// of a list, up to 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
@@ -3521,6 +3526,67 @@ mod tests {
             results[6]["value"]["items"][1]["value"]
         );
         assert_eq!(results[8]["code"], "BadReference");
+    }
+
+    #[test]
+    fn a_batch_projects_the_properties_of_game_objects() {
+        let scene = || {
+            let mut memory = object_crowd(3);
+            let query = GameObjectQuery {
+                manager: GameObjectManager::At(GOM),
+                lists: &GAME_OBJECT_LISTS,
+                name: None,
+                limit: 3,
+                max_nodes: 16,
+            };
+            let listed = inspect_game_objects(&memory, &query).unwrap();
+            // The second has a layer and a state that Unity does not allow.
+            for (index, (layer, tag, active)) in [(31u32, 0u16, 1u8), (32, 20000, 2), (0, 6, 0)]
+                .into_iter()
+                .enumerate()
+            {
+                let object = address_of(&listed["objects"][index]["object"]);
+                memory.put(object + 0x40, &layer.to_le_bytes());
+                memory.put(object + 0x44, &tag.to_le_bytes());
+                memory.put(object + 0x46, &[active]);
+            }
+            memory
+        };
+        let select = ["layer", "tag", "active_self"];
+        let ops = json!([
+            {"id": "all", "op": "unity_gameobjects", "gom": GOM},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object"},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": select},
+            {"op": "unity_gameobjects", "gom": GOM, "select": ["objects[1].layer_error.value", "objects[2].active_self"]},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(scene()), no_scene_role());
+        assert_eq!(report["succeeded"], 4, "{report:#}");
+        let results = &report["results"];
+        let memory = scene();
+        for index in 0..3 {
+            let listed = &results[0]["value"]["objects"][index];
+            let single = inspect_game_object(&memory, address_of(&listed["object"]));
+            assert_eq!(single["ok"], true, "{single}");
+            assert_eq!(results[1]["value"]["items"][index]["value"], single);
+            for name in select.iter().chain(&["layer_error", "active_error"]) {
+                assert_eq!(listed.get(name), single.get(name), "{name}");
+            }
+        }
+        let picked = |index: usize| &results[2]["value"]["items"][index];
+        assert_eq!(
+            [0, 1, 2].map(|index| picked(index)["value"].clone()),
+            [
+                json!({"layer": 31, "tag": 0, "active_self": true}),
+                json!({"tag": 20000}),
+                json!({"layer": 0, "tag": 6, "active_self": false}),
+            ]
+        );
+        assert_eq!(picked(1)["missing"][0]["path"], "layer");
+        assert_eq!(picked(1)["missing"][1]["path"], "active_self");
+        assert_eq!(
+            results[3]["value"],
+            json!({"objects[1].layer_error.value": 32, "objects[2].active_self": false})
+        );
     }
 
     #[test]

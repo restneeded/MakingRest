@@ -2394,6 +2394,9 @@ fn unity_commands_on_a_dma_session_report_the_scene() {
     assert_eq!(value["component_count"], 1, "{value}");
     assert_eq!(value["components"].as_array().unwrap().len(), 1, "{value}");
     assert_eq!(value["components"], components, "{value}");
+    assert_eq!(value["layer"], 5, "{value}");
+    assert_eq!(value["tag"], 20001, "{value}");
+    assert_eq!(value["active_self"], true, "{value}");
 
     let value = env.dma_ok(&mount, &["mem", "unity-objects", "--session"]);
     assert_eq!(value["ok"], true, "{value}");
@@ -3140,12 +3143,23 @@ fn game_object_types_read_the_same_from_a_process_and_through_dma() {
         assert_eq!(dma["ok"], true, "{dma}");
         assert_eq!(local["components"], dma["components"]);
         assert_eq!(local["objects"], dma["objects"]);
+        for name in ["layer", "tag", "active_self"] {
+            assert_eq!(local[name], dma[name]);
+        }
         reports.push(dma);
     }
     std::hint::black_box(&words);
 
     let components = &reports[1]["components"];
     assert_eq!(reports[0]["objects"][0]["components"], *components);
+    for (name, value) in [
+        ("layer", json!(5)),
+        ("tag", json!(20001)),
+        ("active_self", json!(true)),
+    ] {
+        assert_eq!(reports[0]["objects"][0][name], value);
+        assert_eq!(reports[1][name], value);
+    }
     assert_eq!(components.as_array().unwrap().len(), 2, "{components}");
     assert!(components[0]["managed"].is_string(), "{components}");
     assert!(components[0].get("managed_type").is_none(), "{components}");
@@ -3171,7 +3185,7 @@ fn a_game_object_batch_reads_the_same_from_a_process_and_through_dma() {
             {"id": "all", "op": "unity_gameobjects", "gom": gom, "lists": ["0x18"], "name": "Entry"},
             {"id": "go", "op": "unity_gameobject", "addr": "$all.objects[0].object"},
             {"op": "unity_gameobject", "addr": object},
-            {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": ["name", "components[1].managed_type"]},
+            {"op": "unity_gameobject", "addr": "$all.objects[*].object", "select": ["name", "layer", "tag", "active_self", "components[1].managed_type"]},
             {"op": "unity_managed", "addr": "$go.components[*].managed", "select": ["object", "type.name"]},
         ]);
         std::fs::write(file, ops.to_string()).unwrap();
@@ -3225,6 +3239,11 @@ fn a_game_object_batch_reads_the_same_from_a_process_and_through_dma() {
         ),
     ] {
         assert_eq!(results[index]["value"], env.dma_ok(&mount, args));
+    }
+    let picked = &results[3]["value"]["items"][0]["value"];
+    for name in ["layer", "tag", "active_self"] {
+        assert!(!picked[name].is_null(), "{picked}");
+        assert_eq!(picked[name], results[1]["value"][name]);
     }
     let items = &results[4]["value"]["items"];
     assert!(items[0]["value"]["object"].is_string(), "{items}");

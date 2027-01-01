@@ -967,6 +967,67 @@ fn game_object_name(root: &dyn MemoryAccess, object: u64) -> Result<String, Valu
     Ok(String::from_utf8_lossy(&bytes[..length]).into_owned())
 }
 
+/// The highest layer that Unity lets a GameObject have.
+const MAX_LAYER: u32 = 31;
+/// Where a native GameObject has its layer (u32), its tag ID (u16) and its own active state (u8).
+/// They are the same in the Windows x64 players of Unity 6000.0 and 6000.3.
+const LAYER: u64 = 0x40;
+const TAG: u64 = 0x44;
+const ACTIVE_SELF: u64 = 0x46;
+
+/// Adds the `layer`, `tag` and `active_self` of the native GameObject at `object`, or for each the
+/// staged error of its own. A value that Unity does not allow is the `value` of its error.
+fn add_properties(root: &dyn MemoryAccess, object: u64, out: &mut Value) {
+    // Together they are one small read. Only if that fails does each need its own.
+    let all = unity_bytes(root, object, LAYER, 7, "gameobject_properties").ok();
+    let bytes = |offset: u64, len: usize, stage| match &all {
+        Some(all) => Ok(all[(offset - LAYER) as usize..][..len].to_vec()),
+        None => unity_bytes(root, object, offset, len, stage),
+    };
+    let invalid = |offset: u64, stage: &str, value: u32, message: &str| {
+        json!({
+            "stage": stage,
+            "address": format!("0x{:x}", object + offset),
+            "value": value,
+            "error": {"code": "InvalidGameObject", "message": message},
+        })
+    };
+
+    let stage = "gameobject_layer";
+    let layer = bytes(LAYER, 4, stage).and_then(|bytes| {
+        let layer = u32::from_le_bytes(bytes.try_into().unwrap());
+        if layer > MAX_LAYER {
+            return Err(invalid(LAYER, stage, layer, "a layer is from 0 to 31"));
+        }
+        Ok(layer)
+    });
+    match layer {
+        Ok(layer) => out["layer"] = json!(layer),
+        Err(error) => out["layer_error"] = error,
+    }
+
+    match bytes(TAG, 2, "gameobject_tag") {
+        Ok(tag) => out["tag"] = json!(u16::from_le_bytes(tag.try_into().unwrap())),
+        Err(error) => out["tag_error"] = error,
+    }
+
+    let stage = "gameobject_active_self";
+    let active = bytes(ACTIVE_SELF, 1, stage).and_then(|bytes| match bytes[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(invalid(
+            ACTIVE_SELF,
+            stage,
+            other.into(),
+            "an active state is 0 or 1",
+        )),
+    });
+    match active {
+        Ok(active) => out["active_self"] = json!(active),
+        Err(error) => out["active_error"] = error,
+    }
+}
+
 /// The address of a native GameObject's component array.
 pub(crate) fn component_array(root: &dyn MemoryAccess, object: u64) -> Result<u64, Value> {
     unity_pointer(root, object, 0x20, "component_array")
@@ -1314,6 +1375,11 @@ fn inspect_list(
 /// component with whether it is a native Transform. A managed object has its `managed_type`, or a
 /// `managed_type_error` that leaves the rest of the report as it is. `ok` is false if the name or
 /// the component array could not be read; what was read before that is kept.
+///
+/// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
+/// TagManager has. `active_self` is the GameObject's own state: an inactive parent still makes it
+/// inactive in the scene. Each can be a `layer_error`, `tag_error` or `active_error` instead, which
+/// does not change `ok`.
 pub fn inspect_game_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = game_object_report(root, object, game_object_name(root, object));
     out["ok"] = json!(out.get("name_error").is_none() && out.get("components_error").is_none());
@@ -1326,6 +1392,7 @@ fn game_object_report(root: &dyn MemoryAccess, object: u64, name: Result<String,
         Ok(name) => out["name"] = json!(name),
         Err(error) => out["name_error"] = error,
     }
+    add_properties(root, object, &mut out);
     let mut components = Vec::new();
     if let Err(error) = add_components(root, object, &mut out, &mut components) {
         out["components_error"] = error;
@@ -1948,6 +2015,170 @@ mod tests {
             assert_eq!(report["ok"], false);
             assert_eq!(report["name_error"]["stage"], "gameobject_name");
             assert_eq!(report["components_error"]["stage"], "component_array");
+        }
+    }
+
+    /// Memory of which the bytes from `start` to `end` cannot be read.
+    struct Hole {
+        memory: Memory,
+        start: u64,
+        end: u64,
+    }
+
+    impl MemoryAccess for Hole {
+        fn info(&self) -> RootInfo {
+            self.memory.info()
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            self.memory.regions()
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            self.memory.modules()
+        }
+
+        fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+            if address < self.end && self.start < address.saturating_add(len as u64) {
+                return Err(TypedFailure::read_failed(address, len, "a hole"));
+            }
+            self.memory.read(address, len)
+        }
+
+        fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+            self.memory.write(address, bytes)
+        }
+    }
+
+    /// Sets the layer, the tag and the active state of a GameObject.
+    fn set_properties(memory: &mut Memory, object: u64, layer: u32, tag: u16, active: u8) {
+        memory.put(object + 0x40, &layer.to_le_bytes());
+        memory.put(object + 0x44, &tag.to_le_bytes());
+        memory.put(object + 0x46, &[active]);
+    }
+
+    /// Asserts that `report` is `good` but for these properties, each replaced by its error.
+    fn assert_only_failed(report: &Value, good: &Value, failed: &[(&str, &str)]) {
+        let mut wanted = good.clone();
+        for (name, error) in failed {
+            wanted.as_object_mut().unwrap().remove(*name);
+            assert!(report[*error].is_object(), "{error}: {report}");
+            wanted[*error] = report[*error].clone();
+        }
+        assert_eq!(report, &wanted);
+    }
+
+    #[test]
+    fn a_game_object_has_its_layer_tag_and_own_active_state() {
+        let cases = [
+            (0, 0, 0, false),
+            (5, 5, 1, true),
+            (31, 20000, 1, true),
+            (30, u16::MAX, 0, false),
+        ];
+        let mut memory = game_objects(&["a", "", "\u{5f0a}\u{e001}", "ALIJAHKIDKB"]);
+        for (slot, (layer, tag, byte, _)) in cases.into_iter().enumerate() {
+            let object = parts(slot)[1];
+            set_properties(&mut memory, object, layer, tag, byte);
+            // What Unity caches of the whole hierarchy is right behind and is no part of this.
+            memory.put(object + 0x47, &[0xff]);
+        }
+        let listed = inspect_game_objects(&memory, &query(&[0x18], None)).unwrap();
+        for (slot, (layer, tag, _, active)) in cases.into_iter().enumerate() {
+            let [node, object, ..] = parts(slot);
+            let mut report = inspect_game_object(&memory, object);
+            assert_eq!(report["ok"], true, "{report}");
+            assert_eq!(report["layer"], layer);
+            assert_eq!(report["tag"], tag);
+            assert_eq!(report["active_self"], active);
+            for error in ["layer_error", "tag_error", "active_error"] {
+                assert!(report.get(error).is_none(), "{report}");
+            }
+            report.as_object_mut().unwrap().remove("ok");
+            report["node"] = json!(hex(node));
+            report["list"] = json!("0x18");
+            assert_eq!(listed["objects"][slot], report);
+        }
+    }
+
+    #[test]
+    fn a_property_that_unity_does_not_allow_is_an_error_with_its_value() {
+        let mut memory = game_objects(&["Player"]);
+        let object = parts(0)[1];
+        set_properties(&mut memory, object, 31, 6, 1);
+        let good = inspect_game_object(&memory, object);
+        for layer in [32, 0x100, u32::MAX] {
+            set_properties(&mut memory, object, layer, 6, 1);
+            let report = inspect_game_object(&memory, object);
+            assert_only_failed(&report, &good, &[("layer", "layer_error")]);
+            let error = &report["layer_error"];
+            assert_eq!(error["stage"], "gameobject_layer");
+            assert_eq!(error["address"], hex(object + 0x40));
+            assert_eq!(error["value"], layer);
+            assert_eq!(error["error"]["code"], "InvalidGameObject");
+        }
+        for active in [2, 0xff] {
+            set_properties(&mut memory, object, 31, 6, active);
+            let report = inspect_game_object(&memory, object);
+            assert_only_failed(&report, &good, &[("active_self", "active_error")]);
+            let error = &report["active_error"];
+            assert_eq!(error["stage"], "gameobject_active_self");
+            assert_eq!(error["address"], hex(object + 0x46));
+            assert_eq!(error["value"], active);
+            assert_eq!(error["error"]["code"], "InvalidGameObject");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_property_leaves_the_rest_of_its_object() {
+        const LAYER: (&str, &str) = ("layer", "layer_error");
+        const TAG: (&str, &str) = ("tag", "tag_error");
+        const ACTIVE: (&str, &str) = ("active_self", "active_error");
+        let object = parts(0)[1];
+        let scene = || {
+            let mut memory = game_objects(&["Player"]);
+            set_properties(&mut memory, object, 8, 20001, 1);
+            memory
+        };
+        let good = inspect_game_object(&scene(), object);
+        for (start, end, failed) in [
+            (0x40, 0x44, &[LAYER][..]),
+            (0x44, 0x46, &[TAG]),
+            (0x46, 0x47, &[ACTIVE]),
+            // A field that is only partly readable, as at the end of a page.
+            (0x42, 0x47, &[LAYER, TAG, ACTIVE]),
+            (0x45, 0x47, &[TAG, ACTIVE]),
+            (0x38, 0x41, &[LAYER]),
+            (0x47, 0x50, &[]),
+        ] {
+            let hole = Hole {
+                memory: scene(),
+                start: object + start,
+                end: object + end,
+            };
+            let report = inspect_game_object(&hole, object);
+            assert_only_failed(&report, &good, failed);
+            for (name, error) in failed {
+                assert_eq!(report[*error]["stage"], format!("gameobject_{name}"));
+                assert_eq!(report[*error]["error"]["code"], "ReadFailed");
+            }
+        }
+
+        // The properties do not depend on the name or the components either.
+        let mut memory = scene();
+        memory.pointer(object + 0x50, UNREADABLE);
+        memory.pointer(object + 0x20, UNREADABLE);
+        let report = inspect_game_object(&memory, object);
+        assert_eq!(report["ok"], false);
+        for (name, _) in [LAYER, TAG, ACTIVE] {
+            assert_eq!(report[name], good[name]);
+        }
+        for address in [UNREADABLE, u64::MAX] {
+            let report = inspect_game_object(&memory, address);
+            for (name, error) in [LAYER, TAG, ACTIVE] {
+                assert!(report.get(name).is_none(), "{report}");
+                assert_eq!(report[error]["stage"], format!("gameobject_{name}"));
+            }
         }
     }
 
