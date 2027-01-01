@@ -2412,6 +2412,134 @@ fn unity_commands_on_a_dma_session_report_the_scene() {
 }
 
 #[test]
+fn a_memory_batch_reports_unity_objects_like_the_single_commands() {
+    let (env, mount) = Env::with_unity_target();
+    let file = env.dir.path().join("ops.json");
+    let args = [
+        "mem",
+        "batch",
+        "--session",
+        "--batch-file",
+        file.to_str().unwrap(),
+    ];
+    let ops = json!([
+        {"id": "units", "op": "unity_objects"},
+        {"op": "unity_object", "addr": "$units.objects[0].view"},
+        {"op": "read", "addr": "0x7fffffff0000"},
+        {"op": "unity_objects", "name": "other"},
+    ]);
+    std::fs::write(&file, ops.to_string()).unwrap();
+    let report = env.dma_ok(&mount, &args);
+    assert_eq!(report["root"]["kind"], "dma", "{report}");
+    assert_eq!(report["succeeded"], 3, "{report}");
+    let results = &report["results"];
+    let listed = env.dma_ok(&mount, &["mem", "unity-objects", "--session"]);
+    assert_eq!(results[0]["value"], listed);
+    let view = listed["objects"][0]["view"].as_str().unwrap();
+    let object = ["mem", "unity-object", "--session", "--addr", view];
+    assert_eq!(results[1]["value"], env.dma_ok(&mount, &object));
+    assert_eq!(results[1]["references"][0]["resolved"], view);
+    assert_eq!(results[2]["ok"], false, "{report}");
+    assert_eq!(results[3]["value"]["objects"], json!([]), "{report}");
+    env.no_local_provider_was_used();
+
+    // The recipe of another game has no Unity scene, which only the list needs.
+    let (env, other_mount) = Env::with_dma_target();
+    let (exit, single) = env.wb_dma(&other_mount, &["mem", "unity-objects", "--session"]);
+    assert_eq!(exit, 1, "{single}");
+    std::fs::write(
+        env.dir.path().join("ops.json"),
+        json!([{"op": "unity_objects"}, {"op": "modules"}]).to_string(),
+    )
+    .unwrap();
+    let file = env.dir.path().join("ops.json");
+    let args = [
+        "mem",
+        "batch",
+        "--session",
+        "--batch-file",
+        file.to_str().unwrap(),
+    ];
+    let report = env.dma_ok(&other_mount, &args);
+    assert_eq!(report["succeeded"], 1, "{report}");
+    assert_failed_result(&report["results"][0]);
+    for field in ["code", "message", "fix"] {
+        assert_eq!(report["results"][0][field], single[field], "{report}");
+    }
+}
+
+#[test]
+fn a_unity_object_reads_the_same_from_a_process_and_through_dma() {
+    let (env, mount) = Env::with_unity_target();
+    let file = env.dir.path().join("ops.json");
+    let file = file.to_str().unwrap();
+    let run = |env: &Env, slot: u64, target: &[&str]| {
+        let ops = json!([
+            {"id": "slot", "op": "read", "addr": slot, "type": "ptr"},
+            {"op": "unity_object", "addr": "$slot.value"},
+        ]);
+        std::fs::write(file, ops.to_string()).unwrap();
+        let args = [&["mem", "batch", "--batch-file", file], target].concat();
+        let report = env.dma_ok(&mount, &args);
+        assert_eq!(report["succeeded"], 2, "{report}");
+        report
+    };
+    // Where the view dictionary has its second view.
+    let slot = unity_memory::ENTRIES + 0x48;
+    let dma = run(&env, slot, &["--session"]);
+
+    // The same scene in this test's own process, with its pointers moved along.
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let scene = BASE..BASE + memory.0.len() as u64;
+    let mut words: Vec<u64> = memory
+        .0
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    let moved = words.as_ptr() as u64;
+    for word in &mut words {
+        if scene.contains(word) {
+            *word = *word - BASE + moved;
+        }
+    }
+    let local = run(
+        &Env::new(),
+        slot - BASE + moved,
+        &["--pid", &pid(), "--root", "process"],
+    );
+    std::hint::black_box(&words);
+
+    assert_eq!(dma["root"]["kind"], "dma", "{dma}");
+    assert_eq!(local["root"]["kind"], "process", "{local}");
+    // Only the addresses differ.
+    fn move_back(value: &mut Value, moved: u64, len: u64) {
+        match value {
+            Value::String(text) => {
+                let number = text
+                    .strip_prefix("0x")
+                    .and_then(|digits| u64::from_str_radix(digits, 16).ok());
+                if let Some(number) = number
+                    && (moved..moved + len).contains(&number)
+                {
+                    *text = format!("0x{:x}", number - moved + BASE);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| move_back(v, moved, len)),
+            Value::Object(fields) => fields.values_mut().for_each(|v| move_back(v, moved, len)),
+            _ => {}
+        }
+    }
+    let mut found = local["results"][1]["value"].clone();
+    move_back(&mut found, moved, memory.0.len() as u64);
+    assert_eq!(found["hierarchy"]["ok"], true, "{local}");
+    assert_eq!(found, dma["results"][1]["value"]);
+}
+
+#[test]
 fn a_scene_is_not_read_through_a_bridge_that_cannot_read() {
     let env = Env::with_bridge("service-only");
     let last = env.scene_fails(7, "ReadFailed");

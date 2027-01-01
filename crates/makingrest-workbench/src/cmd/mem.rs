@@ -22,7 +22,7 @@ use makingrest_wbcore::ids::{ValueType, parse_u64_any};
 use makingrest_wbcore::{BinaryId, BinaryInfo, TypedFailure, WbResult, now_ms};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -62,7 +62,8 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
-    /// Run up to 32 read, ptr, struct, modules and regions operations on one open target.
+    /// Run up to 32 read, ptr, struct, modules, regions, unity_objects and unity_object
+    /// operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
     #[command(name = "unity-gameobjects")]
@@ -174,15 +175,20 @@ pub struct MemBatchArgs {
     /// `{"op":"read","module":"game.exe","rva":"0x10","type":"u32"}` (or `addr`; `len`),
     /// `{"op":"ptr","base":"game.exe+0x10","offsets":["0x8"],"type":"f32"}`,
     /// `{"op":"struct","addr":"0x1000","layout":"health=0x4:u32"}` (or `ptr`; `struct`),
-    /// `{"op":"modules"}`, `{"op":"regions"}`. The whole file is checked before the target is
+    /// `{"op":"modules"}`, `{"op":"regions"}`,
+    /// `{"op":"unity_objects","name":"head","limit":64}` (both optional; `limit` up to 256),
+    /// `{"op":"unity_object","addr":"0x1000"}`. The whole file is checked before the target is
     /// opened. Results keep its order, and an operation that fails does not stop the others.
+    /// As in the single commands, a Unity object path that breaks off is a report with an
+    /// `error` in its `value`, not a failed operation.
     ///
     /// An operation can have an `id`, and a later one can take a number from its `value`:
     /// `{"id":"p","op":"read","module":"game.exe","rva":"0x10","type":"ptr"}`, then
     /// `{"op":"struct","addr":"$p.value","layout":"health=0x4:u32"}`. This works in `addr`,
     /// `rva`, `base`, `ptr`, `len`, and each of `offsets`, also as `{"from":"p","path":"value"}`.
-    /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`, and
-    /// `modules[0].base`. Without that number the operation fails with `BadReference`.
+    /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`,
+    /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
+    /// `unity_object`. Without that number the operation fails with `BadReference`.
     #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     pub batch_file: PathBuf,
 }
@@ -425,13 +431,18 @@ fn unity_scene_role() -> WbResult<ReadyRole> {
         })
 }
 
-fn unity_objects(args: MemUnityObjectsArgs) -> Result<ExitCode, TypedFailure> {
-    if !(1..=256).contains(&args.limit) {
+fn check_unity_limit(limit: usize, fix: &str) -> WbResult<()> {
+    if !(1..=256).contains(&limit) {
         return Err(TypedFailure::invalid_argument(
-            format!("Unity object limit {} is outside 1..=256", args.limit),
-            "pass --limit from 1 to 256",
+            format!("Unity object limit {limit} is outside 1..=256"),
+            fix,
         ));
     }
+    Ok(())
+}
+
+fn unity_objects(args: MemUnityObjectsArgs) -> Result<ExitCode, TypedFailure> {
+    check_unity_limit(args.limit, "pass --limit from 1 to 256")?;
     let role = unity_scene_role()?;
     let (_, root) = args.target.open()?;
     let report = makingrest_access::evaluate::inspect_unity_objects(
@@ -1402,6 +1413,10 @@ fn default_len() -> u64 {
     256
 }
 
+fn default_unity_limit() -> usize {
+    64
+}
+
 /// One operation as a batch file gives it. The fields are the options of the command it is
 /// named after. The variants without fields have braces so that serde refuses extra ones.
 #[derive(Deserialize)]
@@ -1437,6 +1452,16 @@ enum RawOp {
     },
     Modules {},
     Regions {},
+    #[serde(rename = "unity_objects")]
+    UnityObjects {
+        name: Option<String>,
+        #[serde(default = "default_unity_limit")]
+        limit: usize,
+    },
+    #[serde(rename = "unity_object")]
+    UnityObject {
+        addr: BatchNumber,
+    },
 }
 
 /// One checked operation. Only what the target holds can still make it fail.
@@ -1457,7 +1482,16 @@ enum BatchOp {
     },
     Modules,
     Regions,
+    UnityObjects {
+        name: Option<String>,
+        limit: usize,
+    },
+    UnityObject(u64),
 }
+
+/// The Unity scene role of the session's binary, or why there is none. It is looked up when
+/// the first operation needs it, and only then.
+type SceneRole<'a> = LazyCell<WbResult<ReadyRole>, Box<dyn FnOnce() -> WbResult<ReadyRole> + 'a>>;
 
 impl BatchOp {
     fn name(&self) -> &'static str {
@@ -1467,6 +1501,8 @@ impl BatchOp {
             Self::Struct { .. } => "struct",
             Self::Modules => "modules",
             Self::Regions => "regions",
+            Self::UnityObjects { .. } => "unity_objects",
+            Self::UnityObject(_) => "unity_object",
         }
     }
 
@@ -1538,10 +1574,20 @@ impl BatchOp {
             }
             RawOp::Modules {} => Self::Modules,
             RawOp::Regions {} => Self::Regions,
+            RawOp::UnityObjects { name, limit } => {
+                check_unity_limit(limit, "give a `limit` from 1 to 256")?;
+                Self::UnityObjects { name, limit }
+            }
+            RawOp::UnityObject { addr } => Self::UnityObject(addr.get()?),
         })
     }
 
-    fn run(&self, root: &mut ListedOnce, binaries: &mut Binaries) -> WbResult<Value> {
+    fn run(
+        &self,
+        root: &mut ListedOnce,
+        binaries: &mut Binaries,
+        scene: &SceneRole,
+    ) -> WbResult<Value> {
         match self {
             Self::Read(entry) => {
                 let va = binaries.resolve(root, &entry.address)?;
@@ -1571,6 +1617,18 @@ impl BatchOp {
             }
             Self::Modules => modules_report(root),
             Self::Regions => regions_report(root),
+            Self::UnityObjects { name, limit } => {
+                let role = LazyCell::force(scene).as_ref().map_err(Clone::clone)?;
+                makingrest_access::evaluate::inspect_unity_objects(
+                    root,
+                    role,
+                    name.as_deref(),
+                    *limit,
+                )
+            }
+            Self::UnityObject(address) => {
+                makingrest_access::evaluate::inspect_unity_object(root, *address)
+            }
         }
     }
 }
@@ -1614,13 +1672,19 @@ struct Planned {
 
 impl Planned {
     /// Runs the operation with the numbers its references name in the earlier `results`.
-    fn run(&self, results: &[Value], root: &mut ListedOnce, binaries: &mut Binaries) -> Value {
+    fn run(
+        &self,
+        results: &[Value],
+        root: &mut ListedOnce,
+        binaries: &mut Binaries,
+        scene: &SceneRole,
+    ) -> Value {
         let mut about = json!({"index": results.len(), "op": self.op.name()});
         if let Some(id) = &self.id {
             about["id"] = id.as_str().into();
         }
         let outcome = if self.references.is_empty() {
-            self.op.run(root, binaries)
+            self.op.run(root, binaries, scene)
         } else {
             let resolved: Vec<_> = self.references.iter().map(|r| r.resolve(results)).collect();
             let mut pairs = self.references.iter().zip(&resolved);
@@ -1632,7 +1696,7 @@ impl Planned {
                     // The rest was checked before, so what is wrong now is a number.
                     checked_op(fields).map_err(|e| bad_reference(e.message))
                 })
-                .and_then(|op| op.run(root, binaries))
+                .and_then(|op| op.run(root, binaries, scene))
         };
         match outcome {
             Ok(value) => {
@@ -1651,7 +1715,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[0].view\"}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -1704,15 +1768,17 @@ fn batch_report(
     text: &str,
     open: impl FnOnce() -> WbResult<(u32, Box<dyn MemoryAccess>)>,
     session_binary: impl FnOnce() -> Option<BinaryInfo>,
+    scene_role: impl FnOnce() -> WbResult<ReadyRole>,
 ) -> WbResult<Value> {
     let ops = parse_batch(text)?;
     let (pid, root) = open()?;
     let mut root = ListedOnce::new(root);
     let session_binary = session_binary();
     let mut binaries = Binaries::new(session_binary.as_ref());
+    let scene: SceneRole = LazyCell::new(Box::new(scene_role));
     let mut results: Vec<Value> = Vec::with_capacity(ops.len());
     for op in &ops {
-        let result = op.run(&results, &mut root, &mut binaries);
+        let result = op.run(&results, &mut root, &mut binaries, &scene);
         results.push(result);
     }
     let succeeded = results.iter().filter(|r| r["ok"] == true).count();
@@ -1742,6 +1808,7 @@ fn batch(args: MemBatchArgs) -> Result<ExitCode, TypedFailure> {
         &text,
         || args.target.open(),
         || common::load_session().ok().flatten().and_then(|s| s.binary),
+        unity_scene_role,
     )?;
     common::print_json(&report)?;
     Ok(if report["ok"] == true {
@@ -1988,9 +2055,17 @@ fn module_file(module: &ModuleInfo) -> WbResult<PathBuf> {
 }
 
 #[cfg(test)]
+#[path = "../../../makingrest-access/tests/support/unity_memory.rs"]
+mod unity_memory;
+
+#[cfg(test)]
 mod tests {
+    use super::unity_memory::*;
     use super::*;
     use crate::envelope_check::assert_failed_result;
+    use makingrest_access::evaluate::{inspect_unity_object, inspect_unity_objects};
+    use makingrest_bindb::visual::Location;
+    use makingrest_wbcore::FactStatus;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2212,6 +2287,7 @@ mod tests {
                 Ok((7, Box::new(FakeRoot(calls.clone()))))
             },
             || None,
+            no_scene,
         )
         .unwrap();
 
@@ -2266,6 +2342,7 @@ mod tests {
             r#"[{"op": "read", "addr": "0x10"}, {"op": "ptr", "base": "no.dll+0x1"}]"#,
             || Ok((7, Box::new(FakeRoot(calls)))),
             || None,
+            no_scene,
         )
         .unwrap();
         assert_failed_result(&report);
@@ -2275,6 +2352,229 @@ mod tests {
         assert_eq!(report["failed"], 2);
         assert_eq!(report["results"][0]["code"], "ReadFailed");
         assert_eq!(report["results"][1]["code"], "ModuleNotFound");
+    }
+
+    /// For batches that must not look the Unity scene up.
+    fn no_scene() -> WbResult<ReadyRole> {
+        panic!("the scene role was loaded")
+    }
+
+    fn scene_role() -> ReadyRole {
+        let location = Location::Address {
+            address: AddressRef::absolute(BASE),
+        };
+        ReadyRole {
+            role: "entity_list",
+            at: location.to_string(),
+            location,
+            ty: Some(ROBRUN_ENTITIES.into()),
+            min: None,
+            max: None,
+            max_age_ms: None,
+            sparse: false,
+            source: None,
+            status: FactStatus::Confirmed,
+            carried_from: None,
+        }
+    }
+
+    fn unity_scene() -> UnityMemory {
+        let mut memory = UnityMemory::new();
+        memory.hierarchy();
+        memory.scene();
+        memory
+    }
+
+    impl MemoryAccess for UnityMemory {
+        fn info(&self) -> RootInfo {
+            FakeRoot(Arc::default()).info()
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            Ok(Vec::new())
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            Ok(vec![ModuleInfo {
+                name: "UnityPlayer.dll".into(),
+                base: GOM_POINTER - GOM_RVA,
+                size: GOM_RVA + 8,
+                path: "no-such-folder/UnityPlayer.dll".into(),
+            }])
+        }
+
+        fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+            addr.checked_sub(BASE)
+                .and_then(|at| self.0.get(at as usize..))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| rest.iter().take(len).copied().collect())
+                .ok_or_else(|| TypedFailure::read_failed(addr, len, "unmapped"))
+        }
+
+        fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
+            panic!("a read wrote memory");
+        }
+    }
+
+    /// Runs `ops` on `root`, and returns the report with how often the scene role was loaded.
+    fn unity_batch(
+        ops: &Value,
+        root: Box<dyn MemoryAccess>,
+        role: WbResult<ReadyRole>,
+    ) -> (Value, usize) {
+        let (opened, loaded) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let report = batch_report(
+            &ops.to_string(),
+            || {
+                opened.fetch_add(1, Ordering::Relaxed);
+                Ok((7, root))
+            },
+            || None,
+            || {
+                loaded.fetch_add(1, Ordering::Relaxed);
+                role
+            },
+        )
+        .unwrap();
+        assert_eq!(opened.into_inner(), 1);
+        (report, loaded.into_inner())
+    }
+
+    #[test]
+    fn unity_operations_report_what_the_inspections_do() {
+        let ops = json!([
+            {"id": "units", "op": "unity_objects"},
+            {"op": "unity_object", "addr": "$units.objects[0].view"},
+            {"op": "unity_object", "addr": VIEW},
+            {"op": "unity_objects", "name": "head", "limit": 256},
+            {"op": "unity_objects", "name": "other", "limit": 1},
+            {"op": "read", "addr": "$units.objects[0].id"},
+        ]);
+        let (report, loaded) = unity_batch(&ops, Box::new(unity_scene()), Ok(scene_role()));
+        assert_eq!(loaded, 1);
+        assert_eq!(report["succeeded"], 5, "{report:#}");
+        let results = report["results"].as_array().unwrap();
+        for (result, op) in results.iter().zip(ops.as_array().unwrap()) {
+            assert_eq!(result["op"], op["op"]);
+        }
+
+        let memory = unity_scene();
+        let objects =
+            |name, limit| inspect_unity_objects(&memory, &scene_role(), name, limit).unwrap();
+        let view = format!("0x{VIEW:x}");
+        assert_eq!(results[0]["value"], objects(None, 64));
+        assert_eq!(results[0]["value"]["objects"][0]["view"], view.as_str());
+        let object = inspect_unity_object(&memory, VIEW).unwrap();
+        assert_eq!(object["hierarchy"]["ok"], true, "{object}");
+        assert_eq!(results[1]["value"], object);
+        assert_eq!(results[2]["value"], object);
+        assert_eq!(
+            results[1]["references"],
+            json!([{"at": "addr", "from": "units", "from_index": 0, "path": "objects[0].view", "resolved": view}])
+        );
+        assert_eq!(results[3]["value"], objects(Some("head"), 256));
+        assert_eq!(results[4]["value"]["objects"], json!([]));
+        // The id is a number, but there is no memory at 42.
+        assert_eq!(results[5]["code"], "ReadFailed");
+
+        // One object needs no scene role.
+        let ops = json!([{"op": "unity_object", "addr": VIEW}]);
+        let (report, loaded) = unity_batch(&ops, Box::new(unity_scene()), Ok(scene_role()));
+        assert_eq!((loaded, &report["succeeded"]), (0, &json!(1)));
+    }
+
+    #[test]
+    fn a_missing_scene_role_fails_only_what_needs_it() {
+        let missing = || Err(TypedFailure::unsupported("no scene is bound", "bind one"));
+        let listed = json!([
+            {"id": "units", "op": "unity_objects"},
+            {"op": "unity_object", "addr": "$units.objects[0].view"},
+            {"op": "unity_objects", "limit": 1},
+            {"op": "unity_object", "addr": VIEW},
+        ]);
+        let (report, loaded) = unity_batch(&listed, Box::new(unity_scene()), missing());
+        assert_eq!(loaded, 1);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["succeeded"], 1, "{report:#}");
+        let results = &report["results"];
+        for index in [0, 2] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], missing().unwrap_err().code);
+            assert_eq!(results[index]["fix"], "bind one");
+        }
+        assert_eq!(results[1]["code"], "BadReference");
+        assert_eq!(results[1]["references"][0]["reason"], "source_failed");
+
+        let alone = json!([listed[0], listed[1]]);
+        let (report, _) = unity_batch(&alone, Box::new(unity_scene()), missing());
+        assert_failed_result(&report);
+        assert_eq!(report["code"], "BatchReadFailed");
+    }
+
+    #[test]
+    fn a_unity_path_that_breaks_off_keeps_its_report() {
+        let mut memory = unity_scene();
+        memory.pointer(GAME + 0x88, UNREADABLE);
+        let ops = json!([
+            {"id": "units", "op": "unity_objects"},
+            {"op": "unity_object", "addr": "$units.objects[0].view"},
+            {"op": "unity_object", "addr": UNREADABLE},
+            {"op": "unity_object", "addr": "$units.game"},
+            {"op": "unity_object", "addr": VIEW},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(memory), Ok(scene_role()));
+        assert_eq!(report["succeeded"], 4, "{report:#}");
+        let results = &report["results"];
+        let units = &results[0]["value"];
+        assert_eq!(units["ok"], false);
+        assert_eq!(units["error"]["stage"], "processor_screen_manager");
+        assert_eq!(results[1]["code"], "BadReference");
+        assert_eq!(results[1]["references"][0]["reason"], "missing");
+        assert_eq!(results[2]["value"]["error"]["stage"], "view_movement");
+        assert_eq!(results[3]["value"]["view"], units["game"]);
+        assert_eq!(results[4]["value"]["hierarchy"]["ok"], true);
+
+        // A scene whose root is gone has no report at all.
+        let empty = Box::new(UnityMemory::new());
+        let (report, _) = unity_batch(&json!([ops[0]]), empty, Ok(scene_role()));
+        assert_failed_result(&report);
+        assert_failed_result(&report["results"][0]);
+    }
+
+    #[test]
+    fn a_unity_batch_reads_the_same_from_a_process_and_through_dma() {
+        let memory = unity_scene();
+        let dir = tempfile::tempdir().unwrap();
+        let process = dir.path().join("pid").join("7");
+        std::fs::create_dir_all(&process).unwrap();
+        // A file offset is an address.
+        let mut bytes = vec![0; BASE as usize];
+        bytes.extend(&memory.0);
+        std::fs::write(process.join("memory.pmem"), bytes).unwrap();
+        let size = memory.0.len();
+        let maps = format!("0x{BASE:x} 0x{size:x} rw private\n");
+        std::fs::write(process.join("maps.txt"), maps).unwrap();
+        let (base, size) = (GOM_POINTER - GOM_RVA, GOM_RVA + 8);
+        let modules = format!("UnityPlayer.dll 0x{base:x} 0x{size:x} C:\\g\\UnityPlayer.dll\n");
+        std::fs::write(process.join("modules.txt"), modules).unwrap();
+        let target = TargetArgs {
+            pid: Some(7),
+            root: "dma".into(),
+            dma_root: Some(dir.path().into()),
+            ..Default::default()
+        };
+
+        let ops = json!([
+            {"id": "units", "op": "unity_objects", "name": "head"},
+            {"op": "unity_object", "addr": "$units.objects[0].view"},
+            {"op": "unity_object", "addr": "$units.objects[1].view"},
+        ]);
+        let (dma, _) = unity_batch(&ops, target.open().unwrap().1, Ok(scene_role()));
+        let (local, _) = unity_batch(&ops, Box::new(memory), Ok(scene_role()));
+        assert_eq!(dma["root"]["kind"], "dma");
+        assert_eq!(local["root"]["kind"], "process");
+        assert_eq!(local["succeeded"], 2, "{local:#}");
+        assert_eq!(dma["results"], local["results"]);
     }
 
     /// Words at 0x1000: a pointer to 0x1020, null, -1, and 0x10. At 0x1020: 7, a pointer to
@@ -2338,7 +2638,7 @@ mod tests {
             opened.fetch_add(1, Ordering::Relaxed);
             Ok((7, Box::new(LinkedRoot::new()) as Box<dyn MemoryAccess>))
         };
-        let report = batch_report(&ops.to_string(), open, || None).unwrap();
+        let report = batch_report(&ops.to_string(), open, || None, no_scene).unwrap();
         assert_eq!(opened.load(Ordering::Relaxed), 1);
         let results = report["results"].as_array().unwrap();
         for (index, (result, op)) in results.iter().zip(ops.as_array().unwrap()).enumerate() {
@@ -2546,9 +2846,30 @@ mod tests {
                 json!({"op": "modules", "addr": "$a.value"}),
                 "unknown field",
             ),
+            (
+                json!({"op": "unity_object", "addr": "$nope.objects[0].view"}),
+                "no operation has the id",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$c.objects[0].view"}),
+                "runs later",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$a.objects[*].view"}),
+                "index",
+            ),
+            (
+                json!({"op": "unity_object", "addr": "$a.value", "limit": 1}),
+                "unknown field",
+            ),
+            (
+                json!({"op": "unity_objects", "limit": "$a.value"}),
+                "invalid type",
+            ),
         ] {
             let ops = json!([first, op, {"id": "c", "op": "modules"}]).to_string();
-            let failure = batch_report(&ops, || panic!("opened for {ops}"), || None).unwrap_err();
+            let failure =
+                batch_report(&ops, || panic!("opened for {ops}"), || None, no_scene).unwrap_err();
             assert_eq!(failure.code, "InvalidArgument", "{ops}");
             let message = &failure.message;
             assert!(message.starts_with("batch operation 1: "), "{message}");
@@ -2559,7 +2880,7 @@ mod tests {
     #[test]
     fn a_bad_batch_does_not_open_the_target() {
         let refused = |text: &str| {
-            let failure = batch_report(text, || panic!("opened for {text}"), || None);
+            let failure = batch_report(text, || panic!("opened for {text}"), || None, no_scene);
             let failure = failure.unwrap_err();
             assert_eq!(failure.code, "InvalidArgument", "{text}");
             failure.message
@@ -2593,6 +2914,16 @@ mod tests {
             json!({"op": "struct", "addr": 1, "layout": "a"}),
             json!({"op": "struct", "layout": "a=0:u8"}),
             json!({"op": "struct", "ptr": "0x1", "addr": 1, "layout": "a=0:u8"}),
+            json!({"op": "unity_objects", "limit": 0}),
+            json!({"op": "unity_objects", "limit": 257}),
+            json!({"op": "unity_objects", "limit": -1}),
+            json!({"op": "unity_objects", "name": 1}),
+            json!({"op": "unity_objects", "addr": 1}),
+            json!({"op": "unityobjects"}),
+            json!({"op": "unity_object"}),
+            json!({"op": "unity_object", "addr": "zz"}),
+            json!({"op": "unity_object", "addr": null}),
+            json!({"op": "unity_object", "addr": 1, "module": "a.dll"}),
         ] {
             // A good operation before it does not get the target opened either.
             let message = refused(&json!([{"op": "modules"}, op]).to_string());

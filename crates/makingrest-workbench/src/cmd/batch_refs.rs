@@ -109,6 +109,7 @@ pub(super) fn take_references(
         Some("read") => &["rva", "addr", "len"],
         Some("ptr") => &["base", "len"],
         Some("struct") => &["ptr", "rva", "addr"],
+        Some("unity_object") => &["addr"],
         _ => &[],
     };
     let mut slots: Vec<Slot> = fields

@@ -491,6 +491,14 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
         (r#"{"id":"b","op":"read","addr":"$b.value"}"#, "its own"),
         (r#"{"op":"read","addr":"$c.value"}"#, "runs later"),
         (r#"{"op":"read","addr":"$a.value[*]"}"#, "index"),
+        (r#"{"op":"unity_objects","limit":257}"#, "limit 257"),
+        (r#"{"op":"unity_objects","limit":0}"#, "limit 0"),
+        (r#"{"op":"unity_object"}"#, "missing field `addr`"),
+        (r#"{"op":"unity_object","addr":"zz"}"#, "zz"),
+        (
+            r#"{"op":"unity_object","addr":"$x.objects[0].view"}"#,
+            "no operation has the id `x`",
+        ),
     ] {
         let message = run(&format!(
             r#"[{{"id":"a","op":"read","addr":"0x10"}},{second},{{"id":"c","op":"modules"}}]"#
