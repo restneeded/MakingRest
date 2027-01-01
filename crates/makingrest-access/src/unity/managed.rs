@@ -7,6 +7,7 @@ use super::{
     staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
+use class_index::ClassIndex;
 use inline_struct::Reader;
 use serde_json::{Value, json};
 use value::FieldValue;
@@ -127,6 +128,17 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// `errors` why single types were not found. Either leaves the types `value_type_unresolved`, as
 /// does a class that is not loaded, and changes nothing else.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
+    inspect_object(root, object, true, &mut ClassIndex::default())
+}
+
+/// The report of [`inspect_managed_object`], without the fields that are in no object unless
+/// `statics` is set.
+fn inspect_object(
+    root: &dyn MemoryAccess,
+    object: u64,
+    statics: bool,
+    index: &mut ClassIndex,
+) -> Value {
     let mut out = json!({
         "ok": false,
         "object": format!("0x{object:x}"),
@@ -162,7 +174,7 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
 
     let mut classes = Vec::new();
     let mut fields = Vec::new();
-    let mut reader = Reader::new(root, class);
+    let mut reader = Reader::new(root, class, std::mem::take(index));
     for (class, mut identity) in chain.into_iter().rev() {
         identity["class"] = json!(format!("0x{class:x}"));
         let mut report = identity.clone();
@@ -172,6 +184,10 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
             report["declared"] = json!(declared);
         }
         for field in &found.fields {
+            let placement = reader.info(field, &identity).placement;
+            if !statics && matches!(placement, Some("static" | "thread_static" | "literal")) {
+                continue;
+            }
             fields.push(reader.object_field(object, field, &identity));
         }
         if found.truncated {
@@ -209,9 +225,107 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     if let Some(index) = reader.index_report() {
         out["class_index"] = index;
     }
+    *index = reader.into_index();
     out["classes"] = json!(classes);
     out["fields"] = json!(fields);
     out
+}
+
+/// The loaded classes that have static storage.
+pub(crate) struct StaticClasses {
+    /// Those in the image of the first object's class come first. Otherwise they are in the order
+    /// of their definitions in the metadata.
+    pub(crate) classes: Vec<u64>,
+    /// How many classes were found, also without storage.
+    pub(crate) loaded: usize,
+    /// Why some classes are missing.
+    pub(crate) errors: Vec<Value>,
+    /// Whether the limit of loaded classes left some out.
+    pub(crate) truncated: bool,
+}
+
+/// The runtime's table of loaded classes, which is located once for any number of reports.
+pub(crate) struct ManagedClasses<'a> {
+    root: &'a dyn MemoryAccess,
+    /// The class that the table was located with.
+    class: u64,
+    index: ClassIndex,
+}
+
+impl<'a> ManagedClasses<'a> {
+    /// Fails if no table has `class` and its parents.
+    pub(crate) fn locate(root: &'a dyn MemoryAccess, class: u64) -> Result<Self, Value> {
+        let index = ClassIndex::locate(root, class)?;
+        Ok(Self { root, class, index })
+    }
+
+    /// The name and namespace of a class.
+    pub(crate) fn identity(&self, class: u64) -> Result<Value, Value> {
+        class_identity(self.root, class)
+    }
+
+    pub(crate) fn with_statics(&mut self) -> StaticClasses {
+        const BATCH: usize = 64;
+        let found = self.index.loaded_classes(self.root);
+        let loaded = found.classes.len();
+        let mut classes = Vec::new();
+        for batch in found.classes.chunks(BATCH) {
+            let reads: Vec<_> = batch
+                .iter()
+                .map(|(class, _)| (class + static_storage::STATIC_FIELDS, 8))
+                .collect();
+            let read = self.root.read_batch(&reads).unwrap_or_default();
+            // A class whose pointer could not be read stays, so that its own report says why.
+            let none = |at: usize| read.get(at).is_some_and(|bytes| bytes[..] == [0; 8]);
+            let with = batch.iter().enumerate().filter(|(at, _)| !none(*at));
+            classes.extend(with.map(|(_, class)| *class));
+        }
+        let own = unity_pointer(self.root, self.class, 0, "managed_class_image").ok();
+        classes.sort_by_key(|(_, image)| Some(*image) != own);
+        StaticClasses {
+            classes: classes.into_iter().map(|(class, _)| class).collect(),
+            loaded,
+            errors: found.errors,
+            truncated: found.truncated,
+        }
+    }
+
+    /// Reports the static and thread-static fields that `class` itself declares, in the form of
+    /// [`inspect_managed_object`]. Fields whose place is not known are there too.
+    pub(crate) fn inspect_statics(&mut self, class: u64) -> Value {
+        let address = format!("0x{class:x}");
+        let mut identity = match class_identity(self.root, class) {
+            Ok(identity) => identity,
+            Err(error) => return json!({"class": address, "type_error": error}),
+        };
+        let mut out = json!({"class": address, "type": identity});
+        identity["class"] = json!(address);
+        let mut reader = Reader::new(self.root, class, std::mem::take(&mut self.index));
+        let found = class_fields(self.root, class, MAX_FIELDS);
+        let mut fields = Vec::new();
+        for field in &found.fields {
+            let placement = reader.info(field, &identity).placement;
+            if !matches!(placement, Some("instance" | "literal")) {
+                // There is no object, and nothing reads one for these.
+                fields.push(reader.object_field(0, field, &identity));
+            }
+        }
+        self.index = reader.into_index();
+        if found.truncated {
+            out["fields_truncated"] = json!(true);
+        }
+        if let Some(error) = found.error {
+            identity["fields_error"] = error;
+        }
+        out["classes"] = json!([identity]);
+        out["fields"] = json!(fields);
+        out
+    }
+
+    /// The report of [`inspect_managed_object`], without static fields and constants.
+    pub(crate) fn inspect_instance(&mut self, object: u64) -> Value {
+        inspect_object(self.root, object, false, &mut self.index)
+    }
 }
 
 /// Adds the parents of the one class in `chain`, nearest first. True if there are more of them.

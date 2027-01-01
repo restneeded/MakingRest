@@ -669,6 +669,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "unity-diff"
                     | "unity-watch"
                     | "unity-refs"
+                    | "unity-paths"
                     | "unity-objects"
                     | "unity-object"
                     | "unity-transform"

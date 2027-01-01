@@ -9,7 +9,7 @@ mod unity_memory;
 
 use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
 use makingrest_access::unity::inspect_managed_object;
-use makingrest_access::{MemoryAccess, ModuleInfo, ProcessRoot, Region, RootInfo};
+use makingrest_access::{MemoryAccess, ModuleInfo, ProcessRoot, Region, RootInfo, managed_paths};
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::provider::BRIDGE_ENV;
 use makingrest_wbcore::runtime_driver::RUNTIME_DRIVER_ENV;
@@ -3520,6 +3520,101 @@ fn value_types_are_found_the_same_in_a_process_and_through_dma() {
     assert_eq!(index["loaded"], 5, "{dma}");
     assert_eq!(index["errors"][0]["stage"], "managed_class_index_class");
     env.no_local_provider_was_used();
+}
+
+/// An object that two static fields lead to: one in an array, and one over another object.
+fn rooted_object(memory: &mut UnityMemory) -> u64 {
+    const CLASS: u32 = 0x12 << 16;
+    const ARRAY: u32 = 0x1d << 16;
+    const STATIC: u32 = 0x10;
+    let base = memory.class("System", "Object", 0);
+    let link = memory.class("Game", "Link", base);
+    let roots = memory.class("Game", "Roots", base);
+    let metadata = memory.metadata(600);
+    memory.load(&metadata, 0, base, 0x1c << 16);
+    memory.load(&metadata, 3, link, CLASS);
+    memory.load(&metadata, 590, roots, CLASS);
+    let element = memory.managed_type(CLASS, 5);
+    memory.fields(link, &[("next", 0x10, CLASS, 5)]);
+    let fields = [
+        ("first", 0, CLASS | STATIC, 5),
+        ("all", 8, ARRAY | STATIC, element),
+    ];
+    memory.fields(roots, &fields);
+    let storage = memory.statics(roots, 0x10);
+    let [object, first] = [0; 2].map(|_| memory.instance(link));
+    let array_class = memory.class("Game", "Link[]", base);
+    memory.own_type(array_class, ARRAY, element);
+    let array = memory.instance(array_class);
+    for (address, value) in [
+        (storage, first),
+        (storage + 8, array),
+        (first + 0x10, object),
+        (array + 0x18, 2),
+        (array + 0x28, object),
+    ] {
+        memory.pointer(address, value);
+    }
+    memory.allocate(0x200);
+    object
+}
+
+#[test]
+fn static_paths_are_the_same_from_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = rooted_object(memory));
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(rooted_object(&mut memory), object);
+    let at = format!("0x{object:x}");
+    let args = ["mem", "unity-paths", "--session", "--addr", &at];
+    let dma = env.dma_ok(&mount, &args);
+    assert_eq!(dma["provider"], "dma", "{dma}");
+    assert_eq!(dma["warning"], Value::Null, "{dma}");
+    let result = &dma["result"];
+    assert_eq!(result["depth"], 2, "{dma}");
+    assert_eq!(result["complete"], true, "{dma}");
+    let paths = result["paths"].as_array().unwrap();
+    let labels: Vec<_> = paths.iter().map(|path| &path["label"]).collect();
+    assert_eq!(labels, ["Game.Roots.all[1]", "Game.Roots.first -> next"]);
+    assert_eq!(paths[0]["provenance"], "managed_static", "{dma}");
+
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let (base, size) = memory.game_assembly().unwrap();
+    let root = WithGameAssembly(
+        ProcessRoot::current().unwrap(),
+        ModuleInfo {
+            name: "GameAssembly.dll".into(),
+            base: base - BASE + moved,
+            size,
+            path: "C:\\game\\GameAssembly.dll".into(),
+        },
+    );
+    let local = managed_paths(&root, object - BASE + moved, 2).unwrap();
+    let mut local = serde_json::to_value(local).unwrap();
+    move_back(&mut local, moved, memory.0.len() as u64);
+    std::hint::black_box(&words);
+    assert_eq!(local, *result);
+
+    // Only the path over the object without a class is gone. Then there is no metadata.
+    let roots = memory.word(metadata_slot(&memory, 590));
+    let first = memory.word(memory.word(roots + 0xb8));
+    write_remote(&mount, first, &[0; 8]);
+    let partial = env.dma_ok(&mount, &args);
+    assert_eq!(partial["result"]["paths"], json!([paths[0]]), "{partial}");
+    assert_eq!(partial["result"]["terminal"], 1, "{partial}");
+    assert!(partial["warning"].is_string(), "{partial}");
+    write_remote(&mount, base + 0x1800, &[0; 8]);
+    env.dma_fails(&mount, &args, "ManagedClassesUnavailable");
+    env.no_local_provider_was_used();
+}
+
+/// The address of a slot in the table of classes.
+fn metadata_slot(memory: &UnityMemory, slot: u64) -> u64 {
+    let (module, _) = memory.game_assembly().unwrap();
+    memory.word(module + 0x1808) + slot * 8
 }
 
 #[test]

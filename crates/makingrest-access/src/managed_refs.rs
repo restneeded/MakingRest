@@ -163,7 +163,7 @@ pub fn managed_refs(root: &dyn MemoryAccess, object: u64, depth: usize) -> WbRes
     };
     let mut walk = Walk {
         root,
-        lifetimes: LifetimeReader::new(root),
+        watcher: Watcher::new(root),
         addresses: Vec::new(),
         known: HashMap::new(),
         omitted: HashSet::new(),
@@ -208,17 +208,220 @@ pub fn check_ref_depth(depth: usize) -> WbResult<()> {
     ))
 }
 
-/// What is at an address at one time.
-struct Look {
-    presence: Presence,
-    /// Why a live object is only known by its class.
-    metadata_error: Option<Value>,
-    scene_error: Option<Value>,
+/// A live object at one time.
+pub(crate) struct Sighting {
+    pub(crate) lifetime: Lifetime,
+    /// Why it is only known by its class.
+    pub(crate) metadata_error: Option<Value>,
+    pub(crate) scene_error: Option<Value>,
+}
+
+/// Why there is no object to follow.
+pub(crate) enum End {
+    /// Nothing at the address could be identified.
+    Unreadable(Value),
+    Terminal(Terminal),
+}
+
+impl End {
+    pub(crate) fn terminal(self) -> Terminal {
+        match self {
+            Self::Terminal(terminal) => terminal,
+            Self::Unreadable(error) => Terminal {
+                code: "ManagedObjectUnreadable",
+                message: "the object could not be identified",
+                now: None,
+                cause: Some(error),
+            },
+        }
+    }
+}
+
+/// An object and its report, which only counts if the object was the same before and after.
+pub(crate) struct Inspected {
+    /// What it was before, and `None` if that was not the expected object.
+    pub(crate) lifetime: Option<Lifetime>,
+    pub(crate) lifetime_error: Option<Value>,
+    pub(crate) scene_error: Option<Value>,
+    pub(crate) report: Result<Value, End>,
+}
+
+/// Tells whether objects stay the same.
+pub(crate) struct Watcher<'a>(LifetimeReader<'a>);
+
+impl<'a> Watcher<'a> {
+    pub(crate) fn new(root: &'a dyn MemoryAccess) -> Self {
+        Self(LifetimeReader::new(root))
+    }
+
+    pub(crate) fn look(&mut self, address: u64) -> WbResult<Result<Sighting, End>> {
+        let error = match self.0.read(address) {
+            Presence::Live(lifetime) => {
+                return Ok(Ok(Sighting {
+                    lifetime,
+                    metadata_error: None,
+                    scene_error: self.0.scene_error().cloned(),
+                }));
+            }
+            Presence::NativeNull => {
+                return Ok(Err(End::Terminal(Terminal {
+                    code: "ManagedObjectNativeNull",
+                    message: "the object has no native object: Unity destroyed it or has not made it yet",
+                    now: None,
+                    cause: None,
+                })));
+            }
+            Presence::Unreadable(error) => error,
+        };
+        check_bridge(&error)?;
+        // The object is there, but what its class inherits is not known.
+        if matches!(
+            error["stage"].as_str(),
+            Some("unity_object_class" | "cached_pointer_field")
+        ) {
+            match self.0.class_only(address) {
+                Ok(lifetime) => {
+                    return Ok(Ok(Sighting {
+                        lifetime,
+                        metadata_error: Some(error),
+                        scene_error: None,
+                    }));
+                }
+                Err(error) => check_bridge(&error)?,
+            }
+        }
+        Ok(Err(End::Unreadable(error)))
+    }
+
+    /// Calls `read` for the report on the object at `address`, whose class should be `expected`.
+    pub(crate) fn inspect(
+        &mut self,
+        address: u64,
+        expected: Option<&str>,
+        read: impl FnOnce() -> Value,
+    ) -> WbResult<Inspected> {
+        let ended = |end| Inspected {
+            lifetime: None,
+            lifetime_error: None,
+            scene_error: None,
+            report: Err(end),
+        };
+        let before = match self.look(address)? {
+            Ok(before) => before,
+            Err(end) => return Ok(ended(end)),
+        };
+        let class = format!("0x{:x}", before.lifetime.class);
+        if expected.is_some_and(|expected| expected != class) {
+            return Ok(ended(End::Terminal(Terminal {
+                code: "ManagedObjectReplaced",
+                message: "the object has another class than when the reference to it was read",
+                now: Some(before.lifetime),
+                cause: None,
+            })));
+        }
+
+        let report = read();
+        check_bridge(&report)?;
+        if before.metadata_error.is_some() && report.get("type").is_none() {
+            // That is no class at all.
+            return Ok(ended(End::Unreadable(report["type_error"].clone())));
+        }
+        let after = self.look(address)?;
+        let mut change = self.change(&before, &after)?;
+        // It can also have been another object just for the inspection.
+        let inspected = report["class"].as_str();
+        if change.is_none() && inspected.is_some_and(|inspected| inspected != class) {
+            let now = after.as_ref().ok().map(|after| after.lifetime);
+            change = Some(terminal(WatchEvent::Replaced, now, None));
+        }
+        let (metadata_error, scene_error) = match after {
+            Ok(after) => (after.metadata_error, after.scene_error),
+            Err(_) => (None, None),
+        };
+        Ok(Inspected {
+            lifetime: Some(before.lifetime),
+            lifetime_error: before.metadata_error.or(metadata_error),
+            scene_error: scene_error.or(before.scene_error),
+            report: match change {
+                Some(change) => Err(End::Terminal(change)),
+                None => Ok(report),
+            },
+        })
+    }
+
+    /// What happened to an object between two looks at it, or `None` if it is the same.
+    pub(crate) fn change(
+        &self,
+        before: &Sighting,
+        after: &Result<Sighting, End>,
+    ) -> WbResult<Option<Terminal>> {
+        let lifetime = &before.lifetime;
+        let (event, now, cause) = match after {
+            Ok(after) => {
+                let now = &after.lifetime;
+                let partly = before.metadata_error.is_some() || after.metadata_error.is_some();
+                // A lifetime without what the class inherits only has the class to compare.
+                let event = match partly {
+                    true => (now.class != lifetime.class).then_some(WatchEvent::Replaced),
+                    false => relation(lifetime, now),
+                };
+                (event, Some(*now), None)
+            }
+            Err(end) => {
+                let scene = lifetime.scene.filter(|_| lifetime.native.is_some());
+                let changed = match scene.map(|scene| (scene, self.0.scene_at(scene.address))) {
+                    Some((known, Ok(scene))) => scene != known,
+                    Some((_, Err(error))) => {
+                        check_bridge(&error)?;
+                        false
+                    }
+                    None => false,
+                };
+                let event = match changed {
+                    true => WatchEvent::SceneChanged,
+                    false => WatchEvent::Disappeared,
+                };
+                let cause = match end {
+                    End::Unreadable(error) => Some(error.clone()),
+                    End::Terminal(_) => None,
+                };
+                (Some(event), None, cause)
+            }
+        };
+        Ok(event.map(|event| terminal(event, now, cause)))
+    }
+}
+
+fn terminal(event: WatchEvent, now: Option<Lifetime>, cause: Option<Value>) -> Terminal {
+    let (code, message) = match event {
+        WatchEvent::SceneChanged => (
+            "ManagedObjectSceneChanged",
+            "the scene of the object changed during its inspection",
+        ),
+        WatchEvent::Moved => (
+            "ManagedObjectMoved",
+            "the native object moved during the inspection",
+        ),
+        WatchEvent::Disappeared => (
+            "ManagedObjectDisappeared",
+            "the object disappeared during its inspection",
+        ),
+        _ => (
+            "ManagedObjectReplaced",
+            "another object took the address during the inspection",
+        ),
+    };
+    Terminal {
+        code,
+        message,
+        now,
+        cause,
+    }
 }
 
 struct Walk<'a> {
     root: &'a dyn MemoryAccess,
-    lifetimes: LifetimeReader<'a>,
+    watcher: Watcher<'a>,
     /// Those of the nodes.
     addresses: Vec<u64>,
     /// The node at each address.
@@ -244,141 +447,44 @@ impl Walk<'_> {
         });
     }
 
-    fn look(&mut self, address: u64) -> WbResult<Look> {
-        let mut presence = self.lifetimes.read(address);
-        let scene_error = self.lifetimes.scene_error().cloned();
-        let mut metadata_error = None;
-        if let Presence::Unreadable(error) = &presence {
-            check_bridge(error)?;
-            // The object is there, but what its class inherits is not known.
-            if matches!(
-                error["stage"].as_str(),
-                Some("unity_object_class" | "cached_pointer_field")
-            ) {
-                match self.lifetimes.class_only(address) {
-                    Ok(lifetime) => {
-                        metadata_error = Some(error.clone());
-                        presence = Presence::Live(lifetime);
-                    }
-                    Err(error) => check_bridge(&error)?,
-                }
-            }
-        }
-        Ok(Look {
-            presence,
-            metadata_error,
-            scene_error,
-        })
-    }
-
     /// Adds the references of a node, if it is the same object before and after they are read.
     fn expand(&mut self, index: usize) -> WbResult<()> {
-        let address = self.addresses[index];
-        let before = self.look(address)?;
-        let lifetime = match before.presence {
-            Presence::Live(lifetime) => lifetime,
-            Presence::NativeNull => {
-                let message =
-                    "the object has no native object: Unity destroyed it or has not made it yet";
-                self.end(index, "ManagedObjectNativeNull", message, None, None);
+        let (root, address) = (self.root, self.addresses[index]);
+        let node = &mut self.out.nodes[index];
+        let expected = node.object.class.as_deref();
+        let read = || inspect_managed_object(root, address);
+        let inspected = self.watcher.inspect(address, expected, read)?;
+        node.lifetime = inspected.lifetime;
+        node.lifetime_error = inspected.lifetime_error;
+        node.scene_error = inspected.scene_error;
+        let report = match inspected.report {
+            Ok(report) => report,
+            // The first object has to be one. Others can be gone since the reference to them was
+            // read.
+            Err(End::Unreadable(error)) if index == 0 => return Err(unreadable(address, &error)),
+            Err(end) => {
+                self.out.terminal += 1;
+                node.state = NodeState::Terminal;
+                node.error = Some(end.terminal());
                 return Ok(());
             }
-            Presence::Unreadable(error) => return self.unreadable(index, error),
         };
-        let class = format!("0x{:x}", lifetime.class);
-        let expected = &self.out.nodes[index].object.class;
-        if expected.as_ref().is_some_and(|expected| *expected != class) {
-            let message = "the object has another class than when the reference to it was read";
-            let now = Some(lifetime);
-            self.end(index, "ManagedObjectReplaced", message, now, None);
-            return Ok(());
-        }
-
-        let report = inspect_managed_object(self.root, address);
-        check_bridge(&report)?;
-        if let (Some(_), None) = (&before.metadata_error, report.get("type")) {
-            // That is no class at all.
-            return self.unreadable(index, report["type_error"].clone());
-        }
-        let after = self.look(address)?;
-        let node = &mut self.out.nodes[index];
-        node.lifetime = Some(lifetime);
-        node.scene_error = after.scene_error.or(before.scene_error);
-        let partly = before.metadata_error.is_some() || after.metadata_error.is_some();
-        node.lifetime_error = before.metadata_error.or(after.metadata_error);
-
-        let now = match &after.presence {
-            Presence::Live(now) => Some(*now),
-            _ => None,
-        };
-        let inspected = report["class"].as_str();
-        let event = match &now {
-            // A lifetime without what the class inherits only has the class to compare.
-            Some(now) if partly => (now.class != lifetime.class).then_some(WatchEvent::Replaced),
-            Some(now) => relation(&lifetime, now),
-            None => {
-                let scene = lifetime.scene.filter(|_| lifetime.native.is_some());
-                let changed =
-                    match scene.map(|scene| (scene, self.lifetimes.scene_at(scene.address))) {
-                        Some((known, Ok(scene))) => scene != known,
-                        Some((_, Err(error))) => {
-                            check_bridge(&error)?;
-                            false
-                        }
-                        None => false,
-                    };
-                Some(match changed {
-                    true => WatchEvent::SceneChanged,
-                    false => WatchEvent::Disappeared,
-                })
-            }
-        };
-        // It can also have been another object just for the inspection.
-        let event = event.or(inspected
-            .is_some_and(|inspected| inspected != class)
-            .then_some(WatchEvent::Replaced));
-        if let Some(event) = event {
-            let (code, message) = match event {
-                WatchEvent::SceneChanged => (
-                    "ManagedObjectSceneChanged",
-                    "the scene of the object changed during its inspection",
-                ),
-                WatchEvent::Moved => (
-                    "ManagedObjectMoved",
-                    "the native object moved during the inspection",
-                ),
-                WatchEvent::Disappeared => (
-                    "ManagedObjectDisappeared",
-                    "the object disappeared during its inspection",
-                ),
-                _ => (
-                    "ManagedObjectReplaced",
-                    "another object took the address during the inspection",
-                ),
-            };
-            let cause = match after.presence {
-                Presence::Unreadable(error) => Some(error),
-                _ => None,
-            };
-            self.end(index, code, message, now, cause);
-            return Ok(());
-        }
-
         let mut found = Found::default();
         found.report(&report);
-        node_type(&mut self.out.nodes[index].object, class, &report);
-        self.commit(index, lifetime, found);
+        node_type(&mut node.object, &report);
+        self.commit(index, found);
         Ok(())
     }
 
     /// Adds what was found in a node that stayed the same.
-    fn commit(&mut self, index: usize, lifetime: Lifetime, found: Found) {
+    fn commit(&mut self, index: usize, found: Found) {
         let node = &mut self.out.nodes[index];
         node.state = NodeState::Expanded;
         node.gaps = found.gaps;
         node.gap_count = found.gap_count;
         let (source, depth) = (node.object.clone(), node.depth + 1);
-        self.out.class_only += usize::from(lifetime.native.is_none());
+        let native = node.lifetime.and_then(|lifetime| lifetime.native);
+        self.out.class_only += usize::from(native.is_none());
         for reference in found.references {
             if self.out.edges.len() == MAX_REF_EDGES {
                 self.out.edges_omitted += 1;
@@ -412,42 +518,6 @@ impl Walk<'_> {
         }
     }
 
-    /// The first object has to be one. Others can be gone since the reference to them was read.
-    fn unreadable(&mut self, index: usize, error: Value) -> WbResult<()> {
-        if index == 0 {
-            return Err(TypedFailure::new(
-                "ManagedObjectUnreadable",
-                format!(
-                    "the object at {} could not be identified: {error}",
-                    self.out.root
-                ),
-                "check with `makingrest-wb mem unity-managed` that the address is that of a live managed object",
-            ));
-        }
-        let message = "the object could not be identified";
-        self.end(index, "ManagedObjectUnreadable", message, None, Some(error));
-        Ok(())
-    }
-
-    fn end(
-        &mut self,
-        index: usize,
-        code: &'static str,
-        message: &'static str,
-        now: Option<Lifetime>,
-        cause: Option<Value>,
-    ) {
-        self.out.terminal += 1;
-        let node = &mut self.out.nodes[index];
-        node.state = NodeState::Terminal;
-        node.error = Some(Terminal {
-            code,
-            message,
-            now,
-            cause,
-        });
-    }
-
     fn finish(mut self) -> ManagedRefs {
         let out = &mut self.out;
         out.nodes_omitted = self.omitted.len();
@@ -461,9 +531,20 @@ impl Walk<'_> {
     }
 }
 
-/// The class of a node as its own inspection has it.
-fn node_type(object: &mut Endpoint, class: String, report: &Value) {
-    object.class = Some(class);
+/// The error for a first object that is none.
+pub(crate) fn unreadable(address: u64, error: &Value) -> TypedFailure {
+    TypedFailure::new(
+        "ManagedObjectUnreadable",
+        format!("the object at 0x{address:x} could not be identified: {error}"),
+        "check with `makingrest-wb mem unity-managed` that the address is that of a live managed object",
+    )
+}
+
+/// The class of an object or of static fields, as its own report has it.
+pub(crate) fn node_type(object: &mut Endpoint, report: &Value) {
+    if let Some(class) = report["class"].as_str() {
+        object.class = Some(class.into());
+    }
     if let Some(ty) = report.get("type") {
         object.ty = Some(ty.clone());
         object.class_error = None;
@@ -473,7 +554,7 @@ fn node_type(object: &mut Endpoint, class: String, report: &Value) {
 }
 
 /// Passes on an error of the bridge itself.
-fn check_bridge(report: &Value) -> WbResult<()> {
+pub(crate) fn check_bridge(report: &Value) -> WbResult<()> {
     match bridge_failure(report) {
         Some((code, message)) => Err(TypedFailure::new(
             code,
@@ -484,12 +565,12 @@ fn check_bridge(report: &Value) -> WbResult<()> {
     }
 }
 
-struct Reference {
-    target: u64,
-    endpoint: Endpoint,
-    kind: EdgeKind,
-    path: Vec<PathStep>,
-    label: String,
+pub(crate) struct Reference {
+    pub(crate) target: u64,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) kind: EdgeKind,
+    pub(crate) path: Vec<PathStep>,
+    pub(crate) label: String,
     is_static: bool,
 }
 
@@ -542,13 +623,25 @@ impl Place {
 
 /// The references in the report on one object, and what the report does not have.
 #[derive(Default)]
-struct Found {
-    references: Vec<Reference>,
-    gaps: Vec<Gap>,
-    gap_count: usize,
+pub(crate) struct Found {
+    pub(crate) references: Vec<Reference>,
+    pub(crate) gaps: Vec<Gap>,
+    pub(crate) gap_count: usize,
+    /// Leave out the static fields of structs, which their own classes have.
+    own_only: bool,
 }
 
 impl Found {
+    /// What a report has without the static fields of the structs in it.
+    pub(crate) fn own(report: &Value) -> Self {
+        let mut found = Self {
+            own_only: true,
+            ..Self::default()
+        };
+        found.report(report);
+        found
+    }
+
     fn report(&mut self, report: &Value) {
         let top = Place::default();
         self.flags(report, &top);
@@ -573,6 +666,13 @@ impl Found {
     fn fields(&mut self, parent: &Value, place: &Place) {
         let fields = parent["fields"].as_array().into_iter().flatten();
         for (position, field) in fields.enumerate() {
+            let shared = matches!(
+                field["placement"].as_str(),
+                Some("static" | "thread_static")
+            );
+            if self.own_only && shared && !place.path.is_empty() {
+                continue;
+            }
             self.slot(field, "value", &place.field(position, field));
         }
     }

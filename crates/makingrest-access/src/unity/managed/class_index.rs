@@ -75,7 +75,66 @@ pub(super) struct ClassIndex {
     errors_truncated: bool,
 }
 
+/// The classes that the table has, in the order of their slots.
+#[derive(Default)]
+pub(super) struct LoadedClasses {
+    /// Each with the address of its image.
+    pub(super) classes: Vec<(u64, u64)>,
+    /// Why some slots have no class here.
+    pub(super) errors: Vec<Value>,
+    /// Whether the limit of loaded classes left some out.
+    pub(super) truncated: bool,
+}
+
 impl ClassIndex {
+    /// An index that has its table already, or why there is none for an object of `class`.
+    pub(super) fn locate(root: &dyn MemoryAccess, class: u64) -> Result<Self, Value> {
+        Ok(Self {
+            table: Some(Ok(Table::locate(root, class)?)),
+            ..Self::default()
+        })
+    }
+
+    /// Every loaded class that is in the slot of its own handle. What cannot be read is an error
+    /// of its window or slot only.
+    pub(super) fn loaded_classes(&mut self, root: &dyn MemoryAccess) -> LoadedClasses {
+        let mut out = LoadedClasses::default();
+        let Some(Ok(table)) = &self.table else {
+            return out;
+        };
+        let mut seen = BTreeSet::new();
+        for number in 0..table.slots.div_ceil(WINDOW) {
+            let loaded = &mut self.loaded;
+            let window = self
+                .windows
+                .entry(number)
+                .or_insert_with(|| Window::read(root, table, number, loaded));
+            let window = match window {
+                Ok(window) => window,
+                Err(error) if error["stage"] == LIMIT_STAGE => {
+                    out.truncated = true;
+                    break;
+                }
+                Err(error) => {
+                    out.errors.push(error.clone());
+                    continue;
+                }
+            };
+            let bad: BTreeMap<_, _> = window.bad.iter().collect();
+            out.errors.extend(bad.into_values().cloned());
+            for known in &window.loaded {
+                if table.slot(known.handle) != Some(known.slot) {
+                    let message = "the class is not in the slot of its own handle";
+                    let at = table.at(known.slot);
+                    out.errors.push(invalid(CLASS_STAGE, at, CODE, message));
+                } else if seen.insert(known.class) {
+                    out.classes.push((known.class, known.image));
+                }
+            }
+        }
+        out
+    }
+
     /// The one live class whose own type is the value type `ty`, whatever the attributes of that
     /// are. `object_class` is the class of the object of the report.
     pub(super) fn find(
@@ -283,7 +342,11 @@ impl Table {
         metadata: u64,
         anchors: &[Anchor],
     ) -> Option<Result<Self, Value>> {
-        let (header, _) = read_pages(root, metadata, HEADER_SIZE);
+        let (header, failure) = read_pages(root, metadata, HEADER_SIZE);
+        // Any pointer can lead to what cannot be read, but this is no answer about the address.
+        if let Some(error) = failure.filter(|error| error.code.starts_with("Bridge")) {
+            return Some(Err(staged_error(METADATA_STAGE, metadata, error)));
+        }
         let int = |at: usize| {
             let bytes = header.get(at..at + 4)?;
             Some(u32::from_le_bytes(bytes.try_into().unwrap()))
@@ -464,9 +527,19 @@ fn writable_sections(
     Ok(sections.into_iter().map(place).collect())
 }
 
+/// A class as its slot and its start have it.
+struct Loaded {
+    slot: u64,
+    class: u64,
+    handle: u64,
+    image: u64,
+}
+
 /// The classes in some slots of the table that are next to each other.
 #[derive(Default)]
 struct Window {
+    /// All valid classes, in the order of the slots.
+    loaded: Vec<Loaded>,
     /// The slot and address of each class with this handle and type code.
     classes: HashMap<(u64, u8), Vec<(u64, u64)>>,
     /// The slots with a valid class.
@@ -514,6 +587,12 @@ impl Window {
                 Ok(head) => match own_type(&head, class) {
                     Some(ty) => {
                         out.occupied.insert(slot);
+                        out.loaded.push(Loaded {
+                            slot,
+                            class,
+                            handle: ty.0,
+                            image: word(&head, 0),
+                        });
                         out.classes.entry(ty).or_default().push((slot, class));
                     }
                     None => {

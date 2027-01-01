@@ -17,7 +17,7 @@ use makingrest_access::unity::{
 };
 use makingrest_access::{
     DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, check_ref_depth, decode,
-    managed_refs, parse_path_offsets, watch_managed,
+    managed_paths, managed_refs, parse_path_offsets, watch_managed,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -147,6 +147,23 @@ pub enum MemCmd {
     /// class is not noticed, and `class_only` counts such nodes.
     #[command(name = "unity-refs")]
     UnityRefs(MemUnityRefsArgs),
+    /// Find what leads to one object from the static fields of the loaded IL2CPP classes, over 1 to
+    /// 4 references. Each of the `paths` has its `root`, the class and static field it starts at,
+    /// and its `hops`, with the `path` and `label` of `mem unity-refs`. Shorter ones come first.
+    /// Only static fields are roots, as `provenance` says with `managed_static`: GC handles, stacks,
+    /// thread-static fields, native references and the static fields of generic instances are not
+    /// looked at, and the heap is not searched. So no path does not mean that nothing refers to the
+    /// object. Classes in the image of the object's class are first, then the others in the order of
+    /// the metadata, which has to be version 27 to 31. They are found with the object's class and its
+    /// parents, of which two must not be generic, so a `List<T>` cannot be the object. Every object is inspected once, and its
+    /// lifetime is checked before and after. One that changed is among `terminals`, and ends its
+    /// branch only. If the object at --addr itself changed, or its scene, `target.error` says so and
+    /// all paths are dropped, which `paths_discarded` counts. `gaps` tell what could not be read. The
+    /// limits are 64 paths, 256 inspected objects, 512 classes and 512 references, and `truncated`
+    /// says that one left something out. `complete` is true if nothing of these static fields is
+    /// missing down to the depth. `depth_limited` counts the objects that were not followed there.
+    #[command(name = "unity-paths")]
+    UnityPaths(MemUnityPathsArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),
     /// Inspect one Unity character view and its native transform.
@@ -407,6 +424,19 @@ pub struct MemUnityRefsArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityPathsArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Address of the managed object to find, as for `mem unity-managed`.
+    #[arg(long)]
+    pub addr: String,
+    /// The most references from a static field to the object, 1 to 4. With 1 the static field has
+    /// to hold the object itself.
+    #[arg(long, default_value_t = 2)]
+    pub depth: usize,
+}
+
+#[derive(Args)]
 pub struct MemUnityObjectsArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -516,6 +546,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::UnityDiff(args) => unity_diff(args),
         MemCmd::UnityWatch(args) => unity_watch(args),
         MemCmd::UnityRefs(args) => unity_refs(args),
+        MemCmd::UnityPaths(args) => unity_paths(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
         MemCmd::UnityObject(args) => unity_object(args),
         MemCmd::UnityTransform(args) => unity_transform(args),
@@ -770,6 +801,37 @@ fn unity_refs(args: MemUnityRefsArgs) -> Result<ExitCode, TypedFailure> {
         )
     } else if !result.complete {
         Some("some values could not be read, so references can be missing; see `gaps`")
+    } else {
+        None
+    };
+    common::print_json(&json!({
+        "ok": true,
+        "pid": pid,
+        "process_start_time": target.start_time,
+        "provider": target.provider,
+        "warning": warning,
+        "result": result,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_paths(args: MemUnityPathsArgs) -> Result<ExitCode, TypedFailure> {
+    check_ref_depth(args.depth)?;
+    let object = managed_address(parse_num(&args.addr)?)?;
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let result = managed_paths(target.root.as_ref(), object, args.depth)?;
+    let warning = if result.target.error.is_some() {
+        Some(
+            "the object was gone, replaced or in another scene, as `target.error` says; there are no paths to it",
+        )
+    } else if result.truncated {
+        Some("the limits left out some static fields, objects or paths")
+    } else if !result.complete {
+        Some(
+            "some values could not be read or objects changed, so paths can be missing; see `gaps` and `terminals`",
+        )
     } else {
         None
     };

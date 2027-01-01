@@ -53,7 +53,8 @@ pub(super) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(root: &'a dyn MemoryAccess, class: u64) -> Self {
+    /// `index` is what is known already about the classes of value types.
+    pub(super) fn new(root: &'a dyn MemoryAccess, class: u64, index: ClassIndex) -> Self {
         Self {
             root,
             path: vec![class],
@@ -63,7 +64,7 @@ impl<'a> Reader<'a> {
             infos: HashMap::new(),
             classes: HashMap::new(),
             types: HashMap::new(),
-            index: ClassIndex::default(),
+            index,
             identities: HashMap::new(),
             elements: HashMap::new(),
             lists: HashMap::new(),
@@ -183,6 +184,11 @@ impl<'a> Reader<'a> {
     /// What the search for the classes of value types found, or `None` if there was none.
     pub(super) fn index_report(&self) -> Option<Value> {
         self.index.report()
+    }
+
+    /// Gives back the index, for another reader.
+    pub(super) fn into_index(self) -> ClassIndex {
+        self.index
     }
 
     /// Whether what is read now is inside an array item.

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// Where an `Il2CppClass` has the pointer to its static fields, as in the static
 /// paths that the IL2CPP dumper gives for 64-bit targets.
-const STATIC_FIELDS: u64 = 0xb8;
+pub(super) const STATIC_FIELDS: u64 = 0xb8;
 
 const STAGE: &str = "managed_static_fields";
 const CODE: &str = "InvalidManagedStatic";
