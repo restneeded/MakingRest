@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod behaviour;
 mod lifetime;
 mod managed;
-pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence};
+pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
 pub use managed::inspect_managed_object;
 mod scene;
 

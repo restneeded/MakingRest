@@ -1,12 +1,13 @@
 //! Samples one managed object several times and reports what changed from one sample to the next.
-//! Samples are only compared within one lifetime of the object, never with what replaced it.
+//! Samples are only compared within one lifetime of the object and one generation of its scene, never
+//! with what replaced either.
 
 use crate::managed_snapshot::{
     MAX_MANAGED_CHANGES, ManagedChange, ManagedSnapshot, PathStep, bridge_failure, diff_managed,
     managed_snapshot,
 };
 use crate::roots::MemoryAccess;
-use crate::unity::{Lifetime, LifetimeReader, Presence};
+use crate::unity::{Lifetime, LifetimeReader, Presence, SceneToken};
 use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -51,12 +52,17 @@ impl WatchPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchEvent {
-    /// There is no earlier sample to compare with, or the last one could not be used.
+    /// There is no earlier sample to compare with, or the last one could not be used, or the scene
+    /// is only known for one of the two.
     Baseline,
     Unchanged,
     Changed,
     /// No change was found, but some selected paths led to other places than before.
     NotCompared,
+    /// The object is in another scene, or its scene was loaded, unloaded or replaced. This says
+    /// nothing about the object, which can also be another one or gone: `identity`, `previous` and
+    /// `absence` do.
+    SceneChanged,
     /// Another object is at the address.
     Replaced,
     /// The same instance ID has another native object.
@@ -99,6 +105,12 @@ pub struct WatchFrame {
     /// The last identity before this sample, if that is not the one now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<Lifetime>,
+    /// What the last scene of an object that is gone is now, if that has changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene: Option<SceneToken>,
+    /// Why the scene is not known, if it was before. A change of it can then go unnoticed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene_error: Option<Value>,
     /// The name and namespace of the class, if the values are not compared.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub ty: Option<Value>,
@@ -137,6 +149,8 @@ pub struct ManagedWatch {
     /// Whether an identity was only the class, so that a replacement by an object of the same class
     /// would look like changes.
     pub class_only: bool,
+    /// How many samples have a `scene_error`.
+    pub scene_unknown: usize,
     /// The selected paths that the first inspected sample did not have.
     pub missing: Vec<Vec<PathStep>>,
 }
@@ -159,6 +173,7 @@ pub fn watch_managed(
         select,
         lifetimes: LifetimeReader::new(root),
         last: None,
+        scene: None,
         absence: None,
         baseline: None,
         out: ManagedWatch {
@@ -170,6 +185,7 @@ pub fn watch_managed(
             changes_truncated: 0,
             terminated: None,
             class_only: false,
+            scene_unknown: 0,
             missing: Vec::new(),
         },
     };
@@ -191,26 +207,22 @@ struct Watcher<'a> {
     object: u64,
     select: &'a [Vec<PathStep>],
     lifetimes: LifetimeReader<'a>,
-    /// The identity when the object was last there.
+    /// The identity when the object was last there, with the last scene that is known of it.
     last: Option<Lifetime>,
+    /// The last known state of that scene, which can change while the object is not there.
+    scene: Option<SceneToken>,
     /// Set while it is not there.
     absence: Option<Absence>,
-    /// The sample before, if it can be compared with.
-    baseline: Option<ManagedSnapshot>,
+    /// The sample before, if it can be compared with, and the scene that it is certainly of.
+    baseline: Option<(ManagedSnapshot, Option<SceneToken>)>,
     out: ManagedWatch,
 }
 
 impl Watcher<'_> {
     fn presence(&mut self) -> WbResult<Presence> {
         let presence = self.lifetimes.read(self.object);
-        if let Presence::Unreadable(error) = &presence
-            && let Some((code, message)) = bridge_failure(error)
-        {
-            return Err(TypedFailure::new(
-                code,
-                format!("the bridge stopped working during the watch: {message}"),
-                "check the bridge with `makingrest-wb backend probe`, then watch again",
-            ));
+        if let Presence::Unreadable(error) = &presence {
+            check_bridge(error)?;
         }
         Ok(presence)
     }
@@ -247,10 +259,12 @@ impl Watcher<'_> {
                 "check with `makingrest-wb mem unity-managed` that the address is that of a live managed object",
             ));
         }
+        let mut scene_error = self.lifetimes.scene_error().cloned();
         let (mut snapshot, mut error, after) = match before {
             Presence::Live(_) => {
                 let taken = self.inspect()?;
                 let after = self.presence()?;
+                scene_error = self.lifetimes.scene_error().cloned().or(scene_error);
                 match taken {
                     Ok(snapshot) => (Some(snapshot), None, after),
                     Err(error) => (None, Some(error), after),
@@ -259,27 +273,54 @@ impl Watcher<'_> {
             _ => (None, None, before.clone()),
         };
         let taken_at = snapshot.as_ref().map_or_else(now_ms, |s| s.taken_at);
-        let torn = before != after;
+        // A scene that is known only before or only after does not make it another object.
+        let torn = match (&before, &after) {
+            (Presence::Live(before), Presence::Live(after)) => relation(before, after).is_some(),
+            _ => before != after,
+        };
         if torn {
             // It may have values of two objects.
             snapshot = None;
             error.get_or_insert_with(|| {
                 json!({
                     "code": "ManagedObjectChanged",
-                    "message": "the identity of the object changed during the inspection",
+                    "message": "the identity or scene of the object changed during the inspection",
                 })
             });
         }
 
-        let mut event = self.relate(&after);
+        let (identity, absence) = match &after {
+            Presence::Live(identity) => (Some(*identity), None),
+            Presence::NativeNull => (None, Some(("native_null", None))),
+            Presence::Unreadable(error) => (None, Some(("unreadable", Some(error.clone())))),
+        };
+        let seen = match &before {
+            Presence::Live(before) => Some(*before),
+            _ => None,
+        };
+        // The values are certainly of this scene.
+        let certain = match (seen, identity) {
+            (Some(before), Some(after)) if before.scene == after.scene => after.scene,
+            _ => None,
+        };
+        // The object now, with all that is known of its scene.
+        let now = identity.map(|mut now| {
+            if let (None, Some(before)) = (now.scene, seen)
+                && before.same_object(&now)
+            {
+                now.scene = before.scene;
+            }
+            now
+        });
+        let known = seen.and_then(|before| before.scene).or(self.scene);
+
+        let mut event = self.relate(now.as_ref());
         if torn && matches!(event, None | Some(WatchEvent::Baseline)) {
             // At first there is only the start of the inspection to compare with. Later the object
             // can be another one just at that time.
-            event = match (&before, &after, self.last) {
-                (Presence::Live(before), Presence::Live(after), None) => {
-                    Some(relation(before, after))
-                }
-                _ => self.relate(&before),
+            event = match (&seen, &identity, self.last) {
+                (Some(before), Some(after), None) => relation(before, after),
+                _ => self.relate(seen.as_ref()),
             };
         } else if torn
             && event == Some(WatchEvent::Absent)
@@ -288,23 +329,47 @@ impl Watcher<'_> {
         {
             event = Some(WatchEvent::Disappeared);
         }
+        // The scene can have changed first, and the object only after that.
+        let between = seen.zip(identity);
+        let between = between.and_then(|(before, after)| relation(&before, &after));
+        let changed = Some(WatchEvent::SceneChanged);
+        if torn && (between == changed || self.relate(seen.as_ref()) == changed) {
+            event = changed;
+        }
+        // Unity destroys the objects of a scene that it unloads. The scene itself can still tell.
+        let mut departed = None;
+        if let (None, Some(known)) = (identity, known) {
+            match self.lifetimes.scene_at(known.address) {
+                Ok(scene) if scene != known => {
+                    departed = Some(scene);
+                    event = changed;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    check_bridge(&error)?;
+                    scene_error = Some(error);
+                }
+            }
+        }
+        let scene_error = scene_error.filter(|_| known.is_some());
+        self.out.scene_unknown += usize::from(scene_error.is_some());
 
-        let (identity, absence) = match after {
-            Presence::Live(identity) => (Some(identity), None),
-            Presence::NativeNull => (None, Some(("native_null", None))),
-            Presence::Unreadable(error) => (None, Some(("unreadable", Some(error)))),
-        };
-        let seen = match before {
-            Presence::Live(before) => Some(before),
-            _ => None,
-        };
         let previous = self.last.or(seen).filter(|last| Some(*last) != identity);
         self.absence = absence.map(|(reason, error)| Absence {
             frame: self.absence.as_ref().map_or(frame, |since| since.frame),
             reason,
             error,
         });
-        self.last = identity.or(seen).or(self.last);
+        if let Some(mut last) = now.or(seen) {
+            if let (None, Some(before)) = (last.scene, self.last)
+                && before.same_object(&last)
+            {
+                last.scene = self.scene;
+            }
+            self.scene = last.scene;
+            self.last = Some(last);
+        }
+        self.scene = departed.or(self.scene);
         self.out.class_only |= [identity, seen]
             .iter()
             .flatten()
@@ -320,6 +385,8 @@ impl Watcher<'_> {
             complete: snapshot.as_ref().map(|snapshot| snapshot.complete),
             identity,
             previous,
+            scene: departed,
+            scene_error,
             ty: None,
             absence: self.absence.clone(),
             error: error.filter(|_| identity.is_some()),
@@ -336,8 +403,10 @@ impl Watcher<'_> {
             }
             if event.is_none() {
                 match &baseline {
-                    Some(baseline) => self.compare(baseline, snapshot, &mut out)?,
-                    None => out.event = WatchEvent::Baseline,
+                    Some((baseline, scene)) if *scene == certain => {
+                        self.compare(baseline, snapshot, &mut out)?
+                    }
+                    _ => out.event = WatchEvent::Baseline,
                 }
             }
             let compared = matches!(
@@ -346,7 +415,7 @@ impl Watcher<'_> {
             );
             out.ty = (!compared).then(|| snapshot.ty.clone());
         }
-        self.baseline = snapshot;
+        self.baseline = snapshot.map(|snapshot| (snapshot, certain));
         *self.out.events.entry(out.event).or_default() += 1;
         self.out.change_count += out.change_count;
         self.out.changes_returned += out.changes.len();
@@ -355,15 +424,16 @@ impl Watcher<'_> {
         Ok(())
     }
 
-    /// What `now` is after the last sample, or `None` if it is the same object as in that.
-    fn relate(&self, now: &Presence) -> Option<WatchEvent> {
+    /// What `now` is after the last sample, or `None` if it is the same object as in that. An object
+    /// that is not there is no `now`.
+    fn relate(&self, now: Option<&Lifetime>) -> Option<WatchEvent> {
         let was_there = self.last.is_some() && self.absence.is_none();
         match (now, self.last) {
-            (Presence::Live(_), None) => Some(WatchEvent::Baseline),
-            (Presence::Live(now), Some(last)) if *now == last => {
-                (!was_there).then_some(WatchEvent::Recovered)
+            (Some(_), None) => Some(WatchEvent::Baseline),
+            (Some(now), Some(mut last)) => {
+                last.scene = self.scene;
+                relation(&last, now).or((!was_there).then_some(WatchEvent::Recovered))
             }
-            (Presence::Live(now), Some(last)) => Some(relation(&last, now)),
             _ if was_there => Some(WatchEvent::Disappeared),
             _ => Some(WatchEvent::Absent),
         }
@@ -415,10 +485,31 @@ impl Watcher<'_> {
     }
 }
 
-/// What makes `after` of `before`, which is another identity. An instance ID is that of one object
-/// as long as the game runs, except 0, which is that of none.
-fn relation(before: &Lifetime, after: &Lifetime) -> WatchEvent {
-    match (before.native, after.native) {
+/// Passes on an error of the bridge itself.
+fn check_bridge(error: &Value) -> WbResult<()> {
+    match bridge_failure(error) {
+        Some((code, message)) => Err(TypedFailure::new(
+            code,
+            format!("the bridge stopped working during the watch: {message}"),
+            "check the bridge with `makingrest-wb backend probe`, then watch again",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// What makes `after` of `before`, or `None` if it is the same object and not known to be in another
+/// scene. An instance ID is that of one object as long as the game runs, except 0, which is that of
+/// none.
+fn relation(before: &Lifetime, after: &Lifetime) -> Option<WatchEvent> {
+    if let (Some(old), Some(new)) = (before.scene, after.scene)
+        && old != new
+    {
+        return Some(WatchEvent::SceneChanged);
+    }
+    if before.same_object(after) {
+        return None;
+    }
+    Some(match (before.native, after.native) {
         (Some(old), Some(new))
             if before.class == after.class
                 && old.instance_id == new.instance_id
@@ -427,5 +518,5 @@ fn relation(before: &Lifetime, after: &Lifetime) -> WatchEvent {
             WatchEvent::Moved
         }
         _ => WatchEvent::Replaced,
-    }
+    })
 }

@@ -3142,15 +3142,25 @@ fn managed_snapshots_of_a_dma_target_are_compared() {
     env.no_local_provider_was_used();
 }
 
-/// A managed object of a class that inherits `UnityEngine.Object`, with a native one.
+/// A managed component with a native one, whose GameObject is in a loaded scene.
 fn native_object(memory: &mut UnityMemory) -> u64 {
     let system = memory.class("System", "Object", 0);
     let engine = memory.class("UnityEngine", "Object", system);
     memory.fields(engine, &[("m_CachedPtr", 0x10, 0x18 << 16, 0)]);
-    let class = memory.class("Game", "Unit", engine);
+    let component = memory.class("UnityEngine", "Component", engine);
+    let class = memory.class("Game", "Unit", component);
     memory.fields(class, &[("health", 0x18, 0x08 << 16, 0)]);
     let native = memory.allocate(0x40);
     memory.put(native + 8, &(-70i32).to_le_bytes());
+    let [owner, components, transform] = [0x60, 0x20, 0xb0].map(|size| memory.allocate(size));
+    memory.pointer(owner + 0x20, components);
+    memory.put(owner + 0x30, &2u32.to_le_bytes());
+    memory.pointer(components + 8, transform);
+    memory.pointer(components + 0x18, native);
+    memory.pointer(native + 0x20, owner);
+    memory.transforms(&[(transform, owner, -1)]);
+    let scene = memory.unity_scene(-5, "Battle", "", 1, 2);
+    memory.pointer(transform + 0x88, scene);
     let object = memory.instance(class);
     memory.pointer(object + 0x10, native);
     memory.allocate(0x200);
@@ -3184,6 +3194,9 @@ fn a_managed_watch_is_the_same_from_a_process_and_through_dma() {
         );
         let identity = &dma["result"]["frames"][2]["identity"];
         assert_eq!(identity["native"]["instance_id"], -70, "{dma}");
+        assert_eq!(identity["scene"]["handle"], -5, "{dma}");
+        assert_eq!(identity["scene"]["loading_state"], 2, "{dma}");
+        assert_eq!(dma["result"]["scene_unknown"], 0, "{dma}");
 
         let target = ["--pid", &pid, "--root", "process"];
         let mut local = watch(

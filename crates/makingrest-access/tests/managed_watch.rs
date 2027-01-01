@@ -3,7 +3,7 @@
 #[path = "support/unity_memory.rs"]
 mod unity_memory;
 
-use makingrest_access::unity::{Lifetime, NativeIdentity};
+use makingrest_access::unity::{Lifetime, NativeIdentity, SceneToken};
 use makingrest_access::{
     ManagedWatch, MemoryAccess, ModuleInfo, PathStep, Region, RootInfo, WatchEvent as Event,
     WatchPlan, watch_managed,
@@ -166,6 +166,7 @@ impl World {
                 address: self.natives[native],
                 instance_id,
             }),
+            scene: None,
         }
     }
 }
@@ -512,4 +513,356 @@ fn all_frames_share_the_limit_of_changes() {
     // Only the class tells this object from another.
     assert!(watch.class_only);
     assert_eq!(watch.frames[0].identity.unwrap().native, None);
+}
+
+/// Where a root Transform has its scene, and a scene its handle and state.
+const SCENE: u64 = 0x88;
+const SCENE_HANDLE: u64 = 0x8;
+const SCENE_STATE: u64 = 0x9c;
+
+/// A [`World`] whose objects are components of one GameObject in the first of two loaded scenes,
+/// which have the same handle.
+struct Stage {
+    world: World,
+    game_object: u64,
+    transform: u64,
+    scenes: [u64; 2],
+}
+
+impl Stage {
+    fn new() -> Self {
+        let mut world = World::new();
+        let memory = world.live.memory.get_mut();
+        let engine = memory.word(world.class + 0x58);
+        let component = memory.class("UnityEngine", "Component", engine);
+        for class in [world.class, world.other] {
+            memory.pointer(class + 0x58, component);
+        }
+        let game_object = memory.allocate(0x60);
+        let components = memory.allocate(0x30);
+        let transform = memory.allocate(0xb0);
+        for (index, native) in [transform, world.natives[0], world.natives[1]]
+            .into_iter()
+            .enumerate()
+        {
+            memory.pointer(components + index as u64 * 0x10 + 8, native);
+            memory.pointer(native + 0x20, game_object);
+        }
+        memory.pointer(game_object + 0x20, components);
+        memory.put(game_object + 0x30, &3u32.to_le_bytes());
+        memory.transforms(&[(transform, game_object, -1)]);
+        let scenes = ["First", "Second"].map(|name| memory.unity_scene(-5, name, "", 1, 2));
+        memory.pointer(transform + SCENE, scenes[0]);
+        memory.allocate(0x200);
+        Self {
+            world,
+            game_object,
+            transform,
+            scenes,
+        }
+    }
+
+    fn enter(&self, scene: u64) {
+        let mut memory = self.world.live.memory.borrow_mut();
+        memory.pointer(self.transform + SCENE, scene);
+    }
+
+    fn state(&self, state: i32) {
+        let mut memory = self.world.live.memory.borrow_mut();
+        memory.put(self.scenes[0] + SCENE_STATE, &state.to_le_bytes());
+    }
+
+    fn identity(&self, native: usize, id: i32, scene: usize, loading_state: i32) -> Lifetime {
+        Lifetime {
+            scene: Some(SceneToken {
+                address: self.scenes[scene],
+                handle: -5,
+                loading_state,
+            }),
+            ..self.world.identity(native, id)
+        }
+    }
+}
+
+#[test]
+fn a_scene_at_another_address_with_the_same_handle_has_changed() {
+    use Event::*;
+    let stage = Stage::new();
+    let world = &stage.world;
+    let watch = world.watch(5, |frame| match frame {
+        2 => {
+            stage.enter(stage.scenes[1]);
+            world.set(HEALTH, 50);
+        }
+        4 => world.set(HEALTH, 40),
+        _ => {}
+    });
+    assert_eq!(
+        events(&watch),
+        [Baseline, Unchanged, SceneChanged, Unchanged, Changed]
+    );
+    no_diff(&watch, 2);
+    let frame = &watch.frames[2];
+    assert_eq!(frame.previous, Some(stage.identity(0, -70, 0, 2)));
+    assert_eq!(frame.identity, Some(stage.identity(0, -70, 1, 2)));
+    assert!(frame.inspected && frame.absence.is_none());
+    assert_eq!(watch.frames[4].changes[0].before, Some(json!(50)));
+    assert_eq!(watch.scene_unknown, 0);
+
+    let frame = serde_json::to_value(frame).unwrap();
+    assert_eq!(frame["event"], "scene_changed");
+    let address = format!("0x{:x}", stage.scenes[1]);
+    assert_eq!(
+        frame["identity"]["scene"],
+        json!({"address": address, "handle": -5, "loading_state": 2})
+    );
+}
+
+#[test]
+fn another_handle_at_the_address_of_the_scene_has_changed() {
+    let stage = Stage::new();
+    let watch = stage.world.watch(2, |_| {
+        let mut memory = stage.world.live.memory.borrow_mut();
+        memory.put(stage.scenes[0] + SCENE_HANDLE, &(-6i32).to_le_bytes());
+    });
+    assert_eq!(events(&watch), [Event::Baseline, Event::SceneChanged]);
+    no_diff(&watch, 1);
+}
+
+#[test]
+fn a_scene_that_is_unloaded_and_loaded_again_in_place_changes_twice() {
+    use Event::*;
+    let stage = Stage::new();
+    let world = &stage.world;
+    let watch = world.watch(5, |frame| match frame {
+        1 => {
+            stage.state(0);
+            world.set(HEALTH, 1);
+        }
+        3 => {
+            stage.state(2);
+            world.set(HEALTH, 2);
+        }
+        4 => world.set(HEALTH, 3),
+        _ => {}
+    });
+    assert_eq!(
+        events(&watch),
+        [Baseline, SceneChanged, Unchanged, SceneChanged, Changed]
+    );
+    no_diff(&watch, 1);
+    no_diff(&watch, 3);
+    assert_eq!(watch.frames[3].previous, Some(stage.identity(0, -70, 0, 0)));
+    assert_eq!(watch.frames[4].changes[0].before, Some(json!(2)));
+}
+
+#[test]
+fn an_object_destroyed_with_its_scene_has_not_just_disappeared() {
+    use Event::*;
+    let stage = Stage::new();
+    let world = &stage.world;
+    let watch = world.watch(6, |frame| match frame {
+        1 => {
+            stage.state(0);
+            world.point(CACHED_PTR, 0);
+        }
+        3 => stage.state(1),
+        4 => {
+            stage.state(2);
+            world.point(CACHED_PTR, world.natives[0]);
+            world.set(HEALTH, 1);
+        }
+        _ => {}
+    });
+    assert_eq!(
+        events(&watch),
+        [
+            Baseline,
+            SceneChanged,
+            Absent,
+            SceneChanged,
+            SceneChanged,
+            Unchanged
+        ]
+    );
+    for (frame, state) in [(1, Some(0)), (2, None), (3, Some(1))] {
+        let frame = &watch.frames[frame];
+        assert_eq!(frame.scene.map(|scene| scene.loading_state), state);
+        let absence = frame.absence.as_ref().unwrap();
+        assert_eq!((absence.frame, absence.reason), (1, "native_null"));
+        assert_eq!(frame.previous, Some(stage.identity(0, -70, 0, 2)));
+    }
+    no_diff(&watch, 4);
+    assert_eq!(watch.terminated, None);
+
+    // In a scene that stays as it is, it has.
+    let stage = Stage::new();
+    let watch = stage.world.watch(2, |_| stage.world.point(CACHED_PTR, 0));
+    assert_eq!(events(&watch), [Baseline, Disappeared]);
+    assert_eq!(watch.scene_unknown, 0);
+
+    // So it has if nothing is left of the scene, but then that is not certain.
+    let stage = Stage::new();
+    let watch = stage.world.watch(2, |_| {
+        stage.world.point(CACHED_PTR, 0);
+        let mut memory = stage.world.live.memory.borrow_mut();
+        memory.put(stage.scenes[0], &[0; 0xa0]);
+    });
+    assert_eq!(events(&watch), [Baseline, Disappeared]);
+    assert!(watch.frames[1].scene_error.is_some());
+    assert_eq!(watch.scene_unknown, 1);
+}
+
+#[test]
+fn a_changed_scene_comes_before_a_replaced_or_moved_object() {
+    for id in [71, -70] {
+        let stage = Stage::new();
+        let world = &stage.world;
+        world.set_id(1, id);
+        let watch = world.watch(3, |frame| match frame {
+            1 => {
+                stage.enter(stage.scenes[1]);
+                world.point(CACHED_PTR, world.natives[1]);
+                world.set(HEALTH, 1);
+            }
+            _ => world.set(HEALTH, 2),
+        });
+        assert_eq!(
+            events(&watch),
+            [Event::Baseline, Event::SceneChanged, Event::Changed]
+        );
+        no_diff(&watch, 1);
+        let frame = &watch.frames[1];
+        assert_eq!(frame.previous, Some(stage.identity(0, -70, 0, 2)));
+        assert_eq!(frame.identity, Some(stage.identity(1, id, 1, 2)));
+    }
+    // In the same scene they are what they were.
+    for (id, event) in [(71, Event::Replaced), (-70, Event::Moved)] {
+        let stage = Stage::new();
+        stage.world.set_id(1, id);
+        let watch = stage.world.watch(2, |_| {
+            stage.world.point(CACHED_PTR, stage.world.natives[1]);
+        });
+        assert_eq!(events(&watch), [Event::Baseline, event]);
+    }
+}
+
+#[test]
+fn a_scene_that_is_not_known_any_more_is_a_limitation() {
+    use Event::*;
+    // The links to the scene: of the root, the component, and the GameObject.
+    for link in 0..3 {
+        // It comes back in the same scene or in the other.
+        for (back, event) in [(0, Baseline), (1, SceneChanged)] {
+            let stage = Stage::new();
+            let world = &stage.world;
+            let address = [
+                stage.transform + SCENE,
+                world.natives[0] + 0x20,
+                stage.game_object + 0x20,
+            ][link];
+            let old = world.live.memory.borrow().word(address);
+            let watch = world.watch(6, |frame| {
+                let set = |value| world.live.memory.borrow_mut().pointer(address, value);
+                match frame {
+                    // Null, and then what is none.
+                    1 => set(0),
+                    2 => set(world.object),
+                    3 => {
+                        set(old);
+                        stage.enter(stage.scenes[back]);
+                        world.set(HEALTH, 1);
+                    }
+                    5 => world.set(HEALTH, 2),
+                    _ => {}
+                }
+            });
+            assert_eq!(
+                events(&watch),
+                [Baseline, Baseline, Unchanged, event, Unchanged, Changed],
+                "{link}"
+            );
+            for frame in &watch.frames[1..3] {
+                assert_eq!(frame.identity, Some(world.identity(0, -70)));
+                assert!(frame.inspected && frame.absence.is_none());
+                assert!(frame.scene_error.is_some(), "{frame:#?}");
+            }
+            no_diff(&watch, 3);
+            assert_eq!(watch.scene_unknown, 2);
+            assert_eq!(watch.terminated, None);
+            assert_eq!(watch.frames[5].changes[0].before, Some(json!(1)));
+        }
+    }
+}
+
+#[test]
+fn a_scene_that_was_never_known_is_no_limitation() {
+    let stage = Stage::new();
+    stage.enter(0);
+    let watch = stage.world.watch(2, |_| stage.world.set(HEALTH, 1));
+    assert_eq!(events(&watch), [Event::Baseline, Event::Changed]);
+    assert_eq!(watch.scene_unknown, 0);
+    assert_eq!(watch.frames[1].scene_error, None);
+}
+
+#[test]
+fn a_return_to_the_first_scene_does_not_bring_back_its_values() {
+    use Event::*;
+    let stage = Stage::new();
+    let world = &stage.world;
+    let watch = world.watch(5, |frame| match frame {
+        1 => {
+            stage.enter(stage.scenes[1]);
+            world.set(HEALTH, 1);
+        }
+        2 => {
+            stage.enter(stage.scenes[0]);
+            world.set(HEALTH, 2);
+        }
+        4 => world.set(HEALTH, 3),
+        _ => {}
+    });
+    assert_eq!(
+        events(&watch),
+        [Baseline, SceneChanged, SceneChanged, Unchanged, Changed]
+    );
+    no_diff(&watch, 1);
+    no_diff(&watch, 2);
+    assert_eq!(watch.change_count, 1);
+    assert_eq!(watch.frames[4].changes[0].before, Some(json!(2)));
+}
+
+#[test]
+fn a_scene_that_changes_during_the_inspection_leaves_no_values() {
+    use Event::*;
+    let stage = Stage::new();
+    let world = &stage.world;
+    let (link, second) = (stage.transform + SCENE, stage.scenes[1]);
+    let watch = world.watch(4, |frame| {
+        if frame == 1 {
+            world.tear(move |memory| memory.pointer(link, second));
+        }
+    });
+    assert_eq!(
+        events(&watch),
+        [Baseline, SceneChanged, Baseline, Unchanged]
+    );
+    assert!(!watch.frames[1].inspected && watch.frames[1].error.is_some());
+    no_diff(&watch, 2);
+}
+
+#[test]
+fn a_managed_game_object_has_its_own_scene() {
+    let mut stage = Stage::new();
+    let (game_object, class) = (stage.game_object, stage.world.class);
+    let memory = stage.world.live.memory.get_mut();
+    let engine = memory.word(memory.word(class + 0x58) + 0x58);
+    let own = memory.class("UnityEngine", "GameObject", engine);
+    memory.pointer(stage.world.object, own);
+    memory.pointer(stage.world.object + CACHED_PTR, game_object);
+    memory.allocate(0x200);
+    let watch = stage.world.watch(2, |_| stage.enter(stage.scenes[1]));
+    assert_eq!(events(&watch), [Event::Baseline, Event::SceneChanged]);
+    let scene = watch.frames[1].identity.unwrap().scene.unwrap();
+    assert_eq!(scene.address, stage.scenes[1]);
 }

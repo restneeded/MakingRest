@@ -122,10 +122,14 @@ pub enum MemCmd {
     /// `taken_at` and an `event`. An object is known by its class and, if it inherits
     /// `UnityEngine.Object`, by its native address and instance ID. Another one at the address is
     /// `replaced`, one that is null or unreadable has `disappeared`, and the same instance ID with
-    /// another native object has `moved`. Nothing is compared across these. Sampling goes on after
-    /// an object disappears, and `terminated` says that it was still gone at the end. Up to 256
-    /// changes are listed in all, and `changes_truncated` counts the others. Without a native
-    /// object, another one of the same class is not noticed, as `class_only` says.
+    /// another native object has `moved`. A GameObject or component also has the `address`, `handle`
+    /// and `loading_state` of its `scene`. If one of these is another, the event is `scene_changed`
+    /// whatever else happened, and `identity`, `previous` and `absence` tell about the object.
+    /// Nothing is compared across these. If the scene was known and is not now, the sample has a
+    /// `scene_error`, which `scene_unknown` counts. Sampling goes on after an object disappears, and
+    /// `terminated` says that it was still gone at the end. Up to 256 changes are listed in all, and
+    /// `changes_truncated` counts the others. Without a native object, another one of the same class
+    /// is not noticed, as `class_only` says.
     #[command(name = "unity-watch")]
     UnityWatch(MemUnityWatchArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
@@ -696,6 +700,10 @@ fn unity_watch(args: MemUnityWatchArgs) -> Result<ExitCode, TypedFailure> {
     } else if result.frames.iter().any(incomplete) {
         Some(
             "the classes or fields of the object could not all be read, so changes of some are not seen",
+        )
+    } else if result.scene_unknown > 0 {
+        Some(
+            "the scene of the object was not always known, so a change of it can be missing; see `scene_error`",
         )
     } else if result.class_only {
         Some(

@@ -4,7 +4,8 @@
 //! too, such as the one of `DontDestroyOnLoad`. So neither that list nor its address is needed.
 
 use super::{
-    HierarchyPlace, USER_SPACE, invalid_hierarchy_link, owned_transform, plausible_pointer,
+    HierarchyPlace, MAX_COMPONENTS, SceneToken, USER_SPACE, active_error, component_array,
+    component_count, hierarchy_place, invalid_hierarchy_link, owned_transform, plausible_pointer,
     read_pages, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
@@ -40,6 +41,8 @@ const MAX_STRING: u64 = 4096;
 const SCENE_TRANSFORM: &str = "scene_transform";
 const SCENE_ROOT: &str = "scene_root";
 const SCENE_POINTER: &str = "scene_pointer";
+/// The stage of a [`SceneToken`] that fails before those: the GameObject of a component.
+const SCENE_OWNER: &str = "scene_owner";
 
 /// How many fields of a candidate must hold for its error to be about a scene with bad fields
 /// rather than about something that is no scene.
@@ -58,9 +61,82 @@ pub(super) fn add_scene(
         .and_then(|place| root_transform(root, place))
         .and_then(|native| root_scene(root, native));
     match scene {
-        Ok(scene) => out["scene"] = scene,
+        Ok(scene) => out["scene"] = scene.fields,
         Err(error) => out["scene_error"] = error,
     }
+}
+
+/// The scene of the native component at `native`, whose GameObject has to list it.
+pub(super) fn component_scene(root: &dyn MemoryAccess, native: u64) -> Result<SceneToken, Value> {
+    let object = unity_pointer(root, native, 0x20, SCENE_OWNER)?;
+    if !plausible_pointer(object) {
+        let message = "the component has no GameObject".into();
+        return Err(invalid_owner(native + 0x20, message));
+    }
+    object_scene(root, object, Some(native))
+}
+
+/// The scene of the native GameObject at `object`. This reads only what leads to the scene, not
+/// the rest of a report.
+pub(super) fn object_scene(
+    root: &dyn MemoryAccess,
+    object: u64,
+    component: Option<u64>,
+) -> Result<SceneToken, Value> {
+    let array = component_array(root, object)?;
+    if !plausible_pointer(array) {
+        let message = "the GameObject has no component array".into();
+        return Err(invalid_owner(object + 0x20, message));
+    }
+    let count = component_count(root, object)?.min(MAX_COMPONENTS) as usize;
+    let (bytes, failure) = read_pages(root, array, count * 0x10);
+    let natives: Vec<u64> = bytes
+        .as_chunks::<0x10>()
+        .0
+        .iter()
+        .map(|entry| u64::from_le_bytes(entry[8..].try_into().unwrap()))
+        .collect();
+    let failure = failure.map(|error| staged_error("component_native", array, error));
+    if component.is_some_and(|component| !natives.contains(&component)) {
+        // A freed GameObject, or one that the component was never in.
+        return Err(failure.unwrap_or_else(|| {
+            invalid_owner(object, "the GameObject does not list the component".into())
+        }));
+    }
+
+    let mut transform = None;
+    let mut first_error = None;
+    for native in natives {
+        match hierarchy_place(root, native) {
+            Ok(place) => {
+                transform = Some(place);
+                break;
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    // What a report would have on a Transform that is missing.
+    let report = json!({
+        "components_error": failure,
+        "components": [{"transform_error": first_error}],
+    });
+    let place = owned_transform(root, object, transform.as_ref(), &report, SCENE_TRANSFORM)?;
+    root_scene(root, root_transform(root, place)?)?.token()
+}
+
+/// What the scene at `address` is now, if there still is one.
+pub(super) fn scene_at(root: &dyn MemoryAccess, address: u64) -> Result<SceneToken, Value> {
+    let found = candidate(root, 0, address);
+    match found.errors.first() {
+        Some(error) => Err(error.clone()),
+        None => found.token(),
+    }
+}
+
+fn invalid_owner(address: u64, message: String) -> Value {
+    active_error(SCENE_OWNER, address, "InvalidUnityOwner", message)
 }
 
 /// The root Transform of a hierarchy, which is the first one there.
@@ -93,7 +169,7 @@ struct Candidate {
 }
 
 /// The one scene that the root Transform at `native` points to.
-fn root_scene(root: &dyn MemoryAccess, native: u64) -> Result<Value, Value> {
+fn root_scene(root: &dyn MemoryAccess, native: u64) -> Result<Candidate, Value> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut rejected = Vec::new();
     let mut nulls = 0;
@@ -147,7 +223,7 @@ fn root_scene(root: &dyn MemoryAccess, native: u64) -> Result<Value, Value> {
     }
     if let Some(found) = best.pop() {
         return if found.errors.is_empty() {
-            Ok(found.fields)
+            Ok(found)
         } else {
             Err(found.describe())
         };
@@ -173,6 +249,27 @@ fn root_scene(root: &dyn MemoryAccess, native: u64) -> Result<Value, Value> {
 }
 
 impl Candidate {
+    /// What identifies a scene without errors.
+    fn token(&self) -> Result<SceneToken, Value> {
+        let number = |name: &str| {
+            let value = self.fields[name].as_i64();
+            value.and_then(|value| i32::try_from(value).ok())
+        };
+        match (number("handle"), number("loading_state")) {
+            (Some(handle), Some(loading_state)) => Ok(SceneToken {
+                address: self.address,
+                handle,
+                loading_state,
+            }),
+            _ => Err(scene_error(
+                SCENE_POINTER,
+                self.address,
+                "InvalidUnityScene",
+                "the scene has no handle or loading state".into(),
+            )),
+        }
+    }
+
     /// Its first error, if it has any, with where it is, the fields that hold and the
     /// `more_errors` of the others.
     fn describe(self) -> Value {
