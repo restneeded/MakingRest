@@ -125,12 +125,18 @@ pub enum MemCmd {
     /// (Unity's `applyRootMotion`) and `has` (`hasRootMotion`), or an `animator_motion_error` for one
     /// that is not known. Its `update_mode` and `culling_mode` each have a `name` and a `value`, and
     /// `initialized` is Unity's `isInitialized`, or there is an `animator_schedule_error` for one that
-    /// is not known. Both errors name it as `property`.
+    /// is not known. Both errors name it as `property`. One that inherits from `UnityEngine.Camera`
+    /// has a `camera` with its `near`, `far`, vertical `field_of_view`, `aspect`, `culling_mask`,
+    /// `orthographic`, `orthographic_size` and `viewport` (Unity's `rect`), whether Unity derives the
+    /// aspect (`implicit_aspect`), and its `projection_mode` (`custom`, `implicit` or `physical`).
+    /// `field_of_view_effective` is false if its stereo state lets a device replace that. A
+    /// `camera_error` names a value that is left out as `property`, or is there instead of it all. No
+    /// matrix is read, and nothing says which Camera is the main one.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
     /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id`,
-    /// `enabled`, `renderer` and `animator` of components, as in `mem unity-gameobjects`.
+    /// `enabled`, `renderer`, `animator` and `camera` of components, as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
@@ -148,8 +154,8 @@ pub enum MemCmd {
     /// storage of the class that declares them, and are `static_unavailable` if it has none yet.
     /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
     /// nor enums and structs whose class is not found, as `value_state` says. A Renderer also has
-    /// its `renderer` state and an Animator its `animator` state, or the errors of it, as in
-    /// `mem unity-gameobjects`.
+    /// its `renderer` state, an Animator its `animator` state and a Camera its `camera` state, or the
+    /// errors of it, as in `mem unity-gameobjects`.
     UnityManaged(MemUnityManagedArgs),
     /// Save what `mem unity-managed` reports about one managed object, or only the parts at the
     /// `--select` paths, under a tag for `mem unity-diff`. If it fails, an earlier snapshot of that

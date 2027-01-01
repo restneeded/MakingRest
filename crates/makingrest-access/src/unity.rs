@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 mod animator;
 mod behaviour;
+mod camera;
 mod lifetime;
 mod managed;
 pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
@@ -1787,6 +1788,21 @@ fn inspect_list(
 /// is missing. Both of these errors have the name of the first that is as `property`, and leave the
 /// rest. There is none of this if the native object or the version of Unity is not certain.
 ///
+/// A component whose managed class is or inherits from `UnityEngine.Camera` has a `camera` beside its
+/// `enabled`, with what Unity's properties of the same Camera are: `near` (`nearClipPlane`), `far`
+/// (`farClipPlane`), `field_of_view` (`fieldOfView`, vertical and in degrees), `aspect`,
+/// `culling_mask` (`cullingMask`, -1 for all layers), `orthographic`, `orthographic_size`
+/// (`orthographicSize`) and `viewport` (`rect`, with its `x`, `y`, `width` and `height` as parts of
+/// the target). `implicit_aspect` is whether Unity derives the aspect itself and no one set it.
+/// `projection_mode` is how Unity makes the projection matrix, with its `name` and `value`: `custom`
+/// if one was set, which none of these values then has to match, `implicit` if it is from these
+/// values, and `physical` if it is from the sensor and the lens. `field_of_view_effective` is false if
+/// the stereo state lets Unity take the field of view of a device instead, whether there is one or
+/// not. A value that is not finite, no flag or no mode is left out, and a `camera_error` has the name
+/// of the first as `property`. Without a `property`, the native object or the version of Unity is not
+/// certain, and there is no `camera`. No matrix and no target texture is read, and nothing says which
+/// Camera is `Camera.main`.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.
@@ -1901,6 +1917,12 @@ fn component_report(
                 // A class that could not be followed is an error already.
                 Err(_) if out.get("enabled_error").is_some() => {}
                 Err(error) => animator::add_error(error, &mut out),
+            }
+            match camera::is_camera(root, class) {
+                Ok(true) => camera::add_state(root, object, class, Some(native), &mut out),
+                Ok(false) => {}
+                Err(_) if out.get("enabled_error").is_some() => {}
+                Err(error) => out[camera::ERROR] = error,
             }
         }
         // A Behaviour is no Renderer, and a class that could not be followed is an error already.

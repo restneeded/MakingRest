@@ -684,6 +684,42 @@ pub struct DictionaryClass {
     pub stride: u32,
 }
 
+/// What a Camera of each version has in its virtual methods, as parts at their distances.
+pub mod camera_code {
+    pub type Parts = &'static [(u64, &'static str)];
+    /// `CheckConsistency`
+    #[rustfmt::skip]
+    pub const CHECK: [Parts; 2] = [
+        // 6000.0.85f2
+        &[
+            (0x0, "48895c2410574883ec7083b95c040000ff488bd90f29742460bf030000000f297c2450440f294424407d0cc7815c040000ffffffffeb2b39b95c0400007e0889b95c040000eb1b8b815c04000089815c04000083f802750ac7815c0400000100000080b91305000000f30f100d"),
+            (0x71, "75130f2f8954040000760ac781540400000ad7233cf30f108154040000f30f58c10f2f81580400007614f30f108154040000f30f58c1f30f11815804000080b91305000000740ac7810405000001000000f3440f10"),
+            (0x119, "83bb04050000028b0189435c756680bb1205000000745541b101488d542430488bcbe8"),
+            (0x15c, "f30f1183e004000083bb040500000266c783000500000101c68312050000017508488bcbe8"),
+            (0x18d, "83bb04050000007407c6830805000001f30f100d"),
+            (0x24d, "0f2f83700100007710f30f1005"),
+            (0x25e, "f30f5d8370010000f30f118370010000"),
+        ],
+        // 6000.3.31f1
+        &[
+            (0x0, "48895c24084889742410574883ec7083b95c040000ff488bd90f29742460bf030000000f297c2450be01000000440f294424407d0cc7815c040000ffffffffeb2739b95c0400007e0889b95c040000eb178b815c04000089815c04000083f802750689b15c04000080b91305000000f30f100d"),
+            (0x77, "75130f2f8954040000760ac781540400000ad7233cf30f108154040000f30f58c10f2f81580400007614f30f108154040000f30f58c1f30f11815804000080b91305000000740689b10405000083b904050000020f57f6"),
+            (0xfd, "80b912050000007453440fb6ce488d542430e8"),
+            (0x130, "f30f1183e004000083bb040500000266c7830005000001014088b3120500007508488bcbe8"),
+            (0x161, "83bb040500000074074088b308050000f30f100d"),
+            (0x1db, "0f2f83700100007710f30f1005"),
+            (0x1ec, "f30f5d8370010000f30f118370010000"),
+        ],
+    ];
+    /// `Reset`, which `SmartReset` leads to.
+    pub const RESET: Parts = &[
+        (0x75, "0f1182ec030000"),
+        (0x8f, "c782d404000001000000"),
+        (0x150, "c782fc030000ffffffff"),
+        (0x168, "c782200400000000a04048c7824001000000007042"),
+    ];
+}
+
 /// The bytes from `BASE` on.
 pub struct UnityMemory(pub Vec<u8>);
 
@@ -1771,6 +1807,73 @@ impl UnityMemory {
             clips,
             playing,
         }
+    }
+
+    /// A native Camera of a GameObject like [`Self::component`], with the code of 6000.0 or 6000.3 and
+    /// what `Camera::Reset` sets. What is between the known parts of the code is not zero.
+    pub fn camera(&mut self, object: u64, class: u64, version: usize) -> u64 {
+        let small = self.component(object, class, 1);
+        let native = self.allocate(0x800);
+        for offset in [0x18, 0x20, 0x28] {
+            self.pointer(native + offset, self.word(small + offset));
+        }
+        self.pointer(self.managed_of(small) + 0x10, native);
+        let table = self.allocate(0x110);
+        self.pointer(native, table);
+        self.native_type(table, 20);
+        let [check, smart, reset] = [0x280, 0x10, 0x1b0].map(|size| {
+            let code = self.allocate(size);
+            self.put(code, &vec![0xcc; size]);
+            code
+        });
+        self.pointer(table + 0x20, check);
+        self.pointer(table + 0x28, smart);
+        self.relative(smart, b"\x48\x83\xc1\x30\xe9", reset, b"");
+        for (code, parts) in [
+            (check, camera_code::CHECK[version]),
+            (reset, camera_code::RESET),
+        ] {
+            for (at, text) in parts {
+                self.hex_code(code + at, text, &[]);
+            }
+        }
+        for (offset, value) in [
+            (0x170, 60.0f32),
+            (0x424, 1.0),
+            (0x428, 1.0),
+            (0x450, 5.0),
+            (0x454, 0.3),
+            (0x458, 1000.0),
+            (0x4e0, 1.0),
+        ] {
+            self.put(native + offset, &value.to_le_bytes());
+        }
+        self.put(native + 0x42c, &(-1i32).to_le_bytes());
+        self.put(native + 0x504, &1i32.to_le_bytes());
+        self.put(native + 0x512, &[1]);
+        native
+    }
+
+    /// Makes what [`Self::scene`] has one GameObject with two Cameras of each version, the second of
+    /// a class of the game.
+    pub fn cameras(&mut self) -> Vec<u64> {
+        let [behaviour, ..] = self.engine_classes();
+        let camera = self.class("UnityEngine", "Camera", behaviour);
+        let custom = self.class("Game", "CustomCamera", camera);
+        let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
+        self.transforms(&[(first, ENTRY_OBJECT, -1)]);
+        let natives: Vec<_> = [(camera, 0), (custom, 0), (camera, 1), (custom, 1)]
+            .map(|(class, version)| self.camera(ENTRY_OBJECT, class, version))
+            .into();
+        let components = self.allocate(5 * 0x10);
+        for (index, native) in [first].iter().chain(&natives).enumerate() {
+            self.pointer(components + index as u64 * 0x10 + 8, *native);
+        }
+        self.pointer(ENTRY_OBJECT + 0x20, components);
+        self.put(ENTRY_OBJECT + 0x30, &5u32.to_le_bytes());
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        natives
     }
 
     /// The managed object of a native component.

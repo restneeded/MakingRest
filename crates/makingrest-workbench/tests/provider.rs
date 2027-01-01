@@ -3993,6 +3993,72 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
 }
 
 #[test]
+fn camera_states_read_the_same_from_a_process_and_through_dma() {
+    const STATES: [&str; 3] = ["enabled", "camera", "camera_error"];
+    let change = |memory: &mut UnityMemory| {
+        let natives = memory.cameras();
+        // The first renders to a headset, one has no finite far plane, one is of an unknown version of
+        // Unity, and the last is destroyed.
+        memory.put(natives[0] + 0x528, &8u32.to_le_bytes());
+        memory.put(natives[1] + 0x458, &f32::INFINITY.to_le_bytes());
+        let check = memory.word(memory.word(natives[2]) + 0x20);
+        memory.put(check, &[0xcc]);
+        memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
+        natives
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let natives = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |command: &str, flag: &str, address: u64| {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for name in ["objects", "components"].iter().chain(&STATES) {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+        }
+        dma
+    };
+    let listed = read("unity-gameobjects", "--gom", GOM);
+    let single = read("unity-gameobject", "--addr", ENTRY_OBJECT);
+    assert_eq!(listed["objects"][0]["components"], single["components"]);
+    let far = f64::from(1000.0f32);
+    let wanted = [
+        (json!([far, false]), json!([null, null])),
+        (json!([null, true]), json!(["InvalidUnityCamera", "far"])),
+        (json!([null, null]), json!(["UnsupportedUnityCamera", null])),
+        (json!([null, null]), json!(["NullUnityCamera", null])),
+    ];
+    for (index, (values, error)) in wanted.iter().enumerate() {
+        let component = &single["components"][index + 1];
+        let managed = read("unity-managed", "--addr", memory.managed_of(natives[index]));
+        for name in &STATES[1..] {
+            assert_eq!(component.get(name), managed.get(name), "{name}");
+        }
+        assert_eq!(component["enabled"], true, "{component}");
+        let camera = &managed["camera"];
+        let found = json!([camera["far"], camera["field_of_view_effective"]]);
+        assert_eq!(found, *values, "{managed}");
+        let found = &managed["camera_error"];
+        let found = json!([found["error"]["code"], found["property"]]);
+        assert_eq!(found, *error, "{managed}");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
     const STATES: [&str; 7] = [
         "renderer",

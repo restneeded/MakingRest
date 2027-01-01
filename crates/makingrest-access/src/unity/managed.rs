@@ -3,8 +3,8 @@
 //! is called.
 
 use super::{
-    animator, class_identity, invalid_class, managed_class, managed_text, plausible_pointer,
-    read_pages, renderer, staged_error, unity_bytes, unity_pointer,
+    animator, camera, class_identity, invalid_class, managed_class, managed_text,
+    plausible_pointer, read_pages, renderer, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use class_index::ClassIndex;
@@ -141,7 +141,9 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// `playable_inputs_recursive`, the `root_motion`, `update_mode`, `culling_mode` and `initialized`, or an
 /// `animator_controller_error`, `animator_avatar_error`, `animator_avatar_state_error`,
 /// `animator_human_bones_error`, `animator_layers_error`, `animator_parameters_error`,
-/// `animator_clips_error`, `animator_playables_error`, `animator_motion_error` or `animator_schedule_error`. None changes `ok`.
+/// `animator_clips_error`, `animator_playables_error`, `animator_motion_error` or `animator_schedule_error`.
+/// One that is or inherits from `UnityEngine.Camera` has a `camera` or a `camera_error` in the same
+/// way. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }
@@ -171,7 +173,7 @@ fn inspect_object(
         Ok(found) => found,
         Err(error) => {
             out["type_error"] = error;
-            // A class whose name is no text can still be a Renderer or an Animator by its parents.
+            // A class whose name is no text can still be one of Unity by its parents.
             if statics && let Ok(class) = managed_class(root, object) {
                 add_native_state(root, object, class, &[], &mut out);
             }
@@ -254,7 +256,7 @@ fn inspect_object(
     out
 }
 
-/// Adds the state of the object if it is a Renderer or an Animator. `chain` has its class and the
+/// Adds the state of the object if it is a Renderer, an Animator or a Camera. `chain` has its class and the
 /// parents that are in the report.
 fn add_native_state(
     root: &dyn MemoryAccess,
@@ -287,6 +289,12 @@ fn add_native_state(
         Ok(false) => {}
         Err(_) if failed => {}
         Err(error) => animator::add_error(error, out),
+    }
+    match inherits("Camera", camera::is_camera) {
+        Ok(true) => camera::add_state(root, object, class, None, out),
+        Ok(false) => {}
+        Err(_) if failed => {}
+        Err(error) => out[camera::ERROR] = error,
     }
 }
 
