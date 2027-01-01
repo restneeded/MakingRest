@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod backend;
+mod batch_refs;
 pub mod db;
 pub mod dma;
 pub mod dump;

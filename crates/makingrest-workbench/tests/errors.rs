@@ -479,8 +479,29 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
     assert!(run(write).contains("batch operation 1: unknown variant"));
     let many = vec![r#"{"op":"modules"}"#; 33].join(",");
     assert!(run(&format!("[{many}]")).contains("33 operations"));
+    for (second, why) in [
+        (
+            r#"{"id":"a","op":"modules"}"#,
+            "already that of operation 0",
+        ),
+        (
+            r#"{"op":"read","addr":"$x.value"}"#,
+            "no operation has the id `x`",
+        ),
+        (r#"{"id":"b","op":"read","addr":"$b.value"}"#, "its own"),
+        (r#"{"op":"read","addr":"$c.value"}"#, "runs later"),
+        (r#"{"op":"read","addr":"$a.value[*]"}"#, "index"),
+    ] {
+        let message = run(&format!(
+            r#"[{{"id":"a","op":"read","addr":"0x10"}},{second},{{"id":"c","op":"modules"}}]"#
+        ));
+        assert!(message.starts_with("batch operation 1: "), "{message}");
+        assert!(message.contains(why), "{message}");
+    }
     // A good batch is what gets the target looked for.
     assert!(run(r#"[{"op":"modules"}]"#).contains("pid"));
+    let linked = r#"[{"id":"a","op":"read","addr":"0x10"},{"op":"read","addr":"$a.value"}]"#;
+    assert!(run(linked).contains("pid"));
 
     let gone = env.path("gone.json").to_string_lossy().into_owned();
     env.fails(

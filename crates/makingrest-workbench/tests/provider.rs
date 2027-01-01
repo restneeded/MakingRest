@@ -2146,6 +2146,27 @@ fn a_memory_batch_on_a_dma_session_reads_through_dma() {
     assert_eq!(results[4]["value"]["modules"][0]["name"], "game.exe");
     assert_eq!(results[5]["value"]["count"], 1, "{value}");
 
+    // References read through DMA what the same numbers written out do.
+    let layout = "x=0x30:f32,z=0x38:f32";
+    let linked = json!([
+        {"id": "p", "op": "ptr", "base": "0x1060", "offsets": ["0x0"], "type": "ptr"},
+        {"op": "struct", "addr": "$p.value", "layout": layout},
+        {"op": "struct", "addr": "0x1100", "layout": layout},
+        {"id": "path", "op": "ptr", "base": "0x1060", "offsets": ["0x0", "0x30"], "type": "f32"},
+        {"op": "read", "addr": {"from": "path", "path": "address"}, "type": "f32"},
+        {"id": "gone", "op": "read", "addr": "0x900000"},
+        {"op": "read", "addr": "$gone.value"},
+    ]);
+    std::fs::write(file, linked.to_string()).unwrap();
+    let value = env.dma_ok(&mount, &args);
+    assert_eq!(value["succeeded"], 5, "{value}");
+    let results = &value["results"];
+    assert_eq!(results[1]["value"], results[2]["value"], "{value}");
+    assert_eq!(results[1]["value"]["fields"][1]["value"], 2.0, "{value}");
+    assert_eq!(results[1]["references"][0]["resolved"], "0x1100", "{value}");
+    assert_eq!(results[4]["value"]["value"], 1.0, "{value}");
+    assert_eq!(results[6]["code"], "BadReference", "{value}");
+
     std::fs::write(file, r#"[{"op": "read", "addr": "0x900000"}]"#).unwrap();
     let (exit, value) = env.wb_dma(&mount, &args);
     assert_eq!(exit, 1, "{value}");

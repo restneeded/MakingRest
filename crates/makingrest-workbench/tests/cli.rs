@@ -1009,6 +1009,25 @@ fn a_memory_batch_reports_what_the_single_commands_do() {
         }
     }
 
+    // A number taken from an earlier result reads what it does when it is written out.
+    let linked = serde_json::json!([
+        {"id": "first", "op": "read", "module": module, "rva": rva},
+        {"op": "struct", "addr": "$first.address", "layout": layout},
+        {"op": "read", "module": module, "rva": "$first.module.rva"},
+        {"op": "read", "addr": "$first.type"},
+    ]);
+    std::fs::write(&file, linked.to_string()).unwrap();
+    let report = env.ok_json(&batch);
+    assert_eq!(report["succeeded"], 3, "{report}");
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results[1]["value"]["fields"][0]["value"], 100);
+    assert_eq!(
+        results[2]["value"]["address"],
+        results[0]["value"]["address"]
+    );
+    assert_eq!(results[3]["code"], "BadReference");
+    std::fs::write(&file, ops.to_string()).unwrap();
+
     // An updated module stops what `mem read` and `mem struct` check against the session.
     let path = env.workbench.join("session.json");
     let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

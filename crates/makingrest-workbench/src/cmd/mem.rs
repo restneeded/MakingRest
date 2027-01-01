@@ -1,5 +1,6 @@
 //! `makingrest-wb mem ...`
 
+use crate::cmd::batch_refs::{Reference, bad_reference, take_id, take_references};
 use crate::cmd::layout::Layouts;
 use crate::cmd::statics::batch_text;
 use crate::common;
@@ -175,6 +176,13 @@ pub struct MemBatchArgs {
     /// `{"op":"struct","addr":"0x1000","layout":"health=0x4:u32"}` (or `ptr`; `struct`),
     /// `{"op":"modules"}`, `{"op":"regions"}`. The whole file is checked before the target is
     /// opened. Results keep its order, and an operation that fails does not stop the others.
+    ///
+    /// An operation can have an `id`, and a later one can take a number from its `value`:
+    /// `{"id":"p","op":"read","module":"game.exe","rva":"0x10","type":"ptr"}`, then
+    /// `{"op":"struct","addr":"$p.value","layout":"health=0x4:u32"}`. This works in `addr`,
+    /// `rva`, `base`, `ptr`, `len`, and each of `offsets`, also as `{"from":"p","path":"value"}`.
+    /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`, and
+    /// `modules[0].base`. Without that number the operation fails with `BadReference`.
     #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     pub batch_file: PathBuf,
 }
@@ -1594,17 +1602,63 @@ fn batch_len(len: u64) -> WbResult<usize> {
     Ok(len as usize)
 }
 
+/// One operation of a checked batch.
+struct Planned {
+    id: Option<String>,
+    /// Ready to run, unless there are references: then a placeholder stands for each.
+    op: BatchOp,
+    /// The same operation as JSON, which is checked again with the numbers filled in.
+    fields: Map<String, Value>,
+    references: Vec<Reference>,
+}
+
+impl Planned {
+    /// Runs the operation with the numbers its references name in the earlier `results`.
+    fn run(&self, results: &[Value], root: &mut ListedOnce, binaries: &mut Binaries) -> Value {
+        let mut about = json!({"index": results.len(), "op": self.op.name()});
+        if let Some(id) = &self.id {
+            about["id"] = id.as_str().into();
+        }
+        let outcome = if self.references.is_empty() {
+            self.op.run(root, binaries)
+        } else {
+            let resolved: Vec<_> = self.references.iter().map(|r| r.resolve(results)).collect();
+            let mut pairs = self.references.iter().zip(&resolved);
+            about["references"] = pairs.clone().map(|(r, found)| r.report(found)).collect();
+            let mut fields = self.fields.clone();
+            pairs
+                .try_for_each(|(reference, found)| reference.put(&mut fields, found))
+                .and_then(|()| {
+                    // The rest was checked before, so what is wrong now is a number.
+                    checked_op(fields).map_err(|e| bad_reference(e.message))
+                })
+                .and_then(|op| op.run(root, binaries))
+        };
+        match outcome {
+            Ok(value) => {
+                about["ok"] = true.into();
+                about["value"] = value;
+                about
+            }
+            Err(e) => ErrorEnvelope::from(e).with_result(about),
+        }
+    }
+}
+
+fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
+    let raw = serde_json::from_value(Value::Object(fields))
+        .map_err(|e| TypedFailure::invalid_argument(e.to_string(), BATCH_FIX))?;
+    BatchOp::check(raw)
+}
+
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}]";
+
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
-fn parse_batch(text: &str) -> WbResult<Vec<BatchOp>> {
-    let invalid = |message: String| {
-        TypedFailure::invalid_argument(
-            message,
-            "pass a file with a JSON array like [{\"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"struct\", \"addr\": \"0x1000\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"modules\"}, {\"op\": \"regions\"}]",
-        )
-    };
+fn parse_batch(text: &str) -> WbResult<Vec<Planned>> {
+    let invalid = |message: String| TypedFailure::invalid_argument(message, BATCH_FIX);
     // Objects first: serde would also take an array for an operation.
-    let raw: Vec<Map<String, Value>> = serde_json::from_str(text)
+    let mut raw: Vec<Map<String, Value>> = serde_json::from_str(text)
         .map_err(|e| invalid(format!("the batch is not a JSON array of objects: {e}")))?;
     if raw.is_empty() {
         return Err(invalid("the batch has no operations".into()));
@@ -1615,16 +1669,30 @@ fn parse_batch(text: &str) -> WbResult<Vec<BatchOp>> {
             raw.len()
         )));
     }
+    let at = |index: usize, e: TypedFailure| {
+        TypedFailure::invalid_argument(format!("batch operation {index}: {}", e.message), e.fix)
+    };
+    let mut ids: Vec<Option<String>> = Vec::with_capacity(raw.len());
+    for (index, op) in raw.iter_mut().enumerate() {
+        let id = take_id(op).map_err(|e| at(index, e))?;
+        if let Some(id) = &id
+            && let Some(first) = ids.iter().position(|known| known.as_ref() == Some(id))
+        {
+            return Err(invalid(format!(
+                "batch operation {index}: id `{id}` is already that of operation {first}"
+            )));
+        }
+        ids.push(id);
+    }
     raw.into_iter()
         .enumerate()
-        .map(|(index, op)| {
-            let raw: RawOp = serde_json::from_value(Value::Object(op))
-                .map_err(|e| invalid(format!("batch operation {index}: {e}")))?;
-            BatchOp::check(raw).map_err(|e| {
-                TypedFailure::invalid_argument(
-                    format!("batch operation {index}: {}", e.message),
-                    e.fix,
-                )
+        .map(|(index, mut fields)| {
+            let references = take_references(&mut fields, index, &ids).map_err(|e| at(index, e))?;
+            Ok(Planned {
+                id: ids[index].clone(),
+                op: checked_op(fields.clone()).map_err(|e| at(index, e))?,
+                fields,
+                references,
             })
         })
         .collect()
@@ -1642,24 +1710,12 @@ fn batch_report(
     let mut root = ListedOnce::new(root);
     let session_binary = session_binary();
     let mut binaries = Binaries::new(session_binary.as_ref());
-    let mut succeeded = 0usize;
-    let results: Vec<Value> = ops
-        .iter()
-        .enumerate()
-        .map(|(index, op)| {
-            let about = json!({"index": index, "op": op.name()});
-            match op.run(&mut root, &mut binaries) {
-                Ok(value) => {
-                    succeeded += 1;
-                    let mut result = about;
-                    result["ok"] = true.into();
-                    result["value"] = value;
-                    result
-                }
-                Err(e) => ErrorEnvelope::from(e).with_result(about),
-            }
-        })
-        .collect();
+    let mut results: Vec<Value> = Vec::with_capacity(ops.len());
+    for op in &ops {
+        let result = op.run(&results, &mut root, &mut binaries);
+        results.push(result);
+    }
+    let succeeded = results.iter().filter(|r| r["ok"] == true).count();
     let report = json!({
         "ok": true,
         "pid": pid,
@@ -2219,6 +2275,285 @@ mod tests {
         assert_eq!(report["failed"], 2);
         assert_eq!(report["results"][0]["code"], "ReadFailed");
         assert_eq!(report["results"][1]["code"], "ModuleNotFound");
+    }
+
+    /// Words at 0x1000: a pointer to 0x1020, null, -1, and 0x10. At 0x1020: 7, a pointer to
+    /// 0x1040, and 1.5 as an f32. At 0x1040: 42, and the text `hi`.
+    struct LinkedRoot(Vec<u8>);
+
+    impl LinkedRoot {
+        fn new() -> Self {
+            let mut bytes = vec![0; 0x60];
+            for (at, word) in [
+                (0x00, 0x1020),
+                (0x10, u64::MAX),
+                (0x18, 0x10),
+                (0x20, 7),
+                (0x28, 0x1040),
+                (0x30, 1.5f32.to_bits().into()),
+                (0x40, 42),
+                (0x48, u64::from_le_bytes(*b"hi\0\0\0\0\0\0")),
+            ] {
+                bytes[at..at + 8].copy_from_slice(&u64::to_le_bytes(word));
+            }
+            Self(bytes)
+        }
+    }
+
+    impl MemoryAccess for LinkedRoot {
+        fn info(&self) -> RootInfo {
+            FakeRoot(Arc::default()).info()
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            Ok(Vec::new())
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            Ok(vec![ModuleInfo {
+                name: "fake.dll".into(),
+                base: 0x1000,
+                size: 0x60,
+                path: "no-such-folder/fake.dll".into(),
+            }])
+        }
+
+        fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+            assert_ne!(addr, 0, "a missing address was made up");
+            addr.checked_sub(0x1000)
+                .and_then(|at| self.0.get(at as usize..))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| rest.iter().take(len).copied().collect())
+                .ok_or_else(|| TypedFailure::read_failed(addr, len, "unmapped"))
+        }
+
+        fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
+            panic!("a read wrote memory");
+        }
+    }
+
+    fn linked(ops: &Value) -> Value {
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            Ok((7, Box::new(LinkedRoot::new()) as Box<dyn MemoryAccess>))
+        };
+        let report = batch_report(&ops.to_string(), open, || None).unwrap();
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        let results = report["results"].as_array().unwrap();
+        for (index, (result, op)) in results.iter().zip(ops.as_array().unwrap()).enumerate() {
+            assert_eq!(result["index"], index);
+            assert_eq!(result["op"], op["op"]);
+            assert_eq!(result.get("id"), op.get("id"));
+        }
+        report
+    }
+
+    #[test]
+    fn later_operations_take_numbers_from_earlier_ones() {
+        let report = linked(&json!([
+            {"id": "root", "op": "read", "addr": "0x1000", "type": "ptr"},
+            {"id": "obj", "op": "struct", "addr": "$root.value", "layout": "n=0:u32,next=8:ptr"},
+            {"op": "read", "addr": "$obj.fields[1].value"},
+            {"op": "struct", "ptr": {"from": "obj", "path": "fields[1].value"}, "layout": "n=0:u32"},
+            {"id": "path", "op": "ptr", "base": "0x1000", "offsets": ["0x8", 0], "type": "u32"},
+            {"op": "read", "addr": "$path.steps[1].pointer"},
+            {"op": "read", "addr": "$path.address"},
+            {"op": "ptr", "base": "$obj.base_address", "type": "u32"},
+            {"id": "list", "op": "modules"},
+            {"id": "size", "op": "read", "addr": "0x1018"},
+            {"op": "ptr", "base": "$list.modules[0].base", "offsets": ["$size.value"], "type": "f32"},
+            {"op": "read", "module": "fake.dll", "rva": "$size.value", "type": "bytes", "len": "$size.value"},
+        ]));
+        assert_eq!(report["succeeded"], 12, "{report:#}");
+        let value = |index: usize| &report["results"][index]["value"];
+        assert_eq!(value(1)["base_address"], "0x1020");
+        assert_eq!(value(1)["fields"][0]["value"], 7);
+        assert_eq!(value(2)["value"], 42);
+        assert_eq!(value(3)["fields"][0]["value"], 42);
+        assert_eq!(value(5)["value"], 42);
+        assert_eq!(value(6)["value"], 42);
+        assert_eq!(value(7)["value"], 7);
+        assert_eq!(value(10)["value"], 1.5);
+        assert_eq!(value(11)["address"], "0x1010");
+        assert_eq!(value(11)["bytes"], 16);
+
+        let results = &report["results"];
+        assert!(results[0].get("references").is_none());
+        assert_eq!(
+            results[3]["references"],
+            json!([{"at": "ptr", "from": "obj", "from_index": 1, "path": "fields[1].value", "resolved": "0x1040"}])
+        );
+        assert_eq!(results[10]["references"][1]["at"], "offsets[0]");
+        assert_eq!(results[11]["references"].as_array().unwrap().len(), 2);
+
+        // The same operations with the numbers written out.
+        let plain = linked(&json!([
+            {"op": "struct", "addr": "0x1020", "layout": "n=0:u32,next=8:ptr"},
+            {"op": "ptr", "base": "0x1000", "offsets": ["0x10"], "type": "f32"},
+        ]));
+        assert_eq!(&plain["results"][0]["value"], value(1));
+        assert_eq!(plain["results"][1]["value"]["steps"], value(10)["steps"]);
+    }
+
+    #[test]
+    fn a_reference_without_a_number_fails_only_what_depends_on_it() {
+        let cases = [
+            ("$gone.value", "source_failed"),
+            ("$root.nope", "missing"),
+            ("$root.value.x", "missing"),
+            ("$root.region[0]", "missing"),
+            ("$obj.fields[9].value", "missing"),
+            ("$obj.fields[2].value", "missing"),
+            ("$obj.struct", "null"),
+            ("$obj.fields", "wrong_type"),
+            ("$obj.fields[0]", "wrong_type"),
+            ("$obj.ok", "wrong_type"),
+            ("$obj.fields[1].value", "wrong_type"),
+            ("$negative.value", "wrong_type"),
+            ("$text.value", "wrong_type"),
+            ("$zero.value", "null_pointer"),
+        ];
+        let sources = json!([
+            {"id": "gone", "op": "read", "addr": "0x9000"},
+            {"id": "root", "op": "read", "addr": "0x1000", "type": "ptr"},
+            {"id": "obj", "op": "struct", "addr": "$root.value", "layout": "n=0:u32,f=0x10:f32,far=0x9000:u32"},
+            {"id": "negative", "op": "read", "addr": "0x1010", "type": "i64"},
+            {"id": "text", "op": "read", "addr": "0x1048", "type": "cstr"},
+            {"id": "zero", "op": "read", "addr": "0x1008", "type": "ptr"},
+        ]);
+        let mut ops = sources.as_array().unwrap().clone();
+        let first = ops.len();
+        for (reference, _) in cases {
+            ops.push(json!({"id": format!("op{}", ops.len()), "op": "read", "addr": reference}));
+        }
+        // A chain passes the failure on, and what does not depend on it still runs.
+        ops.push(json!({"op": "ptr", "base": format!("$op{first}.value")}));
+        ops.push(json!({"op": "struct", "ptr": "$zero.value", "layout": "n=0:u32"}));
+        ops.push(json!({"op": "read", "addr": "0x1000", "len": "$zero.value"}));
+        ops.push(json!({"op": "read", "module": "fake.dll", "rva": "$zero.value", "type": "ptr"}));
+        ops.push(json!({"op": "read", "addr": "0x1040"}));
+        let report = linked(&ops.into());
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["succeeded"], 7, "{report:#}");
+        let results = report["results"].as_array().unwrap();
+        let reasons = cases.iter().map(|(_, reason)| *reason);
+        let after = ["source_failed", "null_pointer"];
+        for (result, reason) in results[first..].iter().zip(reasons.chain(after)) {
+            assert_failed_result(result);
+            assert_eq!(result["code"], "BadReference", "{result}");
+            assert_eq!(result["references"][0]["reason"], reason, "{result}");
+            assert!(result["references"][0].get("resolved").is_none());
+            assert!(result.get("value").is_none());
+        }
+        let message = |index: usize| results[first + index]["message"].as_str().unwrap();
+        assert!(message(0).contains("ReadFailed"), "{}", message(0));
+        assert!(message(5).contains("`fields[2]` failed with ReadFailed"));
+        let end = results.len();
+        // The number is there, but no length can be zero.
+        assert_eq!(results[end - 3]["code"], "BadReference");
+        assert_eq!(results[end - 3]["references"][0]["resolved"], "0x0");
+        // Zero is an offset like any other.
+        assert_eq!(results[end - 2]["value"]["value"], 0x1020);
+        assert_eq!(results[end - 1]["value"]["value"], 42);
+    }
+
+    #[test]
+    fn a_batch_of_failed_dependents_is_a_failed_batch() {
+        let report = linked(&json!([
+            {"id": "a", "op": "read", "addr": "0x9000"},
+            {"id": "b", "op": "struct", "addr": "$a.value", "layout": "n=0:u32"},
+            {"op": "ptr", "base": "$b.fields[0].value"},
+        ]));
+        assert_failed_result(&report);
+        assert_eq!(report["code"], "BatchReadFailed");
+        assert_eq!(report["failed"], 3);
+        assert_eq!(report["results"][0]["code"], "ReadFailed");
+        for index in [1, 2] {
+            assert_eq!(report["results"][index]["code"], "BadReference");
+        }
+    }
+
+    #[test]
+    fn a_bad_id_or_reference_does_not_open_the_target() {
+        let first = json!({"id": "a", "op": "read", "addr": 1});
+        let read = |addr: Value| json!({"id": "b", "op": "read", "addr": addr});
+        let long = format!("$a.{}", "x".repeat(300));
+        let deep = format!("$a.x{}", "[0]".repeat(16));
+        for (op, why) in [
+            (json!({"id": "a", "op": "modules"}), "already"),
+            (json!({"id": "", "op": "modules"}), "id "),
+            (json!({"id": "1a", "op": "modules"}), "id "),
+            (json!({"id": "a.b", "op": "modules"}), "id "),
+            (json!({"id": 1, "op": "modules"}), "id "),
+            (json!({"id": null, "op": "modules"}), "id "),
+            (json!({"id": "a".repeat(33), "op": "modules"}), "id "),
+            (read(json!("$nope.value")), "no operation has the id"),
+            (read(json!("$b.value")), "its own"),
+            (read(json!("$c.value")), "runs later"),
+            (read(json!({"from": "c", "path": "value"})), "runs later"),
+            (read(json!("$a")), "not a reference"),
+            (read(json!("$a[0]")), "not a reference"),
+            (read(json!("$a.")), "path"),
+            (read(json!("$a.x..y")), "path"),
+            (read(json!("$a.x[")), "index"),
+            (read(json!("$a.x[]")), "index"),
+            (read(json!("$a.x[*]")), "index"),
+            (read(json!("$a.x[-1]")), "index"),
+            (read(json!("$a.x[0]y")), "index"),
+            (read(json!("$a.value+0x8")), "path"),
+            (read(json!(long)), "longer"),
+            (read(json!(deep)), "parts"),
+            (read(json!({"from": "a"})), "not a reference"),
+            (read(json!({"from": "a", "path": 1})), "not a reference"),
+            (
+                read(json!({"from": "a", "path": "value", "x": 1})),
+                "not a reference",
+            ),
+            // What is wrong beside a good reference.
+            (
+                json!({"op": "read", "addr": "$a.value", "type": "nope"}),
+                "nope",
+            ),
+            (
+                json!({"op": "read", "addr": "$a.value", "len": 0}),
+                "length",
+            ),
+            (
+                json!({"op": "read", "addr": "$a.value", "rva": 1}),
+                "ambiguous",
+            ),
+            (
+                json!({"op": "read", "addr": "$a.value", "x": 1}),
+                "unknown field",
+            ),
+            (
+                json!({"op": "ptr", "base": "$a.value", "offsets": ["zz"]}),
+                "zz",
+            ),
+            (
+                json!({"op": "struct", "addr": "$a.value", "layout": "n"}),
+                "",
+            ),
+            (json!({"op": "struct", "addr": "$a.value"}), "layout"),
+            // Where no number goes.
+            (json!({"op": "read", "addr": 1, "type": "$a.type"}), ""),
+            (
+                json!({"op": "read", "module": "$a.module", "rva": 1}),
+                "does not take",
+            ),
+            (
+                json!({"op": "modules", "addr": "$a.value"}),
+                "unknown field",
+            ),
+        ] {
+            let ops = json!([first, op, {"id": "c", "op": "modules"}]).to_string();
+            let failure = batch_report(&ops, || panic!("opened for {ops}"), || None).unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument", "{ops}");
+            let message = &failure.message;
+            assert!(message.starts_with("batch operation 1: "), "{message}");
+            assert!(message.contains(why), "{ops}: {message}");
+        }
     }
 
     #[test]
