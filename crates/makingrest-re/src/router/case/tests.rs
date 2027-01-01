@@ -210,3 +210,62 @@ fn a_composition_can_open_and_change_a_case() {
     assert_eq!(out["result"]["revision"], 2);
     assert_eq!(out["result"]["completed_stages"], json!(["triage"]));
 }
+
+#[test]
+fn a_fresh_toolkit_recovers_the_case_from_a_probe_without_analysis() {
+    let f = fixture(8192);
+    std::fs::write(f.dir.path().join("other.dll"), tiny_pe(true)).unwrap();
+    evidence(&f, "game.exe", "ev_a");
+    let older = create(&f, "game.exe");
+    let id = create(&f, "game.exe");
+    let next = "re_decompile {\"address\": \"0x1020\"}";
+    let changes = json!([
+        {"op": "add_candidate", "id": "c1", "text": "0x1010"},
+        {"op": "link_evidence", "id": "c1", "evidence": "ev_a", "stance": "refute"},
+        {"op": "set_status", "id": "c1", "status": "eliminated"},
+        {"op": "set_next_action", "text": next},
+    ]);
+    case(&f, update(&id, 1, changes));
+    let db = f.dir.path().join("memory.db");
+    let digest = || {
+        let store = SqliteStore::open(&db).unwrap();
+        store.re_digest_lines("run-1", None, 24).unwrap().join("\n")
+    };
+    let checkpoint = digest();
+    assert!(
+        checkpoint.contains(&format!("case {id} revision 2")),
+        "{checkpoint}"
+    );
+    assert!(
+        checkpoint.contains(&format!("next_action: {next}")),
+        "{checkpoint}"
+    );
+    assert!(
+        checkpoint.contains("eliminated candidate c1: 0x1010 [refuted by ev_a]"),
+        "{checkpoint}"
+    );
+
+    let mut cfg = ReConfig::new(f.dir.path().join("scratch-2"));
+    cfg.memory_db = Some(db.clone());
+    cfg.run_id = Some("run-2".into());
+    let kit = ReToolkit::with_analysis(cfg, f.fake.clone());
+    let ask = |name: &str, args: Value| -> Value {
+        let out = kit.call(name, &args, f.dir.path(), &|| false);
+        assert!(out.ok, "{}", out.content);
+        serde_json::from_str(&out.content).unwrap()
+    };
+    let probe = ask("re_probe", json!({"path": "game.exe"}));
+    let known = probe.to_string();
+    assert!(known.contains(&id) && !known.contains(&older), "{known}");
+    assert!(known.contains("\"other_cases\":1"), "{known}");
+    assert!(known.contains(&json!(next).to_string()), "{known}");
+    let other = ask("re_probe", json!({"path": "other.dll"})).to_string();
+    assert!(!other.contains("case_"), "{other}");
+
+    // Showing a case takes it up for that run, and for no other.
+    ask(CASE, json!({"action": "show", "case_id": older}));
+    let probe = ask("re_probe", json!({"path": "game.exe"})).to_string();
+    assert!(probe.contains(&older) && !probe.contains(&id), "{probe}");
+    assert_eq!(digest(), checkpoint);
+    assert!(f.fake.calls.lock().unwrap().is_empty());
+}

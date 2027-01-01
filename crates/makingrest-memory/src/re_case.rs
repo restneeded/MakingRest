@@ -9,7 +9,7 @@
 //! transaction, so a writer with an old view is turned away and never overwrites. Nothing
 //! removes an item or a link: what was eliminated, and evidence on both sides, stays.
 
-use crate::re_evidence::{RE_VALUE_CHARS, immediate, touch_target};
+use crate::re_evidence::{RE_VALUE_CHARS, clip, immediate, touch_target};
 use crate::sqlite::backend;
 use crate::{MemoryError, SqliteStore};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -28,6 +28,12 @@ CREATE TABLE IF NOT EXISTS re_cases (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS re_cases_target ON re_cases(target_hash, updated_at);
+CREATE TABLE IF NOT EXISTS re_case_runs (
+  seq INTEGER PRIMARY KEY,
+  case_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  UNIQUE (case_id, run_id)
+);
 ";
 
 /// Most hypotheses, most candidates, and most completed stages of one case.
@@ -40,6 +46,13 @@ const TITLE_CHARS: usize = 200;
 const ID_CHARS: usize = 64;
 const STAGE_CHARS: usize = 80;
 const NEXT_ACTION_CHARS: usize = 1000;
+/// What a checkpoint shows of a title, of an item's text, and of the completed stages. The
+/// next action, ids, and statuses are never cut.
+const SHOWN_TITLE: usize = 60;
+const SHOWN_TEXT: usize = 120;
+const SHOWN_STAGES: usize = 240;
+/// Evidence ids a checkpoint names for each side of an item, the latest linked.
+const SHOWN_LINKS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -110,6 +123,157 @@ pub struct ReCase {
     pub run_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// What a digest shows of a case, so the investigation goes on after a reset.
+pub(crate) struct CaseCheckpoint {
+    /// The id, revision, and totals.
+    pub head: String,
+    /// The exact next action.
+    pub next: String,
+    /// Stands in for both where the next action has no room.
+    pub short: String,
+    /// The completed stages, then the items, most important first.
+    pub details: Vec<String>,
+}
+
+fn flat(text: &str, max: usize) -> String {
+    clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+/// Text on one line without changing it: as it is, or as a JSON string where line breaks
+/// or spaces at its ends would be lost.
+fn exact(text: &str) -> String {
+    if text.trim() == text && !text.contains(char::is_control) {
+        format!("next_action: {text}")
+    } else {
+        format!("next_action (JSON string): {}", serde_json::json!(text))
+    }
+}
+
+/// `3 candidates (2 eliminated, 1 open)`.
+fn tally(what: &str, items: &[ReCaseItem]) -> String {
+    use ReCaseStatus::*;
+    let counts: Vec<String> = [Refuted, Eliminated, Open, Supported, Confirmed]
+        .iter()
+        .filter_map(|status| {
+            let count = items.iter().filter(|i| i.status == *status).count();
+            (count > 0).then(|| format!("{count} {status}"))
+        })
+        .collect();
+    if counts.is_empty() {
+        return format!("0 {what}");
+    }
+    format!("{} {what} ({})", items.len(), counts.join(", "))
+}
+
+impl ReCaseItem {
+    /// `eliminated candidate c1: 0x1010 [refuted by ev_b; supported by ev_a]`.
+    fn line(&self, kind: &str) -> String {
+        let side = |what: &str, ids: &[String]| {
+            let earlier = ids.len().saturating_sub(SHOWN_LINKS);
+            let mut text = format!("{what} by {}", ids[earlier..].join(", "));
+            if earlier > 0 {
+                text.push_str(&format!(" and {earlier} earlier"));
+            }
+            (!ids.is_empty()).then_some(text)
+        };
+        let links: Vec<String> = [
+            side("refuted", &self.refutes),
+            side("supported", &self.supports),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut line = format!(
+            "{} {kind} {}: {}",
+            self.status,
+            self.id,
+            flat(&self.text, SHOWN_TEXT)
+        );
+        if !links.is_empty() {
+            line.push_str(&format!(" [{}]", links.join("; ")));
+        }
+        line
+    }
+}
+
+impl ReCase {
+    /// `others` is how many more cases the target has.
+    pub(crate) fn checkpoint(&self, target: &str, others: usize) -> CaseCheckpoint {
+        let document = &self.document;
+        let id = format!("case {} revision {}", self.case_id, self.revision);
+        let next = document.next_action.as_deref();
+        let mut head = format!(
+            "{id} on {target} ({}): {}, {}, {} stages completed",
+            flat(&self.title, SHOWN_TITLE),
+            tally("hypotheses", &document.hypotheses),
+            tally("candidates", &document.candidates),
+            document.completed_stages.len(),
+        );
+        if others > 0 {
+            head.push_str(&format!(", {others} other cases on this binary"));
+        }
+        let short = match next {
+            Some(text) => format!(
+                "{id}; its next_action ({} characters) did not fit: re_analysis_case show",
+                text.chars().count()
+            ),
+            None => format!("{id}; next_action: not set"),
+        };
+
+        let mut details = Vec::new();
+        if let Some(stages) = stages_line(&document.completed_stages) {
+            details.push(stages);
+        }
+        let of = |wanted: [ReCaseStatus; 2]| {
+            let hypotheses = document.hypotheses.iter().map(|i| (i, "hypothesis"));
+            let candidates = document.candidates.iter().map(|i| (i, "candidate"));
+            hypotheses
+                .chain(candidates)
+                .filter(move |(item, _)| wanted.contains(&item.status))
+                .map(|(item, kind)| item.line(kind))
+        };
+        // Turn about, so many of one kind do not hide the other.
+        let mut ruled_out = of([ReCaseStatus::Refuted, ReCaseStatus::Eliminated]);
+        let mut open = of([ReCaseStatus::Open, ReCaseStatus::Open]);
+        loop {
+            let pair = [ruled_out.next(), open.next()];
+            if pair.iter().all(Option::is_none) {
+                break;
+            }
+            details.extend(pair.into_iter().flatten());
+        }
+        details.extend(of([ReCaseStatus::Supported, ReCaseStatus::Confirmed]));
+        CaseCheckpoint {
+            head,
+            next: next.map_or("next_action: not set".into(), exact),
+            short,
+            details,
+        }
+    }
+}
+
+/// The completed stages in order, the latest ones when there are too many to show.
+fn stages_line(stages: &[String]) -> Option<String> {
+    let mut shown: Vec<String> = Vec::new();
+    let mut chars = 0;
+    for stage in stages.iter().rev() {
+        let stage = flat(stage, STAGE_CHARS);
+        chars += stage.chars().count() + 2;
+        if chars > SHOWN_STAGES {
+            break;
+        }
+        shown.push(stage);
+    }
+    shown.reverse();
+    let earlier = stages.len() - shown.len();
+    let note = if earlier > 0 {
+        format!("{earlier} earlier, then ")
+    } else {
+        String::new()
+    };
+    (!stages.is_empty()).then(|| format!("completed stages: {note}{}", shown.join("; ")))
 }
 
 /// One change to a case. Saying again what already stands changes nothing.
@@ -378,6 +542,17 @@ fn check_evidence(conn: &Connection, target_hash: &str, evidence: &str) -> Resul
     }
 }
 
+/// Records that a run worked on a case; the latest has the highest `seq`.
+fn touch_case(conn: &Connection, case: &ReCase, run_id: &str, now: i64) -> Result<(), ReCaseError> {
+    touch_target(conn, &case.target_hash, run_id, now)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO re_case_runs (case_id, run_id) VALUES (?1, ?2)",
+        params![case.case_id, run_id],
+    )
+    .map_err(store_error)?;
+    Ok(())
+}
+
 const CASE_COLUMNS: &str =
     "case_id, target_hash, title, revision, document, run_id, created_at, updated_at";
 
@@ -426,9 +601,6 @@ impl SqliteStore {
         let now = self.clock.now_ms();
         let document = document_text(&ReCaseDocument::default())?;
         let tx = immediate(&self.conn)?;
-        if let Some(run) = run_id {
-            touch_target(&tx, target_hash, run, now)?;
-        }
         let case = tx
             .query_row(
                 &format!(
@@ -440,8 +612,55 @@ impl SqliteStore {
                 case_from_row,
             )
             .map_err(store_error)?;
+        if let Some(run) = run_id {
+            touch_case(&tx, &case, run, now)?;
+        }
         tx.commit().map_err(store_error)?;
         Ok(case)
+    }
+
+    /// Records that a run took a case up, so its digests show that one.
+    pub fn re_take_up_case(&self, case_id: &str, run_id: &str) -> Result<(), ReCaseError> {
+        let tx = immediate(&self.conn)?;
+        let case = find_case(&tx, case_id)?;
+        touch_case(&tx, &case, run_id, self.clock.now_ms())?;
+        tx.commit().map_err(store_error)
+    }
+
+    /// The case to go on with for a target, and how many others it has: the one the run
+    /// worked on last, or else the one changed last.
+    pub fn re_active_case(
+        &self,
+        target_hash: &str,
+        run_id: Option<&str>,
+    ) -> Result<Option<(ReCase, usize)>, MemoryError> {
+        let case = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {CASE_COLUMNS} FROM re_cases WHERE target_hash = ?1
+                     ORDER BY (SELECT seq FROM re_case_runs r
+                               WHERE r.case_id = re_cases.case_id AND r.run_id = ?2)
+                                DESC NULLS LAST,
+                              updated_at DESC, rowid DESC LIMIT 1"
+                ),
+                params![target_hash, run_id],
+                case_from_row,
+            )
+            .optional()
+            .map_err(backend)?;
+        let Some(case) = case else {
+            return Ok(None);
+        };
+        let held: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM re_cases WHERE target_hash = ?1",
+                params![target_hash],
+                |row| row.get(0),
+            )
+            .map_err(backend)?;
+        Ok(Some((case, (held as usize).saturating_sub(1))))
     }
 
     pub fn re_case(&self, case_id: &str) -> Result<ReCase, ReCaseError> {
@@ -506,7 +725,7 @@ impl SqliteStore {
         case.updated_at = now;
         if let Some(run) = run_id {
             case.run_id = Some(run.to_string());
-            touch_target(&tx, &case.target_hash, run, now)?;
+            touch_case(&tx, &case, run, now)?;
         }
         tx.execute(
             "UPDATE re_cases SET revision = ?2, document = ?3, run_id = ?4, updated_at = ?5

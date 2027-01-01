@@ -164,8 +164,8 @@ pub use re_case::{
 };
 pub use re_evidence::{
     CrashRecord, CrashSignature, FactOutcome, FixStatus, NewCrash, NewFact, RE_VALUE_CHARS,
-    ReEvidence, ReFact, ReFactKind, ReFactRevision, ReSpill, ReStatus, ReTarget, ReTargetSeen,
-    ReTargetSummary, normalize_key,
+    ReDigestLine, ReEvidence, ReFact, ReFactKind, ReFactRevision, ReSpill, ReStatus, ReTarget,
+    ReTargetSeen, ReTargetSummary, normalize_key,
 };
 
 /// Identifier a store assigns to a record when it is first written.

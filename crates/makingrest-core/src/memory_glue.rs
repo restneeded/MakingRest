@@ -3,10 +3,11 @@
 
 use makingrest_memory::{
     ADMISSION_CORROBORATED, CORROBORATION_STEPS, CurateLevel, Evidence, InjectionPhase, Ledger,
-    MemoryError, NewCandidate, Origin, Pass, Placed, PromotionReport, Proposed, RecordId,
-    RecordKind, RecordStatus, Reflection, Reflector, Rendered, Scope, SqliteStore, SweepReport,
-    Topic, cheat_command_slot, command_slot, detect_correction, estimate_tokens, find_admissions,
-    is_approval, is_git_revert, is_undoing_edit, redact, render_compact_line, scan_project,
+    MemoryError, NewCandidate, Origin, Pass, Placed, PromotionReport, Proposed, ReDigestLine,
+    RecordId, RecordKind, RecordStatus, Reflection, Reflector, Rendered, Scope, SqliteStore,
+    SweepReport, Topic, cheat_command_slot, command_slot, detect_correction, estimate_tokens,
+    find_admissions, is_approval, is_git_revert, is_undoing_edit, redact, render_compact_line,
+    scan_project,
 };
 use makingrest_memory::{Briefing, CandidateState, FeedbackMap, PlatformTag, Stance};
 use makingrest_models::{Message, ModelProvider, ModelRequest};
@@ -71,6 +72,8 @@ struct CarryLine {
     record: Option<RecordId>,
     /// The fact it states, so the brief and the findings do not both state it.
     claim: Option<String>,
+    /// Set for a line that goes before every share: what it says when it does not fit.
+    short: Option<String>,
     text: String,
 }
 
@@ -79,6 +82,7 @@ impl CarryLine {
         Self {
             record: None,
             claim: None,
+            short: None,
             text: text.into(),
         }
     }
@@ -128,6 +132,8 @@ struct CarrySection {
     newest_first: bool,
     /// What to say, after a count, when lines are left out.
     rest: Option<&'static str>,
+    /// Lines already left out of `lines`, counted with the rest.
+    unlisted: usize,
     picked: Vec<usize>,
     used: usize,
 }
@@ -140,6 +146,7 @@ impl CarrySection {
             lines,
             newest_first: false,
             rest: None,
+            unlisted: 0,
             picked: Vec::new(),
             used: 0,
         }
@@ -148,6 +155,27 @@ impl CarrySection {
     fn rest(mut self, rest: &'static str) -> Self {
         self.rest = Some(rest);
         self
+    }
+
+    /// Picks the lines that go before every share, in their short form where the whole one
+    /// does not fit. Only the first may take more than half of `room` whole.
+    fn reserve(&mut self, room: usize) {
+        for (index, line) in self.lines.iter_mut().enumerate() {
+            let Some(short) = line.short.clone() else {
+                continue;
+            };
+            let first = self.picked.is_empty();
+            let heading = if first { line_cost(&self.heading) } else { 0 };
+            let whole = if first { room } else { room / 2 };
+            if self.used + heading + line.cost() > whole {
+                line.text = short;
+            }
+            let cost = heading + line.cost();
+            if self.used + cost <= room {
+                self.used += cost;
+                self.picked.push(index);
+            }
+        }
     }
 
     /// Picks the lines that still fit in `room` tokens, heading included.
@@ -182,6 +210,7 @@ impl CarrySection {
                 !claim.as_ref().is_some_and(|c| claims.contains(c))
             })
             .count()
+            + self.unlisted
     }
 
     /// Says how many lines are left out, dropping the least important ones shown until
@@ -201,11 +230,15 @@ impl CarrySection {
                 self.used += cost;
                 return (Some(note), spare - cost);
             }
-            if self.picked.len() == 1 {
-                return (None, spare);
-            }
             self.picked.sort_unstable();
-            let dropped = &self.lines[self.picked.pop().expect("two or more are picked")];
+            let last = self
+                .picked
+                .iter()
+                .rposition(|index| self.lines[*index].short.is_none());
+            let Some(last) = last.filter(|_| self.picked.len() > 1) else {
+                return (None, spare);
+            };
+            let dropped = &self.lines[self.picked.remove(last)];
             claims.retain(|c| Some(c) != dropped.claim.as_ref());
             self.used -= dropped.cost();
             spare += dropped.cost();
@@ -258,10 +291,11 @@ fn brief_lines(brief: &str) -> (String, Vec<CarryLine>) {
 /// The carry block: what a run keeps across a compaction or a fresh context, within
 /// `max_tokens` (never more than `CARRY_TOKENS`). In order: requirements not met and why,
 /// the game's current facts and what was refuted, findings about the binaries the run
-/// touched (the active one first), the run's scratch notes, handles of saved results, the
-/// tool profile, records that helped in this run, records this run wrote (newest first),
+/// touched (the active one first, each with its investigation case), the run's scratch
+/// notes, handles of saved results, the tool profile, records that helped in this run, records this run wrote (newest first),
 /// pinned records not on the card, and the candidates this run staged that are not yet
-/// promoted. The first six each have a reserved share, and what is left over goes to the
+/// promoted. The id, revision, and next action of each case are placed before anything else.
+/// The first six parts each have a reserved share, and what is left over goes to the
 /// earlier parts first. Facts, findings, and handles are read from the store, so nothing
 /// refuted or replaced since comes back. See "Surviving compaction" in docs/memory-v2.md.
 pub(crate) fn carry_block(
@@ -306,20 +340,35 @@ pub(crate) fn carry_block(
     );
 
     // What RE mode saved about the binaries this run touched. Nothing for other runs.
-    let findings = store
-        .re_digest_lines(
-            input.run_id,
-            input.target_hash,
-            crate::re_profile::DIGEST_LINES,
-        )?
-        .into_iter()
-        .map(|line| CarryLine::fact(format!("- {}", line.trim_start())))
-        .collect();
-    sections.push(CarrySection::new(
+    let mut findings = Vec::new();
+    let mut unlisted = 0;
+    for line in store.re_digest(
+        input.run_id,
+        input.target_hash,
+        crate::re_profile::DIGEST_LINES,
+    )? {
+        let bullet = |text: &str| format!("- {}", text.trim_start());
+        findings.push(match line {
+            ReDigestLine::Finding(text) => CarryLine::fact(bullet(&text)),
+            ReDigestLine::CaseDetail(text) => CarryLine::new(bullet(&text)),
+            ReDigestLine::Case { text, short } => CarryLine {
+                short: Some(bullet(&short)),
+                ..CarryLine::new(bullet(&text))
+            },
+            ReDigestLine::CaseOmitted { count, .. } => {
+                unlisted += count;
+                continue;
+            }
+        });
+    }
+    let mut findings = CarrySection::new(
         "Reverse engineering findings saved so far (re_evidence with the path lists all):",
         FINDINGS_SHARE,
         findings,
-    ));
+    )
+    .rest("lines did not fit; re_analysis_case show and re_evidence have them");
+    findings.unlisted = unlisted;
+    sections.push(findings);
 
     let mut scratch = CarrySection::new(
         "Your scratch notes for this run:",
@@ -428,8 +477,13 @@ pub(crate) fn carry_block(
 
     let room = max.saturating_sub(estimate_tokens(CARRY_HEADER));
     let mut claims = Vec::new();
+    let mut shared = room;
     for section in &mut sections {
-        section.fill(room * section.share / 100, &mut claims);
+        section.reserve(shared);
+        shared -= section.used;
+    }
+    for section in &mut sections {
+        section.fill(section.used + shared * section.share / 100, &mut claims);
     }
     let mut spare = room - sections.iter().map(|s| s.used).sum::<usize>();
     for section in &mut sections {
@@ -2127,6 +2181,73 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_case_keeps_its_exact_next_action_in_a_crowded_carry_block() {
+        use makingrest_memory::{ReCaseChange, ReCaseStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let hash = "c0ffee".repeat(10) + "abcd";
+        let next = "n".repeat(1000);
+        let text = "why ".repeat(100);
+        let store = SqliteStore::open(&path).unwrap();
+        let case = store.re_create_case(&hash, "t", Some("r1")).unwrap();
+        let ids: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+        let mut changes = vec![ReCaseChange::SetNextAction(Some(&next))];
+        for id in &ids {
+            changes.push(ReCaseChange::AddCandidate { id, text: &text });
+            let status = ReCaseStatus::Eliminated;
+            changes.push(ReCaseChange::SetStatus { id, status });
+        }
+        store
+            .re_update_case(&case.case_id, 1, &changes, Some("r1"))
+            .unwrap();
+        drop(store);
+
+        let store = SqliteStore::open(&path).unwrap();
+        let mut state = CaptureState::default();
+        for i in 0..30 {
+            state
+                .add_scratch(&format!("scratch {i} {}", "word ".repeat(20)))
+                .unwrap();
+        }
+        let scope = Scope::Project("p".into());
+        let feedback = FeedbackMap::new();
+        let input = CarryInput {
+            run_id: "r1",
+            game_id: None,
+            target_hash: Some(&hash),
+            requirements: &[],
+            scratch: &state.scratch,
+            feedback: &feedback,
+            in_card: &[],
+            scope: &scope,
+            platform: PlatformTag::current(),
+            game_brief: None,
+            profile: None,
+        };
+        let id = format!("case {} revision 2", case.case_id);
+        let carried = carry_block(&store, &input, CARRY_TOKENS).unwrap();
+        let text = &carried.text;
+        assert!(carried.tokens() <= CARRY_TOKENS);
+        assert!(text.contains(&id), "{text}");
+        assert!(text.contains(&format!("next_action: {next}\n")), "{text}");
+        assert!(text.contains("- eliminated candidate c0: why"), "{text}");
+        assert!(text.contains("12 candidates (12 eliminated)"), "{text}");
+        assert!(text.contains("more lines did not fit"), "{text}");
+        assert!(text.contains("scratch 29"), "{text}");
+
+        // With no room for it, the block says so and never shows part of it.
+        let carried = carry_block(&store, &input, 100).unwrap();
+        let text = &carried.text;
+        assert!(carried.tokens() <= 100);
+        assert!(text.contains(&id), "{text}");
+        assert!(
+            text.contains("next_action (1000 characters) did not fit"),
+            "{text}"
+        );
+        assert!(!text.contains("nnnn"), "{text}");
     }
 
     /// The carry block never exceeds 800 tokens, whatever the run holds and whatever

@@ -12,14 +12,15 @@ pub const DIGEST_LINES: usize = 24;
 /// executors, and `parallel` whether they can run side by side.
 pub fn prompt(planner: bool, parallel: bool) -> String {
     let mut text = String::from(
-        "Binary analysis tools. The re_* tools inspect targets, disassemble native code, decompile .NET methods, and diagnose crash dumps; analysis is always available on built-in PE and crash readers, capstone, and bundled dnSpyEx and Detect It Easy.\n\
+        "Binary analysis tools. The re_* tools are always available, on built-in PE and crash readers, capstone, and bundled dnSpyEx and Detect It Easy.\n\
          - If the source code is in the working directory, read it for behavior; use the re_* tools for binaries, managed assemblies, and dumps.\n\
-         - Start with re_probe on the target. It is free, reads the file locally, shows which analysis tools are ready, and shows what earlier runs already learned about this exact binary.\n\
+         - Start with re_probe on the target. It is free and local, and shows which analysis tools are ready and what earlier runs learned about this exact binary.\n\
          - Prefer local views first: re_inspect for PE views (summary, sections, imports, exports, strings, load_config, resources, entropy) and .NET views (types, native), re_search for strings, symbols, instructions, and byte patterns, plus .NET procedures.\n\
          - For native code use re_decompile: if re_probe lists Zword, native pseudocode, procedures, and full callers/callees; else view=assembly (capstone) and direct callers/callees. For .NET use Type.Method with re_decompile for dnSpyEx C# and IL.\n\
          - For a crash, find it with re_crash_logs when no dump is given, run re_crash_analyze on the dump, then re_crash_correlate on its faulting module and RVA before guessing at a cause. Correlate by module and RVA, never by a function name you assume.\n\
          - Keep three things apart in what you write: observations (seen in tool output, cite a handle rs_... or saved fact), inferences (your reasoning, say so), and unknowns (say what would settle them).\n\
-         - Save what you confirm with re_evidence {path, record: [...]}: symbols, struct layouts, offsets, findings, and crash root causes. Saved findings survive compaction and are shared with other runs; unsaved ones may be lost.\n\
+         - Save what you confirm with re_evidence {path, record: [...]}: symbols, struct layouts, offsets, findings, and crash root causes. Saved findings survive compaction and reach other runs.\n\
+         - For multi-stage work keep a re_analysis_case with candidates, evidence, completed stages, and next_action; list and show recover it after a reset.\n\
          - Large results come back as an outline with a handle rs_...; filter it with re_evidence_query or read lines with re_evidence {handle, grep} instead of asking again.\n\
          - Batch independent calls in one reply; chain dependent ones with re_analysis_compose.",
     );
@@ -54,6 +55,8 @@ mod tests {
             "capstone",
             "dnSpyEx",
             "Batch",
+            "re_analysis_case",
+            "next_action",
         ] {
             assert!(solo.contains(needle), "{needle}");
         }

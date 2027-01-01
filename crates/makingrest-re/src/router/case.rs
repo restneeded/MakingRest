@@ -96,7 +96,7 @@ fn whole(case: &ReCase) -> Value {
 }
 
 /// A case as a listing shows it.
-fn outline(case: &ReCase) -> Value {
+pub(super) fn outline(case: &ReCase) -> Value {
     let document = &case.document;
     let open = document
         .hypotheses
@@ -146,7 +146,13 @@ impl ReToolkit {
             }
             "show" => {
                 let id = str_arg(args, "case_id")?;
-                self.case_store(inner)?.re_case(id)
+                let store = self.case_store(inner)?;
+                let case = store.re_case(id);
+                if let (Ok(_), Some(run)) = (&case, &run_id) {
+                    // Only picks which case a digest shows, so the answer does not hang on it.
+                    let _ = store.re_take_up_case(id, run);
+                }
+                case
             }
             _ => {
                 let id = str_arg(args, "case_id")?;

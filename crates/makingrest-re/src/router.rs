@@ -1435,6 +1435,7 @@ impl ReToolkit {
     /// Stores a probed target and returns what earlier runs learned about it.
     fn remember_target(&self, inner: &mut Inner, probe: &Probe) -> Option<Value> {
         let run_id = self.cfg.run_id.clone();
+        let active_run = inner.finder.clone().or_else(|| run_id.clone());
         let store = self.store(inner)?;
         let kind = serde_json::to_value(probe.kind)
             .ok()
@@ -1470,6 +1471,13 @@ impl ReToolkit {
                     )),
                 );
             }
+        }
+        if let Some((case, others)) = store
+            .re_active_case(&probe.sha256, active_run.as_deref())
+            .ok()?
+        {
+            out.insert("case".into(), case::outline(&case));
+            out.insert("other_cases".into(), json!(others));
         }
         if summary.facts == 0 && summary.evidence == 0 && summary.crashes == 0 {
             return (!out.is_empty()).then_some(Value::Object(out));

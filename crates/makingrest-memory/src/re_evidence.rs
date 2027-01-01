@@ -441,7 +441,7 @@ pub fn normalize_key(key: &str) -> String {
         .join(" ")
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -791,6 +791,36 @@ pub(crate) fn migrate_re_knowledge(conn: &mut Connection) -> Result<(), MemoryEr
     )
     .map_err(backend)?;
     Ok(())
+}
+
+/// A line of a run's digest, and what a caller with still less room needs to know of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReDigestLine {
+    /// A target, a fact, or a crash.
+    Finding(String),
+    /// The case under way, with its exact next action. `short` is for where that does not
+    /// fit. This line goes before any other.
+    Case {
+        text: String,
+        short: String,
+    },
+    CaseDetail(String),
+    /// Says that `count` details of the case are left out.
+    CaseOmitted {
+        text: String,
+        count: usize,
+    },
+}
+
+impl ReDigestLine {
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Finding(text)
+            | Self::Case { text, .. }
+            | Self::CaseDetail(text)
+            | Self::CaseOmitted { text, .. } => text,
+        }
+    }
 }
 
 pub(crate) fn immediate(conn: &Connection) -> Result<Transaction<'_>, MemoryError> {
@@ -1638,43 +1668,103 @@ impl SqliteStore {
 
     /// Short lines for what a run learned about the binaries it touched, for the brief
     /// after a compaction: the active binary first, then the most recently touched, each
-    /// with the run's own findings first. The next few binaries keep a line each, however
+    /// with the run's own findings first. A binary under investigation has its case before
+    /// its findings. The next few binaries keep a line each, and one for their case, however
     /// much there is about the first. Empty for a run that did no reverse engineering, at
     /// the cost of one indexed query.
+    pub fn re_digest(
+        &self,
+        run_id: &str,
+        active: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<ReDigestLine>, MemoryError> {
+        let targets = self
+            .re_run_targets(run_id, active)?
+            .into_iter()
+            .take(max)
+            .map(|hash| Ok((self.re_active_case(&hash, Some(run_id))?, hash)))
+            .collect::<Result<Vec<_>, MemoryError>>()?;
+        let mut lines: Vec<ReDigestLine> = Vec::new();
+        for (index, (case, hash)) in targets.iter().enumerate() {
+            let left = max.saturating_sub(lines.len());
+            if left == 0 {
+                break;
+            }
+            let waiting: usize = targets[index + 1..]
+                .iter()
+                .take(DIGEST_OTHER_TARGETS)
+                .map(|(case, _)| 1 + usize::from(case.is_some()))
+                .sum();
+            let short = &hash[..hash.len().min(12)];
+            let name = self.re_target_name(hash)?;
+            let case = case.as_ref().map(|(case, others)| {
+                let target = if name.is_empty() { short } else { &name };
+                (&case.case_id, case.checkpoint(target, *others))
+            });
+            // With one line left, the case says more than the target's totals.
+            if case.is_none() || left > 1 {
+                let summary = self.re_target_summary(hash)?;
+                lines.push(ReDigestLine::Finding(format!(
+                    "target {name} sha256:{short}: {} facts ({} confirmed), {} evidence ids, {} open crashes",
+                    summary.facts, summary.confirmed, summary.evidence, summary.open_crashes
+                )));
+            }
+            let held = lines.len() + usize::from(case.is_some());
+            let room = max.saturating_sub(waiting).saturating_sub(held);
+            let mut crashes = self.re_crashes(Some(hash), None, 3)?;
+            crashes.truncate(room);
+            let room = room - crashes.len();
+            let mut facts = self.re_standing_facts(hash, run_id, room)?;
+            let for_case = room - facts.len().min(room / 4);
+            let mut of_case = Vec::new();
+            if let Some((id, mut checkpoint)) = case {
+                let held = checkpoint.details.len();
+                if held > for_case {
+                    checkpoint.details.truncate(for_case.saturating_sub(1));
+                }
+                let count = held - checkpoint.details.len();
+                // Without a line to say so, the case's own line has the count.
+                if count > 0 && for_case == 0 {
+                    checkpoint.head.push_str(&format!(
+                        ", {count} lines not shown (re_analysis_case show)"
+                    ));
+                }
+                lines.push(ReDigestLine::Case {
+                    text: format!("{}; {}", checkpoint.head, checkpoint.next),
+                    short: checkpoint.short,
+                });
+                let details = checkpoint.details.into_iter();
+                of_case.extend(details.map(|line| ReDigestLine::CaseDetail(format!("  {line}"))));
+                if count > 0 && for_case > 0 {
+                    of_case.push(ReDigestLine::CaseOmitted {
+                        text: format!("  {count} more lines of {id}: re_analysis_case show"),
+                        count,
+                    });
+                }
+            }
+            facts.truncate(room - of_case.len());
+            lines.extend(of_case);
+            let facts = facts.iter().map(ReFact::line);
+            lines.extend(
+                facts
+                    .chain(crashes.iter().map(CrashRecord::line))
+                    .map(|line| ReDigestLine::Finding(format!("  {line}"))),
+            );
+        }
+        Ok(lines)
+    }
+
+    /// The text of [`Self::re_digest`].
     pub fn re_digest_lines(
         &self,
         run_id: &str,
         active: Option<&str>,
         max: usize,
     ) -> Result<Vec<String>, MemoryError> {
-        let hashes = self.re_run_targets(run_id, active)?;
-        let mut lines = Vec::new();
-        for (index, hash) in hashes.iter().enumerate() {
-            if lines.len() >= max {
-                break;
-            }
-            let waiting = (hashes.len() - index - 1).min(DIGEST_OTHER_TARGETS);
-            let max = max.saturating_sub(waiting);
-            let short = &hash[..hash.len().min(12)];
-            let name = self.re_target_name(hash)?;
-            let summary = self.re_target_summary(hash)?;
-            lines.push(format!(
-                "target {name} sha256:{short}: {} facts ({} confirmed), {} evidence ids, {} open crashes",
-                summary.facts, summary.confirmed, summary.evidence, summary.open_crashes
-            ));
-            let crashes = self.re_crashes(Some(hash), None, 3)?;
-            let room = max.saturating_sub(lines.len());
-            let for_facts = room.saturating_sub(crashes.len());
-            for fact in self.re_standing_facts(hash, run_id, for_facts)? {
-                lines.push(format!("  {}", fact.line()));
-            }
-            for crash in crashes {
-                if lines.len() >= max {
-                    break;
-                }
-                lines.push(format!("  {}", crash.line()));
-            }
-        }
-        Ok(lines)
+        Ok(self
+            .re_digest(run_id, active, max)?
+            .into_iter()
+            .map(ReDigestLine::into_text)
+            .collect())
     }
 }
