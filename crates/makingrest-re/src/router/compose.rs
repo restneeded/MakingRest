@@ -150,7 +150,7 @@ fn type_of(schema: &Value) -> Value {
 /// Checks `value` against the parts of JSON Schema the tool specs use. Places listed in
 /// `open` are filled in later and pass as they are. Null passes where nothing is required,
 /// since the tools read it as absent.
-fn check(schema: &Value, value: &Value, at: &str, open: &[&str]) -> Result<(), String> {
+pub(super) fn check(schema: &Value, value: &Value, at: &str, open: &[&str]) -> Result<(), String> {
     if value.is_null() || open.contains(&at) {
         return Ok(());
     }

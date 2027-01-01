@@ -771,6 +771,19 @@ fn reverse_engineering_errors_are_envelopes() {
                 "NotFound",
                 false,
             ),
+            ("re_analysis_case", json!({}), INVALID, false),
+            (
+                "re_analysis_case",
+                json!({"action": "update", "case_id": "case_x", "changes": []}),
+                INVALID,
+                false,
+            ),
+            (
+                "re_analysis_case",
+                json!({"action": "show", "case_id": "case_x"}),
+                "StoreUnavailable",
+                false,
+            ),
             ("re_analysis_schema", json!({"op": "re_x"}), INVALID, false),
             ("re_analysis_compose", json!({}), INVALID, false),
             (

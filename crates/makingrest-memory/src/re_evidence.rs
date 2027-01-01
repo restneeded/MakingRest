@@ -793,11 +793,16 @@ pub(crate) fn migrate_re_knowledge(conn: &mut Connection) -> Result<(), MemoryEr
     Ok(())
 }
 
-fn immediate(conn: &Connection) -> Result<Transaction<'_>, MemoryError> {
+pub(crate) fn immediate(conn: &Connection) -> Result<Transaction<'_>, MemoryError> {
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(backend)
 }
 
-fn touch_target(conn: &Connection, hash: &str, run_id: &str, at: i64) -> Result<(), MemoryError> {
+pub(crate) fn touch_target(
+    conn: &Connection,
+    hash: &str,
+    run_id: &str,
+    at: i64,
+) -> Result<(), MemoryError> {
     conn.execute(
         "INSERT INTO re_target_runs (target_hash, run_id, at) VALUES (?1, ?2, ?3)
          ON CONFLICT(target_hash, run_id) DO UPDATE SET at = MAX(at, excluded.at)",

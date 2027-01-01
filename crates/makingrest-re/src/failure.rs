@@ -26,6 +26,30 @@ pub fn classify(message: &str) -> Failure {
             "correct the step the message names, then call again; re_analysis_schema gives each operation's arguments",
             false,
         )
+    } else if message.starts_with("malformed case ") {
+        (
+            "InvalidArgument",
+            "correct the argument the message names, then call again",
+            false,
+        )
+    } else if message.starts_with("stale case revision") {
+        (
+            "StaleRevision",
+            "call re_analysis_case with action `show`, then make the changes that still apply with the revision it gives",
+            false,
+        )
+    } else if message.starts_with("unknown case evidence ") {
+        (
+            "NotFound",
+            "link a handle or evidence id that re_evidence lists for the path of the case's binary",
+            false,
+        )
+    } else if message.starts_with("unknown case ") {
+        (
+            "NotFound",
+            "re_analysis_case lists the cases of a binary with action `list`, and the items of one with `show`",
+            false,
+        )
     } else if message.starts_with("reference ") {
         (
             "BadReference",

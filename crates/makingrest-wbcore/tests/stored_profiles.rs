@@ -90,8 +90,9 @@ fn a_whole_profile_gains_the_tools_added_since() {
         "re_evidence_query",
         "re_analysis_schema",
         "re_analysis_compose",
+        "re_analysis_case",
     ];
-    // Stored before any of them, with the query only, and with the query and the schema.
+    // Stored before any of them, and by each version that had only the first few.
     for had in 0..added.len() {
         let mut stored = serde_json::to_value(&current).unwrap();
         stored["re_tools"]

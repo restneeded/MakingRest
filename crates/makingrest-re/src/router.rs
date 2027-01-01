@@ -1,5 +1,6 @@
 //! The model-facing analysis tools and how each is answered by the direct engine.
 
+mod case;
 mod compose;
 
 use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Every analysis tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 11] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "re_probe",
     "re_inspect",
     "re_search",
@@ -30,6 +31,7 @@ pub const TOOL_NAMES: [&str; 11] = [
     "re_crash_analyze",
     "re_crash_logs",
     "re_crash_correlate",
+    "re_analysis_case",
     "re_analysis_schema",
     "re_analysis_compose",
 ];
@@ -321,6 +323,7 @@ fn operation_specs() -> Vec<ReSpec> {
                 &[],
             ),
         },
+        case::spec(),
     ]
 }
 
@@ -492,6 +495,7 @@ impl ReToolkit {
             "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
             "re_crash_logs" => self.re_crash_logs(&mut inner, args, workdir),
             "re_crash_correlate" => self.re_crash_correlate(&mut inner, args, workdir, cancel),
+            case::CASE => self.re_analysis_case(&mut inner, args, workdir),
             compose::SCHEMA => compose::schema(args),
             other => Err(format!("unknown reverse engineering tool `{other}`")),
         };
