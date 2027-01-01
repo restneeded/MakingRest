@@ -4,7 +4,9 @@ use super::bind::{batch_entries, batch_text, evidence_items, target_binary};
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use clap::Args;
-use makingrest_access::evaluate::{CandidateRequest, evaluate_candidates_at_cached};
+use makingrest_access::evaluate::{
+    CandidateRequest, candidate_native_at_cached, evaluate_candidates_at_cached,
+};
 use makingrest_access::{
     FrameStamp, MemoryAccess, SceneEvaluationCache, SceneFailure, classify_scene,
     evaluate_scene_at_cached,
@@ -465,10 +467,10 @@ pub struct VisualCandidatesArgs {
     #[arg(long)]
     binary: Option<String>,
     /// The native Transform at the root of the candidates, such as 0x1f2a3b40.
-    #[arg(long)]
-    addr: String,
-    /// The entity the candidates belong to. It is only repeated in each frame.
-    #[arg(long)]
+    #[arg(long, required_unless_present = "entity")]
+    addr: Option<String>,
+    /// Select the current candidate hierarchy owned by this entity.
+    #[arg(long, required_unless_present = "addr")]
     entity: Option<String>,
     #[arg(long)]
     width: u32,
@@ -511,22 +513,30 @@ fn read_candidates(
         stream: args.stream,
     };
     timing.check()?;
-    let native = pointer_arg("addr", &args.addr)?;
+    let native = args
+        .addr
+        .as_deref()
+        .map(|address| pointer_arg("addr", address))
+        .transpose()?;
     let entity = args
         .entity
         .as_deref()
         .map(|entity| pointer_arg("entity", entity))
         .transpose()?;
     let links = candidate_links(args.links.as_deref())?;
-    let request = CandidateRequest {
-        native,
-        entity,
-        links: &links,
-        width: args.width,
-        height: args.height,
-    };
     let (visual, root) = open_ready(args.binary.as_deref(), session)?;
     let captured = read_frames(timing, |stamp, cache| {
+        let native = match native {
+            Some(native) => native,
+            None => candidate_native_at_cached(root.as_ref(), &visual, entity.unwrap(), cache)?,
+        };
+        let request = CandidateRequest {
+            native,
+            entity,
+            links: &links,
+            width: args.width,
+            height: args.height,
+        };
         evaluate_candidates_at_cached(root.as_ref(), &visual, request, stamp, cache)
     })?;
     if timing.stream {

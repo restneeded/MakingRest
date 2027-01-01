@@ -335,6 +335,55 @@ pub struct CandidateRequest<'a> {
     pub height: u32,
 }
 
+/// Resolves the candidate subtree owned by one visible entity.
+pub fn candidate_native_at_cached(
+    root: &dyn MemoryAccess,
+    visual: &VisualStatus,
+    entity: u64,
+    cache: &mut SceneEvaluationCache,
+) -> WbResult<u64> {
+    let find = |name| {
+        visual
+            .roles
+            .iter()
+            .find(|role| role.role == name && role.location != Location::Absent)
+    };
+    let view_matrix = find("view_matrix").ok_or_else(|| {
+        TypedFailure::invalid_argument("the visual data has no view_matrix", "bind it first")
+    })?;
+    let entity_list = find("entity_list").ok_or_else(|| {
+        TypedFailure::invalid_argument("the visual data has no entity_list", "bind it first")
+    })?;
+    let Some(battle) = robrun_cached_battle(root, view_matrix, cache)? else {
+        return Err(TypedFailure::new(
+            "Unsupported",
+            "this recipe has no native candidate adapter",
+            "pass a native Transform address instead",
+        ));
+    };
+    let joint_names = find("bone_links")
+        .and_then(|role| match &role.location {
+            Location::Links { joint_names, .. } => Some(joint_names.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if cache.robrun_joint_names != joint_names {
+        cache.robrun_rigs.clear();
+        cache.robrun_retries.clear();
+        cache.robrun_native_rigs = None;
+        cache.robrun_joint_names = joint_names;
+    }
+    evaluate_robrun_rigs(root, entity_list, battle, &[entity], now_ms(), true, cache);
+    let rig = cache.robrun_rigs.get(&entity).ok_or_else(|| {
+        TypedFailure::read_failed(entity, 1, "the entity has no current candidate hierarchy")
+    })?;
+    let pointers = read_u64(root, rig.bones.address + 0x30)?;
+    read_u64(
+        root,
+        pointers + rig.bones.first as u64 * POINTER_SIZE as u64,
+    )
+}
+
 /// Like [`evaluate_candidates_at`], with the camera of a ready recipe. The cache may be shared
 /// between the frames of one stream; the hierarchy and the camera are still read for every frame.
 pub fn evaluate_candidates_at_cached(
@@ -3496,12 +3545,7 @@ mod robrun_rig_tests {
             assert!(resolve(memory).is_none());
         }
 
-        /// The only entity of a frame of a recipe with these bone links.
-        fn scene(
-            memory: &RigMemory,
-            links: Option<Location>,
-            cache: &mut SceneEvaluationCache,
-        ) -> SceneEntity {
+        fn visual(links: Option<Location>) -> VisualStatus {
             let mut roles = vec![
                 ready(
                     "view_matrix",
@@ -3528,7 +3572,7 @@ mod robrun_rig_tests {
                 ),
             ];
             roles.extend(links.map(|links| ready("bone_links", links, None)));
-            let visual = VisualStatus {
+            VisualStatus {
                 status: "READY",
                 feature: Feature::Overlay,
                 visibility: "READY",
@@ -3536,7 +3580,16 @@ mod robrun_rig_tests {
                 missing: vec![],
                 invalid: vec![],
                 roles,
-            };
+            }
+        }
+
+        /// The only entity of a frame of a recipe with these bone links.
+        fn scene(
+            memory: &RigMemory,
+            links: Option<Location>,
+            cache: &mut SceneEvaluationCache,
+        ) -> SceneEntity {
+            let visual = visual(links);
             let stamp = FrameStamp {
                 sequence: 0,
                 timestamp_ms: 0,
@@ -3554,6 +3607,16 @@ mod robrun_rig_tests {
                 robrun_battle_refresh_at: u64::MAX,
                 ..cache()
             }
+        }
+
+        #[test]
+        fn an_entity_resolves_its_owned_candidate_root() {
+            let memory = battle();
+            let mut cache = battle_cache();
+            let native =
+                candidate_native_at_cached(&memory, &visual(replayed()), entity(1), &mut cache)
+                    .unwrap();
+            assert_eq!(native, RigMemory::rig(1) + 0x800);
         }
 
         fn replayed() -> Option<Location> {
