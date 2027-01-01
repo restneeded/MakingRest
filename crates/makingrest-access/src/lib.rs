@@ -3,6 +3,7 @@
 pub mod classify;
 pub mod driver;
 pub mod evaluate;
+pub mod managed_snapshot;
 pub mod roots;
 pub mod scene;
 pub mod snapshot;
@@ -14,6 +15,9 @@ pub use classify::{SceneFailure, classify_scene};
 pub use evaluate::{
     EvaluatedRole, FrameStamp, SceneEvaluationCache, SceneFrame, evaluate_role, evaluate_scene,
     evaluate_scene_at, evaluate_scene_at_cached,
+};
+pub use managed_snapshot::{
+    ManagedChange, ManagedDiff, ManagedSnapshot, PathStep, diff_managed, managed_snapshot,
 };
 pub use roots::process::ProcessRoot;
 pub use roots::{

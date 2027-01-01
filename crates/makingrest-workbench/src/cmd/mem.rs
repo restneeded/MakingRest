@@ -1,7 +1,8 @@
 //! `makingrest-wb mem ...`
 
 use crate::cmd::batch_refs::{
-    Done, Reference, Selection, bad_reference, take_id, take_references, take_selection,
+    Done, Reference, Selection, bad_reference, select_argument, take_id, take_references,
+    take_selection,
 };
 use crate::cmd::layout::Layouts;
 use crate::cmd::statics::batch_text;
@@ -14,7 +15,7 @@ use makingrest_access::unity::{
     GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_game_object,
     inspect_game_objects, inspect_managed_object, plausible_pointer,
 };
-use makingrest_access::{DiffFilter, Snapshot, decode, parse_path_offsets};
+use makingrest_access::{DiffFilter, ManagedSnapshot, Snapshot, decode, parse_path_offsets};
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
 use makingrest_static::same_file;
@@ -101,6 +102,18 @@ pub enum MemCmd {
     /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
     /// nor enums and structs whose class is not found, as `value_state` says.
     UnityManaged(MemUnityManagedArgs),
+    /// Save what `mem unity-managed` reports about one managed object, or only the parts at the
+    /// `--select` paths, under a tag for `mem unity-diff`. If it fails, an earlier snapshot of that
+    /// tag is kept. It shares its tags with `mem snap`.
+    #[command(name = "unity-snapshot")]
+    UnitySnapshot(MemUnitySnapshotArgs),
+    /// Compare two snapshots of `mem unity-snapshot`. Fields are matched by their class and
+    /// metadata, items of arrays and lists by `index`, and entries of dictionaries by their slot.
+    /// `changes` has up to 256 differences with what was `before` and `after`, and
+    /// `changes_truncated` counts the others. Snapshots of different addresses are not compared,
+    /// but are `replaced`. Those of another target, launch, provider or class are refused.
+    #[command(name = "unity-diff")]
+    UnityDiff(MemUnityDiffArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),
     /// Inspect one Unity character view and its native transform.
@@ -308,6 +321,29 @@ pub struct MemUnityManagedArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnitySnapshotArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[arg(long)]
+    pub tag: String,
+    /// Managed object address, as for `mem unity-managed`.
+    #[arg(long)]
+    pub addr: String,
+    /// Up to 32 paths in the report of `mem unity-managed` to save instead of all of it, such as
+    /// `fields[3].value`, written as in `select` of `mem batch`.
+    #[arg(long, num_args = 1.., value_name = "PATH")]
+    pub select: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct MemUnityDiffArgs {
+    #[arg(long)]
+    pub before: String,
+    #[arg(long)]
+    pub after: String,
+}
+
+#[derive(Args)]
 pub struct MemUnityObjectsArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -413,6 +449,8 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
         MemCmd::UnityManaged(args) => unity_managed(args),
+        MemCmd::UnitySnapshot(args) => unity_snapshot(args),
+        MemCmd::UnityDiff(args) => unity_diff(args),
         MemCmd::UnityObjects(args) => unity_objects(args),
         MemCmd::UnityObject(args) => unity_object(args),
         MemCmd::UnityTransform(args) => unity_transform(args),
@@ -522,6 +560,79 @@ fn unity_game_object(args: MemUnityGameObjectArgs) -> Result<ExitCode, TypedFail
 fn unity_managed(args: MemUnityManagedArgs) -> Result<ExitCode, TypedFailure> {
     let report = managed_report(&args.addr, || Ok(args.target.open()?.1))?;
     common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_snapshot(args: MemUnitySnapshotArgs) -> Result<ExitCode, TypedFailure> {
+    let path = common::snapshot_path(&args.tag)?;
+    let object = managed_address(parse_num(&args.addr)?)?;
+    let select = match args.select.as_slice() {
+        [] => Vec::new(),
+        texts => select_argument(texts)?,
+    };
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let session = common::load_session().ok().flatten();
+    let mut snapshot =
+        makingrest_access::managed_snapshot(target.root.as_ref(), &args.tag, object, &select)?;
+    snapshot.pid = pid;
+    snapshot.binary_id = session.and_then(|s| s.binary.map(|b| b.sha256));
+    snapshot.process_start_time = target.start_time;
+    snapshot.provider = Some(target.provider.into());
+    snapshot.save(&path)?;
+    let missing: Vec<_> = snapshot.missing().collect();
+    let warning = if !missing.is_empty() {
+        Some(
+            "the report does not have the paths in `missing`; compare them with `mem unity-managed`",
+        )
+    } else if !snapshot.complete {
+        Some(
+            "the classes or fields of the object could not all be read, so some are not in the snapshot",
+        )
+    } else {
+        None
+    };
+    common::print_json(&json!({
+        "ok": true,
+        "tag": args.tag,
+        "kind": snapshot.kind,
+        "pid": pid,
+        "process_start_time": snapshot.process_start_time,
+        "provider": snapshot.provider,
+        "path": path,
+        "object": snapshot.object,
+        "class": snapshot.class,
+        "type": snapshot.ty,
+        "complete": snapshot.complete,
+        "selected": select.len(),
+        "missing": missing,
+        "warning": warning,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_diff(args: MemUnityDiffArgs) -> Result<ExitCode, TypedFailure> {
+    let before = ManagedSnapshot::load(&common::snapshot_path(&args.before)?)?;
+    let after = ManagedSnapshot::load(&common::snapshot_path(&args.after)?)?;
+    let result = makingrest_access::diff_managed(&before, &after)?;
+    let compared = result.replaced.is_none();
+    let warning = if compared {
+        result.launch.warning()
+    } else {
+        Some("the snapshots are of objects at different addresses, so nothing was compared")
+    };
+    common::print_json(&json!({
+        "ok": compared,
+        "empty": compared && result.change_count == 0,
+        "before": args.before,
+        "after": args.after,
+        "object": after.object,
+        "class": after.class,
+        "type": after.ty,
+        "warning": warning,
+        "result": result,
+    }))?;
     Ok(ExitCode::SUCCESS)
 }
 

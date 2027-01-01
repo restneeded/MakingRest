@@ -666,6 +666,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "unity-gameobjects"
                     | "unity-gameobject"
                     | "unity-managed"
+                    | "unity-diff"
                     | "unity-objects"
                     | "unity-object"
                     | "unity-transform"

@@ -56,41 +56,39 @@ pub struct Snapshot {
     pub skipped: Vec<SkippedRange>,
 }
 
+/// What a snapshot that is not one of raw memory says it is.
+#[derive(Deserialize)]
+struct SnapshotKind {
+    kind: Option<String>,
+}
+
+/// What a snapshot of any kind says about the process it was taken from.
+pub(crate) struct Origin<'a> {
+    pub tag: &'a str,
+    pub pid: u32,
+    pub process_start_time: Option<u64>,
+    pub provider: Option<&'a str>,
+    pub binary_id: Option<&'a str>,
+    pub modules: &'a [ModuleInfo],
+    /// The command that takes such a snapshot.
+    pub command: &'static str,
+}
+
 impl Snapshot {
+    fn origin(&self) -> Origin<'_> {
+        Origin {
+            tag: &self.tag,
+            pid: self.pid,
+            process_start_time: self.process_start_time,
+            provider: self.provider.as_deref(),
+            binary_id: self.binary_id.as_deref(),
+            modules: &self.modules,
+            command: "mem snap",
+        }
+    }
+
     pub fn save(&self, path: &Path) -> WbResult<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                TypedFailure::new(
-                    "SnapshotWriteFailed",
-                    format!("could not create {}: {e}", parent.display()),
-                    "check the workbench folder is writable",
-                )
-            })?;
-        }
-        let text = serde_json::to_string(self).map_err(|e| {
-            TypedFailure::new("SnapshotWriteFailed", e.to_string(), "report this as a bug")
-        })?;
-        // Written beside the target then renamed, so a failed save keeps the old snapshot.
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, text) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(TypedFailure::new(
-                "SnapshotWriteFailed",
-                format!("could not write {}: {e}", tmp.display()),
-                "check the workbench folder is writable",
-            ));
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(TypedFailure::new(
-                "SnapshotWriteFailed",
-                format!("could not replace {}: {e}", path.display()),
-                "close anything holding the snapshot and try again",
-            ));
-        }
-        Ok(())
+        save_json(self, path)
     }
 
     pub fn load(path: &Path) -> WbResult<Self> {
@@ -102,6 +100,16 @@ impl Snapshot {
             )
         })?;
         serde_json::from_str(&text).map_err(|e| {
+            if let Ok(SnapshotKind { kind: Some(kind) }) = serde_json::from_str(&text) {
+                return TypedFailure::new(
+                    "SnapshotKindMismatch",
+                    format!(
+                        "snapshot {} is a `{kind}` snapshot, not one of raw memory",
+                        path.display()
+                    ),
+                    "compare snapshots of `mem unity-snapshot` with `makingrest-wb mem unity-diff`, and take raw ones with `mem snap`",
+                );
+            }
             TypedFailure::new(
                 "SnapshotInvalid",
                 format!("snapshot {} is not valid JSON: {e}", path.display()),
@@ -109,6 +117,43 @@ impl Snapshot {
             )
         })
     }
+}
+
+/// Saves a snapshot of any kind. If that fails, the one that was at `path` is kept.
+pub(crate) fn save_json(snapshot: &impl Serialize, path: &Path) -> WbResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            TypedFailure::new(
+                "SnapshotWriteFailed",
+                format!("could not create {}: {e}", parent.display()),
+                "check the workbench folder is writable",
+            )
+        })?;
+    }
+    let text = serde_json::to_string(snapshot).map_err(|e| {
+        TypedFailure::new("SnapshotWriteFailed", e.to_string(), "report this as a bug")
+    })?;
+    // Written beside the target then renamed, so a failed save keeps the old snapshot.
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(TypedFailure::new(
+            "SnapshotWriteFailed",
+            format!("could not write {}: {e}", tmp.display()),
+            "check the workbench folder is writable",
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(TypedFailure::new(
+            "SnapshotWriteFailed",
+            format!("could not replace {}: {e}", path.display()),
+            "close anything holding the snapshot and try again",
+        ));
+    }
+    Ok(())
 }
 
 /// Captures readable committed regions. `module` limits capture to one module's range;
@@ -318,7 +363,7 @@ impl LaunchMatch {
             Self::Verified => None,
             Self::Unverified => Some(
                 "these snapshots may come from different launches: at least one has no process \
-                 start time; recapture both with `makingrest-wb mem snap` to be sure",
+                 start time; recapture both while the game runs, not through DMA, to be sure",
             ),
         }
     }
@@ -358,8 +403,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, filter: &DiffFilter) -> WbResul
             .find(|m| m.name.to_ascii_lowercase() == *want)
     {
         return Err(module_mismatch(
-            before,
-            after,
+            [&before.tag, &after.tag],
             &[changed],
             "recapture both snapshots while the module stays loaded",
         ));
@@ -516,6 +560,11 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatc
             "recapture both snapshots with this version of MakingRest",
         ));
     }
+    ensure_same_origin(&before.origin(), &after.origin())
+}
+
+/// Refuses two snapshots of different targets, launches, providers or modules.
+pub(crate) fn ensure_same_origin(before: &Origin, after: &Origin) -> WbResult<LaunchMatch> {
     if before.pid != after.pid || before.binary_id != after.binary_id {
         return Err(TypedFailure::new(
             "SnapshotTargetMismatch",
@@ -542,7 +591,7 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatc
     };
     // Providers can differ in what they reach, which would look like changed memory. An older
     // file does not say what it was read through, so only two known providers can disagree.
-    if let (Some(first), Some(second)) = (&before.provider, &after.provider)
+    if let (Some(first), Some(second)) = (before.provider, after.provider)
         && first != second
     {
         return Err(TypedFailure::new(
@@ -559,24 +608,21 @@ fn ensure_compatible(before: &Snapshot, after: &Snapshot) -> WbResult<LaunchMatc
     // be read.
     let unlisted = before.modules.is_empty() != after.modules.is_empty();
     if before.modules != after.modules && (launch != LaunchMatch::Verified || unlisted) {
-        let loaded = missing_from(&after.modules, &before.modules);
-        let unloaded = missing_from(&before.modules, &after.modules);
+        let loaded = missing_from(after.modules, before.modules);
+        let unloaded = missing_from(before.modules, after.modules);
         return Err(module_mismatch(
-            before,
-            after,
+            [before.tag, after.tag],
             &loaded.iter().chain(&unloaded).collect::<Vec<_>>(),
-            "recapture both snapshots with `makingrest-wb mem snap` while the game runs",
+            &format!(
+                "recapture both snapshots with `makingrest-wb {}` while the game runs",
+                before.command
+            ),
         ));
     }
     Ok(launch)
 }
 
-fn module_mismatch(
-    before: &Snapshot,
-    after: &Snapshot,
-    changed: &[&ModuleInfo],
-    fix: &str,
-) -> TypedFailure {
+fn module_mismatch([before, after]: [&str; 2], changed: &[&ModuleInfo], fix: &str) -> TypedFailure {
     let mut names: Vec<&str> = changed.iter().map(|m| m.name.as_str()).collect();
     names.sort_unstable();
     names.dedup();
@@ -591,10 +637,7 @@ fn module_mismatch(
     }
     TypedFailure::new(
         "SnapshotModuleMismatch",
-        format!(
-            "snapshots `{}` and `{}` have different loaded modules: {list}",
-            before.tag, after.tag
-        ),
+        format!("snapshots `{before}` and `{after}` have different loaded modules: {list}"),
         fix,
     )
 }

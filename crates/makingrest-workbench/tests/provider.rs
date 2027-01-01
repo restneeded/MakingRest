@@ -3011,6 +3011,176 @@ fn a_managed_batch_reads_the_same_from_a_process_and_through_dma() {
     env.no_local_provider_was_used();
 }
 
+impl Env {
+    /// Takes a snapshot of a managed object. Returns the report and the file.
+    #[track_caller]
+    fn unity_snapshot(
+        &self,
+        mount: &Path,
+        tag: &str,
+        object: u64,
+        more: &[&str],
+    ) -> (Value, Value) {
+        let at = format!("0x{object:x}");
+        let args = ["mem", "unity-snapshot", "--tag", tag, "--addr", &at];
+        let report = self.dma_ok(mount, &[&args, more].concat());
+        let file = std::fs::read(report["path"].as_str().unwrap()).unwrap();
+        (report, serde_json::from_slice(&file).unwrap())
+    }
+}
+
+/// Writes to the memory of the DMA target.
+fn write_remote(mount: &Path, address: u64, bytes: &[u8]) {
+    let mut file = std::fs::File::options()
+        .write(true)
+        .open(remote_memory(mount))
+        .unwrap();
+    file.seek(SeekFrom::Start(address)).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+fn remote_memory(mount: &Path) -> PathBuf {
+    let process = mount.join("pid").join(REMOTE_PID.to_string());
+    process.join("memory.pmem")
+}
+
+#[test]
+fn a_managed_snapshot_is_the_same_from_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = managed_object(memory));
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(managed_object(&mut memory), object);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let pid = pid();
+    let parts = [
+        "--select",
+        "type",
+        "fields[6].value.text",
+        "fields[21].value",
+    ];
+    for select in [&[][..], &parts] {
+        let (report, dma) =
+            env.unity_snapshot(&mount, "a", object, &[&["--session"], select].concat());
+        assert_eq!(report["provider"], "dma", "{report}");
+        assert_eq!(report["kind"], "unity_managed", "{report}");
+        assert_eq!(report["missing"], json!([]), "{report}");
+        let target = ["--pid", &pid, "--root", "process"];
+        let (report, mut local) = Env::new().unity_snapshot(
+            &mount,
+            "a",
+            object - BASE + moved,
+            &[&target, select].concat(),
+        );
+        assert_eq!(report["provider"], "process", "{report}");
+        assert!(report["process_start_time"].is_u64(), "{report}");
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for key in [
+            "schema", "kind", "object", "class", "type", "complete", "selected",
+        ] {
+            assert!(!dma[key].is_null(), "{key}");
+            assert_eq!(local[key], dma[key], "{key}");
+        }
+    }
+    std::hint::black_box(&words);
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn managed_snapshots_of_a_dma_target_are_compared() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = managed_object(memory));
+    let take = |tag: &str, at: u64| env.unity_snapshot(&mount, tag, at, &["--session"]);
+    let diff = |before: &str, after: &str| {
+        let args = ["mem", "unity-diff", "--before", before, "--after", after];
+        env.dma_ok(&mount, &args)
+    };
+    take("before", object);
+    take("same", object);
+    let same = diff("before", "same");
+    assert_eq!((&same["ok"], &same["empty"]), (&json!(true), &json!(true)));
+    assert_eq!(same["result"]["launch"], "unverified", "{same}");
+    assert!(same["warning"].is_string(), "{same}");
+
+    write_remote(&mount, object + 0x18, &77i32.to_le_bytes());
+    take("after", object);
+    let changed = diff("before", "after");
+    assert_eq!(changed["empty"], false, "{changed}");
+    assert_eq!(changed["result"]["change_count"], 1, "{changed}");
+    let change = &changed["result"]["changes"][0];
+    assert_eq!(change["kind"], "changed", "{changed}");
+    assert_eq!(change["path"][1]["name"], "health", "{changed}");
+    assert_eq!(change["after"], 77, "{changed}");
+
+    // Another object of the class.
+    let mut class = [0; 8];
+    let mut file = std::fs::File::open(remote_memory(&mount)).unwrap();
+    file.seek(SeekFrom::Start(object)).unwrap();
+    std::io::Read::read_exact(&mut file, &mut class).unwrap();
+    let other = object + 0x20;
+    write_remote(&mount, other, &class);
+    take("other", other);
+    let replaced = diff("before", "other");
+    assert_eq!(replaced["ok"], false, "{replaced}");
+    assert_eq!(replaced["empty"], false, "{replaced}");
+    assert_eq!(
+        replaced["result"]["replaced"]["after"]["object"],
+        format!("0x{other:x}")
+    );
+    assert_eq!(replaced["result"]["changes"], json!([]), "{replaced}");
+
+    // Snapshots of raw memory share the tags, but neither command takes those of the other.
+    env.dma_ok(&mount, &["mem", "snap", "--session", "--tag", "raw"]);
+    for command in ["unity-diff", "diff"] {
+        for (before, after) in [("before", "raw"), ("raw", "before")] {
+            let args = ["mem", command, "--before", before, "--after", after];
+            env.dma_fails(&mount, &args, "SnapshotKindMismatch");
+        }
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_failed_managed_snapshot_keeps_the_one_with_its_tag() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = managed_object(memory));
+    let (report, _) = env.unity_snapshot(&mount, "a", object, &["--session"]);
+    let file = PathBuf::from(report["path"].as_str().unwrap());
+    let first = std::fs::read(&file).unwrap();
+    let at = format!("0x{object:x}");
+    let args = [
+        "mem",
+        "unity-snapshot",
+        "--session",
+        "--tag",
+        "a",
+        "--addr",
+        &at,
+    ];
+
+    // The object is freed, its memory goes away, and then the process does.
+    write_remote(&mount, object, &[0; 8]);
+    env.dma_fails(&mount, &args, "ManagedObjectUnreadable");
+    let memory = std::fs::File::options()
+        .write(true)
+        .open(remote_memory(&mount))
+        .unwrap();
+    memory.set_len(object).unwrap();
+    drop(memory);
+    env.dma_fails(&mount, &args, "ManagedObjectUnreadable");
+    std::fs::remove_dir_all(mount.join("pid").join(REMOTE_PID.to_string())).unwrap();
+    let (exit, value) = env.wb_dma(&mount, &args);
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    let files = std::fs::read_dir(file.parent().unwrap()).unwrap();
+    assert_eq!(files.count(), 1);
+    env.no_local_provider_was_used();
+}
+
 /// This process, as if the GameAssembly.dll of a scene in its memory was one of its modules.
 struct WithGameAssembly(ProcessRoot, ModuleInfo);
 

@@ -6,6 +6,7 @@
 //! stands for every item of a list.
 //! `select` uses the same paths to name the parts of a `value` that are reported.
 
+use makingrest_access::PathStep;
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -24,6 +25,8 @@ const MAX_SELECTED: usize = 32;
 const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes one [*], such as \"$units.objects[*].view\"";
 
 const SELECT_SYNTAX: &str = "write `select` as an array of 1 to 32 different paths in the operation's `value`, such as [\"view\", \"hierarchy.nodes[0].name\"]";
+
+const SELECT_ARGUMENT_SYNTAX: &str = "pass --select 1 to 32 different paths in the report of `mem unity-managed`, such as `fields[0].value` or `type.name`";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
@@ -252,10 +255,32 @@ pub(super) fn take_selection(op: &mut Map<String, Value>) -> WbResult<Option<Sel
     let Some(select) = op.remove("select") else {
         return Ok(None);
     };
-    let invalid = |message: String| TypedFailure::invalid_argument(message, SELECT_SYNTAX);
     let Value::Array(texts) = select else {
-        return Err(invalid("`select` is not an array of paths".into()));
+        return Err(TypedFailure::invalid_argument(
+            "`select` is not an array of paths",
+            SELECT_SYNTAX,
+        ));
     };
+    check_paths(&texts, SELECT_SYNTAX).map(|paths| Some(Selection(paths)))
+}
+
+/// Checks the paths of a `--select` like those of a `select`.
+pub(super) fn select_argument(texts: &[String]) -> WbResult<Vec<Vec<PathStep>>> {
+    let texts: Vec<Value> = texts.iter().map(|text| json!(text)).collect();
+    let step = |part: Part| match part {
+        Part::Key(key) => PathStep::Key(key),
+        Part::Index(index) => PathStep::Index(index),
+        Part::Each => unreachable!("check_paths refuses [*]"),
+    };
+    let paths = check_paths(&texts, SELECT_ARGUMENT_SYNTAX)?;
+    Ok(paths
+        .into_iter()
+        .map(|path| path.into_iter().map(step).collect())
+        .collect())
+}
+
+fn check_paths(texts: &[Value], fix: &str) -> WbResult<Vec<Vec<Part>>> {
+    let invalid = |message: String| TypedFailure::invalid_argument(message, fix);
     if texts.is_empty() {
         return Err(invalid("`select` has no paths".into()));
     }
@@ -284,7 +309,7 @@ pub(super) fn take_selection(op: &mut Map<String, Value>) -> WbResult<Option<Sel
         }
         paths.push(path);
     }
-    Ok(Some(Selection(paths)))
+    Ok(paths)
 }
 
 impl Selection {
