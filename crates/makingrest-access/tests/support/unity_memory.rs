@@ -193,6 +193,23 @@ impl UnityMemory {
         ty
     }
 
+    /// Embeds the by-value and by-reference types of a class in it, as IL2CPP does, and its pointer
+    /// to itself. Returns the address of the by-value type.
+    pub fn own_type(&mut self, class: u64, bits: u32, data: u64) -> u64 {
+        for (offset, flags) in [(0x20, 0), (0x30, 0x20 << 24)] {
+            self.pointer(class + offset, data);
+            self.put(class + offset + 8, &(bits | flags).to_le_bytes());
+        }
+        self.pointer(class + 0x78, class);
+        class + 0x20
+    }
+
+    /// Makes `ty` the type of a field of this class.
+    pub fn field_type(&mut self, class: u64, index: u64, ty: u64) {
+        let field = self.field_array(class) + index * 0x28;
+        self.pointer(field + 8, ty);
+    }
+
     /// Gives a class these fields: name, offset, and the bits and data of the type.
     pub fn fields(&mut self, class: u64, fields: &[(&str, i32, u32, u64)]) {
         let array = self.allocate(fields.len() * 0x28);

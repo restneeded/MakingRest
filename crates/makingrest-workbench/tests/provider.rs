@@ -2619,9 +2619,11 @@ fn move_back(value: &mut Value, moved: u64, len: u64) {
     }
 }
 
-/// A managed object with inherited, static, generic and array fields, and one without a name.
+/// A managed object with inherited, static, generic, array, enum and struct fields, and one
+/// without a name.
 fn managed_object(memory: &mut UnityMemory) -> u64 {
     const INT: u32 = 0x08 << 16;
+    const VALUE: u32 = 0x11 << 16;
     let list = memory.class("System.Collections.Generic", "List`1", 0);
     let generic = memory.allocate(0x20);
     memory.pointer(generic + 0x18, list);
@@ -2643,8 +2645,25 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
             ("title", 0x30, 0x0e << 16, 0),
             ("owner", 0x38, 0x12 << 16, 0),
             ("broken", 0x40, 0x0e << 16, 0),
+            ("mode", 0x48, VALUE, 0),
+            ("spot", 0x50, VALUE, 0),
+            ("unresolved", 0x50, VALUE, 5),
         ],
     );
+    let value = memory.class("System", "ValueType", 0);
+    let parent = memory.class("System", "Enum", value);
+    for (index, name, parent) in [(7, "\u{e000}a", parent), (8, "Spot", value)] {
+        let inline = memory.class("Game", name, parent);
+        memory.fields(
+            inline,
+            &[
+                ("value__", 0x10, 0x06 << 16, 0),
+                ("None", 0, VALUE | 0x50, 4),
+            ],
+        );
+        let ty = memory.own_type(inline, VALUE, 4);
+        memory.field_type(class, index, ty);
+    }
     // The last name is right at the end of the memory, which is that of a page.
     let array = memory.field_array(class);
     let end = memory.0.len().next_multiple_of(0x1000);
@@ -2657,6 +2676,7 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     memory.pointer(object + 0x30, string);
     memory.pointer(object + 0x38, object);
     memory.pointer(object + 0x40, 0x13);
+    memory.put(object + 0x48, &(-2i16).to_le_bytes());
     object
 }
 
@@ -2699,7 +2719,7 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     }
     assert_eq!(dma["ok"], true, "{dma}");
     assert_eq!(dma["type"], json!({"name": "Unit", "namespace": "Game"}));
-    assert_eq!(dma["field_count"], 9, "{dma}");
+    assert_eq!(dma["field_count"], 12, "{dma}");
     assert_eq!(dma["field_errors"], 1, "{dma}");
     let fields = &dma["fields"];
     assert_eq!(fields[0]["declaring_class"]["name"], "BaseUnit", "{dma}");
@@ -2717,9 +2737,14 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(fields[7]["value"]["address"], dma["object"], "{dma}");
     assert_eq!(fields[7]["value"]["managed_type"], dma["type"], "{dma}");
     assert_eq!(fields[8]["value_error"]["stage"], "managed_string", "{dma}");
+    assert_eq!(fields[9]["value"]["value"], -2, "{dma}");
+    assert_eq!(fields[9]["value"]["enum_type"]["name"], "\u{e000}a");
+    assert_eq!(fields[10]["value_state"], "struct", "{dma}");
+    assert_eq!(fields[10]["struct_type"]["name"], "Spot", "{dma}");
+    assert_eq!(fields[11]["value_state"], "value_type_unresolved", "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 6, "metadata_only": 2, "errors": 1})
+        json!({"decoded": 7, "metadata_only": 4, "errors": 1})
     );
     env.no_local_provider_was_used();
 }

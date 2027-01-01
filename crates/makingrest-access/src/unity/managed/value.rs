@@ -1,8 +1,9 @@
 //! Reads what an instance field of a managed object holds. A reference is identified, not followed.
 
+use super::value_type::{ClassKind, embedding_class, read_value_type};
 use super::{
-    TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, TypeInfo, add_parents, class_identity,
-    managed_class, plausible_pointer, read_pages, staged_error, unity_bytes, unity_pointer,
+    TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, TypeInfo, class_identity, managed_class,
+    plausible_pointer, read_pages, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use crate::value::decode;
@@ -23,6 +24,8 @@ pub(super) enum FieldValue {
     Read(Value),
     /// Only the metadata of the field is reported, for this reason.
     Skipped(&'static str),
+    /// A struct of this class, whose fields are not read.
+    Struct(Value),
 }
 
 use FieldValue::{Read, Skipped};
@@ -55,17 +58,12 @@ pub(super) fn read_field(
     }
     let offset = offset as u64;
     let scalar = |ty| read_scalar(root, object, offset, ty);
+    if let Some(integer) = integer(ty.code()) {
+        return Ok(Read(scalar(integer)?));
+    }
     let value = match ty.code() {
         0x02 => scalar(ValueType::Bool)?,
         0x03 => character(&scalar(ValueType::U16)?),
-        0x04 => scalar(ValueType::I8)?,
-        0x05 => scalar(ValueType::U8)?,
-        0x06 => scalar(ValueType::I16)?,
-        0x07 => scalar(ValueType::U16)?,
-        0x08 => scalar(ValueType::I32)?,
-        0x09 => scalar(ValueType::U32)?,
-        0x0a | 0x18 => scalar(ValueType::I64)?,
-        0x0b | 0x19 => scalar(ValueType::U64)?,
         0x0c => scalar(ValueType::F32)?,
         0x0d => scalar(ValueType::F64)?,
         0x0e => match unity_pointer(root, object, offset, VALUE_STAGE)? {
@@ -78,31 +76,54 @@ pub(super) fn read_field(
         },
         0x12 | 0x1c | TYPE_SZARRAY => read_reference(root, object, offset)?,
         TYPE_GENERIC_INSTANCE => {
-            if ty.flags().1 == Some(true) {
-                return Ok(Skipped("value_type"));
-            }
+            let value_type = ty.flags().1 == Some(true);
             let class = if generic_class {
                 ty.generic_class(root)?
             } else {
                 None
             };
             let Some(class) = class else {
-                return Ok(Skipped("generic_class_unresolved"));
+                return Ok(Skipped(if value_type {
+                    "value_type_unresolved"
+                } else {
+                    "generic_class_unresolved"
+                }));
             };
-            match is_value_type(root, class)? {
-                Some(false) => read_reference(root, object, offset)?,
-                Some(true) => return Ok(Skipped("value_type")),
-                None => return Ok(Skipped("generic_kind_unknown")),
+            match ClassKind::of(root, class)? {
+                ClassKind::Reference if !value_type => read_reference(root, object, offset)?,
+                ClassKind::Unknown if !value_type => return Ok(Skipped("generic_kind_unknown")),
+                kind => return read_value_type(root, object, offset, class, kind),
             }
         }
-        0x11 => return Ok(Skipped("value_type")),
+        0x11 => {
+            let Some(class) = embedding_class(root, ty) else {
+                return Ok(Skipped("value_type_unresolved"));
+            };
+            let kind = ClassKind::of(root, class)?;
+            return read_value_type(root, object, offset, class, kind);
+        }
         0x14 => return Ok(Skipped("array")),
         _ => return Ok(Skipped("unsupported_type")),
     };
     Ok(Read(value))
 }
 
-fn read_scalar(
+/// The integer with this type code, if it is one.
+pub(super) fn integer(code: u8) -> Option<ValueType> {
+    Some(match code {
+        0x04 => ValueType::I8,
+        0x05 => ValueType::U8,
+        0x06 => ValueType::I16,
+        0x07 => ValueType::U16,
+        0x08 => ValueType::I32,
+        0x09 => ValueType::U32,
+        0x0a | 0x18 => ValueType::I64,
+        0x0b | 0x19 => ValueType::U64,
+        _ => return None,
+    })
+}
+
+pub(super) fn read_scalar(
     root: &dyn MemoryAccess,
     object: u64,
     offset: u64,
@@ -209,27 +230,4 @@ fn read_reference(root: &dyn MemoryAccess, object: u64, offset: u64) -> Result<V
         Err(error) => out["managed_type_error"] = error,
     }
     Ok(out)
-}
-
-/// Whether the parents of `class` make it a value type, or `None` if they do not settle that.
-///
-/// An interface has no parent, and neither has a class that is not what it seems, so only a class
-/// that reaches `System.Object` is taken for a reference type.
-fn is_value_type(root: &dyn MemoryAccess, class: u64) -> Result<Option<bool>, Value> {
-    let mut chain = vec![(class, Value::Null)];
-    add_parents(root, &mut chain)?;
-    let parents = &chain[1..];
-    let system = |identity: &Value, name: &str| {
-        identity["namespace"] == "System" && identity["name"] == name
-    };
-    if parents
-        .iter()
-        .any(|(_, parent)| system(parent, "ValueType") || system(parent, "Enum"))
-    {
-        return Ok(Some(true));
-    }
-    Ok(parents
-        .last()
-        .is_some_and(|(_, parent)| system(parent, "Object"))
-        .then_some(false))
 }

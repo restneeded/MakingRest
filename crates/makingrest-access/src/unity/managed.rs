@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use value::FieldValue;
 
 mod value;
+mod value_type;
 
 /// The most parents that are followed from the class of the object.
 const MAX_PARENTS: usize = 8;
@@ -41,6 +42,10 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// Each field has one of `value`, `value_error`, or `value_state`, the reason that only its metadata
 /// is reported. A `value` of null is a null reference. `values` counts the three, and has a
 /// reference whose class could not be read under `errors`.
+///
+/// The `value` of an enum is its `enum_type` and the integer `value`. A struct has the state
+/// `struct` and its `struct_type`. A value type whose class is not known for certain has the state
+/// `value_type_unresolved`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
@@ -246,6 +251,10 @@ fn field_report(
     ) {
         Ok(FieldValue::Read(value)) => out["value"] = value,
         Ok(FieldValue::Skipped(reason)) => out["value_state"] = json!(reason),
+        Ok(FieldValue::Struct(identity)) => {
+            out["value_state"] = json!("struct");
+            out["struct_type"] = identity;
+        }
         Err(error) => out["value_error"] = error,
     }
     out

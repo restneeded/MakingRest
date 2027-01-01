@@ -74,8 +74,9 @@ pub enum MemCmd {
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
-    /// values of primitive, string and reference instance fields. References are identified, not
-    /// followed. Static, struct, enum and array contents are not read, as `value_state` says.
+    /// values of primitive, string, reference and enum instance fields. References are identified,
+    /// not followed. Static, struct and array contents are not read, nor enums whose class is not
+    /// found, as `value_state` says.
     UnityManaged(MemUnityManagedArgs),
     /// Inspect live Unity battle objects, character views and their native transforms.
     UnityObjects(MemUnityObjectsArgs),

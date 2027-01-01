@@ -783,8 +783,8 @@ fn a_generic_instance_is_read_only_if_its_class_is_a_reference_type() {
     assert_eq!(
         states,
         [
-            "value_type",
-            "value_type",
+            "struct",
+            "struct",
             "generic_kind_unknown",
             "generic_class_unresolved",
             "generic_class_unresolved"
@@ -822,7 +822,7 @@ fn other_fields_say_why_they_have_no_value() {
             "static",
             "thread_static",
             "literal",
-            "value_type",
+            "value_type_unresolved",
             "array",
             "byref",
             "byref_unknown",
@@ -871,4 +871,369 @@ fn an_unreadable_value_leaves_the_rest_of_the_report_alone() {
         report["values"],
         json!({"decoded": 2, "metadata_only": 0, "errors": 2})
     );
+}
+
+const VALUE: u32 = 0x11 << 16;
+/// Stands for a handle into the metadata. Nothing can be read there.
+const HANDLE: u64 = 0x7000_0000_0000;
+
+/// An object with a field of a value type at 0x18, whose type is the one its class embeds.
+struct Inline {
+    memory: UnityMemory,
+    object: u64,
+    owner: u64,
+    /// System.Object, System.ValueType and System.Enum.
+    system: [u64; 3],
+    class: u64,
+}
+
+impl Inline {
+    /// The parent is an index into `system`.
+    fn new(name: &str, parent: usize) -> Self {
+        let mut memory = UnityMemory::new();
+        let base = memory.class("System", "Object", 0);
+        let value = memory.class("System", "ValueType", base);
+        let system = [base, value, memory.class("System", "Enum", value)];
+        let class = memory.class("Game", name, system[parent]);
+        let ty = memory.own_type(class, VALUE | VALUE_TYPE, HANDLE);
+        let owner = memory.class("Game", "Unit", base);
+        memory.fields(owner, &[("a", 0x18, VALUE, 0), ("next", 0x28, INT, 0)]);
+        memory.field_type(owner, 0, ty);
+        let object = memory.instance(owner);
+        memory.put(object + 0x28, &[77]);
+        Self {
+            memory,
+            object,
+            owner,
+            system,
+            class,
+        }
+    }
+
+    /// An enum with these bits for the type of its value, and two members.
+    fn of_enum(name: &str, bits: u32) -> Self {
+        let mut out = Self::new(name, 2);
+        let member = VALUE | LITERAL;
+        out.memory.fields(
+            out.class,
+            &[
+                ("value__", 0x10, bits, 0),
+                ("None", 0, member, HANDLE),
+                ("Some", 0, member, HANDLE),
+            ],
+        );
+        out
+    }
+
+    /// The field of the value type. The one after it is read whatever comes of this one.
+    fn field(&self) -> Value {
+        let report = inspect_managed_object(&self.memory, self.object);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["field_errors"], 0, "{report}");
+        assert_eq!(report["fields"][1]["value"], 77, "{report}");
+        let field = report["fields"][0].clone();
+        let has = |key: &str| usize::from(field.get(key).is_some());
+        assert_eq!(
+            report["values"],
+            json!({
+                "decoded": 1 + has("value"),
+                "metadata_only": has("value_state"),
+                "errors": has("value_error"),
+            })
+        );
+        field
+    }
+
+    fn assert_unresolved(&self) {
+        let field = self.field();
+        assert_eq!(field["value_state"], "value_type_unresolved", "{field}");
+        assert!(field.get("struct_type").is_none(), "{field}");
+    }
+
+    fn assert_error(&self, stage: &str, code: &str) -> Value {
+        let error = self.field()["value_error"].clone();
+        assert_eq!(error["stage"], stage, "{error}");
+        assert_eq!(error["error"]["code"], code, "{error}");
+        error
+    }
+}
+
+#[test]
+fn enums_of_every_integer_type_decode() {
+    macro_rules! check {
+        ($($code:literal: $ty:ty),*) => {$(
+            for value in [<$ty>::MIN, 0 as $ty, 1 as $ty, <$ty>::MAX] {
+                for flags in [0, VALUE_TYPE] {
+                    let mut inline = Inline::of_enum("\u{e000}\u{200b}a", $code << 16 | flags);
+                    // What follows the value is not a part of it.
+                    inline.memory.put(inline.object + 0x18, &[0xa5; 16]);
+                    inline.memory.put(inline.object + 0x18, &value.to_le_bytes());
+                    let field = inline.field();
+                    assert_eq!(
+                        field["value"],
+                        json!({
+                            "enum_type": {
+                                "name": "\u{e000}\u{200b}a",
+                                "namespace": "Game",
+                                "class": hex(inline.class),
+                            },
+                            "value": value,
+                        }),
+                        "{field}"
+                    );
+                    assert_eq!(field["type"]["data"], hex(HANDLE));
+                }
+            }
+        )*};
+    }
+    check!(
+        0x04: i8, 0x05: u8, 0x06: i16, 0x07: u16, 0x08: i32, 0x09: u32, 0x0a: i64, 0x0b: u64,
+        0x18: i64, 0x19: u64
+    );
+}
+
+#[test]
+fn an_inherited_field_of_an_enum_decodes() {
+    let mut inline = Inline::of_enum("Mode", INT);
+    let derived = inline.memory.class("Game", "Boss", inline.owner);
+    inline.memory.instance_at(inline.object, derived);
+    inline.memory.put(inline.object + 0x18, &[3]);
+    let field = inline.field();
+    assert_eq!(field["value"]["value"], 3, "{field}");
+    assert_eq!(field["declaring_class"]["name"], "Unit");
+}
+
+#[test]
+fn a_struct_has_its_identity_but_no_value() {
+    let inline = Inline::new("Spot", 1);
+    let field = inline.field();
+    assert_eq!(field["value_state"], "struct");
+    assert_eq!(
+        field["struct_type"],
+        json!({"name": "Spot", "namespace": "Game", "class": hex(inline.class)})
+    );
+}
+
+#[test]
+fn a_class_is_only_accepted_for_the_type_it_embeds() {
+    // Each of these is enough to refuse the class.
+    for (offset, value) in [
+        (0x78, 0),
+        (0x78, BASE),
+        (0x30, HANDLE + 8),
+        (0x38, u64::from(INT)),
+    ] {
+        let mut inline = Inline::of_enum("Mode", INT);
+        inline.memory.pointer(inline.class + offset, value);
+        inline.assert_unresolved();
+    }
+    // An equal type elsewhere, and the by-reference one, do not lead to the class.
+    let mut inline = Inline::of_enum("Mode", INT);
+    let copy = inline.memory.managed_type(VALUE, HANDLE);
+    inline.memory.field_type(inline.owner, 0, copy);
+    inline.assert_unresolved();
+    let by_ref = inline.class + 0x30;
+    inline.memory.field_type(inline.owner, 0, by_ref);
+    assert_eq!(inline.field()["value_state"], "byref");
+}
+
+/// Fails the test if the metadata is read.
+struct NoMetadata(UnityMemory, std::ops::Range<u64>);
+
+impl MemoryAccess for NoMetadata {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.0.modules()
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        let end = address + len as u64;
+        assert!(
+            end <= self.1.start || address >= self.1.end,
+            "0x{address:x}"
+        );
+        self.0.read(address, len)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+#[test]
+fn the_data_of_a_value_type_is_not_followed() {
+    // Even if it is the address of a valid class, which is at the end of the memory.
+    let mut inline = Inline::of_enum("Mode", INT);
+    inline.memory.allocate(0x100);
+    let decoy = inline.memory.class("Game", "Decoy", inline.system[2]);
+    inline.memory.own_type(decoy, VALUE, decoy);
+    let end = BASE + inline.memory.0.len() as u64;
+    for data in [3, decoy] {
+        let mut memory = UnityMemory(inline.memory.0.clone());
+        let ty = memory.managed_type(VALUE, data);
+        memory.field_type(inline.owner, 0, ty);
+        // The type is not embedded, but what is before it is looked at.
+        let memory = NoMetadata(memory, decoy..end - 0x20);
+        let report = inspect_managed_object(&memory, inline.object);
+        let field = &report["fields"][0];
+        assert_eq!(field["value_state"], "value_type_unresolved", "{field}");
+        assert_eq!(field["type"]["data"], hex(data));
+    }
+}
+
+#[test]
+fn a_value_type_with_bad_parents_or_identity_is_an_error() {
+    const INVALID: &str = "InvalidManagedClass";
+    let mut inline = Inline::of_enum("Mode", INT);
+    let class = inline.class;
+    for (parent, code) in [
+        (class, INVALID),
+        (class + 4, INVALID),
+        (HANDLE, "ReadFailed"),
+    ] {
+        inline.memory.pointer(class + 0x58, parent);
+        let stage = if parent == HANDLE {
+            "managed_type_name"
+        } else {
+            "managed_parent"
+        };
+        inline.assert_error(stage, code);
+    }
+    // A longer cycle, a class that is no value type, and one that does not reach System.Object.
+    let [base, value, parent] = inline.system;
+    inline.memory.pointer(class + 0x58, parent);
+    inline.memory.pointer(value + 0x58, parent);
+    inline.assert_error("managed_parent", INVALID);
+    inline.memory.pointer(class + 0x58, base);
+    inline.assert_error("managed_value_class", INVALID);
+    inline.memory.pointer(class + 0x58, 0);
+    inline.assert_unresolved();
+
+    let mut inline = Inline::of_enum("Mode", INT);
+    inline.memory.pointer(inline.class + 0x10, 0);
+    inline.assert_error("managed_type_name", INVALID);
+}
+
+#[test]
+fn an_enum_needs_one_integer_value_field() {
+    const STAGE: &str = "managed_enum_value_field";
+    let value = ("value__", 0x10, INT, 0);
+    let cases: [&[(&str, i32, u32, u64)]; 11] = [
+        &[],
+        &[("None", 0, VALUE | LITERAL, 0)],
+        &[("value_", 0x10, INT, 0)],
+        &[("value__", 0x10, INT | STATIC, 0)],
+        &[value, value],
+        &[("value__", 0x14, INT, 0)],
+        &[("value__", 0x10, 0x0c << 16, 0)],
+        &[("value__", 0x10, STRING, 0)],
+        &[("value__", 0x10, VALUE, 0)],
+        &[("value__", 0x10, 0x02 << 16, 0)],
+        &[("value__", 0x10, INT | 0x40 << 24, 0)],
+    ];
+    for fields in cases {
+        let mut inline = Inline::new("Mode", 2);
+        inline.memory.fields(inline.class, fields);
+        let error = inline.assert_error(STAGE, "InvalidManagedClass");
+        assert_eq!(error["enum_type"]["name"], "Mode", "{error}");
+    }
+}
+
+#[test]
+fn a_malformed_enum_is_an_error_of_its_field_only() {
+    const STAGE: &str = "managed_enum_fields";
+    const INVALID: &str = "InvalidManagedClass";
+    for (pointer, code) in [(0, INVALID), (BASE + 4, INVALID), (HANDLE, "ReadFailed")] {
+        // The array, then the declaring class, type and name of its first field.
+        let mut inline = Inline::of_enum("Mode", INT);
+        inline.memory.pointer(inline.class + 0x80, pointer);
+        inline.assert_error(STAGE, code);
+
+        let mut inline = Inline::of_enum("Mode", INT);
+        let array = inline.memory.field_array(inline.class);
+        inline.memory.pointer(array + 0x10, pointer);
+        inline.assert_error(STAGE, INVALID);
+
+        let mut inline = Inline::of_enum("Mode", INT);
+        inline.memory.pointer(array + 8, pointer);
+        inline.assert_error(STAGE, code);
+    }
+    let mut inline = Inline::of_enum("Mode", INT);
+    let array = inline.memory.field_array(inline.class);
+    inline.memory.pointer(array, HANDLE);
+    inline.assert_error(STAGE, "ReadFailed");
+
+    // The value itself cannot be read.
+    let mut inline = Inline::of_enum("Mode", INT);
+    let array = inline.memory.field_array(inline.owner);
+    inline
+        .memory
+        .put(array + 0x18, &0x7fff_0000i32.to_le_bytes());
+    let error = inline.assert_error("managed_field_value", "ReadFailed");
+    assert_eq!(error["address"], hex(inline.object + 0x7fff_0000));
+}
+
+#[test]
+fn enums_may_have_more_members_than_a_class_has_fields() {
+    for (members, decodes) in [(4095, true), (4096, false)] {
+        let mut inline = Inline::new("Mode", 2);
+        // The value does not have to come first.
+        let mut fields = vec![("M", 0, VALUE | LITERAL, 0); members];
+        fields.push(("value__", 0x10, INT, 0));
+        inline.memory.fields(inline.class, &fields);
+        if decodes {
+            assert_eq!(inline.field()["value"]["value"], 0);
+        } else {
+            inline.assert_error("managed_enum_fields", "InvalidManagedClass");
+        }
+    }
+}
+
+#[test]
+fn a_generic_value_type_is_resolved_through_its_cached_class() {
+    let mut inline = Inline::of_enum("Mode", 0x05 << 16);
+    let generic = inline.memory.allocate(0x20);
+    inline.memory.pointer(inline.class + 0x60, generic);
+    inline.memory.put(inline.object + 0x18, &[200, 1]);
+    for flags in [0, VALUE_TYPE] {
+        inline.memory.pointer(generic + 0x18, inline.class);
+        let ty = inline.memory.managed_type(GENERIC | flags, generic);
+        inline.memory.field_type(inline.owner, 0, ty);
+        let field = inline.field();
+        assert_eq!(field["value"]["value"], 200, "{field}");
+        assert_eq!(field["value"]["enum_type"], field["type"]["class"]);
+
+        inline.memory.pointer(generic + 0x18, 0);
+        let state = if flags == 0 {
+            "generic_class_unresolved"
+        } else {
+            "value_type_unresolved"
+        };
+        assert_eq!(inline.field()["value_state"], state);
+    }
+    // A class of another instance is refused, which is also an error of the type.
+    inline.memory.pointer(generic + 0x18, inline.owner);
+    let report = inspect_managed_object(&inline.memory, inline.object);
+    let field = &report["fields"][0];
+    assert_eq!(field["value_state"], "value_type_unresolved", "{field}");
+    assert_eq!(report["field_errors"], 1);
+}
+
+#[test]
+fn members_of_an_enum_object_stay_metadata() {
+    let mut inline = Inline::of_enum("Mode", INT);
+    inline.memory.instance_at(inline.object, inline.class);
+    inline.memory.put(inline.object + 0x10, &[5]);
+    let report = inspect_managed_object(&inline.memory, inline.object);
+    assert_eq!(report["fields"][0]["value"], 5, "{report}");
+    for index in [1, 2] {
+        assert_eq!(report["fields"][index]["value_state"], "literal");
+    }
 }
