@@ -736,6 +736,18 @@ fn reverse_engineering_errors_are_envelopes() {
             ),
             (
                 "re_evidence_query",
+                json!({"handle": "rs_000000000000", "sort": [{"path": "a"}]}),
+                INVALID,
+                false,
+            ),
+            (
+                "re_evidence_query",
+                json!({"handle": "rs_000000000000", "group": "a", "distinct": true}),
+                INVALID,
+                false,
+            ),
+            (
+                "re_evidence_query",
                 json!({"handle": "rs_000000000000"}),
                 "NotFound",
                 false,

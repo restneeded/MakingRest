@@ -1,14 +1,17 @@
 //! Bounded queries over one stored JSON result.
 //!
 //! A query names the rows with a JSON path, keeps those that pass every filter, and
-//! projects the fields asked for. It is data only: there is no expression language, so
+//! projects the fields asked for. It may also order the rows, keep the first few, drop
+//! repeats, or count them by one field. It is data only: there is no expression language, so
 //! nothing in a query is ever evaluated. Every row carries the concrete path it came from,
 //! and a page says how many rows matched in all, so a short answer never looks complete
 //! when it is not.
 
 use crate::{clip, spill};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Most bytes one query answer takes, whatever the run's own output cap allows.
@@ -19,6 +22,7 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 200;
 const MAX_SELECT: usize = 24;
 const MAX_FILTERS: usize = 8;
+const MAX_SORT: usize = 4;
 const MAX_PATH_CHARS: usize = 512;
 /// Kept free in a page for the cursor, the counts, and the note about a clipped row.
 const PAGE_RESERVE: usize = 220;
@@ -290,26 +294,206 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// A value's place in the one order that sorting, distinct, and grouping share, or `None`
+/// for a field the row does not have. Kinds come first: numbers, hex addresses, other
+/// text, booleans, arrays, objects, null, then absent. Two places are equal only when they
+/// hold the same value, so 1 and 1.0 are one value, and "0xa" and "0xA" are two.
+#[derive(Debug, Clone, Copy)]
+struct Place<'a>(Option<&'a Value>);
+
+impl Place<'_> {
+    fn kind(&self) -> u8 {
+        match self.0 {
+            Some(Value::Number(_)) => 0,
+            Some(Value::String(text)) if address(text).is_some() => 1,
+            Some(Value::String(_)) => 2,
+            Some(Value::Bool(_)) => 3,
+            Some(Value::Array(_)) => 4,
+            Some(Value::Object(_)) => 5,
+            Some(Value::Null) => 6,
+            None => 7,
+        }
+    }
+
+    /// Order of two values of one kind.
+    fn within(&self, other: &Self) -> Ordering {
+        match (self.0, other.0) {
+            (Some(Value::Number(a)), Some(Value::Number(b))) => number_order(a, b),
+            (Some(Value::String(a)), Some(Value::String(b))) => {
+                address(a).cmp(&address(b)).then_with(|| a.cmp(b))
+            }
+            (Some(Value::Bool(a)), Some(Value::Bool(b))) => a.cmp(b),
+            (Some(Value::Array(a)), Some(Value::Array(b))) => a
+                .iter()
+                .map(|v| Place(Some(v)))
+                .cmp(b.iter().map(|v| Place(Some(v)))),
+            // A map keeps its keys in order.
+            (Some(Value::Object(a)), Some(Value::Object(b))) => a
+                .iter()
+                .map(|(k, v)| (k, Place(Some(v))))
+                .cmp(b.iter().map(|(k, v)| (k, Place(Some(v))))),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+impl Ord for Place<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.kind()
+            .cmp(&other.kind())
+            .then_with(|| self.within(other))
+    }
+}
+
+impl PartialOrd for Place<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Place<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Place<'_> {}
+
+/// The number in text like `0x7ff6a0001000`. As plain text, 0x9 would come after 0x10.
+fn address(text: &str) -> Option<u64> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    // The parser alone would take a sign.
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+/// Exact order of two numbers. A whole number is never rounded to a float to compare it.
+fn number_order(a: &Number, b: &Number) -> Ordering {
+    let whole = |n: &Number| {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+    };
+    let float = |n: &Number| n.as_f64().unwrap_or_default();
+    let floats = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+    let mixed = |x: i128, y: f64| {
+        let cut = y.trunc();
+        x.cmp(&(cut as i128)).then_with(|| floats(0.0, y - cut))
+    };
+    match (whole(a), whole(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(x), None) => mixed(x, float(b)),
+        (None, Some(y)) => mixed(y, float(a)).reverse(),
+        (None, None) => floats(float(a), float(b)),
+    }
+}
+
+/// One field to order by.
+#[derive(Debug, Clone, PartialEq)]
+struct SortKey {
+    path: JsonPath,
+    descending: bool,
+}
+
+impl SortKey {
+    fn parse(value: &Value) -> Result<Self, String> {
+        let bad = |why: &str| {
+            format!(
+                "malformed sort {}: {why}. Use {{\"path\": \"pos.x\", \"order\": \"desc\"}}",
+                clip(&value.to_string(), 80)
+            )
+        };
+        let fields = value
+            .as_object()
+            .ok_or_else(|| bad("it is not an object"))?;
+        if let Some(key) = fields
+            .keys()
+            .find(|k| !matches!(k.as_str(), "path" | "order"))
+        {
+            return Err(bad(&format!("unknown key `{}`", clip(key, 40))));
+        }
+        let path = fields
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("`path` is not a string"))?;
+        let path = JsonPath::parse(path)?;
+        if path.has_wildcard() {
+            return Err(bad("`path` must name one value, without *"));
+        }
+        let descending = match fields.get("order").and_then(Value::as_str) {
+            Some("asc") => false,
+            Some("desc") => true,
+            _ => return Err(bad("`order` is asc or desc")),
+        };
+        Ok(Self { path, descending })
+    }
+
+    /// The direction turns values around within their kind only. The kinds keep their
+    /// places, so null and absent values are last either way.
+    fn order(&self, a: &Place, b: &Place) -> Ordering {
+        let within = a.within(b);
+        a.kind().cmp(&b.kind()).then(if self.descending {
+            within.reverse()
+        } else {
+            within
+        })
+    }
+
+    fn describe(&self) -> Value {
+        let order = if self.descending { "desc" } else { "asc" };
+        json!({"path": render(&self.path.0), "order": order})
+    }
+}
+
 /// A checked query, ready to run on its source.
 #[derive(Debug, Clone)]
 pub struct Query {
     path: JsonPath,
     select: Vec<(String, JsonPath)>,
     filters: Vec<Filter>,
+    sort: Vec<SortKey>,
+    /// Keep only this many rows, once they are in order.
+    top: Option<usize>,
+    distinct: bool,
+    group: Option<JsonPath>,
     limit: usize,
     offset: usize,
-    /// Ties a cursor to the handle, path, and filters it was made for.
+    /// Ties a cursor to the handle and everything that decides which rows come when.
     tag: String,
     pub save: bool,
 }
 
-/// What a query found: every matching row, before paging.
-#[derive(Debug)]
+/// What a query found: every row of the answer, before paging.
+#[derive(Debug, Default)]
 pub struct Matches {
+    /// Where each row is in the source. For a distinct value or a group, its first row.
     at: Vec<String>,
     rows: Vec<Value>,
+    /// How many rows hold each distinct value. Only for distinct.
+    counts: Option<Vec<usize>>,
     /// Rows the path named, before filtering.
     scanned: usize,
+    /// Rows that passed the filters, when the answer's rows are not those.
+    matched: Option<usize>,
+    /// Rows of the answer before `top` cut it.
+    before_top: Option<usize>,
+}
+
+impl Matches {
+    /// The sizes that say what the answer leaves out.
+    fn note_sizes(&self, out: &mut Map<String, Value>) {
+        out.insert("total".into(), json!(self.rows.len()));
+        if let Some(matched) = self.matched {
+            out.insert("matched".into(), json!(matched));
+        }
+        if let Some(before) = self.before_top {
+            out.insert("before_top".into(), json!(before));
+        }
+    }
 }
 
 impl Query {
@@ -335,6 +519,51 @@ impl Query {
             .iter()
             .map(Filter::parse)
             .collect::<Result<Vec<_>, _>>()?;
+        let sort = list(args, "sort", MAX_SORT)?
+            .iter()
+            .map(SortKey::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let top = match &args["top"] {
+            Value::Null => None,
+            n => Some(
+                n.as_u64()
+                    .filter(|n| *n > 0)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("malformed top: give a whole number from 1")?,
+            ),
+        };
+        let distinct = match &args["distinct"] {
+            Value::Null => false,
+            Value::Bool(distinct) => *distinct,
+            _ => return Err("malformed distinct: give true or false".into()),
+        };
+        let group = match &args["group"] {
+            Value::Null => None,
+            Value::String(text) => Some(JsonPath::parse(text)?),
+            _ => return Err("malformed group: give one path inside a row".into()),
+        };
+        if let Some(by) = &group {
+            if by.has_wildcard() {
+                return Err("malformed group: the path must name one value, without *".into());
+            }
+            if distinct || !select.is_empty() {
+                return Err(
+                    "malformed group: groups hold only key and count; leave out select and distinct"
+                        .into(),
+                );
+            }
+            if let Some(key) = sort
+                .iter()
+                .find(|s| !matches!(render(&s.path.0).as_str(), "key" | "count"))
+            {
+                return Err(format!(
+                    "malformed sort: groups sort by key or count, not `{}`",
+                    clip(&render(&key.path.0), 80)
+                ));
+            }
+        } else if top.is_some() && sort.is_empty() {
+            return Err("malformed top: it needs sort or group to say which rows are first".into());
+        }
         let limit = match &args["limit"] {
             Value::Null => DEFAULT_LIMIT,
             n => n
@@ -352,12 +581,24 @@ impl Query {
             path,
             select,
             filters,
+            sort,
+            top,
+            distinct,
+            group,
             limit,
             offset: 0,
             tag: String::new(),
             save,
         };
-        let identity = json!([handle, render(&query.path.0), query.described_filters()]);
+        let mut identity = json!([handle, render(&query.path.0), query.described_filters()]);
+        let mut shaping = query.described_shaping();
+        if query.distinct {
+            // The fields decide which rows are repeats.
+            shaping.insert("select".into(), query.described_select());
+        }
+        if let Some(parts) = identity.as_array_mut().filter(|_| !shaping.is_empty()) {
+            parts.push(Value::Object(shaping));
+        }
         query.tag = Sha256::digest(identity.to_string().as_bytes())
             .iter()
             .take(4)
@@ -372,7 +613,7 @@ impl Query {
                     .and_then(|(n, tag)| Some((n.parse::<usize>().ok()?, tag)))
                     .ok_or("malformed cursor: pass `next_cursor` back as it was given")?;
                 if tag != query.tag {
-                    return Err("malformed cursor: it belongs to another query; keep `handle`, `path`, and `where` the same, or start without a cursor".into());
+                    return Err("malformed cursor: it belongs to another query; keep everything but `limit`, `save`, and plain `select` the same, or start without a cursor".into());
                 }
                 offset
             }
@@ -389,18 +630,155 @@ impl Query {
         self.filters.iter().map(Filter::describe).collect()
     }
 
-    pub fn run(&self, source: &Value) -> Matches {
-        let named = self.path.rows(source);
-        let scanned = named.len();
-        let mut at = Vec::new();
-        let mut rows = Vec::new();
-        for (path, row) in named {
-            if self.filters.iter().all(|f| f.passes(row)) {
-                at.push(path);
-                rows.push(self.project(row));
-            }
+    fn described_select(&self) -> Value {
+        json!(self.select.iter().map(|(name, _)| name).collect::<Vec<_>>())
+    }
+
+    /// The operations past filtering, naming only those asked for.
+    fn described_shaping(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        if !self.sort.is_empty() {
+            let keys: Vec<Value> = self.sort.iter().map(SortKey::describe).collect();
+            out.insert("sort".into(), json!(keys));
         }
-        Matches { at, rows, scanned }
+        if let Some(top) = self.top {
+            out.insert("top".into(), json!(top));
+        }
+        if self.distinct {
+            out.insert("distinct".into(), json!(true));
+        }
+        if let Some(by) = &self.group {
+            out.insert("group".into(), json!(render(&by.0)));
+        }
+        out
+    }
+
+    /// Filters, then sorts, then drops repeats or counts groups, then keeps the top rows.
+    pub fn run(&self, source: &Value) -> Matches {
+        let mut rows = self.path.rows(source);
+        let scanned = rows.len();
+        rows.retain(|(_, row)| self.filters.iter().all(|f| f.passes(row)));
+        let mut found = match &self.group {
+            Some(by) => self.grouped(rows, by),
+            None => {
+                self.put_in_order(&mut rows);
+                if self.distinct {
+                    self.without_repeats(rows)
+                } else {
+                    let before = rows.len();
+                    rows.truncate(self.top.unwrap_or(before));
+                    let (at, rows) = rows
+                        .into_iter()
+                        .map(|(path, row)| (path, self.project(row)))
+                        .unzip();
+                    Matches {
+                        at,
+                        rows,
+                        before_top: self.top.map(|_| before),
+                        ..Matches::default()
+                    }
+                }
+            }
+        };
+        found.scanned = scanned;
+        found
+    }
+
+    /// Rows come in source order: array items by index, object values by key. The sort is
+    /// stable, so rows that tie stay in the order of their source paths.
+    fn put_in_order(&self, rows: &mut Vec<(String, &Value)>) {
+        if self.sort.is_empty() {
+            return;
+        }
+        let mut keyed: Vec<_> = std::mem::take(rows)
+            .into_iter()
+            .map(|(path, row)| {
+                let places: Vec<Place> = self.sort.iter().map(|s| place(&s.path, row)).collect();
+                (places, (path, row))
+            })
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| {
+            self.sort
+                .iter()
+                .zip(a.iter().zip(b))
+                .map(|(key, (a, b))| key.order(a, b))
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        });
+        rows.extend(keyed.into_iter().map(|(_, row)| row));
+    }
+
+    /// Each projected value once, where it first comes up, with how often it does.
+    fn without_repeats(&self, rows: Vec<(String, &Value)>) -> Matches {
+        let matched = rows.len();
+        let values: Vec<Value> = rows.iter().map(|(_, row)| self.project(row)).collect();
+        let mut known: BTreeMap<Place, usize> = BTreeMap::new();
+        let mut first: Vec<usize> = Vec::new();
+        let mut counts: Vec<usize> = Vec::new();
+        for (i, value) in values.iter().enumerate() {
+            let slot = *known.entry(Place(Some(value))).or_insert(first.len());
+            if slot == first.len() {
+                first.push(i);
+                counts.push(0);
+            }
+            counts[slot] += 1;
+        }
+        let before = first.len();
+        let keep = self.top.unwrap_or(before);
+        first.truncate(keep);
+        counts.truncate(keep);
+        Matches {
+            at: first.iter().map(|i| rows[*i].0.clone()).collect(),
+            rows: first.iter().map(|i| values[*i].clone()).collect(),
+            counts: Some(counts),
+            matched: Some(matched),
+            before_top: self.top.map(|_| before),
+            ..Matches::default()
+        }
+    }
+
+    /// One row per value of a field, the most common first unless `sort` says otherwise.
+    /// Groups that tie are in the order of their keys.
+    fn grouped(&self, rows: Vec<(String, &Value)>, by: &JsonPath) -> Matches {
+        let mut groups: BTreeMap<Place, (usize, usize)> = BTreeMap::new();
+        for (i, (_, row)) in rows.iter().enumerate() {
+            groups.entry(place(by, row)).or_insert((i, 0)).1 += 1;
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        if self.sort.is_empty() {
+            groups.sort_by_key(|(_, (_, count))| std::cmp::Reverse(*count));
+        }
+        let by_count = |key: &SortKey| render(&key.path.0) == "count";
+        let keys: Vec<(bool, &SortKey)> = self.sort.iter().map(|k| (by_count(k), k)).collect();
+        groups.sort_by(|(a, (_, a_count)), (b, (_, b_count))| {
+            keys.iter()
+                .map(|(by_count, key)| match (by_count, key.descending) {
+                    (true, false) => a_count.cmp(b_count),
+                    (true, true) => b_count.cmp(a_count),
+                    (false, _) => key.order(a, b),
+                })
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        });
+        let before = groups.len();
+        groups.truncate(self.top.unwrap_or(before));
+        let (at, counted) = groups
+            .into_iter()
+            .map(|(key, (first, count))| {
+                let row = match key.0 {
+                    Some(key) => json!({"key": key, "count": count}),
+                    None => json!({"missing": true, "count": count}),
+                };
+                (rows[first].0.clone(), row)
+            })
+            .unzip();
+        Matches {
+            at,
+            rows: counted,
+            matched: Some(rows.len()),
+            before_top: self.top.map(|_| before),
+            ..Matches::default()
+        }
     }
 
     /// The fields asked for, under the paths they were asked by. An absent field is left
@@ -421,35 +799,39 @@ impl Query {
         Value::Object(out)
     }
 
-    /// Every match as a result of its own, with the query and source it came from.
+    /// The whole answer as a result of its own, with the query and source it came from.
     pub fn derived(&self, handle: &str, found: &Matches) -> Value {
-        json!({
-            "derived_from": {
-                "handle": handle,
-                "path": self.path_text(),
-                "select": self.select.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-                "where": self.described_filters(),
-            },
-            "total": found.rows.len(),
-            "at": found.at,
-            "rows": found.rows,
-        })
+        let mut from = self.described_shaping();
+        from.insert("handle".into(), json!(handle));
+        from.insert("path".into(), json!(self.path_text()));
+        from.insert("select".into(), self.described_select());
+        from.insert("where".into(), json!(self.described_filters()));
+        let mut out = Map::new();
+        out.insert("derived_from".into(), Value::Object(from));
+        found.note_sizes(&mut out);
+        out.insert("at".into(), json!(found.at));
+        out.insert("rows".into(), json!(found.rows));
+        if let Some(counts) = &found.counts {
+            out.insert("counts".into(), json!(counts));
+        }
+        Value::Object(out)
     }
 
     /// One page that fits in `cap` bytes. `head` holds the source and any saved handle. At
     /// least one row is always shown, clipped when it is too large, so paging always ends.
     pub fn page(&self, head: Map<String, Value>, found: &Matches, cap: usize) -> Value {
         let mut out = head;
-        out.insert("total".into(), json!(found.rows.len()));
+        found.note_sizes(&mut out);
         out.insert("scanned".into(), json!(found.scanned));
         let used = Value::Object(out.clone()).to_string().len() + PAGE_RESERVE;
         let mut room = cap.saturating_sub(used);
         let mut at: Vec<Value> = Vec::new();
         let mut rows: Vec<Value> = Vec::new();
-        let matched = found.at.iter().zip(&found.rows);
-        for (path, row) in matched.skip(self.offset).take(self.limit) {
+        let all = found.at.iter().zip(&found.rows).enumerate();
+        for (i, (path, row)) in all.skip(self.offset).take(self.limit) {
             let place = json!(path);
-            let size = place.to_string().len() + row.to_string().len() + 2;
+            let count = found.counts.as_ref().map(|c| c[i].to_string().len() + 1);
+            let size = place.to_string().len() + row.to_string().len() + 2 + count.unwrap_or(0);
             if size <= room {
                 room -= size;
                 at.push(place);
@@ -458,7 +840,7 @@ impl Query {
             }
             if rows.is_empty() {
                 let place = json!(clip(path, 200));
-                let left = room.saturating_sub(place.to_string().len() + 2);
+                let left = room.saturating_sub(place.to_string().len() + 2 + count.unwrap_or(0));
                 rows.push(spill::shrink(row, left));
                 at.push(place);
                 out.insert(
@@ -472,11 +854,20 @@ impl Query {
         out.insert("shown".into(), json!(rows.len()));
         out.insert("rows".into(), json!(rows));
         out.insert("at".into(), json!(at));
+        if let Some(counts) = &found.counts {
+            let shown = counts.iter().skip(self.offset).take(rows.len());
+            out.insert("counts".into(), json!(shown.collect::<Vec<_>>()));
+        }
         if next < found.rows.len() {
             out.insert("next_cursor".into(), json!(format!("{next}-{}", self.tag)));
         }
         Value::Object(out)
     }
+}
+
+/// Where the one value a path names in a row stands in the order.
+fn place<'a>(path: &JsonPath, row: &'a Value) -> Place<'a> {
+    Place(path.values(row).first().copied())
 }
 
 fn list<'a>(args: &'a Value, key: &str, most: usize) -> Result<&'a [Value], String> {
@@ -626,6 +1017,24 @@ mod tests {
             json!({"limit": 0}),
             json!({"limit": -3}),
             json!({"save": "yes"}),
+            json!({"sort": "id"}),
+            json!({"sort": ["id"]}),
+            json!({"sort": [{"path": "id"}]}),
+            json!({"sort": [{"path": "id", "order": "up"}]}),
+            json!({"sort": [{"order": "asc"}]}),
+            json!({"sort": [{"path": "id", "order": "asc", "by": 1}]}),
+            json!({"sort": [{"path": "tags[*]", "order": "asc"}]}),
+            json!({"sort": vec![json!({"path": "id", "order": "asc"}); 5]}),
+            json!({"top": 3}),
+            json!({"top": 0, "group": "id"}),
+            json!({"top": "3", "group": "id"}),
+            json!({"distinct": "yes"}),
+            json!({"distinct": ["id"]}),
+            json!({"group": ["id"]}),
+            json!({"group": "tags[*]"}),
+            json!({"group": "id", "select": ["id"]}),
+            json!({"group": "id", "distinct": true}),
+            json!({"group": "id", "sort": [{"path": "id", "order": "asc"}]}),
             json!({"cursor": "x"}),
             json!({"cursor": 5}),
             json!({"cursor": "5-00000000"}),
@@ -693,6 +1102,369 @@ mod tests {
             }
         }
         assert_eq!((seen, clipped), (300, 1));
+    }
+
+    fn ask(source: &Value, args: Value) -> Value {
+        let q = Query::parse("rs_0", &args).unwrap();
+        let page = q.page(Map::new(), &q.run(source), MAX_INLINE_BYTES);
+        assert!(page.to_string().len() <= MAX_INLINE_BYTES, "{page}");
+        page
+    }
+
+    /// Every page of an answer as `(at, row)`, checking that the total never changes.
+    fn all_pages(source: &Value, mut args: Value) -> Vec<(Value, Value)> {
+        let mut seen = Vec::new();
+        loop {
+            let page = ask(source, args.clone());
+            let (at, rows) = (&page["at"], page["rows"].as_array().unwrap());
+            seen.extend(
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, r)| (at[i].clone(), r.clone())),
+            );
+            match page.get("next_cursor") {
+                Some(next) => args["cursor"] = next.clone(),
+                None => {
+                    assert_eq!(page["total"], json!(seen.len()));
+                    return seen;
+                }
+            }
+        }
+    }
+
+    /// One row for each kind of value, out of order, with the values that are easy to
+    /// get wrong: near-equal addresses, floats among whole numbers, null, and absent.
+    fn mixed() -> Value {
+        json!({"rows": [
+            {"n": 0}, {"n": 1, "v": null}, {"n": 2, "v": "b"}, {"n": 3, "v": u64::MAX},
+            {"n": 4, "v": {"k": 1}}, {"n": 5, "v": 2.5}, {"n": 6, "v": "0x10"},
+            {"n": 7, "v": true}, {"n": 8, "v": u64::MAX - 1}, {"n": 9, "v": [2]},
+            {"n": 10, "v": 2}, {"n": 11, "v": "0x9"}, {"n": 12, "v": -1}, {"n": 13, "v": "a"},
+            {"n": 14, "v": 2.0}, {"n": 15}, {"n": 16, "v": [1, 5]}, {"n": 17, "v": false},
+        ]})
+    }
+
+    fn numbers(rows: &[(Value, Value)]) -> Vec<u64> {
+        rows.iter().map(|(_, r)| r["n"].as_u64().unwrap()).collect()
+    }
+
+    #[test]
+    fn mixed_and_missing_values_sort_in_one_fixed_order() {
+        let by = |order: &str, limit: usize| {
+            numbers(&all_pages(
+                &mixed(),
+                json!({"path": "rows[*]", "select": ["n"], "limit": limit,
+                    "sort": [{"path": "v", "order": order}]}),
+            ))
+        };
+        // The equal 2 and 2.0, and the two rows without the field, keep their source order
+        // in both directions. Null and absent are last in both.
+        let up = [12, 10, 14, 5, 8, 3, 11, 6, 13, 2, 17, 7, 16, 9, 4, 1, 0, 15];
+        let down = [3, 8, 5, 10, 14, 12, 6, 11, 2, 13, 7, 17, 9, 16, 4, 1, 0, 15];
+        for limit in [1, 5, 200] {
+            assert_eq!(by("asc", limit), up);
+            assert_eq!(by("desc", limit), down);
+        }
+    }
+
+    #[test]
+    fn the_order_is_total_over_every_pair_and_triple() {
+        let extra = [
+            json!(1.8446744073709552e19),
+            json!(-0.0),
+            json!(0),
+            json!(-2.5),
+            json!(-2),
+            json!(1e300),
+            json!("0xA"),
+            json!("0xa"),
+            json!("0x+1"),
+            json!("0x"),
+            json!("0x1ffffffffffffffff"),
+            json!(""),
+            json!({"k": 1, "l": 0}),
+            json!({}),
+            json!([]),
+        ];
+        let source = mixed();
+        let values = JsonPath::parse("rows[*].v").unwrap().values(&source);
+        let places: Vec<Place> = values
+            .into_iter()
+            .chain(&extra)
+            .map(|v| Place(Some(v)))
+            .chain([Place(None)])
+            .collect();
+        for a in &places {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for b in &places {
+                assert_eq!(a.cmp(b), b.cmp(a).reverse(), "{a:?} {b:?}");
+                for c in &places {
+                    if a <= b && b <= c {
+                        assert!(a <= c, "{a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+        let order = |a: Value, b: Value| Place(Some(&a)).cmp(&Place(Some(&b)));
+        // This float is 2^64, one more than the largest address.
+        assert_eq!(order(json!(u64::MAX), extra[0].clone()), Ordering::Less);
+        assert_eq!(order(json!(-2), json!(-2.5)), Ordering::Greater);
+        assert_eq!(order(json!(0), json!(-0.0)), Ordering::Equal);
+        assert_ne!(order(json!("0xa"), json!("0xA")), Ordering::Equal);
+        // Not addresses, so they sort as text, after every address.
+        assert_eq!(
+            order(json!("0xffffffffffffffff"), json!("0x")),
+            Ordering::Less
+        );
+        assert_eq!(
+            order(json!("0xffffffffffffffff"), json!("0x+1")),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn ties_fall_back_to_later_keys_and_then_the_source_path() {
+        let rows: Vec<Value> = (0..12)
+            .map(|n| json!({"n": n, "a": n % 2, "b": n % 3}))
+            .collect();
+        let source = json!({"rows": rows});
+        let args = json!({"path": "rows[*]", "sort": [
+            {"path": "a", "order": "desc"}, {"path": "b", "order": "asc"}]});
+        let seen = all_pages(&source, args);
+        assert_eq!(numbers(&seen), [3, 9, 1, 7, 5, 11, 0, 6, 4, 10, 2, 8]);
+        // By index, not by text: rows[2] is before rows[10].
+        let args = json!({"path": "rows[*]", "sort": [{"path": "none", "order": "desc"}]});
+        let seen = all_pages(&source, args);
+        assert_eq!(numbers(&seen), (0..12).collect::<Vec<_>>());
+        assert_eq!(seen[10].0, "rows[10]");
+        // Values of an object tie in the order of their keys.
+        let source = json!({"z": {"n": 1}, "a": {"n": 2}});
+        let args = json!({"path": "$[*]", "sort": [{"path": "none", "order": "asc"}]});
+        assert_eq!(ask(&source, args)["at"], json!(["a", "z"]));
+    }
+
+    #[test]
+    fn top_keeps_the_first_rows_and_is_still_paged() {
+        let source = json!({"rows": (0..500).map(|n| json!({"n": n, "v": n * 7 % 500}))
+            .collect::<Vec<_>>()});
+        let args = json!({"path": "rows[*]", "select": ["v"], "top": 7, "limit": 3,
+            "sort": [{"path": "v", "order": "desc"}]});
+        let page = ask(&source, args.clone());
+        assert_eq!(
+            (
+                &page["total"],
+                &page["before_top"],
+                &page["scanned"],
+                &page["shown"]
+            ),
+            (&json!(7), &json!(500), &json!(500), &json!(3))
+        );
+        let seen = all_pages(&source, args);
+        let values: Vec<u64> = seen.iter().map(|(_, r)| r["v"].as_u64().unwrap()).collect();
+        assert_eq!(values, [499, 498, 497, 496, 495, 494, 493]);
+        // A large top does not make a page any larger.
+        let args = json!({"path": "rows[*]", "top": 400, "limit": 200,
+            "sort": [{"path": "v", "order": "asc"}]});
+        assert!(ask(&source, args.clone())["next_cursor"].is_string());
+        assert_eq!(all_pages(&source, args).len(), 400);
+    }
+
+    #[test]
+    fn distinct_counts_each_projected_value_once() {
+        let out = ask(
+            &frames(),
+            json!({"path": "frames[*].actors[*]", "select": ["team", "owner"], "distinct": true}),
+        );
+        // An absent owner and a null one are different rows, as they are when projected.
+        assert_eq!(
+            out["rows"],
+            json!([{"team": 1, "owner": null}, {"team": 2}, {"team": 2, "owner": "p1"}])
+        );
+        assert_eq!(out["counts"], json!([3, 3, 3]));
+        assert_eq!((&out["total"], &out["matched"]), (&json!(3), &json!(9)));
+        assert_eq!(out["at"][1], "frames[0].actors[1]");
+
+        let values = json!([1, 1.0, "1", u64::MAX, u64::MAX - 1, u64::MAX, [1, {"a": 1}],
+            [1.0, {"a": 1}], null, null, true]);
+        let out = ask(&values, json!({"path": "$[*]", "distinct": true}));
+        assert_eq!(
+            out["rows"],
+            json!([1, "1", u64::MAX, u64::MAX - 1, [1, {"a": 1}], null, true])
+        );
+        assert_eq!(out["counts"], json!([2, 1, 2, 1, 2, 2, 1]));
+        // Sorting comes first, so it picks both the order and the row a value is named by.
+        let out = ask(
+            &frames(),
+            json!({"path": "frames[*].actors[*]", "select": ["team"], "distinct": true, "top": 1,
+                "sort": [{"path": "id", "order": "desc"}]}),
+        );
+        assert_eq!(out["rows"], json!([{"team": 2}]));
+        assert_eq!(
+            (&out["counts"], &out["before_top"]),
+            (&json!([6]), &json!(2))
+        );
+        assert_eq!(out["at"], json!(["frames[2].actors[2]"]));
+    }
+
+    #[test]
+    fn groups_are_counted_and_ordered() {
+        let group = |more: Value| {
+            let mut args = json!({"path": "frames[*].actors[*]", "group": "owner"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            ask(&frames(), args)
+        };
+        // All tie at three, so they are in the order of their keys.
+        let out = group(json!({}));
+        assert_eq!(
+            out["rows"],
+            json!([{"key": "p1", "count": 3}, {"key": null, "count": 3}, {"missing": true, "count": 3}])
+        );
+        assert_eq!((&out["total"], &out["matched"]), (&json!(3), &json!(9)));
+        assert_eq!(
+            out["at"],
+            json!([
+                "frames[0].actors[2]",
+                "frames[0].actors[0]",
+                "frames[0].actors[1]"
+            ])
+        );
+        let out = group(json!({"group": "team"}));
+        assert_eq!(
+            out["rows"],
+            json!([{"key": 2, "count": 6}, {"key": 1, "count": 3}])
+        );
+        let out = group(json!({"group": "team", "sort": [{"path": "count", "order": "asc"}]}));
+        assert_eq!(out["rows"][0], json!({"key": 1, "count": 3}));
+        let out =
+            group(json!({"group": "id", "top": 2, "sort": [{"path": "key", "order": "desc"}]}));
+        assert_eq!(
+            out["rows"],
+            json!([{"key": 22, "count": 1}, {"key": 21, "count": 1}])
+        );
+        assert_eq!((&out["total"], &out["before_top"]), (&json!(2), &json!(9)));
+        // Neighbouring addresses are separate groups, and filters apply first.
+        let source = json!([{"p": u64::MAX}, {"p": u64::MAX - 1}, {"p": u64::MAX}, {"p": "0x9"}, {"p": "0x10"}]);
+        let out = ask(&source, json!({"path": "$[*]", "group": "p"}));
+        assert_eq!(out["rows"][0], json!({"key": u64::MAX, "count": 2}));
+        assert_eq!(out["rows"][1], json!({"key": u64::MAX - 1, "count": 1}));
+        assert_eq!(out["rows"][2]["key"], "0x9");
+        let out = ask(
+            &source,
+            json!({"path": "$[*]", "group": "p", "where": [{"path": "p", "eq": "0x9"}]}),
+        );
+        assert_eq!((&out["total"], &out["matched"]), (&json!(1), &json!(1)));
+    }
+
+    #[test]
+    fn a_cursor_is_bound_to_every_operation_that_moves_rows() {
+        let sort = json!([{"path": "id", "order": "asc"}]);
+        let base = json!({"path": "frames[*].actors[*]", "limit": 1});
+        let with = |more: Value| {
+            let mut args = base.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            args
+        };
+        let queries = [
+            with(json!({})),
+            with(json!({"sort": sort})),
+            with(json!({"sort": [{"path": "id", "order": "desc"}]})),
+            with(json!({"sort": [{"path": "team", "order": "asc"}]})),
+            with(json!({"sort": sort, "top": 4})),
+            with(json!({"sort": sort, "top": 5})),
+            with(json!({"distinct": true})),
+            with(json!({"distinct": true, "select": ["team"]})),
+            with(json!({"distinct": true, "select": ["owner"]})),
+            with(json!({"group": "team"})),
+            with(json!({"group": "owner"})),
+            with(json!({"group": "team", "sort": [{"path": "key", "order": "asc"}]})),
+        ];
+        for (i, made) in queries.iter().enumerate() {
+            let cursor = ask(&frames(), made.clone())["next_cursor"].clone();
+            assert!(cursor.is_string(), "{made}");
+            for (j, used) in queries.iter().enumerate() {
+                let mut used = used.clone();
+                used["cursor"] = cursor.clone();
+                assert_eq!(Query::parse("rs_0", &used).is_ok(), i == j, "{made} {used}");
+            }
+        }
+        // A projection alone still moves nothing, sorted or not.
+        let mut args = queries[1].clone();
+        args["cursor"] = ask(&frames(), args.clone())["next_cursor"].clone();
+        args["select"] = json!(["id"]);
+        assert_eq!(ask(&frames(), args)["rows"], json!([{"id": 1}]));
+        // A plain query's cursor is the one it always had.
+        let old = json!(["rs_0", "frames[*].actors[*]", []]).to_string();
+        let tag: String = Sha256::digest(old.as_bytes())[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            ask(&frames(), queries[0].clone())["next_cursor"],
+            json!(format!("1-{tag}"))
+        );
+    }
+
+    #[test]
+    fn large_answers_stay_under_the_cap_for_every_operation() {
+        let rows: Vec<Value> = (0..3000u64)
+            .map(|i| {
+                let long = if i % 1000 == 7 { 9000 } else { 20 };
+                json!({"p": u64::MAX - i % 1500, "text": format!("{}{i}", "\"é".repeat(long)),
+                    "deep": (0..i % 40).collect::<Vec<_>>()})
+            })
+            .collect();
+        let source = json!({"rows": rows});
+        for (args, total) in [
+            (json!({"sort": [{"path": "text", "order": "desc"}]}), 3000),
+            (
+                json!({"sort": [{"path": "p", "order": "asc"}], "top": 900}),
+                900,
+            ),
+            (json!({"distinct": true}), 3000),
+            (json!({"distinct": true, "select": ["p"]}), 1500),
+            (json!({"distinct": true, "select": ["deep"]}), 40),
+            (json!({"group": "p"}), 1500),
+            (json!({"group": "text"}), 3000),
+            (
+                json!({"group": "deep", "sort": [{"path": "key", "order": "desc"}]}),
+                40,
+            ),
+        ] {
+            let mut args = args;
+            args["path"] = json!("rows[*]");
+            args["limit"] = json!(200);
+            // Parsed once for each page, but run once: only the paging is under test.
+            let found = Query::parse("rs_0", &args).unwrap().run(&source);
+            let (mut seen, mut counted) = (0, 0);
+            loop {
+                let q = Query::parse("rs_0", &args).unwrap();
+                let page = q.page(Map::new(), &found, MAX_INLINE_BYTES);
+                assert!(page.to_string().len() <= MAX_INLINE_BYTES, "{page}");
+                assert_eq!(page["total"], total);
+                seen += page["shown"].as_u64().unwrap();
+                if let Some(counts) = page["counts"].as_array() {
+                    assert_eq!(json!(counts.len()), page["shown"]);
+                    counted += counts.iter().map(|c| c.as_u64().unwrap()).sum::<u64>();
+                }
+                // Even a clipped group says how large it is.
+                if args["group"].is_string() {
+                    for row in page["rows"].as_array().unwrap() {
+                        counted += row["count"].as_u64().unwrap();
+                    }
+                }
+                match page.get("next_cursor") {
+                    Some(next) => args["cursor"] = next.clone(),
+                    None => break,
+                }
+            }
+            assert_eq!(seen, total, "{args}");
+            let counts = args["distinct"] == true || args["group"].is_string();
+            assert_eq!(counted, if counts { 3000 } else { 0 }, "{args}");
+        }
     }
 
     #[test]

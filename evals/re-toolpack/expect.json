@@ -41,6 +41,11 @@
       "max_summary_bytes": 2500
     }
   ],
+  "query": {
+    "rows": 20000,
+    "max_page_bytes": 4096,
+    "max_query_ms": 5000
+  },
   "persistence": {
     "runs": 3,
     "root_cause": "Player::inventory is read before the save finishes loading",

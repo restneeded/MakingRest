@@ -194,7 +194,7 @@ pub fn specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_evidence_query",
-            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
+            description: "Query a stored JSON result (rs_... handle from any re_* tool or a workbench overflow) instead of reading it by line: filter, sort, top, distinct, or count by group. Returns matching rows, each row's source path in at, and the total. Paths: frames[*].actors[0].name, [\"odd.key\"].",
             parameters: object(
                 json!({
                     "handle": {"type": "string"},
@@ -213,9 +213,24 @@ pub fn specs() -> Vec<ReSpec> {
                             "required": ["path"]
                         }
                     },
+                    "sort": {
+                        "type": "array",
+                        "description": "Order, first key first, max 4. Numbers, then 0x addresses, text, booleans, arrays, objects; null and absent always last. Ties keep source order. With group, path is key or count.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "order": {"type": "string", "enum": ["asc", "desc"]}
+                            },
+                            "required": ["path", "order"]
+                        }
+                    },
+                    "top": {"type": "integer", "description": "Keep only the first N rows or groups, still paged. Needs sort or group."},
+                    "distinct": {"type": "boolean", "description": "Each selected value once, with how many rows hold it in counts."},
+                    "group": {"type": "string", "description": "Path inside a row. Returns {key, count} per value, or {missing, count} where absent, largest first. Not with select or distinct."},
                     "limit": {"type": "integer", "description": "Rows, default 20, max 200."},
-                    "cursor": {"type": "string", "description": "next_cursor of the last page; keep handle, path, and where."},
-                    "save": {"type": "boolean", "description": "Also keep every match as a new handle, under rows[*]."},
+                    "cursor": {"type": "string", "description": "next_cursor of the last page; change nothing else but limit."},
+                    "save": {"type": "boolean", "description": "Also keep the whole answer as a new handle, under rows[*]."},
                 }),
                 &["handle"],
             ),
@@ -2244,6 +2259,61 @@ mod tests {
             "re_evidence_query frames[*].actors[*]"
         );
         assert!(out["source"]["target"].is_string());
+    }
+
+    #[test]
+    fn saved_groups_and_sorted_rows_keep_their_query_and_are_queried_again() {
+        let f = fixture(64 * 1024);
+        let rows: Vec<Value> = (0..900u64)
+            .map(|n| json!({"n": n, "at": u64::MAX - n % 300, "kind": if n % 5 == 0 { "a" } else { "b" }}))
+            .collect();
+        let (handle, _, _) = f
+            .kit
+            .spill
+            .keep("re_inspect", &json!({"rows": rows}))
+            .unwrap();
+        let query = |args: Value| {
+            let (ok, page) = call(&f, "re_evidence_query", args);
+            assert!(ok, "{page}");
+            // The query's own cap holds even where the run allows more.
+            assert!(page.to_string().len() <= 4096);
+            page
+        };
+        let sort = json!([{"path": "at", "order": "desc"}]);
+        let top = query(
+            json!({"handle": handle, "path": "rows[*]", "sort": sort, "top": 450, "save": true}),
+        );
+        assert_eq!(top["rows"][1]["n"], 300);
+        let saved = top["saved"]["handle"].as_str().unwrap();
+        let text = std::fs::read_to_string(f.kit.spill.find(saved).unwrap()).unwrap();
+        let kept: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            kept["derived_from"],
+            json!({"handle": handle, "path": "rows[*]", "select": [], "where": [],
+                "sort": sort, "top": 450})
+        );
+        // All 450 are kept, not just the page, in the order asked for.
+        assert_eq!(kept["rows"].as_array().unwrap().len(), 450);
+        assert_eq!(
+            (&kept["total"], &kept["before_top"]),
+            (&json!(450), &json!(900))
+        );
+        assert_eq!(kept["rows"][1]["n"], 300);
+
+        let groups =
+            query(json!({"handle": saved, "path": "rows[*]", "group": "kind", "save": true}));
+        assert_eq!(groups["source"]["derived_from"], json!(handle));
+        assert_eq!(
+            groups["rows"],
+            json!([{"key": "b", "count": 360}, {"key": "a", "count": 90}])
+        );
+        let groups = groups["saved"]["handle"].as_str().unwrap();
+        let again = query(
+            json!({"handle": groups, "path": "rows[*]", "select": ["key"],
+            "sort": [{"path": "count", "order": "asc"}]}),
+        );
+        assert_eq!(again["rows"], json!([{"key": "a"}, {"key": "b"}]));
+        assert_eq!(again["source"]["derived_from"], json!(saved));
     }
 
     #[test]

@@ -359,6 +359,64 @@ fn crash_extraction() {
 }
 
 #[test]
+fn stored_queries() {
+    let limits = &expect()["query"];
+    let count = limits["rows"].as_u64().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<Value> = (0..count)
+        .map(|i| {
+            json!({"id": i, "address": format!("{:#x}", 0x7ff6_0000_0000u64 + i * 7919 % count * 16),
+                "class": format!("class_{}", i % 300), "hits": i * 31 % 1000})
+        })
+        .collect();
+    let text = json!({"rows": rows}).to_string();
+    let file = dir.path().join("rows.json");
+    std::fs::write(&file, &text).unwrap();
+    let cfg = config(dir.path(), "query");
+    let db = cfg.memory_db.clone().unwrap();
+    let handle = makingrest_re::spill::index_file(&db, &file, &text, "synthetic rows").unwrap();
+    let (kit, _fake) = kit_with_fake(cfg);
+    let mut numbers = Vec::new();
+    for (name, args, total) in [
+        ("plain", json!({}), count),
+        (
+            "top",
+            json!({"sort": [{"path": "hits", "order": "desc"}, {"path": "address", "order": "asc"}], "top": 50}),
+            50,
+        ),
+        (
+            "distinct",
+            json!({"select": ["class"], "distinct": true}),
+            300,
+        ),
+        ("group", json!({"group": "class"}), 300),
+    ] {
+        let mut args = args;
+        args["handle"] = json!(handle);
+        args["path"] = json!("rows[*]");
+        args["limit"] = json!(200);
+        let start = Instant::now();
+        let page = call(&kit, "re_evidence_query", args);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let bytes = page.to_string().len();
+        assert_eq!(page["total"], total, "{name}");
+        assert!(
+            bytes <= limits["max_page_bytes"].as_u64().unwrap() as usize,
+            "{name}"
+        );
+        assert!(ms <= limits["max_query_ms"].as_f64().unwrap(), "{name}");
+        numbers.push(
+            json!({"query": name, "page_bytes": bytes, "shown": page["shown"],
+            "ms": format!("{ms:.1}")}),
+        );
+    }
+    report(
+        "query",
+        json!({"rows": count, "source_bytes": text.len(), "queries": numbers}),
+    );
+}
+
+#[test]
 fn evidence_persists_across_runs() {
     let e = expect();
     let limits = &e["persistence"];

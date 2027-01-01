@@ -15,7 +15,8 @@ pub struct EvidenceArgs {
 
 #[derive(Subcommand)]
 enum EvidenceAction {
-    /// Query a stored JSON result: pick rows by path, filter them, and choose fields.
+    /// Query a stored JSON result: pick rows by path, filter them, choose fields, and sort,
+    /// deduplicate, or count them.
     /// Prints one page as JSON, the same answer the re_evidence_query tool gives.
     Query(QueryArgs),
 }
@@ -40,13 +41,26 @@ struct QueryArgs {
     /// Keep rows where a field is present and not null. Repeat for more.
     #[arg(long, value_name = "PATH")]
     not_null: Vec<String>,
+    /// Order rows by a field, as PATH=asc or PATH=desc. Repeat for later keys. Null and
+    /// absent values are always last. With --group, PATH is key or count.
+    #[arg(long, value_name = "PATH=ORDER")]
+    sort: Vec<String>,
+    /// Keep only the first rows or groups, this many. Needs --sort or --group.
+    #[arg(long, value_name = "N")]
+    top: Option<usize>,
+    /// Print each selected value once, with how many rows hold it.
+    #[arg(long)]
+    distinct: bool,
+    /// Count rows by the value of one field, the largest groups first.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["select", "distinct"])]
+    group: Option<String>,
     /// Most rows to print, up to 200.
     #[arg(long)]
     limit: Option<usize>,
     /// The next_cursor of the last page, to go on from there.
     #[arg(long)]
     cursor: Option<String>,
-    /// Also keep every matching row as a new stored result.
+    /// Also keep the whole answer, not just this page, as a new stored result.
     #[arg(long)]
     save: bool,
     /// Look in this run's folder first, and save there.
@@ -76,11 +90,23 @@ impl QueryArgs {
                 .iter()
                 .map(|p| json!({"path": p, "null": false})),
         );
+        let mut sort = Vec::new();
+        for text in &self.sort {
+            // From the end: a quoted key may hold an equals sign.
+            let (path, order) = text
+                .rsplit_once('=')
+                .ok_or_else(|| format!("--sort takes PATH=asc or PATH=desc, not `{text}`"))?;
+            sort.push(json!({"path": path, "order": order}));
+        }
         Ok(json!({
             "handle": self.handle,
             "path": self.path,
             "select": self.select,
             "where": filters,
+            "sort": sort,
+            "top": self.top,
+            "distinct": self.distinct,
+            "group": self.group,
             "limit": self.limit,
             "cursor": self.cursor,
             "save": self.save,
@@ -186,6 +212,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(set["total"], 1);
+        let rows = [handle.as_str(), "--path", "rows[*]"];
+        let with = |more: &[&str]| ask(state, &[&rows[..], more].concat());
+        let top = with(&[
+            "--select",
+            "id",
+            "--sort",
+            "name=desc",
+            "--sort",
+            "id=asc",
+            "--top",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(top["rows"], json!([{"id": 2}, {"id": 3}]));
+        assert_eq!(top["before_top"], 3);
+        let names = with(&["--select", "name", "--distinct"]).unwrap();
+        assert_eq!(names["rows"], json!([{"name": "a"}, {"name": "b"}]));
+        assert_eq!(names["counts"], json!([1, 2]));
+        let groups = with(&["--group", "name", "--sort", "key=asc", "--limit", "1"]).unwrap();
+        assert_eq!(groups["rows"], json!([{"key": "a", "count": 1}]));
+        let cursor = groups["next_cursor"].as_str().unwrap();
+        let next = with(&["--group", "name", "--sort", "key=asc", "--cursor", cursor]).unwrap();
+        assert_eq!(next["rows"], json!([{"key": "b", "count": 2}]));
+        assert!(with(&["--group", "name", "--cursor", cursor]).is_err());
+        for bad in [["--sort", "id"], ["--sort", "id=up"], ["--top", "2"]] {
+            assert!(with(&bad).is_err(), "{bad:?}");
+        }
+        let line = [
+            "makingrest",
+            "evidence",
+            "query",
+            "rs_0",
+            "--group",
+            "a",
+            "--distinct",
+        ];
+        assert!(Cli::try_parse_from(line).is_err());
+
         assert!(ask(state, &[&handle, "--eq", "name"]).is_err());
         assert!(ask(state, &[&handle, "--path", "rows["]).is_err());
         assert!(ask(state, &[&handle, "--run", "none"]).is_err());

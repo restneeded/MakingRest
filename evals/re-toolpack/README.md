@@ -6,7 +6,7 @@ to run.
 cargo test -p makingrest-re --test re_eval -- --nocapture
 ```
 
-It checks four things against the limits in `expect.json` and prints the numbers:
+It checks five things against the limits in `expect.json` and prints the numbers:
 
 * Schema size: the bytes of the nine tool definitions the model sees, the same
   for .NET and native profiles, with no stale vendor wording.
@@ -15,6 +15,8 @@ It checks four things against the limits in `expect.json` and prints the numbers
   calls a crash diagnosis takes.
 * Crash extraction: exception, faulting and blamed module, RVA, nearest export, and
   signature from the two dumps in `dumps/`, mapped onto `bin/game.dll`.
+* Stored queries: page bytes and time for a plain, top, distinct, and group query over
+  one large synthetic result. The times include reading and parsing it.
 * Evidence persistence: three runs sharing one memory database. The second sees the first
   run's diagnosis and layouts; the third sees the crash counted three times.
 
