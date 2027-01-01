@@ -711,6 +711,7 @@ struct Supervisor<'a> {
     tools: &'a Toolbox,
     ctx: &'a ToolContext,
     log: recorder::RecordedLog<'a>,
+    tried_diagnostics: diagnostics::Tried,
     tasks: &'a mut TaskStore,
     memory: &'a mut SqliteStore,
     run_id: String,

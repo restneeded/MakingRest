@@ -8,12 +8,14 @@ use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_models::config::RestMemorySection;
 use makingrest_restmemory::server::{Listener, Request, Service};
 use makingrest_restmemory::{Limits, MemoryBackend, SnapshotSigner, TokenHashKey};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 pub(super) const ENROL: &str = "POST /v1/installations";
 const SUBMIT: &str = "POST /v1/artifacts";
 pub(super) const LIST: &str = "POST /v1/diagnostics/list";
+pub(super) const RESPOND: &str = "POST /v1/diagnostics/respond";
 pub(super) const PRESENCE: &str = "POST /v1/presence";
 
 fn now() -> i64 {
@@ -33,6 +35,8 @@ pub(super) struct Server {
     pub(super) endpoint: String,
     seen: Arc<Mutex<Vec<(String, String)>>>,
     reads: Arc<Mutex<Vec<String>>>,
+    /// Diagnostics answers fail before they reach the service.
+    pub(super) lose_answers: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -50,11 +54,18 @@ impl Server {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let reads = Arc::new(Mutex::new(Vec::new()));
         let (server, log, read) = (Arc::clone(&http), Arc::clone(&seen), Arc::clone(&reads));
+        let lose_answers = Arc::new(AtomicBool::new(false));
+        let lose = Arc::clone(&lose_answers);
         let worker = std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
                 request.as_reader().read_to_string(&mut body).unwrap();
                 let (method, target) = (request.method().to_string(), request.url().to_string());
+                if lose.load(Ordering::Relaxed) && RESPOND == format!("{method} {target}") {
+                    log.lock().unwrap().push((RESPOND.into(), body));
+                    let _ = request.respond(tiny_http::Response::empty(503));
+                    continue;
+                }
                 let content_type = request
                     .headers()
                     .iter()
@@ -89,6 +100,7 @@ impl Server {
             endpoint,
             seen,
             reads,
+            lose_answers,
         }
     }
 
@@ -114,6 +126,12 @@ impl Server {
     /// The requests since the last call that sent something.
     pub(super) fn seen(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.seen.lock().unwrap())
+    }
+
+    /// How many such requests there were since the last call of `seen`, which are kept.
+    pub(super) fn count(&self, line: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|(found, _)| found == line).count()
     }
 
     pub(super) fn lines(&self) -> Vec<String> {

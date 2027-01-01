@@ -245,6 +245,7 @@ impl<'a> Supervisor<'a> {
             tools: services.tools,
             ctx: services.ctx,
             log: recorder::RecordedLog::new(services.log),
+            tried_diagnostics: Default::default(),
             tasks: services.tasks,
             memory: services.memory,
             run_id: run_id.to_string(),

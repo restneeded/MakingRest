@@ -2,13 +2,13 @@
 //! the routes of the real server on a loopback port.
 
 use super::diagnostics_events::unzip;
-use super::restmemory_share::{ENROL, LIST, PRESENCE, Server, configure, open};
+use super::restmemory_share::{ENROL, LIST, PRESENCE, RESPOND, Server, configure, open};
 use super::*;
 use makingrest_memory::{RemoteRestMemory, Timeouts};
 use makingrest_models::{ModelError, ModelResponse};
 use makingrest_restmemory::PublicKey;
+use std::sync::atomic::Ordering;
 
-const RESPOND: &str = "POST /v1/diagnostics/respond";
 const NOTHING: [&str; 0] = [];
 const GOAL: &str = "Fix the greeting in C:\\Users\\somebody\\game\\hello.txt";
 
@@ -462,4 +462,45 @@ fn a_failure_does_not_change_the_end_of_a_run_and_is_not_tried_again() {
     let private = "private-text";
     open(&h).set_shared_installation(private).unwrap();
     assert_eq!(finish(&mut h), [event("local_failed", 0)]);
+}
+
+/// A model that holds its reply back until the worker has looked twice for requests.
+struct LooksTwice<'a> {
+    inner: FakeModel,
+    server: &'a Server,
+}
+
+impl ModelProvider for LooksTwice<'_> {
+    fn name(&self) -> &str {
+        "looks-twice"
+    }
+
+    fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        wait_for("no second look", || {
+            (self.server.count(LIST) >= 2).then_some(())
+        });
+        self.inner.complete(request)
+    }
+}
+
+#[test]
+fn an_answer_that_failed_is_not_sent_again_by_the_run() {
+    let mut h = Harness::new();
+    let server = Server::new();
+    configure(&h, &server.endpoint, "");
+    let installation = enrol(&h, &server);
+    let request = ask(&server, &installation, None);
+    server.lose_answers.store(true, Ordering::Relaxed);
+    let mut model = LooksTwice {
+        inner: script(json!([call("finish", json!({"summary": "looked"}))])),
+        server: &server,
+    };
+    let s = in_state_dir(&h);
+    let report = h.start(&mut model, GoalContract::new(GOAL, 5, 60), s);
+    assert_needs_review(&report, "looked");
+
+    // Neither the next look of the worker nor the end of the run, which also looks, sends it.
+    assert!(server.count(LIST) >= 3);
+    assert_eq!(server.count(RESPOND), 1);
+    assert_eq!(answer(&server, &request), None);
 }

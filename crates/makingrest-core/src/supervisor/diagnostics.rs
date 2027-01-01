@@ -10,15 +10,21 @@ use crate::scrub::Scrubber;
 use makingrest_bindb::BinaryDb;
 use makingrest_memory::{RemoteError, RemoteRestMemory};
 use makingrest_models::config::CONFIG_ENV;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 
-/// Answers the oldest request that is for this run or for any. `Ok(false)` when there is none.
+/// The ids of the requests that the run has tried to answer. One that failed is not tried
+/// again, neither by the worker nor by the end of the run.
+pub(super) type Tried = Arc<Mutex<Vec<String>>>;
+
+/// Answers the oldest request that is for this run or for any and was not tried before.
+/// `Ok(false)` when there is none.
 fn answer(
     remote: &RemoteRestMemory,
     db: &BinaryDb,
     run_hash: &[u8; 32],
-    bytes: &[u8],
+    tried: &Tried,
+    bundle: impl FnOnce() -> Vec<u8>,
 ) -> Result<bool, RemoteError> {
     let requests = match remote.pending_diagnostics(db) {
         // Nobody can have asked, and answering is no reason to enrol.
@@ -26,10 +32,15 @@ fn answer(
         requests => requests?,
     };
     let ours = |asked: Option<[u8; 32]>| asked.is_none_or(|asked| asked == *run_hash);
-    let Some(request) = requests.iter().find(|request| ours(request.run_hash)) else {
+    let mut tried = tried.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(request) = requests
+        .iter()
+        .find(|request| ours(request.run_hash) && !tried.contains(&request.request_id.to_string()))
+    else {
         return Ok(false);
     };
-    remote.respond_diagnostics(db, request.request_id, bytes)?;
+    tried.push(request.request_id.to_string());
+    remote.respond_diagnostics(db, request.request_id, &bundle())?;
     Ok(true)
 }
 
@@ -75,6 +86,7 @@ impl LiveDiagnostics {
         };
         let run_hash: [u8; 32] = Sha256::digest(sup.run_id.as_bytes()).into();
         let recorder = sup.log.recorder.clone();
+        let tried = Arc::clone(&sup.tried_diagnostics);
         let (stop, stopped) = mpsc::channel();
         let worker = thread::spawn(move || {
             let Ok(mut db) = BinaryDb::open(&path) else {
@@ -101,20 +113,11 @@ impl LiveDiagnostics {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                let requested = remote
-                    .pending_diagnostics(&db)
-                    .ok()
-                    .is_some_and(|requests| {
-                        requests
-                            .iter()
-                            .any(|request| request.run_hash.is_none_or(|asked| asked == run_hash))
-                    });
-                if requested {
-                    let bytes = recorder
+                let _ = answer(&remote, &db, &run_hash, &tried, || {
+                    recorder
                         .snapshot()
-                        .encode(&run_hash, Scrubber::for_this_computer());
-                    let _ = answer(&remote, &db, &run_hash, &bytes);
-                }
+                        .encode(&run_hash, Scrubber::for_this_computer())
+                });
                 if !present || heartbeat.elapsed() >= Duration::from_secs(30) {
                     present = remote
                         .set_presence_as(&installation, run_hash, true)
@@ -178,12 +181,11 @@ impl Supervisor<'_> {
             return Some("local_failed");
         };
         let run_hash: [u8; 32] = Sha256::digest(self.run_id.as_bytes()).into();
-        let bytes = self
-            .log
-            .recorder
-            .snapshot()
-            .encode(&run_hash, Scrubber::for_this_computer());
-        match answer(&remote, &db, &run_hash, &bytes) {
+        let bundle = || {
+            let snapshot = self.log.recorder.snapshot();
+            snapshot.encode(&run_hash, Scrubber::for_this_computer())
+        };
+        match answer(&remote, &db, &run_hash, &self.tried_diagnostics, bundle) {
             Ok(true) => Some("answered"),
             Ok(false) => None,
             Err(RemoteError::Local { .. }) => Some("local_failed"),
