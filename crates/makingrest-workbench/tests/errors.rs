@@ -517,6 +517,16 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
         (r#"{"op":"unity_objects","limit":0}"#, "limit 0"),
         (r#"{"op":"unity_object"}"#, "missing field `addr`"),
         (r#"{"op":"unity_object","addr":"zz"}"#, "zz"),
+        (r#"{"op":"unity_managed"}"#, "missing field `addr`"),
+        (r#"{"op":"unity_managed","addr":"zz"}"#, "zz"),
+        (
+            r#"{"op":"unity_managed","addr":"0x10004"}"#,
+            "0x10004 is not an aligned user-space address",
+        ),
+        (
+            r#"{"op":"unity_managed","addr":"$a.objects[*].view"}"#,
+            "a `read` operation has no list",
+        ),
         (
             r#"{"op":"unity_object","addr":"$x.objects[0].view"}"#,
             "no operation has the id `x`",

@@ -2945,6 +2945,66 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     env.no_local_provider_was_used();
 }
 
+#[test]
+fn a_managed_batch_reads_the_same_from_a_process_and_through_dma() {
+    let mut object = 0;
+    let (env, mount) = Env::with_unity_scene(|memory| object = managed_object(memory));
+    let file = env.dir.path().join("ops.json");
+    let file = file.to_str().unwrap();
+    let run = |env: &Env, object: u64, target: &[&str]| {
+        let ops = json!([
+            // The field `owner` of the object, which is the object itself.
+            {"id": "slot", "op": "read", "addr": object + 0x38, "type": "ptr"},
+            {"id": "unit", "op": "unity_managed", "addr": "$slot.value"},
+            {"op": "unity_managed", "addr": object, "select": ["type", "fields[6].value.text", "fields[10].value"]},
+            {"op": "unity_managed", "addr": "$unit.fields[*].value.address", "select": ["object", "type.name"]},
+        ]);
+        std::fs::write(file, ops.to_string()).unwrap();
+        let args = [&["mem", "batch", "--batch-file", file], target].concat();
+        let report = env.dma_ok(&mount, &args);
+        assert_eq!(report["succeeded"], 4, "{report}");
+        report
+    };
+    let dma = run(&env, object, &["--session"]);
+    let at = format!("0x{object:x}");
+    let single = env.dma_ok(
+        &mount,
+        &["mem", "unity-managed", "--session", "--addr", &at],
+    );
+
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    assert_eq!(managed_object(&mut memory), object);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let target = ["--pid", &pid(), "--root", "process"];
+    let mut local = run(&Env::new(), object - BASE + moved, &target);
+    move_back(&mut local, moved, memory.0.len() as u64);
+    std::hint::black_box(&words);
+
+    assert_eq!(dma["root"]["kind"], "dma", "{dma}");
+    assert_eq!(local["root"]["kind"], "process", "{local}");
+    let results = &dma["results"];
+    assert_eq!(results[1]["value"], single);
+    let part = &results[2]["value"];
+    assert_eq!(part["type"], single["type"]);
+    assert_eq!(part["fields[6].value.text"], "H\u{e9}");
+    assert_eq!(part["fields[10].value"], single["fields"][10]["value"]);
+    // Only the fields that hold a reference, a string or a collection have an address.
+    let each = &results[3]["value"];
+    assert_eq!(each["count"], 23, "{each}");
+    assert_eq!(each["items"][0]["code"], "BadReference", "{each}");
+    assert_eq!(
+        each["items"][7]["value"],
+        json!({"object": at, "type.name": "Unit"})
+    );
+    for index in 1..4 {
+        assert_eq!(local["results"][index]["value"], results[index]["value"]);
+    }
+    env.no_local_provider_was_used();
+}
+
 /// This process, as if the GameAssembly.dll of a scene in its memory was one of its modules.
 struct WithGameAssembly(ProcessRoot, ModuleInfo);
 

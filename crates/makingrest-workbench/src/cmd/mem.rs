@@ -64,8 +64,8 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
-    /// Run up to 32 read, ptr, struct, modules, regions, unity_objects and unity_object
-    /// operations on one open target.
+    /// Run up to 32 read, ptr, struct, modules, regions, unity_objects, unity_object and
+    /// unity_managed operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
     #[command(name = "unity-gameobjects")]
@@ -195,10 +195,12 @@ pub struct MemBatchArgs {
     /// `{"op":"struct","addr":"0x1000","layout":"health=0x4:u32"}` (or `ptr`; `struct`),
     /// `{"op":"modules"}`, `{"op":"regions"}`,
     /// `{"op":"unity_objects","name":"head","limit":64}` (both optional; `limit` up to 256),
-    /// `{"op":"unity_object","addr":"0x1000"}`. The whole file is checked before the target is
+    /// `{"op":"unity_object","addr":"0x1000"}`,
+    /// `{"op":"unity_managed","addr":"0x20000"}`. The whole file is checked before the target is
     /// opened. Results keep its order, and an operation that fails does not stop the others.
     /// As in the single commands, a Unity object path that breaks off is a report with an
-    /// `error` in its `value`, not a failed operation.
+    /// `error` in its `value`, and an address that has no managed object is one with `ok` false
+    /// and a `type_error`, not a failed operation.
     ///
     /// An operation can have an `id`, and a later one can take a number from its `value`:
     /// `{"id":"p","op":"read","module":"game.exe","rva":"0x10","type":"ptr"}`, then
@@ -208,8 +210,14 @@ pub struct MemBatchArgs {
     /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
     /// `unity_object`. Without that number the operation fails with `BadReference`.
     ///
-    /// The `addr` of `unity_object` also takes every item of a list, up to 256, with one `[*]`:
-    /// `{"id":"units","op":"unity_objects"}`, then
+    /// `unity_managed` reports the class and the fields of a managed object, as
+    /// `mem unity-managed` does. Its `addr` is a managed address that an earlier `value` has:
+    /// `view`, `movement` or `transform` of `unity_objects` and `unity_object`, or
+    /// `fields[0].value.address` of another `unity_managed`. `native_transform` and the nodes of
+    /// a hierarchy are native objects, which are not converted.
+    ///
+    /// The `addr` of `unity_object` and `unity_managed` also takes every item of a list, up to
+    /// 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
     /// `{"op":"unity_object","addr":"$units.objects[*].view"}`. Its `value` is
     /// `{count, succeeded, failed, items}`, where each of `items` has `index`, `ok`, and `value`
     /// or an error. It succeeds if one item does. An empty list fails with `BadReference`, and
@@ -218,7 +226,9 @@ pub struct MemBatchArgs {
     /// Any operation can have a `select` of up to 32 paths in its `value`, or in that of each
     /// item: `"select":["view","native_transform","hierarchy.nodes[0].name"]`. Only those are
     /// reported, as `"value":{"view":...,"hierarchy.nodes[0].name":...}`, and `missing` has a
-    /// `path` and a `message` for each that is not there. References still see the whole `value`.
+    /// `path` and a `message` for each that is not there. For `unity_managed`, `type` is the
+    /// class, and `fields[0]` or `fields[0].value` one field or what it holds. References still
+    /// see the whole `value`.
     #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     pub batch_file: PathBuf,
 }
@@ -453,14 +463,19 @@ fn managed_report(
     address: &str,
     open: impl FnOnce() -> WbResult<Box<dyn MemoryAccess>>,
 ) -> WbResult<Value> {
-    let object = parse_num(address)?;
+    let object = managed_address(parse_num(address)?)?;
+    Ok(inspect_managed_object(open()?.as_ref(), object))
+}
+
+/// Refuses an address that no managed object can have.
+fn managed_address(object: u64) -> WbResult<u64> {
     if !plausible_pointer(object) {
         return Err(TypedFailure::invalid_argument(
             format!("0x{object:x} is not an aligned user-space address"),
-            "pass the `managed` address of a component from `mem unity-gameobject`",
+            "pass the address of a managed object, such as `managed` of a component from `mem unity-gameobject` or `view` from `mem unity-objects`",
         ));
     }
-    Ok(inspect_managed_object(open()?.as_ref(), object))
+    Ok(object)
 }
 
 fn unity_scene_role() -> WbResult<ReadyRole> {
@@ -1523,6 +1538,10 @@ enum RawOp {
     UnityObject {
         addr: BatchNumber,
     },
+    #[serde(rename = "unity_managed")]
+    UnityManaged {
+        addr: BatchNumber,
+    },
 }
 
 /// One checked operation. Only what the target holds can still make it fail.
@@ -1548,6 +1567,7 @@ enum BatchOp {
         limit: usize,
     },
     UnityObject(u64),
+    UnityManaged(u64),
 }
 
 /// The Unity scene role of the session's binary, or why there is none. It is looked up when
@@ -1564,6 +1584,7 @@ impl BatchOp {
             Self::Regions => "regions",
             Self::UnityObjects { .. } => "unity_objects",
             Self::UnityObject(_) => "unity_object",
+            Self::UnityManaged(_) => "unity_managed",
         }
     }
 
@@ -1640,6 +1661,7 @@ impl BatchOp {
                 Self::UnityObjects { name, limit }
             }
             RawOp::UnityObject { addr } => Self::UnityObject(addr.get()?),
+            RawOp::UnityManaged { addr } => Self::UnityManaged(managed_address(addr.get()?)?),
         })
     }
 
@@ -1690,6 +1712,7 @@ impl BatchOp {
             Self::UnityObject(address) => {
                 makingrest_access::evaluate::inspect_unity_object(root, *address)
             }
+            Self::UnityManaged(address) => Ok(inspect_managed_object(root, *address)),
         }
     }
 }
@@ -1734,8 +1757,8 @@ struct Planned {
 }
 
 impl Planned {
-    /// The reference that stands for every item of a list. Only `unity_object` can have one, and
-    /// then it has no other.
+    /// The reference that stands for every item of a list. Only `unity_object` and
+    /// `unity_managed` can have one, and then they have no other.
     fn wildcard(&self) -> Option<&Reference> {
         self.references.iter().find(|r| r.is_wildcard())
     }
@@ -1882,7 +1905,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -2582,12 +2605,18 @@ mod tests {
         }
 
         fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
-            Ok(vec![ModuleInfo {
-                name: "UnityPlayer.dll".into(),
-                base: GOM_POINTER - GOM_RVA,
-                size: GOM_RVA + 8,
-                path: "no-such-folder/UnityPlayer.dll".into(),
-            }])
+            let player = ("UnityPlayer.dll", (GOM_POINTER - GOM_RVA, GOM_RVA + 8));
+            let assembly = self.game_assembly().map(|at| ("GameAssembly.dll", at));
+            Ok([player]
+                .into_iter()
+                .chain(assembly)
+                .map(|(name, (base, size))| ModuleInfo {
+                    name: name.into(),
+                    base,
+                    size,
+                    path: format!("no-such-folder/{name}"),
+                })
+                .collect())
         }
 
         fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
@@ -2996,6 +3025,266 @@ mod tests {
         assert_eq!(refused["references"][0]["reason"], "too_many");
         assert!(refused["message"].as_str().unwrap().contains("257 items"));
         assert!(refused.get("value").is_none());
+    }
+
+    const INT: u32 = 0x08 << 16;
+    const VALUE: u32 = 0x11 << 16;
+    const CLASS: u32 = 0x12 << 16;
+
+    /// A scene of `count` views that are managed objects, by turns a `Soldier` with a `health` and
+    /// a `peer`, which is the first view, and a `Drone` with a `fuel`.
+    fn managed_crowd(count: u64) -> UnityMemory {
+        let mut memory = unity_scene();
+        memory.crowd(count);
+        let soldier = memory.class("Game", "Soldier", 0);
+        memory.fields(
+            soldier,
+            &[("health", 0x10, INT, 0), ("peer", 0x18, CLASS, 0)],
+        );
+        let drone = memory.class("Game", "Drone", 0);
+        memory.fields(drone, &[("fuel", 0x10, INT, 0)]);
+        let views = crowd_views(&memory, count as usize);
+        for (index, &view) in views.iter().enumerate() {
+            memory.instance_at(view, [soldier, drone][index % 2]);
+            memory.put(view + 0x10, &(index as i32 + 100).to_le_bytes());
+            if index % 2 == 0 {
+                memory.pointer(view + 0x18, views[0]);
+            }
+        }
+        memory
+    }
+
+    fn crowd_views(memory: &UnityMemory, count: usize) -> Vec<u64> {
+        let listed = inspect_unity_objects(memory, &scene_role(), None, count).unwrap();
+        let listed = listed["objects"].as_array().unwrap();
+        assert_eq!(listed.len(), count);
+        let view = |entry: &Value| parse_num(entry["view"].as_str().unwrap()).unwrap();
+        listed.iter().map(view).collect()
+    }
+
+    #[test]
+    fn a_managed_operation_reports_what_the_inspection_does() {
+        let memory = managed_crowd(2);
+        let views = crowd_views(&memory, 2);
+        let ops = json!([
+            {"op": "unity_managed", "addr": views[0]},
+            {"id": "units", "op": "unity_objects", "select": ["view_count"]},
+            {"id": "drone", "op": "unity_managed", "addr": "$units.objects[1].view", "select": ["type.name"]},
+            {"id": "one", "op": "unity_object", "addr": format!("0x{:x}", views[0])},
+            {"id": "soldier", "op": "unity_managed", "addr": {"from": "one", "path": "view"}},
+            {"op": "unity_managed", "addr": "$soldier.fields[1].value.address"},
+            // A `select` does not hide the rest of a managed report from a reference.
+            {"op": "unity_managed", "addr": "$drone.object"},
+            // The int has no address, and the other field has one.
+            {"op": "unity_managed", "addr": "$soldier.fields[*].value.address"},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(managed_crowd(2)), Ok(scene_role()));
+        assert_eq!(report["succeeded"], 8, "{report:#}");
+        let results = &report["results"];
+        let soldier = inspect_managed_object(&memory, views[0]);
+        let drone = inspect_managed_object(&memory, views[1]);
+        assert_eq!(soldier["type"]["name"], "Soldier", "{soldier:#}");
+        assert_eq!(soldier["fields"][0]["value"], 100);
+        assert_eq!(drone["fields"][0]["value"], 101, "{drone:#}");
+        assert_eq!(results[0]["op"], "unity_managed");
+        for index in [0, 4, 5] {
+            assert_eq!(results[index]["value"], soldier);
+        }
+        assert_eq!(results[2]["value"], json!({"type.name": "Drone"}));
+        assert_eq!(results[6]["value"], drone);
+        let each = &results[7]["value"];
+        assert_eq!(
+            (&each["succeeded"], &each["failed"]),
+            (&json!(1), &json!(1))
+        );
+        assert_eq!(each["items"][0]["code"], "BadReference");
+        assert_eq!(each["items"][1]["value"], soldier);
+
+        // Without a reference to the scene, its role is not needed.
+        let ops = json!([{"op": "unity_managed", "addr": views[0]}]);
+        let (_, loaded) = unity_batch(&ops, Box::new(managed_crowd(2)), Ok(scene_role()));
+        assert_eq!(loaded, 0);
+    }
+
+    #[test]
+    fn a_wildcard_inspects_1_to_256_managed_objects_on_one_target() {
+        const PARTS: [&str; 3] = [
+            "type",
+            "fields[0].value",
+            "fields[1].value.managed_type.name",
+        ];
+        for count in [1, 256] {
+            let ops = json!([
+                {"id": "units", "op": "unity_objects", "limit": count},
+                {"op": "unity_managed", "addr": "$units.objects[*].view"},
+                {"id": "some", "op": "unity_managed", "addr": "$units.objects[*].view", "select": PARTS},
+                {"op": "unity_managed", "addr": "$some.items[*].value.object", "select": ["ok"]},
+            ]);
+            let memory = managed_crowd(count);
+            let views = crowd_views(&memory, count as usize);
+            // This also asserts that the target is opened once.
+            let (report, loaded) =
+                unity_batch(&ops, Box::new(managed_crowd(count)), Ok(scene_role()));
+            assert_eq!((loaded, &report["succeeded"]), (1, &json!(4)));
+            for index in [1, 2, 3] {
+                let result = &report["results"][index];
+                assert_eq!(result["references"][0]["count"], count);
+                assert_eq!(result["value"]["succeeded"], count);
+                assert_eq!(
+                    result["value"]["items"].as_array().unwrap().len(),
+                    views.len()
+                );
+            }
+            for (index, view) in views.into_iter().enumerate() {
+                let item = |op: usize| &report["results"][op]["value"]["items"][index];
+                let object = inspect_managed_object(&memory, view);
+                let whole = json!({"index": index, "ok": true, "value": object});
+                assert_eq!(item(1), &whole);
+                let part = item(2);
+                assert_eq!(part["value"]["type"], object["type"]);
+                assert_eq!(part["value"]["fields[0].value"], index + 100);
+                // A class without the field does not fail, and says so.
+                if index % 2 == 0 {
+                    assert_eq!(part["value"][PARTS[2]], "Soldier", "{part:#}");
+                    assert!(part.get("missing").is_none());
+                } else {
+                    assert_eq!(part["value"].as_object().unwrap().len(), 2);
+                    assert_eq!(part["missing"][0]["path"], PARTS[2]);
+                }
+            }
+        }
+
+        let ops = json!([
+            {"id": "list", "op": "modules", "select": ["count"]},
+            {"op": "unity_managed", "addr": "$list.modules[*].base"},
+        ]);
+        // That root panics if it is read.
+        let (report, _) = unity_batch(&ops, Box::new(ManyModules(257)), no_scene_role());
+        let refused = &report["results"][1];
+        assert_failed_result(refused);
+        assert_eq!(refused["code"], "TooManyItems");
+        assert!(refused.get("value").is_none());
+    }
+
+    #[test]
+    fn a_managed_address_that_is_not_one_fails_alone() {
+        let mut memory = managed_crowd(2);
+        let view = crowd_views(&memory, 2)[0];
+        let table = memory.allocate(0x40);
+        for (index, word) in [view, 0, 0x10, view + 4, NATIVE, view]
+            .into_iter()
+            .enumerate()
+        {
+            memory.pointer(table + index as u64 * 8, word);
+        }
+        let native = inspect_managed_object(&memory, NATIVE);
+        assert_eq!(native["ok"], false);
+        assert!(native["type_error"].is_object(), "{native:#}");
+        let soldier = inspect_managed_object(&memory, view);
+        let layout = "a=0:ptr,b=8:ptr,c=0x10:ptr,d=0x18:ptr,e=0x20:ptr,f=0x28:ptr";
+        let ops = json!([
+            {"id": "s", "op": "struct", "addr": table, "layout": layout},
+            {"op": "unity_managed", "addr": "$s.fields[*].value"},
+            {"op": "unity_managed", "addr": "$s.fields[3].value"},
+            {"id": "one", "op": "unity_object", "addr": view},
+            {"op": "unity_managed", "addr": "$one.native_transform"},
+            {"op": "unity_managed", "addr": NATIVE, "select": ["type", "ok"]},
+            {"op": "unity_managed", "addr": view},
+        ]);
+        let (report, _) = unity_batch(&ops, Box::new(memory), no_scene_role());
+        assert_eq!(
+            (&report["succeeded"], &report["failed"]),
+            (&json!(6), &json!(1))
+        );
+        let results = &report["results"];
+        let items = &results[1]["value"]["items"];
+        for index in [0, 5] {
+            assert_eq!(items[index]["value"], soldier);
+        }
+        for bad in [&items[1], &items[2], &items[3], &results[2]] {
+            assert_failed_result(bad);
+            assert_eq!(bad["code"], "BadReference", "{bad}");
+        }
+        let message = items[3]["message"].as_str().unwrap();
+        assert!(message.contains("not an aligned user-space address"));
+        // What is there has no class, which is a report as in the single command.
+        assert_eq!(items[4], json!({"index": 4, "ok": true, "value": native}));
+        let value = &results[4]["value"];
+        assert_eq!(value["ok"], false, "{value}");
+        assert!(value["type_error"].is_object(), "{value}");
+        assert_eq!(results[5]["value"], json!({"ok": false}));
+        assert_eq!(results[5]["missing"][0]["path"], "type");
+        assert_eq!(results[6]["value"], soldier);
+    }
+
+    #[test]
+    fn managed_operations_do_not_share_a_class_index() {
+        // Each has an enum that is looked up by its handle, that of `Broken` without success.
+        // `Plain` needs no lookup.
+        let mut memory = unity_scene();
+        let base = memory.class("System", "Object", 0);
+        let value = memory.class("System", "ValueType", base);
+        let parent = memory.class("System", "Enum", value);
+        let metadata = memory.metadata(600);
+        memory.load(&metadata, 0, base, 0x1c << 16);
+        let mut objects = Vec::new();
+        for (slot, name, mode) in [
+            (1, "First", "FirstMode"),
+            (3, "Broken", "BrokenMode"),
+            (5, "Second", "SecondMode"),
+        ] {
+            let owner = memory.class("Game", name, base);
+            let class = memory.class("Game", mode, parent);
+            memory.load(&metadata, slot, owner, CLASS);
+            let handle = memory.load(&metadata, slot + 1, class, VALUE);
+            memory.fields(class, &[("value__", 0x10, INT, 0)]);
+            memory.fields(owner, &[("mode", 0x10, VALUE, handle)]);
+            if name == "Broken" {
+                memory.pointer(class + 0x78, 0);
+            }
+            let object = memory.instance(owner);
+            memory.put(object + 0x10, &[slot as u8]);
+            objects.push(object);
+        }
+        let plain = memory.class("Game", "Plain", base);
+        memory.fields(plain, &[("mode", 0x10, INT, 0)]);
+        objects.push(memory.instance(plain));
+
+        let alone: Vec<Value> = objects
+            .iter()
+            .map(|object| inspect_managed_object(&memory, *object))
+            .collect();
+        let enum_name = |report: &Value| report["fields"][0]["value"]["enum_type"]["name"].clone();
+        assert_eq!(enum_name(&alone[0]), "FirstMode", "{:#}", alone[0]);
+        assert_eq!(enum_name(&alone[2]), "SecondMode", "{:#}", alone[2]);
+        let state = &alone[1]["fields"][0]["value_state"];
+        assert_eq!(state, "value_type_unresolved");
+        assert!(alone[1]["class_index"]["errors"].is_array());
+        assert!(alone[2]["class_index"].is_object());
+        assert!(alone[2]["class_index"].get("errors").is_none());
+        assert!(alone[3].get("class_index").is_none());
+
+        // In any order and however often, each is reported as if it was the only one.
+        let order = [1, 0, 3, 2, 1, 2, 0, 3];
+        let table = memory.allocate(order.len() * 8);
+        let mut layout = Vec::new();
+        for (at, index) in order.into_iter().enumerate() {
+            memory.pointer(table + at as u64 * 8, objects[index]);
+            layout.push(format!("f{at}={}:ptr", at * 8));
+        }
+        let mut ops = vec![
+            json!({"id": "s", "op": "struct", "addr": table, "layout": layout.join(",")}),
+            json!({"op": "unity_managed", "addr": "$s.fields[*].value"}),
+        ];
+        ops.extend(order.map(|index| json!({"op": "unity_managed", "addr": objects[index]})));
+        let (report, _) = unity_batch(&json!(ops), Box::new(memory), no_scene_role());
+        assert_eq!(report["failed"], 0, "{report:#}");
+        let results = &report["results"];
+        for (at, index) in order.into_iter().enumerate() {
+            let item = &results[1]["value"]["items"][at];
+            assert_eq!(item["value"], alone[index], "{at}");
+            assert_eq!(results[at + 2]["value"], alone[index], "{at}");
+        }
     }
 
     #[test]
@@ -3434,6 +3723,16 @@ mod tests {
             json!({"op": "unity_object", "addr": "zz"}),
             json!({"op": "unity_object", "addr": null}),
             json!({"op": "unity_object", "addr": 1, "module": "a.dll"}),
+            json!({"op": "unity_managed"}),
+            json!({"op": "unity-managed", "addr": "0x10000"}),
+            json!({"op": "unity_managed", "addr": "zz"}),
+            json!({"op": "unity_managed", "addr": ""}),
+            json!({"op": "unity_managed", "addr": null}),
+            json!({"op": "unity_managed", "addr": 0}),
+            json!({"op": "unity_managed", "addr": "0x10"}),
+            json!({"op": "unity_managed", "addr": "0x10004"}),
+            json!({"op": "unity_managed", "addr": "0x7fffffff0000"}),
+            json!({"op": "unity_managed", "addr": "0x10000", "limit": 1}),
         ] {
             // A good operation before it does not get the target opened either.
             let message = refused(&json!([{"op": "modules"}, op]).to_string());

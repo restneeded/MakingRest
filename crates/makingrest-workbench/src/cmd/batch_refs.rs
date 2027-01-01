@@ -2,7 +2,8 @@
 //! `{"from": "id", "path": "path"}` stands for a number in the `value` of an earlier
 //! operation. Everything but that number is checked before the target is opened.
 //!
-//! In `addr` of `unity_object` one index can be `[*]`, which stands for every item of a list.
+//! In `addr` of `unity_object` and `unity_managed` one index can be `[*]`, which stands for every
+//! item of a list.
 //! `select` uses the same paths to name the parts of a `value` that are reported.
 
 use makingrest_wbcore::{TypedFailure, WbResult};
@@ -20,7 +21,7 @@ pub(super) const MAX_ITEMS: usize = 256;
 /// Most paths of one `select`.
 const MAX_SELECTED: usize = 32;
 
-const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object` also takes one [*], such as \"$units.objects[*].view\"";
+const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object` and `unity_managed` also takes one [*], such as \"$units.objects[*].view\"";
 
 const SELECT_SYNTAX: &str = "write `select` as an array of 1 to 32 different paths in the operation's `value`, such as [\"view\", \"hierarchy.nodes[0].name\"]";
 
@@ -129,6 +130,11 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// Whether an operation is one whose `addr` can have a `[*]`.
+fn takes_each(op: &str) -> bool {
+    matches!(op, "unity_object" | "unity_managed")
+}
+
 /// Finds the references of operation `index` and puts a number that is valid everywhere in
 /// the place of each, so that the rest of the operation can be checked.
 pub(super) fn take_references(
@@ -136,11 +142,19 @@ pub(super) fn take_references(
     index: usize,
     ids: &[Option<String>],
 ) -> WbResult<Vec<Reference>> {
-    let fields: &[&'static str] = match op.get("op").and_then(Value::as_str) {
+    let name = op.get("op").and_then(Value::as_str);
+    let expands = name.is_some_and(takes_each);
+    // `unity_managed` refuses an address that no object can have.
+    let placeholder = if name == Some("unity_managed") {
+        0x10000
+    } else {
+        1
+    };
+    let fields: &[&'static str] = match name {
         Some("read") => &["rva", "addr", "len"],
         Some("ptr") => &["base", "len"],
         Some("struct") => &["ptr", "rva", "addr"],
-        Some("unity_object") => &["addr"],
+        Some("unity_object" | "unity_managed") => &["addr"],
         _ => &[],
     };
     let mut slots: Vec<Slot> = fields
@@ -192,10 +206,10 @@ pub(super) fn take_references(
         let path = parse_path(path).map_err(|why| bad_path(&why))?;
         match path.iter().filter(|part| **part == Part::Each).count() {
             0 => {}
-            1 if op.get("op").is_some_and(|name| name == "unity_object") => {}
+            1 if expands => {}
             1 => {
                 return Err(bad_path(
-                    "has the index [*], which only `addr` of `unity_object` takes",
+                    "has the index [*], which only `addr` of `unity_object` and `unity_managed` takes",
                 ));
             }
             _ => return Err(bad_path("has more than one index [*]")),
@@ -208,7 +222,7 @@ pub(super) fn take_references(
             address: slot == Slot::Field("addr")
                 || matches!(slot, Slot::Field("base" | "ptr")) && !in_module,
         });
-        slot.put(op, 1);
+        slot.put(op, placeholder);
     }
     Ok(found)
 }
@@ -400,9 +414,10 @@ impl Reference {
             return Ok(());
         }
         let lists: &[&str] = match source {
-            "unity_object" if expanded => &["items"],
+            _ if expanded => &["items"],
             "unity_object" => &["hierarchy"],
             "unity_objects" => &["objects"],
+            "unity_managed" => &["fields", "classes"],
             "modules" => &["modules"],
             "regions" => &["regions"],
             "struct" => &["fields"],
