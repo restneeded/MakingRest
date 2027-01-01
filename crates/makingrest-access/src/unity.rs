@@ -1731,6 +1731,17 @@ fn inspect_list(
 /// Animator is an error too, and so are more than 4096 bindings that would have to be searched. There
 /// is neither with one of the two errors of the avatar.
 ///
+/// `layers` is what each layer of the controller that plays is in now, whether the Animator is
+/// enabled or not, and null if none plays. There are at most 32, and `layers_truncated` says whether
+/// it has more. Each has its `index`, its `weight`, which is 1 for the first as in Unity, and the
+/// `current` state with its `name_hash`, `full_path_hash`, `normalized_time` and whether it has
+/// `loop`, null if the layer has no states. If it is `in_transition`, it also has the `next` state and
+/// the `transition` with its `normalized_time`, `duration` and `has_fixed_duration`. Both are null
+/// otherwise. All layers play at once, and none is the active one. An `animator_layers_error` instead
+/// of them leaves the rest. It is `UninitializedUnityAnimator` if the controller has no state yet, and
+/// `UnityAnimatorChanged` if the states changed each time while they were read. There is neither if
+/// the native object or the version of Unity is not certain.
+///
 /// `layer` is a number from 0 to 31 and `tag` the numeric ID of the tag, whose text only Unity's
 /// TagManager has. `active_self` is the GameObject's own state. Each can be a `layer_error`,
 /// `tag_error` or `active_error` instead, which does not change `ok`.

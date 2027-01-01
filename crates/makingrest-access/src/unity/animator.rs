@@ -13,9 +13,11 @@
 //! and have the same code in both players. Its virtual `Avatar::CheckConsistency` starts with the
 //! same checks, on the same offsets.
 //!
-//! Which Transforms are the human bones of an Animator is in `human_bones`.
+//! Which Transforms are the human bones of an Animator is in `human_bones`, and which states its
+//! layers play in `layers`.
 
 mod human_bones;
+mod layers;
 
 use super::behaviour::first_base;
 use super::native::{Kind, Subject, identity};
@@ -149,9 +151,10 @@ pub(super) fn is_animator(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 
 /// Adds the `animator` state of the managed Animator at `object`, whose class is at `class`.
 /// `listed` is the native component that led to the object, if one did. A controller or an avatar
-/// that is not certain is an error of its own instead, and there is no state if neither is. An avatar
-/// that is certain has its flags beside it, null if it is not set, or an error of their own. With
-/// those are the human bones, null if the Avatar is not human, or an error of their own.
+/// that is not certain is an error of its own instead. An avatar that is certain has its flags beside
+/// it, null if it is not set, or an error of their own. With those are the human bones, null if the
+/// Avatar is not human, or an error of their own. The layers depend on none of these. They are null if
+/// no controller plays, or an error of their own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -179,6 +182,14 @@ pub(super) fn add_state(
             }
             Err(error) => out[error_name] = error,
         }
+    }
+    match layers::read(root, native) {
+        Ok(Some(found)) => {
+            out["animator"]["layers"] = json!(found.layers);
+            out["animator"]["layers_truncated"] = json!(found.truncated);
+        }
+        Ok(None) => out["animator"]["layers"] = Value::Null,
+        Err(error) => out["animator_layers_error"] = error,
     }
 }
 
@@ -276,6 +287,42 @@ fn offset_pointer(
         return Err(AVATAR_STATE.invalid(stage, address, message));
     }
     Ok(Some(target))
+}
+
+/// Where the distances (i32) between the parts of the code at `code` lead, or `None` if it is not
+/// exactly these.
+fn targets(
+    root: &dyn MemoryAccess,
+    code: u64,
+    parts: &[&[u8]],
+    stage: &'static str,
+) -> Result<Option<Vec<u64>>, Value> {
+    let size = parts.iter().map(|part| part.len() + 4).sum::<usize>() - 4;
+    let bytes = unity_bytes(root, code, 0, size, stage)?;
+    let mut targets = Vec::new();
+    let mut at = 0;
+    for part in parts {
+        if at > 0 {
+            let distance = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            at += 4;
+            let target = (code + at as u64).wrapping_add_signed(distance.into());
+            if !USER_SPACE.contains(&target) {
+                let message = "the code does not lead to a user-space address";
+                return Err(ANIMATOR.invalid(stage, code, message));
+            }
+            targets.push(target);
+        }
+        if !bytes[at..].starts_with(part) {
+            return Ok(None);
+        }
+        at += part.len();
+    }
+    Ok(Some(targets))
+}
+
+fn with_value(mut error: Value, value: Value) -> Value {
+    error["value"] = value;
+    error
 }
 
 const CONTROLLER_ERROR: &str = "animator_controller_error";

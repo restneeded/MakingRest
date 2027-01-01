@@ -101,7 +101,13 @@ pub enum MemCmd {
     /// `human_bones` are null unless the avatar is human, and else the 55 bones in the order of
     /// Unity's internal slots: each has its `name` in `HumanBodyBones`, its number there as
     /// `human_body_bone`, and its native `transform`, null where none is mapped. An
-    /// `animator_human_bones_error`, as while Unity has yet to bind them, leaves the rest.
+    /// `animator_human_bones_error`, as while Unity has yet to bind them, leaves the rest. Its
+    /// `layers` are what up to 32 layers of the controller play now, all at once, with
+    /// `layers_truncated` if there are more, and null if no controller plays. Each has its `index`,
+    /// `weight`, `current` state (`name_hash`, `full_path_hash`, `normalized_time` and `loop`) and
+    /// `in_transition`, and in one the `next` state and the `transition` (`normalized_time`,
+    /// `duration` and `has_fixed_duration`). An `animator_layers_error`, as while the controller has
+    /// no state yet, leaves the rest.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

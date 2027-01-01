@@ -6,6 +6,7 @@ use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde_json::{Value, json};
 use std::ops::Range;
+use std::sync::Mutex;
 use unity_memory::*;
 
 /// Memory that fails any read of `hole`.
@@ -55,6 +56,7 @@ const PARTS: [(&str, &str, u64); 2] = [
 
 const STATE_ERROR: &str = "animator_avatar_state_error";
 const BONES_ERROR: &str = "animator_human_bones_error";
+const LAYERS_ERROR: &str = "animator_layers_error";
 
 struct Scene {
     memory: UnityMemory,
@@ -109,6 +111,7 @@ impl Scene {
             }
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
+            assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
         }
         component["animator"].clone()
     }
@@ -127,6 +130,7 @@ impl Scene {
                 assert!(report.get(error).is_none(), "{report}");
             }
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
+            assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report[STATE_ERROR].is_object(), "{report}");
             report[STATE_ERROR].clone()
         })
@@ -138,14 +142,18 @@ impl Scene {
         let (_, error, _) = PARTS[part];
         let (other, other_error, _) = PARTS[1 - part];
         let mut wanted = Scene::new().state(index);
-        // The flags and the bones of an avatar are only there with it.
+        // The flags and the bones of an avatar are only there with it, and the layers always.
         let state = wanted.as_object_mut().unwrap();
-        state.retain(|name, _| name.starts_with(other) || part == 0 && name == "human_bones");
+        state.retain(|name, _| {
+            let bones = part == 0 && name == "human_bones";
+            name.starts_with(other) || name.starts_with("layers") || bones
+        });
         self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
             assert!(report.get(other_error).is_none(), "{report}");
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
+            assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             assert!(report[error].is_object(), "{report}");
             report[error].clone()
         })
@@ -158,6 +166,7 @@ impl Scene {
             assert!(report.get("animator").is_none(), "{report}");
             assert!(report.get(STATE_ERROR).is_none(), "{report}");
             assert!(report.get(BONES_ERROR).is_none(), "{report}");
+            assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
             let [controller, avatar] = PARTS.map(|(_, error, _)| &report[error]);
             assert!(controller.is_object(), "{report}");
             assert_eq!(controller, avatar);
@@ -188,6 +197,8 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "avatar_valid": true,
             "avatar_human": version == 0,
             "human_bones": (version == 0).then(|| scene.bones()),
+            "layers": played_layers(),
+            "layers_truncated": false,
         });
         assert_eq!(scene.state(version), plain);
         // One of a class of the game, with an override controller.
@@ -200,6 +211,8 @@ fn an_animator_has_its_controller_and_avatar_in_each_version() {
             "avatar_valid": null,
             "avatar_human": null,
             "human_bones": null,
+            "layers": played_layers(),
+            "layers_truncated": false,
         });
         assert_eq!(scene.state(version + 1), custom);
         let [component, _] = scene.reports(version + 1, 0..0);
@@ -223,6 +236,8 @@ fn what_is_not_set_is_null() {
             "avatar_valid": null,
             "avatar_human": null,
             "human_bones": null,
+            "layers": played_layers(),
+            "layers_truncated": false,
         });
         assert_eq!(scene.state(index), none);
         // Nothing is looked up then, so that the map does not matter.
@@ -312,7 +327,8 @@ fn only_the_right_native_types_are_accepted() {
     scene.set(0, ANIMATOR_CONTROLLER, AVATAR_ID);
     scene.set(0, ANIMATOR_AVATAR, CONTROLLER_ID);
     for report in scene.reports(0, 0..0) {
-        assert!(report.get("animator").is_none(), "{report}");
+        let layers = json!({"layers": played_layers(), "layers_truncated": false});
+        assert_eq!(report["animator"], layers, "{report}");
         assert_eq!(report["animator_controller_error"]["type_id"], 90);
         assert_eq!(report["animator_avatar_error"]["type_id"], 91);
         assert!(report.get(STATE_ERROR).is_none(), "{report}");
@@ -532,6 +548,7 @@ fn another_behaviour_has_nothing_of_an_animator() {
             "animator_avatar_error",
             STATE_ERROR,
             BONES_ERROR,
+            LAYERS_ERROR,
         ] {
             assert!(report.get(name).is_none(), "{report}");
         }
@@ -583,7 +600,7 @@ impl Scene {
         state.remove("human_bones").unwrap();
         let [error, other] = self.reports(index, hole).map(|report| {
             assert_eq!(report["animator"], wanted, "{report}");
-            for error in [PARTS[0].1, PARTS[1].1, STATE_ERROR] {
+            for error in [PARTS[0].1, PARTS[1].1, STATE_ERROR, LAYERS_ERROR] {
                 assert!(report.get(error).is_none(), "{report}");
             }
             report[BONES_ERROR].clone()
@@ -996,5 +1013,579 @@ fn bindings_of_another_version_of_unity_are_not_guessed() {
         scene.memory.pointer(slot, 0);
         let error = scene.bones_error(index, 0..0);
         check(&error, STAGE, slot, "InvalidUnityAnimator");
+    }
+}
+
+const LAYERS: &str = "animator_layers";
+const INVALID: &str = "InvalidUnityAnimator";
+const UNINITIALIZED: &str = "UninitializedUnityAnimator";
+/// What is no finite number, and how an error has it.
+const NOT_FINITE: [(f32, &str); 3] = [
+    (f32::NAN, "NaN"),
+    (f32::INFINITY, "inf"),
+    (f32::NEG_INFINITY, "-inf"),
+];
+
+/// What the reader has to say of the layers of [`played`].
+fn played_layers() -> Value {
+    let still = |index: usize, weight: f32| {
+        json!({
+            "index": index,
+            "weight": weight,
+            "current": {
+                "name_hash": 1001,
+                "full_path_hash": i32::MIN + 1001,
+                "normalized_time": 12.75,
+                "loop": true,
+            },
+            "next": null,
+            "in_transition": false,
+            "transition": null,
+        })
+    };
+    let moving = json!({
+        "index": 1,
+        "weight": 0.5,
+        "current": {
+            "name_hash": 2002,
+            "full_path_hash": i32::MIN + 2002,
+            "normalized_time": 0.5,
+            "loop": false,
+        },
+        "next": {
+            "name_hash": 2000,
+            "full_path_hash": i32::MIN + 2000,
+            "normalized_time": 0.125,
+            "loop": false,
+        },
+        "in_transition": true,
+        "transition": {"normalized_time": 0.375, "duration": 0.25, "has_fixed_duration": true},
+    });
+    // The weight of the first is not what the memory has.
+    json!([still(0, 1.0), moving, still(2, 0.25)])
+}
+
+/// The state of an Animator without its layers.
+fn without_layers(mut state: Value) -> Value {
+    let all = state.as_object_mut().unwrap();
+    all.remove("layers").unwrap();
+    all.remove("layers_truncated");
+    state
+}
+
+impl Scene {
+    fn playing(&self, index: usize) -> &Playing {
+        &self.animators.playing[index]
+    }
+
+    /// Lets an Animator play something else.
+    fn play(&mut self, index: usize, layers: &[(u32, f32)], machines: &[Machine]) {
+        let native = self.native(index);
+        self.animators.playing[index] = self.memory.play(native, index / 2, layers, machines);
+        self.memory.allocate(0x200);
+    }
+
+    /// The error of the layers, which is the same in both reports. The rest is as in a good scene.
+    #[track_caller]
+    fn layers_error(&self, index: usize, hole: Range<u64>) -> Value {
+        let wanted = without_layers(Scene::new().state(index));
+        let [error, other] = self.reports(index, hole).map(|report| {
+            assert_eq!(report["animator"], wanted, "{report}");
+            for error in [PARTS[0].1, PARTS[1].1, STATE_ERROR, BONES_ERROR] {
+                assert!(report.get(error).is_none(), "{report}");
+            }
+            report[LAYERS_ERROR].clone()
+        });
+        assert!(error.is_object(), "{error}");
+        assert_eq!(error, other);
+        error
+    }
+}
+
+#[test]
+fn every_layer_has_its_own_state_in_each_version() {
+    for index in 0..4 {
+        let mut scene = Scene::new();
+        let state = scene.state(index);
+        assert_eq!(state["layers"], played_layers());
+        assert_eq!(state["layers_truncated"], false);
+        // A disabled Animator keeps what it has.
+        scene.memory.put(scene.native(index) + 0x28, &[0]);
+        let [component, _] = scene.reports(index, 0..0);
+        assert_eq!(component["enabled"], false, "{component}");
+        assert_eq!(scene.state(index), state);
+    }
+}
+
+#[test]
+fn a_transition_is_what_the_memory_has_of_it() {
+    for index in 0..4 {
+        let (layers, mut machines) = played();
+        // Both state machines are in a transition, one of them to the state it is in.
+        machines[0].next = (1, -0.25);
+        machines[0].transition = Some((0.0, 2.5, false));
+        let mut scene = Scene::new();
+        scene.play(index, &layers, &machines);
+        let found = scene.state(index)["layers"].clone();
+        for layer in [0, 2] {
+            let mut next = found[layer]["current"].clone();
+            next["normalized_time"] = json!(-0.25);
+            assert_eq!(found[layer]["next"], next);
+            assert_eq!(found[layer]["in_transition"], true);
+            let transition =
+                json!({"normalized_time": 0.0, "duration": 2.5, "has_fixed_duration": false});
+            assert_eq!(found[layer]["transition"], transition);
+        }
+        assert_eq!(found[1], played_layers()[1]);
+
+        // None is, whatever is left of the last.
+        machines[0].transition = None;
+        machines[1].transition = None;
+        scene.play(index, &layers, &machines);
+        let mut wanted = played_layers();
+        wanted[1]["next"] = Value::Null;
+        wanted[1]["transition"] = Value::Null;
+        wanted[1]["in_transition"] = json!(false);
+        assert_eq!(scene.state(index)["layers"], wanted);
+    }
+}
+
+#[test]
+fn at_most_32_layers_are_read() {
+    let (_, machines) = played();
+    for index in [0, 2] {
+        for count in [0, 1, 31, 32, 33, 1000] {
+            let weight = |layer: usize| layer as f32 / 64.0;
+            let layers: Vec<_> = (0..count).map(|at| (at as u32 % 2, weight(at))).collect();
+            let mut scene = Scene::new();
+            scene.play(index, &layers, &machines);
+            let state = scene.state(index);
+            assert_eq!(state["layers_truncated"], count > 32);
+            let found = state["layers"].as_array().unwrap();
+            assert_eq!(found.len(), count.min(32));
+            for (at, layer) in found.iter().enumerate() {
+                let mut wanted = played_layers()[at % 2].clone();
+                wanted["index"] = json!(at);
+                wanted["weight"] = json!(if at == 0 { 1.0 } else { weight(at) });
+                assert_eq!(layer, &wanted);
+            }
+        }
+        let mut scene = Scene::new();
+        let at = scene.playing(index).constant;
+        for count in [-1, i32::MIN] {
+            scene.memory.put(at, &count.to_le_bytes());
+            let error = scene.layers_error(index, 0..0);
+            check(&error, LAYERS, at, INVALID);
+            assert_eq!(error["value"], count, "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_state_machine_without_states_is_in_none() {
+    let (layers, mut machines) = played();
+    machines[0].states = 0;
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        scene.play(index, &layers, &machines);
+        let mut wanted = played_layers();
+        for layer in [0, 2] {
+            wanted[layer]["current"] = Value::Null;
+        }
+        assert_eq!(scene.state(index)["layers"], wanted);
+    }
+}
+
+#[test]
+fn weights_and_times_are_finite() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let (weights, memory) = (
+            scene.playing(index).weights,
+            scene.playing(index).machines[1].0,
+        );
+        for (at, path) in [
+            (weights + 4, "/1/weight"),
+            (memory + 0x34, "/1/current/normalized_time"),
+            (memory + 0x38, "/1/next/normalized_time"),
+            (memory + 0x6c, "/1/transition/normalized_time"),
+            (memory + 0x70, "/1/transition/duration"),
+        ] {
+            let old = scene.memory.word(at) as u32;
+            for value in [0.0, -0.5, 1e-40, f32::MAX, f32::MIN] {
+                scene.memory.put(at, &value.to_le_bytes());
+                let mut wanted = played_layers();
+                *wanted.pointer_mut(path).unwrap() = json!(value);
+                assert_eq!(scene.state(index)["layers"], wanted, "{path}");
+            }
+            for (value, text) in NOT_FINITE {
+                scene.memory.put(at, &value.to_le_bytes());
+                let error = scene.layers_error(index, 0..0);
+                check(&error, LAYERS, at, INVALID);
+                assert_eq!(error["value"], text, "{error}");
+                assert_eq!(error["layer"], 1, "{error}");
+            }
+            scene.memory.put(at, &old.to_le_bytes());
+        }
+        // Unity does not look at the weight of the first.
+        for value in [f32::NAN, 0.5] {
+            scene.memory.put(weights, &value.to_le_bytes());
+            assert_eq!(scene.state(index)["layers"], played_layers());
+        }
+    }
+}
+
+#[test]
+fn an_animator_that_plays_no_controller_has_null() {
+    for index in 0..4 {
+        for offset in [0x168, 0x498] {
+            let mut scene = Scene::new();
+            let mut wanted = without_layers(scene.state(index));
+            wanted["layers"] = Value::Null;
+            scene.memory.pointer(scene.native(index) + offset, 0);
+            assert_eq!(scene.state(index), wanted);
+        }
+    }
+}
+
+#[test]
+fn a_controller_that_is_not_initialized_is_an_error() {
+    for index in 0..4 {
+        let good = Scene::new();
+        let playing = good.playing(index);
+        for (at, value) in [
+            (playing.handles, 0),
+            (playing.node + 0x20, 8),
+            (playing.playable + 0x128, 0),
+        ] {
+            let mut scene = Scene::new();
+            scene.memory.pointer(at, value);
+            check(&scene.layers_error(index, 0..0), LAYERS, at, UNINITIALIZED);
+        }
+    }
+}
+
+#[test]
+fn what_cannot_lead_to_the_layers_is_an_error() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let playing = scene.playing(index);
+        let (constant, memory, table) = (playing.constant, playing.memory, playing.table);
+        let machine = playing.machines[0].1;
+        for at in [
+            scene.native(index) + 0x488,
+            playing.handles,
+            playing.node + 0x28,
+            playing.playable + 0x100,
+            playing.playable + 0x118,
+            playing.playable + 0x128,
+        ] {
+            let old = scene.memory.word(at);
+            for pointer in [UNREADABLE, old + 4, u64::MAX] {
+                scene.memory.pointer(at, pointer);
+                check(&scene.layers_error(index, 0..0), LAYERS, at, INVALID);
+            }
+            scene.memory.pointer(at, old);
+        }
+        // Something else plays.
+        let initialized = scene.memory.word(table);
+        scene.memory.pointer(table, initialized + 0x10);
+        check(&scene.layers_error(index, 0..0), LAYERS, table, INVALID);
+        scene.memory.pointer(table, initialized);
+
+        let follow = |at: u64| at.wrapping_add(scene.memory.word(at));
+        let arrays = [
+            constant + 8,
+            constant + 0x18,
+            memory + 8,
+            memory + 0x18,
+            machine + 8,
+        ];
+        let [layers, machines, memories, _, states] = arrays.map(follow);
+        // The first state machine is in its second state.
+        let items = [layers, machines, memories, states + 8];
+        for at in arrays.into_iter().chain(items) {
+            let old = scene.memory.word(at);
+            for distance in [0, 1, UNREADABLE.wrapping_sub(at), u64::MAX - at] {
+                scene.memory.pointer(at, distance);
+                check(&scene.layers_error(index, 0..0), LAYERS, at, INVALID);
+            }
+            scene.memory.pointer(at, old);
+        }
+        assert_eq!(scene.state(index)["layers"], played_layers());
+    }
+}
+
+#[test]
+fn states_and_flags_that_cannot_be_are_errors() {
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let (memory, _, states) = &scene.playing(index).machines[1];
+        let (memory, state) = (*memory, states[2]);
+        for (at, value) in [
+            (memory + 0x18, 3),
+            (memory + 0x18, u32::MAX),
+            (memory + 0x1c, 3),
+            (memory + 0x1c, u32::MAX),
+        ] {
+            let old = scene.memory.word(at) as u32;
+            scene.memory.put(at, &value.to_le_bytes());
+            let error = scene.layers_error(index, 0..0);
+            check(&error, LAYERS, at, INVALID);
+            assert_eq!(error["value"], value, "{error}");
+            assert_eq!(error["layer"], 1, "{error}");
+            scene.memory.put(at, &old.to_le_bytes());
+        }
+        for at in [memory + 0x79, memory + 0x7c, state + 0x5a] {
+            let old = scene.memory.word(at) as u8;
+            for value in [2, 0xff] {
+                scene.memory.put(at, &[value]);
+                let error = scene.layers_error(index, 0..0);
+                check(&error, LAYERS, at, INVALID);
+                assert_eq!(error["value"], value, "{error}");
+                assert_eq!(error["layer"], 1, "{error}");
+            }
+            scene.memory.put(at, &[old]);
+        }
+        // There is no such state machine.
+        let layer = scene.playing(index).layers[2];
+        scene.memory.put(layer, &u32::MAX.to_le_bytes());
+        let error = scene.layers_error(index, 0..0);
+        assert_eq!(error["error"]["code"], "ReadFailed", "{error}");
+    }
+}
+
+#[test]
+fn layers_that_cannot_be_read_leave_the_rest() {
+    for index in [0, 2] {
+        let scene = Scene::new();
+        let (native, playing) = (scene.native(index), scene.playing(index));
+        let (memory, constant, states) = &playing.machines[0];
+        for at in [
+            native + 0x168,
+            native + 0x488,
+            playing.handles,
+            playing.node + 0x20,
+            playing.playable + 0x100,
+            playing.table,
+            playing.constant,
+            playing.constant + 8,
+            playing.memory + 0x18,
+            playing.weights + 4,
+            playing.layers[0],
+            *memory,
+            *constant,
+            constant + 8,
+            states[1] + 0x30,
+        ] {
+            let error = scene.layers_error(index, at..at + 1);
+            check(&error, LAYERS, at, "ReadFailed");
+        }
+    }
+}
+
+#[test]
+fn layers_of_another_version_of_unity_are_not_guessed() {
+    use layer_code::*;
+    const LAYOUT: &str = "animator_layers_layout";
+    for index in [0, 2] {
+        let mut scene = Scene::new();
+        let good = scene.state(index);
+        let managed = scene.memory.managed_of(scene.native(index));
+        let start = scene.method(index, 0x20);
+        let report = |scene: &Scene| inspect_managed_object(&Target(&scene.memory, 0..0), managed);
+        let fails = |scene: &Scene, address: u64| {
+            let report = report(scene);
+            assert_eq!(report["animator"], without_layers(good.clone()), "{report}");
+            let error = &report[LAYERS_ERROR];
+            check(error, LAYOUT, address, "UnsupportedUnityAnimator");
+        };
+        let texts = [
+            CACHE,
+            INITIALIZED,
+            VALIDATE,
+            WEIGHT,
+            STATE[index / 2],
+            TRANSITION,
+        ];
+        // Which distance of each has to lead to `VALIDATE`.
+        let calls = [None, None, None, Some(1), Some(0), Some(0)];
+        for (part, text) in texts.into_iter().enumerate() {
+            let code = start + PLACES[index / 2][part];
+            // What is at the place of no version is an error of where it is looked for from.
+            let address = if part == 0 { start } else { code };
+            let mut at = code;
+            for (number, bytes) in text.split('|').enumerate() {
+                if number > 0 {
+                    let distance = scene.memory.word(at) as u32;
+                    scene.memory.put(at, &(distance + 1).to_le_bytes());
+                    if calls[part] == Some(number - 1) {
+                        fails(&scene, address);
+                    } else {
+                        assert_eq!(report(&scene)["animator"], good);
+                    }
+                    scene.memory.put(at, &distance.to_le_bytes());
+                    at += 4;
+                }
+                for _ in 0..bytes.len() / 2 {
+                    let byte = scene.memory.word(at) as u8;
+                    scene.memory.put(at, &[byte ^ 1]);
+                    fails(&scene, address);
+                    scene.memory.put(at, &[byte]);
+                    at += 1;
+                }
+            }
+            let error = scene.layers_error(index, code..code + 1);
+            check(&error, LAYOUT, code, "ReadFailed");
+        }
+        assert_eq!(scene.state(index), good);
+    }
+}
+
+/// Memory in which something changes after each read of one address.
+struct Changing<F> {
+    /// Also how often it was read.
+    memory: Mutex<(UnityMemory, usize)>,
+    at: u64,
+    change: F,
+}
+
+impl<F: Fn(usize, &mut UnityMemory) + Send + Sync> MemoryAccess for Changing<F> {
+    fn info(&self) -> RootInfo {
+        Target(&self.memory.lock().unwrap().0, 0..0).info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        Ok(vec![])
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        Ok(vec![])
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        let (memory, count) = &mut *self.memory.lock().unwrap();
+        let bytes = Target(memory, 0..0).read(address, len);
+        if address == self.at {
+            *count += 1;
+            (self.change)(*count, memory);
+        }
+        bytes
+    }
+
+    fn write(&self, address: u64, _: &[u8]) -> WbResult<()> {
+        Err(TypedFailure::write_failed(address, "read only"))
+    }
+}
+
+/// The report of an Animator of a scene in which this changes each time that the memory of the second
+/// state machine was read, and how often that was.
+fn while_changing(
+    scene: Scene,
+    index: usize,
+    change: impl Fn(usize, &mut UnityMemory) + Send + Sync,
+) -> (Value, usize) {
+    let root = Changing {
+        at: scene.playing(index).machines[1].0,
+        memory: Mutex::new((scene.memory, 0)),
+        change,
+    };
+    let (memory, native) = (&root.memory, scene.animators.natives[index]);
+    let managed = memory.lock().unwrap().0.managed_of(native);
+    let report = inspect_managed_object(&root, managed);
+    let count = memory.lock().unwrap().1;
+    (report, count)
+}
+
+#[test]
+fn layers_that_change_while_they_are_read_are_read_again() {
+    for index in [0, 2] {
+        // The transition ends after the first read.
+        let scene = Scene::new();
+        let memory = scene.playing(index).machines[1].0;
+        let (report, count) = while_changing(scene, index, |count, target| {
+            if count == 1 {
+                target.put(memory + 0x18, &0u32.to_le_bytes());
+                target.put(memory + 0x79, &[0]);
+            }
+        });
+        let layer = &report["animator"]["layers"][1];
+        assert_eq!(layer["current"]["name_hash"], 2000, "{report}");
+        assert_eq!(layer["in_transition"], false, "{report}");
+        assert_eq!(layer["next"], Value::Null, "{report}");
+        assert_eq!(count, 4);
+
+        // It is in another state each time.
+        for offset in [0x18, 0x1c] {
+            let scene = Scene::new();
+            let native = scene.native(index);
+            let good = without_layers(scene.state(index));
+            let (report, count) = while_changing(scene, index, |count, target| {
+                target.put(memory + offset, &(count as u32 % 2).to_le_bytes());
+            });
+            let error = &report[LAYERS_ERROR];
+            check(error, LAYERS, native + 0x488, "UnityAnimatorChanged");
+            assert_eq!(report["animator"], good);
+            assert_eq!(count, 6);
+        }
+
+        // Only the time goes on, as it always does.
+        let (report, count) = while_changing(Scene::new(), index, |count, target| {
+            target.put(memory + 0x34, &(count as f32).to_le_bytes());
+        });
+        assert_eq!(report["animator"]["layers"], played_layers());
+        assert_eq!(count, 2);
+    }
+}
+
+#[test]
+fn a_controller_that_is_replaced_while_it_is_read_is_not_mixed() {
+    for index in [0, 2] {
+        // Another one plays in the same place, and what is left of the first is no longer valid.
+        let mut scene = Scene::new();
+        let old = scene.playing(index);
+        let (node, playable, machine) = (old.node, old.playable, old.machines[0].1);
+        let (_, machines) = played();
+        let native = scene.native(index);
+        let fields = [0x168, 0x488, 0x498].map(|at| (native + at, scene.memory.word(native + at)));
+        let new = scene
+            .memory
+            .play(native, index / 2, &[(0, 1.0)], &machines[1..]);
+        scene.memory.allocate(0x200);
+        for (at, value) in fields {
+            scene.memory.pointer(at, value);
+        }
+        assert_eq!(scene.state(index)["layers"], played_layers());
+        let (report, count) = while_changing(scene, index, |_, target| {
+            target.pointer(node + 0x28, new.playable);
+            target.pointer(machine + 8, 0);
+            target.pointer(playable + 0x128, 0);
+        });
+        let layers = report["animator"]["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 1, "{report}");
+        assert_eq!(layers[0]["current"]["name_hash"], 1002, "{report}");
+        assert_eq!(layers[0]["next"]["name_hash"], 1000, "{report}");
+        assert_eq!(count, 1);
+
+        // None plays any more.
+        let (report, count) = while_changing(Scene::new(), index, |_, target| {
+            target.pointer(native + 0x498, 0);
+        });
+        assert_eq!(report["animator"]["layers"], Value::Null, "{report}");
+        assert!(report["animator"].get("layers_truncated").is_none());
+        assert!(report.get(LAYERS_ERROR).is_none(), "{report}");
+        assert_eq!(count, 1);
+
+        // It is a new one each time.
+        let handles = Scene::new().playing(index).handles;
+        let (report, count) = while_changing(Scene::new(), index, |count, target| {
+            let version = 6 + 2 * count as u32;
+            for at in [handles + 8, node + 0x20] {
+                target.put(at, &version.to_le_bytes());
+            }
+        });
+        let error = &report[LAYERS_ERROR];
+        check(error, LAYERS, native + 0x488, "UnityAnimatorChanged");
+        assert_eq!(count, 3);
     }
 }

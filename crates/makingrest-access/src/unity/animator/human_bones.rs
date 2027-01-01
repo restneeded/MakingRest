@@ -11,10 +11,10 @@
 //! Unity watches each Transform that it binds, so that it can forget those that are destroyed. So a
 //! Transform that is bound has the bindings of this Animator in its list of events.
 
-use super::{ANIMATOR, AVATAR_STATE, Human, offset_pointer};
+use super::{ANIMATOR, AVATAR_STATE, Human, offset_pointer, targets, with_value};
 use crate::roots::MemoryAccess;
 use crate::unity::{
-    USER_SPACE, active_error, check_native_transform, plausible_pointer, staged_error, unity_bytes,
+    active_error, check_native_transform, plausible_pointer, staged_error, unity_bytes,
     unity_pointer,
 };
 use serde_json::{Value, json};
@@ -272,13 +272,13 @@ fn check_code(root: &dyn MemoryAccess, native: u64, whole: bool) -> Result<(), V
         } else {
             parts
         };
-        let targets = targets(root, code, parts)?.ok_or_else(|| unsupported(code))?;
+        let targets = targets(root, code, parts, LAYOUT)?.ok_or_else(|| unsupported(code))?;
         code = targets[call];
     }
     let setup = code;
-    targets(root, setup, &[SETUP_CODE])?.ok_or_else(|| unsupported(setup))?;
+    targets(root, setup, &[SETUP_CODE], LAYOUT)?.ok_or_else(|| unsupported(setup))?;
     for [bind, direct, searched] in PLACES {
-        let Some(targets) = targets(root, setup + bind, &BIND_CODE)? else {
+        let Some(targets) = targets(root, setup + bind, &BIND_CODE, LAYOUT)? else {
             continue;
         };
         let (at, known) = if whole {
@@ -292,32 +292,6 @@ fn check_code(root: &dyn MemoryAccess, native: u64, whole: bool) -> Result<(), V
         return Ok(());
     }
     Err(unsupported(setup))
-}
-
-/// Where the distances (i32) between the parts of the code at `code` lead, or `None` if it is not
-/// exactly these.
-fn targets(root: &dyn MemoryAccess, code: u64, parts: &[&[u8]]) -> Result<Option<Vec<u64>>, Value> {
-    let size = parts.iter().map(|part| part.len() + 4).sum::<usize>() - 4;
-    let bytes = unity_bytes(root, code, 0, size, LAYOUT)?;
-    let mut targets = Vec::new();
-    let mut at = 0;
-    for part in parts {
-        if at > 0 {
-            let distance = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-            at += 4;
-            let target = (code + at as u64).wrapping_add_signed(distance.into());
-            if !USER_SPACE.contains(&target) {
-                let message = "the code does not lead to a user-space address";
-                return Err(ANIMATOR.invalid(LAYOUT, code, message));
-            }
-            targets.push(target);
-        }
-        if !bytes[at..].starts_with(part) {
-            return Ok(None);
-        }
-        at += part.len();
-    }
-    Ok(Some(targets))
 }
 
 /// The node of the skeleton of the Avatar for each slot that has one.
@@ -566,11 +540,6 @@ fn read_i32s(root: &dyn MemoryAccess, address: u64, count: usize) -> Result<Vec<
     let bytes = unity_bytes(root, address, 0, count * 4, STAGE)?;
     let values = bytes.as_chunks::<4>().0.iter();
     Ok(values.map(|value| i32::from_le_bytes(*value)).collect())
-}
-
-fn with_value(mut error: Value, value: Value) -> Value {
-    error["value"] = value;
-    error
 }
 
 fn with_bone(mut error: Value, slot: usize) -> Value {

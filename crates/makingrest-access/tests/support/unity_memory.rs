@@ -190,6 +190,8 @@ pub struct Animators {
     pub avatars: [u64; 2],
     /// The Transform for each node of the skeleton of an Avatar. Both Animators with one share them.
     pub bones: Vec<u64>,
+    /// What each Animator plays, which is [`played`].
+    pub playing: Vec<Playing>,
 }
 
 /// How `Avatar::CheckConsistency` starts in 6000.0 and in 6000.3.
@@ -240,6 +242,125 @@ pub mod bone_code {
         4803d24c891cd041ffc0418bd0493b511872ddc3";
     /// Where `BIND`, `DIRECT` and `SEARCHED` are in their functions in 6000.0 and in 6000.3.
     pub const PLACES: [[u64; 3]; 2] = [[0x47f, 0x160, 0x1cb], [0x488, 0x170, 0xf6]];
+}
+
+/// The code that leads to the playback state of an Animator, in hexadecimal with a `|` for each distance.
+pub mod layer_code {
+    pub const CACHE: &str = "48895c24104889742418574883ec20488bd94881c188040000e8|488bb358010000488b8368010000488\
+        d1480488d14d6483bf2745c48896c24306690488bcee8|488bf84885c07421488b4820e8|84c075144c8\
+        b07488d9388040000488bcf41ff90a0000000488b83680100004883c628488d0c80488b8358010000488\
+        d0cc8483bf175b0488b6c2430488bbb88040000488b839804000048c1e0044803c7483bf8746d9048833\
+        f007414488b078b4f0883e1fe3948207506488b7028eb0233f6488b8600010000488d8e00010000ff108\
+        4c0750433c0eb09488b86180100008b003b83a80400007f068b83a80400008983a80400004883c710488\
+        b839804000048c1e00448038388040000483bf87594488b5c2438488b7424404883c4205fc3";
+    pub const INITIALIZED: &str = "48837928000f95c0c3";
+    pub const VALIDATE: &str = "48895c2418574881ecd0000000488b8100010000488bd94881c1000100008bfaff1084c00f844b010000\
+        85ff7832488b8300010000488d8b00010000ff1084c0741e488b83180100003b387d13b001488b9c24f0\
+        0000004881c4d00000005fc3";
+    pub const WEIGHT: &str = "48895c2408574883ec204863da488bf985d27513f30f1005|488b5c24304883c4205fc38bd3e8|84c075\
+        0e0f57c0488b5c24304883c4205fc3488b9728010000488b4218488d0c98488b5c2430f30f1044111848\
+        83c4205fc3";
+    pub const TRANSITION: &str = "48895c240848896c24104889742418574883ec204863ea498bd88bd5488bf1e8|84c00f84ed0000004c8\
+        b8e180100004533d24d85c97505418bfaeb32498b4108498d51084c8d04e84c03c2498b00428b1400488\
+        3c203498d14d1490351184c39127505498bfaeb06488b3a4803fa4c8b86180100004c8b8e28010000498\
+        3c0084983c108498b00488d14e84903d0488b028b0c10498b01488d14c84903d148833a0075054d8bdae\
+        b064c8b1a4c03da41807b7900745f498bd3488bcfe8|4885c074228b4814890b8b481c894b048b401889\
+        430841837b2cff0f94c0884318458b5330eb0f48c7030000000044895308c64318014489531c410fb643\
+        7c88430c418b4370894310418b436c894314b001eb0232c0488b5c2430488b6c2438488b7424404883c4\
+        205fc3";
+    pub const STATE: [&str; 2] = [
+        "48895c240848896c2410488974241848897c242041564883ec204c63f2498bf9418bd6418bd8488be9e8\
+        |84c00f84470200004c8b8d1801000033f64d85c97505448bdeeb32498b4108498d51084e8d04f04c03c\
+        2498b00428b14004883c203498d14d14903511848393275054c8bdeeb064c8b1a4c03da4c8b851801000\
+        04c8b8d280100004983c0084983c108498b004a8d14f04903d0488b028b0c10498b01488d14c84903d14\
+        8833a0075054c8bceeb064c8b0a4c03ca8bcb85db743083e901741e83e901741383f901740841bafffff\
+        fffeb1d458b5124eb17458b5120eb11418079790074e5458b511ceb04458b5118453b130f837e0100004\
+        98b4308498d5308418bca0f57c9488d0cc84803ca498d5308488b018b4c0830890f488b02418bca488d0\
+        cc84803ca498d5308488b018b4c0134894f04488b02418bca488d0cc84803ca488b018b4c0838894f088\
+        bcb85db746783e901744f83e901743783f901741ff30f114f0c8bcb85db745883e901744083e90174288\
+        3f90174100f57c0eb4af3410f10413cf30f11470cf3410f104154eb37f3410f104140f30f11470cf3410\
+        f104150eb24f3410f104138f30f11470cf3410f104148eb11f3410f104134f30f11470cf3410f104144f\
+        30f114710498d5308488b02418bca488d0cc84803ca498d5308488b018b4c083c894f1c488b02418bca4\
+        c8d04c8418bca4c03c2498d5308498b0041807c005a00400f95c6897720488b02488d0cc84803ca488b0\
+        18b4c0850894f1485db743d83eb01742983eb01741583fb017534f3410f1049640fb6c3f30f114f18eb2\
+        ff3410f104960b001f30f114f18eb20f3410f10495cb001f30f114f18eb11f3410f104958f30f114f18b\
+        001eb0232c0488b5c2430488b6c2438488b742440488b7c24484883c420415ec3",
+        "48895c240848896c24104889742418574883ec204863ea498bf98bd5418bd8488bf1e8|84c00f8425020\
+        0004c8b8e180100004533db4d85c97505458bd3eb32498b4108498d51084c8d04e84c03c2498b00428b1\
+        4004883c203498d14d1490351184c391a75054d8bd3eb064c8b124c03d24c8b86180100004c8b8e28010\
+        0004983c0084983c108498b00488d14e84903d0488b028b0c10498b01488d14c84903d148833a0075054\
+        98bd3eb034803128bcb85db742f83e901741e83e901741383f901740841b8ffffffffeb1c448b4224eb1\
+        6448b4220eb10807a790074e6448b421ceb04448b4218453b020f835f010000418bc00f57c948ffc0498\
+        d0cc249034a08488b018b4c0130890f418bc048ffc0498d0cc249034a08488b018b4c0834894f04418bc\
+        048ffc0498d0cc249034a08488b018b4c0138894f088bcb85db746183e901744b83e901743583f901741\
+        ff30f114f0c8bcb85db745183e901743b83e901742583f901740f0f57c0eb42f30f10423cf30f11470cf\
+        30f104254eb31f30f104240f30f11470cf30f104250eb20f30f104238f30f11470cf30f104248eb0ff30\
+        f104234f30f11470cf30f104244f30f114710418bc048ffc0498d0cc249034a08488b018b4c083c894f1\
+        c418bc048ffc0498d0cc249034a08488b01807c085a00418bc0410f95c348ffc044895f20498d0cc2490\
+        34a08488b018b4c0850894f1485db743a83eb01742783eb01741483fb017530f30f104a640fb6c3f30f1\
+        14f18eb2cf30f104a60b001f30f114f18eb1ef30f104a5cb001f30f114f18eb10f30f104a58f30f114f1\
+        8b001eb0232c0488b5c2430488b6c2438488b7424404883c4205fc3",
+    ];
+    /// Where these are from `Animator::CheckConsistency` on in 6000.0 and 6000.3: `CACHE`,
+    /// `INITIALIZED`, `VALIDATE`, `WEIGHT`, `STATE` and `TRANSITION`.
+    pub const PLACES: [[u64; 6]; 2] = [
+        [0xbf80, 0x417d0, 0x417e0, 0x42020, 0x43120, 0x433c0],
+        [0xbf70, 0x43e90, 0x43ea0, 0x446d0, 0x45840, 0x45ab0],
+    ];
+}
+
+/// A state machine that an Animator plays, and where it is in it.
+#[derive(Clone)]
+pub struct Machine {
+    pub states: u32,
+    /// The index and the normalized time of the current and of the next state.
+    pub current: (u32, f32),
+    pub next: (u32, f32),
+    /// The normalized time and the duration of the transition between them, and whether the duration
+    /// is fixed.
+    pub transition: Option<(f32, f32, bool)>,
+}
+
+/// What [`UnityMemory::play`] has made.
+pub struct Playing {
+    pub handles: u64,
+    pub node: u64,
+    pub playable: u64,
+    /// The virtual table of `playable` that is used.
+    pub table: u64,
+    pub constant: u64,
+    pub memory: u64,
+    /// The constant of each layer.
+    pub layers: Vec<u64>,
+    pub weights: u64,
+    /// The memory, the constant and the constants of the states of each state machine.
+    pub machines: Vec<(u64, u64, Vec<u64>)>,
+}
+
+/// The layers that each of [`UnityMemory::animators`] plays, which are the index of a state machine
+/// and a weight, and the state machines. The first and the last layer share one, and only the other is
+/// in a transition.
+pub fn played() -> (Vec<(u32, f32)>, Vec<Machine>) {
+    let still = Machine {
+        states: 2,
+        current: (1, 12.75),
+        // What is left there does not count.
+        next: (u32::MAX, f32::NAN),
+        transition: None,
+    };
+    let moving = Machine {
+        states: 3,
+        current: (2, 0.5),
+        next: (0, 0.125),
+        transition: Some((0.375, 0.25, true)),
+    };
+    (vec![(0, 0.0), (1, 0.5), (0, 0.25)], vec![still, moving])
+}
+
+/// The hashes of the name and of the full path of a state. Those with an odd index loop.
+pub fn state_hashes(machine: u32, state: u32) -> [i32; 2] {
+    let hash = (machine as i32 + 1) * 1000 + state as i32;
+    [hash, i32::MIN + hash]
 }
 
 /// How many nodes the skeleton of each Avatar has, and how many bones its human skeleton.
@@ -779,7 +900,8 @@ impl UnityMemory {
         let table = self.allocate(0x110);
         self.pointer(native, table);
         self.native_type(table, 95);
-        let (redirect, check) = (self.allocate(0xa0), self.allocate(0x40));
+        // The functions that use the layers are in the same place from `check` on as in Unity.
+        let (redirect, check) = (self.allocate(0xa0), self.allocate(0x46000));
         let lookup = self.allocate(0x40);
         self.pointer(table + 0x88, redirect);
         self.pointer(table + 0x20, check);
@@ -800,6 +922,7 @@ impl UnityMemory {
             global,
             b"\x89\x44\x24\x30\x48\x85\xff\x74\x54",
         );
+        self.layer_code(check, version);
         native
     }
 
@@ -936,6 +1059,133 @@ impl UnityMemory {
         }
     }
 
+    /// The code of [`layer_code`] around the `Animator::CheckConsistency` at `check`.
+    fn layer_code(&mut self, check: u64, version: usize) {
+        use layer_code::*;
+        let [cache, initialized, validate, weight, state, transition] =
+            PLACES[version].map(|place| check + place);
+        for (at, text, calls) in [
+            (cache, CACHE, &[check; 3][..]),
+            (initialized, INITIALIZED, &[]),
+            (validate, VALIDATE, &[]),
+            (weight, WEIGHT, &[check, validate]),
+            (state, STATE[version], &[validate]),
+            (transition, TRANSITION, &[validate, check]),
+        ] {
+            self.hex_code(at, text, calls);
+        }
+    }
+
+    /// Makes what is at `at` the distance to `target`.
+    fn offset_pointer(&mut self, at: u64, target: u64) {
+        self.pointer(at, target.wrapping_sub(at));
+    }
+
+    /// Makes what is at `at` the distance to a new array of the distances to these.
+    fn offset_pointers(&mut self, at: u64, targets: &[u64]) {
+        let array = self.allocate((targets.len() * 8).max(8));
+        for (index, target) in targets.iter().enumerate() {
+            self.offset_pointer(array + index as u64 * 8, *target);
+        }
+        self.offset_pointer(at, array);
+    }
+
+    /// Lets the Animator at `native` with the code of 6000.0 or 6000.3 play a controller with these
+    /// layers and state machines, like those of [`played`].
+    pub fn play(
+        &mut self,
+        native: u64,
+        version: usize,
+        layers: &[(u32, f32)],
+        machines: &[Machine],
+    ) -> Playing {
+        // The memory is before the constant, so that some of the distances are negative.
+        let memory = self.allocate(0x30);
+        let weights = self.allocate((layers.len() * 4).max(4));
+        let mut constants = Vec::new();
+        for (index, (machine, weight)) in layers.iter().enumerate() {
+            let layer = self.allocate(0x10);
+            self.put(layer, &machine.to_le_bytes());
+            self.put(weights + index as u64 * 4, &weight.to_le_bytes());
+            constants.push(layer);
+        }
+        let mut made = Vec::new();
+        for (index, machine) in machines.iter().enumerate() {
+            let at = self.allocate(0x80);
+            // What belongs to an interrupted transition is not used.
+            self.put(at + 0x20, &[0xff; 8]);
+            self.put(at + 0x3c, &[0xff; 0x30]);
+            let (time, duration, fixed) = machine.transition.unwrap_or((f32::NAN, f32::NAN, false));
+            for (offset, bytes) in [
+                (0x18, machine.current.0.to_le_bytes()),
+                (0x1c, machine.next.0.to_le_bytes()),
+                (0x34, machine.current.1.to_le_bytes()),
+                (0x38, machine.next.1.to_le_bytes()),
+                (0x6c, time.to_le_bytes()),
+                (0x70, duration.to_le_bytes()),
+            ] {
+                self.put(at + offset, &bytes);
+            }
+            self.put(at + 0x79, &[machine.transition.is_some().into()]);
+            self.put(at + 0x7c, &[fixed.into()]);
+
+            let constant = self.allocate(0x40);
+            self.put(constant, &machine.states.to_le_bytes());
+            let mut states = Vec::new();
+            for state in 0..machine.states {
+                let at = self.allocate(0x60);
+                let [name, full_path] = state_hashes(index as u32, state);
+                // Between them is the hash of the path, and after them that of the tag.
+                for (offset, hash) in [(0x30, name), (0x34, 5), (0x38, full_path), (0x3c, 6)] {
+                    self.put(at + offset, &hash.to_le_bytes());
+                }
+                self.put(at + 0x5a, &[(state % 2) as u8]);
+                states.push(at);
+            }
+            self.offset_pointers(constant + 8, &states);
+            made.push((at, constant, states));
+        }
+        let constant = self.allocate(0x40);
+        self.put(constant, &(layers.len() as u32).to_le_bytes());
+        self.offset_pointers(constant + 8, &constants);
+        let of_each = |part: fn(&(u64, u64, Vec<u64>)) -> u64| made.iter().map(part).collect();
+        let [memories, machines]: [Vec<_>; 2] = [of_each(|made| made.0), of_each(|made| made.1)];
+        self.offset_pointers(constant + 0x18, &machines);
+        self.offset_pointers(memory + 8, &memories);
+        self.offset_pointer(memory + 0x18, weights);
+
+        let [handles, node, table, playable] =
+            [0x10, 0x30, 0x10, 0x140].map(|size| self.allocate(size));
+        let check = self.word(self.word(native) + 0x20);
+        for (at, value) in [
+            (native + 0x168, 1),
+            (native + 0x488, handles),
+            (native + 0x498, 1),
+            (handles, node),
+            // The lowest bit does not count.
+            (handles + 8, 7),
+            (node + 0x20, 6),
+            (node + 0x28, playable),
+            (playable + 0x100, table),
+            (table, check + layer_code::PLACES[version][1]),
+            (playable + 0x118, constant),
+            (playable + 0x128, memory),
+        ] {
+            self.pointer(at, value);
+        }
+        Playing {
+            handles,
+            node,
+            playable,
+            table,
+            constant,
+            memory,
+            layers: constants,
+            weights,
+            machines: made,
+        }
+    }
+
     /// Code in hexadecimal with a `|` for the distance to each of `calls`.
     fn hex_code(&mut self, mut at: u64, text: &str, calls: &[u64]) {
         assert_eq!(text.split('|').count(), calls.len() + 1);
@@ -988,6 +1238,10 @@ impl UnityMemory {
         for (version, avatar) in avatars.into_iter().enumerate() {
             self.bind(natives[version * 2], avatar, version, true, &bones);
         }
+        let (layers, machines) = played();
+        let playing = (0..natives.len())
+            .map(|index| self.play(natives[index], index / 2, &layers, &machines))
+            .collect();
         let components = self.allocate(5 * 0x10);
         for (index, native) in [first].iter().chain(&natives).enumerate() {
             self.pointer(components + index as u64 * 0x10 + 8, *native);
@@ -1002,6 +1256,7 @@ impl UnityMemory {
             override_controller: override_controller.1,
             avatars,
             bones,
+            playing,
         }
     }
 

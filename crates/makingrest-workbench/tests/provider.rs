@@ -3733,24 +3733,26 @@ fn component_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn animator_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 6] = [
+    const STATES: [&str; 7] = [
         "enabled",
         "animator",
         "animator_controller_error",
         "animator_avatar_error",
         "animator_avatar_state_error",
         "animator_human_bones_error",
+        "animator_layers_error",
     ];
-    for error in [None, Some(STATES[4]), Some(STATES[5])] {
+    for error in [None, Some(STATES[4]), Some(STATES[5]), Some(STATES[6])] {
         animator_states_are_the_same(&STATES, error);
     }
 }
 
-/// `error` is what the first Animator has: its Avatar is of an unknown version of Unity, or it has not
-/// bound it yet.
+/// `error` is what the first Animator has: its Avatar is of an unknown version of Unity, it has not
+/// bound it yet, or its controller has no state yet.
 fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
     let unsupported = error == Some("animator_avatar_state_error");
     let unbound = error == Some("animator_human_bones_error");
+    let unplayed = error == Some("animator_layers_error");
     let change = |memory: &mut UnityMemory| {
         let made = memory.animators();
         if unsupported {
@@ -3759,6 +3761,9 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         }
         if unbound {
             memory.put(made.natives[0] + 0x1e1, &[0]);
+        }
+        if unplayed {
+            memory.pointer(made.playing[0].playable + 0x128, 0);
         }
         let natives = made.natives;
         // The last is destroyed, and one has an avatar that Unity does not know.
@@ -3815,7 +3820,7 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         }
         let bones = managed["animator"]["human_bones"].as_array();
         let bones_error = &managed["animator_human_bones_error"]["error"]["code"];
-        if index == 0 && error.is_none() {
+        if index == 0 && !unsupported && !unbound {
             let bones = bones.unwrap();
             assert_eq!(bones.len(), unity_memory::HUMAN_BONES, "{managed}");
             let unmapped = bones.iter().filter(|bone| bone["transform"].is_null());
@@ -3825,6 +3830,19 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
         }
         let code = (index == 0 && unbound).then_some("UninitializedUnityAnimator");
         assert_eq!(bones_error, &json!(code), "{managed}");
+        // The last has no native object, which is no error of its layers.
+        let plays = index < 3 && !(index == 0 && unplayed);
+        let layers = managed["animator"]["layers"].as_array();
+        assert_eq!(layers.map(Vec::len), plays.then_some(3), "{managed}");
+        for layer in layers.into_iter().flatten() {
+            let moves = layer["index"] == 1;
+            assert_eq!(layer["in_transition"], moves, "{managed}");
+            assert_eq!(layer["next"].is_object(), moves, "{managed}");
+            assert!(layer["current"]["name_hash"].is_i64(), "{managed}");
+        }
+        let code = (index == 0 && unplayed).then_some("UninitializedUnityAnimator");
+        let layers_error = &managed["animator_layers_error"]["error"]["code"];
+        assert_eq!(layers_error, &json!(code), "{managed}");
         let [controller, avatar] = ["controller", "avatar"]
             .map(|part| managed[format!("animator_{part}_error")]["error"]["code"].clone());
         let (ids, codes) = match index {
