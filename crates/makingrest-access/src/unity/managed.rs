@@ -6,9 +6,11 @@ use super::{
     staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
+use inline_struct::Reader;
 use serde_json::{Value, json};
 use value::FieldValue;
 
+mod inline_struct;
 mod value;
 mod value_type;
 
@@ -43,9 +45,16 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// is reported. A `value` of null is a null reference. `values` counts the three, and has a
 /// reference whose class could not be read under `errors`.
 ///
-/// The `value` of an enum is its `enum_type` and the integer `value`. A struct has the state
-/// `struct` and its `struct_type`. A value type whose class is not known for certain has the state
-/// `value_type_unresolved`.
+/// The `value` of an enum is its `enum_type` and the integer `value`. A value type whose class is
+/// not known for certain has the state `value_type_unresolved`.
+///
+/// The `value` of a struct is its `struct_type` and its `fields`, which are like those of the
+/// object and can be structs again. Their `offset` is that of the metadata, which counts the 0x10
+/// bytes of an object header that an inline struct does not have. `fields_truncated` says that the
+/// limit of 512 members below one field of the object left some out, and `fields_errors` has the
+/// classes whose fields could not all be read, which makes the struct one of the `errors`. A struct
+/// below 4 others has the state `struct_depth_limit` and its `struct_type`. The counts of the
+/// report are of the fields of the object only, so an error of a member is only in that member.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     let mut out = json!({
         "ok": false,
@@ -82,17 +91,24 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
 
     let mut classes = Vec::new();
     let mut fields = Vec::new();
+    let mut reader = Reader::new(root, class);
     for (class, mut identity) in chain.into_iter().rev() {
         identity["class"] = json!(format!("0x{class:x}"));
         let mut report = identity.clone();
         let before = fields.len();
-        match add_fields(root, object, class, &identity, &mut report, &mut fields) {
-            Ok(false) => {}
-            Ok(true) => out["fields_truncated"] = json!(true),
-            Err(error) => {
-                ok = false;
-                report["fields_error"] = error;
-            }
+        let found = class_fields(root, class, MAX_FIELDS - before);
+        if let Some(declared) = found.declared {
+            report["declared"] = json!(declared);
+        }
+        for field in &found.fields {
+            fields.push(reader.object_field(object, field, &identity));
+        }
+        if found.truncated {
+            out["fields_truncated"] = json!(true);
+        }
+        if let Some(error) = found.error {
+            ok = false;
+            report["fields_error"] = error;
         }
         report["returned"] = json!(fields.len() - before);
         classes.push(report);
@@ -108,7 +124,9 @@ pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     out["field_errors"] = json!(fields.iter().filter(failed).count());
     let skipped = |field: &&Value| field.get("value_state").is_some();
     let unread = |field: &&Value| {
-        field.get("value_error").is_some() || field["value"].get("managed_type_error").is_some()
+        field.get("value_error").is_some()
+            || field["value"].get("managed_type_error").is_some()
+            || field["value"].get("fields_errors").is_some()
     };
     let skipped = fields.iter().filter(skipped).count();
     let unread = fields.iter().filter(unread).count();
@@ -146,23 +164,48 @@ fn add_parents(root: &dyn MemoryAccess, chain: &mut Vec<(u64, Value)>) -> Result
     }
 }
 
-/// Adds the fields that `class` declares. True if [`MAX_FIELDS`] left some of them out.
+/// The `FieldInfo` at `address`, which is the one at `index` of its class.
+struct RawField {
+    index: usize,
+    address: u64,
+    bytes: [u8; FIELD_SIZE],
+}
+
+/// The fields that a class declares, up to the `error`.
+#[derive(Default)]
+struct ClassFields {
+    declared: Option<usize>,
+    fields: Vec<RawField>,
+    /// Whether the limit left some of them out.
+    truncated: bool,
+    error: Option<Value>,
+}
+
+/// Reads up to `limit` of the fields that `class` declares.
+fn class_fields(root: &dyn MemoryAccess, class: u64, limit: usize) -> ClassFields {
+    let mut out = ClassFields::default();
+    match add_fields(root, class, limit, &mut out) {
+        Ok(truncated) => out.truncated = truncated,
+        Err(error) => out.error = Some(error),
+    }
+    out
+}
+
+/// Adds the fields that `class` declares. True if `limit` left some of them out.
 ///
 /// A field that another class declares shows that the array or its count is wrong, so the fields
 /// from there on are refused.
 fn add_fields(
     root: &dyn MemoryAccess,
-    object: u64,
     class: u64,
-    identity: &Value,
-    report: &mut Value,
-    fields: &mut Vec<Value>,
+    limit: usize,
+    out: &mut ClassFields,
 ) -> Result<bool, Value> {
     const COUNT_STAGE: &str = "managed_field_count";
     const ARRAY_STAGE: &str = "managed_fields";
     let count = unity_bytes(root, class, 0x11a, 2, COUNT_STAGE)?;
     let count = usize::from(u16::from_le_bytes(count.try_into().unwrap()));
-    report["declared"] = json!(count);
+    out.declared = Some(count);
     if count > MAX_FIELDS {
         let message = format!("the class has {count} fields, more than {MAX_FIELDS}");
         return Err(invalid_class(COUNT_STAGE, class + 0x11a, &message));
@@ -175,22 +218,26 @@ fn add_fields(
         let message = "the field array is not at an aligned user-space address";
         return Err(invalid_class(ARRAY_STAGE, array, message));
     }
-    let wanted = count.min(MAX_FIELDS - fields.len());
+    let wanted = count.min(limit);
     if wanted == 0 {
         return Ok(true);
     }
     let size = wanted * FIELD_SIZE;
     let (bytes, failure) = read_pages(root, array, size);
-    for (index, field) in bytes.as_chunks::<FIELD_SIZE>().0.iter().enumerate() {
+    for (index, bytes) in bytes.as_chunks::<FIELD_SIZE>().0.iter().enumerate() {
         let address = array + (index * FIELD_SIZE) as u64;
-        let declaring = word(field, 0x10);
+        let declaring = word(bytes, 0x10);
         if declaring != class {
             let message = format!("field {index} has the declaring class 0x{declaring:x}");
             let mut error = invalid_class("managed_field_class", address + 0x10, &message);
             error["index"] = json!(index);
             return Err(error);
         }
-        fields.push(field_report(root, object, index, address, field, identity));
+        out.fields.push(RawField {
+            index,
+            address,
+            bytes: *bytes,
+        });
     }
     if let Some(error) = failure {
         return Err(staged_error(ARRAY_STAGE, array, error));
@@ -202,62 +249,74 @@ fn word(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
-fn field_report(
-    root: &dyn MemoryAccess,
-    object: u64,
-    index: usize,
-    address: u64,
-    field: &[u8; FIELD_SIZE],
-    declaring: &Value,
-) -> Value {
-    const NAME_STAGE: &str = "managed_field_name";
-    let offset = i32::from_le_bytes(field[0x18..0x1c].try_into().unwrap());
-    let mut out = json!({
-        "index": index,
-        "field": format!("0x{address:x}"),
-        "offset": offset,
-        "declaring_class": declaring,
-    });
-    if offset < 0 {
-        out["raw_offset"] = json!(format!("0x{offset:x}"));
-    }
-    let name = word(field, 0);
-    match managed_text(root, name, FIELD_NAME_SIZE, NAME_STAGE) {
-        Ok(text) if text.is_empty() => {
-            out["name_error"] = invalid_class(NAME_STAGE, name, "the field name is empty");
+/// What the metadata says about a field, which is the same for every value that has the field.
+struct FieldInfo {
+    report: Value,
+    offset: i32,
+    placement: Option<&'static str>,
+    ty: Option<TypeInfo>,
+}
+
+impl FieldInfo {
+    fn read(root: &dyn MemoryAccess, field: &RawField, declaring: &Value) -> Self {
+        const NAME_STAGE: &str = "managed_field_name";
+        let bytes = &field.bytes;
+        let offset = i32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap());
+        let mut report = json!({
+            "index": field.index,
+            "field": format!("0x{:x}", field.address),
+            "offset": offset,
+            "declaring_class": declaring,
+        });
+        if offset < 0 {
+            report["raw_offset"] = json!(format!("0x{offset:x}"));
         }
-        Ok(text) => out["name"] = json!(text),
-        Err(error) => out["name_error"] = error,
-    }
-    let pointer = word(field, 8);
-    out["type_address"] = json!(format!("0x{pointer:x}"));
-    let ty = TypeInfo::read(root, pointer, "managed_field_type");
-    let placement = placement(offset, ty.as_ref().ok());
-    if let Some(placement) = placement {
-        out["placement"] = json!(placement);
-    }
-    match &ty {
-        Ok(ty) => out["type"] = ty.report(root),
-        Err(error) => out["type_error"] = error.clone(),
-    }
-    let generic_class = out["type"].get("class").is_some();
-    match value::read_field(
-        root,
-        object,
-        offset,
-        placement,
-        ty.as_ref().ok(),
-        generic_class,
-    ) {
-        Ok(FieldValue::Read(value)) => out["value"] = value,
-        Ok(FieldValue::Skipped(reason)) => out["value_state"] = json!(reason),
-        Ok(FieldValue::Struct(identity)) => {
-            out["value_state"] = json!("struct");
-            out["struct_type"] = identity;
+        let name = word(bytes, 0);
+        match managed_text(root, name, FIELD_NAME_SIZE, NAME_STAGE) {
+            Ok(text) if text.is_empty() => {
+                report["name_error"] = invalid_class(NAME_STAGE, name, "the field name is empty");
+            }
+            Ok(text) => report["name"] = json!(text),
+            Err(error) => report["name_error"] = error,
         }
-        Err(error) => out["value_error"] = error,
+        let pointer = word(bytes, 8);
+        report["type_address"] = json!(format!("0x{pointer:x}"));
+        let ty = TypeInfo::read(root, pointer, "managed_field_type");
+        let placement = placement(offset, ty.as_ref().ok());
+        if let Some(placement) = placement {
+            report["placement"] = json!(placement);
+        }
+        match &ty {
+            Ok(ty) => report["type"] = ty.report(root),
+            Err(error) => report["type_error"] = error.clone(),
+        }
+        Self {
+            report,
+            offset,
+            placement,
+            ty: ty.ok(),
+        }
     }
-    out
+
+    /// Whether the class of a generic instance was read and is valid.
+    fn has_generic_class(&self) -> bool {
+        self.report["type"].get("class").is_some()
+    }
+
+    /// The metadata, and the value that the field has in `object`.
+    fn report(&self, reader: &mut Reader, object: u64) -> Value {
+        let mut out = self.report.clone();
+        match value::read_field(reader, object, self) {
+            Ok(FieldValue::Read(value)) => out["value"] = value,
+            Ok(FieldValue::Skipped(reason)) => out["value_state"] = json!(reason),
+            Ok(FieldValue::TooDeep(identity)) => {
+                out["value_state"] = json!("struct_depth_limit");
+                out["struct_type"] = identity;
+            }
+            Err(error) => out["value_error"] = error,
+        }
+        out
+    }
 }
 
 /// Where a field is, or `None` if its offset and attributes do not settle that.

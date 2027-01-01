@@ -2652,6 +2652,7 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     );
     let value = memory.class("System", "ValueType", 0);
     let parent = memory.class("System", "Enum", value);
+    let mut mode = 0;
     for (index, name, parent) in [(7, "\u{e000}a", parent), (8, "Spot", value)] {
         let inline = memory.class("Game", name, parent);
         memory.fields(
@@ -2663,6 +2664,29 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
         );
         let ty = memory.own_type(inline, VALUE, 4);
         memory.field_type(class, index, ty);
+        if name == "Spot" {
+            let inner = memory.class("Game", "Inner", value);
+            memory.fields(
+                inner,
+                &[("x", 0x10, INT, 3), ("broken", 0x18, 0x0e << 16, 0)],
+            );
+            let inner = memory.own_type(inner, VALUE, 6);
+            memory.fields(
+                inline,
+                &[
+                    ("id", 0x10, 0x06 << 16, 0),
+                    ("None", 0, VALUE | 0x50, 4),
+                    ("label", 0x18, 0x0e << 16, 0),
+                    ("mode", 0x20, VALUE, 0),
+                    ("inner", 0x28, VALUE, 0),
+                    ("owner", 0x38, 0x12 << 16, 0),
+                ],
+            );
+            memory.field_type(inline, 3, mode);
+            memory.field_type(inline, 4, inner);
+        } else {
+            mode = ty;
+        }
     }
     // The last name is right at the end of the memory, which is that of a page.
     let array = memory.field_array(class);
@@ -2677,6 +2701,13 @@ fn managed_object(memory: &mut UnityMemory) -> u64 {
     memory.pointer(object + 0x38, object);
     memory.pointer(object + 0x40, 0x13);
     memory.put(object + 0x48, &(-2i16).to_le_bytes());
+    // The struct is at 0x50, and the one in it at 0x68.
+    memory.put(object + 0x50, &9i16.to_le_bytes());
+    memory.pointer(object + 0x58, string);
+    memory.put(object + 0x60, &3i16.to_le_bytes());
+    memory.put(object + 0x68, &(-4i32).to_le_bytes());
+    memory.pointer(object + 0x70, 0x13);
+    memory.pointer(object + 0x78, object);
     object
 }
 
@@ -2739,12 +2770,23 @@ fn managed_fields_read_the_same_from_a_process_and_through_dma() {
     assert_eq!(fields[8]["value_error"]["stage"], "managed_string", "{dma}");
     assert_eq!(fields[9]["value"]["value"], -2, "{dma}");
     assert_eq!(fields[9]["value"]["enum_type"]["name"], "\u{e000}a");
-    assert_eq!(fields[10]["value_state"], "struct", "{dma}");
-    assert_eq!(fields[10]["struct_type"]["name"], "Spot", "{dma}");
+    let spot = &fields[10]["value"];
+    assert_eq!(spot["struct_type"]["name"], "Spot", "{dma}");
+    let members = &spot["fields"];
+    assert_eq!(members[0]["value"], 9, "{dma}");
+    assert_eq!(members[1]["value_state"], "literal", "{dma}");
+    assert_eq!(members[2]["value"]["text"], "H\u{e9}", "{dma}");
+    assert_eq!(members[3]["value"]["value"], 3, "{dma}");
+    let inner = &members[4]["value"];
+    assert_eq!(inner["struct_type"]["name"], "Inner", "{dma}");
+    assert_eq!(inner["fields"][0]["value"], -4, "{dma}");
+    let error = &inner["fields"][1]["value_error"];
+    assert_eq!(error["stage"], "managed_string", "{dma}");
+    assert_eq!(members[5]["value"]["address"], dma["object"], "{dma}");
     assert_eq!(fields[11]["value_state"], "value_type_unresolved", "{dma}");
     assert_eq!(
         dma["values"],
-        json!({"decoded": 7, "metadata_only": 4, "errors": 1})
+        json!({"decoded": 8, "metadata_only": 3, "errors": 1})
     );
     env.no_local_provider_was_used();
 }

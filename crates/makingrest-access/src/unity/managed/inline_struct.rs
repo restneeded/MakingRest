@@ -1,0 +1,153 @@
+//! Reads the members of structs that are inline in a managed object, within fixed limits.
+
+use super::value::FieldValue;
+use super::value_type::{ValueClass, embedding_class};
+use super::{
+    ClassFields, FieldInfo, MAX_FIELDS, OBJECT_HEADER_SIZE, RawField, TYPE_GENERIC_INSTANCE,
+    TypeInfo, class_fields, invalid_class,
+};
+use crate::roots::MemoryAccess;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// How many structs deep members are read, counting the one that is a field of the object.
+const MAX_STRUCT_DEPTH: usize = 4;
+/// The most members below one field of the object, over all of its nested structs.
+const MAX_STRUCT_FIELDS: usize = 512;
+
+/// The class of the type at an address, or `None` if it is not known.
+type Resolved = Result<Option<Rc<ValueClass>>, Value>;
+
+/// Reads the fields of one object. What it learns about classes and types is kept, so that structs
+/// that share them do not read it again. Values are always read.
+pub(super) struct Reader<'a> {
+    pub(super) root: &'a dyn MemoryAccess,
+    /// The class of the object, then those of the structs around the current field.
+    path: Vec<u64>,
+    /// How many more members may be reported below the current field of the object.
+    remaining: usize,
+    infos: HashMap<u64, Rc<FieldInfo>>,
+    classes: HashMap<u64, Rc<ClassFields>>,
+    types: HashMap<u64, Resolved>,
+}
+
+impl<'a> Reader<'a> {
+    pub(super) fn new(root: &'a dyn MemoryAccess, class: u64) -> Self {
+        Self {
+            root,
+            path: vec![class],
+            remaining: 0,
+            infos: HashMap::new(),
+            classes: HashMap::new(),
+            types: HashMap::new(),
+        }
+    }
+
+    /// Reports a field of the object itself, which starts new limits for the structs in it.
+    pub(super) fn object_field(
+        &mut self,
+        object: u64,
+        field: &RawField,
+        declaring: &Value,
+    ) -> Value {
+        self.remaining = MAX_STRUCT_FIELDS;
+        self.field(object, field, declaring)
+    }
+
+    fn field(&mut self, object: u64, field: &RawField, declaring: &Value) -> Value {
+        let root = self.root;
+        let info = self
+            .infos
+            .entry(field.address)
+            .or_insert_with(|| Rc::new(FieldInfo::read(root, field, declaring)))
+            .clone();
+        info.report(self, object)
+    }
+
+    /// The class of a field whose type is a value type or a generic instance.
+    pub(super) fn value_class(&mut self, ty: &TypeInfo) -> Resolved {
+        let root = self.root;
+        self.types
+            .entry(ty.address)
+            .or_insert_with(|| {
+                let class = if ty.code() == TYPE_GENERIC_INSTANCE {
+                    ty.generic_class(root)?
+                } else {
+                    embedding_class(root, ty)
+                };
+                class
+                    .map(|class| ValueClass::read(root, class).map(Rc::new))
+                    .transpose()
+            })
+            .clone()
+    }
+
+    /// Reads the members of the struct at `address`, those of its parents first.
+    ///
+    /// All members of a struct count towards the limit before those of the structs in it, so that
+    /// a large member does not hide the ones after it.
+    pub(super) fn read_struct(
+        &mut self,
+        address: u64,
+        class: u64,
+        identity: &Value,
+        chain: &[(u64, Value)],
+        parents_truncated: bool,
+    ) -> Result<FieldValue, Value> {
+        // A struct has a fixed size, so none can contain itself, at whatever address.
+        if self.path.contains(&class) {
+            let message = format!("the struct at 0x{address:x} is inside one of its own class");
+            let mut error = invalid_class("managed_struct_cycle", class, &message);
+            error["struct_type"] = identity.clone();
+            return Err(error);
+        }
+        if self.path.len() > MAX_STRUCT_DEPTH {
+            return Ok(FieldValue::TooDeep(identity.clone()));
+        }
+
+        let root = self.root;
+        let mut truncated = false;
+        let mut errors = Vec::new();
+        let mut members = Vec::new();
+        for (class, declaring) in chain.iter().rev() {
+            let found = self
+                .classes
+                .entry(*class)
+                .or_insert_with(|| Rc::new(class_fields(root, *class, MAX_FIELDS)))
+                .clone();
+            if let Some(error) = &found.error {
+                let mut error = error.clone();
+                error["declaring_class"] = declaring.clone();
+                errors.push(error);
+            }
+            let wanted = found.fields.len().min(self.remaining);
+            self.remaining -= wanted;
+            truncated |= wanted < found.fields.len();
+            members.push((found, wanted, declaring));
+        }
+
+        self.path.push(class);
+        // Offsets count the header of a boxed value, which an inline one does not have.
+        let object = address - OBJECT_HEADER_SIZE as u64;
+        let mut fields = Vec::new();
+        for (found, wanted, declaring) in members {
+            for field in &found.fields[..wanted] {
+                fields.push(self.field(object, field, declaring));
+            }
+        }
+        self.path.pop();
+
+        let mut out = json!({"struct_type": identity, "fields": fields});
+        if parents_truncated {
+            out["parents_truncated"] = json!(true);
+        }
+        if truncated {
+            out["fields_truncated"] = json!(true);
+        }
+        if !errors.is_empty() {
+            out["fields_errors"] = json!(errors);
+        }
+        Ok(FieldValue::Read(out))
+    }
+}

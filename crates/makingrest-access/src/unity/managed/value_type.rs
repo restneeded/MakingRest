@@ -1,5 +1,6 @@
 //! Finds the live class of a value type, and reads the enums among them.
 
+use super::inline_struct::Reader;
 use super::value::{FieldValue, integer, read_scalar};
 use super::{
     FIELD_ATTRIBUTE_STATIC, FIELD_NAME_SIZE, FIELD_SIZE, OBJECT_HEADER_SIZE, TypeInfo, add_parents,
@@ -7,6 +8,7 @@ use super::{
     unity_bytes, unity_pointer, word,
 };
 use crate::roots::MemoryAccess;
+use makingrest_wbcore::ids::ValueType;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -30,22 +32,47 @@ pub(super) enum ClassKind {
     Unknown,
 }
 
-impl ClassKind {
-    pub(super) fn of(root: &dyn MemoryAccess, class: u64) -> Result<Self, Value> {
+/// The class of a field of a value type or generic instance, with what its values need.
+pub(super) struct ValueClass {
+    class: u64,
+    pub(super) kind: ClassKind,
+    /// The class, then its parents. Each has its identity if this is a struct, and an enum has its
+    /// own.
+    chain: Vec<(u64, Value)>,
+    parents_truncated: bool,
+    /// The type of the integer, if this is an enum.
+    integer: Option<Result<ValueType, Value>>,
+}
+
+impl ValueClass {
+    pub(super) fn read(root: &dyn MemoryAccess, class: u64) -> Result<Self, Value> {
         let mut chain = vec![(class, Value::Null)];
-        add_parents(root, &mut chain)?;
+        let parents_truncated = add_parents(root, &mut chain)?;
         let is = |(_, parent): &(u64, Value), name: &str| {
             parent["namespace"] == "System" && parent["name"] == name
         };
         let parents = &chain[1..];
-        Ok(if parents.iter().any(|parent| is(parent, "Enum")) {
-            Self::Enum
+        let kind = if parents.iter().any(|parent| is(parent, "Enum")) {
+            ClassKind::Enum
         } else if parents.iter().any(|parent| is(parent, "ValueType")) {
-            Self::Struct
+            ClassKind::Struct
         } else if parents.last().is_some_and(|parent| is(parent, "Object")) {
-            Self::Reference
+            ClassKind::Reference
         } else {
-            Self::Unknown
+            ClassKind::Unknown
+        };
+        if matches!(kind, ClassKind::Enum | ClassKind::Struct) {
+            chain[0].1 = class_identity(root, class)?;
+            for (class, identity) in &mut chain {
+                identity["class"] = json!(format!("0x{class:x}"));
+            }
+        }
+        Ok(Self {
+            class,
+            kind,
+            chain,
+            parents_truncated,
+            integer: (kind == ClassKind::Enum).then(|| enum_integer(root, class)),
         })
     }
 }
@@ -70,34 +97,36 @@ pub(super) fn embedding_class(root: &dyn MemoryAccess, ty: &TypeInfo) -> Option<
     same_type.then_some(class)
 }
 
-/// Reads the value of type `class` that is inline at `object` + `offset`, if it is an enum.
+/// Reads the value of type `class` that is inline at `address`.
 pub(super) fn read_value_type(
-    root: &dyn MemoryAccess,
-    object: u64,
-    offset: u64,
-    class: u64,
-    kind: ClassKind,
+    reader: &mut Reader,
+    address: u64,
+    class: &ValueClass,
 ) -> Result<FieldValue, Value> {
-    match kind {
-        ClassKind::Unknown => return Ok(FieldValue::Skipped("value_type_unresolved")),
-        ClassKind::Reference => {
-            let message = "the class of the value type is a reference type";
-            return Err(invalid_class("managed_value_class", class, message));
+    let identity = &class.chain[0].1;
+    let integer = match (class.kind, &class.integer) {
+        (ClassKind::Unknown, _) => return Ok(FieldValue::Skipped("value_type_unresolved")),
+        (ClassKind::Enum, Some(integer)) => integer.clone(),
+        (ClassKind::Struct, _) => {
+            return reader.read_struct(
+                address,
+                class.class,
+                identity,
+                &class.chain,
+                class.parents_truncated,
+            );
         }
-        ClassKind::Enum | ClassKind::Struct => {}
-    }
-    let mut identity = class_identity(root, class)?;
-    identity["class"] = json!(format!("0x{class:x}"));
-    if kind == ClassKind::Struct {
-        return Ok(FieldValue::Struct(identity));
-    }
-    let value = enum_integer(root, class).and_then(|ty| read_scalar(root, object, offset, ty));
-    match value {
+        _ => {
+            let message = "the class of the value type is a reference type";
+            return Err(invalid_class("managed_value_class", class.class, message));
+        }
+    };
+    match integer.and_then(|ty| read_scalar(reader.root, address, 0, ty)) {
         Ok(value) => Ok(FieldValue::Read(
             json!({"enum_type": identity, "value": value}),
         )),
         Err(mut error) => {
-            error["enum_type"] = identity;
+            error["enum_type"] = identity.clone();
             Err(error)
         }
     }
@@ -105,10 +134,7 @@ pub(super) fn read_value_type(
 
 /// The type of the integer that the enum `class` consists of, which is that of its one instance
 /// field, `value__`. The members are static fields, whose names are not read.
-fn enum_integer(
-    root: &dyn MemoryAccess,
-    class: u64,
-) -> Result<makingrest_wbcore::ids::ValueType, Value> {
+fn enum_integer(root: &dyn MemoryAccess, class: u64) -> Result<ValueType, Value> {
     const STAGE: &str = "managed_enum_fields";
     const VALUE_STAGE: &str = "managed_enum_value_field";
     let count = unity_bytes(root, class, 0x11a, 2, STAGE)?;

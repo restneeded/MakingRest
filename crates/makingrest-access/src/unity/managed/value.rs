@@ -1,8 +1,9 @@
 //! Reads what an instance field of a managed object holds. A reference is identified, not followed.
 
-use super::value_type::{ClassKind, embedding_class, read_value_type};
+use super::inline_struct::Reader;
+use super::value_type::{ClassKind, read_value_type};
 use super::{
-    TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, TypeInfo, class_identity, managed_class,
+    FieldInfo, TYPE_GENERIC_INSTANCE, TYPE_PTR, TYPE_SZARRAY, class_identity, managed_class,
     plausible_pointer, read_pages, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
@@ -24,28 +25,25 @@ pub(super) enum FieldValue {
     Read(Value),
     /// Only the metadata of the field is reported, for this reason.
     Skipped(&'static str),
-    /// A struct of this class, whose fields are not read.
-    Struct(Value),
+    /// A struct of this class, which is inside too many others for its members to be read.
+    TooDeep(Value),
 }
 
 use FieldValue::{Read, Skipped};
 
-/// Reads the field at `offset` of `object`, if it is an instance field of a supported type.
-///
-/// `generic_class` says whether the class of a generic instance was read and is valid.
+/// Reads what `field` has in `object`, if it is an instance field of a supported type.
 pub(super) fn read_field(
-    root: &dyn MemoryAccess,
+    reader: &mut Reader,
     object: u64,
-    offset: i32,
-    placement: Option<&'static str>,
-    ty: Option<&TypeInfo>,
-    generic_class: bool,
+    field: &FieldInfo,
 ) -> Result<FieldValue, Value> {
+    let root = reader.root;
+    let placement = field.placement;
     match placement {
         Some("instance") | None => {}
         Some(elsewhere) => return Ok(Skipped(elsewhere)),
     }
-    let Some(ty) = ty else {
+    let Some(ty) = &field.ty else {
         return Ok(Skipped("type_unknown"));
     };
     if placement.is_none() {
@@ -56,7 +54,7 @@ pub(super) fn read_field(
         Some(true) => return Ok(Skipped("byref")),
         None => return Ok(Skipped("byref_unknown")),
     }
-    let offset = offset as u64;
+    let offset = field.offset as u64;
     let scalar = |ty| read_scalar(root, object, offset, ty);
     if let Some(integer) = integer(ty.code()) {
         return Ok(Read(scalar(integer)?));
@@ -77,8 +75,8 @@ pub(super) fn read_field(
         0x12 | 0x1c | TYPE_SZARRAY => read_reference(root, object, offset)?,
         TYPE_GENERIC_INSTANCE => {
             let value_type = ty.flags().1 == Some(true);
-            let class = if generic_class {
-                ty.generic_class(root)?
+            let class = if field.has_generic_class() {
+                reader.value_class(ty)?
             } else {
                 None
             };
@@ -89,18 +87,17 @@ pub(super) fn read_field(
                     "generic_class_unresolved"
                 }));
             };
-            match ClassKind::of(root, class)? {
+            match class.kind {
                 ClassKind::Reference if !value_type => read_reference(root, object, offset)?,
                 ClassKind::Unknown if !value_type => return Ok(Skipped("generic_kind_unknown")),
-                kind => return read_value_type(root, object, offset, class, kind),
+                _ => return read_value_type(reader, object + offset, &class),
             }
         }
         0x11 => {
-            let Some(class) = embedding_class(root, ty) else {
+            let Some(class) = reader.value_class(ty)? else {
                 return Ok(Skipped("value_type_unresolved"));
             };
-            let kind = ClassKind::of(root, class)?;
-            return read_value_type(root, object, offset, class, kind);
+            return read_value_type(reader, object + offset, &class);
         }
         0x14 => return Ok(Skipped("array")),
         _ => return Ok(Skipped("unsupported_type")),

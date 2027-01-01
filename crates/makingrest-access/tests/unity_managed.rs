@@ -776,15 +776,18 @@ fn a_generic_instance_is_read_only_if_its_class_is_a_reference_type() {
     assert_eq!(fields[0]["value"]["address"], hex(target), "{report}");
     assert_eq!(fields[0]["value"]["managed_type"]["name"], "List`1");
     assert_eq!(fields[1].get("value"), Some(&Value::Null));
-    let states: Vec<_> = fields[2..]
+    for field in &fields[2..4] {
+        let identity = &field["type"]["class"];
+        let empty = json!({"struct_type": identity, "fields": []});
+        assert_eq!(field["value"], empty, "{field}");
+    }
+    let states: Vec<_> = fields[4..]
         .iter()
         .map(|field| field["value_state"].as_str().unwrap())
         .collect();
     assert_eq!(
         states,
         [
-            "struct",
-            "struct",
             "generic_kind_unknown",
             "generic_class_unresolved",
             "generic_class_unresolved"
@@ -925,6 +928,32 @@ impl Inline {
         out
     }
 
+    /// A struct with these fields, which is at 0x30 of the object.
+    fn of_struct(fields: &[(&str, i32, u32, u64)]) -> Self {
+        let mut out = Self::new("\u{e000}\u{200b}s", 1);
+        out.memory.fields(out.class, fields);
+        let array = out.memory.field_array(out.owner);
+        out.memory.put(array + 0x18, &0x30i32.to_le_bytes());
+        out
+    }
+
+    /// Another class of a value type, and the type it embeds.
+    fn value_class(
+        &mut self,
+        name: &str,
+        parent: u64,
+        fields: &[(&str, i32, u32, u64)],
+    ) -> (u64, u64) {
+        let class = self.memory.class("Game", name, parent);
+        self.memory.fields(class, fields);
+        (class, self.memory.own_type(class, VALUE, HANDLE))
+    }
+
+    /// Where the member with this offset is, if it is directly in the struct of `of_struct`.
+    fn member(&self, offset: u64) -> u64 {
+        self.object + 0x30 + offset - 0x10
+    }
+
     /// The field of the value type. The one after it is read whatever comes of this one.
     fn field(&self) -> Value {
         let report = inspect_managed_object(&self.memory, self.object);
@@ -1004,13 +1033,16 @@ fn an_inherited_field_of_an_enum_decodes() {
 }
 
 #[test]
-fn a_struct_has_its_identity_but_no_value() {
+fn a_struct_without_fields_has_its_identity() {
     let inline = Inline::new("Spot", 1);
     let field = inline.field();
-    assert_eq!(field["value_state"], "struct");
+    assert!(field.get("value_state").is_none(), "{field}");
     assert_eq!(
-        field["struct_type"],
-        json!({"name": "Spot", "namespace": "Game", "class": hex(inline.class)})
+        field["value"],
+        json!({
+            "struct_type": {"name": "Spot", "namespace": "Game", "class": hex(inline.class)},
+            "fields": [],
+        })
     );
 }
 
@@ -1236,4 +1268,374 @@ fn members_of_an_enum_object_stay_metadata() {
     for index in [1, 2] {
         assert_eq!(report["fields"][index]["value_state"], "literal");
     }
+}
+
+#[test]
+fn members_of_a_struct_decode_at_rebased_offsets() {
+    let mut inline = Inline::of_struct(&[
+        ("\u{e000}\u{200b}x", 0x10, INT, 0),
+        ("y", 0x14, 0x0c << 16, 0),
+        ("on", 0x18, 0x02 << 16, 0),
+        ("mode", 0x1a, VALUE, 0),
+        ("text", 0x20, STRING, 0),
+        ("owner", 0x28, CLASS, 0),
+        ("none", 0x30, CLASS, 0),
+    ]);
+    let [_, _, system_enum] = inline.system;
+    let (mode, ty) = inline.value_class(
+        "Mode",
+        system_enum,
+        &[
+            ("value__", 0x10, 0x07 << 16, 0),
+            ("None", 0, VALUE | LITERAL, 0),
+        ],
+    );
+    inline.memory.field_type(inline.class, 3, ty);
+    let text = string(&mut inline.memory, 2, &[0x48, 0xe9]);
+    inline
+        .memory
+        .put(inline.member(0x10), &(-7i32).to_le_bytes());
+    inline
+        .memory
+        .put(inline.member(0x14), &1.5f32.to_le_bytes());
+    inline
+        .memory
+        .put(inline.member(0x18), &[1, 0xff, 0x34, 0x12]);
+    inline.memory.pointer(inline.member(0x20), text);
+    inline.memory.pointer(inline.member(0x28), inline.object);
+
+    let field = inline.field();
+    let value = &field["value"];
+    let identity = json!({
+        "name": "\u{e000}\u{200b}s", "namespace": "Game", "class": hex(inline.class),
+    });
+    assert_eq!(value["struct_type"], identity, "{field}");
+    assert_eq!(value.as_object().unwrap().len(), 2, "{field}");
+    assert_eq!(
+        names(value),
+        [
+            "\u{e000}\u{200b}x",
+            "y",
+            "on",
+            "mode",
+            "text",
+            "owner",
+            "none"
+        ]
+    );
+    let member = |index: usize| &value["fields"][index]["value"];
+    assert_eq!(member(0), -7, "{field}");
+    assert_eq!(member(1), 1.5);
+    assert_eq!(member(2), true);
+    assert_eq!(member(3)["value"], 0x1234);
+    assert_eq!(member(3)["enum_type"]["class"], hex(mode));
+    assert_eq!(member(4)["text"], "H\u{e9}");
+    assert_eq!(member(5)["address"], hex(inline.object));
+    assert_eq!(member(5)["managed_type"]["name"], "Unit");
+    assert_eq!(value["fields"][6].get("value"), Some(&Value::Null));
+    // The metadata is that of any other field, with the offset as it is there.
+    let first = &value["fields"][0];
+    assert_eq!(first["offset"], 0x10);
+    assert_eq!(first["placement"], "instance");
+    assert_eq!(first["index"], 0);
+    assert_eq!(first["type"]["kind"], "i4");
+    assert_eq!(first["declaring_class"], identity);
+}
+
+#[test]
+fn nested_and_inherited_members_of_a_struct_decode() {
+    let mut inline = Inline::of_struct(&[
+        ("before", 0x18, INT, 0),
+        ("inner", 0x20, VALUE, 0),
+        ("after", 0x30, INT, 0),
+    ]);
+    let value_type = inline.system[1];
+    let (base, _) = inline.value_class("Base", value_type, &[("inherited", 0x10, INT, 0)]);
+    inline.memory.pointer(inline.class + 0x58, base);
+    let (_, ty) = inline.value_class(
+        "Inner",
+        value_type,
+        &[("a", 0x10, INT, 0), ("b", 0x18, INT, 0)],
+    );
+    inline.memory.field_type(inline.class, 1, ty);
+    // The inner struct is at 0x20, where its own members count from 0x10 again.
+    for (offset, byte) in [(0x10, 1), (0x18, 2), (0x20, 3), (0x28, 4), (0x30, 5)] {
+        inline.memory.put(inline.member(offset), &[byte]);
+    }
+    let field = inline.field();
+    let value = &field["value"];
+    assert_eq!(names(value), ["inherited", "before", "inner", "after"]);
+    let fields = &value["fields"];
+    assert_eq!(fields[0]["declaring_class"]["name"], "Base");
+    assert_eq!(fields[0]["value"], 1, "{field}");
+    assert_eq!(fields[1]["value"], 2);
+    let inner = &fields[2]["value"];
+    assert_eq!(inner["struct_type"]["name"], "Inner");
+    assert_eq!(names(inner), ["a", "b"]);
+    assert_eq!(inner["fields"][0]["value"], 3);
+    assert_eq!(inner["fields"][1]["value"], 4);
+    assert_eq!(fields[3]["value"], 5);
+}
+
+#[test]
+fn members_of_a_generic_struct_decode() {
+    let mut inline =
+        Inline::of_struct(&[("hasValue", 0x10, 0x02 << 16, 0), ("value", 0x14, INT, 0)]);
+    let generic = inline.memory.allocate(0x20);
+    inline.memory.pointer(generic + 0x18, inline.class);
+    inline.memory.pointer(inline.class + 0x60, generic);
+    let ty = inline.memory.managed_type(GENERIC | VALUE_TYPE, generic);
+    inline.memory.field_type(inline.owner, 0, ty);
+    inline.memory.put(inline.member(0x10), &[1, 0, 0, 0, 9]);
+    let field = inline.field();
+    let fields = &field["value"]["fields"];
+    assert_eq!(fields[0]["value"], true, "{field}");
+    assert_eq!(fields[1]["value"], 9, "{field}");
+}
+
+#[test]
+fn a_struct_inside_itself_is_an_error_of_that_member_only() {
+    const STAGE: &str = "managed_struct_cycle";
+    let fields = [("inner", 0x10, VALUE, 0), ("good", 0x18, INT, 0)];
+    let mut inline = Inline::of_struct(&fields);
+    let own = inline.class + 0x20;
+    inline.memory.field_type(inline.class, 0, own);
+    inline.memory.put(inline.member(0x18), &[6]);
+    let field = inline.field();
+    let members = &field["value"]["fields"];
+    let error = &members[0]["value_error"];
+    assert_eq!(error["stage"], STAGE, "{field}");
+    assert_eq!(error["struct_type"]["class"], hex(inline.class));
+    assert_eq!(members[1]["value"], 6);
+
+    // Two structs that are inside each other.
+    let (other, ty) = inline.value_class("Other", inline.system[1], &fields);
+    inline.memory.field_type(inline.class, 0, ty);
+    inline.memory.field_type(other, 0, own);
+    let field = inline.field();
+    let members = &field["value"]["fields"];
+    let inner = &members[0]["value"];
+    assert_eq!(inner["struct_type"]["name"], "Other", "{field}");
+    let error = &inner["fields"][0]["value_error"];
+    assert_eq!(error["stage"], STAGE, "{field}");
+    assert_eq!(error["struct_type"]["class"], hex(inline.class));
+    assert_eq!(inner["fields"][1]["value"], 6);
+    assert_eq!(members[1]["value"], 6);
+}
+
+#[test]
+fn a_struct_is_not_inside_itself_if_its_class_only_repeats() {
+    let mut inline = Inline::of_struct(&[("a", 0x10, VALUE, 0), ("b", 0x14, VALUE, 0)]);
+    let (_, ty) = inline.value_class("Inner", inline.system[1], &[("x", 0x10, INT, 0)]);
+    for index in [0, 1] {
+        inline.memory.field_type(inline.class, index, ty);
+    }
+    inline.memory.put(inline.member(0x10), &[1, 0, 0, 0, 2]);
+    let field = inline.field();
+    // What is known of the class is shared, and the values are not.
+    for (index, x) in [(0, 1), (1, 2)] {
+        let inner = &field["value"]["fields"][index]["value"];
+        assert_eq!(inner["fields"][0]["value"], x, "{field}");
+    }
+}
+
+#[test]
+fn structs_are_read_four_deep() {
+    let fields = [("inner", 0x10, VALUE, 0), ("good", 0x18, INT, 0)];
+    let mut inline = Inline::of_struct(&fields);
+    let mut outer = inline.class;
+    for depth in 2..=5 {
+        let (class, ty) = inline.value_class(&format!("S{depth}"), inline.system[1], &fields);
+        inline.memory.field_type(outer, 0, ty);
+        outer = class;
+    }
+    inline.memory.put(inline.member(0x18), &[8]);
+    let field = inline.field();
+    let mut at = &field;
+    for _ in 1..=4 {
+        let members = &at["value"]["fields"];
+        assert_eq!(members[1]["value"], 8, "{field}");
+        at = &members[0];
+    }
+    assert_eq!(at["value_state"], "struct_depth_limit", "{field}");
+    assert_eq!(at["struct_type"]["name"], "S5");
+    assert!(at.get("value").is_none());
+}
+
+#[test]
+fn at_most_512_members_are_below_one_field() {
+    let mut members = vec![("m", 0x10, INT, 0); 302];
+    members[0] = ("first", 0x10, VALUE, 0);
+    members[1] = ("second", 0x10, VALUE, 0);
+    let mut inline = Inline::of_struct(&members);
+    let value_type = inline.system[1];
+    let (_, ty) = inline.value_class("Inner", value_type, &[("i", 0x10, INT, 0); 200]);
+    for index in [0, 1] {
+        inline.memory.field_type(inline.class, index, ty);
+    }
+    // Each field of the object has its own limit.
+    let array = inline.memory.field_array(inline.owner);
+    let own = inline.class + 0x20;
+    inline.memory.field_type(inline.owner, 1, own);
+    inline
+        .memory
+        .put(array + 0x28 + 0x18, &0x30i32.to_le_bytes());
+    let report = inspect_managed_object(&inline.memory, inline.object);
+    assert_eq!(report["ok"], true);
+    assert!(report.get("fields_truncated").is_none());
+    for field in report["fields"].as_array().unwrap() {
+        let value = &field["value"];
+        // The nested structs do not hide the members after them.
+        assert_eq!(names(value).len(), 302);
+        assert!(value.get("fields_truncated").is_none());
+        let [first, second] = [0, 1].map(|index| &value["fields"][index]["value"]);
+        assert_eq!(names(first).len(), 200);
+        assert!(first.get("fields_truncated").is_none());
+        assert_eq!(names(second).len(), 10);
+        assert_eq!(second["fields_truncated"], true);
+        assert_eq!(second["struct_type"]["name"], "Inner");
+    }
+}
+
+#[test]
+fn static_members_of_a_struct_stay_metadata() {
+    let inline = Inline::of_struct(&[
+        // Their values would be read from the object if they were instance fields.
+        ("shared", 0x10, INT | STATIC, 0),
+        ("per_thread", -1, INT | STATIC, 0),
+        ("constant", 0, INT | LITERAL, 0),
+        ("header", 8, INT, 0),
+        ("unresolved", 0x10, VALUE, 5),
+        ("good", 0x10, INT, 0),
+    ]);
+    let field = inline.field();
+    let fields = field["value"]["fields"].as_array().unwrap();
+    let states: Vec<_> = fields[..5]
+        .iter()
+        .map(|field| field["value_state"].as_str().unwrap_or("?"))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "static",
+            "thread_static",
+            "literal",
+            "placement_unknown",
+            "value_type_unresolved"
+        ],
+        "{field}"
+    );
+    assert!(fields[..5].iter().all(|field| field.get("value").is_none()));
+    assert_eq!(fields[5]["value"], 0);
+}
+
+#[test]
+fn a_bad_member_does_not_hide_the_others() {
+    let mut inline = Inline::of_struct(&[
+        ("far", 0x7fff_0000, INT, 0),
+        ("text", 0x10, STRING, 0),
+        ("owner", 0x18, CLASS, 0),
+        ("nameless", 0x20, INT, 0),
+        ("untyped", 0x20, INT, 0),
+        ("good", 0x20, INT, 0),
+    ]);
+    let array = inline.memory.field_array(inline.class);
+    inline.memory.pointer(array + 3 * 0x28, 0);
+    inline.memory.pointer(array + 4 * 0x28 + 8, 0);
+    inline.memory.pointer(inline.member(0x10), 0x13);
+    inline.memory.pointer(inline.member(0x18), HANDLE);
+    inline.memory.put(inline.member(0x20), &[4]);
+    let field = inline.field();
+    let fields = &field["value"]["fields"];
+    let error = &fields[0]["value_error"];
+    assert_eq!(error["stage"], "managed_field_value", "{field}");
+    assert_eq!(error["address"], hex(inline.member(0x7fff_0000)));
+    assert_eq!(fields[1]["value_error"]["stage"], "managed_string");
+    assert_eq!(fields[2]["value"]["address"], hex(HANDLE));
+    let error = &fields[2]["value"]["managed_type_error"];
+    assert_eq!(error["stage"], "managed_class");
+    assert_eq!(fields[3]["name_error"]["stage"], "managed_field_name");
+    assert_eq!(fields[3]["value"], 4);
+    assert_eq!(fields[4]["type_error"]["stage"], "managed_field_type");
+    assert_eq!(fields[4]["value_state"], "type_unknown");
+    assert_eq!(fields[5]["value"], 4);
+}
+
+#[test]
+fn a_struct_with_bad_fields_keeps_its_identity_and_the_fields_before_them() {
+    let fields = [("good", 0x10, INT, 0), ("bad", 0x14, INT, 0)];
+    let mut inline = Inline::of_struct(&fields);
+    inline.memory.put(inline.member(0x10), &[3]);
+    let array = inline.memory.field_array(inline.class);
+    inline.memory.pointer(array + 0x28 + 0x10, inline.owner);
+    for (pointer, stage, count) in [
+        (array, "managed_field_class", 1),
+        (0, "managed_fields", 0),
+        (HANDLE, "managed_fields", 0),
+    ] {
+        inline.memory.pointer(inline.class + 0x80, pointer);
+        let report = inspect_managed_object(&inline.memory, inline.object);
+        assert_eq!(report["ok"], true, "{report}");
+        let value = &report["fields"][0]["value"];
+        assert_eq!(value["struct_type"]["class"], hex(inline.class));
+        let error = &value["fields_errors"][0];
+        assert_eq!(error["stage"], stage, "{report}");
+        assert_eq!(error["declaring_class"], value["struct_type"]);
+        assert_eq!(names(value), vec!["good"; count]);
+        assert_eq!(report["fields"][1]["value"], 77);
+        assert_eq!(
+            report["values"],
+            json!({"decoded": 1, "metadata_only": 0, "errors": 1})
+        );
+    }
+}
+
+/// Counts the reads that start at an address.
+struct Counted(UnityMemory, u64, std::cell::Cell<usize>);
+
+impl MemoryAccess for Counted {
+    fn info(&self) -> RootInfo {
+        self.0.info()
+    }
+
+    fn regions(&self) -> WbResult<Vec<Region>> {
+        self.0.regions()
+    }
+
+    fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+        self.0.modules()
+    }
+
+    fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
+        if address == self.1 {
+            self.2.set(self.2.get() + 1);
+        }
+        self.0.read(address, len)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> WbResult<()> {
+        self.0.write(address, bytes)
+    }
+}
+
+#[test]
+fn the_fields_of_a_repeated_struct_are_read_once() {
+    let pair = [("a", 0x10, VALUE, 0), ("b", 0x10, VALUE, 0)];
+    let mut inline = Inline::of_struct(&pair);
+    let value_type = inline.system[1];
+    let (middle, middle_type) = inline.value_class("Middle", value_type, &pair);
+    let (leaf, leaf_type) = inline.value_class("Leaf", value_type, &[("x", 0x10, INT, 0)]);
+    for index in [0, 1] {
+        inline.memory.field_type(inline.class, index, middle_type);
+        inline.memory.field_type(middle, index, leaf_type);
+    }
+    let array = inline.memory.field_array(leaf);
+    let memory = Counted(inline.memory, array, Default::default());
+    let report = inspect_managed_object(&memory, inline.object);
+    for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let middle = &report["fields"][0]["value"]["fields"][a]["value"];
+        let leaf = &middle["fields"][b]["value"];
+        assert_eq!(leaf["fields"][0]["value"], 0, "{report}");
+    }
+    assert_eq!(memory.2.get(), 1);
 }
