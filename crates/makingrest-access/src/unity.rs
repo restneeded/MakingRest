@@ -1029,101 +1029,6 @@ impl GameObjectQuery<'_> {
     }
 }
 
-/// The most hierarchies that [`find_bone_hierarchies`] returns.
-pub const MAX_BONE_HIERARCHIES: usize = 256;
-
-/// Finds the native hierarchies that have the named bones, starting from the GameObjects in one
-/// list of a native GameObjectManager. Each is returned once, in the order of the list.
-///
-/// The search starts at each GameObject called exactly like a required bone whose first component
-/// is a native Transform, and goes on as in [`map_bones`]. As there, the bones of a result are in
-/// the order of `names`, and a name that is also in `optional` can be missing. Any other name is
-/// required.
-///
-/// At most [`MAX_LIST_NODES`] nodes are followed and [`MAX_BONE_HIERARCHIES`] results returned. It
-/// fails if the list offset is out of range or the start of the list cannot be read. After that,
-/// what cannot be read is skipped, and a walk that breaks off keeps what it found.
-pub fn find_bone_hierarchies(
-    root: &dyn MemoryAccess,
-    manager: GameObjectManager,
-    list_offset: u64,
-    names: &[&str],
-    optional: &[&str],
-) -> WbResult<Vec<BoneHierarchy>> {
-    GameObjectQuery {
-        manager,
-        lists: &[list_offset],
-        name: None,
-        limit: MAX_GAME_OBJECTS,
-        max_nodes: MAX_LIST_NODES,
-    }
-    .check()?;
-    let gom = match manager {
-        GameObjectManager::At(gom) => gom,
-        GameObjectManager::PointedToBy(slot) => read_u64(root, slot)?,
-    };
-    let nodes = GameObjectNodes::new(root, gom, list_offset, MAX_LIST_NODES).map_err(|_| {
-        TypedFailure::read_failed(
-            gom.saturating_add(list_offset - 8),
-            2 * POINTER_SIZE,
-            "the GameObject list has no readable start",
-        )
-    })?;
-    let mut found: Vec<BoneHierarchy> = Vec::new();
-    for object in nodes.filter_map(|node| node.object.ok()) {
-        if found.len() == MAX_BONE_HIERARCHIES {
-            break;
-        }
-        if !has_bone_name(root, object, names, optional) {
-            continue;
-        }
-        let Some(native) = first_component(root, object) else {
-            continue;
-        };
-        let Some((address, index)) = transform_place(root, native) else {
-            continue;
-        };
-        // Native objects can remain in the GOM after their managed Transform is gone. Those stale
-        // rigs often retain their last pose and must not compete with the live rendered character.
-        if managed_handle(root, native).unwrap_or(0) == 0 {
-            continue;
-        }
-        // The search from another required bone of a known result ends at the same result.
-        if found
-            .iter()
-            .any(|known| known.address == address && known.bones.contains(&index))
-        {
-            continue;
-        }
-        if let Some(hierarchy) = map_bones(root, native, names, optional, |_| {})
-            && !found.contains(&hierarchy)
-        {
-            found.push(hierarchy);
-        }
-    }
-    Ok(found)
-}
-
-/// Whether the whole name of a native GameObject is one of `names` that is not in `optional`.
-fn has_bone_name(root: &dyn MemoryAccess, object: u64, names: &[&str], optional: &[&str]) -> bool {
-    if !plausible_pointer(object) {
-        return false;
-    }
-    // One byte more than a bone name can have, to see that it ends.
-    let Some(bytes) = read_u64(root, object + 0x50)
-        .and_then(|name| root.read_exact(name, BONE_NAME_SIZE + 1))
-        .ok()
-    else {
-        return false;
-    };
-    let Some(length) = bytes.iter().position(|byte| *byte == 0) else {
-        return false;
-    };
-    names
-        .iter()
-        .any(|name| name.as_bytes() == &bytes[..length] && !optional.contains(name))
-}
-
 /// The first native component of a native GameObject, if it has any.
 fn first_component(root: &dyn MemoryAccess, object: u64) -> Option<u64> {
     if read_i32(root, object + 0x30).ok()? == 0 {
@@ -1968,11 +1873,6 @@ mod tests {
         memory
     }
 
-    fn find_rigs(memory: &Memory) -> Vec<BoneHierarchy> {
-        let manager = GameObjectManager::At(GOM);
-        find_bone_hierarchies(memory, manager, 0x18, &["hip", "tip", "head"], &["tip"]).unwrap()
-    }
-
     const RIG: &[(&str, i32)] = &[("root", -1), ("hip", 0), ("head", 1)];
 
     #[test]
@@ -1993,39 +1893,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transform_without_its_managed_object_is_not_a_live_rig() {
-        let mut memory = rigs(&[RIG, RIG]);
-        memory.pointer(joint(0, 1) + 0x18, 0);
-        memory.pointer(joint(0, 2) + 0x18, 0);
-        let found = find_rigs(&memory);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].address, rig(1));
-    }
-
-    #[test]
-    fn every_matching_hierarchy_is_found_in_list_order() {
-        let mut memory = rigs(&[
-            RIG,
-            &[("hip", -1), ("mesh", 0)],
-            &[("hip", -1), ("tip", 0), ("head", 0)],
-        ]);
-        let found = find_rigs(&memory);
-        let places: Vec<_> = found.iter().map(|found| found.address).collect();
-        assert_eq!(places, [rig(0), rig(2)]);
-        // The optional tip keeps its place between the others.
-        assert_eq!(found[0].bones, [1, -1, 2]);
-        assert_eq!(found[1].bones, [0, 1, 2]);
-
-        let slot = BASE + 0x6000;
-        memory.pointer(slot, GOM);
-        let manager = GameObjectManager::PointedToBy(slot);
-        let pointed =
-            find_bone_hierarchies(&memory, manager, 0x18, &["hip", "tip", "head"], &["tip"]);
-        assert_eq!(pointed.unwrap(), found);
-    }
-
-    #[test]
-    fn several_rigs_of_one_hierarchy_are_separate_and_none_is_repeated() {
+    fn several_rigs_of_one_hierarchy_are_separate() {
         let mut memory = rigs(&[&[
             ("root", -1),
             ("hip", 0),
@@ -2033,78 +1901,18 @@ mod tests {
             ("hip", 0),
             ("head", 3),
         ]]);
-        // Another node leads to the first hip again.
-        let again = BASE + 0x6000;
-        memory.pointer(joint(0, 4) + 0xd8, again);
-        memory.pointer(again + 0x10, joint(0, 1) + 0x40);
+        let component = BASE + 0x8000;
         // From a head, the nearest ancestor with both bones is its own hip.
-        let bones: Vec<_> = find_rigs(&memory).into_iter().map(|f| f.bones).collect();
-        assert_eq!(bones, [[1, -1, 2], [3, -1, 4]]);
-    }
-
-    #[test]
-    fn a_search_starts_only_at_the_exact_name_of_a_required_bone() {
-        let manager = GameObjectManager::At(GOM);
-        let long = "h".repeat(BONE_NAME_SIZE + 1);
-        let memory = rigs(&[&[("hips", -1), ("Head", 0), (&long, 0), ("tip", 0)]]);
-        for name in ["hip", "head", &long[1..]] {
-            let found = find_bone_hierarchies(&memory, manager, 0x18, &[name], &[]).unwrap();
-            assert!(found.is_empty(), "{name}");
-        }
-        for names in [&[][..], &["tip"]] {
-            let found = find_bone_hierarchies(&memory, manager, 0x18, names, &["tip"]);
-            assert!(found.unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn only_a_transform_as_the_first_component_starts_a_search() {
-        // In each case neither the hip nor the head of the first rig can be used.
-        let breaks: [fn(&mut Memory, u64); 6] = [
-            |memory, native| memory.put(native + 0x70, &0u32.to_le_bytes()),
-            |memory, native| memory.pointer(native + 0x60, UNREADABLE),
-            |memory, native| memory.pointer(native + 0xf0, 0),
-            |memory, native| memory.pointer(native + 0xf0, BASE + 0x6000),
-            |memory, native| memory.put(native + 0x30, &0i32.to_le_bytes()),
-            |memory, native| memory.pointer(native + 0xe0, u64::MAX),
-        ];
-        for (case, damage) in breaks.into_iter().enumerate() {
-            let mut memory = rigs(&[RIG, RIG]);
-            damage(&mut memory, joint(0, 1));
-            damage(&mut memory, joint(0, 2));
-            let found = find_rigs(&memory);
-            assert_eq!(found.len(), 1, "case {case}");
-            assert_eq!(found[0].address, rig(1), "case {case}");
-        }
-    }
-
-    #[test]
-    fn the_number_of_hierarchies_is_bounded() {
-        let memory = rigs(&vec![RIG; MAX_BONE_HIERARCHIES + 1]);
-        let found = find_rigs(&memory);
-        assert_eq!(found.len(), MAX_BONE_HIERARCHIES);
-        assert_eq!(found[255].address, rig(255));
-    }
-
-    #[test]
-    fn a_hierarchy_search_ends_with_its_list_and_checks_its_start() {
-        let mut memory = rigs(&[RIG, RIG]);
-        memory.pointer(joint(1, 2) + 0xd8, joint(0, 0) + 0xd0);
-        assert_eq!(find_rigs(&memory).len(), 2);
-        memory.pointer(GOM + 0x10, joint(1, 0) + 0xd0);
-        assert_eq!(find_rigs(&memory).len(), 1);
-        // A walk that breaks off keeps what it found.
-        memory.pointer(joint(0, 2) + 0xd8, UNREADABLE);
-        assert_eq!(find_rigs(&memory).len(), 1);
-
-        for (manager, offset, code) in [
-            (GameObjectManager::At(GOM), 0, "InvalidArgument"),
-            (GameObjectManager::At(GOM), 0x1c, "InvalidArgument"),
-            (GameObjectManager::At(u64::MAX), 0x18, "ReadFailed"),
-            (GameObjectManager::At(UNREADABLE), 0x18, "ReadFailed"),
+        for (owner, bones) in [
+            (1, [1, -1, 2]),
+            (2, [1, -1, 2]),
+            (3, [3, -1, 4]),
+            (4, [3, -1, 4]),
         ] {
-            let failure = find_bone_hierarchies(&memory, manager, offset, &["hip"], &[]);
-            assert_eq!(failure.unwrap_err().code, code);
+            memory.pointer(component + 0x10, joint(0, owner));
+            let names = ["hip", "tip", "head"];
+            let found = map_component_bones(&memory, component, &names, &["tip"], |_| {});
+            assert_eq!(found.unwrap().bones, bones, "{owner}");
         }
     }
 }

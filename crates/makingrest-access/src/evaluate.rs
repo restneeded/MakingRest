@@ -387,10 +387,9 @@ pub fn candidate_native_at_cached(
     if cache.robrun_joint_names != joint_names {
         cache.robrun_rigs.clear();
         cache.robrun_retries.clear();
-        cache.robrun_native_rigs = None;
         cache.robrun_joint_names = joint_names;
     }
-    evaluate_robrun_rigs(root, entity_list, battle, &[entity], now_ms(), true, cache);
+    evaluate_robrun_rigs(root, entity_list, battle, &[entity], now_ms(), cache);
     let rig = cache.robrun_rigs.get(&entity).ok_or_else(|| {
         TypedFailure::read_failed(entity, 1, "the entity has no current candidate hierarchy")
     })?;
@@ -481,7 +480,6 @@ fn robrun_cached_battle(
         cache.robrun_views = None;
         cache.robrun_rigs.clear();
         cache.robrun_retries.clear();
-        cache.robrun_native_rigs = None;
         cache.world_addresses.clear();
     }
     Ok(Some(current))
@@ -540,7 +538,6 @@ pub struct SceneEvaluationCache {
     robrun_local: Option<u64>,
     robrun_rigs: HashMap<u64, RobRunRig>,
     robrun_retries: HashMap<u64, RobRunRetry>,
-    robrun_native_rigs: Option<Vec<BoneHierarchy>>,
     robrun_joint_names: Vec<Option<String>>,
 }
 
@@ -629,7 +626,6 @@ pub fn evaluate_scene_at_cached(
     if cache.robrun_joint_names != joint_names {
         cache.robrun_rigs.clear();
         cache.robrun_retries.clear();
-        cache.robrun_native_rigs = None;
         cache.robrun_joint_names = joint_names;
     }
 
@@ -645,7 +641,6 @@ pub fn evaluate_scene_at_cached(
             cache.robrun_views = None;
             cache.robrun_rigs.clear();
             cache.robrun_retries.clear();
-            cache.robrun_native_rigs = None;
             if let Some(live) = robrun_find_live_battle(root, battle) {
                 cache.robrun_battle = Some(live);
                 cache.robrun_local = None;
@@ -703,10 +698,6 @@ pub fn evaluate_scene_at_cached(
         world_position,
         &mut cache.world_addresses,
     );
-    // A recipe with bone links is a replay: its rigs come only from their owners.
-    let allow_native_search = skeleton
-        .as_ref()
-        .is_none_or(|skeleton| skeleton.links.is_empty());
     let mut robrun_poses = if entity_list.ty.as_deref() == Some(ROBRUN_ENTITIES) {
         evaluate_robrun_rigs(
             root,
@@ -714,7 +705,6 @@ pub fn evaluate_scene_at_cached(
             robrun_battle.unwrap(),
             &listed,
             stamp.timestamp_ms,
-            allow_native_search,
             cache,
         )
     } else {
@@ -1866,15 +1856,14 @@ fn robrun_find_view_dictionary(
 
 /// Samples the rig of each listed entity, and maps at most one that is not cached yet.
 ///
-/// Without `allow_native_search`, an entity whose own view and fields lead to no rig has no pose:
-/// the hierarchies of the scene are neither searched nor matched by position.
+/// An entity whose own view and fields lead to no rig has no pose: the hierarchies of the scene are
+/// neither searched nor matched by position.
 fn evaluate_robrun_rigs(
     root: &dyn MemoryAccess,
     role: &ReadyRole,
     battle: u64,
     listed: &[u64],
     now: u64,
-    allow_native_search: bool,
     cache: &mut SceneEvaluationCache,
 ) -> HashMap<u64, RobRunPose> {
     const INITIAL_RETRY_MS: u64 = 100;
@@ -2054,25 +2043,13 @@ fn evaluate_robrun_rigs(
         }
     }
     if !mapped && let Some((_, entity, id)) = fallback {
-        let mut found = robrun_resolve_entity_rig(root, id, entity, &views, &joint_names)
+        let found = robrun_resolve_entity_rig(root, id, entity, &views, &joint_names)
             .filter(|rig| {
                 !cache.robrun_rigs.values().any(|other| {
                     other.bones.address == rig.bones.address && other.bones.bones == rig.bones.bones
                 })
             })
             .and_then(|rig| robrun_sample_rig(root, &rig).map(|pose| (rig, pose)));
-        if found.is_none() && allow_native_search {
-            if cache.robrun_native_rigs.is_none() {
-                robrun_refresh_native_rigs(root, cache);
-            }
-            found = robrun_match_native_rig(
-                root,
-                id,
-                entity,
-                cache.robrun_native_rigs.as_deref().unwrap_or_default(),
-                &cache.robrun_rigs,
-            );
-        }
         if let Some((rig, pose)) = found {
             poses.insert(entity, pose);
             cache
@@ -2151,80 +2128,6 @@ fn robrun_resolve_entity_rig(
                 .map(|bones| RobRunRig { id, view: 0, bones })
             })
     })
-}
-
-/// Refreshes the scene's character hierarchies once; individual entities are matched by position.
-fn robrun_refresh_native_rigs(root: &dyn MemoryAccess, cache: &mut SceneEvaluationCache) {
-    let hierarchies = crate::roots::module_rva(
-        &root.modules().unwrap_or_default(),
-        "UnityPlayer.dll",
-        ROBRUN_GOM_RVA,
-    )
-    .ok()
-    .and_then(|slot| {
-        unity::find_bone_hierarchies(
-            root,
-            unity::GameObjectManager::PointedToBy(slot),
-            0x20,
-            &ROBRUN_JOINT_NAMES,
-            &ROBRUN_OPTIONAL_JOINTS,
-        )
-        .ok()
-    })
-    .unwrap_or_default();
-    robrun_scene_debug(&format!("native character rigs={}", hierarchies.len()));
-    cache.robrun_native_rigs = Some(hierarchies);
-}
-
-/// Matches a replicated entity to one unassigned hierarchy using its replicated and rendered feet.
-fn robrun_match_native_rig(
-    root: &dyn MemoryAccess,
-    id: i32,
-    entity: u64,
-    candidates: &[BoneHierarchy],
-    assigned: &HashMap<u64, RobRunRig>,
-) -> Option<(RobRunRig, RobRunPose)> {
-    let movement = read_u64(root, entity + 0x58).ok()?;
-    let position = root.read_exact(movement + 0x10, 12).ok()?;
-    let expected: Vec<f32> = position
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect();
-    for bones in candidates {
-        if assigned
-            .values()
-            .any(|rig| rig.bones.address == bones.address && rig.bones.bones == bones.bones)
-        {
-            continue;
-        }
-        let rig = RobRunRig {
-            id,
-            view: 0,
-            bones: bones.clone(),
-        };
-        let Some(pose) = robrun_sample_rig(root, &rig) else {
-            continue;
-        };
-        let actual: Vec<f32> = pose
-            .world
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes))
-            .collect();
-        let distance_squared: f32 = expected
-            .iter()
-            .zip(&actual)
-            .map(|(expected, actual)| (expected - actual).powi(2))
-            .sum();
-        if distance_squared <= 4.0 {
-            return Some((rig, pose));
-        }
-    }
-    None
 }
 
 fn robrun_sample_rig(root: &dyn MemoryAccess, rig: &RobRunRig) -> Option<RobRunPose> {
@@ -2966,7 +2869,7 @@ mod robrun_rig_tests {
         now: u64,
     ) -> HashMap<u64, RobRunPose> {
         let role = ready("entity_list", Location::Absent, Some(ROBRUN_ENTITIES));
-        evaluate_robrun_rigs(memory, &role, 0, listed, now, true, cache)
+        evaluate_robrun_rigs(memory, &role, 0, listed, now, cache)
     }
 
     fn entity(id: i32) -> u64 {
@@ -3130,50 +3033,6 @@ mod robrun_rig_tests {
             let error = sample("f32[16]", CAMERA, &[links]).unwrap_err();
             assert_eq!(error.code, "InvalidArgument");
         }
-    }
-
-    #[test]
-    fn native_rigs_are_matched_by_position_and_never_shared() {
-        let mut memory = RigMemory::new();
-        memory.add_view(1);
-        memory.add_view(2);
-        let candidates: Vec<BoneHierarchy> = [1, 2]
-            .into_iter()
-            .map(|id| {
-                robrun_map_rig(&memory, id, RigMemory::view(id), &[])
-                    .unwrap()
-                    .bones
-            })
-            .collect();
-        for id in [1, 2] {
-            memory.pointer(entity(id) + 0x58, entity(id) + 0x80);
-            memory.put(
-                entity(id) + 0x90,
-                &[2.0f32, 4.0, 6.0]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let mut assigned = HashMap::new();
-        let (rig, _) =
-            robrun_match_native_rig(&memory, 1, entity(1), &candidates, &assigned).unwrap();
-        assert_eq!(rig.bones.address, candidates[0].address);
-        assigned.insert(entity(1), rig);
-        let (rig, _) =
-            robrun_match_native_rig(&memory, 2, entity(2), &candidates, &assigned).unwrap();
-        assert_eq!(rig.bones.address, candidates[1].address);
-
-        memory.put(
-            entity(2) + 0x90,
-            &[12.0f32, 4.0, 6.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect::<Vec<_>>(),
-        );
-        assert!(
-            robrun_match_native_rig(&memory, 2, entity(2), &candidates, &HashMap::new()).is_none()
-        );
     }
 
     #[test]
@@ -3561,7 +3420,7 @@ mod robrun_rig_tests {
         }
 
         /// Puts entity 1 where its rig is drawn. This overwrites the reference to its view, so
-        /// the rig can be found only by its position.
+        /// only its position still relates it to the rig.
         fn only_position(memory: &mut RigMemory) {
             memory.put(OBJECTS + 0x10, &floats(&[2.0, 4.0, 6.0]));
             assert!(resolve(memory).is_none());
@@ -3665,7 +3524,7 @@ mod robrun_rig_tests {
         }
 
         #[test]
-        fn replayed_links_use_the_rig_of_the_owner_without_a_native_search() {
+        fn replayed_links_use_the_rig_of_the_owner() {
             let memory = battle();
             let mut cache = battle_cache();
             // The second frame samples the cached rig.
@@ -3673,7 +3532,6 @@ mod robrun_rig_tests {
                 let found = scene(&memory, replayed(), &mut cache);
                 assert_rig(&found);
                 assert_eq!(found.bone_links, LINKS);
-                assert!(cache.robrun_native_rigs.is_none());
             }
 
             // The view of the dictionary is the other direct route.
@@ -3682,7 +3540,6 @@ mod robrun_rig_tests {
             let mut cache = battle_cache();
             assert_rig(&scene(&memory, replayed(), &mut cache));
             assert_eq!(cache.robrun_rigs[&entity(1)].view, RigMemory::view(1));
-            assert!(cache.robrun_native_rigs.is_none());
         }
 
         #[test]
@@ -3726,58 +3583,63 @@ mod robrun_rig_tests {
             assert!(found.bones.iter().any(|bone| bone.index == 4));
         }
 
-        #[test]
-        fn only_a_recipe_without_links_falls_back_to_native_rigs() {
-            let mut memory = battle();
-            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1), &[])
-                .unwrap()
-                .bones;
-            only_position(&mut memory);
-            for (links, native) in [
-                (replayed(), false),
-                (None, true),
-                (Some(Location::Absent), true),
-                (
-                    Some(Location::Links {
-                        links: vec![],
-                        joint_names: Vec::new(),
-                    }),
-                    true,
-                ),
-            ] {
-                // The search leaves its result in the cache, here an empty one without a module.
-                let mut cache = battle_cache();
-                assert!(scene(&memory, links.clone(), &mut cache).bones.is_empty());
-                assert_eq!(cache.robrun_native_rigs.is_some(), native, "{links:?}");
-                assert!(cache.robrun_retries.contains_key(&entity(1)));
+        /// Every form of the bone links of a recipe, with and without links.
+        fn link_forms() -> [Option<Location>; 4] {
+            [
+                replayed(),
+                None,
+                Some(Location::Absent),
+                Some(Location::Links {
+                    links: vec![],
+                    joint_names: Vec::new(),
+                }),
+            ]
+        }
 
-                // A candidate at the position of the entity is matched only by the fallback.
-                let mut cache = SceneEvaluationCache {
-                    robrun_native_rigs: Some(vec![candidate.clone()]),
-                    ..battle_cache()
-                };
-                let found = scene(&memory, links.clone(), &mut cache);
-                if native {
-                    assert_rig(&found);
-                } else {
-                    assert!(found.bones.is_empty());
-                    assert!(cache.robrun_rigs.is_empty());
-                }
+        #[test]
+        fn a_recipe_with_or_without_links_uses_the_rig_of_the_owner() {
+            let memory = battle();
+            for links in link_forms() {
+                assert_rig(&scene(&memory, links, &mut battle_cache()));
             }
         }
 
         #[test]
-        fn the_direct_helper_still_falls_back_to_native_rigs() {
+        fn a_position_alone_gives_a_box_and_head_but_no_rig() {
             let mut memory = battle();
-            let candidate = robrun_map_rig(&memory, 1, RigMemory::view(1), &[])
-                .unwrap()
-                .bones;
             only_position(&mut memory);
-            let mut cache = SceneEvaluationCache {
-                robrun_native_rigs: Some(vec![candidate]),
-                ..cache()
-            };
-            assert_eq!(evaluate(&memory, &mut cache, &[entity(1)], 0).len(), 1);
+            for links in link_forms() {
+                let mut cache = battle_cache();
+                let found = scene(&memory, links.clone(), &mut cache);
+                assert!(found.bones.is_empty(), "{links:?}");
+                assert_eq!(found.world.bytes, floats(&[2.0, 4.0, 6.0]));
+                assert_eq!(found.head.unwrap().bytes, floats(&[2.0, 5.75, 6.0]));
+                assert!(cache.robrun_rigs.is_empty());
+                assert!(cache.robrun_retries.contains_key(&entity(1)));
+
+                let native = candidate_native_at_cached(
+                    &memory,
+                    &visual(links),
+                    entity(1),
+                    &mut battle_cache(),
+                );
+                assert_eq!(native.unwrap_err().code, "ReadFailed");
+            }
+        }
+
+        #[test]
+        fn a_rig_reached_by_two_entities_is_not_shared() {
+            let mut memory = nested();
+            memory.add_entity(2);
+            memory.pointer(entity(2), CLASSES);
+            memory.pointer(entity(2) + 0x58, OBJECTS);
+            let listed = [entity(1), entity(2)];
+            let mut cache = cache();
+            for now in 0..2 {
+                let poses = evaluate(&memory, &mut cache, &listed, now);
+                assert!(poses.len() == 1 && poses.contains_key(&entity(1)), "{now}");
+            }
+            assert!(cache.robrun_retries.contains_key(&entity(2)));
         }
     }
 }
