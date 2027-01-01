@@ -451,7 +451,8 @@ fn matrix_camera(root: &dyn MemoryAccess, view_matrix: &ReadyRole) -> WbResult<E
     }
 }
 
-/// ROB RUN's battle model, looked up again at most once a second. `None` for any other camera.
+/// ROB RUN's battle model, looked up again at most once a second. A battle that was recovered by a
+/// search stays while the one of UnityEntry is the same and empty. `None` for any other camera.
 fn robrun_cached_battle(
     root: &dyn MemoryAccess,
     view_matrix: &ReadyRole,
@@ -460,22 +461,34 @@ fn robrun_cached_battle(
     if view_matrix.ty.as_deref() != Some(ROBRUN_CAMERA) {
         return Ok(None);
     }
-    let battle = match cache.robrun_battle {
-        Some(battle) => battle,
-        None => {
-            let battle = robrun_battle_root(root, view_matrix, &[])?;
-            cache.robrun_battle = Some(battle);
-            battle
-        }
-    };
     let now = now_ms();
+    let Some(battle) = cache.robrun_battle else {
+        let battle = robrun_battle_root(root, view_matrix, &[])?;
+        cache.robrun_battle = Some(battle);
+        cache.robrun_entry_battle = Some(battle);
+        cache.robrun_battle_refresh_at = now;
+        return Ok(Some(battle));
+    };
     if now.saturating_sub(cache.robrun_battle_refresh_at) < 1_000 {
         return Ok(Some(battle));
     }
     cache.robrun_battle_refresh_at = now;
     let current = robrun_battle_root(root, view_matrix, &[])?;
+    let same_entry = cache.robrun_entry_battle.replace(current) == Some(current);
     if battle != current {
+        let populated = |battle| {
+            robrun_dictionary_entities(root, battle, 4096)
+                .is_ok_and(|entities| !entities.is_empty())
+        };
+        if same_entry
+            && !populated(current)
+            && read_u64(root, battle).ok() == read_u64(root, current).ok()
+            && populated(battle)
+        {
+            return Ok(Some(battle));
+        }
         cache.robrun_battle = Some(current);
+        cache.robrun_heap_entities.clear();
         cache.robrun_local = None;
         cache.robrun_views = None;
         cache.robrun_rigs.clear();
@@ -530,9 +543,13 @@ pub fn evaluate_scene_at(
 pub struct SceneEvaluationCache {
     world_addresses: HashMap<u64, u64>,
     robrun_battle: Option<u64>,
+    /// The battle UnityEntry led to last, which is another one after a recovery.
+    robrun_entry_battle: Option<u64>,
     robrun_battle_refresh_at: u64,
     robrun_battle_scan_at: u64,
     robrun_character_class: Option<u64>,
+    /// The characters the last search found, for as long as the roster is empty.
+    robrun_heap_entities: Vec<u64>,
     robrun_views: Option<u64>,
     robrun_views_refresh_at: u64,
     robrun_local: Option<u64>,
@@ -630,14 +647,12 @@ pub fn evaluate_scene_at_cached(
     }
 
     let mut robrun_battle = robrun_cached_battle(root, view_matrix, cache)?;
-    let mut robrun_heap_entities = None;
     if let Some(battle) = robrun_battle
-        && robrun_dictionary_entities(root, battle, maximum)
-            .is_ok_and(|entities| entities.is_empty())
+        && let Ok(entities) = robrun_dictionary_entities(root, battle, maximum)
     {
-        let now = now_ms();
-        if now.saturating_sub(cache.robrun_battle_scan_at) >= 15_000 {
-            cache.robrun_battle_scan_at = now;
+        if !entities.is_empty() {
+            cache.robrun_heap_entities.clear();
+        } else if now_ms().saturating_sub(cache.robrun_battle_scan_at) >= 15_000 {
             cache.robrun_views = None;
             cache.robrun_rigs.clear();
             cache.robrun_retries.clear();
@@ -647,10 +662,18 @@ pub fn evaluate_scene_at_cached(
                 cache.robrun_rigs.clear();
                 cache.robrun_retries.clear();
                 cache.world_addresses.clear();
+                cache.robrun_heap_entities.clear();
                 robrun_battle = Some(live);
             } else {
-                robrun_heap_entities = robrun_heap_characters(root, cache, maximum);
+                cache.robrun_heap_entities =
+                    robrun_heap_characters(root, cache, maximum).unwrap_or_default();
             }
+            // After the search, so that a slow one does not make the next one due.
+            cache.robrun_battle_scan_at = now_ms();
+        } else if let Some(class) = cache.robrun_character_class {
+            cache
+                .robrun_heap_entities
+                .retain(|&entity| robrun_heap_character(root, class, entity));
         }
     }
     // ROB RUN's roster can be large. Sample its camera after the roster positions below, not
@@ -679,8 +702,13 @@ pub fn evaluate_scene_at_cached(
             Ok::<_, TypedFailure>(u64::from_le_bytes(bytes))
         })
         .transpose()?;
-    let listed = if let Some(entities) = robrun_heap_entities {
-        entities
+    let listed = if robrun_battle.is_some() && !cache.robrun_heap_entities.is_empty() {
+        cache
+            .robrun_heap_entities
+            .iter()
+            .copied()
+            .take(maximum)
+            .collect()
     } else if let (Some(battle), Some(ROBRUN_ENTITIES)) = (robrun_battle, entity_list.ty.as_deref())
     {
         let entities = robrun_dictionary_entities(root, battle, maximum)?;
@@ -2314,6 +2342,30 @@ fn robrun_scene_debug(message: &str) {
     }
 }
 
+/// Whether `entity` is a character of another player, with a position.
+fn robrun_heap_character(root: &dyn MemoryAccess, class: u64, entity: u64) -> bool {
+    let placed = || {
+        read_u64(root, entity + 0x58)
+            .and_then(|transform| root.read_exact(transform + 0x10, 12))
+            .is_ok_and(|position| {
+                position.as_chunks::<4>().0.iter().all(|bytes| {
+                    let value = f32::from_le_bytes(*bytes);
+                    value.is_finite() && value.abs() < 1_000_000.0
+                })
+            })
+    };
+    let local = || read_u64(root, entity + 0x260).is_ok_and(|value| value != 0);
+    let replicated = || {
+        read_u64(root, entity + 0x40)
+            .and_then(|data| read_u64(root, data + 0x20))
+            .and_then(|common| read_u64(root, common + 0x20))
+            .and_then(|role| read_u64(root, role + 0x18))
+            .and_then(|description| read_u64(root, description + 0x10))
+            .is_ok_and(|name| name != 0)
+    };
+    read_u64(root, entity).is_ok_and(|found| found == class) && placed() && !local() && replicated()
+}
+
 fn robrun_heap_characters(
     root: &dyn MemoryAccess,
     cache: &mut SceneEvaluationCache,
@@ -2337,29 +2389,7 @@ fn robrun_heap_characters(
                 continue;
             }
             let entity = address + index as u64 * 8;
-            let Ok(transform) = read_u64(root, entity + 0x58) else {
-                continue;
-            };
-            let Ok(position) = root.read_exact(transform + 0x10, 12) else {
-                continue;
-            };
-            if !position.as_chunks::<4>().0.iter().all(|bytes| {
-                let value = f32::from_le_bytes(*bytes);
-                value.is_finite() && value.abs() < 1_000_000.0
-            }) {
-                continue;
-            }
-            let local = read_u64(root, entity + 0x260).is_ok_and(|value| value != 0);
-            if local {
-                continue;
-            }
-            let replicated = read_u64(root, entity + 0x40)
-                .and_then(|data| read_u64(root, data + 0x20))
-                .and_then(|common| read_u64(root, common + 0x20))
-                .and_then(|role| read_u64(root, role + 0x18))
-                .and_then(|description| read_u64(root, description + 0x10))
-                .is_ok_and(|name| name != 0);
-            if replicated && !entities.contains(&entity) {
+            if robrun_heap_character(root, class, entity) && !entities.contains(&entity) {
                 entities.push(entity);
                 if entities.len() == maximum {
                     return Some(());
@@ -2705,6 +2735,9 @@ fn fixed_len(ty: &str) -> Option<usize> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod robrun_recovery_tests;
 
 #[cfg(test)]
 mod robrun_rig_tests {
