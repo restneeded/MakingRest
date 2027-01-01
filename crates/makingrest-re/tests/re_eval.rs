@@ -88,8 +88,15 @@ impl Analysis for FakeAnalysis {
         self.record("search");
         match kind {
             "procedures" => Ok(json!({
-                "procedures": [{"name":"sub_1010","rva":"0x1010","source":"zword"}],
-                "count": 1,
+                "procedures": (1..=5)
+                    .map(|i| format!("{:x}", 0x1000 + i * 0x10))
+                    .map(|rva| json!({
+                        "name": format!("sub_{rva}"),
+                        "rva": format!("0x{rva}"),
+                        "source": "zword",
+                    }))
+                    .collect::<Vec<_>>(),
+                "count": 5,
             })),
             other => Ok(json!({"kind": other, "results": []})),
         }
@@ -100,8 +107,8 @@ impl Analysis for FakeAnalysis {
         req: &DecompileRequest,
         _cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        self.record(&format!("decompile:{}", req.view));
         let rva = req.address.unwrap_or(0x1010) & 0xffff;
+        self.record(&format!("decompile:{}:{rva:#x}", req.view));
         let rva_s = format!("{rva:#x}");
         match req.view.as_str() {
             "pseudocode" => Ok(json!({
@@ -310,8 +317,8 @@ fn routing_speed() {
     );
 }
 
-/// Two operations, the second about what the first found: one model call instead of two,
-/// with the same engine work and the same answer.
+/// A search and a read of each of the five procedures it found: one model call instead of
+/// six, with the same engine work and the same answers.
 #[test]
 fn composition() {
     let e = expect();
@@ -324,12 +331,14 @@ fn composition() {
     let mut answers = Vec::new();
     let start = Instant::now();
     answers.push(call(&kit, "re_search", search.clone()));
-    let rva = answers[0]["result"]["procedures"][0]["rva"].clone();
-    answers.push(call(
-        &kit,
-        "re_decompile",
-        json!({"path": binary, "address": rva}),
-    ));
+    let procedures = answers[0]["result"]["procedures"].clone();
+    for procedure in procedures.as_array().unwrap() {
+        answers.push(call(
+            &kit,
+            "re_decompile",
+            json!({"path": binary, "address": procedure["rva"]}),
+        ));
+    }
     let apart_ms = start.elapsed().as_secs_f64() * 1000.0;
     let apart_engine = fake.calls.lock().unwrap().clone();
     let apart_bytes: usize = answers.iter().map(|a| a.to_string().len()).sum();
@@ -342,8 +351,8 @@ fn composition() {
         "re_analysis_compose",
         json!({"steps": [
             {"id": "find", "op": "re_search", "args": search},
-            {"id": "read", "op": "re_decompile",
-                "args": {"path": binary, "address": "$find.procedures[0].rva"}},
+            {"id": "read", "op": "re_decompile", "foreach": "$find.procedures",
+                "args": {"path": binary, "address": "$item.rva"}},
         ]}),
     )];
     let composed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -364,7 +373,13 @@ fn composition() {
         }),
     );
     let limit = |name: &str| limits[name].as_u64().unwrap() as usize;
-    assert_eq!(composed[0]["result"], answers[1]["result"]);
+    let results = composed[0]["result"].as_array().unwrap();
+    assert_eq!(results.len(), limit("items"));
+    for (one, alone) in results.iter().zip(&answers[1..]) {
+        assert_eq!(one["result"], alone["result"]);
+    }
+    let reads: std::collections::BTreeSet<&String> = composed_engine[1..].iter().collect();
+    assert_eq!(reads.len(), limit("items"), "each procedure is read once");
     assert_eq!(apart_calls, limit("model_calls_one_by_one"));
     assert!(composed.len() <= limit("max_model_calls"));
     assert_eq!(composed_engine, apart_engine, "no analysis runs twice");

@@ -1,9 +1,10 @@
 //! Schema lookup for the analysis operations, and running several of them in one call.
 //!
 //! A composition is data only: a list of steps, each one an existing operation with its
-//! arguments, where an argument may name a value in an earlier step's output. There is no
-//! expression language and no loop. Every step goes through the same code as a call of its
-//! own, so its answer, its errors, and what it caches are the same.
+//! arguments, where an argument may name a value in an earlier step's output. A step may run
+//! once for each item of a short array from an earlier step, one after another; there is no
+//! other loop and no expression language. Every step goes through the same code as a call of
+//! its own, so its answer, its errors, and what it caches are the same.
 //!
 //! Everything that can be checked against the operations' own schemas is checked before the
 //! first step runs. A step may only refer to steps before it, so a cycle cannot be written.
@@ -23,6 +24,10 @@ pub(super) const COMPOSE: &str = "re_analysis_compose";
 
 const MAX_STEPS: usize = 32;
 const MAX_ID_CHARS: usize = 32;
+/// Most items one `foreach` step runs for.
+const MAX_ITEMS: usize = 8;
+/// What a `foreach` step calls its item, as in `$item.rva`.
+const ITEM: &str = "item";
 /// Most bytes one reference may bring into a step's arguments.
 const MAX_REFERENCE_BYTES: usize = 16 * 1024;
 /// Most bytes of a step's arguments once every reference is filled in.
@@ -33,6 +38,9 @@ const MAX_RECORDED_BYTES: usize = 2 * 1024;
 const MAX_STEP_LIST_BYTES: usize = 1400;
 /// Most characters of an error repeated in an answer. The record has all of it.
 const MAX_ERROR_CHARS: usize = 300;
+/// Failed items of one step named in an answer, and most characters of each one's error.
+const MAX_LISTED_ITEMS: usize = 3;
+const MAX_ITEM_ERROR_CHARS: usize = 120;
 
 pub(super) fn tool_specs() -> [ReSpec; 2] {
     [
@@ -46,7 +54,7 @@ pub(super) fn tool_specs() -> [ReSpec; 2] {
         },
         ReSpec {
             name: COMPOSE,
-            description: "Run up to 32 re_* operations in order in one call, when later arguments come from earlier results. An argument that is exactly \"$id.path\", such as \"$find.procedures[0].rva\", or {from: id, path}, takes that value from an earlier step's full result; [*] gives an array, and $id.handle its rs_ handle. {literal: text} passes text as it is. All steps are checked before any runs; the first failure stops the rest and keeps what succeeded. record.handle has every step's output.",
+            description: "Run up to 32 re_* operations in order in one call, when later arguments come from earlier results. An argument that is exactly \"$id.path\", such as \"$find.procedures[0].rva\", or {from: id, path}, takes that value from an earlier step's full result; [*] gives an array, and $id.handle its rs_ handle. {literal: text} passes text as it is. foreach runs a step once per item of an earlier array, at most 8, with \"$item.path\", {item: path}, or \"$item\" as the item's value; its result is an array of {index, ok, result or failure}, such as $read[*].result.rva, and a failed item does not stop the others. All steps are checked before any runs; a failed step stops the rest and keeps what succeeded. record.handle has every step's output.",
             parameters: object(
                 json!({
                     "steps": {
@@ -56,6 +64,7 @@ pub(super) fn tool_specs() -> [ReSpec; 2] {
                             "properties": {
                                 "id": {"type": "string", "description": "Unique: a letter, then letters, digits, _ or -."},
                                 "op": {"type": "string", "description": "Such as re_search."},
+                                "foreach": {"anyOf": [{"type": "string"}, {"type": "object"}], "description": "An array, such as \"$find.procedures\" or {from, path}."},
                                 "args": {"type": "object", "description": "As for the tool itself."}
                             },
                             "required": ["id", "op"],
@@ -67,7 +76,7 @@ pub(super) fn tool_specs() -> [ReSpec; 2] {
                         "description": "What to return. Default the last step's whole result.",
                         "properties": {
                             "from": {"type": "string", "description": "Step id."},
-                            "select": {"type": "array", "items": {"type": "string"}, "description": "Only these paths of it."}
+                            "select": {"type": "array", "items": {"type": "string"}, "description": "Only these paths of it, or after foreach of each item's result."}
                         },
                         "additionalProperties": false
                     },
@@ -241,20 +250,43 @@ fn escaped(key: &str) -> String {
 
 // ---- the plan ----------------------------------------------------------------------
 
-/// A place in a step's arguments that takes its value from an earlier step.
+/// A place in a step's arguments that takes its value from an earlier step or the item.
 #[derive(Debug)]
 struct Reference {
     /// JSON pointer to the place.
     at: String,
-    /// Which step it reads, by position.
-    from: usize,
+    /// Which step it reads, by position, or `None` for the item of a `foreach`.
+    from: Option<usize>,
     from_id: String,
     path: JsonPath,
 }
 
 impl Reference {
     fn text(&self) -> String {
-        format!("`{}` of step `{}`", self.path.text(), self.from_id)
+        match self.from {
+            Some(_) => format!("`{}` of step `{}`", self.path.text(), self.from_id),
+            None => format!("`{}` of the item", self.path.text()),
+        }
+    }
+
+    /// Puts the value it names in its place.
+    fn put(&self, args: &mut Value, value: Value) -> Result<(), String> {
+        let size = value.to_string().len();
+        if size > MAX_REFERENCE_BYTES {
+            return Err(format!(
+                "reference to {} is too large: {size} bytes, at most {MAX_REFERENCE_BYTES}",
+                self.text()
+            ));
+        }
+        // A null argument is an absent one, which could widen a search unasked. Inside a
+        // filter, null is a value to compare with.
+        if value.is_null() && !self.at.trim_start_matches('/').contains('/') {
+            return Err(format!("reference to {} gives null", self.text()));
+        }
+        if let Some(place) = args.pointer_mut(&self.at) {
+            *place = value;
+        }
+        Ok(())
     }
 }
 
@@ -268,6 +300,16 @@ struct Step {
     /// The arguments with literals unwrapped and null where a reference goes.
     args: Value,
     references: Vec<Reference>,
+    /// The array whose items the step runs for.
+    foreach: Option<Reference>,
+}
+
+/// What the references in a step's arguments may name.
+struct Scope<'a> {
+    step: usize,
+    ids: &'a [&'a str],
+    /// Whether the step has an item.
+    item: bool,
 }
 
 #[derive(Debug)]
@@ -324,6 +366,12 @@ impl Plan {
             }
             ids.push(id);
         }
+        let loops = items.iter().any(|item| item.get("foreach").is_some());
+        if loops && ids.contains(&ITEM) {
+            return Err(bad(format!(
+                "step id `{ITEM}` is taken: with foreach, `${ITEM}` is the item. Use another id"
+            )));
+        }
         let known = operation_specs();
         let steps = items
             .iter()
@@ -368,8 +416,22 @@ impl Step {
             Value::Null => json!({}),
             args => args.clone(),
         };
+        let foreach = match item.get("foreach") {
+            Some(source) => Some(array_source(source, i, ids)?),
+            None => None,
+        };
+        let scope = Scope {
+            step: i,
+            ids,
+            item: foreach.is_some(),
+        };
         let mut references = Vec::new();
-        let args = template(&given, "", i, ids, &mut references)?;
+        let args = template(&given, "", &scope, &mut references)?;
+        if foreach.is_some() && references.iter().all(|r| r.from.is_some()) {
+            return Err(format!(
+                "no argument uses `${ITEM}`, so foreach would repeat one call. Use \"${ITEM}.path\", or leave out foreach"
+            ));
+        }
         let open: Vec<&str> = references.iter().map(|r| r.at.as_str()).collect();
         check(&spec.parameters, &args, "", &open)?;
         // A query has rules of its own, which only need its arguments.
@@ -383,20 +445,81 @@ impl Step {
             given,
             args,
             references,
+            foreach,
         })
     }
+
+    /// Checks filled in arguments. Places in `open` are filled in later.
+    fn check(&self, args: &Value, open: &[&str]) -> Result<(), String> {
+        let size = args.to_string().len();
+        if !self.references.is_empty() && size > MAX_ARGS_BYTES {
+            return Err(format!(
+                "reference values make the arguments too large: {size} bytes, at most {MAX_ARGS_BYTES}"
+            ));
+        }
+        check(&self.parameters, args, "", open)
+            .map_err(|why| format!("malformed step `{}`: {why}", self.id))
+    }
+
+    /// The arguments for one item, from those with every other reference filled in.
+    fn with_item(&self, args: &Value, item: &Value) -> Result<Value, String> {
+        let mut args = args.clone();
+        for reference in self.references.iter().filter(|r| r.from.is_none()) {
+            let path = &reference.path;
+            let value = gathered(path, &path.values(item)).ok_or_else(|| {
+                format!(
+                    "reference to {} found nothing: {}",
+                    reference.text(),
+                    path.nearest(item)
+                )
+            })?;
+            reference.put(&mut args, value)?;
+        }
+        self.check(&args, &[])?;
+        Ok(args)
+    }
+}
+
+/// Reads `foreach`, which is one reference to an earlier step and nothing else.
+fn array_source(source: &Value, step: usize, ids: &[&str]) -> Result<Reference, String> {
+    let scope = Scope {
+        step,
+        ids,
+        item: false,
+    };
+    let mut found = Vec::new();
+    template(source, "", &scope, &mut found).map_err(|why| format!("in `foreach`, {why}"))?;
+    found.pop().filter(|r| r.at.is_empty()).ok_or_else(|| {
+        format!(
+            "`foreach` is {}, not an array of an earlier step, such as \"$find.procedures\" or {{\"from\": \"find\", \"path\": \"procedures\"}}",
+            clip(&source.to_string(), 80)
+        )
+    })
 }
 
 /// Copies arguments, taking out each reference and unwrapping each literal.
 fn template(
     value: &Value,
     at: &str,
-    step: usize,
-    ids: &[&str],
+    scope: &Scope,
     found: &mut Vec<Reference>,
 ) -> Result<Value, String> {
+    let step = scope.step;
     let mut refer = |id: &str, path: &str| -> Result<Value, String> {
-        let from = ids.iter().position(|known| *known == id).ok_or_else(|| {
+        if scope.item && id == ITEM {
+            found.push(Reference {
+                at: at.to_string(),
+                from: None,
+                from_id: ITEM.to_string(),
+                path: JsonPath::parse(path)?,
+            });
+            return Ok(Value::Null);
+        }
+        let position = scope.ids.iter().position(|known| *known == id);
+        let from = position.ok_or_else(|| {
+            if id == ITEM {
+                return format!("`${ITEM}` needs `foreach` on the same step. For plain text that starts with $, give {{\"literal\": ...}}");
+            }
             format!(
                 "it refers to an unknown step `{}`. For plain text that starts with $, give {{\"literal\": ...}}",
                 clip(id, 60)
@@ -412,18 +535,19 @@ fn template(
         }
         found.push(Reference {
             at: at.to_string(),
-            from,
+            from: Some(from),
             from_id: id.to_string(),
             path: JsonPath::parse(path)?,
         });
         Ok(Value::Null)
     };
     match value {
+        Value::String(text) if scope.item && text == "$item" => refer(ITEM, "$"),
         Value::String(text) => match split_reference(text) {
             Some((id, path)) => refer(id, &format!("${path}")),
             None => Ok(value.clone()),
         },
-        // No operation has an argument field called `from` or `literal`.
+        // No operation has an argument field called `from`, `item`, or `literal`.
         Value::Object(fields) if fields.contains_key("from") => {
             let path = match fields.get("path") {
                 None => Some("$"),
@@ -439,6 +563,15 @@ fn template(
                 )),
             }
         }
+        Value::Object(fields) if scope.item && fields.contains_key(ITEM) => {
+            match fields[ITEM].as_str().filter(|_| fields.len() == 1) {
+                Some(path) => refer(ITEM, path),
+                None => Err(format!(
+                    "malformed reference {}. Use {{\"item\": \"rva\"}}",
+                    clip(&value.to_string(), 80)
+                )),
+            }
+        }
         Value::Object(fields) if fields.contains_key("literal") => {
             if fields.len() > 1 {
                 return Err("malformed literal: an object with `literal` has no other key".into());
@@ -449,14 +582,14 @@ fn template(
             .iter()
             .map(|(key, field)| {
                 let at = format!("{at}/{}", escaped(key));
-                Ok((key.clone(), template(field, &at, step, ids, found)?))
+                Ok((key.clone(), template(field, &at, scope, found)?))
             })
             .collect::<Result<Map<_, _>, String>>()
             .map(Value::Object),
         Value::Array(items) => items
             .iter()
             .enumerate()
-            .map(|(i, item)| template(item, &format!("{at}/{i}"), step, ids, found))
+            .map(|(i, item)| template(item, &format!("{at}/{i}"), scope, found))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         other => Ok(other.clone()),
@@ -476,12 +609,130 @@ struct Output {
     wrapped: bool,
 }
 
-/// A step that was started.
+/// A step that was started, or one item of it.
 struct Run {
-    /// The arguments it ran with, or `None` when a reference could not be filled in.
+    /// The arguments it ran with, or `None` when a reference could not be filled in. The
+    /// items of a `foreach` each have their own.
     args: Option<Value>,
     target: Option<String>,
-    outcome: Result<Output, String>,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    One(Result<Output, String>),
+    Each(Fan),
+}
+
+/// What a `foreach` step did.
+struct Fan {
+    /// How many items the array has.
+    total: usize,
+    /// The items that were started, in order. None of them is a `Fan`.
+    items: Vec<Run>,
+    /// Whether the last of them was cancelled, so that the rest were not started.
+    stopped: bool,
+    /// Set when the array of all results was stored for a later step.
+    handle: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Ok,
+    /// Some items succeeded.
+    Partial,
+    Failed,
+}
+
+impl Run {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            args: None,
+            target: None,
+            outcome: Outcome::One(Err(message.into())),
+        }
+    }
+
+    fn status(&self) -> Status {
+        match &self.outcome {
+            Outcome::One(Ok(_)) => Status::Ok,
+            Outcome::One(Err(_)) => Status::Failed,
+            Outcome::Each(fan) => match fan.succeeded() {
+                n if n == fan.total => Status::Ok,
+                0 => Status::Failed,
+                _ => Status::Partial,
+            },
+        }
+    }
+
+    /// Whether the steps after it do not run.
+    fn ends(&self) -> bool {
+        self.status() == Status::Failed
+            || matches!(&self.outcome, Outcome::Each(fan) if fan.stopped)
+    }
+
+    /// The error that speaks for the step, and the item it is of.
+    fn error(&self) -> Option<(Option<usize>, &str)> {
+        match &self.outcome {
+            Outcome::One(result) => Some((None, result.as_ref().err()?)),
+            Outcome::Each(fan) => {
+                let mut errors = fan.errors();
+                let first = if fan.stopped {
+                    errors.last()
+                } else {
+                    errors.next()
+                };
+                first.map(|(i, message)| (Some(i), message))
+            }
+        }
+    }
+
+    fn output(&self) -> Option<&Output> {
+        match &self.outcome {
+            Outcome::One(result) => result.as_ref().ok(),
+            Outcome::Each(_) => None,
+        }
+    }
+
+    fn handle(&self) -> Option<&String> {
+        match &self.outcome {
+            Outcome::One(result) => result.as_ref().ok()?.handle.as_ref(),
+            Outcome::Each(fan) => fan.handle.as_ref(),
+        }
+    }
+
+    /// The targets it and its items were about.
+    fn targets(&self) -> Vec<&String> {
+        let items: &[Run] = match &self.outcome {
+            Outcome::One(_) => &[],
+            Outcome::Each(fan) => &fan.items,
+        };
+        let items = items.iter().filter_map(|item| item.target.as_ref());
+        self.target.iter().chain(items).collect()
+    }
+}
+
+impl Fan {
+    fn succeeded(&self) -> usize {
+        self.items.iter().filter(|i| i.output().is_some()).count()
+    }
+
+    fn errors(&self) -> impl Iterator<Item = (usize, &str)> {
+        let items = self.items.iter().enumerate();
+        items.filter_map(|(i, item)| match &item.outcome {
+            Outcome::One(Err(message)) => Some((i, message.as_str())),
+            _ => None,
+        })
+    }
+
+    fn counts(&self) -> Value {
+        let ok = self.succeeded();
+        json!({
+            "all": self.total,
+            "ok": ok,
+            "failed": self.items.len() - ok,
+            "not_run": self.total - self.items.len(),
+        })
+    }
 }
 
 impl Output {
@@ -533,87 +784,152 @@ impl ReToolkit {
         };
         let mut runs: Vec<Run> = Vec::with_capacity(plan.steps.len());
         for step in &plan.steps {
-            let mut run = Run {
-                args: None,
-                target: None,
-                outcome: Err("the composition was cancelled before this step".into()),
+            let run = if cancel() {
+                Run::failed("the composition was cancelled before this step")
+            } else {
+                self.start(finder, step, &mut runs, workdir, cancel)
+                    .unwrap_or_else(Run::failed)
             };
-            if !cancel() {
-                match self.fill_in(step, &mut runs) {
-                    Ok(args) => {
-                        let (answer, target) = self.run(finder, step.op, &args, workdir, cancel);
-                        run = Run {
-                            args: Some(args),
-                            target,
-                            outcome: answer.map(Output::of),
-                        };
-                    }
-                    Err(message) => run.outcome = Err(message),
-                }
-            }
-            let failed = run.outcome.is_err();
+            let ends = run.ends();
             runs.push(run);
-            if failed {
+            if ends {
                 break;
             }
         }
         self.answer(&plan, runs)
     }
 
-    /// The step's arguments with every reference replaced by the value it names.
+    /// Runs a step once, or once for each item. Fails when it could not be started.
+    fn start(
+        &self,
+        finder: Option<&str>,
+        step: &Step,
+        runs: &mut [Run],
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Run, String> {
+        let once = |args: Value| {
+            let (answer, target) = self.run(finder, step.op, &args, workdir, cancel);
+            Run {
+                args: Some(args),
+                target,
+                outcome: Outcome::One(answer.map(Output::of)),
+            }
+        };
+        let Some(source) = &step.foreach else {
+            let args = self.fill_in(step, runs)?;
+            step.check(&args, &[])?;
+            return Ok(once(args));
+        };
+        let values = self.items(source, runs)?;
+        let args = self.fill_in(step, runs)?;
+        // What is wrong for every item is the step's error, and no item runs.
+        let places = step.references.iter().filter(|r| r.from.is_none());
+        let places: Vec<&str> = places.map(|r| r.at.as_str()).collect();
+        step.check(&args, &places)?;
+        let mut fan = Fan {
+            total: values.len(),
+            items: Vec::with_capacity(values.len()),
+            stopped: false,
+            handle: None,
+        };
+        for value in &values {
+            let mut item = if cancel() {
+                Run::failed("the composition was cancelled before this item")
+            } else {
+                step.with_item(&args, value).map_or_else(Run::failed, &once)
+            };
+            self.store_large(step.op, &mut item);
+            fan.stopped = item
+                .error()
+                .is_some_and(|(_, message)| failure::classify(message).code == "Cancelled");
+            fan.items.push(item);
+            if fan.stopped {
+                break;
+            }
+        }
+        Ok(Run {
+            args: None,
+            target: None,
+            outcome: Outcome::Each(fan),
+        })
+    }
+
+    /// The items a `foreach` names. Too many are refused, not cut.
+    fn items(&self, source: &Reference, runs: &mut [Run]) -> Result<Vec<Value>, String> {
+        match self.look_up(source, runs, true)? {
+            Value::Array(items) if items.len() > MAX_ITEMS => Err(format!(
+                "foreach takes at most {MAX_ITEMS} items, and {} has {}",
+                source.text(),
+                items.len()
+            )),
+            Value::Array(items) => Ok(items),
+            other => Err(format!(
+                "reference to {} gives {}, and foreach needs an array",
+                source.text(),
+                kind_of(&other)
+            )),
+        }
+    }
+
+    /// The step's arguments with every reference to a step replaced by the value it names.
     fn fill_in(&self, step: &Step, runs: &mut [Run]) -> Result<Value, String> {
         let mut args = step.args.clone();
-        for reference in &step.references {
-            let value = self.look_up(reference, runs)?;
-            let size = value.to_string().len();
-            if size > MAX_REFERENCE_BYTES {
-                return Err(format!(
-                    "reference to {} is too large: {size} bytes, at most {MAX_REFERENCE_BYTES}",
-                    reference.text()
-                ));
-            }
-            // A null argument is an absent one, which could widen a search unasked. Inside a
-            // filter, null is a value to compare with.
-            if value.is_null() && !reference.at.trim_start_matches('/').contains('/') {
-                return Err(format!("reference to {} gives null", reference.text()));
-            }
-            if let Some(place) = args.pointer_mut(&reference.at) {
-                *place = value;
-            }
+        for reference in step.references.iter().filter(|r| r.from.is_some()) {
+            let value = self.look_up(reference, runs, false)?;
+            reference.put(&mut args, value)?;
         }
-        let size = args.to_string().len();
-        if !step.references.is_empty() && size > MAX_ARGS_BYTES {
-            return Err(format!(
-                "reference values make the arguments too large: {size} bytes, at most {MAX_ARGS_BYTES}"
-            ));
-        }
-        check(&step.parameters, &args, "", &[])
-            .map_err(|why| format!("malformed step `{}`: {why}", step.id))?;
         Ok(args)
     }
 
-    fn look_up(&self, reference: &Reference, runs: &mut [Run]) -> Result<Value, String> {
-        // Only earlier steps are referred to, and those all succeeded.
-        let run = &mut runs[reference.from];
-        let output = run
-            .outcome
-            .as_mut()
-            .map_err(|_| format!("reference to {}: that step failed", reference.text()))?;
-        let data = self.whole(output)?;
+    /// The value a reference to a step names. With `empty`, a `[*]` over an empty array is
+    /// an empty array and not an error.
+    fn look_up(
+        &self,
+        reference: &Reference,
+        runs: &mut [Run],
+        empty: bool,
+    ) -> Result<Value, String> {
         let path = &reference.path;
-        let mut values = path.values(&data);
-        let wrapper;
-        if values.is_empty() && output.wrapped && path.starts_with("result") {
-            wrapper = json!({"result": data});
-            values = path.values(&wrapper);
-            if let Some(value) = gathered(path, &values) {
-                return Ok(value);
+        let find = |data: &Value| {
+            gathered(path, &path.values(data))
+                .or_else(|| (empty && path.over_nothing(data)).then(|| json!([])))
+        };
+        // Only earlier steps are referred to, and those all gave something.
+        let run = reference.from.and_then(|from| runs.get_mut(from));
+        let run = run.ok_or_else(|| format!("reference to {}: no such step", reference.text()))?;
+        let text = path.text();
+        let item_handles = text
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .is_some_and(|(_, rest)| rest == ".handle");
+        let (data, wrapped) = match &mut run.outcome {
+            Outcome::One(Err(_)) => {
+                return Err(format!(
+                    "reference to {}: that step failed",
+                    reference.text()
+                ));
             }
-        }
-        if let Some(value) = gathered(path, &values) {
+            Outcome::One(Ok(output)) => (self.whole(output)?, output.wrapped),
+            Outcome::Each(fan) => {
+                if item_handles {
+                    for item in &mut fan.items {
+                        self.store_output(COMPOSE, item)?;
+                    }
+                }
+                (self.gather(fan)?, false)
+            }
+        };
+        if let Some(value) = find(&data) {
             return Ok(value);
         }
-        if path.text() != "handle" {
+        if wrapped
+            && path.starts_with("result")
+            && let Some(value) = find(&json!({"result": data}))
+        {
+            return Ok(value);
+        }
+        if text != "handle" {
             return Err(format!(
                 "reference to {} found nothing: {}",
                 reference.text(),
@@ -621,12 +937,48 @@ impl ReToolkit {
             ));
         }
         // A small result has no handle until one is asked for.
-        if output.handle.is_none() {
-            let asked = asked_for(run.args.as_ref().unwrap_or(&Value::Null));
-            let (handle, _) = self.keep_as(COMPOSE, &asked, run.target.clone(), &data)?;
+        if let Outcome::Each(fan) = &mut run.outcome {
+            if fan.handle.is_none() {
+                let (handle, _) = self.keep_as(COMPOSE, &reference.from_id, None, &data)?;
+                fan.handle = Some(handle);
+            }
+        } else {
+            self.store_output(COMPOSE, run)?;
+        }
+        Ok(json!(run.handle()))
+    }
+
+    /// Gives a result a handle if it succeeded and has none.
+    fn store_output(&self, label: &str, run: &mut Run) -> Result<(), String> {
+        let asked = asked_for(run.args.as_ref().unwrap_or(&Value::Null));
+        if let Outcome::One(Ok(output)) = &mut run.outcome
+            && output.handle.is_none()
+            && let Some(data) = &output.data
+        {
+            let (handle, _) = self.keep_as(label, &asked, run.target.clone(), data)?;
             output.handle = Some(handle);
         }
-        Ok(json!(output.handle))
+        Ok(())
+    }
+
+    /// Stores a result that is too large to be written into the record. When that fails it
+    /// has no handle, and the record takes it whatever its size.
+    fn store_large(&self, op: &str, run: &mut Run) {
+        if run.output().is_some_and(|o| o.bytes > MAX_RECORDED_BYTES) {
+            let _ = self.store_output(op, run);
+        }
+    }
+
+    /// The result of a `foreach` step: one entry for each item started, in order. Only the
+    /// entry of an item that succeeded has a `result`.
+    fn gather(&self, fan: &Fan) -> Result<Value, String> {
+        let entries = fan.items.iter().enumerate().map(|(i, item)| {
+            let result = item.output().map(|o| self.whole(o)).transpose()?;
+            Ok(entry(i, item, result))
+        });
+        entries
+            .collect::<Result<Vec<_>, String>>()
+            .map(Value::Array)
     }
 
     /// A step's whole result, read back when it spilled.
@@ -656,30 +1008,48 @@ impl ReToolkit {
     /// Writes the record and builds the answer, which stays within the inline limit.
     fn answer(&self, plan: &Plan, mut runs: Vec<Run>) -> ReOutput {
         let (record, kept, target) = self.record(plan, &mut runs);
-        let failed = runs.iter().position(|run| run.outcome.is_err());
-        let done = failed.unwrap_or(runs.len());
+        let count = |status: Status| runs.iter().filter(|run| run.status() == status).count();
+        let (done, partial) = (count(Status::Ok), count(Status::Partial));
+        let ended = runs.iter().position(Run::ends);
+        // A step that ended the composition speaks for it, or else the first incomplete one.
+        let wrong = ended.or_else(|| runs.iter().position(|r| r.status() != Status::Ok));
 
         let mut out = Map::new();
-        out.insert("ok".into(), json!(failed.is_none()));
+        out.insert("ok".into(), json!(wrong.is_none()));
         out.insert("record".into(), kept);
-        if let Some((i, message)) = failed.and_then(|i| Some((i, runs[i].outcome.as_ref().err()?)))
-        {
+        if let Some((i, (item, message))) = wrong.and_then(|i| Some((i, runs[i].error()?))) {
             let step = &plan.steps[i];
             let class = failure::classify(message);
-            out.insert("code".into(), json!("StepFailed"));
+            let mut retryable = class.retryable;
+            let mut what = "failed".to_string();
+            let mut error = clip(message, MAX_ERROR_CHARS);
+            if let (Outcome::Each(fan), Some(item)) = (&runs[i].outcome, item) {
+                what = match fan.succeeded() {
+                    0 => "failed for every item it ran".into(),
+                    ok => format!("succeeded for only {ok} of {} items", fan.total),
+                };
+                error = format!("item {item}: {error}");
+                retryable = fan
+                    .errors()
+                    .all(|(_, message)| failure::classify(message).retryable);
+            }
+            let code = match ended {
+                Some(_) => "StepFailed",
+                None => "ItemsFailed",
+            };
+            out.insert("code".into(), json!(code));
             out.insert(
                 "message".into(),
                 json!(format!(
-                    "step `{}` ({}) failed: {}. {done} of {} steps succeeded; {} not run",
+                    "step `{}` ({}) {what}: {error}. {done} of {} steps succeeded; {} not run",
                     step.id,
                     step.op,
-                    clip(message, MAX_ERROR_CHARS),
                     plan.steps.len(),
                     plan.steps.len() - runs.len(),
                 )),
             );
             out.insert("fix".into(), json!(class.fix));
-            out.insert("retryable".into(), json!(class.retryable));
+            out.insert("retryable".into(), json!(retryable));
         }
 
         let mut list: Vec<Value> = record["steps"]
@@ -690,11 +1060,16 @@ impl ReToolkit {
             .collect();
         if json!(list).to_string().len() > MAX_STEP_LIST_BYTES {
             let all = list.len();
-            list.retain(|step| step["status"] == "failed");
-            out.insert(
-                "step_counts".into(),
-                json!({"all": all, "ok": done, "see": "steps[*] of the record"}),
-            );
+            list.retain(|step| step["status"] == "failed" || step["status"] == "partial");
+            // The last one is the step that ended the composition, if one did.
+            while list.len() > 1 && json!(list).to_string().len() > MAX_STEP_LIST_BYTES {
+                list.remove(0);
+            }
+            let mut counts = json!({"all": all, "ok": done, "see": "steps[*] of the record"});
+            if partial > 0 {
+                counts["partial"] = json!(partial);
+            }
+            out.insert("step_counts".into(), counts);
         }
         out.insert("steps".into(), json!(list));
 
@@ -702,9 +1077,13 @@ impl ReToolkit {
         let wanted = match plan.from {
             Some(from) => Some(from),
             None if !plan.select.is_empty() => Some(plan.steps.len() - 1),
-            None => done.checked_sub(1),
+            None => runs.iter().rposition(|run| run.status() != Status::Failed),
         };
-        if let Some(i) = wanted.filter(|i| *i < done) {
+        let gave = |i: &usize| {
+            runs.get(*i)
+                .is_some_and(|run| run.status() != Status::Failed)
+        };
+        if let Some(i) = wanted.filter(gave) {
             out.insert("result_from".into(), json!(plan.steps[i].id));
             match self.result(plan, &runs[i]) {
                 Ok((value, absent)) => {
@@ -715,24 +1094,19 @@ impl ReToolkit {
                     let cap = self.spill.cap().min(query::MAX_INLINE_BYTES);
                     let room = cap.saturating_sub(used);
                     let capped = Spill::new(self.spill.dir(), room).cap_value(COMPOSE, &value);
-                    if let (Some(handle), Some(path)) = (&capped.handle, &capped.path) {
-                        let known = runs[i]
-                            .outcome
-                            .as_ref()
-                            .ok()
-                            .and_then(|o| o.handle.as_ref());
-                        if known != Some(handle) {
-                            let mut inner = self.lock();
-                            about(&mut inner, &plan.steps[i].id, target);
-                            self.note_spill(
-                                &mut inner,
-                                handle,
-                                path,
-                                COMPOSE,
-                                capped.bytes,
-                                capped.bytes,
-                            );
-                        }
+                    if let (Some(handle), Some(path)) = (&capped.handle, &capped.path)
+                        && runs[i].handle() != Some(handle)
+                    {
+                        let mut inner = self.lock();
+                        about(&mut inner, &plan.steps[i].id, target);
+                        self.note_spill(
+                            &mut inner,
+                            handle,
+                            path,
+                            COMPOSE,
+                            capped.bytes,
+                            capped.bytes,
+                        );
                     }
                     out.insert("result".into(), capped.value);
                 }
@@ -742,50 +1116,51 @@ impl ReToolkit {
             }
         }
         ReOutput {
-            ok: failed.is_none(),
+            ok: wrong.is_none(),
             content: Value::Object(out).to_string(),
         }
     }
 
-    /// The result asked for, and which of the selected paths it does not have.
+    /// The result asked for, and which of the selected paths it does not have. From a
+    /// `foreach` step, paths that start with an index or `[*]` read the array, and any other
+    /// paths read each item's own result.
     fn result(&self, plan: &Plan, run: &Run) -> Result<(Value, Vec<String>), String> {
-        let output = run.outcome.as_ref().map_err(String::clone)?;
-        let mut data = self.whole(output)?;
-        if plan.select.is_empty() {
-            return Ok((data, Vec::new()));
-        }
-        let under_result = |path: &String| {
-            path == "result" || path.starts_with("result.") || path.starts_with("result[")
+        let select = &plan.select;
+        let fan = match &run.outcome {
+            Outcome::One(Err(message)) => return Err(message.clone()),
+            Outcome::One(Ok(output)) => return pick(select, self.whole(output)?, output.wrapped),
+            Outcome::Each(fan) => fan,
         };
-        if output.wrapped && data.get("result").is_none() && plan.select.iter().any(under_result) {
-            let whole = data.clone();
-            if let Some(fields) = data.as_object_mut() {
-                fields.insert("result".into(), whole);
-            }
+        let of_array = |path: &String| {
+            let path = path.strip_prefix('$').unwrap_or(path);
+            path.is_empty() || path.starts_with('[')
+        };
+        if select.is_empty() || select.iter().any(of_array) {
+            return pick(select, self.gather(fan)?, false);
         }
-        let query = Query::parse("", &json!({"select": plan.select}))?;
-        let mut rows = query.run(&data, None)?.into_rows();
-        let row = rows.pop().unwrap_or_default();
-        let absent = plan.select.iter().filter(|path| row.get(path).is_none());
-        let absent = absent.cloned().collect();
-        Ok((row, absent))
+        let mut entries = Vec::with_capacity(fan.items.len());
+        // Absent is what no item has.
+        let mut absent: Option<Vec<String>> = None;
+        for (i, item) in fan.items.iter().enumerate() {
+            let mut picked = None;
+            if let Some(output) = item.output() {
+                let (row, missing) = pick(select, self.whole(output)?, output.wrapped)?;
+                picked = Some(row);
+                match &mut absent {
+                    Some(absent) => absent.retain(|path| missing.contains(path)),
+                    None => absent = Some(missing),
+                }
+            }
+            entries.push(entry(i, item, picked));
+        }
+        Ok((json!(entries), absent.unwrap_or_default()))
     }
 
     /// The execution record, where it is kept, and the one target it is about, if it is
     /// one. It holds no times, so the same steps with the same outcome share one handle.
     fn record(&self, plan: &Plan, runs: &mut [Run]) -> (Value, Value, Option<String>) {
         for (step, run) in plan.steps.iter().zip(runs.iter_mut()) {
-            if let Ok(output) = &mut run.outcome
-                && output.handle.is_none()
-                && output.bytes > MAX_RECORDED_BYTES
-                && let Some(data) = &output.data
-            {
-                let asked = asked_for(run.args.as_ref().unwrap_or(&Value::Null));
-                output.handle = self
-                    .keep_as(step.op, &asked, run.target.clone(), data)
-                    .ok()
-                    .map(|(handle, _)| handle);
-            }
+            self.store_large(step.op, run);
         }
         let steps: Vec<Value> = plan
             .steps
@@ -793,17 +1168,22 @@ impl ReToolkit {
             .enumerate()
             .map(|(i, step)| recorded(step, runs.get(i), runs))
             .collect();
-        let failed = runs.iter().position(|run| run.outcome.is_err());
+        let failed = runs.iter().position(Run::ends);
+        let partial = runs.iter().any(|run| run.status() == Status::Partial);
         let mut record = json!({
             "kind": COMPOSE,
             "version": 1,
-            "status": if failed.is_some() { "failed" } else { "completed" },
+            "status": match failed {
+                Some(_) => "failed",
+                None if partial => "partial",
+                None => "completed",
+            },
             "steps": steps,
         });
         if let Some(i) = failed {
             record["failed_step"] = json!(plan.steps[i].id);
         }
-        let mut targets: Vec<&String> = runs.iter().filter_map(|r| r.target.as_ref()).collect();
+        let mut targets: Vec<&String> = runs.iter().flat_map(Run::targets).collect();
         targets.dedup();
         let target = match targets[..] {
             [only] => Some(only.clone()),
@@ -833,28 +1213,112 @@ fn gathered(path: &JsonPath, values: &[&Value]) -> Option<Value> {
     values.first().map(|value| (*value).clone())
 }
 
+/// The selected fields of a result, and which of them it does not have.
+fn pick(select: &[String], mut data: Value, wrapped: bool) -> Result<(Value, Vec<String>), String> {
+    if select.is_empty() {
+        return Ok((data, Vec::new()));
+    }
+    let under_result = |path: &String| {
+        path == "result" || path.starts_with("result.") || path.starts_with("result[")
+    };
+    if wrapped && data.get("result").is_none() && select.iter().any(under_result) {
+        let whole = data.clone();
+        if let Some(fields) = data.as_object_mut() {
+            fields.insert("result".into(), whole);
+        }
+    }
+    let query = Query::parse("", &json!({"select": select}))?;
+    let mut rows = query.run(&data, None)?.into_rows();
+    let row = rows.pop().unwrap_or_default();
+    let absent = select.iter().filter(|path| row.get(path).is_none());
+    let absent = absent.cloned().collect();
+    Ok((row, absent))
+}
+
+/// An error as the tools' own envelope.
+fn envelope(message: &str) -> Value {
+    let class = failure::classify(message);
+    json!({
+        "ok": false,
+        "code": class.code,
+        "message": message,
+        "fix": class.fix,
+        "retryable": class.retryable,
+    })
+}
+
+/// One item in the result of a `foreach` step.
+fn entry(i: usize, item: &Run, result: Option<Value>) -> Value {
+    let mut out = json!({"index": i, "ok": result.is_some()});
+    if let Some(result) = result {
+        out["result"] = result;
+        if let Some(handle) = item.handle() {
+            out["handle"] = json!(handle);
+        }
+    } else if let Some((_, message)) = item.error() {
+        out["failure"] = envelope(message);
+    }
+    out
+}
+
 /// One step as the record keeps it.
 fn recorded(step: &Step, run: Option<&Run>, runs: &[Run]) -> Value {
     let args = run.and_then(|run| run.args.as_ref()).unwrap_or(&step.given);
     let mut out = json!({"id": step.id, "op": step.op, "args": args});
-    if !step.references.is_empty() {
-        let references: Vec<Value> = step
-            .references
-            .iter()
-            .map(|r| {
-                let mut from = json!({"arg": r.at, "from": r.from_id, "path": r.path.text()});
-                let source = runs.get(r.from).and_then(|run| run.outcome.as_ref().ok());
-                if let Some(handle) = source.and_then(|output| output.handle.as_ref()) {
-                    from["handle"] = json!(handle);
-                }
-                from
-            })
-            .collect();
-        out["references"] = json!(references);
+    let source = |r: &Reference| {
+        let mut from = json!({"from": r.from_id, "path": r.path.text()});
+        let run = r.from.and_then(|from| runs.get(from));
+        if let Some(handle) = run.and_then(Run::handle) {
+            from["handle"] = json!(handle);
+        }
+        from
+    };
+    if let Some(foreach) = &step.foreach {
+        out["foreach"] = source(foreach);
     }
-    match run.map(|run| &run.outcome) {
+    if !step.references.is_empty() {
+        let references = step.references.iter().map(|r| {
+            let mut from = source(r);
+            from["arg"] = json!(r.at);
+            from
+        });
+        out["references"] = references.collect();
+    }
+    match run.map(|run| (&run.outcome, run.status())) {
         None => out["status"] = json!("not_run"),
-        Some(Ok(output)) => {
+        Some((Outcome::One(result), _)) => record_outcome(&mut out, result),
+        Some((Outcome::Each(fan), status)) => {
+            out["status"] = json!(match status {
+                Status::Ok => "ok",
+                Status::Partial => "partial",
+                Status::Failed => "failed",
+            });
+            out["counts"] = fan.counts();
+            if let Some(handle) = &fan.handle {
+                out["handle"] = json!(handle);
+            }
+            let items = (0..fan.total).map(|i| {
+                let mut item = json!({"index": i, "status": "not_run"});
+                if let Some(run) = fan.items.get(i) {
+                    if let Some(args) = &run.args {
+                        item["args"] = args.clone();
+                    }
+                    if let Outcome::One(result) = &run.outcome {
+                        record_outcome(&mut item, result);
+                    }
+                }
+                item
+            });
+            out["items"] = items.collect();
+        }
+    }
+    out
+}
+
+/// Writes how one call went into its part of the record.
+fn record_outcome(out: &mut Value, result: &Result<Output, String>) {
+    match result {
+        Ok(output) => {
             out["status"] = json!("ok");
             out["bytes"] = json!(output.bytes);
             if let Some(handle) = &output.handle {
@@ -869,19 +1333,11 @@ fn recorded(step: &Step, run: Option<&Run>, runs: &[Run]) -> Value {
                 out["output"] = data.clone();
             }
         }
-        Some(Err(message)) => {
-            let class = failure::classify(message);
+        Err(message) => {
             out["status"] = json!("failed");
-            out["failure"] = json!({
-                "ok": false,
-                "code": class.code,
-                "message": message,
-                "fix": class.fix,
-                "retryable": class.retryable,
-            });
+            out["failure"] = envelope(message);
         }
     }
-    out
 }
 
 /// One step of the record as the answer lists it.
@@ -899,6 +1355,33 @@ fn brief(step: &Value) -> Value {
             "fix": step["failure"]["fix"],
             "retryable": step["failure"]["retryable"],
         });
+    }
+    if let Some(items) = step["items"].as_array() {
+        out["items"] = step["counts"].clone();
+        let handles: Map<String, Value> = items
+            .iter()
+            .filter(|item| item["handle"].is_string())
+            .map(|item| (item["index"].to_string(), item["handle"].clone()))
+            .collect();
+        if !handles.is_empty() {
+            out["item_handles"] = json!(handles);
+        }
+        let failures: Vec<Value> = items
+            .iter()
+            .filter(|item| item["failure"].is_object())
+            .take(MAX_LISTED_ITEMS)
+            .map(|item| {
+                let message = item["failure"]["message"].as_str().unwrap_or_default();
+                json!({
+                    "index": item["index"],
+                    "code": item["failure"]["code"],
+                    "message": clip(message, MAX_ITEM_ERROR_CHARS),
+                })
+            })
+            .collect();
+        if !failures.is_empty() {
+            out["failed_items"] = json!(failures);
+        }
     }
     out
 }

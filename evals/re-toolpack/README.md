@@ -13,8 +13,9 @@ It checks six things against the limits in `expect.json` and prints the numbers:
 * Routing: how fast the first and warm tool calls run through an in-process fake
   `Analysis` engine, how many engine calls each model call costs, and how many model
   calls a crash diagnosis takes.
-* Composition: a search and the decompilation of what it found, as two model calls and as
-  one `re_analysis_compose`. Both must give the same result from the same engine calls.
+* Composition: a search and the decompilation of the five procedures it found, as six model
+  calls and as one `re_analysis_compose` with `foreach`. Both must give the same results from
+  the same engine calls, with no procedure read twice.
 * Crash extraction: exception, faulting and blamed module, RVA, nearest export, and
   signature from the two dumps in `dumps/`, mapped onto `bin/game.dll`.
 * Stored queries: page bytes and time for a plain, top, distinct, and group query over

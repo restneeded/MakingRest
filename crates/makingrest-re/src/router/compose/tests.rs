@@ -455,3 +455,450 @@ fn a_cancelled_composition_says_so() {
     assert_eq!(out["steps"][0]["failure"]["code"], "Cancelled");
     assert!(engine_calls(&f).is_empty());
 }
+
+/// A search step that finds exactly these procedures.
+fn found(procedures: Value) -> Value {
+    let result = json!({"procedures": procedures});
+    json!({"id": "find", "op": "re_search", "args": search(&result.to_string())})
+}
+
+fn at_rvas(rvas: &[&str]) -> Value {
+    found(rvas.iter().map(|rva| json!({"rva": rva})).collect())
+}
+
+fn read_each(foreach: Value, address: Value) -> Value {
+    json!({"id": "read", "op": "re_decompile", "foreach": foreach,
+        "args": {"path": "game.exe", "address": address}})
+}
+
+fn decompiles(f: &Fixture) -> usize {
+    let calls = engine_calls(f);
+    calls.iter().filter(|c| c.starts_with("decompile")).count()
+}
+
+#[test]
+fn foreach_decompiles_the_first_five_of_a_search() {
+    let f = fixture(4096);
+    let rvas = [
+        "0x1010", "0x1020", "0x1030", "0x1040", "0x1050", "0x1060", "0x1070", "0x1080", "0x1090",
+    ];
+    let args = json!({
+        "steps": [
+            at_rvas(&rvas),
+            {"id": "first", "op": "re_evidence_query",
+                "args": {"handle": "$find.handle", "path": "procedures[*]", "limit": 5}},
+            read_each(json!("$first.rows"), json!("$item.rva")),
+        ],
+        "result": {"select": ["rva", "function"]},
+    });
+    let (ok, out) = call(&f, COMPOSE, args.clone());
+    assert!(ok, "{out}");
+    let expected: Vec<Value> = rvas[..5]
+        .iter()
+        .enumerate()
+        .map(|(i, rva)| json!({"index": i, "ok": true, "result": {"rva": rva, "function": "take_damage"}}))
+        .collect();
+    assert_eq!(out["result"], json!(expected));
+    assert_eq!(decompiles(&f), 5);
+    assert_eq!(engine_calls(&f).len(), 6);
+    let kept = record(&f, &out);
+    assert_eq!(kept["status"], "completed");
+    let step = &kept["steps"][2];
+    assert_eq!(step["foreach"]["from"], "first");
+    assert_eq!(step["counts"]["ok"], 5);
+    for (i, rva) in rvas[..5].iter().enumerate() {
+        assert_eq!(step["items"][i]["args"]["address"], *rva);
+        assert_eq!(step["items"][i]["output"]["rva"], *rva);
+    }
+    // The same work is the same record.
+    let (_, again) = call(&f, COMPOSE, args);
+    assert_eq!(again["record"]["handle"], out["record"]["handle"]);
+    assert_eq!(again["result"], out["result"]);
+}
+
+#[test]
+fn foreach_takes_objects_scalars_nested_fields_and_whole_items() {
+    let f = fixture(4096);
+    for (items, foreach, address) in [
+        (
+            json!([{"rva": "0x1010"}, {"rva": "0x1020"}]),
+            json!({"from": "find", "path": "procedures"}),
+            json!({"item": "rva"}),
+        ),
+        (
+            json!(["0x1010", "0x1020"]),
+            json!("$find.procedures"),
+            json!("$item"),
+        ),
+        (
+            json!([{"rva": "0x1010"}, {"rva": "0x1020"}]),
+            json!("$find.procedures[*].rva"),
+            json!({"item": "$"}),
+        ),
+        (
+            json!([{"at": [{"rva": "0x1010"}]}, {"at": [{"rva": "0x1020"}]}]),
+            json!("$find.procedures"),
+            json!("$item.at[0].rva"),
+        ),
+    ] {
+        let (ok, out) = compose(&f, json!([found(items), read_each(foreach, address)]));
+        assert!(ok, "{out}");
+        assert_eq!(out["result"][0]["result"]["rva"], "0x1010", "{out}");
+        assert_eq!(out["result"][1]["result"]["rva"], "0x1020", "{out}");
+    }
+
+    // A whole object, inside an argument that is itself nested.
+    let (ok, out) = compose(
+        &f,
+        json!([
+            {"id": "types", "op": "re_inspect", "args": {"path": "game.exe", "view": "types"}},
+            found(json!([{"path": "name", "eq": "TakeDamage"}, {"path": "name", "eq": null}])),
+            {"id": "match", "op": "re_evidence_query", "foreach": "$find.procedures", "args": {
+                "handle": "$types.handle", "path": "types[*].members[*]", "where": ["$item"]}},
+        ]),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out["result"][0]["result"]["total"], 1, "{out}");
+    assert_eq!(out["result"][1]["result"]["total"], 0, "{out}");
+    let items = &record(&f, &out)["steps"][2]["items"];
+    assert_eq!(
+        items[1]["args"]["where"],
+        json!([{"path": "name", "eq": null}])
+    );
+}
+
+#[test]
+fn item_text_is_literal_outside_foreach() {
+    let f = fixture(4096);
+    let text = |query: Value| {
+        json!([{"id": "text", "op": "re_search",
+            "args": {"path": "game.exe", "kind": "strings", "query": query}}])
+    };
+    let (ok, out) = compose(&f, text(json!("$item")));
+    assert!(ok, "{out}");
+    assert_eq!(out["result"]["strings"], "0x00001010 $item");
+    // A step may still be called `item` when nothing loops.
+    let (ok, out) = compose(
+        &f,
+        json!([
+            {"id": "item", "op": "re_search", "args": search("damage")},
+            {"id": "read", "op": "re_decompile",
+                "args": {"path": "game.exe", "address": "$item.procedures[0].rva"}},
+        ]),
+    );
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn a_bad_foreach_is_refused_before_anything_runs() {
+    let f = fixture(4096);
+    let first = at_rvas(&["0x1010"]);
+    for (step, says) in [
+        (read_each(json!(3), json!("$item")), "cannot be a number"),
+        (
+            read_each(json!(["0x1010"]), json!("$item")),
+            "cannot be an array",
+        ),
+        (
+            read_each(json!("procedures"), json!("$item")),
+            "not an array",
+        ),
+        (read_each(json!(null), json!("$item")), "not an array"),
+        (
+            read_each(json!("$nope.rows"), json!("$item")),
+            "unknown step",
+        ),
+        (read_each(json!("$read.rows"), json!("$item")), "cycle"),
+        (read_each(json!("$find.rows["), json!("$item")), "malformed"),
+        (read_each(json!("$item.rows"), json!("$item")), "foreach"),
+        (
+            read_each(json!("$find.procedures"), json!("0x1010")),
+            "no argument uses",
+        ),
+        (
+            read_each(json!("$find.procedures"), json!("$item.rva[")),
+            "malformed JSON path",
+        ),
+        (
+            read_each(json!("$find.procedures"), json!({"item": 1})),
+            "malformed reference",
+        ),
+        (
+            json!({"id": "read", "op": "re_decompile",
+                "args": {"path": "game.exe", "address": "$item.rva"}}),
+            "needs `foreach`",
+        ),
+        // What no item can put right is found before the search runs.
+        (
+            json!({"id": "read", "op": "re_decompile", "foreach": "$find.procedures",
+                "args": {"path": "game.exe", "address": "$item.rva", "view": "nope"}}),
+            "not one of",
+        ),
+        (
+            json!({"id": "item", "op": "re_decompile", "foreach": "$find.procedures",
+                "args": {"path": "game.exe", "address": "$item.rva"}}),
+            "is taken",
+        ),
+    ] {
+        let (ok, out) = compose(&f, json!([first, step]));
+        assert!(!ok, "{step}");
+        let out = out.as_str().unwrap_or_else(|| panic!("{step}: {out}"));
+        assert!(out.contains(says), "{step}: {out}");
+        assert_eq!(failure::classify(out).code, "InvalidArgument", "{out}");
+    }
+    assert!(engine_calls(&f).is_empty());
+}
+
+#[test]
+fn a_foreach_source_that_is_not_a_short_array_fails_the_step() {
+    let f = fixture(4096);
+    let nine = json!(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    for (items, foreach, code, says) in [
+        (json!(null), "$find.procedures", "BadReference", "null"),
+        (json!("text"), "$find.procedures", "BadReference", "array"),
+        (json!({"a": 1}), "$find.procedures", "BadReference", "array"),
+        (json!([]), "$find.symbols", "BadReference", "found nothing"),
+        (nine, "$find.procedures", "TooManyItems", "at most 8"),
+    ] {
+        let (ok, out) = compose(
+            &f,
+            json!([found(items), read_each(json!(foreach), json!("$item"))]),
+        );
+        assert!(!ok, "{out}");
+        assert_eq!(out["code"], "StepFailed");
+        let error = &out["steps"][1]["failure"];
+        assert_eq!(error["code"], code, "{out}");
+        assert!(error["message"].as_str().unwrap().contains(says), "{out}");
+        assert_eq!(out["result_from"], "find");
+    }
+    assert_eq!(decompiles(&f), 0);
+}
+
+#[test]
+fn eight_items_run_and_none_is_a_success() {
+    let f = fixture(4096);
+    let eight = ["0x1010"; 8];
+    let (ok, out) = compose(
+        &f,
+        json!([
+            at_rvas(&eight),
+            read_each(json!("$find.procedures"), json!("$item.rva"))
+        ]),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(decompiles(&f), 8);
+    assert!(out.to_string().len() <= query::MAX_INLINE_BYTES);
+
+    for source in ["$find.procedures", "$find.procedures[*].rva"] {
+        let (ok, out) = compose(
+            &f,
+            json!([at_rvas(&[]), read_each(json!(source), json!("$item"))]),
+        );
+        assert!(ok, "{out}");
+        assert_eq!(out["result"], json!([]));
+        let kept = record(&f, &out);
+        assert_eq!(kept["steps"][1]["status"], "ok");
+        assert_eq!(kept["steps"][1]["counts"]["all"], 0);
+    }
+    assert_eq!(decompiles(&f), 8);
+}
+
+#[test]
+fn failed_items_are_kept_and_later_steps_read_only_the_good_ones() {
+    let f = fixture(4096);
+    let items = json!([
+        {"rva": "0x1010"}, {"rva": "0xdead"}, {"rva": 7}, {"rva": null}, {}, {"rva": "0x1020"},
+    ]);
+    let (ok, out) = compose(
+        &f,
+        json!([
+            found(items),
+            read_each(json!("$find.procedures"), json!("$item.rva")),
+            {"id": "callers", "op": "re_decompile", "foreach": "$read[*].result.rva",
+                "args": {"path": "game.exe", "address": "$item", "view": "callers"}},
+            {"id": "rows", "op": "re_evidence_query", "foreach": "$read[*].handle",
+                "args": {"handle": "$item", "path": "$", "select": ["rva"]}},
+        ]),
+    );
+    assert!(!ok);
+    assert_eq!(out["code"], "ItemsFailed", "{out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("2 of 6 items"), "{message}");
+    assert!(message.contains("item 1"), "{message}");
+    assert_eq!(out["steps"][1]["status"], "partial");
+    assert_eq!(out["steps"][1]["items"]["failed"], 4);
+    assert_eq!(out["result_from"], "rows");
+    assert_eq!(out["result"].as_array().unwrap().len(), 2, "{out}");
+    assert_eq!(out["result"][1]["result"]["rows"][0]["rva"], "0x1020");
+    // Three reads reached the engine, and two reads of callers.
+    assert_eq!(decompiles(&f), 5);
+
+    let kept = record(&f, &out);
+    assert_eq!(kept["status"], "partial");
+    let items = &kept["steps"][1]["items"];
+    let codes: Vec<&Value> = (1..5).map(|i| &items[i]["failure"]["code"]).collect();
+    assert_eq!(
+        codes,
+        [
+            "AnalysisFailed",
+            "InvalidArgument",
+            "BadReference",
+            "BadReference"
+        ]
+    );
+    assert!((1..5).all(|i| items[i].get("output").is_none()));
+    assert_eq!(items[5]["output"]["rva"], "0x1020");
+
+    // An error is not data: naming a failed item's result finds nothing.
+    let (ok, out) = compose(
+        &f,
+        json!([
+            at_rvas(&["0xdead", "0x1010"]),
+            read_each(json!("$find.procedures"), json!("$item.rva")),
+            {"id": "next", "op": "re_decompile",
+                "args": {"path": "game.exe", "address": "$read[0].result.rva"}},
+        ]),
+    );
+    assert!(!ok);
+    assert_eq!(out["code"], "StepFailed");
+    assert_eq!(out["steps"][2]["failure"]["code"], "BadReference", "{out}");
+}
+
+#[test]
+fn a_foreach_whose_items_all_fail_stops_the_composition() {
+    let f = fixture(4096);
+    let (ok, out) = compose(
+        &f,
+        json!([
+            at_rvas(&["0xdead", "0xdead"]),
+            read_each(json!("$find.procedures"), json!("$item.rva")),
+            {"id": "next", "op": "re_search", "args": search("x")},
+        ]),
+    );
+    assert!(!ok);
+    assert_eq!(out["code"], "StepFailed", "{out}");
+    assert_eq!(out["steps"][1]["status"], "failed");
+    assert_eq!(out["steps"][2]["status"], "not_run");
+    assert_eq!(decompiles(&f), 2, "every item is tried");
+    assert_eq!(record(&f, &out)["failed_step"], "read");
+}
+
+#[test]
+fn a_foreach_result_can_select_from_the_array_or_from_each_item() {
+    let f = fixture(4096);
+    let steps = json!([
+        at_rvas(&["0x1010", "0xdead", "0x1020"]),
+        read_each(json!("$find.procedures"), json!("$item.rva")),
+    ]);
+    let ask = |select: Value| {
+        let args = json!({"steps": steps, "result": {"from": "read", "select": select}});
+        call(&f, COMPOSE, args).1
+    };
+    let out = ask(json!(["rva", "nope"]));
+    assert_eq!(out["result"][0]["result"], json!({"rva": "0x1010"}));
+    assert_eq!(
+        out["result"][1]["failure"]["code"], "AnalysisFailed",
+        "{out}"
+    );
+    assert!(out["result"][1].get("result").is_none());
+    assert_eq!(out["result"][2]["result"], json!({"rva": "0x1020"}));
+    assert_eq!(out["absent"], json!(["nope"]));
+    let out = ask(json!(["[*].result.rva", "[2].index"]));
+    assert_eq!(
+        out["result"],
+        json!({"[*].result.rva": ["0x1010", "0x1020"], "[2].index": 2})
+    );
+}
+
+#[test]
+fn cancelling_a_foreach_keeps_the_finished_items() {
+    let f = fixture(4096);
+    let steps = json!([
+        at_rvas(&["0x1010", "0x1020", "0x1030", "0x1040"]),
+        read_each(json!("$find.procedures"), json!("$item.rva")),
+        {"id": "next", "op": "re_search", "args": search("x")},
+    ]);
+    let cancel = || decompiles(&f) >= 2;
+    let out = f
+        .kit
+        .call(COMPOSE, &json!({"steps": steps}), f.dir.path(), &cancel);
+    assert!(!out.ok && out.is_envelope());
+    let out: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(out["code"], "StepFailed");
+    assert!(out["message"].as_str().unwrap().contains("cancelled"));
+    assert_eq!(decompiles(&f), 2);
+    let kept = record(&f, &out);
+    assert_eq!(kept["steps"][2]["status"], "not_run");
+    let items = &kept["steps"][1]["items"];
+    assert_eq!(items[0]["output"]["rva"], "0x1010", "{kept}");
+    assert_eq!(items[2]["failure"]["code"], "Cancelled");
+    assert_eq!(items[3]["status"], "not_run");
+
+    // An engine that gives up because of the cancellation ends the loop too.
+    f.fake.calls.lock().unwrap().clear();
+    let (ok, out) = compose(
+        &f,
+        json!([
+            at_rvas(&["0x1010", "0xcace", "0x1030"]),
+            read_each(json!("$find.procedures"), json!("$item.rva")),
+        ]),
+    );
+    assert!(!ok);
+    assert_eq!(decompiles(&f), 2);
+    assert_eq!(out["steps"][1]["items"]["not_run"], 1, "{out}");
+    assert_eq!(out["result"][0]["result"]["rva"], "0x1010", "{out}");
+}
+
+#[test]
+fn large_item_results_are_stored_one_by_one_and_can_be_queried() {
+    let f = fixture(4096);
+    let (ok, out) = compose(
+        &f,
+        json!([
+            found(json!([{"name": "big"}, {"name": "small"}, {"name": "big"}])),
+            {"id": "read", "op": "re_decompile", "foreach": "$find.procedures",
+                "args": {"path": "game.exe", "function": "$item.name"}},
+        ]),
+    );
+    assert!(ok, "{out}");
+    assert!(out.to_string().len() <= query::MAX_INLINE_BYTES, "{out}");
+    let kept = record(&f, &out);
+    let items = &kept["steps"][1]["items"];
+    assert!(items[0].get("output").is_none(), "{kept}");
+    assert!(items[1]["output"].is_object());
+    assert_eq!(out["steps"][1]["item_handles"]["0"], items[0]["handle"]);
+    let whole = |handle: &Value| {
+        let handle = handle.as_str().unwrap();
+        f.kit.stored_json(&mut f.kit.lock(), handle).unwrap().0
+    };
+    assert_eq!(
+        whole(&items[0]["handle"])["pseudocode"]
+            .as_str()
+            .unwrap()
+            .len(),
+        12_000
+    );
+    // The whole array is stored as well, with every item in full.
+    let all = whole(&out["result"]["handle"]);
+    assert_eq!(
+        all[2]["result"]["pseudocode"].as_str().unwrap().len(),
+        12_000
+    );
+
+    // Pages of it do not depend on which call reads them.
+    let page = json!({"handle": out["result"]["handle"], "path": "[*]",
+        "select": ["index", "result.function"], "limit": 2});
+    let read = |args: &Value| {
+        let out = f
+            .kit
+            .call("re_evidence_query", args, f.dir.path(), &|| false);
+        assert!(out.ok, "{}", out.content);
+        out.content
+    };
+    let first = read(&page);
+    assert_eq!(first, read(&page));
+    let value: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(value["rows"][1]["index"], 1, "{value}");
+    assert!(first.contains("cursor"), "{first}");
+    assert_eq!(specs(), specs());
+}

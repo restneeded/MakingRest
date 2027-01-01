@@ -32,6 +32,12 @@ pub fn classify(message: &str) -> Failure {
             "correct the path; the record has the output of each step that succeeded",
             false,
         )
+    } else if message.starts_with("foreach takes at most ") {
+        (
+            "TooManyItems",
+            "give the earlier step a lower `limit`, or page or filter its handle with re_evidence_query and run foreach over `rows`",
+            false,
+        )
     } else if message.starts_with("join found a duplicate right key") {
         (
             "DuplicateKey",

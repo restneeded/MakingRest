@@ -119,6 +119,21 @@ impl JsonPath {
         values_at(root, &self.0)
     }
 
+    /// Whether the path names nothing only because each array a `[*]` in it reads is empty.
+    pub(crate) fn over_nothing(&self, root: &Value) -> bool {
+        // The steps past the last place the path gets to.
+        let reached = (0..self.0.len()).rev().find_map(|n| {
+            let values = values_at(root, &self.0[..n]);
+            (!values.is_empty()).then_some((n, values))
+        });
+        reached.is_some_and(|(n, values)| {
+            self.0[n] == Step::All
+                && values
+                    .iter()
+                    .all(|value| value.as_array().is_some_and(Vec::is_empty))
+        })
+    }
+
     /// The path as text that parses back to it.
     pub(crate) fn text(&self) -> String {
         render(&self.0)

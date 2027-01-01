@@ -1810,6 +1810,10 @@ mod tests {
             _cancel: &dyn Fn() -> bool,
         ) -> Result<Value, String> {
             self.calls.lock().unwrap().push(format!("search:{kind}"));
+            // A test that needs a certain result gives it as the query.
+            if kind == "procedures" && query.starts_with('{') {
+                return Ok(serde_json::from_str(query).unwrap());
+            }
             match kind {
                 "strings" => Ok(json!({"count": 1, "strings": format!("0x00001010 {query}")})),
                 "symbols" => Ok(json!({"symbols": ["export 0x00001010 UpdateTick"], "count": 1})),
@@ -1841,6 +1845,11 @@ mod tests {
             }
             let rva = req.address.unwrap_or(0x1010) & 0xffff;
             let rva_s = format!("{rva:#x}");
+            match rva {
+                0xdead => return Err("no procedure at 0xdead was found".into()),
+                0xcace => return Err("Zword analysis was cancelled".into()),
+                _ => {}
+            }
             match req.view.as_str() {
                 "pseudocode" if is_managed(&req.path) => Ok(
                     json!({"function":"Game.Player.TakeDamage","pseudocode":"public int TakeDamage(int n) { return n; }"}),

@@ -15,9 +15,10 @@
     "min_engine_calls_behind_correlation": 3
   },
   "compose": {
-    "model_calls_one_by_one": 2,
+    "items": 5,
+    "model_calls_one_by_one": 6,
     "max_model_calls": 1,
-    "engine_calls": 2,
+    "engine_calls": 6,
     "max_answer_bytes": 4096
   },
   "binary": "bin/game.dll",
