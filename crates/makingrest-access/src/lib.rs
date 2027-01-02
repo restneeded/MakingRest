@@ -16,7 +16,10 @@ pub mod unity;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};
-pub use compare::{ComparePage, ComparePlan, Comparison, compare_bases};
+pub use compare::{
+    ComparePage, ComparePlan, Comparison, Tape, TapeLabels, TargetIdentity, TimedSample,
+    compare_bases, compare_tape, record_bases,
+};
 pub use evaluate::{
     EvaluatedRole, FrameStamp, SceneEvaluationCache, SceneFrame, evaluate_role, evaluate_scene,
     evaluate_scene_at, evaluate_scene_at_cached,

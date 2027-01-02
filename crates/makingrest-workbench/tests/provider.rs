@@ -2315,6 +2315,109 @@ fn a_comparison_reads_each_sample_in_one_bridge_request() {
 }
 
 #[test]
+fn a_tape_replays_what_a_comparison_finds_in_a_process_and_through_dma() {
+    let (env, mount) = Env::with_dma_target();
+    let file = mount
+        .join("pid")
+        .join(REMOTE_PID.to_string())
+        .join("memory.pmem");
+    let words: [u64; 8] = [7, 0x1234_5678, 1, 0, 7, 0x1234_5680, 2, 0];
+    let mut memory = std::fs::read(&file).unwrap();
+    for (at, word) in words.iter().enumerate() {
+        memory[0x1000 + at * 8..][..8].copy_from_slice(&word.to_le_bytes());
+    }
+    std::fs::write(&file, memory).unwrap();
+    let local = Env::new();
+    let (at, pid) = (words.as_ptr() as u64, pid());
+
+    let run = |env: &Env, at: u64, target: &[&str]| {
+        let [a, b] = [at, at + 32].map(|base| format!("0x{base:x}"));
+        let what = [
+            &["--base", &a, &b, "0x800000000000", "gone.dll+0x10"][..],
+            &["--len", "32", "--interval-ms", "1"],
+            target,
+        ]
+        .concat();
+        let live = env.dma_ok(&mount, &[&["mem", "compare"], &what[..]].concat());
+        let taped = env.dma_ok(&mount, &[&["mem", "tape", "record"], &what[..]].concat());
+        assert_eq!((&taped["read"], &taped["failed"]), (&json!(2), &json!(2)));
+        let id = taped["tape"].as_str().unwrap().to_string();
+        assert!(env.dir.path().join(format!("tapes/{id}.json")).is_file());
+        (live, id)
+    };
+    let (dma, dma_tape) = run(&env, 0x1000, &["--session"]);
+    let (process, process_tape) = run(&local, at, &["--pid", &pid, "--root", "process"]);
+    std::hint::black_box(&words);
+
+    // Nothing is left to read, so a replay that opened the target would fail.
+    std::fs::remove_dir_all(&mount).unwrap();
+    let replay = |env: &Env, id: &str, live: &Value| {
+        let (exit, mut report) = env.wb(&["mem", "tape", "compare", id]);
+        assert_eq!(exit, 0, "{report}");
+        assert_eq!(
+            report.as_object_mut().unwrap().remove("tape"),
+            Some(json!(id))
+        );
+        assert_only_envelopes(&report);
+        let mut live = live.clone();
+        for report in [&mut report, &mut live] {
+            for name in ["source", "timing"] {
+                assert!(report.as_object_mut().unwrap().remove(name).is_some());
+            }
+        }
+        assert_eq!(report, live);
+        report["source"] = Value::Null;
+        report["timing"] = Value::Null;
+        report
+    };
+    let dma = replay(&env, &dma_tape, &dma);
+    let process = replay(&local, &process_tape, &process);
+    assert_eq!(comparison_evidence(&dma), comparison_evidence(&process));
+    assert_eq!(dma["rows"][1]["pointer_like"], "0-1", "{dma}");
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_tape_keeps_labels_and_can_be_held_to_the_session_target() {
+    let (env, mount) = Env::with_dma_target();
+    let args = [
+        &["mem", "tape", "record", "--session", "--base", "0x1100"][..],
+        &["game.exe+0x140", "--len", "64", "--interval-ms", "0"],
+        &["--base-label", "1=matrix=view", "--sample-label", "0=idle"],
+    ]
+    .concat();
+    let taped = env.dma_ok(&mount, &args);
+    let id = taped["tape"].as_str().unwrap();
+    let compare = [
+        "mem",
+        "tape",
+        "compare",
+        id,
+        "--same-target",
+        "--limit",
+        "1",
+    ];
+    let (exit, report) = env.wb(&compare);
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["bases"][0].get("label"), None, "{report}");
+    assert_eq!(report["bases"][1]["label"], "matrix=view", "{report}");
+    assert_eq!(
+        report["sample_labels"],
+        json!(["idle", null, null]),
+        "{report}"
+    );
+    assert_eq!(report["rows"].as_array().unwrap().len(), 1, "{report}");
+
+    env.change_session(|s| s.process.as_mut().unwrap().pid = 4);
+    let (exit, value) = env.wb(&compare);
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "TapeTargetMismatch", "{value}");
+    let (exit, value) = env.wb(&["mem", "tape", "compare", id]);
+    assert_eq!(exit, 0, "{value}");
+}
+
+#[test]
 fn a_comparison_in_a_batch_finds_what_the_single_command_does() {
     let (env, mount) = Env::with_dma_target();
     let file = env.dir.path().join("ops.json");

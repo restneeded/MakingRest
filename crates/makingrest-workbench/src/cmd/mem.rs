@@ -18,9 +18,9 @@ use makingrest_access::unity::{
     inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
-    ComparePage, ComparePlan, DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan,
-    check_ref_depth, compare_bases, decode, managed_paths, managed_refs, parse_path_offsets,
-    watch_managed,
+    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, Snapshot, Tape, TapeLabels,
+    TargetIdentity, WatchFrame, WatchPlan, check_ref_depth, compare_bases, compare_tape, decode,
+    managed_paths, managed_refs, parse_path_offsets, record_bases, watch_managed,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -28,7 +28,7 @@ use makingrest_static::same_file;
 use makingrest_static::signature::find_all;
 use makingrest_wbcore::address::{AddressRef, PointerPath, static_path_module};
 use makingrest_wbcore::ids::{ValueType, parse_u64_any};
-use makingrest_wbcore::{BinaryId, BinaryInfo, TypedFailure, WbResult, now_ms};
+use makingrest_wbcore::{BinaryId, BinaryInfo, Mode, TypedFailure, WbResult, now_ms, state_dir};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::{LazyCell, OnceCell, RefCell};
@@ -82,6 +82,9 @@ pub enum MemCmd {
     /// fails has its error in `bases` and leaves the others. Values are not shown: read those of
     /// interest with `mem read` or `mem batch`.
     Compare(MemCompareArgs),
+    /// Record what `mem compare` reads, and compare it later without the target.
+    #[command(subcommand)]
+    Tape(MemTapeCmd),
     /// Run up to 32 read, ptr, struct, compare, modules, regions, unity_gameobjects, unity_gameobject,
     /// unity_cameras, unity_objects, unity_object and unity_managed operations on one open target.
     Batch(MemBatchArgs),
@@ -382,10 +385,9 @@ pub struct MemStructArgs {
     pub addr: Option<String>,
 }
 
+/// What a comparison reads.
 #[derive(Args)]
-pub struct MemCompareArgs {
-    #[command(flatten)]
-    pub target: TargetArgs,
+pub struct CompareReadArgs {
     /// Where the range starts, as module+0xRVA or 0xADDRESS. Give 1 to 16.
     #[arg(long = "base", required = true, num_args = 1.., value_name = "BASE")]
     pub bases: Vec<String>,
@@ -401,7 +403,53 @@ pub struct MemCompareArgs {
     /// How long to wait between two samples, up to 5000.
     #[arg(long, default_value_t = DEFAULT_COMPARE_INTERVAL_MS)]
     pub interval_ms: u64,
+}
+
+#[derive(Args)]
+pub struct MemCompareArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub read: CompareReadArgs,
     /// The first offset to list. For the next page give `next_from`; that takes new samples.
+    #[arg(long, default_value = "0")]
+    pub from: String,
+    /// The most rows to list, 1 to 64.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_ROWS)]
+    pub limit: usize,
+}
+
+#[derive(Subcommand)]
+pub enum MemTapeCmd {
+    /// Take the samples of `mem compare` and save them in the `tapes` folder of MAKINGREST_HOME.
+    /// The `tape` of the report is the ID to compare it with.
+    Record(MemTapeRecordArgs),
+    /// Report what `mem compare` would have when the tape was recorded, without opening a target.
+    Compare(MemTapeCompareArgs),
+}
+
+#[derive(Args)]
+pub struct MemTapeRecordArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub read: CompareReadArgs,
+    /// A name for a base by its index, like `0=before`. It is only kept and reported.
+    #[arg(long = "base-label", value_name = "INDEX=TEXT")]
+    pub base_labels: Vec<String>,
+    /// A name for a sample by its index, like `0=idle`. It is only kept and reported.
+    #[arg(long = "sample-label", value_name = "INDEX=TEXT")]
+    pub sample_labels: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct MemTapeCompareArgs {
+    /// The `tape` that `mem tape record` printed.
+    pub tape: String,
+    /// Refuse a tape that was not recorded from the process of the session.
+    #[arg(long)]
+    pub same_target: bool,
+    /// The first offset to list. For the next page give `next_from`.
     #[arg(long, default_value = "0")]
     pub from: String,
     /// The most rows to list, 1 to 64.
@@ -757,6 +805,8 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Ptr(args) => ptr(args),
         MemCmd::Struct(args) => read_struct(args),
         MemCmd::Compare(args) => compare(args),
+        MemCmd::Tape(MemTapeCmd::Record(args)) => tape_record(args),
+        MemCmd::Tape(MemTapeCmd::Compare(args)) => tape_compare(args),
         MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
@@ -2222,6 +2272,20 @@ const DEFAULT_COMPARE_ROWS: usize = 16;
 /// single one can.
 const MAX_BATCH_WAIT: Duration = Duration::from_secs(35);
 
+impl CompareReadArgs {
+    fn check(&self) -> WbResult<(Vec<AddressRef>, ComparePlan)> {
+        let plan = ComparePlan::new(
+            self.bases.len(),
+            parse_num(&self.len)?,
+            self.width,
+            self.samples,
+            self.interval_ms,
+        )?;
+        let bases = self.bases.iter().map(|base| parse_base(base, None));
+        Ok((bases.collect::<WbResult<_>>()?, plan))
+    }
+}
+
 /// A checked comparison.
 struct CompareBases {
     bases: Vec<AddressRef>,
@@ -2231,24 +2295,15 @@ struct CompareBases {
 
 impl CompareBases {
     fn from_args(args: &MemCompareArgs) -> WbResult<Self> {
-        let len = parse_num(&args.len)?;
-        let plan = ComparePlan::new(
-            args.bases.len(),
-            len,
-            args.width,
-            args.samples,
-            args.interval_ms,
-        )?;
-        let bases = args.bases.iter().map(|base| parse_base(base, None));
+        let (bases, plan) = args.read.check()?;
         Ok(Self {
-            bases: bases.collect::<WbResult<_>>()?,
+            bases,
             plan,
             page: ComparePage::new(&plan, parse_num(&args.from)?, args.limit)?,
         })
     }
 
-    /// Compares the bases. If none could be read it is a `BatchReadFailed` envelope with the
-    /// same fields.
+    /// Compares the bases.
     fn report(&self, root: &ListedOnce, binaries: &mut Binaries) -> WbResult<Value> {
         let addresses: Vec<WbResult<u64>> = self
             .bases
@@ -2256,11 +2311,21 @@ impl CompareBases {
             .map(|base| binaries.resolve(root, base))
             .collect();
         let result = compare_bases(root, &addresses, self.plan, std::thread::sleep)?;
+        Ok(self.describe(&result))
+    }
+
+    /// What `result` says about the bases. If none could be read it is a `BatchReadFailed`
+    /// envelope with the same fields.
+    fn describe(&self, result: &Comparison) -> Value {
         let (rows, next_from) = result.rows(self.page);
         let read = result.bases.iter().filter(|base| base.read).count();
         let failed = result.bases.iter().any(|base| base.error.is_some());
         let changed = result.bases.iter().any(|base| base.summary.changed > 0);
-        let mut known: Vec<u64> = addresses.iter().flatten().copied().collect();
+        let mut known: Vec<u64> = result
+            .bases
+            .iter()
+            .filter_map(|base| base.address)
+            .collect();
         known.sort_unstable();
         let twice = known.windows(2).any(|pair| pair[0] == pair[1]);
         let warning = if failed {
@@ -2324,9 +2389,9 @@ impl CompareBases {
                 "no base could be read",
                 "see `bases` for what is wrong with each",
             );
-            return Ok(ErrorEnvelope::from(failure).with_result(report));
+            return ErrorEnvelope::from(failure).with_result(report);
         }
-        Ok(report)
+        report
     }
 }
 
@@ -2352,13 +2417,164 @@ fn compare(args: MemCompareArgs) -> Result<ExitCode, TypedFailure> {
         || args.target.open(),
         || common::load_session().ok().flatten().and_then(|s| s.binary),
     )?;
+    print_comparison(&mut report)
+}
+
+fn print_comparison(report: &mut Value) -> Result<ExitCode, TypedFailure> {
     report["source"] = json!(common::source(&common::command_line()));
-    common::print_json(&report)?;
+    common::print_json(report)?;
     Ok(if report["ok"] == true {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     })
+}
+
+fn tapes_dir() -> PathBuf {
+    state_dir().join("tapes")
+}
+
+/// The labels given as `INDEX=TEXT` for `count` bases or samples.
+fn parse_labels(option: &str, texts: &[String], count: usize) -> WbResult<Vec<Option<String>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut labels = vec![None; count];
+    for text in texts {
+        let refused = |why: &str| {
+            TypedFailure::invalid_argument(
+                format!("{option} `{text}` {why}"),
+                format!("write INDEX=TEXT with an index of 0 to {}", count - 1),
+            )
+        };
+        let (index, label) = text.split_once('=').ok_or_else(|| refused("has no `=`"))?;
+        let slot = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| labels.get_mut(index))
+            .ok_or_else(|| refused("does not start with a known index"))?;
+        if slot.replace(label.to_string()).is_some() {
+            return Err(refused("gives the same index again"));
+        }
+    }
+    Ok(labels)
+}
+
+fn tape_record(args: MemTapeRecordArgs) -> Result<ExitCode, TypedFailure> {
+    let (requests, plan) = args.read.check()?;
+    let labels = TapeLabels {
+        bases: parse_labels("--base-label", &args.base_labels, requests.len())?,
+        samples: parse_labels("--sample-label", &args.sample_labels, plan.samples())?,
+    };
+    labels.check(&plan)?;
+    let (pid, kind) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(kind, pid, args.target.dma_root.as_deref())?;
+    let root = ListedOnce::new(target.root);
+    let session = common::load_session().ok().flatten();
+    let of_session = session
+        .as_ref()
+        .is_some_and(|s| s.process.as_ref().is_some_and(|p| p.pid == pid));
+    let binary = session.and_then(|s| s.binary);
+    let mut binaries = Binaries::new(binary.as_ref());
+    let bases: Vec<WbResult<u64>> = requests
+        .iter()
+        .map(|base| binaries.resolve(&root, base))
+        .collect();
+    let identity = TargetIdentity {
+        pid,
+        process_start_time: target.start_time,
+        provider: Some(target.provider.into()),
+        // The binary of the session says nothing about another process.
+        binary_id: binary
+            .as_ref()
+            .filter(|_| of_session)
+            .map(|b| b.sha256.to_string()),
+    };
+    let tape = record_bases(
+        &root,
+        identity,
+        &requests,
+        &bases,
+        plan,
+        labels,
+        std::thread::sleep,
+    )?;
+    let result = compare_tape(&tape, ComparePage::new(&plan, 0, 1)?)?;
+    let dir = tapes_dir();
+    let id = tape.save(&dir)?;
+    let read = result.bases.iter().filter(|base| base.read).count();
+    let warning = result
+        .bases
+        .iter()
+        .any(|base| base.error.is_some())
+        .then_some("some memory could not be read; `mem tape compare` says what and why");
+    common::print_json(&json!({
+        "ok": true,
+        "tape": id,
+        "path": makingrest_access::compare::tape_path(&dir, &id)?,
+        "target": tape.target_identity,
+        "root": tape.root,
+        "count": requests.len(),
+        "read": read,
+        "failed": requests.len() - read,
+        "samples": tape.samples.len(),
+        "timing": result.timing,
+        "warning": warning,
+        "source": common::source(&common::command_line()),
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The process of the session, as far as the session file knows it.
+fn session_target() -> WbResult<TargetIdentity> {
+    let session = common::require_session()?;
+    let process = session.process.ok_or_else(|| {
+        TypedFailure::new(
+            "SessionNoProcess",
+            "the session has no target process",
+            "run `makingrest-wb session attach --pid <pid>`, or leave out --same-target",
+        )
+    })?;
+    let provider = if session.mode == Mode::Dma {
+        "dma"
+    } else {
+        "process"
+    };
+    Ok(TargetIdentity {
+        pid: process.pid,
+        process_start_time: process.start_time,
+        provider: Some(provider.into()),
+        binary_id: session.binary.map(|b| b.sha256.to_string()),
+    })
+}
+
+fn tape_compare(args: MemTapeCompareArgs) -> Result<ExitCode, TypedFailure> {
+    let from = parse_num(&args.from)?;
+    let tape = Tape::load(&tapes_dir(), &args.tape)?;
+    if args.same_target {
+        tape.check_target(&session_target()?)?;
+    }
+    let page = ComparePage::new(&tape.plan, from, args.limit)?;
+    let result = compare_tape(&tape, page)?;
+    let compared = CompareBases {
+        bases: tape.requests,
+        plan: tape.plan,
+        page,
+    };
+    let mut report = compared.describe(&result);
+    for (index, label) in tape.labels.bases.iter().enumerate() {
+        if let Some(label) = label {
+            report["bases"][index]["label"] = label.as_str().into();
+        }
+    }
+    if !tape.labels.samples.is_empty() {
+        report["sample_labels"] = json!(tape.labels.samples);
+    }
+    report["tape"] = args.tape.into();
+    report["pid"] = tape.target_identity.pid.into();
+    report["root"] = json!(tape.root);
+    print_comparison(&mut report)
 }
 
 /// The most operations of one `mem batch`.

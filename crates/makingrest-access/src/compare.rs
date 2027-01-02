@@ -1,10 +1,16 @@
 //! Reads the same range at several bases a few times and says at which offsets the bases agree,
-//! and at which the values stay or change. It only reads, and keeps no values: to see one, read it.
+//! and at which the values stay or change. It only reads, and shows no values: to see one, read it.
+//! A [`Tape`] keeps what was read, so the same comparison can be made again without the target.
 
-use crate::roots::MemoryAccess;
+use crate::roots::{MemoryAccess, RootInfo};
 use crate::unity::plausible_pointer;
-use makingrest_wbcore::{TypedFailure, WbResult, now_ms};
-use serde::{Serialize, Serializer};
+use makingrest_wbcore::ids::hex;
+use makingrest_wbcore::{AddressRef, TypedFailure, WbResult, now_ms};
+use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The most bases of one comparison.
@@ -18,17 +24,61 @@ pub const MAX_COMPARE_INTERVAL_MS: u64 = 5_000;
 /// The most rows of one page.
 pub const MAX_COMPARE_ROWS: usize = 64;
 
+/// Tape file schema.
+pub const TAPE_SCHEMA: u32 = 1;
+/// The largest tape file. The bytes of the largest plan take a quarter of it.
+pub const MAX_TAPE_BYTES: u64 = 4 * 1024 * 1024;
+/// The longest label of a base or sample.
+pub const MAX_TAPE_LABEL_BYTES: usize = 256;
+
 /// What can be read is decided by page, so a range that crosses into another is split there.
 const PAGE: u64 = 0x1000;
 
 /// What to compare. It can only be made within the limits, so before a target is opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SavedPlan", into = "SavedPlan")]
 pub struct ComparePlan {
     bases: usize,
     len: usize,
     width: usize,
     samples: usize,
     interval: Duration,
+}
+
+/// A plan as a tape has it. It is checked like any other when it is loaded.
+#[derive(Serialize, Deserialize)]
+struct SavedPlan {
+    bases: usize,
+    len: u64,
+    width: usize,
+    samples: usize,
+    interval_ms: u64,
+}
+
+impl From<ComparePlan> for SavedPlan {
+    fn from(plan: ComparePlan) -> Self {
+        Self {
+            bases: plan.bases,
+            len: plan.len as u64,
+            width: plan.width,
+            samples: plan.samples,
+            interval_ms: plan.interval.as_millis() as u64,
+        }
+    }
+}
+
+impl TryFrom<SavedPlan> for ComparePlan {
+    type Error = TypedFailure;
+
+    fn try_from(plan: SavedPlan) -> WbResult<Self> {
+        Self::new(
+            plan.bases,
+            plan.len,
+            plan.width,
+            plan.samples,
+            plan.interval_ms,
+        )
+    }
 }
 
 impl ComparePlan {
@@ -109,15 +159,7 @@ pub struct ComparePage {
 impl ComparePage {
     /// A page of up to `limit` rows from the offset `from`, which is that of a value in `plan`.
     pub fn new(plan: &ComparePlan, from: u64, limit: usize) -> WbResult<Self> {
-        if from >= plan.len as u64 || !from.is_multiple_of(plan.width as u64) {
-            return Err(TypedFailure::invalid_argument(
-                format!(
-                    "the first offset 0x{from:x} is not a multiple of the width {} below the length 0x{:x}",
-                    plan.width, plan.len
-                ),
-                "start from 0, or from the `next_from` of the page before",
-            ));
-        }
+        Self::check_from(plan, from)?;
         if !(1..=MAX_COMPARE_ROWS).contains(&limit) {
             return Err(TypedFailure::invalid_argument(
                 format!("a limit of {limit} rows is not between 1 and {MAX_COMPARE_ROWS}"),
@@ -128,6 +170,19 @@ impl ComparePage {
             from: from as usize,
             limit,
         })
+    }
+
+    fn check_from(plan: &ComparePlan, from: u64) -> WbResult<()> {
+        if from >= plan.len as u64 || !from.is_multiple_of(plan.width as u64) {
+            return Err(TypedFailure::invalid_argument(
+                format!(
+                    "the first offset 0x{from:x} is not a multiple of the width {} below the length 0x{:x}",
+                    plan.width, plan.len
+                ),
+                "start from 0, or from the `next_from` of the page before",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -311,6 +366,318 @@ struct Piece {
     good: bool,
 }
 
+/// What the target of a tape was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetIdentity {
+    pub pid: u32,
+    /// Tells one launch from another that was given the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
+    /// `process`, `configured_bridge` or `dma`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_id: Option<String>,
+}
+
+/// What the caller calls the bases and samples, in their order. Nothing here depends on it. An
+/// empty list labels none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TapeLabels {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<Option<String>>,
+}
+
+impl TapeLabels {
+    /// Whether there is a short enough label, or none, for each base and sample of `plan`.
+    pub fn check(&self, plan: &ComparePlan) -> WbResult<()> {
+        for (what, labels, count) in [
+            ("bases", &self.bases, plan.bases),
+            ("samples", &self.samples, plan.samples),
+        ] {
+            if !labels.is_empty() && labels.len() != count {
+                return Err(TypedFailure::invalid_argument(
+                    format!("{} labels were given for {count} {what}", labels.len()),
+                    "give a label or none for each, or no labels",
+                ));
+            }
+            if let Some(label) = labels
+                .iter()
+                .flatten()
+                .find(|label| label.len() > MAX_TAPE_LABEL_BYTES)
+            {
+                return Err(TypedFailure::invalid_argument(
+                    format!("a label of the {what} has {} bytes", label.len()),
+                    format!("give labels of up to {MAX_TAPE_LABEL_BYTES} bytes"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What one sample read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedSample {
+    /// When its reads began.
+    pub at: u64,
+    /// How long they took.
+    pub took_us: u64,
+    /// Whether some were not read in the one batch of the sample.
+    pub split: bool,
+    /// By base, then by the parts that its range is read in: one of each page, or less if the
+    /// root reads less at once.
+    #[serde(with = "saved_reads")]
+    pub reads: Vec<Result<Vec<u8>, TypedFailure>>,
+}
+
+/// Everything that one comparison read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tape {
+    pub schema: u32,
+    pub target_identity: TargetIdentity,
+    /// What the target was read through.
+    pub root: RootInfo,
+    /// The bases as they were asked for.
+    pub requests: Vec<AddressRef>,
+    /// Where each was, or why it could not be resolved.
+    pub resolved: Vec<Result<u64, TypedFailure>>,
+    #[serde(default)]
+    pub labels: TapeLabels,
+    pub plan: ComparePlan,
+    /// The most bytes that the root read at once, which decides the parts of a range.
+    pub max_read: u64,
+    pub samples: Vec<TimedSample>,
+    pub finished_at: u64,
+}
+
+/// Reads as a tape file has them, with the bytes in hex.
+mod saved_reads {
+    use makingrest_wbcore::ids::{hex, unhex};
+    use makingrest_wbcore::{TypedFailure, WbResult};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum SavedRead {
+        Bytes(String),
+        Error(TypedFailure),
+    }
+
+    pub fn serialize<S: Serializer>(reads: &[WbResult<Vec<u8>>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(reads.iter().map(|read| match read {
+            Ok(bytes) => SavedRead::Bytes(hex(bytes)),
+            Err(error) => SavedRead::Error(error.clone()),
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<WbResult<Vec<u8>>>, D::Error> {
+        Vec::<SavedRead>::deserialize(d)?
+            .into_iter()
+            .map(|read| match read {
+                SavedRead::Bytes(text) => unhex(&text).map(Ok).map_err(D::Error::custom),
+                SavedRead::Error(error) => Ok(Err(error)),
+            })
+            .collect()
+    }
+}
+
+fn invalid_tape(why: impl std::fmt::Display) -> TypedFailure {
+    TypedFailure::new(
+        "TapeInvalid",
+        format!("the tape is not valid: {why}"),
+        "record it again with `makingrest-wb mem tape record`",
+    )
+}
+
+fn oversized_tape(size: u64) -> TypedFailure {
+    TypedFailure::new(
+        "TapeTooLarge",
+        format!("the tape has {size} bytes or more, over the limit of {MAX_TAPE_BYTES}"),
+        "record fewer bases, samples or bytes",
+    )
+}
+
+/// The ID of a tape is the start of the SHA-256 of its file.
+fn tape_id(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes)[..16])
+}
+
+/// The file of the tape `id` in `dir`.
+pub fn tape_path(dir: &Path, id: &str) -> WbResult<PathBuf> {
+    if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(TypedFailure::invalid_argument(
+            format!("`{id}` is not the ID of a tape"),
+            "give the 32 hex digits of `tape` that `makingrest-wb mem tape record` printed",
+        ));
+    }
+    Ok(dir.join(format!("{id}.json")))
+}
+
+impl Tape {
+    /// Whether the tape has just what its plan says, so that one cut short is not compared.
+    fn check(&self) -> WbResult<()> {
+        if self.schema != TAPE_SCHEMA {
+            return Err(unsupported_tape(self.schema));
+        }
+        let plan = &self.plan;
+        for (what, found, planned) in [
+            ("requests", self.requests.len(), plan.bases),
+            ("resolved bases", self.resolved.len(), plan.bases),
+            ("samples", self.samples.len(), plan.samples),
+        ] {
+            if found != planned {
+                return Err(invalid_tape(format_args!(
+                    "it has {found} {what}, and {planned} were planned"
+                )));
+            }
+        }
+        self.labels
+            .check(plan)
+            .map_err(|e| invalid_tape(e.message))?;
+        let (_, pieces) = lay_out(&self.resolved, plan, self.max_read());
+        for (index, sample) in self.samples.iter().enumerate() {
+            if sample.reads.len() != pieces.len() {
+                return Err(invalid_tape(format_args!(
+                    "sample {index} has {} reads, not {}",
+                    sample.reads.len(),
+                    pieces.len()
+                )));
+            }
+            for (read, piece) in sample.reads.iter().zip(&pieces) {
+                if let Ok(bytes) = read
+                    && bytes.len() != piece.len
+                {
+                    return Err(invalid_tape(format_args!(
+                        "sample {index} has {} bytes at 0x{:x}, not {}",
+                        bytes.len(),
+                        piece.address,
+                        piece.len
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn max_read(&self) -> usize {
+        usize::try_from(self.max_read).unwrap_or(usize::MAX)
+    }
+
+    /// Refuses a tape of another process than `wanted`. What either does not know is not compared.
+    pub fn check_target(&self, wanted: &TargetIdentity) -> WbResult<()> {
+        fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a != b)
+        }
+        let was = &self.target_identity;
+        // Either local provider reads the processes of this machine, and DMA those of another.
+        let dma = |target: &TargetIdentity| target.provider.as_ref().map(|name| name == "dma");
+        let what = if was.pid != wanted.pid {
+            format!("pid {}, not {}", was.pid, wanted.pid)
+        } else if differ(was.process_start_time, wanted.process_start_time) {
+            format!("an earlier or later process with the pid {}", was.pid)
+        } else if differ(dma(was), dma(wanted)) {
+            format!("pid {} on another machine", was.pid)
+        } else if differ(was.binary_id.as_ref(), wanted.binary_id.as_ref()) {
+            "another binary".into()
+        } else {
+            return Ok(());
+        };
+        Err(TypedFailure::new(
+            "TapeTargetMismatch",
+            format!("the tape was recorded from {what}"),
+            "record a tape of this target, or compare the tape without asking for the same target",
+        ))
+    }
+
+    /// Saves the tape in `dir` and returns its ID. The file is there as a whole or not at all.
+    pub fn save(&self, dir: &Path) -> WbResult<String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.check()?;
+        let failed = |what: &str, path: &Path, error: std::io::Error| {
+            TypedFailure::new(
+                "TapeWriteFailed",
+                format!("could not {what} {}: {error}", path.display()),
+                "check that the folder is writable, and record again",
+            )
+        };
+        let bytes = serde_json::to_vec(self).map_err(|e| {
+            TypedFailure::new("TapeWriteFailed", e.to_string(), "report this as a bug")
+        })?;
+        if bytes.len() as u64 > MAX_TAPE_BYTES {
+            return Err(oversized_tape(bytes.len() as u64));
+        }
+        let id = tape_id(&bytes);
+        let path = tape_path(dir, &id)?;
+        std::fs::create_dir_all(dir).map_err(|e| failed("create", dir, e))?;
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = std::fs::write(&tmp, bytes)
+            .map_err(|e| failed("write", &tmp, e))
+            .and_then(|()| std::fs::rename(&tmp, &path).map_err(|e| failed("replace", &path, e)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written.map(|()| id)
+    }
+
+    /// Loads the tape `id` from `dir`, if it is still what was saved.
+    pub fn load(dir: &Path, id: &str) -> WbResult<Self> {
+        let path = tape_path(dir, id)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(MAX_TAPE_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|e| {
+                TypedFailure::new(
+                    "TapeReadFailed",
+                    format!("could not read the tape {}: {e}", path.display()),
+                    "check the ID, or record with `makingrest-wb mem tape record`",
+                )
+            })?;
+        if bytes.len() as u64 > MAX_TAPE_BYTES {
+            return Err(oversized_tape(bytes.len() as u64));
+        }
+        if tape_id(&bytes) != id {
+            return Err(invalid_tape("its file was cut short or changed"));
+        }
+        Self::from_json(&bytes)
+    }
+
+    /// Reads a tape from the content of its file.
+    pub fn from_json(bytes: &[u8]) -> WbResult<Self> {
+        #[derive(Deserialize)]
+        struct Versioned {
+            schema: u32,
+        }
+        if bytes.len() as u64 > MAX_TAPE_BYTES {
+            return Err(oversized_tape(bytes.len() as u64));
+        }
+        // Another schema can have other fields, so it is looked at first.
+        let Versioned { schema } = serde_json::from_slice(bytes).map_err(invalid_tape)?;
+        if schema != TAPE_SCHEMA {
+            return Err(unsupported_tape(schema));
+        }
+        let tape: Self = serde_json::from_slice(bytes).map_err(invalid_tape)?;
+        tape.check()?;
+        Ok(tape)
+    }
+}
+
+fn unsupported_tape(schema: u32) -> TypedFailure {
+    TypedFailure::new(
+        "TapeSchemaUnsupported",
+        format!("the tape has schema {schema}, not {TAPE_SCHEMA}"),
+        "record it again with this version of `makingrest-wb`",
+    )
+}
+
 /// Compares the range of `plan` at `bases`, each an address or why there is none. `sleep` is
 /// called between two samples with the interval.
 ///
@@ -320,21 +687,85 @@ pub fn compare_bases(
     root: &dyn MemoryAccess,
     bases: &[WbResult<u64>],
     plan: ComparePlan,
-    mut sleep: impl FnMut(Duration),
+    sleep: impl FnMut(Duration),
 ) -> WbResult<Comparison> {
-    if bases.len() != plan.bases {
-        return Err(TypedFailure::invalid_argument(
-            format!("{} bases were planned, not {}", plan.bases, bases.len()),
-            "plan the comparison with the number of its bases",
-        ));
+    let max_read = root.max_read();
+    let (samples, finished_at) = take_samples(root, bases, &plan, max_read, sleep)?;
+    Ok(compare_samples(
+        bases,
+        &plan,
+        max_read,
+        &samples,
+        finished_at,
+    ))
+}
+
+/// Reads what [`compare_bases`] does, and keeps it. `requests` are the bases as they were asked
+/// for, and `bases` where they are.
+pub fn record_bases(
+    root: &dyn MemoryAccess,
+    target_identity: TargetIdentity,
+    requests: &[AddressRef],
+    bases: &[WbResult<u64>],
+    plan: ComparePlan,
+    labels: TapeLabels,
+    sleep: impl FnMut(Duration),
+) -> WbResult<Tape> {
+    check_count(&plan, requests.len())?;
+    labels.check(&plan)?;
+    let max_read = root.max_read();
+    let (samples, finished_at) = take_samples(root, bases, &plan, max_read, sleep)?;
+    Ok(Tape {
+        schema: TAPE_SCHEMA,
+        target_identity,
+        root: root.info(),
+        requests: requests.to_vec(),
+        resolved: bases.to_vec(),
+        labels,
+        plan,
+        max_read: max_read as u64,
+        samples,
+        finished_at,
+    })
+}
+
+/// What [`compare_bases`] returned, or would have, when `tape` was recorded. Refuses a tape that
+/// is not whole, and a `page` that is not one of its plan.
+pub fn compare_tape(tape: &Tape, page: ComparePage) -> WbResult<Comparison> {
+    tape.check()?;
+    ComparePage::check_from(&tape.plan, page.from as u64)?;
+    Ok(compare_samples(
+        &tape.resolved,
+        &tape.plan,
+        tape.max_read(),
+        &tape.samples,
+        tape.finished_at,
+    ))
+}
+
+fn check_count(plan: &ComparePlan, bases: usize) -> WbResult<()> {
+    if bases == plan.bases {
+        return Ok(());
     }
+    Err(TypedFailure::invalid_argument(
+        format!("{} bases were planned, not {bases}", plan.bases),
+        "plan the comparison with the number of its bases",
+    ))
+}
+
+/// The bases before anything is read, and the parts to read of those that have an address.
+fn lay_out(
+    bases: &[WbResult<u64>],
+    plan: &ComparePlan,
+    max_read: usize,
+) -> (Vec<ComparedBase>, Vec<Piece>) {
     let mut compared = Vec::with_capacity(bases.len());
     let mut pieces = Vec::new();
     for (index, base) in bases.iter().enumerate() {
         let split = base
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|address| split(index, *address, plan.len, root.max_read()));
+            .and_then(|address| split(index, *address, plan.len, max_read));
         let error = match split {
             Ok(parts) => {
                 pieces.extend(parts);
@@ -349,41 +780,79 @@ pub fn compare_bases(
             summary: BaseSummary::default(),
         });
     }
+    (compared, pieces)
+}
 
-    let mut timing = CompareTiming {
-        started_at: now_ms(),
-        finished_at: 0,
-        longest_sample_us: 0,
-        split_samples: IndexSet::default(),
-    };
-    // By sample, then by base, then by byte.
-    let mut samples: Vec<Vec<Vec<Option<u8>>>> = Vec::with_capacity(plan.samples);
+/// Reads all samples, and returns them with when the last was done.
+fn take_samples(
+    root: &dyn MemoryAccess,
+    bases: &[WbResult<u64>],
+    plan: &ComparePlan,
+    max_read: usize,
+    mut sleep: impl FnMut(Duration),
+) -> WbResult<(Vec<TimedSample>, u64)> {
+    check_count(plan, bases.len())?;
+    let (_, mut pieces) = lay_out(bases, plan, max_read);
+    let mut samples = Vec::with_capacity(plan.samples);
     for sample in 0..plan.samples {
         if sample > 0 && !pieces.is_empty() {
             sleep(plan.interval);
         }
-        let mut memory = vec![vec![None; plan.len]; bases.len()];
+        let at = now_ms();
         let begun = Instant::now();
-        let split = read_sample(root, &mut pieces, |piece, result| match result {
-            Ok(bytes) => {
-                compared[piece.base].read = true;
-                for (to, byte) in memory[piece.base][piece.offset..].iter_mut().zip(bytes) {
-                    *to = Some(byte);
+        let (reads, split) = read_sample(root, &mut pieces)?;
+        samples.push(TimedSample {
+            at,
+            took_us: u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX),
+            split,
+            reads,
+        });
+    }
+    Ok((samples, now_ms()))
+}
+
+/// Compares what was read. Every sample has one read for each part of [`lay_out`].
+fn compare_samples(
+    bases: &[WbResult<u64>],
+    plan: &ComparePlan,
+    max_read: usize,
+    taken: &[TimedSample],
+    finished_at: u64,
+) -> Comparison {
+    let (mut compared, pieces) = lay_out(bases, plan, max_read);
+    let mut timing = CompareTiming {
+        started_at: taken.first().map_or(finished_at, |sample| sample.at),
+        finished_at,
+        longest_sample_us: 0,
+        split_samples: IndexSet::default(),
+    };
+    // By sample, then by base, then by byte.
+    let mut samples: Vec<Vec<Vec<Option<u8>>>> = Vec::with_capacity(taken.len());
+    for (sample, taken) in taken.iter().enumerate() {
+        let mut memory = vec![vec![None; plan.len]; bases.len()];
+        for (piece, read) in pieces.iter().zip(&taken.reads) {
+            match read {
+                Ok(bytes) => {
+                    compared[piece.base].read = true;
+                    for (to, byte) in memory[piece.base][piece.offset..].iter_mut().zip(bytes) {
+                        *to = Some(*byte);
+                    }
+                }
+                Err(error) => {
+                    compared[piece.base].error.get_or_insert_with(|| {
+                        let mut error = error.clone();
+                        error.message = format!("sample {sample}: {}", error.message);
+                        error
+                    });
                 }
             }
-            Err(mut error) => {
-                error.message = format!("sample {sample}: {}", error.message);
-                compared[piece.base].error.get_or_insert(error);
-            }
-        })?;
-        let took = u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
-        timing.longest_sample_us = timing.longest_sample_us.max(took);
-        if split {
+        }
+        timing.longest_sample_us = timing.longest_sample_us.max(taken.took_us);
+        if taken.split {
             timing.split_samples.add(sample);
         }
         samples.push(memory);
     }
-    timing.finished_at = now_ms();
 
     let mut across = AcrossSummary::default();
     let evidence: Vec<Evidence> = (0..plan.len)
@@ -418,13 +887,13 @@ pub fn compare_bases(
             evidence
         })
         .collect();
-    Ok(Comparison {
+    Comparison {
         bases: compared,
         across,
         timing,
         width: plan.width,
         evidence,
-    })
+    }
 }
 
 /// Splits a range at its pages, and into what one read can return.
@@ -453,12 +922,11 @@ fn split(base: usize, address: u64, len: usize, max_read: usize) -> WbResult<Vec
     Ok(pieces)
 }
 
-/// Reads every piece once and returns whether some were not read in the batch.
+/// Reads every piece once. Returns what each gave, and whether some were not read in the batch.
 fn read_sample(
     root: &dyn MemoryAccess,
     pieces: &mut [Piece],
-    mut take: impl FnMut(&Piece, WbResult<Vec<u8>>),
-) -> WbResult<bool> {
+) -> WbResult<(Vec<WbResult<Vec<u8>>>, bool)> {
     let wanted: Vec<(u64, usize)> = pieces
         .iter()
         .filter(|piece| piece.good)
@@ -488,6 +956,7 @@ fn read_sample(
     };
     let mut batch = batch.map(Vec::into_iter);
     let mut split = false;
+    let mut reads = Vec::with_capacity(pieces.len());
     for piece in pieces {
         let from_batch = batch
             .as_mut()
@@ -505,9 +974,9 @@ fn read_sample(
             }
         };
         piece.good = result.is_ok();
-        take(piece, result);
+        reads.push(result);
     }
-    Ok(split)
+    Ok((reads, split))
 }
 
 /// Passes on a failure of the bridge itself, after which no read can succeed.

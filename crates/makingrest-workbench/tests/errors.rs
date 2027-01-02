@@ -90,6 +90,9 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "unity-gameobject"],
         &["mem", "compare"],
         &["mem", "compare", "--base", "0x1000", "--samples", "-1"],
+        &["mem", "tape"],
+        &["mem", "tape", "record"],
+        &["mem", "tape", "compare"],
         &["mem", "unity-managed"],
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
@@ -832,6 +835,43 @@ fn a_bad_comparison_fails_before_the_target_is_opened() {
         1,
         "SessionMissing",
     );
+}
+
+#[test]
+fn a_bad_tape_is_refused_without_a_target() {
+    let env = Env::new();
+    for (more, why) in [
+        (&["--samples", "9"][..], "9 samples"),
+        (&["--len", "4104"], "4104 bytes"),
+        (&["--base-label", "before"], "no `=`"),
+        (&["--base-label", "2=x"], "known index"),
+        (&["--sample-label", "0=a", "--sample-label", "0=b"], "again"),
+    ] {
+        let args = [
+            &["mem", "tape", "record", "--base", "0x1000", "0x2000"],
+            more,
+        ]
+        .concat();
+        // No target is given, which would be the failure if one was looked for.
+        let value = env.fails(&args, 1, "InvalidArgument");
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains(why), "{args:?}: {message}");
+    }
+
+    let id = "0123456789abcdef0123456789abcdef";
+    let compare = ["mem", "tape", "compare", id];
+    env.fails(&compare, 1, "TapeReadFailed");
+    env.fails(
+        &["mem", "tape", "compare", "../session"],
+        1,
+        "InvalidArgument",
+    );
+    std::fs::create_dir_all(env.path("home/tapes")).unwrap();
+    let file = format!("home/tapes/{id}.json");
+    env.file(&file, "{\"schema\":1");
+    env.fails(&compare, 1, "TapeInvalid");
+    env.file(&file, &" ".repeat(4 * 1024 * 1024 + 1));
+    env.fails(&compare, 1, "TapeTooLarge");
 }
 
 #[test]
