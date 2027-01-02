@@ -15,6 +15,7 @@ pub mod roblox;
 pub mod source2;
 pub mod source2_roots;
 pub mod unity_assets;
+pub mod unity_rig;
 pub mod usmap;
 mod zstd;
 

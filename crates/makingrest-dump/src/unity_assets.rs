@@ -48,6 +48,8 @@
 //! - A `renderer_variant` is one way to put a mesh on bones. The hash in its key is of the
 //!   serialized file, the path ID of the renderer, the pointer to the mesh, the file and skin of
 //!   the mesh if they are known, and all bone pointers in their order.
+//! - `human_heads` of an Avatar are the ordinals that its HumanDescription has `Head` at. The
+//!   `human_bone` edge with that ordinal goes to the Transform, if there is exactly one.
 //! - `paths` is how many different paths an AnimationClip has bindings for, and `path_list` has the
 //!   first of them, as many as fit. Unity stores the CRC-32 of a path, which is its `hash`. `path`
 //!   is there if the clip, a Transform, or an Avatar has the text. `classes` are those the path is
@@ -420,7 +422,7 @@ pub fn parse(output: &[u8]) -> WbResult<UnityAssets> {
         adapter: Adapter {
             name: "unity-assets".into(),
             // The first number changes whenever the same output gives another graph.
-            version: format!("4+{}", output.decoder),
+            version: format!("5+{}", output.decoder),
         },
         graph,
     })
@@ -1144,6 +1146,9 @@ impl Builder {
         for one in &files.files[at].avatars {
             let id = (at, one.path_id);
             let key = files.key(id);
+            let heads = one.human.iter().enumerate();
+            let heads = heads.filter(|(_, human)| human.human_name == "Head");
+            let heads: Vec<_> = heads.map(|(at, _)| at).take(MAX_LISTED).collect();
             self.node(
                 &key,
                 "Avatar",
@@ -1151,6 +1156,7 @@ impl Builder {
                 json!({
                     "path_id": one.path_id,
                     "human_bones": one.human.len(),
+                    "human_heads": (!heads.is_empty()).then_some(heads),
                     "skeleton_bones": one.skeleton.len(),
                     "skeleton": one.skeleton.iter().take(MAX_LISTED).map(|bone| json!({"name": bone.name, "parent_name": bone.parent_name})).collect::<Vec<_>>(),
                     "tos_entries": one.tos.len(),
