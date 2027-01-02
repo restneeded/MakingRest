@@ -1449,3 +1449,177 @@ fn source2_schemas_without_offsets_are_a_candidate_that_needs_no_binary() {
     let stored = env.import(&file, &["--build", "1"]);
     assert_eq!(stored["classification"], "imported_candidate");
 }
+
+/// An offsets.json of cs2-dumper with the roots of two modules.
+const SOURCE2_ROOTS: &str = r#"{"client.dll": {"dwEntityList": 4096, "dwLocalPlayerPawn": 8192,
+    "dwSensitivity": 12288, "dwSensitivity_sensitivity": 88, "dwViewMatrix": 16384},
+    "engine2.dll": {"dwBuildNumber": 256}}"#;
+
+const SOURCE2_ROOTS_HEADER: &str = "// Generated using https://github.com/a2x/cs2-dumper
+// 2026-01-02 03:04:05 UTC
+
+#pragma once
+
+namespace cs2_dumper {
+    namespace offsets {
+        // Module: client.dll
+        namespace client_dll {
+            constexpr std::ptrdiff_t dwEntityList = 0x1000;
+        }
+    }
+}
+";
+
+#[test]
+fn source2_roots_are_candidates_of_one_module() {
+    let env = Env::new();
+    let (client, engine) = ("a".repeat(64), "b".repeat(64));
+    let file = env.write("offsets.json", SOURCE2_ROOTS);
+    let args = ["--module", "client.dll", "--binary", &client];
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["classification"], "imported_candidate");
+    assert_eq!(stored["engine"], "source2");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "source2_roots", "game": GAME, "module": "client.dll",
+               "binary_sha256": client})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "source2-roots", "version": "1"})
+    );
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let stored_id = id(&stored);
+    let list = |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    for (name, rva) in [
+        ("dwEntityList", 4096),
+        ("dwLocalPlayerPawn", 8192),
+        ("dwViewMatrix", 16384),
+    ] {
+        let key = format!("module:client.dll/global:{name}");
+        let root = nodes.iter().find(|one| one["node"]["key"] == key).unwrap();
+        assert_eq!(
+            root["node"]["properties"],
+            json!({"module": "client.dll", "rva": rva, "symbol": name})
+        );
+    }
+    assert!(!json!(nodes).to_string().contains("dwBuildNumber"));
+    assert_eq!(json!(list("edges").len()), stored["edge_count"]);
+    assert!(
+        json!(list("diagnostics"))
+            .to_string()
+            .contains("modules_omitted")
+    );
+    let validations = list("validations");
+    assert_eq!(validations.len(), 1);
+    let validation = &validations[0]["validation"];
+    assert_eq!(validation["check"], "imported_candidate");
+    assert_eq!(validation["binary_sha256"], client);
+
+    // The same file for another module is another artifact, with other roots.
+    let args = ["--module", "engine2.dll", "--binary", &engine];
+    let other = env.import(&file, &args);
+    assert_ne!(id(&other), id(&stored));
+    assert_eq!(other["node_count"], 3);
+}
+
+#[test]
+fn source2_roots_depend_on_schemas_of_the_same_game_only() {
+    let env = Env::new();
+    let (client, server) = ("a".repeat(64), "b".repeat(64));
+    let schemas = env.write("schemas.json", source2_schema());
+    let of_server = ["--module", "server.dll", "--binary", &server];
+    let schema = id(&env.import(&schemas, &of_server));
+    let other_game = ["import", "--file", &schemas, "--game", "other-game"];
+    let other_game = id(&env.ok(&[&other_game[..], &of_server].concat()));
+    let dump = env.fixture("zircon-mini.json");
+    let dump = id(&env.import(&dump, &["--build", "1"]));
+
+    let roots = env.write("offsets.json", SOURCE2_ROOTS);
+    let args = ["--module", "client.dll", "--binary", &client];
+    let with = |role: &str, id: &str| format!("{role}={id}");
+    // That the schemas are stored for another module and hash is right.
+    let depends = with("schema", &schema);
+    let stored = env.import(&roots, &[&args[..], &["--depends", &depends]].concat());
+    let shown = env.ok(&["inspect", &id(&stored)]);
+    assert_eq!(
+        shown["dependencies"],
+        json!([{"role": "schema", "artifact_id": schema}])
+    );
+    assert_ne!(id(&stored), id(&env.import(&roots, &args)));
+
+    for wrong in [&other_game, &dump, &id(&stored)] {
+        let depends = with("schema", wrong);
+        let args = [&args[..], &["--depends", &depends]].concat();
+        env.refused(&import_args(&roots, &args), "InvalidArgument");
+    }
+    // Another role can be anything that is stored.
+    let depends = with("base", &dump);
+    env.import(&roots, &[&args[..], &["--depends", &depends]].concat());
+}
+
+#[test]
+fn the_format_of_source2_roots_is_detected_or_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let args = ["--module", "client.dll", "--binary", &binary];
+    for (name, text, more, tool) in [
+        ("a.txt", SOURCE2_ROOTS, &[][..], "source2-roots"),
+        ("b.txt", SOURCE2_ROOTS_HEADER, &[][..], "cs2-dumper"),
+        (
+            "c.json",
+            SOURCE2_ROOTS,
+            &["--format", "source2-roots"],
+            "source2-roots",
+        ),
+    ] {
+        let file = env.write(name, text);
+        let stored = env.import(&file, &[&args, more].concat());
+        assert_eq!(stored["identity"]["kind"], "source2_roots", "{name}");
+        assert_eq!(stored["source"]["tool"], tool, "{name}");
+    }
+    // The name is enough for one that does not begin right.
+    for name in ["offsets.json", "OFFSETS.HPP"] {
+        let file = env.write(name, "{\"client.dll\": {}}");
+        env.refused(&import_args(&file, &args), "Source2RootsInvalid");
+    }
+}
+
+#[test]
+fn refused_source2_roots_make_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let good = env.write("good.json", SOURCE2_ROOTS);
+    for args in [
+        &[][..],
+        &["--build", "1", "--asset", "2"],
+        &["--module", "client.dll", "--build", "1"],
+        &["--binary", &binary],
+    ] {
+        env.refused(&import_args(&good, args), "InvalidArgument");
+    }
+    let args = ["--module", "server.dll", "--binary", &binary];
+    env.refused(&import_args(&good, &args), "ArtifactModuleConflict");
+    let args = ["--module", "client.dll", "--binary", &binary];
+    let twice = SOURCE2_ROOTS.replacen("dwLocalPlayerPawn", "dwEntityList", 1);
+    let absolute = SOURCE2_ROOTS.replacen("8192", "140694538682368", 1);
+    let button = SOURCE2_ROOTS.replacen("dwViewMatrix", "attack", 1);
+    for (text, code) in [
+        (
+            &SOURCE2_ROOTS[..SOURCE2_ROOTS.len() - 1],
+            "Source2RootsInvalid",
+        ),
+        (&twice, "Source2RootsContradictory"),
+        (&absolute, "Source2RootsAbsolute"),
+        (&button, "Source2RootsUnsupported"),
+    ] {
+        let file = env.write("offsets.json", text);
+        env.refused(&import_args(&file, &args), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}

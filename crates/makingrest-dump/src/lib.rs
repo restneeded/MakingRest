@@ -11,6 +11,7 @@ pub mod objectdump;
 pub mod registry;
 pub mod roblox;
 pub mod source2;
+pub mod source2_roots;
 pub mod usmap;
 mod zstd;
 
