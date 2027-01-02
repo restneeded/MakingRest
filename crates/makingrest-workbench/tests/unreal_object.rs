@@ -68,6 +68,87 @@ fn objects_and_references_are_read_by_a_layout_file() {
 }
 
 #[test]
+fn a_session_layout_needs_its_build_and_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (memory, game, layout) = mounted();
+    write_mount(dir.path(), &memory);
+    let build = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    let plain = dir.path().join("plain.json");
+    std::fs::write(&plain, layout.to_string()).unwrap();
+    let pinned = dir.path().join("pinned.json");
+    let envelope = json!({
+        "schema": 2,
+        "binary_sha256": build,
+        "runtime_session": "launch-1",
+        "layout": layout,
+    });
+    std::fs::write(&pinned, envelope.to_string()).unwrap();
+    // There is no such mount, which only an opened target would notice.
+    let none = dir.path().join("none");
+    let [mount, none, plain, pinned] =
+        [dir.path(), &none, &plain, &pinned].map(|path| path.to_str().unwrap());
+    let hero = format!("0x{:x}", game.hero);
+    let run = |command: &str, mount: &str, layout: &str, pins: &[&str]| {
+        let args = [
+            "mem",
+            "unreal",
+            command,
+            "--pid",
+            "1234",
+            "--root",
+            "dma",
+            "--dma-root",
+            mount,
+            "--layout",
+            layout,
+            "--addr",
+            &hero,
+        ];
+        wb(dir.path(), &[&args[..], pins].concat())
+    };
+    let sha = "--layout-binary-sha256";
+    let session = "--layout-runtime-session";
+    for command in ["object", "refs"] {
+        let (ok, report) = run(command, mount, pinned, &[sha, &build, session, "launch-1"]);
+        assert!(ok, "{report}");
+        let (ok, unpinned) = run(command, mount, plain, &[]);
+        assert!(ok, "{unpinned}");
+        assert_eq!(report["result"], unpinned["result"]);
+
+        for (layout, pins, code) in [
+            (
+                pinned,
+                &[sha, other.as_str(), session, "launch-1"][..],
+                "UnrealLayoutBuildMismatch",
+            ),
+            (
+                pinned,
+                &[sha, &build, session, "launch-2"],
+                "UnrealLayoutSessionMismatch",
+            ),
+            (
+                plain,
+                &[sha, &build, session, "launch-1"],
+                "UnrealLayoutBuildMismatch",
+            ),
+            (pinned, &[], "UnrealLayoutInvalid"),
+            (pinned, &[sha, &build], "InvalidArgument"),
+            (pinned, &[session, "launch-1"], "InvalidArgument"),
+            (
+                pinned,
+                &[sha, &build, session, "launch-1"],
+                "MountUnavailable",
+            ),
+        ] {
+            let (ok, error) = run(command, none, layout, pins);
+            assert!(!ok);
+            assert_eq!(error["code"], code, "{pins:?}: {error}");
+        }
+    }
+}
+
+#[test]
 fn arguments_are_checked_before_the_target_is_opened() {
     let dir = tempfile::tempdir().unwrap();
     let (_, _, layout) = mounted();

@@ -20,8 +20,8 @@ use makingrest_access::unity::{
 use makingrest_access::{
     ComparePage, ComparePlan, Comparison, DiffFilter, IndexedLayout, ManagedSnapshot, NativeAccess,
     NativeWatch, NativeWatchPlan, PropertyRequest, RobloxLayout, Snapshot, Tape, TapeLabels,
-    TargetIdentity, TournamentRequest, UnrealLayout, UnrealPage, WatchFrame, WatchPlan,
-    check_ref_depth, classify_properties, compare_bases, compare_tape, decode,
+    TargetIdentity, TournamentRequest, UnrealLayout, UnrealPage, UnrealSessionLayout, WatchFrame,
+    WatchPlan, check_ref_depth, classify_properties, compare_bases, compare_tape, decode,
     indexed_minidump_unsupported, inspect_unreal_object, managed_paths, managed_refs,
     native_probe_unsupported, open_entry_probe, open_native_probe, parse_path_offsets,
     read_roblox_camera, read_roblox_character, record_bases, resolve_indexed,
@@ -395,6 +395,14 @@ pub struct MemUnrealArgs {
     /// anything is read.
     #[arg(long)]
     pub layout: PathBuf,
+    /// Lowercase SHA-256 of the build that --layout has to be for. With it, --layout is a session
+    /// layout for one launch: `schema` 2, `binary_sha256`, `runtime_session`, and the usual file
+    /// as `layout`. It is compared with the file, not with the target.
+    #[arg(long, value_name = "SHA256", requires = "layout_runtime_session")]
+    pub layout_binary_sha256: Option<String>,
+    /// The `runtime_session` that the session layout has to be for.
+    #[arg(long, value_name = "ID", requires = "layout_binary_sha256")]
+    pub layout_runtime_session: Option<String>,
     /// Object address, such as a `target` of an earlier report.
     #[arg(long)]
     pub addr: String,
@@ -1556,7 +1564,16 @@ impl UnrealRequest {
             ));
         }
         let page = UnrealPage::new(args.offset, args.limit)?;
-        let layout = UnrealLayout::parse(&read_layout(&args.layout)?)?;
+        let text = read_layout(&args.layout)?;
+        let layout = match (&args.layout_binary_sha256, &args.layout_runtime_session) {
+            (None, None) => UnrealLayout::parse(&text)?,
+            // An absent one is refused by the command line already, and matches nothing here.
+            (build, session) => UnrealSessionLayout::parse(
+                &text,
+                build.as_deref().unwrap_or_default(),
+                session.as_deref().unwrap_or_default(),
+            )?,
+        };
         let (pid, root) =
             common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
         let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;

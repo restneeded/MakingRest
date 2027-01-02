@@ -9,12 +9,17 @@ use crate::roots::{MemoryAccess, find_module};
 use crate::unity::plausible_pointer;
 use makingrest_wbcore::ids::parse_u64_any;
 use makingrest_wbcore::{TypedFailure, WbResult};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
 
 /// Schema of the layout files.
 pub const UNREAL_LAYOUT_SCHEMA: u32 = 1;
+/// Schema of the files that wrap a layout for one runtime session.
+pub const UNREAL_SESSION_LAYOUT_SCHEMA: u32 = 2;
 /// The one way names are stored that is known: an `i32` length with the text right behind it. It
 /// counts bytes of UTF-8, or units of UTF-16 if it is negative.
 pub const UNREAL_NAME_ENCODING: &str = "inline_length_v1";
@@ -293,6 +298,126 @@ impl UnrealLayout {
             _ => end.max(at.allocation.0 + 8) as usize,
         }
     }
+}
+
+/// A layout that is only good for one launch of one build, such as one with addresses that were
+/// recovered from a running target. It wraps an [`UnrealLayout`] with the build and the runtime
+/// session that it is from, so that it is not taken for a static layout and used again.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnrealSessionLayout {
+    schema: u32,
+    #[serde(rename = "binary_sha256")]
+    _binary_sha256: String,
+    #[serde(rename = "runtime_session")]
+    _runtime_session: String,
+    layout: UnrealLayout,
+}
+
+impl UnrealSessionLayout {
+    /// The layout inside, if the file is for exactly this build and runtime session. They are
+    /// compared with what the caller expects, not with a target, and before the layout is looked at.
+    pub fn parse(
+        text: &str,
+        expected_binary_sha256: &str,
+        expected_runtime_session: &str,
+    ) -> WbResult<UnrealLayout> {
+        let invalid = |e: serde_json::Error| bad_layout(format!("it does not parse: {e}"));
+        let pins: SessionPins = serde_json::from_str(text).map_err(invalid)?;
+        let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        if expected_binary_sha256.len() != 64 || !expected_binary_sha256.bytes().all(hex) {
+            return Err(build_mismatch(
+                "the expected build is not a lowercase SHA-256".into(),
+            ));
+        }
+        check_pin("binary_sha256", &pins.binary_sha256, expected_binary_sha256)
+            .map_err(build_mismatch)?;
+        if expected_runtime_session.trim().is_empty() {
+            return Err(session_mismatch(
+                "the expected runtime session is empty".into(),
+            ));
+        }
+        check_pin(
+            "runtime_session",
+            &pins.runtime_session,
+            expected_runtime_session,
+        )
+        .map_err(session_mismatch)?;
+
+        let envelope: Self = serde_json::from_str(text).map_err(invalid)?;
+        if envelope.schema != UNREAL_SESSION_LAYOUT_SCHEMA {
+            return Err(bad_layout(format!(
+                "schema {} of the session layout is not {UNREAL_SESSION_LAYOUT_SCHEMA}",
+                envelope.schema
+            )));
+        }
+        envelope.layout.check().map_err(bad_layout)?;
+        Ok(envelope.layout)
+    }
+}
+
+/// Every value that a session layout has for its pins, as a key can be there more than once.
+#[derive(Default)]
+struct SessionPins {
+    binary_sha256: Vec<Value>,
+    runtime_session: Vec<Value>,
+}
+
+impl<'de> Deserialize<'de> for SessionPins {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Pins;
+
+        impl<'de> Visitor<'de> for Pins {
+            type Value = SessionPins;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a session layout object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SessionPins, A::Error> {
+                let mut pins = SessionPins::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "binary_sha256" => pins.binary_sha256.push(map.next_value()?),
+                        "runtime_session" => pins.runtime_session.push(map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(pins)
+            }
+        }
+
+        deserializer.deserialize_map(Pins)
+    }
+}
+
+fn check_pin(name: &str, found: &[Value], expected: &str) -> Result<(), String> {
+    match found {
+        [] => Err(format!("the layout has no `{name}`")),
+        [Value::String(found)] if found == expected => Ok(()),
+        [found] => Err(format!(
+            "`{name}` of the layout is {found}, not \"{expected}\""
+        )),
+        _ => Err(format!("the layout has `{name}` more than once")),
+    }
+}
+
+fn build_mismatch(message: String) -> TypedFailure {
+    TypedFailure::new(
+        "UnrealLayoutBuildMismatch",
+        format!("the Unreal session layout is not for this build: {message}"),
+        "recover the layout from the running build, and pass its lowercase SHA-256; nothing was read from the target",
+    )
+}
+
+fn session_mismatch(message: String) -> TypedFailure {
+    TypedFailure::new(
+        "UnrealLayoutSessionMismatch",
+        format!("the Unreal session layout is not for this runtime session: {message}"),
+        "recover the layout again for this launch, and pass its runtime session; nothing was read from the target",
+    )
 }
 
 fn between(name: &str, value: Offset, least: u64, most: u64) -> Result<(), String> {

@@ -3,7 +3,9 @@
 #[path = "support/unreal_memory.rs"]
 mod unreal_memory;
 
-use makingrest_access::{UnrealLayout, UnrealPage, inspect_unreal_object, unreal_refs};
+use makingrest_access::{
+    UnrealLayout, UnrealPage, UnrealSessionLayout, inspect_unreal_object, unreal_refs,
+};
 use makingrest_wbcore::WbResult;
 use serde_json::{Value, json};
 use unreal_memory::*;
@@ -279,6 +281,84 @@ fn a_wrong_layout_is_refused_before_anything_is_read() {
     let other = parsed(&layout("other.exe", 0x100));
     assert!(unreal_refs(&memory, &other, game.hero, page(0, 1)).is_err());
     assert!(memory.requests.borrow().is_empty());
+}
+
+#[test]
+fn a_session_layout_is_only_for_its_build_and_session() {
+    let (memory, game, inner) = mounted();
+    let build = "ab".repeat(32);
+    let envelope = |session: &str| json!({"schema": 2, "binary_sha256": build, "runtime_session": session, "layout": inner});
+    let code = |text: &str, build: &str, session: &str| {
+        let error = UnrealSessionLayout::parse(text, build, session).unwrap_err();
+        error.code.to_string()
+    };
+    const BUILD: &str = "UnrealLayoutBuildMismatch";
+    const SESSION: &str = "UnrealLayoutSessionMismatch";
+
+    // The same layout in two sessions, where each file is only good for its own.
+    let (one, two) = (envelope("one").to_string(), envelope("two").to_string());
+    assert_eq!(code(&one, &build, "two"), SESSION);
+    assert_eq!(code(&two, &build, "one"), SESSION);
+    assert_eq!(code(&one, &build, "One"), SESSION);
+    assert_eq!(code(&one, &build, " "), SESSION);
+    assert_eq!(code(&one, &"cd".repeat(32), "one"), BUILD);
+    assert_eq!(code(&one, &build.to_uppercase(), "one"), BUILD);
+    assert_eq!(code(&one, "", "one"), BUILD);
+
+    for (key, expected) in [("binary_sha256", BUILD), ("runtime_session", SESSION)] {
+        let mut wrong = envelope("one");
+        for value in [json!(null), json!(1), json!(["one", build]), json!("")] {
+            wrong[key] = value;
+            assert_eq!(code(&wrong.to_string(), &build, "one"), expected);
+        }
+        wrong.as_object_mut().unwrap().remove(key);
+        assert_eq!(code(&wrong.to_string(), &build, "one"), expected);
+        // Twice is ambiguous, even with the same value.
+        let twice = format!("{{\"{key}\": {}, {}", envelope("one")[key], &one[1..]);
+        assert_eq!(code(&twice, &build, "one"), expected);
+        // The pins are checked before the layout.
+        wrong["layout"] = json!({});
+        assert_eq!(code(&wrong.to_string(), &build, "one"), expected);
+    }
+
+    for (pointer, value) in [
+        ("/schema", json!(1)),
+        ("/schema", json!(3)),
+        ("/layout/schema", json!(2)),
+        ("/layout/object/outer", json!(0x10)),
+        ("/layout", envelope("one")),
+    ] {
+        let mut wrong = envelope("one");
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            code(&wrong.to_string(), &build, "one"),
+            "UnrealLayoutInvalid"
+        );
+    }
+    let mut unknown = envelope("one");
+    unknown["key"] = json!(1);
+    assert_eq!(
+        code(&unknown.to_string(), &build, "one"),
+        "UnrealLayoutInvalid"
+    );
+    assert_eq!(code("[]", &build, "one"), "UnrealLayoutInvalid");
+
+    // Neither file is taken for the other.
+    assert_eq!(code(&inner.to_string(), &build, "one"), BUILD);
+    let error = UnrealLayout::parse(&one).unwrap_err();
+    assert_eq!(error.code, "UnrealLayoutInvalid");
+    assert!(memory.requests.borrow().is_empty());
+
+    let report = |layout: &UnrealLayout| {
+        let report = inspect_unreal_object(&memory, layout, game.hero, page(0, 64)).unwrap();
+        serde_json::to_value(report).unwrap()
+    };
+    let plain = report(&parsed(&inner));
+    assert_eq!(plain["name"], "Hero");
+    for (text, session) in [(&one, "one"), (&two, "two")] {
+        let layout = UnrealSessionLayout::parse(text, &build, session).unwrap();
+        assert_eq!(report(&layout), plain);
+    }
 }
 
 #[test]
