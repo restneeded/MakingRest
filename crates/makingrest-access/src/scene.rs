@@ -8,7 +8,7 @@
 //! start at the top left with `y` down. Clip `z` is not computed, so there is no
 //! near or far plane test beyond `w > 0`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A position in the space the matrix maps from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,14 +23,15 @@ pub struct Vector3 {
 pub struct Matrix4(pub [f64; 16]);
 
 /// A position in pixels from the top left corner.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenPoint {
     pub x: f32,
     pub y: f32,
 }
 
 /// Where a position is for the camera, or that it could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionStatus {
     OnScreen,

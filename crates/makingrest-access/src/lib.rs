@@ -14,6 +14,7 @@ pub mod scene;
 pub mod snapshot;
 pub mod tournament;
 pub mod trace;
+pub mod ui_tree;
 pub mod unity;
 pub mod value;
 
@@ -54,4 +55,10 @@ pub use tournament::{
     Winner, run_tournament,
 };
 pub use trace::{TraceOutcome, WriteSite};
+pub use ui_tree::{
+    EntityOnScreen, EntitySnapshot, HitRejection, HitShape, JoinOptions, LabelJoin, LabelOwner,
+    NoOwnerReason, NodeVisibility, OwnerJoin, ReducedNode, RejectedHit, ScreenPick, ScreenRect,
+    UiFocus, UiFrame, UiGeometry, UiRecording, UiSnapshot, UiText, UiTree, UiTreeNode, join_owners,
+    parse_ui_recording, pick_screen, reduce_ui,
+};
 pub use value::{DecodedValue, decode, encode, parse_path_offsets};
