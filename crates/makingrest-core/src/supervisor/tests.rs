@@ -7785,11 +7785,11 @@ fn plan_and_delegate() -> FakeModel {
 }
 
 #[test]
-fn a_planner_hands_the_work_to_the_executor_and_checks_the_result() {
+fn a_guarded_planner_hands_work_to_an_unguarded_executor() {
     let mut h = Harness::new();
     let mut contract = GoalContract::new("create done.txt", 20, 600);
     contract.add_command(file_exists_check(), 0);
-    let mut planner = plan_and_delegate();
+    let mut planner = plan_and_delegate().guarded();
     let mut executor = script(json!([
         call("write_file", json!({"path": "done.txt", "content": "yes"})),
         call("finish", json!({"summary": "wrote done.txt"})),
