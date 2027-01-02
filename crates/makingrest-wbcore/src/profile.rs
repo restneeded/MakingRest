@@ -477,7 +477,7 @@ pub fn phase_recipe(phase: TaskPhase) -> &'static str {
             "Import phase: bring the engine's types and offsets into the workbench database with the `dump run` or `dump import` that fits the target, then confirm them with `db stats` and `db find`. Report what was stored and what is missing. Do not build or launch."
         }
         TaskPhase::Analyze => {
-            "Analyze phase: look in the database first (`db brief`, `db find`), then use `re_inspect`, `re_search`, `re_decompile`, and `static` for what it lacks. Keep findings with `re_evidence`, and say which are confirmed and which are inferred. Do not build or launch."
+            "Analyze phase: query the database first (`db brief`, `db find`), then `re_inspect`, `re_search`, `re_decompile`, and `static` for gaps. Unreal: exact build/session-pinned layouts, then semantic discovery, then `mem unreal object|refs` on known addresses. Independent pure reads: `mem batch`. Keep findings with `re_evidence`, marked confirmed or inferred. Do not build or launch."
         }
         TaskPhase::Build => {
             "Build phase: make the change, then run `build` for this run's mode and fix what it reports until it succeeds. Report the artifact's path. Do not launch it: live verification is a task of its own."
@@ -551,7 +551,7 @@ fn engine_recipe(kind: TargetKindHint) -> &'static str {
             unity_rigs!()
         ),
         TargetKindHint::Unreal => concat!(
-            "Unreal target. Use `re_probe`, then `dump run ... --engine unreal` (Zircon) or import Dumper-7/UE4SS output with `dump import --engine unreal`.",
+            "Unreal target. Use `re_probe`, then get layout evidence pinned to this exact build/session: `dump run ... --engine unreal` (Zircon) or Dumper-7/UE4SS output with `dump import --engine unreal`. Discover semantic objects/roles next; only then inspect known addresses with `mem unreal object|refs`. Independent pure reads: `mem batch`.",
             unreal_rigs!()
         ),
     }
@@ -785,6 +785,12 @@ pub fn view(profile: &ToolProfile) -> ProfileView {
 /// read the same text, so it says which commands are whose.
 const PROVIDER_WORKFLOW: &str = "- Memory providers: `backend status` shows saved state and `backend probe` tests a read; a planner runs only these and delegates `backend select` (saves a choice, proves nothing), `backend configure --executable <path> [--arg <arg>]...` (saves the bridge command for this run) and `backend start` (opens and tests it) to an executor. A failed provider is reported, never silently replaced. `configured_bridge` exists only if the user configured it or named the bridge program to configure; never assume a driver. Use a configured provider that works before suggesting DMA, whatever the anti-cheat. If none works, say so and continue static work.\n";
 
+/// The order of work in every mode, from the probe that identifies the target on.
+const ACQUISITION_STEPS: &str = "`target probe --json`, `session init`) -> query/import evidence (`db brief`, `dump`) -> discover semantic objects/roles -> acquire coherent raw root/bone/camera -> validate -> `build` -> `launch` -> `verify number` and the user's live check.\n";
+
+/// What to do with the facts of an earlier build. Planners may run all but `--apply`.
+const GAME_UPDATE_WORKFLOW: &str = "- Game updated: `re_binary_diff` -> dry-run `db reconcile` -> an executor runs `db reconcile --apply` -> redo the changed roles in its worklist. Never blindly reuse old offsets.\n";
+
 /// The helper families to name in guidance. The workbench tool adds `backend` in external
 /// mode, also for profiles stored before it existed, so the guidance does too.
 fn offered_families(profile: &ToolProfile) -> Vec<&str> {
@@ -817,7 +823,10 @@ pub fn update_note(profile: &ToolProfile) -> String {
             unity_rigs!()
         ),
         TargetKindHint::Unreal => {
-            concat!("Unreal: dump run/import with that engine.", unreal_rigs!())
+            concat!(
+                "Unreal: dump run/import pinned to exact build/session -> semantic discovery -> known-address mem unreal object|refs; pure reads: mem batch.",
+                unreal_rigs!()
+            )
         }
     };
     // The note names the anti-cheat before this, so this says only what follows from it.
@@ -850,11 +859,13 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     let mut text = String::from(
         "Local visualization workbench. Implement the authorized technical task. The harness never injects, hooks, or runs inside it.\n",
     );
-    if profile.mode == Mode::Dma {
-        text.push_str("- Sequence: `target probe --json`, `session init`, `db brief` -> offsets via `re_search` kind `bytes`, `static` signatures, or `mem` locally -> `build` -> `launch` -> `verify number`.\n");
-    } else {
-        text.push_str("- Sequence: `target start`; `target probe --json`, `session init`, `db brief` -> offsets via `re_search` kind `bytes`, `static` signatures, or `mem` locally -> `build` -> `launch` -> `verify number`.\n");
+    text.push_str("- Sequence: identify exact build/session (");
+    // A DMA target runs on another machine, so it is not started from here.
+    if profile.mode != Mode::Dma {
+        text.push_str("`target start`; ");
     }
+    text.push_str(ACQUISITION_STEPS);
+    text.push_str(GAME_UPDATE_WORKFLOW);
     text.push_str("- Use the helper through the `workbench` tool or `$env:MAKINGREST_WB` (never PATH). Skip `--help`: commands are here and in the schema.\n");
     text.push_str("- Do not use web_search or web_fetch for MakingRest, its CLI, or current offsets. Use local game binaries and saved knowledge first; external offset databases last.\n");
     text.push_str("- Helper commands for this profile: ");
@@ -1209,7 +1220,11 @@ mod tests {
         for text in [&pe, &pd] {
             assert!(!text.contains("REA"), "{text}");
             assert!(text.contains("workbench"));
-            assert!(text.len() < 3_200, "prompt too long: {}", text.len());
+            assert!(
+                text.len() < PROMPT_BUDGET,
+                "prompt too long: {}",
+                text.len()
+            );
         }
         assert_eq!(pe, prompt_block(&external));
         assert_eq!(pd, prompt_block(&dma));
@@ -1323,6 +1338,106 @@ mod tests {
         }
     }
 
+    /// Each part is in `text`, after the one before it.
+    fn assert_in_order(text: &str, parts: &[&str]) {
+        let mut rest = text;
+        for part in parts {
+            let at = rest
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} is missing or out of order: {text}"));
+            rest = &rest[at + part.len()..];
+        }
+    }
+
+    #[test]
+    fn every_mode_orders_acquisition_and_game_updates() {
+        use EngineFamily as E;
+        for mode in MODES {
+            for engine in [
+                None,
+                Some(E::DotNet),
+                Some(E::UnityMono),
+                Some(E::UnityIl2Cpp),
+                Some(E::Unreal),
+                Some(E::Source),
+            ] {
+                let text = prompt_block(&resolve(&inputs(mode, engine)));
+                let line = |start: &str| {
+                    let mut found = text.lines().filter(|line| line.starts_with(start));
+                    let line = found.next().unwrap_or_else(|| panic!("{start}: {text}"));
+                    assert!(found.next().is_none(), "{start}: {text}");
+                    line
+                };
+                let sequence = line("- Sequence: ");
+                assert_in_order(
+                    sequence,
+                    &[
+                        "identify exact build/session",
+                        "`target probe --json`",
+                        "`session init`",
+                        "-> query/import evidence",
+                        "-> discover semantic objects/roles",
+                        "-> acquire coherent raw root/bone/camera",
+                        "-> validate",
+                        "-> `build`",
+                        "-> `launch`",
+                        "-> `verify number`",
+                        "user's live check",
+                    ],
+                );
+                if mode == Mode::Dma {
+                    assert!(!sequence.contains("`target start`"), "{sequence}");
+                } else {
+                    assert_in_order(sequence, &["(`target start`;", "`target probe --json`"]);
+                }
+                assert_in_order(
+                    line("- Game updated: "),
+                    &[
+                        "`re_binary_diff`",
+                        "-> dry-run `db reconcile`",
+                        "-> an executor runs `db reconcile --apply`",
+                        "-> redo the changed roles in its worklist",
+                        "Never blindly reuse",
+                    ],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unreal_guidance_puts_pinned_layouts_and_discovery_before_known_addresses() {
+        let analyze = phase_recipe(TaskPhase::Analyze);
+        for mode in MODES {
+            let p = resolve(&inputs(mode, Some(EngineFamily::Unreal)));
+            let note = update_note(&p);
+            for text in [p.notes[0].as_str(), note.as_str(), analyze] {
+                assert_in_order(
+                    text,
+                    &[
+                        "exact build/session",
+                        "semantic",
+                        "mem unreal object|refs",
+                        "mem batch",
+                    ],
+                );
+            }
+            // The only Unreal memory commands there are take a known address.
+            for text in [prompt_block(&p).as_str(), note.as_str(), analyze] {
+                assert_eq!(
+                    text.matches("mem unreal").count(),
+                    text.matches("mem unreal object|refs").count(),
+                    "{text}"
+                );
+            }
+            for engine in [None, Some(EngineFamily::Source)] {
+                let other = resolve(&inputs(mode, engine));
+                for text in [prompt_block(&other), update_note(&other)] {
+                    assert!(!text.contains("mem unreal"), "{text}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_profile_never_carries_a_task_phase() {
         for mode in MODES {
@@ -1338,6 +1453,9 @@ mod tests {
     }
 
     const MODES: [Mode; 3] = [Mode::External, Mode::Internal, Mode::Dma];
+
+    /// The most a prompt block may take with the guidance of a known engine.
+    const PROMPT_BUDGET: usize = 3_600;
 
     const UNREAL_RIG: &str =
         "actor -> mesh -> active ComponentSpaceTransforms + ComponentToWorld -> world bones";
@@ -1605,7 +1723,11 @@ mod tests {
                     );
                 }
                 assert_eq!(text.matches(GEOMETRY_NOTE).count(), 1);
-                assert!(text.len() < 3_200, "{mode} {engine:?}: {}", text.len());
+                assert!(
+                    text.len() < PROMPT_BUDGET,
+                    "{mode} {engine:?}: {}",
+                    text.len()
+                );
             }
         }
         // A native target of no known engine gets no engine's rig instructions.
