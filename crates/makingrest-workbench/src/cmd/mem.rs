@@ -20,10 +20,11 @@ use makingrest_access::unity::{
 use makingrest_access::{
     ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, NativeAccess, NativeWatch,
     NativeWatchPlan, PropertyRequest, Snapshot, Tape, TapeLabels, TargetIdentity,
-    TournamentRequest, WatchFrame, WatchPlan, check_ref_depth, classify_properties, compare_bases,
-    compare_tape, decode, managed_paths, managed_refs, native_probe_unsupported, open_entry_probe,
-    open_native_probe, parse_path_offsets, record_bases, run_tournament, watch_managed,
-    watch_native,
+    TournamentRequest, UnrealLayout, UnrealPage, WatchFrame, WatchPlan, check_ref_depth,
+    classify_properties, compare_bases, compare_tape, decode, inspect_unreal_object, managed_paths,
+    managed_refs, native_probe_unsupported, open_entry_probe, open_native_probe,
+    parse_path_offsets, record_bases, run_tournament, unreal_minidump_unsupported, unreal_refs,
+    watch_managed, watch_native,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -309,6 +310,50 @@ pub enum MemCmd {
     /// See which native code touches an address while the target runs.
     #[command(subcommand)]
     Native(MemNativeCmd),
+    /// Inspect live Unreal objects by a layout file. Nothing about a game is built in.
+    #[command(subcommand)]
+    Unreal(MemUnrealCmd),
+}
+
+#[derive(Subcommand)]
+pub enum MemUnrealCmd {
+    /// Inspect one object of the object array: its `index`, `name`, `class`, `outer` and reflected
+    /// `properties`. Numbers, names, object pointers, arrays, maps and sets are read, also in each
+    /// other. Other types are `unsupported`. The elements of a container have their `ordinal`, the
+    /// index or slot, and `free_slots` counts the unused slots of a map or set. --offset and
+    /// --limit are for the containers of the object, and `next_offset` is the next page. Nested
+    /// ones start at 0, and at most 4096 elements are read in all. `complete` is false if anything
+    /// is on another page, unsupported or unreadable.
+    Object(MemUnrealArgs),
+    /// Search the whole object array for references from and to one object. Each edge has its
+    /// `source` and `target`, the `slot` of the pointer, and the `path` and `label` of the class,
+    /// outer, property or container elements that have it. Static roots of the layout are sources
+    /// too. `ancestry` has the outers of the object and its `world`. --offset and --limit are for
+    /// both lists of edges. `truncated` says that containers were too large to search whole, and
+    /// `gaps` what could not be read, so without `complete` a reference can be missing.
+    Refs(MemUnrealArgs),
+}
+
+#[derive(Args)]
+pub struct MemUnrealArgs {
+    /// A minidump is not supported.
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// JSON file that says where this build has its object array and the fields of its objects,
+    /// classes, properties and containers. Only flat object arrays and names stored as a length
+    /// with the text behind it (`inline_length_v1`) are known. A wrong file is refused before
+    /// anything is read.
+    #[arg(long)]
+    pub layout: PathBuf,
+    /// Object address, such as a `target` of an earlier report.
+    #[arg(long)]
+    pub addr: String,
+    /// The first element or edge to report.
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// How many elements or edges to report, 1 to 1024.
+    #[arg(long, default_value_t = 64)]
+    pub limit: usize,
 }
 
 #[derive(Subcommand)]
@@ -938,6 +983,8 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::TraceWriter(args) => trace_writer(args),
         MemCmd::Native(MemNativeCmd::Watch(args)) => native_watch(args),
         MemCmd::Native(MemNativeCmd::Probe(args)) => native_probe(args),
+        MemCmd::Unreal(MemUnrealCmd::Object(args)) => unreal_object(args),
+        MemCmd::Unreal(MemUnrealCmd::Refs(args)) => unreal_object_refs(args),
     }
 }
 
@@ -1362,6 +1409,94 @@ fn unity_paths(args: MemUnityPathsArgs) -> Result<ExitCode, TypedFailure> {
         "result": result,
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The most bytes of an Unreal layout file.
+const MAX_UNREAL_LAYOUT_BYTES: u64 = 1 << 20;
+
+/// What both `mem unreal` commands were asked for, with the target open.
+struct UnrealRequest {
+    pid: u32,
+    target: common::SnapshotRoot,
+    layout: UnrealLayout,
+    object: u64,
+    page: UnrealPage,
+}
+
+impl UnrealRequest {
+    /// Opens the target only once the arguments and the layout are known to be good.
+    fn open(args: &MemUnrealArgs) -> WbResult<Self> {
+        if args.target.root.trim().eq_ignore_ascii_case("minidump") {
+            return Err(unreal_minidump_unsupported());
+        }
+        let object = parse_num(&args.addr)?;
+        if !plausible_pointer(object) {
+            return Err(TypedFailure::invalid_argument(
+                format!("0x{object:x} is not an aligned user-space address"),
+                "pass the address of an Unreal object",
+            ));
+        }
+        let page = UnrealPage::new(args.offset, args.limit)?;
+        let unreadable = |why: String| {
+            TypedFailure::new(
+                "FileReadFailed",
+                format!("could not read {}: {why}", args.layout.display()),
+                "pass the path of a layout file with --layout",
+            )
+        };
+        let size = std::fs::metadata(&args.layout).map_err(|e| unreadable(e.to_string()))?;
+        if size.len() > MAX_UNREAL_LAYOUT_BYTES {
+            return Err(unreadable("it is larger than 1 MiB".into()));
+        }
+        let text = std::fs::read_to_string(&args.layout).map_err(|e| unreadable(e.to_string()))?;
+        let layout = UnrealLayout::parse(&text)?;
+        let (pid, root) =
+            common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+        let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+        Ok(Self {
+            pid,
+            target,
+            layout,
+            object,
+            page,
+        })
+    }
+
+    fn print(&self, warning: Option<&str>, result: impl serde::Serialize) -> WbResult<ExitCode> {
+        common::print_json(&json!({
+            "ok": true,
+            "pid": self.pid,
+            "process_start_time": self.target.start_time,
+            "provider": self.target.provider,
+            "warning": warning,
+            "result": result,
+        }))?;
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn unreal_object(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
+    let request = UnrealRequest::open(&args)?;
+    let root = request.target.root.as_ref();
+    let result = inspect_unreal_object(root, &request.layout, request.object, request.page)?;
+    let warning = (!result.complete).then_some(
+        "some values are on another page, unsupported or unreadable; see `next_offset` and `kind`",
+    );
+    request.print(warning, result)
+}
+
+fn unreal_object_refs(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
+    let request = UnrealRequest::open(&args)?;
+    let root = request.target.root.as_ref();
+    let result = unreal_refs(root, &request.layout, request.object, request.page)?;
+    let warning = if result.truncated {
+        Some("some containers were too large to search whole, so references can be missing")
+    } else if !result.complete {
+        Some("some values could not be searched, so references can be missing; see `gaps`")
+    } else {
+        None
+    };
+    request.print(warning, result)
 }
 
 /// Opens the target only once the address is known to be one that an object can have.

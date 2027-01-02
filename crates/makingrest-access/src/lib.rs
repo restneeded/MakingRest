@@ -19,6 +19,7 @@ pub mod tournament;
 pub mod trace;
 pub mod ui_tree;
 pub mod unity;
+pub mod unreal_object;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};
@@ -75,5 +76,9 @@ pub use ui_tree::{
     NoOwnerReason, NodeVisibility, OwnerJoin, ReducedNode, RejectedHit, ScreenPick, ScreenRect,
     UiFocus, UiFrame, UiGeometry, UiRecording, UiSnapshot, UiText, UiTree, UiTreeNode, join_owners,
     parse_ui_recording, pick_screen, reduce_ui,
+};
+pub use unreal_object::{
+    UnrealLayout, UnrealObject, UnrealPage, UnrealRefs, UnrealValue, inspect_unreal_object,
+    unreal_minidump_unsupported, unreal_refs,
 };
 pub use value::{DecodedValue, decode, encode, parse_path_offsets};
