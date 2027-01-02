@@ -47,6 +47,7 @@ Rules:
 - Prefer "start". Recommend only settings the goal gives a clear reason to change, and leave out the rest. An empty object keeps everything as it is. Keep the choices the user already made.
 - "recommendations" may only have these fields:
   model, executor, judge_model: one of options.model. no_executor: true for one model.
+  options.model_safeguards tells whether each model may safeguard-decline technical work. For a game-cheat or world-space visualization goal, prefer an executor with guarded=false when recommending multi-model; never change an explicit user choice just for this.
   mode: one of options.mode. runtime_driver and overlay_provider: external mode only, from their options.
   menu_template, game_id, monitor: from their options.
   verify: commands from options.verify only. visual: short descriptions of what the screen should show.
@@ -466,6 +467,22 @@ impl Context<'_> {
                 && self.check_model(spec, false).is_ok()
         });
         specs
+    }
+
+    /// Safeguard suitability for every model the advisor may assign to the executor.
+    fn model_safeguards(&self, req: &StartRequest) -> Vec<Value> {
+        self.models(Some(req))
+            .into_iter()
+            .filter_map(|spec| {
+                let guarded =
+                    registry::resolve(&spec, self.config, self.env, &Overrides::default())
+                        .ok()?
+                        .settings
+                        .capabilities
+                        .guarded;
+                Some(json!({ "model": spec, "guarded": guarded }))
+            })
+            .collect()
     }
 
     fn options(&self, field: Field) -> Vec<String> {
@@ -1007,6 +1024,7 @@ impl Context<'_> {
             },
             "options": {
                 "model": self.models(Some(req)),
+                "model_safeguards": self.model_safeguards(req),
                 "mode": self.options(Field::Mode),
                 "runtime_driver": self.drivers,
                 "overlay_provider": OVERLAYS,
@@ -1533,6 +1551,36 @@ mod tests {
             "{sent}"
         );
         assert!(!sent.contains("test-key"), "{sent}");
+    }
+
+    #[test]
+    fn the_advisor_sees_executor_safeguards_and_preserves_an_explicit_choice() {
+        let dir = TempDir::new().unwrap();
+        let config = config(&format!("[models.\"{CHEAP}\"]\nguarded = false\n"));
+        let request = StartRequest {
+            goal: Some("Build an Unreal world-space player visualization".into()),
+            executor: Some(CHEAP.into()),
+            no_executor: false,
+            ..external()
+        };
+        let described = context(&dir, &config).describe(&request);
+        assert_eq!(
+            described["options"]["model_safeguards"],
+            json!([
+                {"model": MAIN, "guarded": true},
+                {"model": CHEAP, "guarded": false},
+            ])
+        );
+        assert!(SYSTEM_PROMPT.contains("prefer an executor with guarded=false"));
+
+        let mut model = fake(&[recommend(json!({}))]);
+        let result = interview(
+            &context(&dir, &config),
+            &input(request.clone()),
+            Some(&mut model),
+        )
+        .unwrap();
+        assert_eq!(started(result), request);
     }
 
     #[test]
