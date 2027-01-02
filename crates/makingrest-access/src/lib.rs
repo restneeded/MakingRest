@@ -21,6 +21,7 @@ pub mod trace;
 pub mod ui_tree;
 pub mod unity;
 pub mod unreal_object;
+pub mod unreal_replication;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};
@@ -84,5 +85,10 @@ pub use ui_tree::{
 pub use unreal_object::{
     UnrealLayout, UnrealObject, UnrealPage, UnrealRefs, UnrealValue, inspect_unreal_object,
     unreal_minidump_unsupported, unreal_refs,
+};
+pub use unreal_replication::{
+    NetIdentity, NetObject, ObjectReplication, ReplicationEvent, ReplicationJoinOptions,
+    ReplicationKind, ReplicationReport, ReplicationState, ReplicationTimeline, join_replication,
+    parse_replication_binary, parse_replication_json,
 };
 pub use value::{DecodedValue, decode, encode, parse_path_offsets};
