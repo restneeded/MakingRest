@@ -36,7 +36,15 @@ pub struct UnrealMemory {
     /// Written after so many requests.
     pub change: Cell<Option<(usize, u64, u64)>>,
     changed: Cell<Option<(u64, u64)>>,
+    /// The most bytes of one request.
+    pub most: usize,
 }
+
+/// Where the statics have the pointer to the chunks of a chunked object array, and their number.
+pub const CHUNKS: u64 = 0x30;
+pub const CHUNK_COUNT: u64 = 0x38;
+/// Where the statics have the number of objects.
+pub const COUNT: u64 = 0x28;
 
 impl UnrealMemory {
     pub fn new(statics_at: u64, heap_at: u64) -> Self {
@@ -53,6 +61,7 @@ impl UnrealMemory {
             hole: Cell::default(),
             change: Cell::default(),
             changed: Cell::default(),
+            most: usize::MAX,
         };
         // The class of classes is its own class.
         let meta = memory.object("Class", 0, 0);
@@ -186,6 +195,39 @@ impl UnrealMemory {
         self.pointer(self.statics_at + 0x60, world);
     }
 
+    /// Replaces the flat object array of [`Self::finish`] with one in chunks, as production builds
+    /// have it. The chunks are apart from each other and in no order, each has room for
+    /// `items_per_chunk` items, and what is after the last object is garbage. Returns the address of
+    /// the pointers to the chunks, and those of the chunks.
+    pub fn chunk(&mut self, items_per_chunk: usize) -> (u64, Vec<u64>) {
+        let objects = self.objects.clone();
+        let size = items_per_chunk * STRIDE as usize;
+        let count = objects.len().div_ceil(items_per_chunk);
+        let mut chunks: Vec<_> = (0..count)
+            .map(|_| {
+                self.alloc(0x40);
+                self.alloc(size)
+            })
+            .collect();
+        chunks.reverse();
+        let garbage = self.heap_at + HEAP as u64 - 0x100;
+        for index in 0..count * items_per_chunk {
+            let object = objects.get(index).copied().unwrap_or(garbage);
+            let item = chunk_item(&chunks, items_per_chunk, index);
+            self.pointer(item, object);
+        }
+        // One more chunk is allocated ahead, and its pointer is not valid.
+        let table = self.alloc((count + 1) * 8);
+        for (index, chunk) in chunks.iter().enumerate() {
+            self.pointer(table + index as u64 * 8, *chunk);
+        }
+        self.pointer(table + count as u64 * 8, 1);
+        self.pointer(self.statics_at + 0x20, 0);
+        self.pointer(self.statics_at + CHUNKS, table);
+        self.int(self.statics_at + CHUNK_COUNT, count as i32 + 1);
+        (table, chunks)
+    }
+
     fn part(&self, address: u64, len: usize) -> Option<Vec<u8>> {
         if let Some((start, end)) = self.hole.get()
             && address < end
@@ -242,6 +284,10 @@ impl MemoryAccess for UnrealMemory {
         }])
     }
 
+    fn max_read(&self) -> usize {
+        self.most
+    }
+
     fn read(&self, address: u64, len: usize) -> WbResult<Vec<u8>> {
         self.request(1);
         self.part(address, len)
@@ -260,6 +306,23 @@ impl MemoryAccess for UnrealMemory {
         };
         reads.iter().map(part).collect()
     }
+}
+
+/// Where the item at `index` of a chunked object array has the pointer to its object.
+pub fn chunk_item(chunks: &[u64], items_per_chunk: usize, index: usize) -> u64 {
+    let (chunk, item) = (index / items_per_chunk, index % items_per_chunk);
+    chunks[chunk] + item as u64 * STRIDE + ITEM_OBJECT
+}
+
+/// The same layout for the object array of [`UnrealMemory::chunk`].
+pub fn chunked(mut layout: Value, items_per_chunk: usize) -> Value {
+    let array = layout["object_array"].as_object_mut().unwrap();
+    array.remove("items");
+    // The array starts at 0x10 of the statics.
+    array.insert("chunks".into(), json!(CHUNKS - 0x10));
+    array.insert("chunk_count".into(), json!(CHUNK_COUNT - 0x10));
+    array.insert("items_per_chunk".into(), json!(items_per_chunk));
+    layout
 }
 
 /// The layout of this target, whose statics are at `rva` of `module`.

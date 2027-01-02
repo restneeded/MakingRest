@@ -1,9 +1,9 @@
-//! Reads the live objects of an Unreal target by an explicit layout: one object with its reflected
-//! properties, or what refers to it and what it refers to.
+//! Discovers and reads the live objects of an Unreal target by an explicit layout: bounded object
+//! listings, one object with its reflected properties, or what refers to it and what it refers to.
 //!
-//! Nothing about a game is built in. The layout says where everything is, and only its own simple
-//! form is known: a flat object array, and names as a length with the text right behind it. Chunked
-//! arrays, name pools and encrypted names or pointers are not read.
+//! Nothing about a game is built in. The layout says where everything is. Both flat and chunked
+//! object arrays are known, and names can be inline or entries of an `FName` pool. Per-build
+//! pointer/name decoding is supplied by a typed adapter, never recovered or hardcoded here.
 
 use crate::roots::{MemoryAccess, find_module};
 use crate::unity::plausible_pointer;
@@ -20,9 +20,17 @@ use std::rc::Rc;
 pub const UNREAL_LAYOUT_SCHEMA: u32 = 1;
 /// Schema of the files that wrap a layout for one runtime session.
 pub const UNREAL_SESSION_LAYOUT_SCHEMA: u32 = 2;
-/// The one way names are stored that is known: an `i32` length with the text right behind it. It
-/// counts bytes of UTF-8, or units of UTF-16 if it is negative.
+/// An `i32` length with the text right behind it. It counts bytes of UTF-8, or units of UTF-16 if
+/// it is negative.
 pub const UNREAL_NAME_ENCODING: &str = "inline_length_v1";
+/// An `FName` comparison index into the engine's two-byte-aligned, chunked name-entry pool.
+pub const UNREAL_NAME_POOL_ENCODING: &str = "fname_pool_v1";
+/// The same pool with per-build encoded indices or block pointers. An adapter is required.
+pub const UNREAL_NAME_POOL_ENCODED_ENCODING: &str = "fname_pool_encoded_v1";
+/// A pointer is its plain little-endian value.
+pub const UNREAL_POINTER_DIRECT: &str = "direct";
+/// A pointer needs the current build/session's [`UnrealDecodeAdapter`].
+pub const UNREAL_POINTER_ENCODED: &str = "encoded_v1";
 /// The most objects a layout can allow.
 pub const MAX_UNREAL_OBJECTS: u64 = 1 << 20;
 /// The most elements or edges of one page.
@@ -52,6 +60,8 @@ const MAX_BATCH_READS: usize = 512;
 const MAX_BATCH_BYTES: usize = 1 << 20;
 /// How many items of the object array one read has, so that an unreadable page costs few of them.
 const ITEMS_PER_READ: u64 = 128;
+/// The same for the pointers to the chunks of a chunked array.
+const CHUNKS_PER_READ: u64 = 512;
 /// How many objects are searched for references at the same time.
 const WINDOW: usize = 1024;
 
@@ -110,14 +120,67 @@ fn world_class() -> String {
 #[serde(deny_unknown_fields)]
 struct ArrayLayout {
     rva: Offset,
-    /// Where the array has the pointer to its items, and their `i32` number.
-    items: Offset,
+    /// Where a flat array has the pointer to its items.
+    #[serde(default)]
+    items: Option<Offset>,
+    /// Where a chunked array has its `FUObjectItem**` blocks and `i32` block count.
+    #[serde(default)]
+    chunks: Option<Offset>,
+    #[serde(default)]
+    chunk_count: Option<Offset>,
+    /// Capacity of every chunk, including the last one.
+    #[serde(default)]
+    items_per_chunk: Option<Offset>,
+    /// The global `i32` object count.
     count: Offset,
     stride: Offset,
     /// Where an item has the pointer to its object.
     #[serde(default)]
     item_object: Offset,
     max_objects: Offset,
+    #[serde(default = "direct_pointer")]
+    pointer_encoding: String,
+}
+
+fn direct_pointer() -> String {
+    UNREAL_POINTER_DIRECT.into()
+}
+
+/// Which of its two forms an object array has.
+#[derive(Debug, Clone, Copy)]
+enum ArrayForm {
+    Flat {
+        items: Offset,
+    },
+    Chunked {
+        chunks: Offset,
+        chunk_count: Offset,
+        items_per_chunk: u64,
+    },
+}
+
+impl ArrayLayout {
+    fn form(&self) -> Result<ArrayForm, String> {
+        match (
+            self.items,
+            self.chunks,
+            self.chunk_count,
+            self.items_per_chunk,
+        ) {
+            (Some(items), None, None, None) => Ok(ArrayForm::Flat { items }),
+            (None, Some(chunks), Some(chunk_count), Some(items_per_chunk)) => {
+                Ok(ArrayForm::Chunked {
+                    chunks,
+                    chunk_count,
+                    items_per_chunk: items_per_chunk.0,
+                })
+            }
+            _ => Err(
+                "object_array needs either `items`, or all of `chunks`, `chunk_count` and `items_per_chunk`"
+                    .into(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -238,11 +301,46 @@ impl UnrealLayout {
             return Err("the static roots need different names".into());
         }
 
+        match array.pointer_encoding.as_str() {
+            UNREAL_POINTER_DIRECT => {}
+            UNREAL_POINTER_ENCODED => {
+                return Err(format!(
+                    "the pointer encoding `{UNREAL_POINTER_ENCODED}` of object_array is not supported yet"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "the pointer encoding `{other}` of object_array is not `{UNREAL_POINTER_DIRECT}`"
+                ));
+            }
+        }
         fields("object_array", &[("item_object", array.item_object, 8)])?;
-        fields(
-            "object_array",
-            &[("items", array.items, 8), ("count", array.count, 4)],
-        )?;
+        match array.form()? {
+            ArrayForm::Flat { items } => fields(
+                "object_array",
+                &[("items", items, 8), ("count", array.count, 4)],
+            )?,
+            ArrayForm::Chunked {
+                chunks,
+                chunk_count,
+                items_per_chunk,
+            } => {
+                between(
+                    "object_array.items_per_chunk",
+                    Offset(items_per_chunk),
+                    1,
+                    MAX_UNREAL_OBJECTS,
+                )?;
+                fields(
+                    "object_array",
+                    &[
+                        ("chunks", chunks, 8),
+                        ("chunk_count", chunk_count, 4),
+                        ("count", array.count, 4),
+                    ],
+                )?;
+            }
+        }
         fields(
             "object",
             &[
@@ -789,6 +887,7 @@ pub fn unreal_refs(
         gaps: Vec::new(),
         gap_count: 0,
     };
+    search.gap_count = reader.array_gap_count - reader.array_gaps.len();
     for (at, error) in std::mem::take(&mut reader.array_gaps) {
         search.gap(at, "object_array".into(), error);
     }
@@ -1040,16 +1139,34 @@ fn invalid(message: String) -> TypedFailure {
     )
 }
 
+/// Whether `size` bytes at `address`, both multiples of 8, can be in user space.
+fn holds(address: u64, size: u64) -> bool {
+    let last = address.checked_add(size.saturating_sub(8));
+    plausible_pointer(address) && last.is_some_and(plausible_pointer)
+}
+
+/// Items of the object array that are behind each other: all of a flat one, or those of a chunk.
+struct Block {
+    /// The index of the first item in the whole array.
+    first: u64,
+    count: u64,
+    items: u64,
+    /// Where the pointer to a chunk is.
+    slot: Option<u64>,
+}
+
 struct Reader<'a> {
     root: &'a dyn MemoryAccess,
     layout: &'a UnrealLayout,
     module: u64,
-    items: u64,
+    /// Where the items are, by their first index. Chunks without a valid pointer are left out.
+    blocks: Vec<Block>,
     /// Every object with its index in the array.
     objects: Vec<(u32, u64)>,
     indexes: HashMap<u64, u32>,
-    /// The parts of the array that could not be read.
+    /// The parts of the array that could not be read. Up to [`MAX_GAPS`] are kept.
     array_gaps: Vec<(u64, TypedFailure)>,
+    array_gap_count: usize,
     headers: HashMap<u64, WbResult<Header>>,
     /// Names by the address of their length.
     texts: HashMap<u64, WbResult<String>>,
@@ -1066,7 +1183,16 @@ impl<'a> Reader<'a> {
         let array = &layout.object_array;
         // The end of the last thing that is read there.
         let inside = |rva: u64| rva.checked_add(8).is_some_and(|end| end <= module.size);
-        let header = array.rva.0 + array.items.0.max(array.count.0);
+        let form = array.form().map_err(bad_layout)?;
+        let last = match form {
+            ArrayForm::Flat { items } => items.0,
+            ArrayForm::Chunked {
+                chunks,
+                chunk_count,
+                ..
+            } => chunks.0.max(chunk_count.0),
+        };
+        let header = array.rva.0 + last.max(array.count.0);
         if !inside(header) || !layout.static_roots.iter().all(|at| inside(at.rva.0)) {
             return Err(mismatch(format!(
                 "an RVA of the layout is not inside {}, which has 0x{:x} bytes",
@@ -1077,59 +1203,177 @@ impl<'a> Reader<'a> {
             root,
             layout,
             module: module.base,
-            items: 0,
+            blocks: Vec::new(),
             objects: Vec::new(),
             indexes: HashMap::new(),
             array_gaps: Vec::new(),
+            array_gap_count: 0,
             headers: HashMap::new(),
             texts: HashMap::new(),
             classes: HashMap::new(),
         };
         let at = module.base + array.rva.0;
-        let [items, count] =
-            reader.fetch_all([(at + array.items.0, 8), (at + array.count.0, 4)])?;
-        let (items, count) = (word(&items, 0), half(&count, 0) as i32);
-        let count = u64::try_from(count).unwrap_or(u64::MAX);
-        if count > array.max_objects.0 || !plausible_pointer(items) {
-            return Err(mismatch(format!(
-                "the object array at 0x{at:x} has its items at 0x{items:x} and a count of {}, with {} allowed",
-                count as i64, array.max_objects.0
-            )));
+        match form {
+            ArrayForm::Flat { items } => {
+                let [items, count] =
+                    reader.fetch_all([(at + items.0, 8), (at + array.count.0, 4)])?;
+                let (items, count) = (word(&items, 0), half(&count, 0) as i32);
+                let count = u64::try_from(count).unwrap_or(u64::MAX);
+                if count > array.max_objects.0 || !plausible_pointer(items) {
+                    return Err(mismatch(format!(
+                        "the object array at 0x{at:x} has its items at 0x{items:x} and a count of {}, with {} allowed",
+                        count as i64, array.max_objects.0
+                    )));
+                }
+                reader.blocks.push(Block {
+                    first: 0,
+                    count,
+                    items,
+                    slot: None,
+                });
+            }
+            ArrayForm::Chunked {
+                chunks,
+                chunk_count,
+                items_per_chunk,
+            } => {
+                let [table, chunk_count, count] = reader.fetch_all([
+                    (at + chunks.0, 8),
+                    (at + chunk_count.0, 4),
+                    (at + array.count.0, 4),
+                ])?;
+                let table = word(&table, 0);
+                let (chunk_count, count) = (half(&chunk_count, 0) as i32, half(&count, 0) as i32);
+                let objects = u64::try_from(count).ok();
+                let objects = objects.filter(|count| *count <= array.max_objects.0);
+                let Some(objects) = objects else {
+                    return Err(mismatch(format!(
+                        "the object array at 0x{at:x} has a count of {count}, with {} allowed",
+                        array.max_objects.0
+                    )));
+                };
+                // There can be more chunks than are used, as they can be allocated ahead.
+                let needed = objects.div_ceil(items_per_chunk);
+                let chunks = u64::try_from(chunk_count).ok();
+                let chunks = chunks.filter(|count| (needed..=MAX_UNREAL_OBJECTS).contains(count));
+                if !chunks.is_some_and(|chunks| holds(table, chunks * 8)) {
+                    return Err(mismatch(format!(
+                        "the object array at 0x{at:x} has {chunk_count} chunks at 0x{table:x}, but its {objects} objects need {needed} of {items_per_chunk}"
+                    )));
+                }
+                reader.read_chunks(table, objects, items_per_chunk)?;
+            }
         }
-        reader.items = items;
-        let stride = array.stride.0;
-        let starts: Vec<_> = (0..count).step_by(ITEMS_PER_READ as usize).collect();
+        reader.read_items()?;
+        Ok(reader)
+    }
+
+    /// Finds the chunks that have the first `count` items. One without a valid pointer is a gap, and
+    /// the items of the others keep their indexes.
+    fn read_chunks(&mut self, table: u64, count: u64, items_per_chunk: u64) -> WbResult<()> {
+        let size = items_per_chunk * self.layout.object_array.stride.0;
+        let needed = count.div_ceil(items_per_chunk);
+        let starts = (0..needed).step_by(CHUNKS_PER_READ as usize);
         let reads: Vec<_> = starts
-            .iter()
+            .clone()
             .map(|start| {
-                let size = ITEMS_PER_READ.min(count - start) * stride;
-                (items + start * stride, size as usize)
+                let pointers = CHUNKS_PER_READ.min(needed - start);
+                (table + start * 8, pointers as usize * 8)
             })
             .collect();
-        for ((start, read), bytes) in starts.iter().zip(&reads).zip(reader.fetch(&reads)?) {
+        let mut seen = HashMap::new();
+        for ((start, read), bytes) in starts.zip(&reads).zip(self.fetch(&reads)?) {
             let bytes = match bytes {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    reader.array_gaps.push((read.0, error));
+                    self.array_gap(read.0, error);
                     continue;
                 }
             };
-            for (index, item) in (*start as u32..).zip(bytes.chunks_exact(stride as usize)) {
-                let object = word(item, array.item_object.0);
-                if plausible_pointer(object) && !reader.indexes.contains_key(&object) {
-                    reader.indexes.insert(object, index);
-                    reader.objects.push((index, object));
+            for (chunk, pointer) in (start..).zip(bytes.chunks_exact(8)) {
+                let (slot, items) = (table + chunk * 8, word(pointer, 0));
+                if !holds(items, size) {
+                    let message = format!(
+                        "chunk {chunk} of the object array cannot have 0x{size:x} bytes at 0x{items:x}"
+                    );
+                    self.array_gap(slot, invalid(message));
+                    continue;
+                }
+                if let Some(other) = seen.insert(items, chunk) {
+                    seen.insert(items, other);
+                    let message = format!(
+                        "chunk {chunk} of the object array is at 0x{items:x}, where chunk {other} is"
+                    );
+                    self.array_gap(slot, invalid(message));
+                    continue;
+                }
+                let first = chunk * items_per_chunk;
+                self.blocks.push(Block {
+                    first,
+                    count: items_per_chunk.min(count - first),
+                    items,
+                    slot: Some(slot),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the items of all blocks, and keeps no more than one batch of them at a time. An object
+    /// that is there more than once has its first index.
+    fn read_items(&mut self) -> WbResult<()> {
+        let array = &self.layout.object_array;
+        let stride = array.stride.0;
+        let mut parts = Vec::new();
+        for block in &self.blocks {
+            for start in (0..block.count).step_by(ITEMS_PER_READ as usize) {
+                let size = ITEMS_PER_READ.min(block.count - start) * stride;
+                let read = (block.items + start * stride, size as usize);
+                parts.push((block.first + start, read));
+            }
+        }
+        let mut rest = parts.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fitting = rest.iter().take(MAX_BATCH_READS).take_while(|(_, read)| {
+                bytes += read.1;
+                bytes <= MAX_BATCH_BYTES
+            });
+            let (batch, later) = rest.split_at(fitting.count().max(1));
+            rest = later;
+            let reads: Vec<_> = batch.iter().map(|(_, read)| *read).collect();
+            for ((start, read), bytes) in batch.iter().zip(self.fetch(&reads)?) {
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.array_gap(read.0, error);
+                        continue;
+                    }
+                };
+                for (index, item) in (*start as u32..).zip(bytes.chunks_exact(stride as usize)) {
+                    let object = word(item, array.item_object.0);
+                    if plausible_pointer(object) && !self.indexes.contains_key(&object) {
+                        self.indexes.insert(object, index);
+                        self.objects.push((index, object));
+                    }
                 }
             }
         }
-        Ok(reader)
+        Ok(())
+    }
+
+    fn array_gap(&mut self, at: u64, error: TypedFailure) {
+        self.array_gap_count += 1;
+        if self.array_gaps.len() < MAX_GAPS {
+            self.array_gaps.push((at, error));
+        }
     }
 
     fn find(&self, object: u64) -> WbResult<u32> {
         if let Some(index) = self.indexes.get(&object) {
             return Ok(*index);
         }
-        let parts = match self.array_gaps.len() {
+        let parts = match self.array_gap_count {
             0 => String::new(),
             count => format!("; {count} parts of the array could not be read"),
         };
@@ -1340,17 +1584,24 @@ impl<'a> Reader<'a> {
     /// Refuses a report on an object that another one replaced while it was made.
     fn check_same(&self, object: u64, index: u32, header: Header) -> WbResult<()> {
         let (array, at) = (&self.layout.object_array, &self.layout.object);
-        let item = self.items + u64::from(index) * array.stride.0 + array.item_object.0;
-        let [item, class, outer] = self.fetch_all([
-            (item, 8),
-            (object + at.class.0, 8),
-            (object + at.outer.0, 8),
-        ])?;
-        let now = Header {
-            class: word(&class, 0),
-            outer: word(&outer, 0),
-        };
-        if word(&item, 0) == object && now == header {
+        let index = u64::from(index);
+        let after = self.blocks.partition_point(|block| block.first <= index);
+        let block = &self.blocks[after - 1];
+        let item = block.items + (index - block.first) * array.stride.0 + array.item_object.0;
+        let mut expected = vec![
+            (item, object),
+            (object + at.class.0, header.class),
+            (object + at.outer.0, header.outer),
+        ];
+        expected.extend(block.slot.map(|slot| (slot, block.items)));
+        let reads: Vec<_> = expected.iter().map(|(at, _)| (*at, 8)).collect();
+        let now = self.fetch(&reads)?.into_iter();
+        let now = now.collect::<WbResult<Vec<_>>>()?;
+        if now
+            .iter()
+            .zip(&expected)
+            .all(|(now, (_, value))| word(now, 0) == *value)
+        {
             return Ok(());
         }
         Err(TypedFailure::new(

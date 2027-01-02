@@ -4,8 +4,10 @@
 mod unreal_memory;
 
 use makingrest_access::{
-    UnrealLayout, UnrealPage, UnrealSessionLayout, inspect_unreal_object, unreal_refs,
+    MemoryAccess, UnrealLayout, UnrealPage, UnrealSessionLayout, inspect_unreal_object, unreal_refs,
 };
+#[cfg(windows)]
+use makingrest_access::{ProcessRoot, roots::module_at};
 use makingrest_wbcore::WbResult;
 use serde_json::{Value, json};
 use unreal_memory::*;
@@ -423,4 +425,335 @@ fn an_object_that_is_replaced_meanwhile_is_no_result() {
         .set(Some((requests - 1, game.hero + 0x18, game.world)));
     let error = inspect(&memory, game.hero, page(0, 64)).unwrap_err();
     assert_eq!(error.code, "UnrealObjectChanged");
+}
+
+/// So few that the objects of the target need several chunks.
+const PER_CHUNK: usize = 3;
+
+/// The target of [`mounted`] with a chunked object array, and where its chunks are.
+fn chunked_target(per: usize) -> (UnrealMemory, Game, Value, u64, Vec<u64>) {
+    let (mut memory, game, layout) = mounted();
+    let (table, chunks) = memory.chunk(per);
+    (memory, game, chunked(layout, per), table, chunks)
+}
+
+fn inspect_by(memory: &dyn MemoryAccess, layout: &Value, object: u64) -> WbResult<Value> {
+    let report = inspect_unreal_object(memory, &parsed(layout), object, page(0, 64))?;
+    Ok(serde_json::to_value(report).unwrap())
+}
+
+fn refs_by(memory: &dyn MemoryAccess, layout: &Value, object: u64) -> WbResult<Value> {
+    let report = unreal_refs(memory, &parsed(layout), object, page(0, 64))?;
+    Ok(serde_json::to_value(report).unwrap())
+}
+
+/// Everything that is reported on every object.
+fn all_reports(memory: &dyn MemoryAccess, layout: &Value, objects: &[u64]) -> Value {
+    let reports = objects.iter().map(|&object| {
+        json!({
+            "object": inspect_by(memory, layout, object).unwrap(),
+            "refs": refs_by(memory, layout, object).unwrap(),
+        })
+    });
+    reports.collect()
+}
+
+#[test]
+fn a_chunked_array_has_the_same_reports_as_a_flat_one() {
+    let (memory, _, flat) = mounted();
+    let expected = all_reports(&memory, &flat, &memory.objects);
+    let count = memory.objects.len();
+    for per in [1, 2, PER_CHUNK, count - 1, count, count + 1, 200] {
+        let (mut memory, _, layout, _, chunks) = chunked_target(per);
+        assert_eq!(chunks.len(), count.div_ceil(per));
+        assert_eq!(
+            all_reports(&memory, &layout, &memory.objects),
+            expected,
+            "{per}"
+        );
+        // A provider like DMA, with small requests.
+        memory.kind = "dma";
+        memory.most = 40;
+        assert_eq!(
+            all_reports(&memory, &layout, &memory.objects),
+            expected,
+            "{per}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_chunked_array_is_read_from_a_process() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// The statics of the target in this process.
+    static OWN: [AtomicU64; STATICS / 8] = [const { AtomicU64::new(0) }; STATICS / 8];
+
+    let (memory, _, layout, ..) = chunked_target(PER_CHUNK);
+    let mut expected = all_reports(&memory, &layout, &memory.objects);
+    relative(&mut expected, &memory);
+
+    let mut heap = vec![0u64; HEAP / 8];
+    let mut memory = UnrealMemory::new(OWN.as_ptr() as u64, heap.as_mut_ptr() as u64);
+    let game = game(&mut memory);
+    memory.finish(game.world);
+    memory.chunk(PER_CHUNK);
+    let words = |bytes: &[u8]| -> Vec<u64> {
+        let words = bytes.chunks_exact(8);
+        words
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect()
+    };
+    heap.copy_from_slice(&words(&memory.heap));
+    for (slot, word) in OWN.iter().zip(words(&memory.statics)) {
+        slot.store(word, Ordering::SeqCst);
+    }
+    let root = ProcessRoot::open(std::process::id()).unwrap();
+    let modules = root.modules().unwrap();
+    let module = module_at(&modules, memory.statics_at).unwrap();
+    let layout = unreal_memory::layout(&module.name, memory.statics_at - module.base);
+    let mut process = all_reports(&root, &chunked(layout, PER_CHUNK), &memory.objects);
+    std::hint::black_box(&heap);
+    relative(&mut process, &memory);
+    assert_eq!(process, expected);
+}
+
+#[test]
+fn an_object_array_has_exactly_one_form() {
+    let flat = layout("game.exe", 0x100);
+    let good = chunked(flat.clone(), PER_CHUNK);
+    let refused = |layout: &Value| {
+        let error = UnrealLayout::parse(&layout.to_string()).unwrap_err();
+        assert_eq!(error.code, "UnrealLayoutInvalid", "{layout}");
+    };
+    parsed(&good);
+    let keys = ["chunks", "chunk_count", "items_per_chunk"];
+    for key in keys {
+        // Without one of them, and a flat array with one of them.
+        let mut partial = good.clone();
+        partial["object_array"].as_object_mut().unwrap().remove(key);
+        refused(&partial);
+        let mut mixed = flat.clone();
+        mixed["object_array"][key] = good["object_array"][key].clone();
+        refused(&mixed);
+    }
+    let mut both = good.clone();
+    both["object_array"]["items"] = flat["object_array"]["items"].clone();
+    refused(&both);
+    let mut neither = flat.clone();
+    neither["object_array"]
+        .as_object_mut()
+        .unwrap()
+        .remove("items");
+    refused(&neither);
+
+    for (key, value) in [
+        ("items_per_chunk", json!(0)),
+        ("items_per_chunk", json!(-1)),
+        ("items_per_chunk", json!((1u64 << 20) + 1)),
+        ("stride", json!(0)),
+        ("stride", json!(0x1c)),
+        ("chunks", json!("0x24")),
+        ("chunks", json!("0x18")),
+        ("chunk_count", json!("0x18")),
+        ("chunk_count", json!("0x24")),
+        ("chunk_count", json!("0xfffffffffffffffc")),
+        ("pointer_encoding", json!("encoded_v1")),
+        ("pointer_encoding", json!("xor")),
+    ] {
+        let mut wrong = good.clone();
+        wrong["object_array"][key] = value;
+        refused(&wrong);
+    }
+    for mut direct in [flat, good] {
+        direct["object_array"]["pointer_encoding"] = json!("direct");
+        parsed(&direct);
+    }
+
+    // The fields of the chunks have to be in the module too.
+    let (memory, game, mut outside, ..) = chunked_target(PER_CHUNK);
+    for key in ["chunks", "chunk_count"] {
+        let inside = outside["object_array"][key].clone();
+        outside["object_array"][key] = json!(0x1000);
+        let error = inspect_by(&memory, &outside, game.hero).unwrap_err();
+        assert_eq!(error.code, "UnrealLayoutMismatch");
+        outside["object_array"][key] = inside;
+    }
+    assert!(memory.requests.borrow().is_empty());
+}
+
+#[test]
+fn a_wrong_head_of_a_chunked_array_is_refused_before_its_chunks_are_read() {
+    let refused = |change: &dyn Fn(&mut UnrealMemory)| {
+        let (mut memory, game, layout, ..) = chunked_target(PER_CHUNK);
+        change(&mut memory);
+        for read in [inspect_by, refs_by] {
+            let error = read(&memory, &layout, game.hero).unwrap_err();
+            assert_eq!(error.code, "UnrealLayoutMismatch");
+            assert_eq!(memory.requests.take().len(), 1);
+        }
+    };
+    // Eight objects need three chunks.
+    for chunks in [-1, 0, 2, (1 << 20) + 1, i32::MAX] {
+        refused(&|memory| memory.int(memory.statics_at + CHUNK_COUNT, chunks));
+    }
+    // More objects than the chunks have room for, and than are allowed.
+    for count in [-1, 13, 5000] {
+        refused(&|memory| memory.int(memory.statics_at + COUNT, count));
+    }
+    // No pointer, and one whose chunks do not end in user space.
+    for table in [0, 8, 0x2_0004, 0x7fff_fffe_fff8, u64::MAX - 7] {
+        refused(&|memory| memory.pointer(memory.statics_at + CHUNKS, table));
+    }
+    // Without the head there is nothing.
+    let (memory, game, layout, ..) = chunked_target(PER_CHUNK);
+    let at = memory.statics_at + CHUNKS;
+    memory.hole.set(Some((at, at + 8)));
+    assert!(inspect_by(&memory, &layout, game.hero).is_err());
+}
+
+#[test]
+fn a_chunk_that_is_not_there_is_a_gap_and_moves_no_index() {
+    // The hero is in the last chunk, and one before it is bad.
+    let (memory, game, layout, _, chunks) = chunked_target(PER_CHUNK);
+    let whole = inspect_by(&memory, &layout, game.hero).unwrap();
+    let count = memory.objects.len();
+
+    // Null, not aligned, with an end outside of user space, and the same as another one.
+    for (chunk, pointer) in [(0, 0), (0, 0x2_0004), (0, 0x7fff_fffe_fff8), (1, chunks[0])] {
+        let (mut memory, game, layout, table, _) = chunked_target(PER_CHUNK);
+        memory.pointer(table + chunk * 8, pointer);
+        let report = inspect_by(&memory, &layout, game.hero).unwrap();
+        assert_eq!(report["index"], whole["index"]);
+        let report = refs_by(&memory, &layout, game.hero).unwrap();
+        assert_eq!(report["object"]["index"], whole["index"]);
+        assert_eq!(
+            (&report["complete"], &report["gap_count"]),
+            (&json!(false), &json!(1))
+        );
+        assert_eq!(report["gaps"][0]["label"], "object_array");
+        assert_eq!(report["gaps"][0]["error"]["code"], "UnrealDataInvalid");
+        assert_eq!(report["gaps"][0]["at"], hex(table + chunk * 8));
+        assert_eq!(report["objects_scanned"], count - PER_CHUNK);
+    }
+
+    // A chunk that is not mapped.
+    let (mut memory, game, layout, table, _) = chunked_target(PER_CHUNK);
+    memory.pointer(table, 0x5000_0000);
+    let report = refs_by(&memory, &layout, game.hero).unwrap();
+    assert_eq!(report["object"]["index"], whole["index"]);
+    assert_eq!(report["gap_count"], 1);
+    assert_eq!(report["gaps"][0]["at"], hex(0x5000_0000));
+    assert_eq!(report["objects_scanned"], count - PER_CHUNK);
+    // An object of it is not found, and the failure says why that can be.
+    let error = inspect_by(&memory, &layout, memory.objects[0]).unwrap_err();
+    assert_eq!(error.code, "UnrealObjectNotFound");
+    assert!(error.message.contains("1 parts of the array"), "{error:?}");
+
+    // Without the pointers to the chunks no object is found.
+    let (memory, game, layout, table, _) = chunked_target(PER_CHUNK);
+    memory.hole.set(Some((table, table + 8)));
+    let error = refs_by(&memory, &layout, game.hero).unwrap_err();
+    assert_eq!(error.code, "UnrealObjectNotFound");
+}
+
+#[test]
+fn an_unreadable_page_of_a_chunk_costs_only_its_own_read() {
+    let per = 300;
+    let (mut memory, game, _) = mounted();
+    // The objects of the game are at the end of the second chunk.
+    let filler = memory.heap_at + 0x1_f000;
+    let listed = memory.objects.len();
+    let fillers = (0..2 * per - listed).map(|index| filler + index as u64 * 8);
+    let objects: Vec<_> = fillers.chain(memory.objects.iter().copied()).collect();
+    memory.objects = objects;
+    let (_, chunks) = memory.chunk(per);
+    memory.int(memory.statics_at + COUNT, 2 * per as i32);
+    let layout = chunked(layout("game.exe", 0x100), per);
+    let hero = memory.objects.iter().position(|at| *at == game.hero);
+
+    // The second of the three reads of the first chunk.
+    let item = chunk_item(&chunks, per, 130);
+    memory.hole.set(Some((item, item + 8)));
+    let report = refs_by(&memory, &layout, game.hero).unwrap();
+    assert_eq!(report["object"]["index"], json!(hero));
+    assert_eq!(report["objects_scanned"], 2 * per - 128);
+    let gaps = report["gaps"].as_array().unwrap();
+    let array: Vec<_> = gaps
+        .iter()
+        .filter(|gap| gap["label"] == "object_array")
+        .collect();
+    assert_eq!(array.len(), 1);
+    assert_eq!(array[0]["at"], hex(chunk_item(&chunks, per, 128) - 8));
+}
+
+#[test]
+fn many_bad_chunks_are_counted_and_few_are_listed() {
+    let (mut memory, game, layout) = mounted();
+    let empty = 1000;
+    let mut objects = vec![0; empty];
+    objects.append(&mut memory.objects);
+    memory.objects = objects;
+    let (table, _) = memory.chunk(1);
+    memory.int(memory.statics_at + COUNT, memory.objects.len() as i32);
+    for chunk in 0..empty as u64 {
+        memory.pointer(table + chunk * 8, 0);
+    }
+    let layout = chunked(layout, 1);
+    memory.requests.borrow_mut().clear();
+    let report = refs_by(&memory, &layout, game.hero).unwrap();
+    assert_eq!(report["gap_count"], empty);
+    assert_eq!(report["gaps"].as_array().unwrap().len(), 32);
+    assert_eq!(report["objects_scanned"], memory.objects.len() - empty);
+    assert!(memory.requests.borrow().len() < 100);
+    let error = inspect_by(&memory, &layout, game.hero + 8).unwrap_err();
+    assert!(error.message.contains("1000 parts"), "{error:?}");
+}
+
+#[test]
+fn null_dangling_and_duplicate_items_are_the_same_in_both_forms() {
+    let report = |per: Option<usize>| {
+        let (mut memory, game, mut layout) = mounted();
+        let hero = memory.objects.iter().position(|at| *at == game.hero);
+        // Before the hero a null, and after the rival the hero again and something not mapped.
+        memory.objects.insert(0, 0);
+        memory.objects.extend([game.hero, 0x5000_0000]);
+        memory.finish(game.world);
+        if let Some(per) = per {
+            memory.chunk(per);
+            layout = chunked(layout, per);
+        }
+        let report = refs_by(&memory, &layout, game.hero).unwrap();
+        assert_eq!(report["object"]["index"], json!(hero.unwrap() + 1));
+        // Neither the null nor the second hero is an object of its own.
+        assert_eq!(report["objects_scanned"], memory.objects.len() - 2);
+        assert_eq!(report["incoming"]["total"], 3);
+        assert_eq!(report["gap_count"], 1);
+        assert_eq!(report["gaps"][0]["at"], hex(0x5000_0000));
+        assert_eq!(report["gaps"][0]["label"], "object");
+        json!([report, inspect_by(&memory, &layout, game.hero).unwrap()])
+    };
+    let flat = report(None);
+    for per in [1, 2, PER_CHUNK, 64] {
+        assert_eq!(report(Some(per)), flat, "{per}");
+    }
+}
+
+#[test]
+fn a_chunk_that_is_replaced_meanwhile_is_no_result() {
+    let (memory, game, layout, table, chunks) = chunked_target(PER_CHUNK);
+    inspect_by(&memory, &layout, game.hero).unwrap();
+    let requests = memory.requests.take().len();
+    let index = memory.objects.iter().position(|at| *at == game.hero);
+    let index = index.unwrap();
+    let slot = table + (index / PER_CHUNK) as u64 * 8;
+    for (at, value) in [
+        (slot, chunks[0]),
+        (chunk_item(&chunks, PER_CHUNK, index), game.world),
+    ] {
+        let (memory, ..) = chunked_target(PER_CHUNK);
+        memory.change.set(Some((requests - 1, at, value)));
+        let error = inspect_by(&memory, &layout, game.hero).unwrap_err();
+        assert_eq!(error.code, "UnrealObjectChanged");
+    }
 }

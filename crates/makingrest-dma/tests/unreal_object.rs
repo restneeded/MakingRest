@@ -33,11 +33,25 @@ fn reports(root: &dyn MemoryAccess, memory: &UnrealMemory, game: &Game, layout: 
 
 #[test]
 fn a_process_and_a_dma_mount_have_the_same_report() {
+    // A flat object array, and one with chunks of three items. They share the statics.
+    for items_per_chunk in [None, Some(3)] {
+        check_parity(items_per_chunk);
+    }
+}
+
+fn check_parity(items_per_chunk: Option<usize>) {
+    let form = |layout: Value| match items_per_chunk {
+        Some(items) => chunked(layout, items),
+        None => layout,
+    };
     // This process is the target of the process root.
     let mut heap = vec![0u64; HEAP / 8];
     let mut memory = UnrealMemory::new(OWN.as_ptr() as u64, heap.as_mut_ptr() as u64);
     let objects = game(&mut memory);
     memory.finish(objects.world);
+    if let Some(items) = items_per_chunk {
+        memory.chunk(items);
+    }
     let words = |bytes: &[u8]| -> Vec<u64> {
         let words = bytes.chunks_exact(8);
         words
@@ -51,12 +65,16 @@ fn a_process_and_a_dma_mount_have_the_same_report() {
     let root = makingrest_access::ProcessRoot::open(std::process::id()).unwrap();
     let modules = root.modules().unwrap();
     let module = module_at(&modules, memory.statics_at).unwrap();
-    let layout = layout(&module.name, memory.statics_at - module.base);
+    let layout = form(layout(&module.name, memory.statics_at - module.base));
     let process = reports(&root, &memory, &objects, &layout);
     std::hint::black_box(&heap);
 
     let dir = tempfile::tempdir().unwrap();
-    let (memory, objects, layout) = mounted();
+    let (mut memory, objects, layout) = mounted();
+    if let Some(items) = items_per_chunk {
+        memory.chunk(items);
+    }
+    let layout = form(layout);
     write_mount(dir.path(), &memory);
     let root = MemProcFsRoot::open(MemProcFsConfig {
         root: dir.path().to_path_buf(),
