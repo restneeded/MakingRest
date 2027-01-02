@@ -172,7 +172,7 @@ fn a_bundle_is_found_by_its_header_and_stored_as_asset_topology() {
     assert_eq!(first["adapter"]["name"], "unity-assets");
     assert_eq!(
         first["adapter"]["version"],
-        "1+unitypy-a1144d091088ccdb3f137c7071b9664735c8fbad"
+        "2+unitypy-a1144d091088ccdb3f137c7071b9664735c8fbad"
     );
 
     // The only check is of what the file has, and none of a running game.
@@ -250,6 +250,7 @@ fn the_real_decoder_gives_what_the_fixtures_say() {
         "stripped.assets",
         "partial.bundle",
         "conflict.assets",
+        "skinned.assets",
     ] {
         let found = real.imported(&unity(name), BUILD);
         let expected = Env::with_decoder(name).imported(&unity(name), BUILD);

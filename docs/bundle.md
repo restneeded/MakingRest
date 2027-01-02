@@ -11,7 +11,7 @@ Everything a run needs ships in the installer. [`payload/pins.toml`](../payload/
 | `detect-it-easy` | Packer and compiler detection |
 | `zircon`, `il2cppdumper`, `ue4ss`, `dumper7` | Unreal, IL2CPP, and Mono dumps |
 | `cpp2il` | Recovered IL for the method bodies of an IL2CPP dump |
-| `unitypy` | GameObjects and Transforms of Unity bundles and serialized files, for `makingrest-wb artifact import --format unity-assets` |
+| `unitypy` | GameObject/Transform ancestry and skinned-mesh rig variants of Unity bundles and serialized files, for `makingrest-wb artifact import --format unity-assets` |
 | `frida` | Injection for a produced cheat or an explicit inspection |
 | `llvm`, `win-sysroot`, `imgui` | Building x64 cheats without Visual Studio |
 | `memprocfs`, `leechcore`, `dmalibrary`, `dokany` | DMA memory access |

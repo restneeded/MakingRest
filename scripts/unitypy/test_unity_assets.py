@@ -29,7 +29,7 @@ from UnityPy.streams import EndianBinaryWriter  # noqa: E402
 
 UNITY = "2022.3.10f1"
 WINDOWS = 19
-GAME_OBJECT, TRANSFORM, MATERIAL, RECT_TRANSFORM = 1, 4, 21, 224
+GAME_OBJECT, TRANSFORM, MATERIAL, MESH, SKINNED_MESH_RENDERER, RECT_TRANSFORM = 1, 4, 21, 43, 137, 224
 
 
 def ptr(path_id, file_id=0):
@@ -66,6 +66,41 @@ def tree_of(class_id):
         one.m_MetaFlag = one.m_MetaFlag or 0
         one.m_RefTypeHash = 0
     return node
+
+
+def blank(node):
+    """A value of the type with nothing in it."""
+    if node.m_Type == "string":
+        return ""
+    if node.m_Type == "TypelessData":
+        return b""
+    if node.m_Type in TypeTreeHelper.FUNCTION_READ_MAP:
+        return 0
+    if node.m_Children[0].m_Type == "Array":
+        return []
+    return {child.m_Name: blank(child) for child in node.m_Children}
+
+
+def renderer(owner, mesh, bones, root=0):
+    return {
+        **blank(tree_of(SKINNED_MESH_RENDERER)),
+        "m_GameObject": ptr(owner),
+        "m_Mesh": ptr(mesh),
+        "m_Bones": [one if isinstance(one, dict) else ptr(one) for one in bones],
+        "m_RootBone": ptr(root),
+    }
+
+
+def mesh(count):
+    """With a bind pose for each bone, which only moves it along X."""
+    out = blank(tree_of(MESH))
+    for bone in range(count):
+        pose = {f"e{row}{column}": float(row == column) for row in range(4) for column in range(4)}
+        out["m_BindPose"].append({**pose, "e03": -float(bone)})
+        out["m_BoneNameHashes"].append(0xF0000000 + bone)
+    # These come after what is read.
+    out["m_IndexBuffer"] = [0, 0, 1, 0, 2, 0]
+    return out
 
 
 def encode(class_id, value):
@@ -213,6 +248,36 @@ def fixtures():
                 (14, TRANSFORM, transform(0, 15)),
                 (15, TRANSFORM, transform(0)),
             ]
+        ),
+    )
+
+    # Renderers with one mesh: 21 and 22 have the same bones, 23 has them in another order, and 24
+    # has one less than the mesh. 25 has bones that are null, missing, of another class, and in
+    # another file. Two bones have one name.
+    yield (
+        "skinned.assets",
+        serialized(
+            [
+                (1, GAME_OBJECT, game_object("Hips", [11])),
+                (2, GAME_OBJECT, game_object("Arm", [12])),
+                (3, GAME_OBJECT, game_object("Arm", [13])),
+                *((4 + n, GAME_OBJECT, game_object(f"Body{n}", [14 + n, 21 + n])) for n in range(6)),
+                (11, TRANSFORM, transform(1, children=[12, 13])),
+                (12, TRANSFORM, transform(2, 11)),
+                (13, TRANSFORM, transform(3, 11)),
+                *((14 + n, TRANSFORM, transform(4 + n)) for n in range(6)),
+                (21, SKINNED_MESH_RENDERER, renderer(4, 31, [11, 12, 13], 11)),
+                (22, SKINNED_MESH_RENDERER, renderer(5, 31, [11, 12, 13], 11)),
+                (23, SKINNED_MESH_RENDERER, renderer(6, 31, [11, 13, 12], 11)),
+                (24, SKINNED_MESH_RENDERER, renderer(7, 31, [11, 12], 11)),
+                (25, SKINNED_MESH_RENDERER, renderer(8, 32, [11, 0, 99, 40, ptr(7, 1), 12])),
+                (26, SKINNED_MESH_RENDERER, renderer(9, 98, [12], 40)),
+                (31, MESH, mesh(3)),
+                (32, MESH, mesh(6)),
+                (40, MATERIAL, bytes(8)),
+            ],
+            typetrees=False,
+            externals=["archive:/CAB-base/CAB-base"],
         ),
     )
 

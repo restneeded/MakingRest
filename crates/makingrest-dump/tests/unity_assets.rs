@@ -211,6 +211,196 @@ fn parents_and_children_that_disagree_make_no_loop() {
     );
 }
 
+/// The variant of the renderer, if it has one.
+fn variant<'a>(graph: &'a Projection, renderer: &Node) -> Option<&'a Node> {
+    let mut edges = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == renderer.key && edge.kind == "variant");
+    let edge = edges.next()?;
+    assert!(edges.next().is_none());
+    graph.nodes.iter().find(|node| node.key == edge.to)
+}
+
+#[test]
+fn a_renderer_is_linked_to_its_object_mesh_and_ordered_bones() {
+    let out = output("skinned.assets");
+    let graph = graph_of(&out).graph;
+    let body = object(&graph, &out, 0, 21);
+    assert_eq!(
+        (&*body.class, &*body.name),
+        ("SkinnedMeshRenderer", "Body0")
+    );
+    assert_eq!(to(&graph, &body.key, "game_object"), [4]);
+    assert_eq!(to(&graph, &body.key, "transform"), [14]);
+    assert_eq!(to(&graph, &body.key, "mesh"), [31]);
+    assert_eq!(to(&graph, &body.key, "root_bone"), [11]);
+    assert_eq!(to(&graph, &body.key, "bone"), [11, 12, 13]);
+    assert_eq!(body.properties["bones"], 3);
+    for none in ["mesh", "root_bone", "unresolved_bones", "invalid"] {
+        assert!(!body.properties.contains_key(none), "{body:?}");
+    }
+    // Two bones have one name, and are still two.
+    let names = [12, 13].map(|id| &*object(&graph, &out, 0, id).name);
+    assert_eq!(names, ["Arm", "Arm"]);
+
+    let mesh = object(&graph, &out, 0, 31);
+    assert_eq!((&*mesh.class, &*mesh.name), ("Mesh", ""));
+    assert_eq!(mesh.properties["bind_poses"], 3);
+    assert_eq!(mesh.properties["bone_name_hashes"], 3);
+    let decoded = &out["result"]["files"][0]["meshes"][0];
+    assert_eq!(
+        decoded["bind_poses"][2],
+        json!([
+            1.0, 0.0, 0.0, -2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0
+        ])
+    );
+    assert_eq!(decoded["bone_name_hashes"][2], 0xF000_0002_u32);
+}
+
+#[test]
+fn renderers_with_one_mesh_are_variants_of_their_own() {
+    let out = output("skinned.assets");
+    let graph = graph_of(&out).graph;
+    let [one, same, reordered] = [21, 22, 23].map(|id| object(&graph, &out, 0, id));
+    for renderer in [one, same, reordered] {
+        assert_eq!(to(&graph, &renderer.key, "mesh"), [31]);
+    }
+    assert_eq!(to(&graph, &same.key, "bone"), [11, 12, 13]);
+    assert_eq!(to(&graph, &reordered.key, "bone"), [11, 13, 12]);
+    let variants = [one, same, reordered].map(|one| variant(&graph, one).unwrap());
+    let skin = &object(&graph, &out, 0, 31).properties["skin_sha256"];
+    for found in variants {
+        assert_eq!(found.class, "renderer_variant");
+        assert_eq!(found.properties["skin_sha256"], *skin);
+    }
+    let hash = |node: &Node| node.key.rsplit(':').next().unwrap().to_string();
+    assert_ne!(hash(variants[0]), hash(variants[1]));
+    assert_ne!(hash(variants[0]), hash(variants[2]));
+
+    // The order alone makes another one of the same renderer.
+    let mut changed = out.clone();
+    changed["result"]["files"][0]["renderers"][0]["bones"] = json!([[0, 11], [0, 13], [0, 12]]);
+    let after = graph_of(&changed).graph;
+    let after = variant(&after, object(&after, &changed, 0, 21)).unwrap();
+    assert_ne!(hash(after), hash(variants[0]));
+    assert_eq!(after.properties, variants[0].properties);
+
+    // So does what the mesh has.
+    let mut changed = out.clone();
+    changed["result"]["files"][0]["meshes"][0]["bind_poses"][0][3] = json!(5.0);
+    let after = graph_of(&changed).graph;
+    let after = variant(&after, object(&after, &changed, 0, 21)).unwrap();
+    assert_ne!(hash(after), hash(variants[0]));
+}
+
+#[test]
+fn a_bone_that_is_not_there_keeps_its_place() {
+    let out = output("skinned.assets");
+    let graph = graph_of(&out).graph;
+    let bones = &out["result"]["files"][0]["renderers"][4]["bones"];
+    assert_eq!(
+        *bones,
+        json!([[0, 11], [0, 0], [0, 99], [0, 40], [1, 7], [0, 12]])
+    );
+    let body = object(&graph, &out, 0, 25);
+    let edges = graph.edges.iter();
+    let edges: Vec<_> = edges
+        .filter(|edge| edge.from == body.key && edge.kind == "bone")
+        .map(|edge| (edge.ordinal, edge.to.rsplit(':').next().unwrap()))
+        .collect();
+    assert_eq!(edges, [(0, "11"), (5, "12")]);
+    let entry = |n, file, path, why| json!({"ordinal": n, "file_id": file, "path_id": path, "resolution": why});
+    assert_eq!(
+        body.properties["unresolved_bones"],
+        json!([
+            entry(1, 0, 0, "null"),
+            entry(2, 0, 99, "missing"),
+            entry(3, 0, 40, "wrong_class"),
+            entry(4, 1, 7, "external"),
+        ])
+    );
+    assert_eq!(body.properties["unresolved_bone_count"], 4);
+    assert_eq!(body.properties["bones"], 6);
+    assert_eq!(body.properties["root_bone"]["resolution"], "null");
+    assert!(variant(&graph, body).is_some());
+
+    let other = object(&graph, &out, 0, 26);
+    assert_eq!(other.properties["mesh"]["resolution"], "missing");
+    assert_eq!(other.properties["root_bone"]["resolution"], "wrong_class");
+    assert_eq!(to(&graph, &other.key, "bone"), [12]);
+    let found = variant(&graph, other).unwrap();
+    assert!(!found.properties.contains_key("skin_sha256"));
+    assert_eq!(
+        codes(&graph),
+        [
+            "unresolved_reference",
+            "unresolved_bone",
+            "bind_pose_mismatch",
+            "external_file"
+        ]
+    );
+}
+
+#[test]
+fn another_number_of_bind_poses_makes_only_that_renderer_invalid() {
+    let out = output("skinned.assets");
+    let graph = graph_of(&out).graph;
+    let invalid: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.properties.contains_key("invalid"))
+        .collect();
+    let body = object(&graph, &out, 0, 24);
+    assert_eq!(invalid, [body]);
+    assert_eq!(body.properties["invalid"], "bind_pose_count");
+    assert_eq!(body.properties["bones"], 2);
+    assert_eq!(body.properties["bind_poses"], 3);
+    assert!(to(&graph, &body.key, "bone").is_empty());
+    assert!(variant(&graph, body).is_none());
+    assert_eq!(to(&graph, &body.key, "mesh"), [31]);
+    let about: Vec<_> = graph
+        .diagnostics
+        .iter()
+        .filter(|one| one.code == "bind_pose_mismatch")
+        .map(|one| one.subject.as_deref())
+        .collect();
+    assert_eq!(about, [Some(&*body.key)]);
+    for id in [21, 22, 23, 25, 26] {
+        assert!(variant(&graph, object(&graph, &out, 0, id)).is_some());
+    }
+}
+
+#[test]
+fn a_mesh_can_be_in_another_file_of_the_bundle() {
+    let mut out = output("skinned.assets");
+    let files = out["result"]["files"].as_array_mut().unwrap();
+    let mut other = files[0].clone();
+    for list in ["game_objects", "transforms", "renderers", "externals"] {
+        other[list] = json!([]);
+    }
+    other["name"] = json!("CAB-base");
+    other["sha256"] = json!("a".repeat(64));
+    files[0]["meshes"] = json!([]);
+    files[0]["renderers"][0]["mesh"] = json!([1, 31]);
+    files.push(other);
+    let before = graph_of(&out).graph;
+    let body = object(&before, &out, 0, 21);
+    let mesh = object(&before, &out, 1, 31);
+    assert!(
+        before
+            .edges
+            .iter()
+            .any(|edge| edge.kind == "mesh" && edge.from == body.key && edge.to == mesh.key)
+    );
+    let before = variant(&before, body).unwrap().key.clone();
+    // The vertices are not read, but the hash of the file has them.
+    out["result"]["files"][1]["sha256"] = json!("b".repeat(64));
+    let after = graph_of(&out).graph;
+    let after = variant(&after, object(&after, &out, 0, 21)).unwrap();
+    assert_ne!(after.key, before);
+}
+
 #[test]
 fn keys_depend_on_the_content_and_not_on_the_name_of_a_file() {
     let mut out = output("rig.bundle");
@@ -270,7 +460,7 @@ fn bundles_and_serialized_files_are_told_by_their_header() {
         assert!(unity_assets::is_bundle(&bytes));
         assert!(!unity_assets::is_serialized_file(&bytes));
     }
-    for name in ["stripped.assets", "conflict.assets"] {
+    for name in ["stripped.assets", "conflict.assets", "skinned.assets"] {
         let mut bytes = std::fs::read(path(name)).unwrap();
         assert!(!unity_assets::is_bundle(&bytes));
         assert!(unity_assets::is_serialized_file(&bytes));

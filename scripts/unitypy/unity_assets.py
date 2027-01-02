@@ -1,4 +1,5 @@
-"""Reads the GameObjects and Transforms of a Unity bundle or serialized file with UnityPy.
+"""Reads the GameObjects, Transforms, SkinnedMeshRenderers, and the bones of Meshes of a Unity bundle
+or serialized file with UnityPy.
 
     python.exe -I -B unity_assets.py <input> <output.json>
 
@@ -36,7 +37,7 @@ MAX_FILES = 4096
 # Nodes of all TypeTrees, also those that are visited more than once.
 MAX_TREE_NODES = 2_000_000
 MAX_OBJECT = 16 * 1024 * 1024
-# GameObjects and Transforms. The registry takes no more nodes than this.
+# Objects that are read. The registry takes no more nodes than this, and a renderer can make two.
 MAX_DECODED = 250_000
 MAX_TEXT = 1000
 
@@ -46,6 +47,8 @@ NEWEST_FORMAT = 26
 
 GAME_OBJECT = 1
 TRANSFORM = 4
+MESH = 43
+SKINNED_MESH_RENDERER = 137
 RECT_TRANSFORM = 224
 
 # ArchiveNodeFlags of Unity.
@@ -98,7 +101,7 @@ class Budget:
 
 unpacked = Budget(MAX_UNPACKED, "bytes of unpacked data")
 tree_nodes = Budget(MAX_TREE_NODES, "TypeTree nodes")
-decoded = Budget(MAX_DECODED, "GameObjects and Transforms")
+decoded = Budget(MAX_DECODED, "GameObjects, Transforms, renderers, and Meshes")
 
 
 def load_unitypy():
@@ -361,6 +364,50 @@ def transform(tree):
     }
 
 
+def renderer(tree):
+    """`bones` has every place of m_Bones, also those with a null pointer."""
+    return {
+        "game_object": pointer(tree["m_GameObject"]),
+        "mesh": pointer(tree["m_Mesh"]),
+        "root_bone": pointer(tree["m_RootBone"]),
+        "bones": [pointer(bone) for bone in tree["m_Bones"]],
+    }
+
+
+MATRIX = [f"e{row}{column}" for row in range(4) for column in range(4)]
+
+
+def mesh(tree):
+    """A matrix has its rows one after the other, and is null if a number of it is not finite."""
+    return {
+        "bind_poses": [numbers(pose, MATRIX) for pose in tree["m_BindPose"]],
+        "bone_name_hashes": list(tree["m_BoneNameHashes"]),
+    }
+
+
+# The list of the output that a class is in, and what makes an entry of it.
+CLASSES = {
+    GAME_OBJECT: ("game_objects", game_object),
+    TRANSFORM: ("transforms", transform),
+    RECT_TRANSFORM: ("transforms", transform),
+    SKINNED_MESH_RENDERER: ("renderers", renderer),
+    MESH: ("meshes", mesh),
+}
+
+
+def read_mesh(node, reader, asset):
+    """Reads up to the last field that is needed. The vertices and indices come after those, and
+    UnityPy would read them byte by byte."""
+    config = TypeTreeHelper.TypeTreeConfig(True, asset, False)
+    needed = {"m_BindPose", "m_BoneNameHashes"}
+    tree = {}
+    for child in node.m_Children:
+        tree[child.m_Name] = TypeTreeHelper.read_value(child, reader, config)
+        if needed <= tree.keys():
+            break
+    return tree
+
+
 def read_object(asset, item, data, checked):
     if item.byte_start < asset.header.data_offset or item.byte_start + item.byte_size > len(data):
         raise malformed("the object is not inside the file")
@@ -377,11 +424,14 @@ def read_object(asset, item, data, checked):
         check_tree(node)
         checked[id(node)] = node
     own = EndianBinaryReader(data[item.byte_start : item.byte_start + item.byte_size], asset.header.endian)
-    tree = TypeTreeHelper.read_typetree(
-        node, own, as_dict=True, byte_size=item.byte_size, check_read=True, assetsfile=asset
-    )
+    if item.class_id == MESH:
+        tree = read_mesh(node, own, asset)
+    else:
+        tree = TypeTreeHelper.read_typetree(
+            node, own, as_dict=True, byte_size=item.byte_size, check_read=True, assetsfile=asset
+        )
     try:
-        out = game_object(tree) if item.class_id == GAME_OBJECT else transform(tree)
+        out = CLASSES[item.class_id][1](tree)
     except (KeyError, TypeError, AttributeError) as error:
         raise malformed("the TypeTree lacks a field that this class has") from error
     out["typetree"] = "embedded" if embedded else "tpk"
@@ -414,15 +464,15 @@ def read_serialized(name, data, parent):
         # Nothing says which of them a reference means.
         raise malformed("two objects of the file have the same path ID")
 
-    found = {"game_objects": [], "transforms": [], "failed": []}
+    found = {"game_objects": [], "transforms": [], "renderers": [], "meshes": [], "failed": []}
     classes = {}
     checked = {}
     for path_id, item in sorted(asset.objects.items()):
         kind = ClassIDType(item.class_id).name
         classes[kind] = classes.get(kind, 0) + 1
-        if item.class_id not in (GAME_OBJECT, TRANSFORM, RECT_TRANSFORM):
+        if item.class_id not in CLASSES:
             continue
-        decoded.take(1)
+        decoded.take(2 if item.class_id == SKINNED_MESH_RENDERER else 1)
         about = {"path_id": path_id, "class_id": item.class_id}
         about["stripped"] = bool(item.is_stripped) or bool(
             item.serialized_type is not None and item.serialized_type.is_stripped_type
@@ -434,7 +484,7 @@ def read_serialized(name, data, parent):
             about.update(code=problem.code, message=problem.message)
             found["failed"].append(about)
             continue
-        found["game_objects" if item.class_id == GAME_OBJECT else "transforms"].append(about)
+        found[CLASSES[item.class_id][0]].append(about)
 
     platform = asset._m_target_platform
     about = {
@@ -517,11 +567,14 @@ def read(data):
     else:
         raise Fail("not_unity", "the file is not a whole Unity bundle or serialized file")
 
-    # What a pointer can hit that is neither a GameObject nor a Transform that was read.
+    # What a pointer can hit that is none of the objects that were read.
     wanted = set()
     for about in files:
         for one in about["transforms"]:
             for _, path_id in (one["game_object"], one["father"], *one["children"]):
+                wanted.add(path_id)
+        for one in about["renderers"]:
+            for _, path_id in (one["game_object"], one["mesh"], one["root_bone"], *one["bones"]):
                 wanted.add(path_id)
     for about, objects in zip(files, ids):
         about["targets"] = [[path_id, objects[path_id]] for path_id in sorted(wanted & objects.keys())]

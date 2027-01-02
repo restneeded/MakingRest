@@ -1,7 +1,7 @@
-//! Makes the semantic graph of the GameObjects and Transforms of a Unity bundle or serialized
-//! file. `scripts/unitypy/unity_assets.py` decodes the file with UnityPy in a process of its own,
-//! and [`parse`] takes the JSON it writes. What the JSON means is decided here. Nothing is stored,
-//! and nothing is known of a running game: an asset is what objects are made from.
+//! Makes the semantic graph of the GameObjects, Transforms, and skinned renderers of a Unity bundle
+//! or serialized file. `scripts/unitypy/unity_assets.py` decodes the file with UnityPy in a process
+//! of its own, and [`parse`] takes the JSON it writes. What the JSON means is decided here. Nothing
+//! is stored, and nothing is known of a running game: an asset is what objects are made from.
 //!
 //! # Nodes
 //!
@@ -12,6 +12,9 @@
 //! | `unity_external` | `FILE/external:N` | `path`, `guid`, `type`, `resolution` |
 //! | `GameObject` | `FILE/object:PATH_ID` | `path_id`, `active`, `layer`, `tag`, `components`, `typetree` |
 //! | `Transform`, `RectTransform` | `FILE/object:PATH_ID` | `path_id`, `position`, `rotation`, `scale`, `active`, `children`, `typetree`, `parent`, `game_object`, `unresolved_children` |
+//! | `SkinnedMeshRenderer` | `FILE/object:PATH_ID` | `path_id`, `active`, `bones`, `typetree`, `game_object`, `transform`, `mesh`, `root_bone`, `unresolved_bones`, `unresolved_bone_count`, `invalid`, `bind_poses` |
+//! | `Mesh` | `FILE/object:PATH_ID` | `path_id`, `bind_poses`, `bone_name_hashes`, `skin_sha256`, `typetree` |
+//! | `renderer_variant` | `FILE/object:PATH_ID/variant:SHA256` | `file_sha256`, `renderer_path_id`, `mesh`, `mesh_file_sha256`, `skin_sha256`, `bones` |
 //!
 //! The hash in a key is that of the serialized file as it is unpacked. So a key stays the same
 //! when a bundle is renamed or packed in another way, and changes with any content. A second file
@@ -29,6 +32,19 @@
 //!   have its `file_id`, `path_id`, and `resolution`: `missing`, `external`, `wrong_class`,
 //!   `invalid`, `stripped`, `undecoded`, or `loop`. A Transform whose parent is none at all has
 //!   `root`.
+//! - The name of a renderer is that of its GameObject too. Its `game_object`, `mesh`, and
+//!   `root_bone` are like `parent` above, and can also be `null`. `transform` is there if not
+//!   exactly one Transform is of the GameObject, and is `missing` or `ambiguous`.
+//! - `bones` is the length of `m_Bones`. A place in it without a `bone` edge has no node to go to.
+//!   The first of those, and of the bones that were not read, are in `unresolved_bones`, and
+//!   `unresolved_bone_count` says how many there are.
+//! - A renderer with another number of bones than its mesh has `bind_poses` is `invalid`. It has no
+//!   `bone` edges and no variant. This cannot be told if the mesh was not read.
+//! - `bind_poses` and `bone_name_hashes` are counts, as all of them need not fit into a node.
+//!   `skin_sha256` is of their values. The name and the vertices of a Mesh are not read.
+//! - A `renderer_variant` is one way to put a mesh on bones. The hash in its key is of the
+//!   serialized file, the path ID of the renderer, the pointer to the mesh, the file and skin of
+//!   the mesh if they are known, and all bone pointers in their order.
 //!
 //! The transform `local` is the serialized one, in the left-handed space of the parent with Y up.
 //! The layout of a RectTransform also depends on its anchors, which are not in the graph.
@@ -40,11 +56,15 @@
 //! of, `external` from a file to what it refers to, and `resolves_to` from there to a file of the
 //! same bundle. `m_Father` of the child decides who the parent is, and `m_Children` of the parent
 //! only the order.
+//!
+//! A renderer has `game_object`, `transform`, `mesh`, and `root_bone` edges, one `variant` edge, and
+//! a `bone` edge for each bone that is a node, with its place in `m_Bones` as the ordinal.
 
 use crate::registry::{DiagnosticCode, Diagnostics, Keys, Projection};
 use makingrest_bindb::registry::{self, Adapter, Edge, Node, Severity, Space, Transform};
+use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{TypedFailure, WbResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -52,8 +72,11 @@ const SCHEMA: u32 = 1;
 const DOCUMENT_KEY: &str = "document";
 const GAME_OBJECT: i32 = 1;
 const TRANSFORM: i32 = 4;
+const MESH: i32 = 43;
+const SKINNED_MESH_RENDERER: i32 = 137;
 const RECT_TRANSFORM: i32 = 224;
-/// How many unresolved children of one Transform are listed, and classes of one file counted.
+/// How many unresolved children of one Transform or bones of one renderer are listed, and classes
+/// of one file counted.
 const MAX_LISTED: usize = 64;
 
 /// What the file is, with its graph.
@@ -165,6 +188,8 @@ struct File {
     externals: Vec<External>,
     game_objects: Vec<GameObject>,
     transforms: Vec<TransformObject>,
+    renderers: Vec<Renderer>,
+    meshes: Vec<Mesh>,
     failed: Vec<FailedObject>,
     /// The class of each object that a pointer of any file could mean.
     targets: Vec<(i64, i32)>,
@@ -180,7 +205,7 @@ struct External {
 }
 
 /// The index of a file, where 0 is the own one and N the external N-1, and a path ID in it.
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Serialize, Clone, Copy)]
 struct Pointer(i64, i64);
 
 impl Pointer {
@@ -221,12 +246,56 @@ struct TransformObject {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Renderer {
+    path_id: i64,
+    class_id: i32,
+    stripped: bool,
+    typetree: String,
+    game_object: Pointer,
+    mesh: Pointer,
+    root_bone: Pointer,
+    /// Every place of `m_Bones`, also those with a null pointer.
+    bones: Vec<Pointer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mesh {
+    path_id: i64,
+    class_id: i32,
+    stripped: bool,
+    typetree: String,
+    /// The rows of each matrix, or nothing for one with a number that is not finite.
+    bind_poses: Vec<Option<[f64; 16]>>,
+    bone_name_hashes: Vec<u32>,
+}
+
+impl Mesh {
+    fn skin_sha256(&self) -> String {
+        let skin = json!([self.bind_poses, self.bone_name_hashes]);
+        sha256_hex(skin.to_string().as_bytes())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FailedObject {
     path_id: i64,
     class_id: i32,
     stripped: bool,
     code: String,
     message: String,
+}
+
+impl FailedObject {
+    /// The resolution of a pointer to it.
+    fn why(&self) -> &'static str {
+        if self.stripped {
+            "stripped"
+        } else {
+            "undecoded"
+        }
+    }
 }
 
 /// Makes the graph from the output of `unity_assets.py`. The same output always gives the same
@@ -264,7 +333,7 @@ pub fn parse(output: &[u8]) -> WbResult<UnityAssets> {
         adapter: Adapter {
             name: "unity-assets".into(),
             // The first number changes whenever the same output gives another graph.
-            version: format!("1+{}", output.decoder),
+            version: format!("2+{}", output.decoder),
         },
         graph,
     })
@@ -302,6 +371,8 @@ fn refused(problem: &Problem) -> TypedFailure {
 enum Object<'a> {
     Game(&'a GameObject),
     Transform(&'a TransformObject),
+    Renderer(&'a Renderer),
+    Mesh(&'a Mesh),
     Failed(&'a FailedObject),
 }
 
@@ -310,6 +381,8 @@ impl Object<'_> {
         match self {
             Self::Game(one) => one.class_id,
             Self::Transform(one) => one.class_id,
+            Self::Renderer(one) => one.class_id,
+            Self::Mesh(one) => one.class_id,
             Self::Failed(one) => one.class_id,
         }
     }
@@ -353,6 +426,16 @@ impl<'a> Files<'a> {
             objects.extend(all);
             let all = file.transforms.iter().map(|one| {
                 let object = Object::Transform(one);
+                ((at, one.path_id), object)
+            });
+            objects.extend(all);
+            let all = file.renderers.iter().map(|one| {
+                let object = Object::Renderer(one);
+                ((at, one.path_id), object)
+            });
+            objects.extend(all);
+            let all = file.meshes.iter().map(|one| {
+                let object = Object::Mesh(one);
                 ((at, one.path_id), object)
             });
             objects.extend(all);
@@ -452,6 +535,21 @@ fn parents(files: &Files) -> (HashMap<Id, Id>, Vec<Id>) {
     (parents, loops)
 }
 
+/// The Transforms of each GameObject. There is only one, unless the file is damaged.
+fn owned(files: &Files) -> HashMap<Id, Vec<Id>> {
+    let mut owned: HashMap<Id, Vec<Id>> = HashMap::new();
+    for (at, file) in files.files.iter().enumerate() {
+        for one in &file.transforms {
+            if !one.game_object.is_null()
+                && let Target::Node(owner) = files.find(at, one.game_object, &[GAME_OBJECT])
+            {
+                owned.entry(owner).or_default().push((at, one.path_id));
+            }
+        }
+    }
+    owned
+}
+
 #[derive(Default)]
 struct Builder {
     nodes: Vec<Node>,
@@ -532,9 +630,14 @@ fn project(decoded: Decoded) -> Projection {
             "the Transform is inside of itself, so its parent was left out",
         );
     }
+    let owned = owned(&files);
     for at in 0..files.files.len() {
         out.file(&files, at);
         out.objects(&files, at, &parents, &loops);
+        out.meshes(&files, at);
+        for one in &files.files[at].renderers {
+            out.renderer(&files, at, one, &owned);
+        }
     }
     out.children(&files, &parents);
     Projection {
@@ -703,6 +806,207 @@ impl Builder {
         }
     }
 
+    fn meshes(&mut self, files: &Files, at: usize) {
+        for one in &files.files[at].meshes {
+            let key = files.key((at, one.path_id));
+            if one.bind_poses.iter().any(Option::is_none) {
+                self.diagnostics.add(
+                    Code::TransformInvalid,
+                    key.clone(),
+                    "a bind pose has a number that is not finite",
+                );
+            }
+            self.node(
+                &key,
+                class_name(one.class_id),
+                "",
+                json!({
+                    "path_id": one.path_id,
+                    "bind_poses": one.bind_poses.len(),
+                    "bone_name_hashes": one.bone_name_hashes.len(),
+                    "skin_sha256": one.skin_sha256(),
+                    "typetree": one.typetree,
+                    "stripped": one.stripped.then_some(true),
+                }),
+            );
+        }
+    }
+
+    fn renderer(&mut self, files: &Files, at: usize, one: &Renderer, owned: &HashMap<Id, Vec<Id>>) {
+        let key = files.key((at, one.path_id));
+        let (mut name, mut active, mut transform) = ("", None, None);
+        let (owner, game_object) = self.link(
+            files,
+            at,
+            &key,
+            ("game_object", "GameObject"),
+            one.game_object,
+            &[GAME_OBJECT],
+        );
+        if let Some(owner) = owner {
+            if let Object::Game(owner) = files.objects[&owner] {
+                (name, active) = (&owner.name, Some(owner.active));
+            }
+            let why = match owned.get(&owner).map_or(&[][..], Vec::as_slice) {
+                [only] => {
+                    self.edge(&key, "transform", &files.key(*only), 0);
+                    None
+                }
+                [] => Some("missing"),
+                _ => Some("ambiguous"),
+            };
+            if let Some(why) = why {
+                self.diagnostics.add(
+                    Code::UnresolvedReference,
+                    key.clone(),
+                    format!("the Transform of the GameObject: {why}"),
+                );
+                transform = Some(json!({ "resolution": why }));
+            }
+        }
+        let (mesh_id, mesh) = self.link(files, at, &key, ("mesh", "mesh"), one.mesh, &[MESH]);
+        let (_, root_bone) = self.link(
+            files,
+            at,
+            &key,
+            ("root_bone", "root bone"),
+            one.root_bone,
+            &[TRANSFORM, RECT_TRANSFORM],
+        );
+
+        let skin = mesh_id.and_then(|id| match files.objects[&id] {
+            Object::Mesh(mesh) => Some(mesh),
+            _ => None,
+        });
+        let wrong_count = skin
+            .map(|mesh| mesh.bind_poses.len())
+            .filter(|count| *count != one.bones.len());
+        let mut unresolved = Vec::new();
+        if let Some(count) = wrong_count {
+            self.diagnostics.add(
+                Code::BindPoseMismatch,
+                key.clone(),
+                format!(
+                    "the renderer has {} bones, and its mesh has {count} bind poses",
+                    one.bones.len()
+                ),
+            );
+        } else {
+            unresolved = self.bones(files, at, &key, &one.bones);
+        }
+        let unresolved_count = unresolved.len();
+        unresolved.truncate(MAX_LISTED);
+        self.node(
+            &key,
+            class_name(one.class_id),
+            name,
+            json!({
+                "path_id": one.path_id,
+                "active": active,
+                "bones": one.bones.len(),
+                "typetree": one.typetree,
+                "stripped": one.stripped.then_some(true),
+                "game_object": game_object,
+                "transform": transform,
+                "mesh": mesh,
+                "root_bone": root_bone,
+                "unresolved_bones": (unresolved_count > 0).then_some(unresolved),
+                "unresolved_bone_count": (unresolved_count > 0).then_some(unresolved_count),
+                "invalid": wrong_count.map(|_| "bind_pose_count"),
+                "bind_poses": wrong_count,
+            }),
+        );
+        if wrong_count.is_some() {
+            return;
+        }
+
+        let file_sha256 = &files.files[at].sha256;
+        let mesh_file = mesh_id.map(|(file, _)| &files.files[file].sha256);
+        let skin_sha256 = skin.map(Mesh::skin_sha256);
+        let identity = json!([
+            file_sha256,
+            one.path_id,
+            one.mesh,
+            mesh_file,
+            skin_sha256,
+            one.bones
+        ]);
+        let variant = format!(
+            "{key}/variant:{}",
+            sha256_hex(identity.to_string().as_bytes())
+        );
+        self.node(
+            &variant,
+            "renderer_variant",
+            name,
+            json!({
+                "file_sha256": file_sha256,
+                "renderer_path_id": one.path_id,
+                "mesh": {"file_id": one.mesh.0, "path_id": one.mesh.1},
+                "mesh_file_sha256": mesh_file,
+                "skin_sha256": skin_sha256,
+                "bones": one.bones.len(),
+            }),
+        );
+        self.edge(&key, "variant", &variant, 0);
+    }
+
+    /// Adds the edges of the bones that are nodes, and returns what to say about the others.
+    fn bones(&mut self, files: &Files, at: usize, key: &str, bones: &[Pointer]) -> Vec<Value> {
+        let mut unresolved = Vec::new();
+        for (n, pointer) in bones.iter().enumerate() {
+            let why = match files.find(at, *pointer, &[TRANSFORM, RECT_TRANSFORM]) {
+                Target::Node(id) => {
+                    self.edge(key, "bone", &files.key(id), n);
+                    match files.objects[&id] {
+                        // The object has its own diagnostic.
+                        Object::Failed(one) => one.why(),
+                        _ => continue,
+                    }
+                }
+                Target::Not(why) => {
+                    let why = if pointer.is_null() { "null" } else { why };
+                    self.diagnostics.add(
+                        Code::UnresolvedBone,
+                        key.into(),
+                        format!("bone {n} is file {} path {}: {why}", pointer.0, pointer.1),
+                    );
+                    why
+                }
+            };
+            let mut entry = reference(*pointer, why);
+            entry["ordinal"] = json!(n);
+            unresolved.push(entry);
+        }
+        unresolved
+    }
+
+    /// Adds an edge if the pointer is one to a node, and returns that node and what to say about a
+    /// pointer that is not simply one to an object that was read.
+    fn link(
+        &mut self,
+        files: &Files,
+        at: usize,
+        key: &str,
+        (kind, what): (&str, &str),
+        pointer: Pointer,
+        classes: &[i32],
+    ) -> (Option<Id>, Option<Value>) {
+        let found = if pointer.is_null() {
+            Target::Not("null")
+        } else {
+            files.find(at, pointer, classes)
+        };
+        let note = self.unresolved(files, key, what, pointer, &found);
+        match found {
+            Target::Node(id) => {
+                self.edge(key, kind, &files.key(id), 0);
+                (Some(id), note)
+            }
+            Target::Not(_) => (None, note),
+        }
+    }
+
     /// What to say about a pointer that is not simply one to an object that was read.
     fn unresolved(
         &mut self,
@@ -716,14 +1020,7 @@ impl Builder {
             Target::Not(why) => *why,
             Target::Node(id) => match files.objects[id] {
                 // The object has its own diagnostic.
-                Object::Failed(one) => {
-                    let why = if one.stripped {
-                        "stripped"
-                    } else {
-                        "undecoded"
-                    };
-                    return Some(reference(pointer, why));
-                }
+                Object::Failed(one) => return Some(reference(pointer, one.why())),
                 _ => return None,
             },
         };
@@ -831,6 +1128,8 @@ fn class_name(class_id: i32) -> &'static str {
     match class_id {
         GAME_OBJECT => "GameObject",
         RECT_TRANSFORM => "RectTransform",
+        SKINNED_MESH_RENDERER => "SkinnedMeshRenderer",
+        MESH => "Mesh",
         _ => "Transform",
     }
 }
@@ -872,6 +1171,8 @@ enum Code {
     DuplicateFile,
     AncestryLoop,
     UnresolvedReference,
+    UnresolvedBone,
+    BindPoseMismatch,
     ChildMismatch,
     ChildNotListed,
     TransformInvalid,
@@ -888,6 +1189,8 @@ impl DiagnosticCode for Code {
             Self::DuplicateFile => "duplicate_file",
             Self::AncestryLoop => "ancestry_loop",
             Self::UnresolvedReference => "unresolved_reference",
+            Self::UnresolvedBone => "unresolved_bone",
+            Self::BindPoseMismatch => "bind_pose_mismatch",
             Self::ChildMismatch => "child_mismatch",
             Self::ChildNotListed => "child_not_listed",
             Self::TransformInvalid => "transform_invalid",
