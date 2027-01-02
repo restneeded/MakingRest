@@ -6,6 +6,7 @@ pub mod collision;
 pub mod compare;
 pub mod driver;
 pub mod evaluate;
+pub mod indexed_entity;
 pub mod managed_paths;
 pub mod managed_refs;
 pub mod managed_snapshot;
@@ -38,6 +39,9 @@ pub use compare::{
 pub use evaluate::{
     EvaluatedRole, FrameStamp, SceneEvaluationCache, SceneFrame, evaluate_role, evaluate_scene,
     evaluate_scene_at, evaluate_scene_at_cached,
+};
+pub use indexed_entity::{
+    IndexedEntity, IndexedLayout, indexed_minidump_unsupported, resolve_indexed,
 };
 pub use managed_paths::{ManagedPath, ManagedPaths, PathGap, PathHop, managed_paths};
 pub use managed_refs::{

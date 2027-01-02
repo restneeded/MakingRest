@@ -18,13 +18,13 @@ use makingrest_access::unity::{
     inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
-    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, NativeAccess, NativeWatch,
-    NativeWatchPlan, PropertyRequest, Snapshot, Tape, TapeLabels, TargetIdentity,
+    ComparePage, ComparePlan, Comparison, DiffFilter, IndexedLayout, ManagedSnapshot, NativeAccess,
+    NativeWatch, NativeWatchPlan, PropertyRequest, Snapshot, Tape, TapeLabels, TargetIdentity,
     TournamentRequest, UnrealLayout, UnrealPage, WatchFrame, WatchPlan, check_ref_depth,
-    classify_properties, compare_bases, compare_tape, decode, inspect_unreal_object, managed_paths,
-    managed_refs, native_probe_unsupported, open_entry_probe, open_native_probe,
-    parse_path_offsets, record_bases, run_tournament, unreal_minidump_unsupported, unreal_refs,
-    watch_managed, watch_native,
+    classify_properties, compare_bases, compare_tape, decode, indexed_minidump_unsupported,
+    inspect_unreal_object, managed_paths, managed_refs, native_probe_unsupported, open_entry_probe,
+    open_native_probe, parse_path_offsets, record_bases, resolve_indexed, run_tournament,
+    unreal_minidump_unsupported, unreal_refs, watch_managed, watch_native,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -37,7 +37,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -313,6 +313,36 @@ pub enum MemCmd {
     /// Inspect live Unreal objects by a layout file. Nothing about a game is built in.
     #[command(subcommand)]
     Unreal(MemUnrealCmd),
+    /// Read entities of a flat array by index and serial, by a layout file.
+    #[command(subcommand)]
+    Indexed(MemIndexedCmd),
+}
+
+#[derive(Subcommand)]
+pub enum MemIndexedCmd {
+    /// Read the value of one entity as `bytes` in hexadecimal, with the `address` of its entry. An
+    /// index is used again once its entity is gone, so the serial in the entry has to be --serial,
+    /// or it is a `StaleSerial`. It is read again after the value, and a `TornRead` if it changed.
+    Entity(MemIndexedArgs),
+}
+
+#[derive(Args)]
+pub struct MemIndexedArgs {
+    /// A minidump is not supported.
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// JSON file with `module`, `array_rva` (where the first entry itself is), `stride`,
+    /// `max_entities`, and where an entry has its u32 serial and its value: `serial_offset`,
+    /// `value_offset` and `value_len`. Both have to be inside the stride. Numbers can be "0xHEX",
+    /// except for `max_entities`. A wrong file is refused before anything is read.
+    #[arg(long)]
+    pub layout: PathBuf,
+    /// Index of the entity, below `max_entities`.
+    #[arg(long)]
+    pub index: u32,
+    /// Serial of the entity, which is never 0.
+    #[arg(long)]
+    pub serial: u32,
 }
 
 #[derive(Subcommand)]
@@ -985,6 +1015,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Native(MemNativeCmd::Probe(args)) => native_probe(args),
         MemCmd::Unreal(MemUnrealCmd::Object(args)) => unreal_object(args),
         MemCmd::Unreal(MemUnrealCmd::Refs(args)) => unreal_object_refs(args),
+        MemCmd::Indexed(MemIndexedCmd::Entity(args)) => indexed_entity(args),
     }
 }
 
@@ -1411,8 +1442,44 @@ fn unity_paths(args: MemUnityPathsArgs) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The most bytes of an Unreal layout file.
-const MAX_UNREAL_LAYOUT_BYTES: u64 = 1 << 20;
+/// The most bytes of a layout file.
+const MAX_LAYOUT_BYTES: u64 = 1 << 20;
+
+fn read_layout(path: &Path) -> WbResult<String> {
+    let unreadable = |why: String| {
+        TypedFailure::new(
+            "FileReadFailed",
+            format!("could not read {}: {why}", path.display()),
+            "pass the path of a layout file with --layout",
+        )
+    };
+    let size = std::fs::metadata(path).map_err(|e| unreadable(e.to_string()))?;
+    if size.len() > MAX_LAYOUT_BYTES {
+        return Err(unreadable("it is larger than 1 MiB".into()));
+    }
+    std::fs::read_to_string(path).map_err(|e| unreadable(e.to_string()))
+}
+
+/// Opens the target only once the arguments and the layout are known to be good.
+fn indexed_entity(args: MemIndexedArgs) -> Result<ExitCode, TypedFailure> {
+    if args.target.root.trim().eq_ignore_ascii_case("minidump") {
+        return Err(indexed_minidump_unsupported());
+    }
+    let layout = IndexedLayout::parse(&read_layout(&args.layout)?)?;
+    layout.check_entity(args.index, args.serial)?;
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let result = resolve_indexed(target.root.as_ref(), &layout, args.index, args.serial)?;
+    common::print_json(&json!({
+        "ok": true,
+        "pid": pid,
+        "process_start_time": target.start_time,
+        "provider": target.provider,
+        "result": result,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
 
 /// What both `mem unreal` commands were asked for, with the target open.
 struct UnrealRequest {
@@ -1437,19 +1504,7 @@ impl UnrealRequest {
             ));
         }
         let page = UnrealPage::new(args.offset, args.limit)?;
-        let unreadable = |why: String| {
-            TypedFailure::new(
-                "FileReadFailed",
-                format!("could not read {}: {why}", args.layout.display()),
-                "pass the path of a layout file with --layout",
-            )
-        };
-        let size = std::fs::metadata(&args.layout).map_err(|e| unreadable(e.to_string()))?;
-        if size.len() > MAX_UNREAL_LAYOUT_BYTES {
-            return Err(unreadable("it is larger than 1 MiB".into()));
-        }
-        let text = std::fs::read_to_string(&args.layout).map_err(|e| unreadable(e.to_string()))?;
-        let layout = UnrealLayout::parse(&text)?;
+        let layout = UnrealLayout::parse(&read_layout(&args.layout)?)?;
         let (pid, root) =
             common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
         let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
