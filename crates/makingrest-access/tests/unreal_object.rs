@@ -275,6 +275,77 @@ fn a_wrong_layout_is_refused_before_anything_is_read() {
     assert!(UnrealLayout::parse(&unknown.to_string()).is_err());
     assert!(UnrealLayout::parse("{").is_err());
 
+    // Names of a pool need to know where it is, and inline ones have none.
+    let refused = |layout: &Value| {
+        let error = UnrealLayout::parse(&layout.to_string()).unwrap_err();
+        assert_eq!(error.code, "UnrealLayoutInvalid", "{}", layout["name"]);
+    };
+    let mut pooled = good.clone();
+    pooled["name"]["encoding"] = json!("fname_pool_v1");
+    refused(&pooled);
+    pooled["name"]["pool"] = json!({
+        "rva": "0x200", "blocks": "0x10", "block_count": 8,
+        "max_blocks": 8192, "entries_per_block": "0x10000", "entry_stride": 2,
+    });
+    parsed(&pooled);
+    for encoding in ["inline_length_v1", "fname_pool_encoded_v1", "name_pool"] {
+        let mut wrong = pooled.clone();
+        wrong["name"]["encoding"] = json!(encoding);
+        refused(&wrong);
+        wrong["name"].as_object_mut().unwrap().remove("pool");
+        if encoding != "inline_length_v1" {
+            refused(&wrong);
+        }
+    }
+    for (key, value) in [
+        ("max_blocks", json!(1)),
+        ("max_blocks", json!(65536)),
+        ("entries_per_block", json!(1)),
+        ("blocks", json!(0x10_0000)),
+        ("block_count", json!(0xc)),
+        ("block_count", json!(0x18)),
+        ("block_count", json!(0x10_0000)),
+    ] {
+        let mut edge = pooled.clone();
+        edge["name"]["pool"][key] = value;
+        parsed(&edge);
+    }
+    for (key, value) in [
+        ("rva", json!(0)),
+        ("rva", json!(0x204)),
+        ("rva", json!(1u64 << 32)),
+        ("blocks", json!(0x14)),
+        ("blocks", json!(0x10_0008)),
+        ("block_count", json!(0xa)),
+        ("block_count", json!(0x10)),
+        ("block_count", json!(0x14)),
+        ("block_count", json!(0x10_0004)),
+        ("max_blocks", json!(0)),
+        ("max_blocks", json!(65537)),
+        ("entries_per_block", json!(0)),
+        ("entries_per_block", json!(65537)),
+        ("entry_stride", json!(0)),
+        ("entry_stride", json!(1)),
+        ("entry_stride", json!(4)),
+        ("unknown", json!(1)),
+    ] {
+        let mut wrong = pooled.clone();
+        wrong["name"]["pool"][key] = value;
+        refused(&wrong);
+    }
+    for key in [
+        "rva",
+        "blocks",
+        "block_count",
+        "max_blocks",
+        "entries_per_block",
+        "entry_stride",
+    ] {
+        let mut partial = pooled.clone();
+        partial["name"]["pool"].as_object_mut().unwrap().remove(key);
+        refused(&partial);
+    }
+
     // An RVA outside the module is only known with the target, but before a read.
     let (memory, game, _) = mounted();
     let outside = parsed(&layout("game.exe", 0x1000));
@@ -736,6 +807,259 @@ fn null_dangling_and_duplicate_items_are_the_same_in_both_forms() {
     let flat = report(None);
     for per in [1, 2, PER_CHUNK, 64] {
         assert_eq!(report(Some(per)), flat, "{per}");
+    }
+}
+
+/// So few that the names of the target need several blocks.
+const PER_BLOCK: usize = 32;
+/// Where the hero has the name that is the value of its property `Tag`.
+const TAG: u64 = VALUES + 8;
+
+/// The target of [`mounted`] with its names in a pool.
+fn pooled_target(per: usize) -> (UnrealMemory, Game, Value, Pool) {
+    let (mut memory, game, layout) = mounted();
+    let pool = memory.pool(per);
+    (memory, game, pooled(layout, per), pool)
+}
+
+#[test]
+fn names_of_a_pool_have_the_same_reports_as_inline_ones() {
+    let (memory, _, inline) = mounted();
+    let expected = all_reports(&memory, &inline, &memory.objects);
+    assert!(expected.to_string().contains("Rivalin ä"));
+    let inline_requests = memory.requests.take().len();
+    // The wide name needs all of a block with ten entries.
+    for per in [10, 16, PER_BLOCK, 4096] {
+        for items in [None, Some(1), Some(PER_CHUNK), Some(200)] {
+            let (mut memory, _, mut layout) = mounted();
+            if let Some(items) = items {
+                memory.chunk(items);
+                layout = chunked(layout, items);
+            }
+            let pool = memory.pool(per);
+            assert_eq!(pool.blocks.len() > 1, per < 4096);
+            let layout = pooled(layout, per);
+            let reports = all_reports(&memory, &layout, &memory.objects);
+            assert_eq!(reports, expected, "{per} {items:?}");
+            let requests = memory.requests.take().len();
+            assert!(
+                requests < inline_requests * 2,
+                "{requests}, not {inline_requests}"
+            );
+            // A provider like DMA, with small requests.
+            memory.kind = "dma";
+            memory.most = 40;
+            let reports = all_reports(&memory, &layout, &memory.objects);
+            assert_eq!(reports, expected, "{per} {items:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wrong_head_of_a_name_pool_is_refused_before_anything_else_is_read() {
+    let refused = |change: &dyn Fn(&mut UnrealMemory)| {
+        let (mut memory, game, layout, _) = pooled_target(PER_BLOCK);
+        change(&mut memory);
+        for read in [inspect_by, refs_by] {
+            let error = read(&memory, &layout, game.hero).unwrap_err();
+            assert_eq!(error.code, "UnrealLayoutMismatch");
+            assert!(error.message.contains("name pool"), "{error:?}");
+            assert_eq!(memory.requests.take().len(), 1);
+        }
+    };
+    for count in [i32::MIN, -1, 0, MAX_POOL_BLOCKS + 1, i32::MAX] {
+        refused(&|memory| memory.int(memory.statics_at + POOL_BLOCK_COUNT, count));
+    }
+    // No pointer, and one whose blocks do not end in user space.
+    for table in [0, 8, 0x2_0004, 0x7fff_fffe_fff8, u64::MAX - 7] {
+        refused(&|memory| memory.pointer(memory.statics_at + POOL_BLOCKS, table));
+    }
+    for at in [POOL_BLOCKS, POOL_BLOCK_COUNT] {
+        let (memory, game, layout, _) = pooled_target(PER_BLOCK);
+        let at = memory.statics_at + at;
+        memory.hole.set(Some((at, at + 4)));
+        assert!(inspect_by(&memory, &layout, game.hero).is_err());
+    }
+
+    // The head has to be in the module, which is known before a read.
+    let (memory, game, layout, _) = pooled_target(PER_BLOCK);
+    for key in ["rva", "blocks", "block_count"] {
+        let mut outside = layout.clone();
+        outside["name"]["pool"][key] = json!(0x1000);
+        let error = inspect_by(&memory, &outside, game.hero).unwrap_err();
+        assert_eq!(error.code, "UnrealLayoutMismatch");
+    }
+    assert!(memory.requests.borrow().is_empty());
+}
+
+/// Inspects the hero after a change that only its `Tag` can suffer from, and returns that value.
+fn changed_tag(per: usize, change: impl Fn(&mut UnrealMemory, &Game, &Pool)) -> Value {
+    let (mut memory, game, layout, pool) = pooled_target(per);
+    let whole = inspect_by(&memory, &layout, game.hero).unwrap();
+    change(&mut memory, &game, &pool);
+    let report = inspect_by(&memory, &layout, game.hero).unwrap();
+    for name in ["Health", "Speed", "Target", "Squads", "Friends"] {
+        assert_eq!(property(&report, name), property(&whole, name));
+    }
+    let tag = property(&report, "Tag").clone();
+    assert_eq!(report["complete"], tag["kind"] == "name");
+    tag
+}
+
+fn refused_tag(
+    (code, message): (&str, &str),
+    per: usize,
+    change: impl Fn(&mut UnrealMemory, &Game, &Pool),
+) {
+    let tag = changed_tag(per, change);
+    assert_eq!(tag["kind"], "unreadable", "{message}");
+    assert_eq!(tag["error"]["code"], code, "{tag}");
+    let found = tag["error"]["message"].as_str().unwrap();
+    assert!(found.contains(message), "{found}");
+}
+
+const INVALID: &str = "UnrealDataInvalid";
+
+fn unmapped() -> String {
+    makingrest_wbcore::TypedFailure::read_failed(0, 0, "")
+        .code
+        .to_string()
+}
+
+#[test]
+fn a_name_index_outside_of_the_pool_is_an_error_of_that_name() {
+    let end = |pool: &Pool| (pool.blocks.len() * pool.per_block) as i32;
+    for past in [0, 1, 1000] {
+        refused_tag((INVALID, "index"), PER_BLOCK, |memory, game, pool| {
+            memory.int(game.hero + TAG, end(pool) + past);
+        });
+    }
+    refused_tag((INVALID, "index"), PER_BLOCK, |memory, game, _| {
+        memory.int(game.hero + TAG, -1);
+    });
+
+    // The last entry of the last block has only room for its header.
+    let last = |header: u16| {
+        move |memory: &mut UnrealMemory, game: &Game, pool: &Pool| {
+            let index = end(pool) - 1;
+            memory.int(game.hero + TAG, index);
+            memory.put(pool.entry(index), &header.to_le_bytes());
+        }
+    };
+    let empty = json!({"kind": "name", "value": ""});
+    assert_eq!(changed_tag(4096, last(0)), empty);
+    for header in [1 << 6, 1 << 6 | 1] {
+        refused_tag((INVALID, "end of its block"), 4096, last(header));
+    }
+    // One before it there is room for two bytes.
+    for (length, text, value) in [(2 << 6, *b"ab", "ab"), (1 << 6 | 1, [0xe4, 0], "ä")] {
+        let tag = changed_tag(4096, |memory, game, pool| {
+            let index = end(pool) - 2;
+            memory.int(game.hero + TAG, index);
+            memory.put(pool.entry(index), &u16::to_le_bytes(length));
+            memory.put(pool.entry(index) + 2, &text);
+        });
+        assert_eq!(tag, json!({"kind": "name", "value": value}));
+    }
+    refused_tag((INVALID, "end of its block"), 4096, |memory, game, pool| {
+        let index = end(pool) - 2;
+        memory.int(game.hero + TAG, index);
+        memory.put(pool.entry(index), &(2u16 << 6 | 1).to_le_bytes());
+    });
+}
+
+#[test]
+fn a_bad_block_of_the_name_pool_is_an_error_of_its_names() {
+    // One more block, which only the tag is in.
+    let add = |memory: &mut UnrealMemory, game: &Game, pool: &Pool, block: u64| {
+        let blocks = pool.blocks.len();
+        memory.int(memory.statics_at + POOL_BLOCK_COUNT, blocks as i32 + 1);
+        memory.pointer(pool.table + blocks as u64 * 8, block);
+        memory.int(game.hero + TAG, (blocks * pool.per_block) as i32);
+    };
+    for block in [0, 1, 0x2_0004, 0x7fff_fffe_fff8, u64::MAX - 7] {
+        refused_tag((INVALID, "block"), PER_BLOCK, |memory, game, pool| {
+            add(memory, game, pool, block);
+        });
+    }
+    refused_tag((&unmapped(), ""), PER_BLOCK, |memory, game, pool| {
+        add(memory, game, pool, 0x5000_0000);
+    });
+    // The pointer to the block cannot be read.
+    refused_tag((&unmapped(), ""), PER_BLOCK, |memory, game, pool| {
+        add(memory, game, pool, pool.blocks[0]);
+        let slot = pool.table + pool.blocks.len() as u64 * 8;
+        memory.hole.set(Some((slot, slot + 8)));
+    });
+}
+
+#[test]
+fn a_bad_entry_of_the_name_pool_is_an_error_of_its_name() {
+    let tag = |memory: &UnrealMemory, game: &Game, pool: &Pool| {
+        pool.entry(memory.name_word(game.hero + TAG))
+    };
+    // 64 are allowed, and there is room for more.
+    for (length, allowed) in [(64, true), (65, false), (1023, false)] {
+        let change = |memory: &mut UnrealMemory, game: &Game, pool: &Pool| {
+            let index = 2048;
+            memory.int(game.hero + TAG, index);
+            memory.put(pool.entry(index), &(length << 6 | 0x3e_u16).to_le_bytes());
+            memory.put(pool.entry(index) + 2, &[b'x'; 64]);
+        };
+        if allowed {
+            assert_eq!(changed_tag(4096, change)["value"], "x".repeat(64));
+        } else {
+            refused_tag((INVALID, "a length of"), 4096, change);
+        }
+    }
+    // No UTF-8, and a half of a surrogate pair.
+    refused_tag((INVALID, "no text"), PER_BLOCK, |memory, game, pool| {
+        memory.put(tag(memory, game, pool) + 2, &[0xff]);
+    });
+    refused_tag((INVALID, "no text"), PER_BLOCK, |memory, game, pool| {
+        let entry = tag(memory, game, pool);
+        memory.put(entry, &(1u16 << 6 | 1).to_le_bytes());
+        memory.put(entry + 2, &0xd800u16.to_le_bytes());
+    });
+    // The header or the end of the text cannot be read.
+    for (start, end) in [(0, 2), (6, 8)] {
+        refused_tag((&unmapped(), ""), PER_BLOCK, |memory, game, pool| {
+            let entry = tag(memory, game, pool);
+            memory.hole.set(Some((entry + start, entry + end)));
+        });
+    }
+}
+
+#[test]
+fn a_bad_name_of_an_object_costs_no_reference() {
+    let (memory, game, layout, _) = pooled_target(PER_BLOCK);
+    let whole = refs_by(&memory, &layout, game.rival).unwrap();
+    for hole in [false, true] {
+        let (mut memory, game, layout, _) = pooled_target(PER_BLOCK);
+        let at = game.hero + NAME;
+        let code = if hole {
+            memory.hole.set(Some((at, at + 4)));
+            unmapped()
+        } else {
+            memory.int(at, i32::MAX);
+            INVALID.to_string()
+        };
+        let report = refs_by(&memory, &layout, game.rival).unwrap();
+        for list in ["incoming", "outgoing"] {
+            assert_eq!(report[list]["total"], whole[list]["total"]);
+        }
+        let incoming = report["incoming"]["edges"].as_array().unwrap();
+        let hero = incoming
+            .iter()
+            .map(|edge| &edge["source"])
+            .find(|source| source["address"] == hex(game.hero))
+            .unwrap();
+        assert_eq!(hero["name"], Value::Null);
+        assert_eq!(hero["error"]["code"], code);
+        assert_eq!(hero["class"]["name"], "Actor");
+        // An object without a name is not inspected.
+        let error = inspect_by(&memory, &layout, game.hero).unwrap_err();
+        assert_eq!(error.code, code);
     }
 }
 

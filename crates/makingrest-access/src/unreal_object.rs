@@ -48,6 +48,9 @@ const MAX_OFFSET: u64 = 0x10_0000;
 const MAX_STRIDE: u64 = 0x1_0000;
 const MAX_HEADER: u64 = 0x1000;
 const MAX_NAME: u64 = 1024;
+const MAX_POOL_BLOCKS: u64 = 1 << 16;
+const MAX_POOL_BLOCK_ENTRIES: u64 = 1 << 16;
+const POOL_ENTRY_STRIDE: u64 = 2;
 const MAX_STATIC_ROOTS: usize = 64;
 const MAX_PROPERTIES: usize = 1024;
 /// The most containers in each other.
@@ -234,6 +237,67 @@ struct ContainerLayout {
 struct NameLayout {
     encoding: String,
     max_length: Offset,
+    /// Where the pool is. Only [`UNREAL_NAME_POOL_ENCODING`] has one.
+    #[serde(default)]
+    pool: Option<NamePoolLayout>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamePoolLayout {
+    rva: Offset,
+    /// Where the pool has the pointer to the table of the pointers to its blocks.
+    blocks: Offset,
+    /// Where the pool has the `i32` number of its valid blocks, which is not the index of the last.
+    block_count: Offset,
+    max_blocks: Offset,
+    entries_per_block: Offset,
+    /// The distance in bytes that one step of an entry's index is.
+    entry_stride: Offset,
+}
+
+impl NameLayout {
+    fn check(&self) -> Result<(), String> {
+        let pool = match (self.encoding.as_str(), &self.pool) {
+            (UNREAL_NAME_ENCODING, None) => return Ok(()),
+            (UNREAL_NAME_POOL_ENCODING, Some(pool)) => pool,
+            (UNREAL_NAME_ENCODING, Some(_)) => {
+                return Err(format!(
+                    "the name encoding `{UNREAL_NAME_ENCODING}` cannot have a `pool`"
+                ));
+            }
+            (UNREAL_NAME_POOL_ENCODING, None) => {
+                return Err(format!(
+                    "the name encoding `{UNREAL_NAME_POOL_ENCODING}` needs a `pool`"
+                ));
+            }
+            (other, _) => {
+                return Err(format!(
+                    "the name encoding `{other}` is not `{UNREAL_NAME_ENCODING}` or `{UNREAL_NAME_POOL_ENCODING}`"
+                ));
+            }
+        };
+        between("name.pool.max_blocks", pool.max_blocks, 1, MAX_POOL_BLOCKS)?;
+        between(
+            "name.pool.entries_per_block",
+            pool.entries_per_block,
+            1,
+            MAX_POOL_BLOCK_ENTRIES,
+        )?;
+        if pool.entry_stride.0 != POOL_ENTRY_STRIDE {
+            return Err(format!(
+                "name.pool.entry_stride is {}, not {POOL_ENTRY_STRIDE}",
+                pool.entry_stride.0
+            ));
+        }
+        fields(
+            "name.pool",
+            &[
+                ("blocks", pool.blocks, 8),
+                ("block_count", pool.block_count, 4),
+            ],
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,12 +322,7 @@ impl UnrealLayout {
                 self.schema
             ));
         }
-        if self.name.encoding != UNREAL_NAME_ENCODING {
-            return Err(format!(
-                "the name encoding `{}` is not `{UNREAL_NAME_ENCODING}`",
-                self.name.encoding
-            ));
-        }
+        self.name.check()?;
         if self.module.trim().is_empty() || self.world_class.is_empty() {
             return Err("`module` and `world_class` cannot be empty".into());
         }
@@ -282,11 +341,14 @@ impl UnrealLayout {
         if array.item_object.0 > array.stride.0 - 8 {
             return Err("object_array.item_object is not inside the stride".into());
         }
-        for (name, rva) in [("object_array.rva", array.rva)].into_iter().chain(
-            self.static_roots
-                .iter()
-                .map(|at| (at.name.as_str(), at.rva)),
-        ) {
+        let pool = self.name.pool.iter().map(|at| ("name.pool.rva", at.rva));
+        let statics = self.static_roots.iter();
+        let statics = statics.map(|at| (at.name.as_str(), at.rva));
+        for (name, rva) in [("object_array.rva", array.rva)]
+            .into_iter()
+            .chain(pool)
+            .chain(statics)
+        {
             if rva.0 == 0 || rva.0 > u64::from(u32::MAX) || !rva.0.is_multiple_of(8) {
                 return Err(format!("the RVA 0x{:x} of {name} is not valid", rva.0));
             }
@@ -1155,10 +1217,51 @@ struct Block {
     slot: Option<u64>,
 }
 
+/// The pool of the names, as it was when the reader was opened.
+#[derive(Clone, Copy)]
+struct NamePool {
+    /// Where the pointers to the blocks are.
+    table: u64,
+    blocks: u64,
+    entries_per_block: u64,
+    entry_stride: u64,
+}
+
+impl NamePool {
+    /// The block of an entry, and how many bytes into it the entry is.
+    fn place(&self, index: u32) -> (u64, u64) {
+        let index = u64::from(index);
+        let entry = index % self.entries_per_block;
+        (index / self.entries_per_block, entry * self.entry_stride)
+    }
+
+    fn block_size(&self) -> u64 {
+        self.entries_per_block * self.entry_stride
+    }
+}
+
+/// The text of a name in UTF-8, or in UTF-16 if it is wide.
+fn name_text(bytes: Vec<u8>, wide: bool) -> Option<String> {
+    let text = if wide {
+        let units = bytes.chunks_exact(2);
+        let units: Vec<_> = units.map(|u| u16::from_le_bytes([u[0], u[1]])).collect();
+        String::from_utf16(&units).ok()
+    } else {
+        String::from_utf8(bytes).ok()
+    };
+    Some(text?.trim_end_matches('\0').to_string())
+}
+
 struct Reader<'a> {
     root: &'a dyn MemoryAccess,
     layout: &'a UnrealLayout,
     module: u64,
+    /// Where the names are, if they are not inline.
+    pool: Option<NamePool>,
+    /// The blocks of the pool that were needed so far, by their index.
+    pool_blocks: HashMap<u64, WbResult<u64>>,
+    /// The names of the pool by their comparison index.
+    pool_names: HashMap<u32, WbResult<String>>,
     /// Where the items are, by their first index. Chunks without a valid pointer are left out.
     blocks: Vec<Block>,
     /// Every object with its index in the array.
@@ -1168,7 +1271,7 @@ struct Reader<'a> {
     array_gaps: Vec<(u64, TypedFailure)>,
     array_gap_count: usize,
     headers: HashMap<u64, WbResult<Header>>,
-    /// Names by the address of their length.
+    /// Names by the address of their length or comparison index.
     texts: HashMap<u64, WbResult<String>>,
     classes: HashMap<u64, Rc<Class>>,
 }
@@ -1193,7 +1296,12 @@ impl<'a> Reader<'a> {
             } => chunks.0.max(chunk_count.0),
         };
         let header = array.rva.0 + last.max(array.count.0);
-        if !inside(header) || !layout.static_roots.iter().all(|at| inside(at.rva.0)) {
+        let pool = layout.name.pool.as_ref();
+        let pool_header = pool.map(|at| at.rva.0 + at.blocks.0.max(at.block_count.0));
+        if !inside(header)
+            || !pool_header.is_none_or(inside)
+            || !layout.static_roots.iter().all(|at| inside(at.rva.0))
+        {
             return Err(mismatch(format!(
                 "an RVA of the layout is not inside {}, which has 0x{:x} bytes",
                 module.name, module.size
@@ -1203,6 +1311,9 @@ impl<'a> Reader<'a> {
             root,
             layout,
             module: module.base,
+            pool: None,
+            pool_blocks: HashMap::new(),
+            pool_names: HashMap::new(),
             blocks: Vec::new(),
             objects: Vec::new(),
             indexes: HashMap::new(),
@@ -1212,6 +1323,9 @@ impl<'a> Reader<'a> {
             texts: HashMap::new(),
             classes: HashMap::new(),
         };
+        if let Some(pool) = pool {
+            reader.pool = Some(reader.open_pool(pool)?);
+        }
         let at = module.base + array.rva.0;
         match form {
             ArrayForm::Flat { items } => {
@@ -1266,6 +1380,28 @@ impl<'a> Reader<'a> {
         }
         reader.read_items()?;
         Ok(reader)
+    }
+
+    fn open_pool(&self, layout: &NamePoolLayout) -> WbResult<NamePool> {
+        let at = self.module + layout.rva.0;
+        let [table, count] =
+            self.fetch_all([(at + layout.blocks.0, 8), (at + layout.block_count.0, 4)])?;
+        let (table, count) = (word(&table, 0), half(&count, 0) as i32);
+        let most = layout.max_blocks.0;
+        let blocks = u64::try_from(count).ok();
+        let blocks =
+            blocks.filter(|blocks| (1..=most).contains(blocks) && holds(table, blocks * 8));
+        let Some(blocks) = blocks else {
+            return Err(mismatch(format!(
+                "the name pool at 0x{at:x} has {count} blocks at 0x{table:x}, with 1 to {most} allowed"
+            )));
+        };
+        Ok(NamePool {
+            table,
+            blocks,
+            entries_per_block: layout.entries_per_block.0,
+            entry_stride: layout.entry_stride.0,
+        })
     }
 
     /// Finds the chunks that have the first `count` items. One without a valid pointer is a gap, and
@@ -1481,11 +1617,126 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Reads the names whose lengths are at these addresses.
+    /// Reads the names whose lengths or comparison indexes are at these addresses.
     fn read_texts(&mut self, addresses: impl IntoIterator<Item = u64>) -> WbResult<()> {
         let mut seen = HashSet::new();
         let mut new: Vec<_> = addresses.into_iter().collect();
         new.retain(|at| !self.texts.contains_key(at) && seen.insert(*at));
+        match self.pool {
+            Some(pool) => self.read_pool_texts(pool, new),
+            None => self.read_inline_texts(new),
+        }
+    }
+
+    fn read_pool_texts(&mut self, pool: NamePool, new: Vec<u64>) -> WbResult<()> {
+        let reads: Vec<_> = new.iter().map(|at| (*at, 4)).collect();
+        let mut found = Vec::new();
+        for (at, index) in new.into_iter().zip(self.fetch(&reads)?) {
+            match index {
+                Ok(index) => found.push((at, half(&index, 0))),
+                Err(error) => {
+                    self.texts.insert(at, Err(error));
+                }
+            }
+        }
+        self.read_pool_names(pool, found.iter().map(|(_, index)| *index).collect())?;
+        for (at, index) in found {
+            self.texts.insert(at, self.pool_names[&index].clone());
+        }
+        Ok(())
+    }
+
+    /// Reads the entries of the pool with these comparison indexes: first the pointers to their
+    /// blocks, then their headers, then their texts.
+    fn read_pool_names(&mut self, pool: NamePool, mut indexes: Vec<u32>) -> WbResult<()> {
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes.retain(|index| !self.pool_names.contains_key(index));
+        let entries = pool.blocks * pool.entries_per_block;
+        let (indexes, outside): (Vec<_>, Vec<_>) = indexes
+            .into_iter()
+            .partition(|index| u64::from(*index) < entries);
+        for index in outside {
+            let message =
+                format!("the name index {index} is not in the pool, which has room for {entries}");
+            self.pool_names.insert(index, Err(invalid(message)));
+        }
+
+        let mut blocks: Vec<_> = indexes.iter().map(|index| pool.place(*index).0).collect();
+        blocks.dedup();
+        blocks.retain(|block| !self.pool_blocks.contains_key(block));
+        let reads: Vec<_> = blocks.iter().map(|at| (pool.table + at * 8, 8)).collect();
+        let size = pool.block_size();
+        for (block, pointer) in blocks.into_iter().zip(self.fetch(&reads)?) {
+            let start = pointer.and_then(|pointer| {
+                let start = word(&pointer, 0);
+                if holds(start, size.next_multiple_of(8)) {
+                    return Ok(start);
+                }
+                Err(invalid(format!(
+                    "block {block} of the name pool cannot have 0x{size:x} bytes at 0x{start:x}"
+                )))
+            });
+            self.pool_blocks.insert(block, start);
+        }
+
+        let (mut headers, mut reads) = (Vec::new(), Vec::new());
+        for index in indexes {
+            let (block, offset) = pool.place(index);
+            match &self.pool_blocks[&block] {
+                Ok(start) => {
+                    headers.push((index, offset));
+                    reads.push((start + offset, 2));
+                }
+                Err(error) => {
+                    self.pool_names.insert(index, Err(error.clone()));
+                }
+            }
+        }
+        let most = self.layout.name.max_length.0;
+        let (mut texts, mut text_reads) = (Vec::new(), Vec::new());
+        for (((index, offset), read), header) in
+            headers.into_iter().zip(&reads).zip(self.fetch(&reads)?)
+        {
+            let at = read.0;
+            // Bit 0 says that the text is wide, bits 1 to 5 are of a hash and the others the length.
+            let text = header.and_then(|header| {
+                let header = u16::from_le_bytes([header[0], header[1]]);
+                let (wide, length) = (header & 1 != 0, u64::from(header >> 6));
+                if length > most {
+                    return Err(invalid(format!(
+                        "the name {index} at 0x{at:x} has a length of {length}, with {most} allowed"
+                    )));
+                }
+                let bytes = if wide { length * 2 } else { length };
+                if offset + 2 + bytes > size {
+                    return Err(invalid(format!(
+                        "the name {index} at 0x{at:x} has {bytes} bytes, which go past the end of its block"
+                    )));
+                }
+                Ok((wide, bytes as usize))
+            });
+            match text {
+                Ok((wide, bytes)) => {
+                    texts.push((index, at, wide));
+                    text_reads.push((at + 2, bytes));
+                }
+                Err(error) => {
+                    self.pool_names.insert(index, Err(error));
+                }
+            }
+        }
+        for ((index, at, wide), bytes) in texts.into_iter().zip(self.fetch(&text_reads)?) {
+            let text = bytes.and_then(|bytes| {
+                name_text(bytes, wide)
+                    .ok_or_else(|| invalid(format!("the name {index} at 0x{at:x} is no text")))
+            });
+            self.pool_names.insert(index, text);
+        }
+        Ok(())
+    }
+
+    fn read_inline_texts(&mut self, new: Vec<u64>) -> WbResult<()> {
         let lengths: Vec<_> = new.iter().map(|at| (*at, 4)).collect();
         let most = self.layout.name.max_length.0;
         let (mut reads, mut wide) = (Vec::new(), Vec::new());
@@ -1513,16 +1764,8 @@ impl<'a> Reader<'a> {
         for ((read, wide), bytes) in reads.iter().zip(wide).zip(bytes) {
             let at = read.0 - 4;
             let text = bytes.and_then(|bytes| {
-                let text = if wide {
-                    let units = bytes.chunks_exact(2);
-                    let units: Vec<_> = units.map(|u| u16::from_le_bytes([u[0], u[1]])).collect();
-                    String::from_utf16(&units).ok()
-                } else {
-                    String::from_utf8(bytes).ok()
-                };
-                let text =
-                    text.ok_or_else(|| invalid(format!("the name at 0x{at:x} is no text")))?;
-                Ok(text.trim_end_matches('\0').to_string())
+                name_text(bytes, wide)
+                    .ok_or_else(|| invalid(format!("the name at 0x{at:x} is no text")))
             });
             self.texts.insert(at, text);
         }

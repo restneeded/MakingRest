@@ -6,13 +6,14 @@ use makingrest_access::{MemoryAccess, ModuleInfo, Region, RootInfo};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 
 pub const STATICS: usize = 0x80;
 pub const HEAP: usize = 0x2_0000;
 
 const CLASS: u64 = 0x10;
 const OUTER: u64 = 0x18;
-const NAME: u64 = 0x20;
+pub const NAME: u64 = 0x20;
 const PROPERTIES: u64 = 0x60;
 /// Where objects have the values of their properties.
 pub const VALUES: u64 = 0x80;
@@ -28,6 +29,8 @@ pub struct UnrealMemory {
     next: u64,
     pub objects: Vec<u64>,
     meta: u64,
+    /// Where the lengths of all inline names are.
+    names: BTreeSet<u64>,
     pub kind: &'static str,
     /// Every request, with the number of its reads.
     pub requests: RefCell<Vec<usize>>,
@@ -45,6 +48,27 @@ pub const CHUNKS: u64 = 0x30;
 pub const CHUNK_COUNT: u64 = 0x38;
 /// Where the statics have the number of objects.
 pub const COUNT: u64 = 0x28;
+/// Where the statics have the name pool, with the pointer to its blocks and their number.
+const POOL: u64 = 0x40;
+pub const POOL_BLOCKS: u64 = 0x48;
+pub const POOL_BLOCK_COUNT: u64 = 0x50;
+pub const MAX_POOL_BLOCKS: i32 = 64;
+
+/// The name pool of [`UnrealMemory::pool`].
+pub struct Pool {
+    /// Where the pointers to the blocks are.
+    pub table: u64,
+    pub blocks: Vec<u64>,
+    pub per_block: usize,
+}
+
+impl Pool {
+    /// Where the entry with a comparison index is.
+    pub fn entry(&self, index: i32) -> u64 {
+        let index = index as usize;
+        self.blocks[index / self.per_block] + (index % self.per_block) as u64 * 2
+    }
+}
 
 impl UnrealMemory {
     pub fn new(statics_at: u64, heap_at: u64) -> Self {
@@ -56,6 +80,7 @@ impl UnrealMemory {
             next: heap_at,
             objects: Vec::new(),
             meta: 0,
+            names: BTreeSet::new(),
             kind: "process",
             requests: RefCell::default(),
             hole: Cell::default(),
@@ -96,12 +121,14 @@ impl UnrealMemory {
     }
 
     pub fn text(&mut self, at: u64, text: &str) {
+        self.names.insert(at);
         self.int(at, text.len() as i32);
         self.put(at + 4, text.as_bytes());
     }
 
     pub fn wide_text(&mut self, at: u64, text: &str) {
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        self.names.insert(at);
         self.int(at, -(bytes.len() as i32 / 2));
         self.put(at + 4, &bytes);
     }
@@ -228,6 +255,66 @@ impl UnrealMemory {
         (table, chunks)
     }
 
+    /// The length or comparison index of a name.
+    pub fn name_word(&self, at: u64) -> i32 {
+        let at = (at - self.heap_at) as usize;
+        i32::from_le_bytes(self.heap[at..at + 4].try_into().unwrap())
+    }
+
+    /// Moves all inline names into a pool with blocks of `per_block` entries, as production builds
+    /// have it. Each length becomes the comparison index, and what was the text becomes garbage.
+    /// Equal names share an entry, and the blocks are apart from each other and in no order.
+    pub fn pool(&mut self, per_block: usize) -> Pool {
+        let size = per_block * 2;
+        let mut contents = vec![Vec::new()];
+        let mut indexes = HashMap::new();
+        for at in self.names.clone() {
+            let length = self.name_word(at);
+            let units = length.unsigned_abs() as usize;
+            let bytes = if length < 0 { units * 2 } else { units };
+            let start = (at + 4 - self.heap_at) as usize;
+            // The bits of the hash are set too.
+            let header = (units as u16) << 6 | 0b10101 << 1 | u16::from(length < 0);
+            let mut entry = header.to_le_bytes().to_vec();
+            entry.extend(&self.heap[start..start + bytes]);
+            entry.resize(entry.len().next_multiple_of(2), 0);
+            assert!(entry.len() <= size, "a name is larger than a block");
+            let index = *indexes.entry(entry).or_insert_with_key(|entry| {
+                if contents[contents.len() - 1].len() + entry.len() > size {
+                    contents.push(Vec::new());
+                }
+                let block = contents.len() - 1;
+                let index = block * per_block + contents[block].len() / 2;
+                contents[block].extend(entry);
+                index as i32
+            });
+            self.int(at, index);
+            self.put(at + 4, &vec![0xff; bytes]);
+        }
+        let mut blocks: Vec<_> = contents
+            .iter()
+            .map(|_| {
+                self.alloc(0x40);
+                self.alloc(size)
+            })
+            .collect();
+        blocks.reverse();
+        // The pointer after those of the valid blocks is not valid.
+        let table = self.alloc((blocks.len() + 1) * 8);
+        for (index, (block, bytes)) in blocks.iter().zip(&contents).enumerate() {
+            self.put(*block, bytes);
+            self.pointer(table + index as u64 * 8, *block);
+        }
+        self.pointer(table + blocks.len() as u64 * 8, 1);
+        self.pointer(self.statics_at + POOL_BLOCKS, table);
+        self.int(self.statics_at + POOL_BLOCK_COUNT, blocks.len() as i32);
+        Pool {
+            table,
+            blocks,
+            per_block,
+        }
+    }
+
     fn part(&self, address: u64, len: usize) -> Option<Vec<u8>> {
         if let Some((start, end)) = self.hole.get()
             && address < end
@@ -322,6 +409,22 @@ pub fn chunked(mut layout: Value, items_per_chunk: usize) -> Value {
     array.insert("chunks".into(), json!(CHUNKS - 0x10));
     array.insert("chunk_count".into(), json!(CHUNK_COUNT - 0x10));
     array.insert("items_per_chunk".into(), json!(items_per_chunk));
+    layout
+}
+
+/// The same layout for the names of [`UnrealMemory::pool`].
+pub fn pooled(mut layout: Value, per_block: usize) -> Value {
+    // The static root is at 0x60 of the statics.
+    let statics = layout["static_roots"][0]["rva"].as_u64().unwrap() - 0x60;
+    layout["name"]["encoding"] = json!("fname_pool_v1");
+    layout["name"]["pool"] = json!({
+        "rva": statics + POOL,
+        "blocks": POOL_BLOCKS - POOL,
+        "block_count": POOL_BLOCK_COUNT - POOL,
+        "max_blocks": MAX_POOL_BLOCKS,
+        "entries_per_block": per_block,
+        "entry_stride": 2,
+    });
     layout
 }
 

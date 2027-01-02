@@ -35,14 +35,22 @@ fn reports(root: &dyn MemoryAccess, memory: &UnrealMemory, game: &Game, layout: 
 fn a_process_and_a_dma_mount_have_the_same_report() {
     // A flat object array, and one with chunks of three items. They share the statics.
     for items_per_chunk in [None, Some(3)] {
-        check_parity(items_per_chunk);
+        // Inline names, and those of a pool with small blocks.
+        let inline = check_parity(items_per_chunk, None);
+        assert_eq!(check_parity(items_per_chunk, Some(16)), inline);
     }
 }
 
-fn check_parity(items_per_chunk: Option<usize>) {
-    let form = |layout: Value| match items_per_chunk {
-        Some(items) => chunked(layout, items),
-        None => layout,
+fn check_parity(items_per_chunk: Option<usize>, names_per_block: Option<usize>) -> Value {
+    let form = |layout: Value| {
+        let layout = match items_per_chunk {
+            Some(items) => chunked(layout, items),
+            None => layout,
+        };
+        match names_per_block {
+            Some(names) => pooled(layout, names),
+            None => layout,
+        }
     };
     // This process is the target of the process root.
     let mut heap = vec![0u64; HEAP / 8];
@@ -51,6 +59,9 @@ fn check_parity(items_per_chunk: Option<usize>) {
     memory.finish(objects.world);
     if let Some(items) = items_per_chunk {
         memory.chunk(items);
+    }
+    if let Some(names) = names_per_block {
+        memory.pool(names);
     }
     let words = |bytes: &[u8]| -> Vec<u64> {
         let words = bytes.chunks_exact(8);
@@ -74,6 +85,9 @@ fn check_parity(items_per_chunk: Option<usize>) {
     if let Some(items) = items_per_chunk {
         memory.chunk(items);
     }
+    if let Some(names) = names_per_block {
+        memory.pool(names);
+    }
     let layout = form(layout);
     write_mount(dir.path(), &memory);
     let root = MemProcFsRoot::open(MemProcFsConfig {
@@ -89,4 +103,5 @@ fn check_parity(items_per_chunk: Option<usize>) {
     assert_eq!(process, dma);
     assert_eq!(dma[2]["refs"]["complete"], true);
     assert_eq!(dma[2]["refs"]["incoming"]["total"], 3);
+    dma
 }
