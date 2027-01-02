@@ -7,9 +7,10 @@
 # below. Both are checked against their exact size and SHA-256. It needs the Visual Studio 2022 C++
 # tools and a Windows SDK.
 #
-# The result has to list fixtures/renderdoc/markers.rdc as it is in markers.json, and is then kept
-# in -Cache, under a name that changes with any of these inputs. -WriteFixture captures that file
-# again with scripts/renderdoc/make_fixture.cpp, and writes both.
+# The result has to list fixtures/renderdoc/markers.rdc as it is in markers.json, and describe a draw
+# of transforms.rdc as it is in transforms.json. It is then kept in -Cache, under a name that changes
+# with any of these inputs. -WriteFixture captures the files that are missing again with
+# scripts/renderdoc/make_fixture.cpp, and writes what the reader makes of each.
 
 param(
     [Parameter(Mandatory)][string]$Out,
@@ -104,25 +105,37 @@ if ($WriteFixture -or -not (Test-Path (Join-Path $built 'render_capture.exe'))) 
             "$work\obj\renderdoc.lib" "/IMPLIB:$work\obj\render_capture.lib" "/OUT:$staging\render_capture.exe" | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "render_capture.cpp did not compile" }
 
-        $fixture = Join-Path $fixtures 'markers.rdc'
-        $expected = Join-Path $fixtures 'markers.json'
-        if ($WriteFixture) {
+        # What the reader is asked about each.
+        $checks = [ordered]@{
+            markers = '0', '200', 'all'
+            transforms = 'draw', '19', '0+1', '0', 'vs', '0', '256', '0', '16', '64'
+        }
+        $missing = @($checks.Keys | Where-Object { -not (Test-Path (Join-Path $fixtures "$_.rdc")) })
+        if ($WriteFixture -and $missing) {
             New-Item -ItemType Directory -Force $fixtures, "$work\fixture" | Out-Null
             & "$bin\cl.exe" @flags @includes "/Fo$work\obj\" "$inputs\make_fixture.cpp" /link @libs `
                 ws2_32.lib d3dcompiler.lib dxguid.lib "/OUT:$work\fixture\make_fixture.exe" | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "make_fixture.cpp did not compile" }
             Copy-Item "$staging\*.dll" "$work\fixture"
-            & "$work\fixture\make_fixture.exe" "$work\fixture\markers" | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "make_fixture failed with $LASTEXITCODE" }
-            Copy-Item -Force @(Get-ChildItem "$work\fixture" -Filter *.rdc)[0].FullName $fixture
+            foreach ($name in $missing) {
+                & "$work\fixture\make_fixture.exe" "$work\fixture\$name" $name | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "make_fixture failed with $LASTEXITCODE" }
+                Copy-Item @(Get-ChildItem "$work\fixture" -Filter "$name*.rdc")[0].FullName (Join-Path $fixtures "$name.rdc")
+            }
         }
 
-        & "$staging\render_capture.exe" $fixture "$work\output.json" "$work\log.txt" 0 200 all | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "render_capture failed with $LASTEXITCODE" }
-        if ($WriteFixture) { Copy-Item -Force "$work\output.json" $expected }
-        $answer = [IO.File]::ReadAllText("$work\output.json")
-        if ($answer -cne [IO.File]::ReadAllText($expected).Replace("`r`n", "`n")) {
-            throw "render_capture lists $fixture in another way than $expected has it: $answer"
+        foreach ($name in $checks.Keys) {
+            $fixture = Join-Path $fixtures "$name.rdc"
+            $expected = Join-Path $fixtures "$name.json"
+            $request = $checks[$name]
+            & "$staging\render_capture.exe" $fixture "$work\$name.json" "$work\log.txt" @request | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "render_capture failed with $LASTEXITCODE" }
+            $answer = [IO.File]::ReadAllText("$work\$name.json")
+            if (-not $answer.Contains('"result":')) { throw "render_capture refuses ${fixture}: $answer" }
+            if ($WriteFixture) { Copy-Item -Force "$work\$name.json" $expected }
+            if ($answer -cne [IO.File]::ReadAllText($expected).Replace("`r`n", "`n")) {
+                throw "render_capture describes $fixture in another way than $expected has it: $answer"
+            }
         }
         Move-Item $staging $built
     } finally {

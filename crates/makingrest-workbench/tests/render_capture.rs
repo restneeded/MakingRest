@@ -1,4 +1,4 @@
-//! `render capture`: how the bundled RenderDoc reader is run, what is passed on of its answer, and
+//! `render capture` and `render draw`: how the bundled RenderDoc reader is run, what is passed on of its answer, and
 //! that each way it can fail has a code of its own.
 #![cfg(windows)]
 
@@ -11,13 +11,18 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Stands in for the reader, run as `<capture> <output> <log> <after> <limit> <filter>`. It
-/// answers with a fixed file, and only for the capture it was made for.
+/// Stands in for the reader, run as `<capture> <output> <log> <request...>`. It answers with a fixed
+/// file, and only for the capture and request it was made for.
 const READER: &str = "@echo off\r\n\
     if exist \"%~2\" (echo the output is there already 1>&2 & exit /b 2)\r\n\
     fc /b \"%~1\" \"%~dp0expected.bin\" >nul || (echo other capture 1>&2 & exit /b 3)\r\n\
-    if not \"%4 %5 %6\"==\"0 50 all\" (echo arguments %4 %5 %6 1>&2 & exit /b 4)\r\n\
-    copy /y \"%~dp0answer.json\" \"%~2\" >nul\r\n";
+    set \"out=%~2\"\r\n\
+    shift /1\r\nshift /1\r\nshift /1\r\n\
+    set \"request=%1 %2 %3 %4 %5 %6 %7 %8 %9\"\r\n\
+    shift /1\r\n\
+    set \"request=%request% %9\"\r\n\
+    if not \"%request%\"==\"REQUEST\" (echo arguments %request% 1>&2 & exit /b 4)\r\n\
+    copy /y \"%~dp0answer.json\" \"%out%\" >nul\r\n";
 
 struct Env(tempfile::TempDir);
 
@@ -31,11 +36,25 @@ impl Env {
         env
     }
 
-    /// With a stand-in that gives `answer` for the fixture.
+    /// With a stand-in that gives `answer` for the first page of the markers.
     fn answering(answer: &Value) -> Self {
+        Self::answering_to("markers.rdc", &["0", "50", "all"], answer)
+    }
+
+    /// With a stand-in that gives `answer` for the draw that `transforms.json` is of.
+    fn drawing(answer: &Value) -> Self {
+        let request = ["draw", "19", "0+1", "0", "vs", "0", "256", "0", "16", "64"];
+        Self::answering_to("transforms.rdc", &request, answer)
+    }
+
+    fn answering_to(name: &str, request: &[&str], answer: &Value) -> Self {
         let env = Self::new();
-        std::fs::write(env.tool().join("reader.cmd"), READER).unwrap();
-        std::fs::copy(fixture("markers.rdc"), env.tool().join("expected.bin")).unwrap();
+        // The stand-in puts spaces between ten arguments, whether they are there or not.
+        let mut request = request.to_vec();
+        request.resize(10, "");
+        let reader = READER.replace("REQUEST", &request.join(" "));
+        std::fs::write(env.tool().join("reader.cmd"), reader).unwrap();
+        std::fs::copy(fixture(name), env.tool().join("expected.bin")).unwrap();
         std::fs::write(env.tool().join("answer.json"), answer.to_string()).unwrap();
         env.stage("reader.cmd");
         env
@@ -102,9 +121,37 @@ impl Env {
     }
 
     fn capture(&self, file: &Path, more: &[&str]) -> (i32, Value) {
-        let mut args = vec!["render", "capture", "--file", file.to_str().unwrap()];
-        args.extend(more);
-        let result = self.run(&args);
+        let args = ["render", "capture", "--file", file.to_str().unwrap()];
+        self.render(&[&args, more].concat())
+    }
+
+    /// Asks about a draw of `transforms.rdc`.
+    fn draw(&self, event: &str, more: &[&str]) -> (i32, Value) {
+        let file = fixture("transforms.rdc");
+        let sha256 = sha256_hex(&std::fs::read(&file).unwrap());
+        let file = file.to_str().unwrap();
+        let args = ["render", "draw", "--file", file, "--event", event];
+        self.render(&[&args, &["--capture-sha256", &sha256][..], more].concat())
+    }
+
+    #[track_caller]
+    fn drawn(&self, event: &str, more: &[&str]) -> Value {
+        let (exit, value) = self.draw(event, more);
+        assert_eq!(exit, 0, "{value}");
+        value
+    }
+
+    #[track_caller]
+    fn draw_refused(&self, event: &str, more: &[&str], code: &str) -> Value {
+        let (exit, value) = self.draw(event, more);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+        value
+    }
+
+    fn render(&self, args: &[&str]) -> (i32, Value) {
+        let result = self.run(args);
         // Whatever came of it, the working folder is gone, and nothing is stored.
         let left = std::fs::read_dir(self.path("temp")).unwrap().count();
         assert_eq!(left, 0, "{}", result.1);
@@ -291,6 +338,315 @@ fn without_the_bundled_reader_no_other_renderdoc_is_used() {
     assert_error(&value);
     let code = value["code"].as_str().unwrap();
     assert!(code.starts_with("Payload"), "{value}");
+}
+
+/// What `transforms.json` was asked for.
+const DRAW: [&str; 4] = ["--instance", "0,1", "--raw-bytes", "64"];
+
+fn draw_answer() -> Value {
+    serde_json::from_slice(&std::fs::read(fixture("transforms.json")).unwrap()).unwrap()
+}
+
+/// The vertices of an object of `make_fixture.cpp`, worked out here: the corners of a square, moved
+/// by the constants of the draw, then by the matrix of the object, then by that of the camera. Each
+/// has its position, texture coordinates, and tint.
+fn object(n: f64, offset: [f64; 3]) -> Vec<Value> {
+    let corner = |[x, y]: [f64; 2]| {
+        let [x, y, z] = [
+            (x + offset[0]) * n / 2.0 + n,
+            (y + offset[1]) * n / 2.0 - n,
+            offset[2] * n / 2.0 + n / 4.0,
+        ];
+        [x / 2.0, y / 2.0 + 0.125, z / 2.0 + 0.25, z + 2.0]
+    };
+    let corners = [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]];
+    [0, 1, 2, 2, 1, 3]
+        .iter()
+        .map(|&i| {
+            let [x, y] = corners[i];
+            let uv = [(x + 1.0) / 2.0, (1.0 - y) / 2.0];
+            json!([corner(corners[i]), uv, [n / 8.0, 0.0, 0.0, 1.0]])
+        })
+        .collect()
+}
+
+/// Compares numbers, since JSON has 1 and 1.0.
+#[track_caller]
+fn assert_numbers(found: &Value, expected: &Value) {
+    match (found, expected) {
+        (Value::Array(a), Value::Array(b)) => {
+            assert_eq!(a.len(), b.len(), "{found} {expected}");
+            for (a, b) in a.iter().zip(b) {
+                assert_numbers(a, b);
+            }
+        }
+        _ => assert_eq!(found.as_f64().unwrap(), expected.as_f64().unwrap()),
+    }
+}
+
+#[track_caller]
+fn check_mesh(mesh: &Value, identity: (u64, u64, &str), expected: &[Value]) {
+    let (event, instance, stage) = identity;
+    assert_eq!(mesh["event_id"], event);
+    assert_eq!(mesh["instance"], instance);
+    assert_eq!(mesh["view"], 0);
+    assert_eq!(mesh["stage"], stage);
+    assert_eq!(mesh["topology"], "triangle_list");
+    assert_eq!(mesh["vertex_count"], 6);
+    // The shader has the position second.
+    let names: Vec<&str> = mesh["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["SV_Position", "TEXCOORD", "COLOR"]);
+    let found: Vec<Value> = mesh["vertices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["values"].clone())
+        .collect();
+    assert_numbers(&json!(found), &json!(expected));
+}
+
+#[track_caller]
+fn constants<'a>(drawn: &'a Value, stage: &str, name: &str) -> &'a Value {
+    let blocks = drawn["constants"].as_array().unwrap();
+    blocks
+        .iter()
+        .find(|b| b["stage"] == stage && b["name"] == name)
+        .unwrap()
+}
+
+#[test]
+fn a_draw_has_its_transformed_vertices_constants_and_viewport() {
+    let env = Env::drawing(&draw_answer());
+    let drawn = env.drawn("19", &DRAW);
+    let bytes = std::fs::read(fixture("transforms.rdc")).unwrap();
+    assert_eq!(
+        drawn["source"],
+        json!({"name": "transforms.rdc", "sha256": sha256_hex(&bytes), "bytes": bytes.len()})
+    );
+    // Nothing is lost on the way.
+    for (key, value) in draw_answer()["result"].as_object().unwrap() {
+        assert_eq!(&drawn[key], value, "{key}");
+    }
+
+    assert_eq!(parents(&drawn["action"]), ["Crowd"]);
+    assert_eq!(
+        drawn["viewports"],
+        json!([{"index": 0, "enabled": true, "x": 3, "y": 2, "width": 10, "height": 6.5,
+            "min_depth": 0.25, "max_depth": 0.75,
+            "scissor": {"enabled": true, "x": 4, "y": 3, "width": 8, "height": 5}}])
+    );
+    for (i, mesh) in drawn["meshes"].as_array().unwrap().iter().enumerate() {
+        let expected = object(3.0 + i as f64, [0.5, 0.0, 1.0]);
+        check_mesh(mesh, (19, i as u64, "vs"), &expected);
+        let shared: Vec<u64> = mesh["vertices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["vertex"].as_u64().unwrap())
+            .collect();
+        assert_eq!(shared, [0, 1, 2, 2, 1, 3]);
+    }
+
+    let per_draw = constants(&drawn, "vertex", "Draw");
+    assert_eq!(per_draw["variables"][0]["values"], json!([2]));
+    assert_eq!(per_draw["variables"][1]["values"], json!([0.5, 0, 1]));
+    assert_eq!(per_draw["raw"]["hex"], "020000000000003f000000000000803f");
+    let camera = &constants(&drawn, "vertex", "Camera")["variables"][0];
+    assert_eq!(camera["row_major"], true);
+    assert_eq!(
+        camera["values"],
+        json!([0.5, 0, 0, 0, 0, 0.5, 0, 0.125, 0, 0, 0.5, 0.25, 0, 0, 1, 2])
+    );
+    let objects = constants(&drawn, "vertex", "Objects");
+    assert_eq!(
+        (&objects["slot"], &objects["register"]),
+        (&json!(2), &json!(3))
+    );
+    assert_eq!(objects["raw"]["truncated"], true);
+    assert_eq!(objects["variables"][0]["elements"], 4);
+    // Stored in columns, but given in rows like the other.
+    let world = &objects["variables"][0]["members"][2]["members"][0];
+    assert_eq!(world["row_major"], false);
+    assert_eq!(
+        world["values"],
+        json!([1.5, 0, 0, 3, 0, 1.5, 0, -3, 0, 0, 1.5, 0.75, 0, 0, 0, 1])
+    );
+    let light = constants(&drawn, "pixel", "Light");
+    assert_eq!(light["variables"][1]["values"], json!([-3, 7]));
+}
+
+#[test]
+fn a_draw_is_only_described_for_the_capture_it_was_listed_in() {
+    let env = Env::drawing(&draw_answer());
+    let file = fixture("transforms.rdc");
+    let args = ["render", "draw", "--file", file.to_str().unwrap()];
+    let other = "0".repeat(64);
+    let more = ["--event", "19", "--capture-sha256", &other];
+    let (exit, value) = env.render(&[&args[..], &more].concat());
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "RenderCaptureMismatch", "{value}");
+    let (exit, value) = env.render(&[&args[..], &["--event", "19"]].concat());
+    assert_eq!(exit, 2, "{value}");
+
+    // All that was asked for is passed on.
+    let more = "--instance 3 --instance 5 --view 1 --stage gs --after 7 --limit 8 --first-element 9 \
+                --elements 10 --raw-bytes 11";
+    let more: Vec<&str> = more.split_whitespace().collect();
+    let refused = env.draw_refused("19", &more, "RenderReaderFailed");
+    let request = "draw 19 3+5 1 gs 7 8 9 10 11";
+    assert!(refused.to_string().contains(request), "{refused}");
+    let many = vec!["1"; 17].join(",");
+    env.draw_refused("19", &["--instance", &many], "InvalidArgument");
+    for more in [
+        ["--limit", "4097"],
+        ["--elements", "257"],
+        ["--raw-bytes", "16385"],
+    ] {
+        let (exit, value) = env.draw("19", &more);
+        assert_eq!(exit, 2, "{value}");
+    }
+}
+
+#[test]
+fn each_refusal_of_a_draw_has_its_own_code() {
+    for (reason, code) in [
+        ("no_event", "RenderEventNotFound"),
+        ("not_draw", "RenderEventNotDraw"),
+        ("mesh_shader", "RenderMeshShaderUnsupported"),
+        ("tessellation", "RenderTessellationUnsupported"),
+        ("instance_range", "RenderInstanceNotFound"),
+        ("view_range", "RenderViewNotFound"),
+        ("stage_missing", "RenderStageNotBound"),
+        ("mesh_data", "RenderMeshUnavailable"),
+    ] {
+        let env = Env::drawing(&json!({"schema": 1, "tool": "x",
+            "error": {"code": reason, "message": "why"}}));
+        env.draw_refused("19", &DRAW, code);
+    }
+}
+
+#[test]
+fn a_description_of_another_draw_or_instance_is_not_passed_on() {
+    for (path, value) in [
+        ("/action/event_id", json!(17)),
+        ("/action/draw", Value::Null),
+        ("/meshes/1/event_id", json!(17)),
+        ("/meshes/1/instance", json!(0)),
+        ("/meshes/1/view", json!(1)),
+        ("/meshes/1/stage", json!("gs")),
+        ("/meshes/1", json!({})),
+        ("/meshes", json!([])),
+        ("/meshes/0/vertex_count", json!(5)),
+        ("/meshes/0/next", json!(6)),
+        ("/meshes/0/vertices/2/element", json!(1)),
+        ("/meshes/0/vertices/2/values/0", json!([1, 2, 3])),
+        ("/meshes/0/vertices/2/values/0/0", json!("much")),
+    ] {
+        let mut answer = draw_answer();
+        *answer["result"].pointer_mut(path).unwrap() = value;
+        let env = Env::drawing(&answer);
+        env.draw_refused("19", &DRAW, "RenderReaderFailed");
+    }
+}
+
+#[test]
+#[ignore = "needs the reader that scripts/build-renderdoc.ps1 puts together"]
+fn the_real_reader_keeps_the_draws_and_instances_of_a_mesh_apart() {
+    let env = Env::real();
+    let listed = env.listed(&fixture("transforms.rdc"), &["--draws"]);
+    let events: Vec<u64> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["event_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(events, [17, 19, 22, 27]);
+
+    let drawn = env.drawn("19", &DRAW);
+    for (key, value) in draw_answer()["result"].as_object().unwrap() {
+        assert_eq!(&drawn[key], value, "{key}");
+    }
+    // The draw before it has the same mesh and other constants. Also in another order.
+    let drawn = env.drawn("17", &["--instance", "1,0"]);
+    let per_draw = constants(&drawn, "vertex", "Draw");
+    assert_eq!(per_draw["variables"][0]["values"], json!([0]));
+    assert!(per_draw["raw"].is_null());
+    check_mesh(&drawn["meshes"][0], (17, 1, "vs"), &object(2.0, [0.0; 3]));
+    check_mesh(&drawn["meshes"][1], (17, 0, "vs"), &object(1.0, [0.0; 3]));
+
+    // The geometry shader mirrors them. Before it, they are as they were.
+    let before = object(4.0, [0.5, 0.0, 1.0]);
+    let mut after = before.clone();
+    for vertex in &mut after {
+        vertex[0][0] = json!(-vertex[0][0].as_f64().unwrap());
+    }
+    for (stage, expected) in [("vs", before), ("gs", after)] {
+        let drawn = env.drawn("22", &["--instance", "1", "--stage", stage]);
+        check_mesh(&drawn["meshes"][0], (22, 1, stage), &expected);
+    }
+}
+
+#[test]
+#[ignore = "needs the reader that scripts/build-renderdoc.ps1 puts together"]
+fn the_real_reader_keeps_to_the_limits_of_a_draw() {
+    let env = Env::real();
+    let whole = env.drawn("19", &["--instance", "1"]);
+    let whole = whole["meshes"][0]["vertices"].as_array().unwrap();
+    let (mut found, mut after) = (Vec::new(), 0);
+    loop {
+        let after_text = after.to_string();
+        let more = ["--instance", "1", "--after", &after_text, "--limit", "4"];
+        let page = env.drawn("19", &more);
+        found.extend(page["meshes"][0]["vertices"].as_array().unwrap().clone());
+        match page["meshes"][0]["next"].as_u64() {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    assert_eq!(&found, whole);
+
+    let more = "--limit 0 --first-element 3 --elements 2 --raw-bytes 8";
+    let drawn = env.drawn("19", &more.split(' ').collect::<Vec<_>>());
+    let mesh = &drawn["meshes"][0];
+    assert_eq!(
+        (&mesh["vertex_count"], &mesh["vertices"]),
+        (&json!(6), &json!([]))
+    );
+    assert!(mesh["next"].is_null());
+    let objects = constants(&drawn, "vertex", "Objects");
+    let array = &objects["variables"][0];
+    assert_eq!(array["members"].as_array().unwrap().len(), 1);
+    assert_eq!(array["members"][0]["name"], "objects[3]");
+    assert_eq!(
+        (&array["elements"], &array["members_omitted"]),
+        (&json!(4), &json!(3))
+    );
+    assert_eq!(
+        objects["raw"],
+        json!({"hex": "0000003f00000000", "truncated": true})
+    );
+}
+
+#[test]
+#[ignore = "needs the reader that scripts/build-renderdoc.ps1 puts together"]
+fn the_real_reader_refuses_draws_it_cannot_describe() {
+    let env = Env::real();
+    for (event, more, code) in [
+        ("18", &[][..], "RenderEventNotFound"),
+        ("14", &[], "RenderEventNotDraw"),
+        ("27", &[], "RenderTessellationUnsupported"),
+        ("19", &["--instance", "0,2"], "RenderInstanceNotFound"),
+        ("19", &["--view", "1"], "RenderViewNotFound"),
+        ("19", &["--stage", "gs"], "RenderStageNotBound"),
+    ] {
+        env.draw_refused(event, more, code);
+    }
 }
 
 /// Run by hand with the output of `scripts/build-renderdoc.ps1 -Out <dir>`:

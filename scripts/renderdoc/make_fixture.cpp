@@ -1,8 +1,9 @@
-// Makes fixtures/renderdoc/markers.rdc: one frame of a D3D11 program without a window, drawn by the
-// software renderer of Windows, so any PC can replay it. It is captured through the in-application
-// API of the pinned renderdoc.dll. Only `build-renderdoc.ps1 -WriteFixture` runs this.
+// Makes fixtures/renderdoc/markers.rdc and transforms.rdc: each is one frame of a D3D11 program
+// without a window, drawn by the software renderer of Windows, so any PC can replay it. It is
+// captured through the in-application API of the pinned renderdoc.dll. Only
+// `build-renderdoc.ps1 -WriteFixture` runs this.
 //
-//   make_fixture.exe <path without extension>
+//   make_fixture.exe <path without extension> <markers|transforms>
 
 #define NOMINMAX
 #include <winsock2.h>
@@ -13,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "renderdoc_app.h"
@@ -35,18 +37,217 @@ RWBuffer<uint> o : register(u0);
 [numthreads(1, 1, 1)] void cs(uint3 id : SV_DispatchThreadID) { o[id.x] = id.x; }
 )";
 
-static ID3DBlob *compile(const char *entry, const char *target)
+// All numbers are sums of a few powers of two, so that the results are exact.
+static const char TRANSFORMS[] = R"(
+cbuffer Draw : register(b0) { uint first; float3 offset; };
+cbuffer Camera : register(b1) { row_major float4x4 viewProjection; };
+struct Object { float4x4 world; float4 tint; };
+cbuffer Objects : register(b3) { Object objects[4]; };
+// The position is not first, as RenderDoc has it.
+struct Vertex { float2 uv : TEXCOORD0; float4 position : SV_Position; float4 tint : COLOR1; };
+Vertex vs(float3 p : POSITION, float2 uv : TEXCOORD0, uint i : SV_InstanceID)
+{
+  Object o = objects[first + i];
+  Vertex v;
+  v.uv = uv;
+  v.position = mul(viewProjection, mul(o.world, float4(p + offset, 1)));
+  v.tint = o.tint;
+  return v;
+}
+[maxvertexcount(3)] void gs(triangle Vertex v[3], inout TriangleStream<Vertex> o)
+{
+  for(int i = 0; i < 3; i++) { v[i].position.x = -v[i].position.x; o.Append(v[i]); }
+}
+struct Factors { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+Factors factors(InputPatch<Vertex, 3> v)
+{
+  Factors f;
+  f.edge[0] = f.edge[1] = f.edge[2] = f.inside = 1;
+  return f;
+}
+[domain("tri")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)]
+[patchconstantfunc("factors")]
+Vertex hs(InputPatch<Vertex, 3> v, uint i : SV_OutputControlPointID) { return v[i]; }
+[domain("tri")]
+Vertex ds(Factors f, float3 at : SV_DomainLocation, const OutputPatch<Vertex, 3> v)
+{
+  Vertex o;
+  o.uv = v[0].uv * at.x + v[1].uv * at.y + v[2].uv * at.z;
+  o.position = v[0].position * at.x + v[1].position * at.y + v[2].position * at.z;
+  o.tint = v[0].tint;
+  return o;
+}
+cbuffer Light : register(b0) { float4 light; int2 mode; };
+float4 ps(Vertex v) : SV_Target { return v.tint * light * mode.y; }
+)";
+
+static ID3DBlob *compile(const char *entry, const char *target, const char *source = SHADER)
 {
   ID3DBlob *code = nullptr;
-  check(SUCCEEDED(D3DCompile(SHADER, sizeof(SHADER) - 1, "fixture", nullptr, nullptr, entry, target,
-                             0, 0, &code, nullptr)),
+  check(SUCCEEDED(D3DCompile(source, strlen(source), "fixture", nullptr, nullptr, entry, target, 0,
+                             0, &code, nullptr)),
         entry);
   return code;
 }
 
+static ID3D11Buffer *buffer(ID3D11Device *device, UINT bind, const void *data, UINT size)
+{
+  const D3D11_BUFFER_DESC desc = {size, D3D11_USAGE_DEFAULT, bind};
+  const D3D11_SUBRESOURCE_DATA init = {data};
+  ID3D11Buffer *made = nullptr;
+  check(SUCCEEDED(device->CreateBuffer(&desc, &init, &made)), "buffer");
+  return made;
+}
+
+// One mesh that is drawn for different objects, through a viewport off the center.
+static void transforms(RENDERDOC_API_1_6_0 *rdoc, ID3D11Device *device, ID3D11DeviceContext *context,
+                       ID3DUserDefinedAnnotation *mark, ID3D11RenderTargetView *target)
+{
+  ID3DBlob *vsCode = compile("vs", "vs_5_0", TRANSFORMS), *gsCode = compile("gs", "gs_5_0", TRANSFORMS),
+           *hsCode = compile("hs", "hs_5_0", TRANSFORMS), *dsCode = compile("ds", "ds_5_0", TRANSFORMS),
+           *psCode = compile("ps", "ps_5_0", TRANSFORMS);
+  ID3D11VertexShader *vs = nullptr;
+  ID3D11GeometryShader *gs = nullptr;
+  ID3D11HullShader *hs = nullptr;
+  ID3D11DomainShader *ds = nullptr;
+  ID3D11PixelShader *ps = nullptr;
+  ID3D11InputLayout *layout = nullptr;
+  const D3D11_INPUT_ELEMENT_DESC elements[] = {
+      {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+  check(SUCCEEDED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(),
+                                             nullptr, &vs)) &&
+            SUCCEEDED(device->CreateGeometryShader(gsCode->GetBufferPointer(),
+                                                   gsCode->GetBufferSize(), nullptr, &gs)) &&
+            SUCCEEDED(device->CreateHullShader(hsCode->GetBufferPointer(), hsCode->GetBufferSize(),
+                                               nullptr, &hs)) &&
+            SUCCEEDED(device->CreateDomainShader(dsCode->GetBufferPointer(), dsCode->GetBufferSize(),
+                                                 nullptr, &ds)) &&
+            SUCCEEDED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(),
+                                                nullptr, &ps)) &&
+            SUCCEEDED(device->CreateInputLayout(elements, 2, vsCode->GetBufferPointer(),
+                                                vsCode->GetBufferSize(), &layout)),
+        "shaders");
+
+  // The draws start at the second vertex.
+  const float vertexData[5][5] = {{9, 9, 9, 9, 9},
+                                  {-1, -1, 0, 0, 1},
+                                  {-1, 1, 0, 0, 0},
+                                  {1, -1, 0, 1, 1},
+                                  {1, 1, 0, 1, 0}};
+  const unsigned short indexData[6] = {0, 1, 2, 2, 1, 3};
+  struct Draw
+  {
+    UINT first;
+    float offset[3];
+  };
+  const Draw drawData[2] = {{0, {0, 0, 0}}, {2, {0.5f, 0, 1}}};
+  const float cameraData[4][4] = {
+      {0.5f, 0, 0, 0}, {0, 0.5f, 0, 0.125f}, {0, 0, 0.5f, 0.25f}, {0, 0, 1, 2}};
+  // Scaled by n / 2, and moved by n, -n, n / 4. HLSL stores matrices in columns.
+  float objectData[4][5][4] = {};
+  for(int i = 0; i < 4; i++)
+  {
+    const float n = (float)(i + 1);
+    float(&o)[5][4] = objectData[i];
+    o[0][0] = o[1][1] = o[2][2] = n / 2;
+    o[3][0] = n;
+    o[3][1] = -n;
+    o[3][2] = n / 4;
+    o[3][3] = 1;
+    o[4][0] = n / 8;
+    o[4][3] = 1;
+  }
+  struct
+  {
+    float light[4];
+    int mode[4];
+  } lightData = {{1, 0.5f, 0.25f, 1}, {-3, 7, 0, 0}};
+  ID3D11Buffer *vertices = buffer(device, D3D11_BIND_VERTEX_BUFFER, vertexData, sizeof(vertexData));
+  ID3D11Buffer *indices = buffer(device, D3D11_BIND_INDEX_BUFFER, indexData, sizeof(indexData));
+  ID3D11Buffer *draws[2], *camera, *objects, *light;
+  for(int i = 0; i < 2; i++)
+    draws[i] = buffer(device, D3D11_BIND_CONSTANT_BUFFER, &drawData[i], sizeof(Draw));
+  camera = buffer(device, D3D11_BIND_CONSTANT_BUFFER, cameraData, sizeof(cameraData));
+  objects = buffer(device, D3D11_BIND_CONSTANT_BUFFER, objectData, sizeof(objectData));
+  light = buffer(device, D3D11_BIND_CONSTANT_BUFFER, &lightData, sizeof(lightData));
+  D3D11_RASTERIZER_DESC rasterDesc = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+  rasterDesc.DepthClipEnable = TRUE;
+  rasterDesc.ScissorEnable = TRUE;
+  ID3D11RasterizerState *raster = nullptr;
+  check(SUCCEEDED(device->CreateRasterizerState(&rasterDesc, &raster)), "rasterizer state");
+
+  rdoc->StartFrameCapture(nullptr, nullptr);
+  const float black[4] = {0, 0, 0, 1};
+  const D3D11_VIEWPORT viewport = {3, 2, 10, 6.5f, 0.25f, 0.75f};
+  const D3D11_RECT scissor = {4, 3, 12, 8};
+  const UINT stride = sizeof(vertexData[0]), offset = 0;
+  context->OMSetRenderTargets(1, &target, nullptr);
+  context->RSSetState(raster);
+  context->RSSetViewports(1, &viewport);
+  context->RSSetScissorRects(1, &scissor);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->IASetInputLayout(layout);
+  context->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+  context->IASetIndexBuffer(indices, DXGI_FORMAT_R16_UINT, 0);
+  context->VSSetShader(vs, nullptr, 0);
+  context->PSSetShader(ps, nullptr, 0);
+  context->VSSetConstantBuffers(1, 1, &camera);
+  context->VSSetConstantBuffers(3, 1, &objects);
+  context->PSSetConstantBuffers(0, 1, &light);
+  context->ClearRenderTargetView(target, black);
+  mark->BeginEvent(L"Crowd");
+  for(int i = 0; i < 2; i++)
+  {
+    context->VSSetConstantBuffers(0, 1, &draws[i]);
+    context->DrawIndexedInstanced(6, 2, 0, 1, 0);
+  }
+  mark->EndEvent();
+  context->GSSetShader(gs, nullptr, 0);
+  context->DrawIndexedInstanced(6, 2, 0, 1, 0);
+  context->GSSetShader(nullptr, nullptr, 0);
+  context->HSSetShader(hs, nullptr, 0);
+  context->DSSetShader(ds, nullptr, 0);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+  context->DrawIndexedInstanced(6, 2, 0, 1, 0);
+}
+
+static void markers(RENDERDOC_API_1_6_0 *rdoc, ID3D11DeviceContext *context,
+                    ID3DUserDefinedAnnotation *mark, ID3D11VertexShader *vs, ID3D11PixelShader *ps,
+                    ID3D11ComputeShader *cs, ID3D11RenderTargetView *target, ID3D11Buffer *indices,
+                    ID3D11Buffer *args, ID3D11UnorderedAccessView *uav)
+{
+  rdoc->StartFrameCapture(nullptr, nullptr);
+  const float black[4] = {0, 0, 0, 1};
+  const D3D11_VIEWPORT viewport = {0, 0, 16, 16, 0, 1};
+  context->OMSetRenderTargets(1, &target, nullptr);
+  context->RSSetViewports(1, &viewport);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->IASetIndexBuffer(indices, DXGI_FORMAT_R16_UINT, 0);
+  context->VSSetShader(vs, nullptr, 0);
+  context->PSSetShader(ps, nullptr, 0);
+  context->ClearRenderTargetView(target, black);
+  mark->BeginEvent(L"Scene");
+  mark->BeginEvent(L"Characters \u00e9\"");
+  // Two draws that only differ by their instances.
+  context->DrawIndexedInstanced(6, 3, 6, 1, 0);
+  context->DrawIndexedInstanced(6, 4, 6, 1, 3);
+  mark->EndEvent();
+  mark->SetMarker(L"Checkpoint");
+  context->DrawInstancedIndirect(args, 0);
+  mark->EndEvent();
+  mark->BeginEvent(L"Compute");
+  context->CSSetShader(cs, nullptr, 0);
+  context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+  context->Dispatch(4, 2, 1);
+  mark->EndEvent();
+  context->Draw(3, 0);
+}
+
 int main(int argc, char **argv)
 {
-  check(argc == 2, "usage");
+  check(argc == 3, "usage");
+  const bool isTransforms = strcmp(argv[2], "transforms") == 0;
 
   // A program that is captured listens for RenderDoc on the first free one of these ports. Here all
   // of them are taken, and since nothing listens on them, the firewall does not ask either.
@@ -123,31 +324,10 @@ int main(int argc, char **argv)
             SUCCEEDED(device->CreateUnorderedAccessView(output, &uavDesc, &uav)),
         "buffers");
 
-  rdoc->StartFrameCapture(nullptr, nullptr);
-  const float black[4] = {0, 0, 0, 1};
-  const D3D11_VIEWPORT viewport = {0, 0, 16, 16, 0, 1};
-  context->OMSetRenderTargets(1, &target, nullptr);
-  context->RSSetViewports(1, &viewport);
-  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  context->IASetIndexBuffer(indices, DXGI_FORMAT_R16_UINT, 0);
-  context->VSSetShader(vs, nullptr, 0);
-  context->PSSetShader(ps, nullptr, 0);
-  context->ClearRenderTargetView(target, black);
-  mark->BeginEvent(L"Scene");
-  mark->BeginEvent(L"Characters \u00e9\"");
-  // Two draws that only differ by their instances.
-  context->DrawIndexedInstanced(6, 3, 6, 1, 0);
-  context->DrawIndexedInstanced(6, 4, 6, 1, 3);
-  mark->EndEvent();
-  mark->SetMarker(L"Checkpoint");
-  context->DrawInstancedIndirect(args, 0);
-  mark->EndEvent();
-  mark->BeginEvent(L"Compute");
-  context->CSSetShader(cs, nullptr, 0);
-  context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-  context->Dispatch(4, 2, 1);
-  mark->EndEvent();
-  context->Draw(3, 0);
+  if(isTransforms)
+    transforms(rdoc, device, context, mark, target);
+  else
+    markers(rdoc, context, mark, vs, ps, cs, target, indices, args, uav);
   check(rdoc->EndFrameCapture(nullptr, nullptr) == 1, "EndFrameCapture");
 
   char path[1024];

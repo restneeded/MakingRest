@@ -1,7 +1,10 @@
-// Lists the actions of a RenderDoc capture (.rdc) as JSON, with the replay API of the pinned
-// renderdoc.dll. scripts/build-renderdoc.ps1 compiles this and puts it next to that DLL.
+// Lists the actions of a RenderDoc capture (.rdc) as JSON, or describes one draw of it, with the
+// replay API of the pinned renderdoc.dll. scripts/build-renderdoc.ps1 compiles this and puts it next
+// to that DLL.
 //
 //   render_capture.exe <capture> <output.json> <renderdoc log> <after> <limit> <all|draws>
+//   render_capture.exe <capture> <output.json> <renderdoc log> draw <event> <instance+instance...>
+//     <view> <vs|gs> <after vertex> <vertex limit> <first array element> <array elements> <raw bytes>
 //
 // The output is a file, since RenderDoc logs to stdout and stderr. It has either `result` or
 // `error`, and the exit code is 0 for both. Any other exit code means that there is no answer.
@@ -13,11 +16,21 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "renderdoc_replay.h"
+
+// PipeState is only declared in the headers, and the DLL does not export it. Each user compiles it.
+template <>
+rdcstr DoStringise(const uint32_t &el)
+{
+  return rdcstr(std::to_string(el).c_str());
+}
+#include "pipestate.inl"
 
 // Without this export renderdoc.dll takes the process for a game: it hooks the graphics APIs and
 // listens on the network.
@@ -32,6 +45,21 @@ const uint64_t MAX_LIMIT = 200;
 const size_t MAX_NAME = 512;
 const size_t MAX_PARENTS = 32;
 const size_t MAX_MESSAGE = 1000;
+
+// Of `draw`. What is left out because of one of these is counted in the answer.
+const size_t MAX_INSTANCES = 16;
+const uint64_t MAX_VERTICES = 4096;
+const uint64_t MAX_MESH_BYTES = 1 << 20;    // of all instances together
+const uint64_t MAX_GAP = 4096;              // between vertices that are read at once
+const uint64_t MAX_ELEMENTS = 256;
+const size_t MAX_BLOCKS = 128;
+const uint64_t MAX_BLOCK_BYTES = 1 << 20;
+const uint64_t MAX_RAW_BYTES = 16384;
+const uint64_t FALLBACK_RAW_BYTES = 4096;
+const size_t MAX_DEPTH = 8;
+const size_t MAX_VARIABLES = 16384;
+const uint64_t MAX_REFLECTED = 1 << 18;
+const uint32_t MAX_VIEWPORTS = 16;
 
 // Cut at a whole character, with anything that is not UTF-8 replaced, so that it is valid JSON.
 std::string quote(const char *data, size_t size, size_t most)
@@ -294,23 +322,48 @@ const char *apiName(GraphicsAPI api)
   return "unknown";
 }
 
-bool list(const rdcstr &path, uint64_t after, uint64_t limit, bool drawsOnly, std::string &out,
-          Refusal &refused)
+// A capture that is open for replay.
+struct Session
 {
   ICaptureFile *file = RENDERDOC_OpenCaptureFile();
-  struct CloseFile
-  {
-    ICaptureFile *file;
-    ~CloseFile() { file->Shutdown(); }
-  } closeFile{file};
+  IReplayController *replay = nullptr;
+  rdcstr driver;
+  ReplaySupport support = ReplaySupport::Unsupported;
+  std::vector<Flat> all;
 
+  Session() = default;
+  Session(const Session &) = delete;
+  Session &operator=(const Session &) = delete;
+  ~Session()
+  {
+    if(replay)
+      replay->Shutdown();
+    file->Shutdown();
+  }
+
+  bool open(const rdcstr &path, Refusal &refused);
+  bool healthy(Refusal &refused) const;
+  std::string summary() const;
+};
+
+// Most of the replay API has no result of its own.
+bool Session::healthy(Refusal &refused) const
+{
+  const ResultDetails result = replay->GetFatalErrorStatus();
+  if(!result.OK())
+    refused = refusal(result);
+  return result.OK();
+}
+
+bool Session::open(const rdcstr &path, Refusal &refused)
+{
   ResultDetails result = file->OpenFile(path, "rdc", nullptr);
   if(!result.OK())
   {
     refused = refusal(result);
     return false;
   }
-  const rdcstr driver = file->DriverName();
+  driver = file->DriverName();
   if(driver == "Image")
   {
     refused = {"not_capture", "it is an image, not a capture of a frame"};
@@ -321,7 +374,7 @@ bool list(const rdcstr &path, uint64_t after, uint64_t limit, bool drawsOnly, st
     refused = {"malformed", "it has no frame"};
     return false;
   }
-  const ReplaySupport support = file->LocalReplaySupport();
+  support = file->LocalReplaySupport();
   if(support == ReplaySupport::Unsupported)
   {
     refused = {"backend", "RenderDoc cannot replay " + std::string(driver.c_str()) + " captures on this PC"};
@@ -342,23 +395,16 @@ bool list(const rdcstr &path, uint64_t after, uint64_t limit, bool drawsOnly, st
     refused = refusal(opened.first);
     return false;
   }
-  IReplayController *replay = opened.second;
-  struct CloseReplay
-  {
-    IReplayController *replay;
-    ~CloseReplay() { replay->Shutdown(); }
-  } closeReplay{replay};
-
-  result = replay->GetFatalErrorStatus();
-  if(!result.OK())
-  {
-    refused = refusal(result);
+  replay = opened.second;
+  if(!healthy(refused))
     return false;
-  }
+  all = flatten(replay->GetRootActions());
+  return true;
+}
 
+std::string Session::summary() const
+{
   const APIProperties api = replay->GetAPIProperties();
-  const SDFile &structured = replay->GetStructuredFile();
-  const std::vector<Flat> all = flatten(replay->GetRootActions());
 
   uint64_t draws = 0, instances = 0, dispatches = 0, markers = 0;
   for(const Flat &flat : all)
@@ -375,7 +421,7 @@ bool list(const rdcstr &path, uint64_t after, uint64_t limit, bool drawsOnly, st
       markers++;
   }
 
-  out = "\"capture\":{\"driver\":" + quote(driver);
+  std::string out = "\"capture\":{\"driver\":" + quote(driver);
   out += ",\"api\":\"" + std::string(apiName(api.pipelineType)) + "\"";
   out += ",\"replay_api\":\"" + std::string(apiName(api.localRenderer)) + "\"";
   out += ",\"software_gpu\":" + boolean(api.vendor == GPUVendor::Software);
@@ -387,6 +433,14 @@ bool list(const rdcstr &path, uint64_t after, uint64_t limit, bool drawsOnly, st
   out += ",\"draw_instances\":" + std::to_string(instances);
   out += ",\"dispatches\":" + std::to_string(dispatches);
   out += ",\"markers\":" + std::to_string(markers) + "}";
+  return out;
+}
+
+bool list(const Session &session, uint64_t after, uint64_t limit, bool drawsOnly, std::string &out)
+{
+  const SDFile &structured = session.replay->GetStructuredFile();
+  const std::vector<Flat> &all = session.all;
+  out = session.summary();
 
   // `after` counts all actions, so a cursor means the same with and without the filter.
   out += ",\"items\":[";
@@ -410,6 +464,638 @@ bool list(const rdcstr &path, uint64_t after, uint64_t limit, bool drawsOnly, st
   return true;
 }
 
+struct DrawRequest
+{
+  uint64_t event = 0;
+  std::vector<uint32_t> instances;
+  uint64_t view = 0;
+  bool geometry = false;
+  uint64_t after = 0, limit = 0;
+  uint64_t firstElement = 0, elements = 0;
+  uint64_t rawBytes = 0;
+};
+
+// JSON has no number for these.
+std::string real(double value, int digits)
+{
+  if(std::isnan(value))
+    return "\"nan\"";
+  if(std::isinf(value))
+    return value > 0 ? "\"inf\"" : "\"-inf\"";
+  char text[40];
+  snprintf(text, sizeof(text), "%.*g", digits, value);
+  return text;
+}
+
+// Enough digits to get the same float back.
+std::string real(float value)
+{
+  return real((double)value, 9);
+}
+
+// RenderDoc prints these as ResourceId::<number>, but does not export how.
+uint64_t idOf(ResourceId id)
+{
+  uint64_t value = 0;
+  static_assert(sizeof(id) == sizeof(value), "a ResourceId is a number");
+  memcpy(&value, &id, sizeof(value));
+  return value;
+}
+
+std::string idOrNull(ResourceId id)
+{
+  return id == ResourceId() ? "null" : std::to_string(idOf(id));
+}
+
+const char *typeName(VarType type)
+{
+  switch(type)
+  {
+    case VarType::Float: return "float";
+    case VarType::Double: return "double";
+    case VarType::Half: return "half";
+    case VarType::SInt: return "int";
+    case VarType::UInt: return "uint";
+    case VarType::SShort: return "short";
+    case VarType::UShort: return "ushort";
+    case VarType::SLong: return "long";
+    case VarType::ULong: return "ulong";
+    case VarType::SByte: return "byte";
+    case VarType::UByte: return "ubyte";
+    case VarType::Bool: return "bool";
+    case VarType::Enum: return "enum";
+    case VarType::Struct: return "struct";
+    case VarType::GPUPointer: return "pointer";
+    case VarType::ConstantBlock:
+    case VarType::ReadOnlyResource:
+    case VarType::ReadWriteResource:
+    case VarType::Sampler: return "resource";
+    default: return "unknown";
+  }
+}
+
+const char *stageName(ShaderStage stage)
+{
+  switch(stage)
+  {
+    case ShaderStage::Vertex: return "vertex";
+    case ShaderStage::Hull: return "hull";
+    case ShaderStage::Domain: return "domain";
+    case ShaderStage::Geometry: return "geometry";
+    case ShaderStage::Pixel: return "pixel";
+    default: return "other";
+  }
+}
+
+const char *topologyName(Topology topology)
+{
+  switch(topology)
+  {
+    case Topology::PointList: return "point_list";
+    case Topology::LineList: return "line_list";
+    case Topology::LineStrip: return "line_strip";
+    case Topology::LineLoop: return "line_loop";
+    case Topology::TriangleList: return "triangle_list";
+    case Topology::TriangleStrip: return "triangle_strip";
+    case Topology::TriangleFan: return "triangle_fan";
+    case Topology::LineList_Adj: return "line_list_adjacency";
+    case Topology::LineStrip_Adj: return "line_strip_adjacency";
+    case Topology::TriangleList_Adj: return "triangle_list_adjacency";
+    case Topology::TriangleStrip_Adj: return "triangle_strip_adjacency";
+    default: return "unknown";
+  }
+}
+
+const char *builtinName(ShaderBuiltin builtin)
+{
+  switch(builtin)
+  {
+    case ShaderBuiltin::Undefined: return "null";
+    case ShaderBuiltin::Position: return "\"position\"";
+    case ShaderBuiltin::PointSize: return "\"point_size\"";
+    case ShaderBuiltin::ClipDistance: return "\"clip_distance\"";
+    case ShaderBuiltin::CullDistance: return "\"cull_distance\"";
+    case ShaderBuiltin::RTIndex: return "\"render_target_index\"";
+    case ShaderBuiltin::ViewportIndex: return "\"viewport_index\"";
+    default: return "\"other\"";
+  }
+}
+
+// One output of a shader, where RenderDoc stores it in a vertex.
+struct Column
+{
+  const SigParameter *signature;
+  uint32_t components, size;
+  uint64_t offset;
+};
+
+// The layout is not part of MeshFormat. This is how RenderDoc's own mesh view works it out.
+std::vector<Column> columnsOf(const ShaderReflection &shader, const PipeState &pipe,
+                              MeshDataStage stage, uint64_t &size)
+{
+  const uint32_t stream = (uint32_t)std::max(pipe.GetRasterizedStream(), 0);
+  std::vector<Column> columns;
+  for(const SigParameter &signature : shader.outputSignature)
+  {
+    if(stage == MeshDataStage::GSOut && signature.stream != stream)
+      continue;
+    const bool position = signature.systemValue == ShaderBuiltin::Position;
+    const Column column = {&signature, position ? 4u : signature.compCount,
+                           VarTypeByteSize(signature.varType) > 4 ? 8u : 4u, 0};
+    // The position comes first, and the others keep their order.
+    columns.insert(position ? columns.begin() : columns.end(), column);
+  }
+  size = 0;
+  for(Column &column : columns)
+  {
+    if(pipe.HasAlignedPostVSData(stage) && column.components > 1)
+    {
+      const uint64_t align = (column.components == 2 ? 2 : 4) * column.size;
+      size = (size + align - 1) / align * align;
+    }
+    column.offset = size;
+    size += (uint64_t)column.components * column.size;
+  }
+  return columns;
+}
+
+template <typename T>
+T load(const byte *data)
+{
+  T value;
+  memcpy(&value, data, sizeof(value));
+  return value;
+}
+
+// Outputs narrower than 32 bits are stored with 32.
+std::string component(VarType type, const byte *data)
+{
+  switch(type)
+  {
+    case VarType::Double: return real(load<double>(data), 17);
+    case VarType::SLong: return std::to_string(load<int64_t>(data));
+    case VarType::ULong:
+    case VarType::GPUPointer: return std::to_string(load<uint64_t>(data));
+    case VarType::SInt:
+    case VarType::SShort:
+    case VarType::SByte: return std::to_string(load<int32_t>(data));
+    case VarType::UInt:
+    case VarType::UShort:
+    case VarType::UByte:
+    case VarType::Bool:
+    case VarType::Enum: return std::to_string(load<uint32_t>(data));
+    default: return real(load<float>(data));
+  }
+}
+
+bool mesh(const Session &session, const DrawRequest &request, uint32_t instance, std::string &out,
+          Refusal &refused)
+{
+  IReplayController *replay = session.replay;
+  const PipeState &pipe = replay->GetPipelineState();
+  const MeshDataStage stage = request.geometry ? MeshDataStage::GSOut : MeshDataStage::VSOut;
+  const MeshFormat format = replay->GetPostVSData(instance, (uint32_t)request.view, stage);
+  if(!session.healthy(refused))
+    return false;
+  const std::string where = "instance " + std::to_string(instance) + ": ";
+  if(format.vertexResourceId == ResourceId())
+  {
+    refused = {"mesh_data", where + (format.status.empty() ? "RenderDoc has no vertices for it"
+                                                           : std::string(format.status.c_str()))};
+    return false;
+  }
+
+  const ShaderReflection *shader =
+      pipe.GetShaderReflection(request.geometry ? ShaderStage::Geometry : ShaderStage::Vertex);
+  uint64_t size = 0;
+  std::vector<Column> columns;
+  if(shader)
+    columns = columnsOf(*shader, pipe, stage, size);
+  const uint64_t stride = format.vertexByteStride;
+  const uint64_t budget = MAX_MESH_BYTES / request.instances.size();
+  if(columns.empty() || size > stride || stride > budget)
+  {
+    refused = {"mesh_data", where + "the outputs of the shader do not match a vertex of " +
+                                std::to_string(stride) + " bytes"};
+    return false;
+  }
+
+  const uint64_t total = format.numIndices;
+  const uint64_t after = std::min(request.after, total);
+  const uint64_t count = std::min({total - after, request.limit, budget / stride});
+
+  // The vertex for each place in the draw, or NONE where a strip starts again.
+  std::vector<size_t> vertices((size_t)count);
+  const uint64_t width = format.indexResourceId == ResourceId() ? 0 : format.indexByteStride;
+  if(width != 0 && count != 0)
+  {
+    const bytebuf data =
+        replay->GetBufferData(format.indexResourceId, format.indexByteOffset + after * width, count * width);
+    if(!session.healthy(refused))
+      return false;
+    if((width != 1 && width != 2 && width != 4) || data.size() < count * width)
+    {
+      refused = {"mesh_data", where + "its indices cannot be read"};
+      return false;
+    }
+    const uint32_t restart = pipe.GetRestartIndex() & (uint32_t)((1ull << (8 * width)) - 1);
+    for(size_t i = 0; i < count; i++)
+    {
+      uint32_t index = 0;
+      memcpy(&index, data.data() + i * width, (size_t)width);
+      const int64_t vertex = (int64_t)index + format.baseVertex;
+      if(pipe.IsRestartEnabled() && index == restart)
+        vertices[i] = NONE;
+      else if(vertex >= 0)
+        vertices[i] = (size_t)vertex;
+      else
+      {
+        refused = {"mesh_data", where + "it has an index before its first vertex"};
+        return false;
+      }
+    }
+  }
+  else
+  {
+    for(size_t i = 0; i < count; i++)
+      vertices[i] = (size_t)after + i;
+  }
+
+  // Each vertex is read once, with its neighbours.
+  std::vector<size_t> wanted;
+  for(size_t vertex : vertices)
+    if(vertex != NONE)
+      wanted.push_back(vertex);
+  std::sort(wanted.begin(), wanted.end());
+  wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+  std::vector<byte> read(wanted.size() * (size_t)stride);
+  for(size_t from = 0; from < wanted.size();)
+  {
+    size_t to = from + 1;
+    while(to < wanted.size() && (wanted[to] - wanted[to - 1] - 1) * stride <= MAX_GAP)
+      to++;
+    const uint64_t length = (wanted[to - 1] - wanted[from] + 1) * stride;
+    const uint64_t offset = wanted[from] * stride;
+    bytebuf data;
+    if(offset <= format.vertexByteSize && length <= format.vertexByteSize - offset)
+      data = replay->GetBufferData(format.vertexResourceId, format.vertexByteOffset + offset, length);
+    if(!session.healthy(refused))
+      return false;
+    if(data.size() < length)
+    {
+      refused = {"mesh_data", where + "its vertices cannot be read"};
+      return false;
+    }
+    for(size_t i = from; i < to; i++)
+      memcpy(&read[i * (size_t)stride], data.data() + (wanted[i] - wanted[from]) * stride, (size_t)stride);
+    from = to;
+  }
+
+  out += "{\"event_id\":" + std::to_string(request.event);
+  out += ",\"instance\":" + std::to_string(instance);
+  out += ",\"view\":" + std::to_string(request.view);
+  out += ",\"stage\":\"" + std::string(request.geometry ? "gs" : "vs") + "\"";
+  out += ",\"topology\":\"" + std::string(topologyName(format.topology)) + "\"";
+  out += ",\"vertex_count\":" + std::to_string(total);
+  out += ",\"attributes\":[";
+  for(size_t i = 0; i < columns.size(); i++)
+  {
+    const SigParameter &signature = *columns[i].signature;
+    out += i ? ",{" : "{";
+    out += "\"name\":" + quote(signature.varName.empty() ? signature.semanticName : signature.varName);
+    out += ",\"semantic_index\":" + std::to_string(signature.semanticIndex);
+    out += ",\"system_value\":" + std::string(builtinName(signature.systemValue));
+    out += ",\"type\":\"" + std::string(typeName(signature.varType)) + "\"";
+    out += ",\"components\":" + std::to_string(columns[i].components) + "}";
+  }
+  out += "],\"vertices\":[";
+  for(size_t i = 0; i < count; i++)
+  {
+    out += i ? ",{" : "{";
+    out += "\"element\":" + std::to_string(after + i);
+    if(vertices[i] == NONE)
+    {
+      out += ",\"vertex\":null,\"values\":[]}";
+      continue;
+    }
+    out += ",\"vertex\":" + std::to_string(vertices[i]) + ",\"values\":[";
+    const size_t at = std::lower_bound(wanted.begin(), wanted.end(), vertices[i]) - wanted.begin();
+    const byte *vertex = &read[at * (size_t)stride];
+    for(size_t k = 0; k < columns.size(); k++)
+    {
+      out += k ? ",[" : "[";
+      for(uint32_t c = 0; c < columns[k].components; c++)
+      {
+        out += c ? "," : "";
+        out += component(columns[k].signature->varType,
+                         vertex + columns[k].offset + (uint64_t)c * columns[k].size);
+      }
+      out += "]";
+    }
+    out += "]}";
+  }
+  const bool more = request.limit != 0 && after + count < total;
+  out += "],\"next\":" + (more ? std::to_string(after + count) : "null") + "}";
+  return true;
+}
+
+// How many values a block has with all its arrays, or more than MAX_REFLECTED.
+uint64_t reflected(const rdcarray<ShaderConstant> &constants, size_t depth = 0)
+{
+  uint64_t count = 0;
+  for(const ShaderConstant &constant : constants)
+  {
+    uint64_t each = 1;
+    if(!constant.type.members.empty())
+      each += depth == 32 ? MAX_REFLECTED : reflected(constant.type.members, depth + 1);
+    count += each * std::max(constant.type.elements, 1u);
+    if(count > MAX_REFLECTED)
+      return MAX_REFLECTED + 1;
+  }
+  return count;
+}
+
+std::string constant(const ShaderVariable &variable, size_t at)
+{
+  const ShaderValue &value = variable.value;
+  switch(variable.type)
+  {
+    case VarType::Float: return real(value.f32v[at]);
+    case VarType::Double: return real(value.f64v[at], 17);
+    case VarType::Half: return real((float)value.f16v[at]);
+    case VarType::SInt: return std::to_string(value.s32v[at]);
+    case VarType::SShort: return std::to_string(value.s16v[at]);
+    case VarType::UShort: return std::to_string(value.u16v[at]);
+    case VarType::SLong: return std::to_string(value.s64v[at]);
+    case VarType::ULong:
+    case VarType::GPUPointer: return std::to_string(value.u64v[at]);
+    case VarType::SByte: return std::to_string((int)value.s8v[at]);
+    case VarType::UByte: return std::to_string((unsigned)value.u8v[at]);
+    default: return std::to_string(value.u32v[at]);
+  }
+}
+
+// `left` is how many more variables the answer can have. Only the outermost array on the way to a
+// variable starts at the element that was asked for, since that is the one that is per instance.
+void describe(const ShaderVariable &variable, const DrawRequest &request, size_t depth, bool inArray,
+              size_t &left, std::string &out)
+{
+  left--;
+  const bool isMatrix = variable.rows > 1 && variable.columns > 1;
+  out += "{\"name\":" + quote(variable.name);
+  out += ",\"type\":\"" + std::string(typeName(variable.type)) + "\"";
+  out += ",\"rows\":" + std::to_string(variable.rows);
+  out += ",\"columns\":" + std::to_string(variable.columns);
+  out += ",\"row_major\":" + (isMatrix ? boolean(variable.RowMajor()) : std::string("null"));
+
+  // In rows, whichever way the matrix is stored. Nothing if it is past the end of the buffer.
+  const size_t count = (size_t)variable.rows * variable.columns;
+  const bool truncated = ((uint32_t)variable.flags & (uint32_t)ShaderVariableFlags::Truncated) != 0;
+  const std::string type = typeName(variable.type);
+  if(count == 0 || count > 16 || truncated || type == "resource" || type == "unknown" || type == "struct")
+  {
+    out += ",\"values\":null";
+  }
+  else
+  {
+    out += ",\"values\":[";
+    for(size_t i = 0; i < count; i++)
+      out += (i ? "," : "") + constant(variable, i);
+    out += "]";
+  }
+
+  const size_t size = variable.members.size();
+  const bool isArray = size != 0 && variable.members[0].name == variable.name + "[0]";
+  size_t at = isArray && !inArray ? (size_t)std::min<uint64_t>(request.firstElement, size) : 0;
+  const size_t end = isArray ? at + (size_t)std::min<uint64_t>(request.elements, size - at) : size;
+  out += ",\"elements\":" + (isArray ? std::to_string(size) : std::string("null"));
+  out += ",\"members\":[";
+  size_t shown = 0;
+  for(; at < end && depth + 1 < MAX_DEPTH && left != 0; at++, shown++)
+  {
+    out += shown ? "," : "";
+    describe(variable.members[at], request, depth + 1, inArray || isArray, left, out);
+  }
+  out += "],\"members_omitted\":" + std::to_string(size - shown) + "}";
+}
+
+std::string hex(const bytebuf &data, size_t most)
+{
+  static const char DIGITS[] = "0123456789abcdef";
+  std::string out;
+  for(size_t i = 0; i < std::min((size_t)data.size(), most); i++)
+  {
+    out += DIGITS[data[i] >> 4];
+    out += DIGITS[data[i] & 15];
+  }
+  return out;
+}
+
+// `used` is null for a block that the shader declares and nothing is known to be bound to.
+bool block(const Session &session, const DrawRequest &request, const ShaderReflection &shader,
+           ShaderStage stage, uint32_t slot, const UsedDescriptor *used, size_t &left, std::string &out,
+           Refusal &refused)
+{
+  IReplayController *replay = session.replay;
+  const PipeState &pipe = replay->GetPipelineState();
+  const ConstantBlock &declared = shader.constantBlocks[slot];
+  const Descriptor descriptor = used ? used->descriptor : Descriptor();
+  const bool bound = descriptor.resource != ResourceId();
+  // The binding can be larger than the block, and the block than the binding.
+  const uint64_t length =
+      !bound ? 0
+             : declared.byteSize ? std::min<uint64_t>(descriptor.byteSize, declared.byteSize)
+                                 : descriptor.byteSize;
+
+  const char *undecoded = nullptr;
+  rdcarray<ShaderVariable> variables;
+  if(!bound && declared.bufferBacked)
+    undecoded = "unbound";
+  else if(declared.variables.empty())
+    undecoded = "no_reflection";
+  else if(length > MAX_BLOCK_BYTES || reflected(declared.variables) > MAX_REFLECTED)
+    undecoded = "too_large";
+  else
+    variables = replay->GetCBufferVariableContents(pipe.GetGraphicsPipelineObject(), shader.resourceId,
+                                                   stage, pipe.GetShaderEntryPoint(stage), slot,
+                                                   descriptor.resource, descriptor.byteOffset, length);
+  if(!session.healthy(refused))
+    return false;
+  if(!undecoded && variables.empty())
+    undecoded = "no_reflection";
+
+  out += "{\"stage\":\"" + std::string(stageName(stage)) + "\"";
+  out += ",\"shader\":" + std::to_string(idOf(shader.resourceId));
+  out += ",\"slot\":" + std::to_string(slot);
+  out += ",\"name\":" + quote(declared.name);
+  out += ",\"register\":" + std::to_string(declared.fixedBindNumber);
+  out += ",\"space\":" + std::to_string(declared.fixedBindSetOrSpace);
+  out += ",\"array_element\":" + std::to_string(used ? used->access.arrayElement : 0);
+  out += ",\"used\":" + boolean(used && !used->access.staticallyUnused);
+  out += ",\"buffer\":" + idOrNull(descriptor.resource);
+  out += ",\"byte_offset\":" + std::to_string(bound ? descriptor.byteOffset : 0);
+  out += ",\"declared_bytes\":" + std::to_string(declared.byteSize);
+  out += ",\"undecoded\":" + (undecoded ? "\"" + std::string(undecoded) + "\"" : std::string("null"));
+  out += ",\"variables\":[";
+  size_t shown = 0;
+  for(; shown < variables.size() && left != 0; shown++)
+  {
+    out += shown ? "," : "";
+    describe(variables[shown], request, 0, false, left, out);
+  }
+  out += "],\"variables_omitted\":" + std::to_string(variables.size() - shown);
+
+  const uint64_t most = undecoded ? std::max(request.rawBytes, FALLBACK_RAW_BYTES) : request.rawBytes;
+  const uint64_t size = std::min(length, most);
+  if(size != 0)
+  {
+    const bytebuf data = replay->GetBufferData(descriptor.resource, descriptor.byteOffset, size);
+    if(!session.healthy(refused))
+      return false;
+    out += ",\"raw\":{\"hex\":\"" + hex(data, (size_t)size) + "\"";
+    out += ",\"truncated\":" + boolean(length > size) + "}}";
+  }
+  else
+  {
+    out += ",\"raw\":null}";
+  }
+  return true;
+}
+
+bool constants(const Session &session, const DrawRequest &request, std::string &out, Refusal &refused)
+{
+  const PipeState &pipe = session.replay->GetPipelineState();
+  size_t count = 0, omitted = 0, left = MAX_VARIABLES;
+  out += ",\"constants\":[";
+  for(ShaderStage stage : {ShaderStage::Vertex, ShaderStage::Hull, ShaderStage::Domain,
+                           ShaderStage::Geometry, ShaderStage::Pixel})
+  {
+    const ShaderReflection *shader = pipe.GetShaderReflection(stage);
+    if(!shader)
+      continue;
+    const rdcarray<UsedDescriptor> used = pipe.GetConstantBlocks(stage);
+    for(uint32_t slot = 0; slot < shader->constantBlocks.size(); slot++)
+    {
+      std::vector<const UsedDescriptor *> bindings;
+      for(const UsedDescriptor &descriptor : used)
+        if(descriptor.access.index == slot)
+          bindings.push_back(&descriptor);
+      if(bindings.empty())
+        bindings.push_back(nullptr);
+      for(const UsedDescriptor *binding : bindings)
+      {
+        if(count == MAX_BLOCKS)
+        {
+          omitted++;
+          continue;
+        }
+        out += count ? "," : "";
+        if(!block(session, request, *shader, stage, slot, binding, left, out, refused))
+          return false;
+        count++;
+      }
+    }
+  }
+  out += "],\"constants_omitted\":" + std::to_string(omitted);
+  return true;
+}
+
+// Those that are set. There is no count that all APIs have, but the rest are empty.
+std::string viewports(const PipeState &pipe)
+{
+  std::string out = ",\"viewports\":[";
+  bool first = true;
+  for(uint32_t i = 0; i < MAX_VIEWPORTS; i++)
+  {
+    const Viewport viewport = pipe.GetViewport(i);
+    if(viewport.width == 0 && viewport.height == 0)
+      continue;
+    const Scissor scissor = pipe.GetScissor(i);
+    out += first ? "{" : ",{";
+    first = false;
+    out += "\"index\":" + std::to_string(i);
+    out += ",\"enabled\":" + boolean(viewport.enabled);
+    out += ",\"x\":" + real(viewport.x) + ",\"y\":" + real(viewport.y);
+    out += ",\"width\":" + real(viewport.width) + ",\"height\":" + real(viewport.height);
+    out += ",\"min_depth\":" + real(viewport.minDepth) + ",\"max_depth\":" + real(viewport.maxDepth);
+    out += ",\"scissor\":{\"enabled\":" + boolean(scissor.enabled);
+    out += ",\"x\":" + std::to_string(scissor.x) + ",\"y\":" + std::to_string(scissor.y);
+    out += ",\"width\":" + std::to_string(scissor.width);
+    out += ",\"height\":" + std::to_string(scissor.height) + "}}";
+  }
+  return out + "]";
+}
+
+bool draw(const Session &session, const DrawRequest &request, std::string &out, Refusal &refused)
+{
+  size_t at = 0;
+  while(at < session.all.size() && session.all[at].action->eventId != request.event)
+    at++;
+  const std::string event = "event " + std::to_string(request.event);
+  if(at == session.all.size())
+  {
+    refused = {"no_event", "no action has the " + event};
+    return false;
+  }
+  const ActionDescription &action = *session.all[at].action;
+  if(!isDraw(action))
+  {
+    refused = {"not_draw", event + " is of the kind " + kind(action) + ", not a draw"};
+    return false;
+  }
+  if(has(action.flags, ActionFlags::MeshDispatch))
+  {
+    refused = {"mesh_shader", event + " is drawn with mesh shaders"};
+    return false;
+  }
+  for(uint32_t instance : request.instances)
+  {
+    if(instance >= instancesOf(action))
+    {
+      refused = {"instance_range", event + " has " + std::to_string(instancesOf(action)) +
+                                       " instances, and no instance " + std::to_string(instance)};
+      return false;
+    }
+  }
+
+  session.replay->SetFrameEvent((uint32_t)request.event, true);
+  if(!session.healthy(refused))
+    return false;
+  const PipeState &pipe = session.replay->GetPipelineState();
+  if(pipe.IsTessellationEnabled())
+  {
+    refused = {"tessellation", event + " is drawn with tessellation"};
+    return false;
+  }
+  if(request.view >= pipe.MultiviewBroadcastCount())
+  {
+    refused = {"view_range", event + " has " + std::to_string(pipe.MultiviewBroadcastCount()) +
+                                 " views, and no view " + std::to_string(request.view)};
+    return false;
+  }
+  if(request.geometry && pipe.GetShader(ShaderStage::Geometry) == ResourceId())
+  {
+    refused = {"stage_missing", event + " has no geometry shader"};
+    return false;
+  }
+
+  out = session.summary();
+  out += ",\"action\":" + describe(session.all, at, session.replay->GetStructuredFile());
+  out += viewports(pipe);
+  // Before the mesh, since that is made with draws of its own.
+  if(!constants(session, request, out, refused))
+    return false;
+  out += ",\"meshes\":[";
+  for(size_t i = 0; i < request.instances.size(); i++)
+  {
+    out += i ? "," : "";
+    if(!mesh(session, request, request.instances[i], out, refused))
+      return false;
+  }
+  out += "]";
+  return true;
+}
+
 std::string utf8(const wchar_t *text)
 {
   const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
@@ -429,6 +1115,32 @@ bool number(const wchar_t *text, uint64_t &value)
   return *end == 0 && errno == 0;
 }
 
+bool parseDraw(int argc, wchar_t **argv, DrawRequest &request)
+{
+  if(argc != 14 || std::wstring(argv[4]) != L"draw")
+    return false;
+  const std::wstring stage = argv[8];
+  request.geometry = stage == L"gs";
+  std::wstring rest = argv[6];
+  for(bool last = false; !last;)
+  {
+    const size_t plus = rest.find(L'+');
+    last = plus == std::wstring::npos;
+    uint64_t instance = 0;
+    if(!number(rest.substr(0, plus).c_str(), instance) || instance > UINT32_MAX)
+      return false;
+    request.instances.push_back((uint32_t)instance);
+    rest = last ? L"" : rest.substr(plus + 1);
+  }
+  return (request.geometry || stage == L"vs") && request.instances.size() <= MAX_INSTANCES &&
+         number(argv[5], request.event) && request.event <= UINT32_MAX &&
+         number(argv[7], request.view) && request.view <= UINT32_MAX &&
+         number(argv[9], request.after) && number(argv[10], request.limit) &&
+         request.limit <= MAX_VERTICES && number(argv[11], request.firstElement) &&
+         number(argv[12], request.elements) && request.elements <= MAX_ELEMENTS &&
+         number(argv[13], request.rawBytes) && request.rawBytes <= MAX_RAW_BYTES;
+}
+
 // RenderDoc starts renderdoccmd.exe for crashes and compilers for shaders. None of that is wanted.
 bool forbidChildren()
 {
@@ -446,10 +1158,15 @@ int wmain(int argc, wchar_t **argv)
 {
   uint64_t after = 0, limit = 0;
   const std::wstring filter = argc == 7 ? argv[6] : L"";
-  if(argc != 7 || !number(argv[4], after) || !number(argv[5], limit) || limit > MAX_LIMIT ||
-     (filter != L"all" && filter != L"draws"))
+  const bool isList = argc == 7 && number(argv[4], after) && number(argv[5], limit) &&
+                      limit <= MAX_LIMIT && (filter == L"all" || filter == L"draws");
+  DrawRequest request;
+  if(!isList && !parseDraw(argc, argv, request))
   {
-    fprintf(stderr, "usage: render_capture <capture> <output> <log> <after> <limit> <all|draws>\n");
+    fprintf(stderr,
+            "usage: render_capture <capture> <output> <log> <after> <limit> <all|draws>\n"
+            "       render_capture <capture> <output> <log> draw <event> <instance+instance...> "
+            "<view> <vs|gs> <after> <limit> <first element> <elements> <raw bytes>\n");
     return 2;
   }
   // A crash ends the process, without a window that waits for somebody.
@@ -472,7 +1189,13 @@ int wmain(int argc, wchar_t **argv)
 
   std::string body;
   Refusal refused;
-  const bool ok = list(rdcstr(utf8(argv[1]).c_str()), after, limit, filter == L"draws", body, refused);
+  bool ok = false;
+  {
+    Session session;
+    ok = session.open(rdcstr(utf8(argv[1]).c_str()), refused) &&
+         (isList ? list(session, after, limit, filter == L"draws", body)
+                 : draw(session, request, body, refused));
+  }
 
   std::string out = "{\"schema\":" + std::to_string(SCHEMA);
   out += ",\"tool\":\"renderdoc-" + std::string(VERSION) + "-" + RENDERDOC_COMMIT + "\"";

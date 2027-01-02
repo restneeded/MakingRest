@@ -273,7 +273,7 @@ pub enum Section {
     Validations,
 }
 
-fn parse_sha256(text: &str) -> Result<String, String> {
+pub(super) fn parse_sha256(text: &str) -> Result<String, String> {
     if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(text.to_ascii_lowercase());
     }

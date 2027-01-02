@@ -64,7 +64,7 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::artifact::ArtifactCmd,
     },
-    /// List what a saved RenderDoc capture of a frame draws. Starts no game.
+    /// List what a saved RenderDoc capture of a frame draws, and describe a draw. Starts no game.
     Render {
         #[command(subcommand)]
         cmd: cmd::render::RenderCmd,

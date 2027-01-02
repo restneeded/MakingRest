@@ -4,7 +4,9 @@ EXPORTS
     RENDERDOC_AllocArrayMem
     RENDERDOC_FreeArrayMem
     RENDERDOC_GetCommitHash
+    RENDERDOC_HalfToFloat
     RENDERDOC_InitialiseReplay
+    RENDERDOC_LogMessage
     RENDERDOC_OpenCaptureFile
     RENDERDOC_SetDebugLogFile
     RENDERDOC_ShutdownReplay
