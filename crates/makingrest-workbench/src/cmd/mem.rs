@@ -41,6 +41,7 @@ use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Duration;
 
 #[derive(Args, Clone, Debug, Default)]
@@ -688,10 +689,16 @@ pub struct MemBatchArgs {
     /// `{"op":"unity_managed","addr":"0x20000"}`,
     /// `{"op":"roblox_character","layout":"roblox.json"}`,
     /// `{"op":"roblox_camera","layout":"roblox.json"}`,
-    /// `{"op":"indexed_entity","layout":"entities.json","index":3,"serial":7}` (`layout` is the
-    /// path of a layout file, as in the single commands). The whole file, with the layout files
-    /// it names, is checked before the target is opened. Results keep its order, and an operation
-    /// that fails does not stop the others.
+    /// `{"op":"indexed_entity","layout":"entities.json","index":3,"serial":7}`,
+    /// `{"op":"unreal_object","layout":"unreal.json","addr":"0x20000"}` and
+    /// `{"op":"unreal_refs","layout":"unreal.json","addr":"0x20000"}` (both with `offset`, and
+    /// `limit` up to 1024, by default 0 and 64; for a session layout also `layout_binary_sha256`
+    /// and `layout_runtime_session`, always together). Each `layout` of these five is the path of
+    /// a layout file, as in the single commands. The whole file, with the layout files it names,
+    /// is checked before the target is opened. Results keep its order, and an operation that
+    /// fails does not stop the others.
+    /// An Unreal `value` with `complete` false lacks something: see its `next_offset`, `kind`,
+    /// `gaps` and `truncated`.
     /// As in the single commands, a Unity object path that breaks off is a report with an
     /// `error` in its `value`, and an address that has no GameObject or managed object is one
     /// with `ok` false and a `name_error`, `components_error` or `type_error`, not a failed
@@ -704,7 +711,8 @@ pub struct MemBatchArgs {
     /// `{"from":"p","path":"value"}`.
     /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`,
     /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
-    /// `unity_object`. Without that number the operation fails with `BadReference`.
+    /// `unity_object`. For `unreal_object` and `unreal_refs` such an address is `outer.address` of
+    /// an earlier `unreal_object`. Without that number the operation fails with `BadReference`.
     ///
     /// `unity_managed` reports the class and the fields of a managed object, as
     /// `mem unity-managed` does. Its `addr` is a managed address that an earlier `value` has:
@@ -1546,13 +1554,69 @@ fn roblox_camera(args: MemRobloxArgs) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The checked arguments of a `mem unreal` command or of such a batch operation.
+#[derive(Clone)]
+struct UnrealQuery {
+    /// Shared, so that a batch does not read the file again for an address it learns later.
+    layout: Rc<UnrealLayout>,
+    object: u64,
+    page: UnrealPage,
+}
+
+impl UnrealQuery {
+    /// `pins` are the build and the runtime session that a session layout has to be for.
+    fn new(
+        layout: &Path,
+        pins: (Option<&str>, Option<&str>),
+        object: u64,
+        offset: usize,
+        limit: usize,
+    ) -> WbResult<Self> {
+        let object = unreal_address(object)?;
+        let page = UnrealPage::new(offset, limit)?;
+        let layout = match pins {
+            (None, None) => UnrealLayout::parse(&read_layout(layout)?)?,
+            (Some(build), Some(session)) => {
+                UnrealSessionLayout::parse(&read_layout(layout)?, build, session)?
+            }
+            _ => {
+                return Err(TypedFailure::invalid_argument(
+                    "only one of `layout_binary_sha256` and `layout_runtime_session` was given",
+                    "give both for a session layout, or neither",
+                ));
+            }
+        };
+        Ok(Self {
+            layout: Rc::new(layout),
+            object,
+            page,
+        })
+    }
+
+    /// The same for another object.
+    fn at(&self, object: u64) -> WbResult<Self> {
+        Ok(Self {
+            object: unreal_address(object)?,
+            ..self.clone()
+        })
+    }
+}
+
+fn unreal_address(object: u64) -> WbResult<u64> {
+    if !plausible_pointer(object) {
+        return Err(TypedFailure::invalid_argument(
+            format!("0x{object:x} is not an aligned user-space address"),
+            "pass the address of an Unreal object",
+        ));
+    }
+    Ok(object)
+}
+
 /// What both `mem unreal` commands were asked for, with the target open.
 struct UnrealRequest {
     pid: u32,
     target: common::SnapshotRoot,
-    layout: UnrealLayout,
-    object: u64,
-    page: UnrealPage,
+    query: UnrealQuery,
 }
 
 impl UnrealRequest {
@@ -1561,34 +1625,20 @@ impl UnrealRequest {
         if args.target.root.trim().eq_ignore_ascii_case("minidump") {
             return Err(unreal_minidump_unsupported());
         }
-        let object = parse_num(&args.addr)?;
-        if !plausible_pointer(object) {
-            return Err(TypedFailure::invalid_argument(
-                format!("0x{object:x} is not an aligned user-space address"),
-                "pass the address of an Unreal object",
-            ));
-        }
-        let page = UnrealPage::new(args.offset, args.limit)?;
-        let text = read_layout(&args.layout)?;
-        let layout = match (&args.layout_binary_sha256, &args.layout_runtime_session) {
-            (None, None) => UnrealLayout::parse(&text)?,
-            // An absent one is refused by the command line already, and matches nothing here.
-            (build, session) => UnrealSessionLayout::parse(
-                &text,
-                build.as_deref().unwrap_or_default(),
-                session.as_deref().unwrap_or_default(),
-            )?,
-        };
+        let query = UnrealQuery::new(
+            &args.layout,
+            (
+                args.layout_binary_sha256.as_deref(),
+                args.layout_runtime_session.as_deref(),
+            ),
+            parse_num(&args.addr)?,
+            args.offset,
+            args.limit,
+        )?;
         let (pid, root) =
             common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
         let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
-        Ok(Self {
-            pid,
-            target,
-            layout,
-            object,
-            page,
-        })
+        Ok(Self { pid, target, query })
     }
 
     fn print(&self, warning: Option<&str>, result: impl serde::Serialize) -> WbResult<ExitCode> {
@@ -1607,7 +1657,8 @@ impl UnrealRequest {
 fn unreal_object(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
     let request = UnrealRequest::open(&args)?;
     let root = request.target.root.as_ref();
-    let result = inspect_unreal_object(root, &request.layout, request.object, request.page)?;
+    let query = &request.query;
+    let result = inspect_unreal_object(root, &query.layout, query.object, query.page)?;
     let warning = (!result.complete).then_some(
         "some values are on another page, unsupported or unreadable; see `next_offset` and `kind`",
     );
@@ -1617,7 +1668,8 @@ fn unreal_object(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
 fn unreal_object_refs(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
     let request = UnrealRequest::open(&args)?;
     let root = request.target.root.as_ref();
-    let result = unreal_refs(root, &request.layout, request.object, request.page)?;
+    let query = &request.query;
+    let result = unreal_refs(root, &query.layout, query.object, query.page)?;
     let warning = if result.truncated {
         Some("some containers were too large to search whole, so references can be missing")
     } else if !result.complete {
@@ -3020,6 +3072,10 @@ fn default_unity_limit() -> usize {
     64
 }
 
+fn default_unreal_limit() -> usize {
+    64
+}
+
 fn default_max_nodes() -> usize {
     4096
 }
@@ -3142,6 +3198,28 @@ enum RawOp {
         index: u32,
         serial: u32,
     },
+    #[serde(rename = "unreal_object")]
+    UnrealObject {
+        layout: PathBuf,
+        layout_binary_sha256: Option<String>,
+        layout_runtime_session: Option<String>,
+        addr: BatchNumber,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_unreal_limit")]
+        limit: usize,
+    },
+    #[serde(rename = "unreal_refs")]
+    UnrealRefs {
+        layout: PathBuf,
+        layout_binary_sha256: Option<String>,
+        layout_runtime_session: Option<String>,
+        addr: BatchNumber,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_unreal_limit")]
+        limit: usize,
+    },
 }
 
 /// One checked operation. Only what the target holds can still make it fail.
@@ -3179,6 +3257,8 @@ enum BatchOp {
         index: u32,
         serial: u32,
     },
+    UnrealObject(UnrealQuery),
+    UnrealRefs(UnrealQuery),
 }
 
 /// The Unity scene role of the session's binary, or why there is none. It is looked up when
@@ -3203,6 +3283,8 @@ impl BatchOp {
             Self::RobloxCharacter(_) => "roblox_character",
             Self::RobloxCamera(_) => "roblox_camera",
             Self::IndexedEntity { .. } => "indexed_entity",
+            Self::UnrealObject(_) => "unreal_object",
+            Self::UnrealRefs(_) => "unreal_refs",
         }
     }
 
@@ -3352,7 +3434,46 @@ impl BatchOp {
                     serial,
                 }
             }
+            RawOp::UnrealObject {
+                layout,
+                layout_binary_sha256: build,
+                layout_runtime_session: session,
+                addr,
+                offset,
+                limit,
+            } => Self::UnrealObject(UnrealQuery::new(
+                &layout,
+                (build.as_deref(), session.as_deref()),
+                addr.get()?,
+                offset,
+                limit,
+            )?),
+            RawOp::UnrealRefs {
+                layout,
+                layout_binary_sha256: build,
+                layout_runtime_session: session,
+                addr,
+                offset,
+                limit,
+            } => Self::UnrealRefs(UnrealQuery::new(
+                &layout,
+                (build.as_deref(), session.as_deref()),
+                addr.get()?,
+                offset,
+                limit,
+            )?),
         })
+    }
+
+    /// This checked operation with the numbers of its references, which are in `fields` now. A
+    /// layout stays the one that was checked before the target was opened.
+    fn with_numbers(&self, fields: Map<String, Value>) -> WbResult<Self> {
+        let address = fields.get("addr").and_then(Value::as_u64);
+        match (self, address) {
+            (Self::UnrealObject(query), Some(object)) => Ok(Self::UnrealObject(query.at(object)?)),
+            (Self::UnrealRefs(query), Some(object)) => Ok(Self::UnrealRefs(query.at(object)?)),
+            _ => checked_op(fields),
+        }
     }
 
     fn run(
@@ -3416,6 +3537,18 @@ impl BatchOp {
                 index,
                 serial,
             } => Ok(json!(resolve_indexed(root, layout, *index, *serial)?)),
+            Self::UnrealObject(query) => Ok(json!(inspect_unreal_object(
+                root,
+                &query.layout,
+                query.object,
+                query.page
+            )?)),
+            Self::UnrealRefs(query) => Ok(json!(unreal_refs(
+                root,
+                &query.layout,
+                query.object,
+                query.page
+            )?)),
         }
     }
 }
@@ -3492,7 +3625,9 @@ impl Planned {
                 .try_for_each(|(reference, found)| reference.put(&mut fields, found))
                 .and_then(|()| {
                     // The rest was checked before, so what is wrong now is a number.
-                    checked_op(fields).map_err(|e| bad_reference(e.message))
+                    self.op
+                        .with_numbers(fields)
+                        .map_err(|e| bad_reference(e.message))
                 })
                 .and_then(|op| op.run(root, binaries, scene))
         };
@@ -3608,7 +3743,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"op\": \"roblox_character\", \"layout\": \"roblox.json\"}, {\"op\": \"roblox_camera\", \"layout\": \"roblox.json\"}, {\"op\": \"indexed_entity\", \"layout\": \"entities.json\", \"index\": 3, \"serial\": 7}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"op\": \"roblox_character\", \"layout\": \"roblox.json\"}, {\"op\": \"roblox_camera\", \"layout\": \"roblox.json\"}, {\"op\": \"indexed_entity\", \"layout\": \"entities.json\", \"index\": 3, \"serial\": 7}, {\"id\": \"actor\", \"op\": \"unreal_object\", \"layout\": \"unreal.json\", \"addr\": \"$p.value\", \"limit\": 64}, {\"op\": \"unreal_refs\", \"layout\": \"unreal.json\", \"addr\": \"$actor.outer.address\"}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -4120,6 +4255,10 @@ fn module_file(module: &ModuleInfo) -> WbResult<PathBuf> {
 #[cfg(test)]
 #[path = "../../../makingrest-access/tests/support/unity_memory.rs"]
 mod unity_memory;
+
+#[cfg(test)]
+#[path = "../../../makingrest-access/tests/support/unreal_memory.rs"]
+mod unreal_memory;
 
 #[cfg(test)]
 mod tests {
@@ -6165,6 +6304,179 @@ mod tests {
             assert_eq!(failure.code, "InvalidArgument", "{ops}");
             let message = &failure.message;
             assert!(message.starts_with("batch operation 1: "), "{message}");
+        }
+    }
+
+    #[test]
+    fn batch_unreal_operations_share_one_target_and_fail_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, game, layout) = unreal_memory::mounted();
+        let (expected, ..) = unreal_memory::mounted();
+        let parsed = UnrealLayout::parse(&layout.to_string()).unwrap();
+        let build = "ab".repeat(32);
+        let session = json!({
+            "schema": 2,
+            "binary_sha256": build,
+            "runtime_session": "launch-1",
+            "layout": layout,
+        });
+        let missing = [("module", json!("missing.dll"))];
+        let no_game = layout_file(&dir, "no_game.json", layout.clone(), &missing);
+        let plain = layout_file(&dir, "plain.json", layout, &[]);
+        let pinned = layout_file(&dir, "pinned.json", session, &[]);
+        let hero = format!("0x{:x}", game.hero);
+        let target = game.hero + unreal_memory::TARGET;
+        let ops = json!([
+            {"id": "hero", "op": "unreal_object", "layout": plain, "addr": hero, "select": ["name"]},
+            {"op": "unreal_refs", "layout": plain, "addr": game.hero, "offset": 1, "limit": 1},
+            {"id": "level", "op": "unreal_object", "layout": pinned, "addr": "$hero.outer.address",
+             "layout_binary_sha256": build, "layout_runtime_session": "launch-1", "limit": 2},
+            {"op": "unreal_object", "layout": plain, "addr": game.hero + 8},
+            {"op": "unreal_refs", "layout": no_game, "addr": hero},
+            {"id": "target", "op": "read", "addr": target, "type": "ptr"},
+            {"op": "unreal_refs", "layout": plain, "addr": {"from": "target", "path": "value"}},
+            {"id": "world", "op": "unreal_object", "layout": plain, "addr": "$level.outer.address"},
+            {"op": "unreal_object", "layout": plain, "addr": "$world.outer.address"},
+            {"op": "unreal_refs", "layout": plain, "addr": "$hero.index"},
+            {"op": "modules"},
+        ]);
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            // The layouts were read before, also those of operations with a reference.
+            for file in [&plain, &pinned, &no_game] {
+                std::fs::remove_file(file).unwrap();
+            }
+            Ok((1234, Box::new(memory) as Box<dyn MemoryAccess>))
+        };
+        let report = batch_report(&ops.to_string(), open, || None, no_scene).unwrap();
+
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        assert_eq!(report["succeeded"], 7, "{report:#}");
+        assert_eq!(report["failed"], 4);
+        let results = report["results"].as_array().unwrap();
+        for (index, (result, op)) in results.iter().zip(ops.as_array().unwrap()).enumerate() {
+            assert_eq!(result["index"], index);
+            assert_eq!(result["op"], op["op"]);
+        }
+        for (index, code) in [
+            (3, "UnrealObjectNotFound"),
+            (4, "ModuleNotFound"),
+            (8, "BadReference"),
+            (9, "BadReference"),
+        ] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], code, "{}", results[index]);
+            assert!(results[index].get("value").is_none());
+        }
+
+        // The values are what the single commands report as their `result`.
+        let page = |offset, limit| UnrealPage::new(offset, limit).unwrap();
+        let object = |at, page| json!(inspect_unreal_object(&expected, &parsed, at, page).unwrap());
+        let refs = |at, page| json!(unreal_refs(&expected, &parsed, at, page).unwrap());
+        assert_eq!(results[0]["value"], json!({"name": "Hero"}));
+        assert_eq!(results[1]["value"], refs(game.hero, page(1, 1)));
+        assert_eq!(results[1]["value"]["incoming"]["next_offset"], 2);
+        assert_eq!(results[2]["value"], object(game.level, page(0, 2)));
+        assert_eq!(results[2]["value"]["complete"], false);
+        assert_eq!(results[6]["value"], refs(game.rival, page(0, 64)));
+        assert_eq!(results[7]["value"], object(game.world, page(0, 64)));
+    }
+
+    #[test]
+    fn batch_unreal_arguments_are_checked_before_the_target_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, layout) = unreal_memory::mounted();
+        let build = "ab".repeat(32);
+        let session = json!({
+            "schema": 2,
+            "binary_sha256": build,
+            "runtime_session": "launch-1",
+            "layout": layout,
+        });
+        let wrong = [("object", json!({"class": 16, "name": 32, "outer": 16}))];
+        let bad = layout_file(&dir, "bad.json", layout.clone(), &wrong);
+        let plain = layout_file(&dir, "plain.json", layout, &[]);
+        let pinned = layout_file(&dir, "pinned.json", session, &[]);
+        let absent = dir.path().join("absent.json");
+        for op in ["unreal_object", "unreal_refs"] {
+            let good = json!({"op": op, "layout": plain, "addr": "0x20000"});
+            let pins = json!({
+                "op": op, "layout": pinned, "addr": "0x20000",
+                "layout_binary_sha256": build, "layout_runtime_session": "launch-1",
+            });
+            let defaults = parse_batch(&json!([good, pins]).to_string()).unwrap();
+            for planned in &defaults {
+                let (BatchOp::UnrealObject(query) | BatchOp::UnrealRefs(query)) = &planned.op
+                else {
+                    panic!("{op} is {}", planned.op.name());
+                };
+                assert_eq!(query.object, 0x20000);
+                assert_eq!(planned.op.name(), op);
+            }
+
+            // Null takes a field away.
+            for (from, field, value, why) in [
+                (&good, "layout", Value::Null, "layout"),
+                (&good, "layout", json!(absent), "could not read"),
+                (&good, "layout", json!(bad), ""),
+                (&good, "layout", json!(pinned), ""),
+                (&good, "addr", Value::Null, "addr"),
+                (&good, "addr", json!("zz"), "zz"),
+                (&good, "addr", json!(0), "aligned"),
+                (&good, "addr", json!("0x20004"), "aligned"),
+                (
+                    &good,
+                    "addr",
+                    json!("$nope.value"),
+                    "no operation has the id",
+                ),
+                (
+                    &good,
+                    "addr",
+                    json!("$first.modules[*].base"),
+                    "has the index [*], which only",
+                ),
+                (&good, "offset", json!(-1), "invalid value"),
+                (&good, "limit", json!(0), "limit of 0"),
+                (&good, "limit", json!(1025), "limit of 1025"),
+                (&good, "limit", json!("$first.count"), "invalid type"),
+                (&good, "pid", json!(1), "unknown field"),
+                (&good, "layout_binary_sha256", json!(build), "only one of"),
+                (
+                    &good,
+                    "layout_runtime_session",
+                    json!("launch-1"),
+                    "only one of",
+                ),
+                (&pins, "layout_binary_sha256", Value::Null, "only one of"),
+                (&pins, "layout_runtime_session", Value::Null, "only one of"),
+                (&pins, "layout_binary_sha256", json!("cd".repeat(32)), ""),
+                (&pins, "layout_runtime_session", json!("launch-2"), ""),
+                (&pins, "layout", json!(plain), ""),
+            ] {
+                let mut op = from.clone();
+                if value.is_null() {
+                    op.as_object_mut().unwrap().remove(field);
+                } else {
+                    op[field] = value;
+                }
+                let ops = json!([{"id": "first", "op": "modules"}, op]).to_string();
+                let failure = batch_report(&ops, || panic!("opened for {ops}"), || None, no_scene)
+                    .unwrap_err();
+                assert_eq!(failure.code, "InvalidArgument", "{ops}");
+                let message = &failure.message;
+                assert!(message.starts_with("batch operation 1: "), "{message}");
+                assert!(message.contains(why), "{ops}: {message}");
+            }
+
+            // What is wrong beside a good reference.
+            let mut op = good.clone();
+            op["addr"] = json!("$first.modules[0].base");
+            op["layout"] = json!(bad);
+            let ops = json!([{"id": "first", "op": "modules"}, op]).to_string();
+            let failure = batch_report(&ops, || panic!("opened"), || None, no_scene).unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument");
         }
     }
 

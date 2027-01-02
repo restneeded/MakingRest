@@ -148,18 +148,19 @@ pub(super) fn take_references(
 ) -> WbResult<Vec<Reference>> {
     let name = op.get("op").and_then(Value::as_str);
     let expands = name.is_some_and(takes_each);
-    // `unity_managed` refuses an address that no object can have.
-    let placeholder = if name == Some("unity_managed") {
-        0x10000
-    } else {
-        1
+    // These refuse an address that no object can have.
+    let placeholder = match name {
+        Some("unity_managed" | "unreal_object" | "unreal_refs") => 0x10000,
+        _ => 1,
     };
     let fields: &[&'static str] = match name {
         Some("read") => &["rva", "addr", "len"],
         Some("ptr") => &["base", "len"],
         Some("struct") => &["ptr", "rva", "addr"],
         Some("unity_gameobjects" | "unity_cameras") => &["gom", "rva"],
-        Some("unity_object" | "unity_gameobject" | "unity_managed") => &["addr"],
+        Some(
+            "unity_object" | "unity_gameobject" | "unity_managed" | "unreal_object" | "unreal_refs",
+        ) => &["addr"],
         _ => &[],
     };
     let mut slots: Vec<Slot> = fields
