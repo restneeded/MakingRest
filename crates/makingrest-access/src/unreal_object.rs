@@ -863,11 +863,21 @@ pub struct UnrealGap {
     pub error: TypedFailure,
 }
 
+/// A listed object and its direct outer. Its properties are not read.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnrealDiscoveredObject {
+    /// What could not be read of it, or of the name of its class, is its `error`.
+    #[serde(flatten)]
+    pub object: UnrealRef,
+    /// Null if it has none, or if the object has an `error` because its outer could not be read.
+    pub outer: Option<UnrealRef>,
+}
+
 /// A page of the live objects of the object array, in the order of their indexes.
 #[derive(Debug, Clone, Serialize)]
 pub struct UnrealObjectList {
-    /// Only the address and the index of each are known. Nothing of the objects themselves is read.
-    pub objects: Vec<UnrealRef>,
+    /// What could not be read of one object is an error of that one, and no gap.
+    pub objects: Vec<UnrealDiscoveredObject>,
     /// The live objects that this page looked at.
     pub objects_scanned: usize,
     /// The global index where the next page starts, or null if no live object is after this one.
@@ -892,7 +902,7 @@ pub fn list_unreal_objects(
     cancelled: &dyn Fn() -> bool,
 ) -> WbResult<UnrealObjectList> {
     check_cancelled(cancelled)?;
-    let reader = Reader::open(root, layout)?;
+    let mut reader = Reader::open(root, layout)?;
     // A page without objects has no window that would ask.
     check_cancelled(cancelled)?;
     // The objects are in the order of their indexes.
@@ -901,21 +911,22 @@ pub fn list_unreal_objects(
         .partition_point(|&(index, _)| (index as usize) < page.offset);
     let rest = &reader.objects[skipped..];
     let (listed, later) = rest.split_at(page.limit.min(rest.len()));
-    let mut objects = Vec::with_capacity(listed.len());
-    for window in listed.chunks(WINDOW) {
-        check_cancelled(cancelled)?;
-        objects.extend(window.iter().map(|&(index, object)| UnrealRef {
-            address: Address(object),
-            index: Some(index),
-            name: None,
-            class: None,
-            error: None,
-        }));
-    }
     let next_offset = match listed.last() {
         Some(&(last, _)) if !later.is_empty() => Some(last as usize + 1),
         _ => None,
     };
+    let listed: Vec<_> = listed.iter().map(|&(_, object)| object).collect();
+    let mut objects = Vec::with_capacity(listed.len());
+    for window in listed.chunks(WINDOW) {
+        check_cancelled(cancelled)?;
+        reader.describe(window)?;
+        let outers: Vec<_> = window.iter().filter_map(|at| reader.outer(*at)).collect();
+        reader.describe(&outers)?;
+        objects.extend(window.iter().map(|&object| UnrealDiscoveredObject {
+            object: reader.discovered(object),
+            outer: reader.outer(object).map(|outer| reader.discovered(outer)),
+        }));
+    }
     let gaps = reader.array_gaps.into_iter().map(|(at, error)| UnrealGap {
         at: Address(at),
         label: "object_array".into(),
@@ -1899,6 +1910,24 @@ impl<'a> Reader<'a> {
             Some(Ok(name)) => reference.name = Some(name.clone()),
             Some(Err(error)) => reference.error = Some(error.clone()),
             None => {}
+        }
+        reference
+    }
+
+    /// The direct outer of an object whose header was read.
+    fn outer(&self, object: u64) -> Option<u64> {
+        let header = self.headers.get(&object)?.as_ref().ok()?;
+        (header.outer != 0).then_some(header.outer)
+    }
+
+    /// Like [`Self::reference`], but a bad name of the class is an error too, if there is no other.
+    fn discovered(&self, object: u64) -> UnrealRef {
+        let mut reference = self.reference(object);
+        if reference.error.is_none()
+            && let Some(class) = &reference.class
+            && let Some(Err(error)) = self.name(class.address.0)
+        {
+            reference.error = Some(error.clone());
         }
         reference
     }

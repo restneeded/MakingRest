@@ -4,8 +4,8 @@
 mod unreal_memory;
 
 use makingrest_access::{
-    MemoryAccess, UnrealLayout, UnrealObjectList, UnrealPage, UnrealSessionLayout,
-    inspect_unreal_object, list_unreal_objects, unreal_refs,
+    MemoryAccess, UnrealDiscoveredObject, UnrealLayout, UnrealObjectList, UnrealPage,
+    UnrealSessionLayout, inspect_unreal_object, list_unreal_objects, unreal_refs,
 };
 #[cfg(windows)]
 use makingrest_access::{ProcessRoot, roots::module_at};
@@ -1072,7 +1072,7 @@ fn list(memory: &UnrealMemory, layout: &Value, page: UnrealPage) -> UnrealObject
 fn listed(list: &UnrealObjectList) -> Vec<(usize, u64)> {
     let objects = list.objects.iter();
     objects
-        .map(|object| (object.index.unwrap() as usize, object.address.0))
+        .map(|found| (found.object.index.unwrap() as usize, found.object.address.0))
         .collect()
 }
 
@@ -1118,22 +1118,40 @@ fn listed_objects_have_pages_by_their_global_index() {
 }
 
 #[test]
-fn large_pages_of_objects_list_each_once_and_read_only_the_array() {
-    // None of them is mapped, so a read of one would be seen as a failed request.
-    let objects: Vec<_> = (0..2200).map(|index| 0x5000_0000 + index * 0x10).collect();
+fn large_pages_of_objects_list_each_once_in_few_requests() {
+    // Only the heads of the objects are mapped. They are behind the heap of the target.
+    let (_, game, _) = mounted();
+    let objects: Vec<_> = (0..2200).map(|index| 0x4_0000 + index * 0x40).collect();
     for per in [None, Some(550)] {
-        let (memory, layout) = with_objects(&objects, per);
+        let (mut memory, layout) = with_objects(&objects, per);
+        assert_eq!(memory.heap_at + memory.heap.len() as u64, objects[0]);
+        for index in 0..objects.len() {
+            let mut head = [0; 0x40];
+            head[0x10..0x18].copy_from_slice(&game.actor_class.to_le_bytes());
+            head[0x18..0x20].copy_from_slice(&objects[0].to_le_bytes());
+            head[0x20..0x24].copy_from_slice(&4i32.to_le_bytes());
+            head[0x24..0x28].copy_from_slice(format!("{index:04}").as_bytes());
+            memory.heap.extend(head);
+        }
         let (mut found, mut sizes, mut next) = (Vec::new(), Vec::new(), Some(0));
         while let Some(offset) = next {
             memory.requests.borrow_mut().clear();
             let list = list(&memory, &layout, page(offset, 1024));
-            // The head, the chunks if there are any, and the items.
             let requests = memory.requests.borrow().len();
-            assert_eq!(requests, if per.is_some() { 3 } else { 2 });
+            assert!(requests < 20, "{requests} requests");
             sizes.push(list.objects.len());
             found.extend(listed(&list));
-            for object in &list.objects {
-                assert!(object.name.is_none() && object.class.is_none() && object.error.is_none());
+            for UnrealDiscoveredObject { object, outer } in &list.objects {
+                assert_eq!(object.name, Some(format!("{:04}", object.index.unwrap())));
+                let class = object.class.as_ref().unwrap();
+                assert_eq!(class.name.as_deref(), Some("Actor"));
+                // The outer is on the first page only.
+                let outer = outer.as_ref().unwrap();
+                assert_eq!(
+                    (outer.index, outer.name.as_deref()),
+                    (Some(0), Some("0000"))
+                );
+                assert!(object.error.is_none() && outer.error.is_none());
             }
             next = list.next_offset;
         }
@@ -1141,6 +1159,198 @@ fn large_pages_of_objects_list_each_once_and_read_only_the_array() {
         let expected: Vec<_> = objects.iter().copied().enumerate().collect();
         assert_eq!(found, expected);
     }
+}
+
+/// The target in every form: names inline or in a pool, and the array flat or in chunks.
+fn every_form() -> Vec<(UnrealMemory, Game, Value)> {
+    let forms = [(false, false), (false, true), (true, false), (true, true)];
+    let forms = forms.into_iter().map(|(in_pool, in_chunks)| {
+        let (mut memory, game, mut layout) = mounted();
+        if in_chunks {
+            memory.chunk(PER_CHUNK);
+            layout = chunked(layout, PER_CHUNK);
+        }
+        if in_pool {
+            memory.pool(PER_BLOCK);
+            layout = pooled(layout, PER_BLOCK);
+        }
+        (memory, game, layout)
+    });
+    forms.collect()
+}
+
+fn list_json(memory: &UnrealMemory, layout: &Value) -> Vec<Value> {
+    let list = list(memory, layout, page(0, 1024));
+    assert!(list.complete && list.gap_count == 0);
+    assert_eq!(list.objects.len(), memory.objects.len());
+    let objects = list.objects.iter();
+    objects
+        .map(|object| serde_json::to_value(object).unwrap())
+        .collect()
+}
+
+#[test]
+fn listed_objects_have_their_names_classes_and_outers() {
+    for (memory, game, layout) in every_form() {
+        let objects = list_json(&memory, &layout);
+        let at = |address: u64| {
+            let index = memory.objects.iter().position(|at| *at == address);
+            index.unwrap()
+        };
+        let class = |address: u64, name: &str| json!({"address": hex(address), "name": name});
+        // After the classes of classes and of worlds.
+        let level_class = memory.objects[2];
+        assert_eq!(
+            objects[at(game.hero)],
+            json!({
+                "address": hex(game.hero),
+                "index": at(game.hero),
+                "name": "Hero",
+                "class": class(game.actor_class, "Actor"),
+                "outer": {
+                    "address": hex(game.level),
+                    "index": at(game.level),
+                    "name": "Main",
+                    "class": class(level_class, "Level"),
+                },
+            })
+        );
+        assert_eq!(objects[at(game.rival)]["name"], "Rivalin ä");
+        assert_eq!(objects[at(game.level)]["outer"]["name"], "Arena");
+        assert_eq!(objects[at(game.world)]["outer"], Value::Null);
+
+        // They are what the other reports have.
+        for (object, &address) in objects.iter().zip(&memory.objects) {
+            let mut expected = refs_by(&memory, &layout, address).unwrap()["object"].clone();
+            expected["outer"] = inspect_by(&memory, &layout, address).unwrap()["outer"].clone();
+            assert_eq!(object, &expected);
+        }
+
+        // A page with only the hero still knows its outer.
+        let one = list(&memory, &layout, page(at(game.hero), 1));
+        assert_eq!(json!(one.objects), json!([objects[at(game.hero)]]));
+
+        // Neither the values nor the list of properties are read.
+        memory.requests.borrow_mut().clear();
+        list_json(&memory, &layout);
+        let requests = memory.requests.take();
+        for (start, size) in [(game.hero + VALUES, 0xa0), (game.actor_class + 0x60, 8)] {
+            memory.hole.set(Some((start, start + size)));
+            assert_eq!(list_json(&memory, &layout), objects);
+            assert_eq!(memory.requests.take(), requests);
+        }
+    }
+}
+
+#[test]
+fn a_listed_object_keeps_its_own_errors() {
+    let (class_at, outer_at) = (0x10, 0x18);
+    type Change<'a> = &'a dyn Fn(&mut UnrealMemory, &Game);
+    type Check<'a> = &'a dyn Fn(&Value, &Game);
+    // Checks the hero after a change, and that every object without a part in it is as before.
+    let changed = |change: Change, check: Check, shared: fn(&Game) -> Option<u64>| {
+        for (mut memory, game, layout) in every_form() {
+            let whole = list_json(&memory, &layout);
+            change(&mut memory, &game);
+            let objects = list_json(&memory, &layout);
+            for (object, whole) in objects.iter().zip(&whole) {
+                assert_eq!(object["address"], whole["address"]);
+                assert_eq!(object["index"], whole["index"]);
+                if object["address"] == hex(game.hero) {
+                    check(object, &game);
+                    continue;
+                }
+                let parts = [whole, &whole["class"], &whole["outer"]];
+                let suffers = shared(&game)
+                    .is_some_and(|at| parts.iter().any(|part| part["address"] == hex(at)));
+                if !suffers {
+                    assert_eq!(object, whole);
+                }
+            }
+        }
+    };
+
+    // Its name has no valid length or index, or cannot be read.
+    let bad_name = |code: String| {
+        move |hero: &Value, _: &Game| {
+            assert_eq!(hero["name"], Value::Null);
+            assert_eq!(hero["error"]["code"], code);
+            assert_eq!(hero["class"]["name"], "Actor");
+            assert_eq!(hero["outer"]["name"], "Main");
+            assert_eq!(hero["outer"]["error"], Value::Null);
+        }
+    };
+    changed(
+        &|memory, game| memory.int(game.hero + NAME, i32::MAX),
+        &bad_name(INVALID.into()),
+        |_| None,
+    );
+    changed(
+        &|memory, game| {
+            let at = game.hero + NAME;
+            memory.hole.set(Some((at, at + 4)));
+        },
+        &bad_name(unmapped()),
+        |_| None,
+    );
+
+    // It has no class, or the name of its class is bad.
+    changed(
+        &|memory, game| memory.pointer(game.hero + class_at, 0),
+        &|hero, _| {
+            assert_eq!(hero["name"], "Hero");
+            assert_eq!(hero["class"], Value::Null);
+            assert_eq!(hero["error"]["code"], INVALID);
+        },
+        |_| None,
+    );
+    changed(
+        &|memory, game| memory.int(game.actor_class + NAME, i32::MAX),
+        &|hero, game| {
+            assert_eq!(hero["name"], "Hero");
+            let class = json!({"address": hex(game.actor_class), "name": null});
+            assert_eq!(hero["class"], class);
+            assert_eq!(hero["error"]["code"], INVALID);
+            assert_eq!(hero["outer"]["name"], "Main");
+        },
+        |game| Some(game.actor_class),
+    );
+
+    // Its outer cannot be read, is no live object, or has a bad name.
+    changed(
+        &|memory, game| {
+            let at = game.hero + outer_at;
+            memory.hole.set(Some((at, at + 8)));
+        },
+        &|hero, _| {
+            assert_eq!(hero["name"], "Hero");
+            assert_eq!(hero["outer"], Value::Null);
+            assert_eq!(hero["error"]["code"], unmapped());
+        },
+        |_| None,
+    );
+    changed(
+        &|memory, game| memory.set_outer(game.hero, 0x5000_0000),
+        &|hero, _| {
+            assert_eq!(hero["error"], Value::Null);
+            let outer =
+                json!({"address": hex(0x5000_0000), "index": null, "name": null, "class": null});
+            assert_eq!(hero["outer"], outer);
+        },
+        |_| None,
+    );
+    changed(
+        &|memory, game| memory.int(game.level + NAME, i32::MAX),
+        &|hero, game| {
+            assert_eq!(hero["name"], "Hero");
+            assert_eq!(hero["error"], Value::Null);
+            assert_eq!(hero["outer"]["address"], hex(game.level));
+            assert_eq!(hero["outer"]["name"], Value::Null);
+            assert_eq!(hero["outer"]["error"]["code"], INVALID);
+            assert_eq!(hero["outer"]["class"]["name"], "Level");
+        },
+        |game| Some(game.level),
+    );
 }
 
 #[test]
