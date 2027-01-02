@@ -88,6 +88,8 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["menu"],
         &["menu", "check", "--bogus"],
         &["mem", "unity-gameobject"],
+        &["mem", "compare"],
+        &["mem", "compare", "--base", "0x1000", "--samples", "-1"],
         &["mem", "unity-managed"],
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
@@ -804,6 +806,35 @@ fn a_batch_read_with_no_valid_entry_fails_before_the_target_is_opened() {
 }
 
 #[test]
+fn a_bad_comparison_fails_before_the_target_is_opened() {
+    let env = Env::new();
+    let many = vec!["0x1000"; 17];
+    for (more, why) in [
+        (&many[..], "17 bases"),
+        (&["nope"], "nope"),
+        (&["0x2000", "--len", "4104"], "4104 bytes"),
+        (&["0x2000", "--len", "12"], "12 bytes"),
+        (&["0x2000", "--width", "3"], "width of 3"),
+        (&["0x2000", "--samples", "0"], "0 samples"),
+        (&["0x2000", "--samples", "9"], "9 samples"),
+        (&["0x2000", "--interval-ms", "5001"], "5001 ms"),
+        (&["0x2000", "--from", "0x100"], "0x100"),
+        (&["0x2000", "--limit", "65"], "65 rows"),
+    ] {
+        let args = [&["mem", "compare", "--base"], more].concat();
+        // No target is given, which would be the failure if one was looked for.
+        let value = env.fails(&args, 1, "InvalidArgument");
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains(why), "{args:?}: {message}");
+    }
+    env.fails(
+        &["mem", "compare", "--session", "--base", "0x1000", "0x2000"],
+        1,
+        "SessionMissing",
+    );
+}
+
+#[test]
 fn a_bad_memory_batch_fails_before_the_target_is_opened() {
     let env = Env::new();
     let run = |text: &str| {
@@ -848,6 +879,15 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
             "select[1] `a[` has an index",
         ),
         (r#"{"op":"unity_objects","limit":257}"#, "limit 257"),
+        (r#"{"op":"compare","bases":[]}"#, "0 bases"),
+        (
+            r#"{"op":"compare","bases":["0x10",32],"len":4104}"#,
+            "4104 bytes",
+        ),
+        (
+            r#"{"op":"compare","bases":["$x.value",32]}"#,
+            "no operation has the id `x`",
+        ),
         (r#"{"op":"unity_objects","limit":0}"#, "limit 0"),
         (r#"{"op":"unity_object"}"#, "missing field `addr`"),
         (r#"{"op":"unity_object","addr":"zz"}"#, "zz"),
@@ -885,6 +925,8 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
         assert!(message.starts_with("batch operation 1: "), "{message}");
         assert!(message.contains(why), "{message}");
     }
+    let slow = r#"[{"op":"compare","bases":[16,32],"samples":8,"interval_ms":5000},{"op":"compare","bases":[16,32]}]"#;
+    assert!(run(slow).contains("35200 ms"));
     // A good batch is what gets the target looked for.
     assert!(run(r#"[{"op":"modules"}]"#).contains("pid"));
     let linked = r#"[{"id":"a","op":"read","addr":"0x10"},{"op":"read","addr":"$a.value"}]"#;

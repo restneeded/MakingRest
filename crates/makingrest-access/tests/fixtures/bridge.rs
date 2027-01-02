@@ -168,6 +168,17 @@ fn answer(mode: &str, op: &str, request: &Value, memory: &mut [u8]) -> Value {
     if op == "modules" || op == "regions" {
         return list(mode, op);
     }
+    if op == "read_batch" {
+        let mut data = String::new();
+        for read in request["reads"].as_array().unwrap() {
+            let one = answer(mode, "read", read, memory);
+            let Some(bytes) = one["data"].as_str() else {
+                return one;
+            };
+            data.push_str(bytes);
+        }
+        return json!({"result": "data", "data": data});
+    }
     // The bridge and its driver service run, but reads of the target do not work.
     if mode == "service-only" {
         return failed;

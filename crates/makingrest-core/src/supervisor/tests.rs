@@ -3867,6 +3867,7 @@ fn planner_workbench_commands_are_read_only() {
         "static sig find --name health",
         "mem read --pid 42 --addr 0x1234",
         "mem scan --pid 42 --value 100",
+        "mem compare --pid 42 --base 0x1000 --base game.exe+0x10 --len 64 --samples 4",
         "mem batch --session --batch-file ops.json",
         "mem batch --pid 42 \"--batch-file=C:\\My Game\\ops.json\"",
         "mem unity-gameobjects --pid 42 --module UnityPlayer.dll --rva 0x10",

@@ -22,7 +22,8 @@ use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 use unity_memory::{
     BASE, ENTRY_CLASS, ENTRY_OBJECT, FAMILY_SCENE_PATH, GOM, GOM_POINTER, GOM_RVA, NATIVE,
     UnityMemory, VIEW,
@@ -2180,6 +2181,168 @@ fn a_memory_batch_on_a_dma_session_reads_through_dma() {
     assert_eq!(value["code"], "BatchReadFailed", "{value}");
     assert_eq!(value["results"][0]["ok"], false, "{value}");
     env.no_local_provider_was_used();
+}
+
+/// A comparison without what depends on the target it was taken from: where its bases are, and
+/// when it ran.
+fn comparison_evidence(report: &Value) -> Value {
+    let mut report = report.clone();
+    for name in ["pid", "root", "source", "timing"] {
+        assert!(report.as_object_mut().unwrap().remove(name).is_some());
+    }
+    for base in report["bases"].as_array_mut().unwrap() {
+        base.as_object_mut().unwrap().remove("base");
+        // Each root words the cause, and DMA has a code of its own for a failed read.
+        if let Some(code) = base["code"].as_str() {
+            let code = code.strip_prefix("Dma").unwrap_or(code);
+            *base = json!({"index": base["index"], "ok": base["ok"], "code": code});
+        }
+    }
+    report
+}
+
+#[test]
+fn a_comparison_finds_the_same_in_a_process_and_through_dma() {
+    const POINTER: u64 = 0x1234_5678;
+    const UNREADABLE: &str = "0x800000000000";
+    let (env, mount) = Env::with_dma_target();
+    let file = mount
+        .join("pid")
+        .join(REMOTE_PID.to_string())
+        .join("memory.pmem");
+    // Two objects of 32 bytes: the same value, a pointer, a number of its own, and a zero. The
+    // zero of the second is a counter.
+    let words: [u64; 8] = [7, POINTER, 1, 0, 7, POINTER + 8, 2, 1];
+    let local = words.map(AtomicU64::new);
+    let mut memory = std::fs::read(&file).unwrap();
+    for (at, word) in words.iter().enumerate() {
+        memory[0x1000 + at * 8..][..8].copy_from_slice(&word.to_le_bytes());
+    }
+    std::fs::write(&file, memory).unwrap();
+
+    let moved = local.as_ptr() as u64;
+    let stop = AtomicBool::new(false);
+    let (dma, process) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut file = std::fs::File::options().write(true).open(&file).unwrap();
+            for count in 2u64.. {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                local[7].store(count, Ordering::Relaxed);
+                file.seek(SeekFrom::Start(0x1038)).unwrap();
+                file.write_all(&count.to_le_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let run = |env: &Env, at: u64, target: &[&str]| {
+            let [a, b] = [at, at + 32].map(|base| format!("0x{base:x}"));
+            let args = [
+                &["mem", "compare", "--base", &a, "--base", &b][..],
+                &["--base", UNREADABLE, "--base", "gone.dll+0x10"],
+                &["--len", "32", "--interval-ms", "60"],
+                target,
+            ]
+            .concat();
+            env.wb_dma(&mount, &args)
+        };
+        let results = (
+            run(&env, 0x1000, &["--session"]),
+            run(&Env::new(), moved, &["--pid", &pid(), "--root", "process"]),
+        );
+        stop.store(true, Ordering::Relaxed);
+        results
+    });
+    std::hint::black_box(&local);
+    assert_eq!((dma.0, process.0), (0, 0), "{dma:?} {process:?}");
+    let (dma, process) = (dma.1, process.1);
+    assert_eq!(dma["root"]["kind"], "dma", "{dma}");
+    assert_eq!(process["root"]["kind"], "process", "{process}");
+    assert_eq!(comparison_evidence(&dma), comparison_evidence(&process));
+    assert_eq!(
+        dma["rows"],
+        json!([
+            {"offset": "0x0", "size": 8, "across": "same", "stable": "0-1", "unreadable": "2-3"},
+            {"offset": "0x8", "size": 8, "across": "different", "stable": "0-1", "pointer_like": "0-1", "unreadable": "2-3"},
+            {"offset": "0x10", "size": 8, "across": "different", "stable": "0-1", "unreadable": "2-3"},
+            {"offset": "0x18", "size": 8, "across": "different", "stable": "0", "changed": "1", "unreadable": "2-3"},
+        ]),
+        "{dma}"
+    );
+    assert_eq!((&dma["read"], &dma["failed"]), (&json!(2), &json!(2)));
+    assert_eq!(dma["bases"][2]["code"], "DmaReadFailed", "{dma}");
+    assert_eq!(dma["bases"][3]["code"], "ModuleNotFound", "{dma}");
+    assert!(dma["caveats"]["tearing"].is_string(), "{dma}");
+    assert!(dma["caveats"]["paused_input"].is_string(), "{dma}");
+    assert_only_envelopes(&dma);
+    env.no_local_provider_was_used();
+}
+
+#[test]
+fn a_comparison_reads_each_sample_in_one_bridge_request() {
+    let env = Env::with_bridge("ok");
+    env.select_bridge();
+    let pid = pid();
+    let compare = |more: &[&str]| {
+        let args = [
+            &["mem", "compare", "--pid", &pid, "--interval-ms", "0"],
+            more,
+        ]
+        .concat();
+        env.wb(&args)
+    };
+    let (exit, value) = compare(&["--base", "0x1000", "0x1010", "0x1020", "--len", "16"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["rows"][0]["across"], "different", "{value}");
+    assert_eq!(value["rows"][0]["stable"], "0-2", "{value}");
+    assert!(value["warning"].as_str().unwrap().contains("paused"));
+    let requests = env.requests();
+    let count = |op: &str| requests.lines().filter(|line| *line == op).count();
+    assert_eq!((count("read_batch"), count("read")), (3, 0), "{requests}");
+    assert_eq!(count("hello"), 1, "{requests}");
+
+    // An address that cannot be read leaves the bridge running for the others.
+    let (exit, value) = compare(&["--base", "0x1000", "0x9000", "--len", "16"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["bases"][0]["stable"], 2, "{value}");
+    assert_eq!(value["bases"][1]["code"], "ReadFailed", "{value}");
+
+    let (exit, value) = compare(&["--base", "0x9000", "0xa000", "--len", "16"]);
+    assert_eq!(exit, 1, "{value}");
+    assert_failed_result(&value);
+    assert_eq!(value["code"], "BatchReadFailed", "{value}");
+    assert_eq!(value["bases"][1]["code"], "ReadFailed", "{value}");
+}
+
+#[test]
+fn a_comparison_in_a_batch_finds_what_the_single_command_does() {
+    let (env, mount) = Env::with_dma_target();
+    let file = env.dir.path().join("ops.json");
+    let file = file.to_str().unwrap();
+    let ops = json!([
+        {"id": "p", "op": "ptr", "base": "0x1060", "offsets": ["0x0"], "type": "ptr"},
+        {"op": "compare", "bases": ["$p.value", "game.exe+0x140"], "len": 64, "width": 4, "interval_ms": 1, "limit": 2},
+    ]);
+    std::fs::write(file, ops.to_string()).unwrap();
+    let batch = env.dma_ok(&mount, &["mem", "batch", "--session", "--batch-file", file]);
+    let single = [
+        &["mem", "compare", "--session", "--base", "0x1100"][..],
+        &["--base", "game.exe+0x140", "--len", "64", "--width", "4"],
+        &["--interval-ms", "1", "--limit", "2"],
+    ]
+    .concat();
+    let mut single = env.dma_ok(&mount, &single);
+    let mut inner = batch["results"][1]["value"].clone();
+    for name in ["pid", "root", "source"] {
+        single.as_object_mut().unwrap().remove(name);
+    }
+    for report in [&mut single, &mut inner] {
+        assert!(report.as_object_mut().unwrap().remove("timing").is_some());
+    }
+    assert_eq!(inner, single, "{batch}");
+    assert_eq!(single["bases"][1]["address"], "0x1140", "{single}");
+    assert_eq!(single["rows"].as_array().unwrap().len(), 2, "{single}");
+    assert!(single["next_from"].is_string(), "{single}");
 }
 
 #[test]

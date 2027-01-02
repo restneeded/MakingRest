@@ -891,6 +891,16 @@ mod bridge_root {
         // An error the bridge reports leaves it usable.
         assert_eq!(root.read(0x9000, 1).unwrap_err().code, "ReadFailed");
         assert_eq!(root.write(0x9000, &[1]).unwrap_err().code, "WriteFailed");
+        assert_eq!(
+            root.read_batch(&[(0x1000, 1), (0x9000, 1)])
+                .unwrap_err()
+                .code,
+            "ReadFailed"
+        );
+        assert_eq!(
+            root.read_batch(&[(0x1000, 1), (0x1001, 2)]).unwrap(),
+            [vec![0], vec![1, 2]]
+        );
         assert_eq!(root.read(0x1000, 1).unwrap(), [0]);
     }
 

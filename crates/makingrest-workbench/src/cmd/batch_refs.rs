@@ -50,14 +50,15 @@ impl fmt::Display for Part {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Field(&'static str),
-    Offset(usize),
+    /// An item of an array.
+    Item(&'static str, usize),
 }
 
 impl fmt::Display for Slot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Field(name) => f.write_str(name),
-            Self::Offset(index) => write!(f, "offsets[{index}]"),
+            Self::Item(name, index) => write!(f, "{name}[{index}]"),
         }
     }
 }
@@ -166,10 +167,15 @@ pub(super) fn take_references(
         .filter(|name| op.contains_key(**name))
         .map(|name| Slot::Field(name))
         .collect();
-    if op.get("op").is_some_and(|name| name == "ptr")
-        && let Some(offsets) = op.get("offsets").and_then(Value::as_array)
+    let list = match name {
+        Some("ptr") => Some("offsets"),
+        Some("compare") => Some("bases"),
+        _ => None,
+    };
+    if let Some(list) = list
+        && let Some(items) = op.get(list).and_then(Value::as_array)
     {
-        slots.extend((0..offsets.len()).map(Slot::Offset));
+        slots.extend((0..items.len()).map(|index| Slot::Item(list, index)));
     }
     // A module may really be called `$a.dll`, but not when `a` is an operation.
     if let Some(module) = op.get("module").and_then(Value::as_str)
@@ -223,7 +229,7 @@ pub(super) fn take_references(
             from,
             from_id: id.to_string(),
             path,
-            address: matches!(slot, Slot::Field("addr" | "gom"))
+            address: matches!(slot, Slot::Field("addr" | "gom") | Slot::Item("bases", _))
                 || matches!(slot, Slot::Field("base" | "ptr")) && !in_module,
         });
         slot.put(op, placeholder);
@@ -381,7 +387,7 @@ impl Slot {
     fn of<'a>(&self, op: &'a Map<String, Value>) -> Option<&'a Value> {
         match self {
             Self::Field(name) => op.get(*name),
-            Self::Offset(index) => op.get("offsets")?.get(index),
+            Self::Item(name, index) => op.get(*name)?.get(index),
         }
     }
 
@@ -393,9 +399,9 @@ impl Slot {
             Self::Field(name) => {
                 op.insert((*name).into(), number.into());
             }
-            Self::Offset(index) => {
-                if let Some(offset) = op.get_mut("offsets").and_then(|all| all.get_mut(index)) {
-                    *offset = number.into();
+            Self::Item(name, index) => {
+                if let Some(item) = op.get_mut(*name).and_then(|all| all.get_mut(index)) {
+                    *item = number.into();
                 }
             }
         }

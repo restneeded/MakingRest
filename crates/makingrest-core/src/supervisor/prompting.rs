@@ -663,6 +663,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "modules"
                     | "ptr"
                     | "struct"
+                    | "compare"
                     | "batch"
                     | "unity-gameobjects"
                     | "unity-gameobject"

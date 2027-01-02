@@ -18,8 +18,9 @@ use makingrest_access::unity::{
     inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
-    DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, check_ref_depth, decode,
-    managed_paths, managed_refs, parse_path_offsets, watch_managed,
+    ComparePage, ComparePlan, DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan,
+    check_ref_depth, compare_bases, decode, managed_paths, managed_refs, parse_path_offsets,
+    watch_managed,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -34,6 +35,7 @@ use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct TargetArgs {
@@ -70,7 +72,17 @@ pub enum MemCmd {
     Ptr(MemPtrArgs),
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
-    /// Run up to 32 read, ptr, struct, modules, regions, unity_gameobjects, unity_gameobject,
+    /// Compare the same range at up to 16 bases, such as several objects of one class, over a few
+    /// samples of one open target. Each of `rows` is a run of neighboring offsets with the same
+    /// evidence. `across` says whether the bases had the `same` value in every sample, a
+    /// `different` one, or either by sample (`mixed`), or is `not_compared` without two that could
+    /// be read. The others name bases by their index, as in `0-3,5`: `stable` and `changed` over
+    /// the samples, `pointer_like` if each value could be the address of an object (only with
+    /// --width 8), `unreadable`, and `partly_unreadable` if only some samples have it. A base that
+    /// fails has its error in `bases` and leaves the others. Values are not shown: read those of
+    /// interest with `mem read` or `mem batch`.
+    Compare(MemCompareArgs),
+    /// Run up to 32 read, ptr, struct, compare, modules, regions, unity_gameobjects, unity_gameobject,
     /// unity_cameras, unity_objects, unity_object and unity_managed operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
@@ -371,6 +383,33 @@ pub struct MemStructArgs {
 }
 
 #[derive(Args)]
+pub struct MemCompareArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Where the range starts, as module+0xRVA or 0xADDRESS. Give 1 to 16.
+    #[arg(long = "base", required = true, num_args = 1.., value_name = "BASE")]
+    pub bases: Vec<String>,
+    /// How many bytes to compare at each base, up to 4096, and a multiple of --width.
+    #[arg(long, default_value = "256")]
+    pub len: String,
+    /// The bytes of each compared value: 1, 2, 4 or 8. Pointers are only found with 8.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_WIDTH)]
+    pub width: usize,
+    /// How many samples to take, 1 to 8. One sample only compares the bases with each other.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_SAMPLES)]
+    pub samples: usize,
+    /// How long to wait between two samples, up to 5000.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_INTERVAL_MS)]
+    pub interval_ms: u64,
+    /// The first offset to list. For the next page give `next_from`; that takes new samples.
+    #[arg(long, default_value = "0")]
+    pub from: String,
+    /// The most rows to list, 1 to 64.
+    #[arg(long, default_value_t = DEFAULT_COMPARE_ROWS)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
 pub struct MemBatchArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -378,6 +417,8 @@ pub struct MemBatchArgs {
     /// `{"op":"read","module":"game.exe","rva":"0x10","type":"u32"}` (or `addr`; `len`),
     /// `{"op":"ptr","base":"game.exe+0x10","offsets":["0x8"],"type":"f32"}`,
     /// `{"op":"struct","addr":"0x1000","layout":"health=0x4:u32"}` (or `ptr`; `struct`),
+    /// `{"op":"compare","bases":["0x1000","game.exe+0x10"],"len":256}` (`width`, `samples`,
+    /// `interval_ms`, `from`, `limit`; the waits of all of them take at most 35 seconds),
     /// `{"op":"modules"}`, `{"op":"regions"}`,
     /// `{"op":"unity_objects","name":"head","limit":64}` (both optional; `limit` up to 256),
     /// `{"op":"unity_object","addr":"0x1000"}`,
@@ -395,7 +436,7 @@ pub struct MemBatchArgs {
     /// An operation can have an `id`, and a later one can take a number from its `value`:
     /// `{"id":"p","op":"read","module":"game.exe","rva":"0x10","type":"ptr"}`, then
     /// `{"op":"struct","addr":"$p.value","layout":"health=0x4:u32"}`. This works in `addr`,
-    /// `rva`, `gom`, `base`, `ptr`, `len`, and each of `offsets`, also as
+    /// `rva`, `gom`, `base`, `ptr`, `len`, and each of `offsets` and `bases`, also as
     /// `{"from":"p","path":"value"}`.
     /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`,
     /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
@@ -715,6 +756,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Modules(target) => modules(target),
         MemCmd::Ptr(args) => ptr(args),
         MemCmd::Struct(args) => read_struct(args),
+        MemCmd::Compare(args) => compare(args),
         MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
@@ -1418,6 +1460,14 @@ impl MemoryAccess for ListedOnce {
 
     fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
         self.root.read(addr, len)
+    }
+
+    fn max_read(&self) -> usize {
+        self.root.max_read()
+    }
+
+    fn read_batch(&self, reads: &[(u64, usize)]) -> WbResult<Vec<Vec<u8>>> {
+        self.root.read_batch(reads)
     }
 
     fn write(&self, _addr: u64, _bytes: &[u8]) -> WbResult<()> {
@@ -2163,6 +2213,154 @@ fn struct_report(
     Ok(out)
 }
 
+const DEFAULT_COMPARE_WIDTH: usize = 8;
+const DEFAULT_COMPARE_SAMPLES: usize = 3;
+const DEFAULT_COMPARE_INTERVAL_MS: u64 = 100;
+const DEFAULT_COMPARE_ROWS: usize = 16;
+
+/// The longest that the comparisons of one batch wait between samples in all, which is what a
+/// single one can.
+const MAX_BATCH_WAIT: Duration = Duration::from_secs(35);
+
+/// A checked comparison.
+struct CompareBases {
+    bases: Vec<AddressRef>,
+    plan: ComparePlan,
+    page: ComparePage,
+}
+
+impl CompareBases {
+    fn from_args(args: &MemCompareArgs) -> WbResult<Self> {
+        let len = parse_num(&args.len)?;
+        let plan = ComparePlan::new(
+            args.bases.len(),
+            len,
+            args.width,
+            args.samples,
+            args.interval_ms,
+        )?;
+        let bases = args.bases.iter().map(|base| parse_base(base, None));
+        Ok(Self {
+            bases: bases.collect::<WbResult<_>>()?,
+            plan,
+            page: ComparePage::new(&plan, parse_num(&args.from)?, args.limit)?,
+        })
+    }
+
+    /// Compares the bases. If none could be read it is a `BatchReadFailed` envelope with the
+    /// same fields.
+    fn report(&self, root: &ListedOnce, binaries: &mut Binaries) -> WbResult<Value> {
+        let addresses: Vec<WbResult<u64>> = self
+            .bases
+            .iter()
+            .map(|base| binaries.resolve(root, base))
+            .collect();
+        let result = compare_bases(root, &addresses, self.plan, std::thread::sleep)?;
+        let (rows, next_from) = result.rows(self.page);
+        let read = result.bases.iter().filter(|base| base.read).count();
+        let failed = result.bases.iter().any(|base| base.error.is_some());
+        let changed = result.bases.iter().any(|base| base.summary.changed > 0);
+        let mut known: Vec<u64> = addresses.iter().flatten().copied().collect();
+        known.sort_unstable();
+        let twice = known.windows(2).any(|pair| pair[0] == pair[1]);
+        let warning = if failed {
+            Some("some memory could not be read, as the `error` of its base says")
+        } else if twice {
+            Some("two bases are the same address, so that they agree says nothing")
+        } else if !changed && self.plan.samples() > 1 {
+            Some(
+                "nothing changed; if the target is paused or gets no input, compare again while it runs and the value should change",
+            )
+        } else {
+            None
+        };
+        let bases: Vec<Value> = result
+            .bases
+            .iter()
+            .zip(&self.bases)
+            .enumerate()
+            .map(|(index, (base, asked))| {
+                let mut about = json!({"index": index, "base": asked.to_string()});
+                if let (Some(address), Some(_)) = (base.address, asked.module()) {
+                    about["address"] = format!("0x{address:x}").into();
+                }
+                let error = base.error.clone().map(ErrorEnvelope::from);
+                if !base.read
+                    && let Some(error) = error
+                {
+                    return error.with_result(about);
+                }
+                about["ok"] = true.into();
+                if let Value::Object(counts) = json!(base.summary) {
+                    for (name, count) in counts.into_iter().filter(|(_, count)| *count != 0) {
+                        about[name] = count;
+                    }
+                }
+                if let Some(error) = error {
+                    about["error"] = json!(error);
+                }
+                about
+            })
+            .collect();
+        let report = json!({
+            "ok": true,
+            "count": bases.len(),
+            "read": read,
+            "failed": bases.len() - read,
+            "bases": bases,
+            "across": result.across,
+            "rows": rows,
+            "next_from": next_from.map(|from| format!("0x{from:x}")),
+            "timing": result.timing,
+            "warning": warning,
+            "caveats": {
+                "tearing": "the target runs on during the reads of a sample, so `mixed` or `changed` can come from values of different moments",
+                "paused_input": "`stable` only holds for these samples, and a paused or idle target keeps everything stable",
+            },
+        });
+        if read == 0 {
+            let failure = TypedFailure::new(
+                "BatchReadFailed",
+                "no base could be read",
+                "see `bases` for what is wrong with each",
+            );
+            return Ok(ErrorEnvelope::from(failure).with_result(report));
+        }
+        Ok(report)
+    }
+}
+
+/// Opens the target only once the arguments are known to be good.
+fn compare_report(
+    args: &MemCompareArgs,
+    open: impl FnOnce() -> WbResult<(u32, Box<dyn MemoryAccess>)>,
+    session_binary: impl FnOnce() -> Option<BinaryInfo>,
+) -> WbResult<Value> {
+    let wanted = CompareBases::from_args(args)?;
+    let (pid, root) = open()?;
+    let root = ListedOnce::new(root);
+    let session_binary = session_binary();
+    let mut report = wanted.report(&root, &mut Binaries::new(session_binary.as_ref()))?;
+    report["pid"] = pid.into();
+    report["root"] = json!(root.info());
+    Ok(report)
+}
+
+fn compare(args: MemCompareArgs) -> Result<ExitCode, TypedFailure> {
+    let mut report = compare_report(
+        &args,
+        || args.target.open(),
+        || common::load_session().ok().flatten().and_then(|s| s.binary),
+    )?;
+    report["source"] = json!(common::source(&common::command_line()));
+    common::print_json(&report)?;
+    Ok(if report["ok"] == true {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
 /// The most operations of one `mem batch`.
 const MAX_BATCH_OPS: usize = 32;
 
@@ -2199,6 +2397,22 @@ fn default_max_nodes() -> usize {
     4096
 }
 
+fn default_compare_width() -> usize {
+    DEFAULT_COMPARE_WIDTH
+}
+
+fn default_compare_samples() -> usize {
+    DEFAULT_COMPARE_SAMPLES
+}
+
+fn default_compare_interval() -> u64 {
+    DEFAULT_COMPARE_INTERVAL_MS
+}
+
+fn default_compare_rows() -> usize {
+    DEFAULT_COMPARE_ROWS
+}
+
 /// One operation as a batch file gives it. The fields are the options of the command it is
 /// named after. The variants without fields have braces so that serde refuses extra ones.
 #[derive(Deserialize)]
@@ -2231,6 +2445,20 @@ enum RawOp {
         module: Option<String>,
         rva: Option<BatchNumber>,
         addr: Option<BatchNumber>,
+    },
+    Compare {
+        bases: Vec<BatchNumber>,
+        #[serde(default = "default_len")]
+        len: u64,
+        #[serde(default = "default_compare_width")]
+        width: usize,
+        #[serde(default = "default_compare_samples")]
+        samples: usize,
+        #[serde(default = "default_compare_interval")]
+        interval_ms: u64,
+        from: Option<BatchNumber>,
+        #[serde(default = "default_compare_rows")]
+        limit: usize,
     },
     Modules {},
     Regions {},
@@ -2291,6 +2519,7 @@ enum BatchOp {
         layout: Option<String>,
         struct_name: Option<String>,
     },
+    Compare(CompareBases),
     Modules,
     Regions,
     UnityObjects {
@@ -2314,6 +2543,7 @@ impl BatchOp {
             Self::Read(_) => "read",
             Self::Ptr { .. } => "ptr",
             Self::Struct { .. } => "struct",
+            Self::Compare(_) => "compare",
             Self::Modules => "modules",
             Self::Regions => "regions",
             Self::UnityObjects { .. } => "unity_objects",
@@ -2391,6 +2621,27 @@ impl BatchOp {
                     struct_name,
                 }
             }
+            RawOp::Compare {
+                bases,
+                len,
+                width,
+                samples,
+                interval_ms,
+                from,
+                limit,
+            } => {
+                let plan = ComparePlan::new(bases.len(), len, width, samples, interval_ms)?;
+                let from = from.as_ref().map_or(Ok(0), BatchNumber::get)?;
+                let bases = bases.iter().map(|base| match base {
+                    BatchNumber::Number(address) => Ok(AddressRef::absolute(*address)),
+                    BatchNumber::Text(text) => parse_base(text, None),
+                });
+                Self::Compare(CompareBases {
+                    bases: bases.collect::<WbResult<_>>()?,
+                    plan,
+                    page: ComparePage::new(&plan, from, limit)?,
+                })
+            }
             RawOp::Modules {} => Self::Modules,
             RawOp::Regions {} => Self::Regions,
             RawOp::UnityObjects { name, limit } => {
@@ -2467,6 +2718,7 @@ impl BatchOp {
                     || binaries.session.map(|b| b.sha256.clone()),
                 )
             }
+            Self::Compare(wanted) => wanted.report(root, binaries),
             Self::Modules => modules_report(root),
             Self::Regions => regions_report(root),
             Self::UnityObjects { name, limit } => {
@@ -2679,7 +2931,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -2729,6 +2981,23 @@ fn parse_batch(text: &str) -> WbResult<Vec<Planned>> {
             references,
             select,
         });
+    }
+    let waits: Duration = planned
+        .iter()
+        .map(|planned| match &planned.op {
+            BatchOp::Compare(wanted) => wanted.plan.waits(),
+            _ => Duration::ZERO,
+        })
+        .sum();
+    if waits > MAX_BATCH_WAIT {
+        return Err(TypedFailure::invalid_argument(
+            format!(
+                "the comparisons of the batch wait {} ms in all, which is more than {}",
+                waits.as_millis(),
+                MAX_BATCH_WAIT.as_millis()
+            ),
+            "give them fewer `samples` or a shorter `interval_ms`, or run them in several batches",
+        ));
     }
     Ok(planned)
 }

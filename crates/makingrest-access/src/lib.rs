@@ -1,6 +1,7 @@
 //! Read and write target memory through a root. The harness never injects or hooks.
 
 pub mod classify;
+pub mod compare;
 pub mod driver;
 pub mod evaluate;
 pub mod managed_paths;
@@ -15,6 +16,7 @@ pub mod unity;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};
+pub use compare::{ComparePage, ComparePlan, Comparison, compare_bases};
 pub use evaluate::{
     EvaluatedRole, FrameStamp, SceneEvaluationCache, SceneFrame, evaluate_role, evaluate_scene,
     evaluate_scene_at, evaluate_scene_at_cached,

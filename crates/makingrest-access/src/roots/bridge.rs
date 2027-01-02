@@ -351,8 +351,9 @@ impl BridgeRequest {
                 "check the bridge and its driver are working",
             ),
             BridgeOp::Read { address, len } => TypedFailure::read_failed(*address, *len, text),
+            // Not a `Bridge` code, which would stop a bridge that only has an address it cannot read.
             BridgeOp::ReadBatch { .. } => TypedFailure::new(
-                "BridgeFailed",
+                "ReadBatchFailed",
                 format!("the bridge could not read the batch: {text}"),
                 "retry the reads separately",
             ),
