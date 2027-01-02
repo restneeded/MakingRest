@@ -12,7 +12,7 @@ Everything a run needs ships in the installer. [`payload/pins.toml`](../payload/
 | `zircon`, `il2cppdumper`, `ue4ss`, `dumper7` | Unreal, IL2CPP, and Mono dumps |
 | `cpp2il` | Recovered IL for the method bodies of an IL2CPP dump |
 | `unitypy` | GameObject/Transform ancestry, skinned-mesh rig variants, and AnimationClip transform paths of Unity bundles and serialized files, for `makingrest-wb artifact import --format unity-assets` |
-| `renderdoc` | Draws, instances, and markers of a saved RenderDoc capture (`.rdc`), for `makingrest-wb render capture`, and the transformed vertices, vertex shader inputs, constants, and viewports of one draw, for `render draw`. `render camera` finds the camera constant in saved answers of it, without the tool |
+| `renderdoc` | Draws, instances, and markers of a saved RenderDoc capture (`.rdc`), for `makingrest-wb render capture`, and the transformed vertices, vertex shader inputs, constants, and viewports of one draw, for `render draw`. For `render pixel`, whether one draw of a D3D11 capture is visible at one pixel, or what rejected it there. `render camera` finds the camera constant in saved answers of it, without the tool |
 | `frida` | Injection for a produced cheat or an explicit inspection |
 | `llvm`, `win-sysroot`, `imgui` | Building x64 cheats without Visual Studio |
 | `memprocfs`, `leechcore`, `dmalibrary`, `dokany` | DMA memory access |

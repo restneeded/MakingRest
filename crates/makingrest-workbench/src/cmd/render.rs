@@ -1,5 +1,5 @@
-//! `makingrest-wb render`: what a RenderDoc capture (.rdc) of one frame draws, and where a draw of
-//! it puts its vertices. Nothing is stored, and no game or RenderDoc window is started.
+//! `makingrest-wb render`: what a RenderDoc capture (.rdc) of one frame draws, where a draw of it
+//! puts its vertices, and what becomes of a draw at one pixel. Nothing is stored, and no game or RenderDoc window is started.
 //!
 //! The bundled reader, `scripts/renderdoc/render_capture.cpp`, opens the file with the replay API
 //! of the pinned RenderDoc in a process of its own, and answers with JSON. There is no other way to
@@ -37,6 +37,12 @@ const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The most instances of a draw in one answer, as in the reader.
 const MAX_INSTANCES: usize = 16;
 
+/// The most fragments of a draw at a pixel in one answer, as in the reader.
+const MAX_FRAGMENTS: usize = 64;
+
+/// The most writes to a render target that are replayed for a pixel, as in the reader.
+const MAX_HISTORY: u64 = 4096;
+
 #[derive(Subcommand)]
 pub enum RenderCmd {
     /// List the draws and other events of a RenderDoc capture (.rdc), with the markers they are in.
@@ -56,6 +62,11 @@ pub enum RenderCmd {
     /// the constants of all its shaders, and its viewports. Replays the capture on the GPU of this
     /// PC. Starts no game and stores nothing.
     Draw(DrawArgs),
+    /// Tell what became of one draw of a D3D11 capture at one pixel of a color target: `visible`, or
+    /// what rejected it there. `not_submitted` means that the draw has no fragment at the pixel, and
+    /// not that something hides it. `visible` is about the time of the draw; a later one can still
+    /// cover it. Replays the capture on the GPU of this PC. Starts no game and stores nothing.
+    Pixel(PixelArgs),
     /// Find the constant that holds the camera, from saved answers of `render draw --vsin` about two
     /// or more draws of one view. Reads only those files. It names a camera only if exactly one
     /// constant explains every vertex; otherwise the result is `ambiguous` or `insufficient`.
@@ -106,6 +117,28 @@ pub struct DrawArgs {
     vsin: bool,
 }
 
+#[derive(Args)]
+pub struct PixelArgs {
+    /// The .rdc file, of up to 16 GiB.
+    #[arg(long)]
+    file: PathBuf,
+    /// The `event_id` of a draw that `render capture` lists.
+    #[arg(long)]
+    event: u32,
+    /// The `source.sha256` that `render capture` gave with it. An event means nothing in another file.
+    #[arg(long, value_parser = parse_sha256, value_name = "SHA256")]
+    capture_sha256: String,
+    /// The column of the pixel, from the left of the target.
+    #[arg(long)]
+    x: u32,
+    /// The row of the pixel, from the top of the target.
+    #[arg(long)]
+    y: u32,
+    /// The slot of the color target, if the draw has several.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=7), value_name = "SLOT")]
+    target: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Stage {
@@ -117,6 +150,7 @@ pub fn run(cmd: RenderCmd) -> WbResult<ExitCode> {
     match cmd {
         RenderCmd::Capture { file, draws, page } => capture(&file, draws, &page),
         RenderCmd::Draw(args) => draw(&args),
+        RenderCmd::Pixel(args) => pixel(&args),
         RenderCmd::Camera(args) => camera::run(&args),
     }
 }
@@ -430,6 +464,134 @@ struct Vertex {
     values: Vec<Vec<Scalar>>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PixelHistory {
+    capture: Capture,
+    action: Action,
+    pixel: [u32; 2],
+    target: Target,
+    /// How many writes to the target were replayed, up to the draw.
+    history: u64,
+    /// Of the fragment that got furthest.
+    visibility: Visibility,
+    /// Of all fragments, also those that are omitted.
+    counts: Counts,
+    /// RenderDoc counts no more fragments than this has, so there can be others.
+    saturated: bool,
+    fragments: Vec<Fragment>,
+    fragments_omitted: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    slot: u8,
+    /// The ID of RenderDoc.
+    texture: u64,
+    mip: u32,
+    slice: u32,
+    /// Of this mip.
+    width: u32,
+    height: u32,
+}
+
+/// What became of a fragment, from the one that gets least far to the one that gets furthest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Visibility {
+    NotSubmitted,
+    Clipped,
+    ShaderDiscarded,
+    DepthRejected,
+    StencilRejected,
+    Visible,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Counts {
+    not_submitted: u64,
+    clipped: u64,
+    shader_discarded: u64,
+    depth_rejected: u64,
+    stencil_rejected: u64,
+    visible: u64,
+}
+
+impl Counts {
+    fn of(&mut self, visibility: Visibility) -> &mut u64 {
+        match visibility {
+            Visibility::NotSubmitted => &mut self.not_submitted,
+            Visibility::Clipped => &mut self.clipped,
+            Visibility::ShaderDiscarded => &mut self.shader_discarded,
+            Visibility::DepthRejected => &mut self.depth_rejected,
+            Visibility::StencilRejected => &mut self.stencil_rejected,
+            Visibility::Visible => &mut self.visible,
+        }
+    }
+
+    /// Each with how many there are, in the order of `Visibility`.
+    fn all(&self) -> [(Visibility, u64); 6] {
+        [
+            (Visibility::NotSubmitted, self.not_submitted),
+            (Visibility::Clipped, self.clipped),
+            (Visibility::ShaderDiscarded, self.shader_discarded),
+            (Visibility::DepthRejected, self.depth_rejected),
+            (Visibility::StencilRejected, self.stencil_rejected),
+            (Visibility::Visible, self.visible),
+        ]
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Fragment {
+    /// The place among the fragments of the draw at the pixel, in the order they were drawn.
+    index: u64,
+    event_id: u32,
+    action_id: u32,
+    /// Counted over the draw as RenderDoc does. Null where RenderDoc cannot tell, as for what is
+    /// clipped.
+    primitive: Option<u32>,
+    /// Counted from 0. Null for a draw of several, which RenderDoc does not tell apart.
+    instance: Option<u32>,
+    visibility: Visibility,
+    /// The tests that it failed. The first one decides.
+    failed: Vec<Test>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Test {
+    Predication,
+    SampleMask,
+    BackfaceCull,
+    DepthClip,
+    Viewport,
+    Scissor,
+    ShaderDiscard,
+    DepthBounds,
+    DepthTest,
+    StencilTest,
+}
+
+impl Test {
+    fn visibility(self) -> Visibility {
+        match self {
+            Self::Predication => Visibility::NotSubmitted,
+            Self::SampleMask
+            | Self::BackfaceCull
+            | Self::DepthClip
+            | Self::Viewport
+            | Self::Scissor => Visibility::Clipped,
+            Self::ShaderDiscard => Visibility::ShaderDiscarded,
+            Self::DepthBounds | Self::DepthTest => Visibility::DepthRejected,
+            Self::StencilTest => Visibility::StencilRejected,
+        }
+    }
+}
+
 /// A capture that nobody can change while this exists.
 struct Source {
     name: Option<String>,
@@ -492,6 +654,22 @@ impl Source {
         work.read("output.json", MAX_OUTPUT_BYTES, failed)
     }
 
+    /// Refuses a capture other than the one that an event was listed in.
+    fn expect(&self, file: &Path, sha256: &str) -> WbResult<()> {
+        if self.sha256 == sha256 {
+            return Ok(());
+        }
+        Err(TypedFailure::new(
+            "RenderCaptureMismatch",
+            format!(
+                "the SHA-256 of {} is {}, not {sha256}",
+                file.display(),
+                self.sha256
+            ),
+            "list this file with `makingrest-wb render capture`, and use the event and SHA-256 from there",
+        ))
+    }
+
     fn json(&self) -> Value {
         json!({"name": self.name, "sha256": self.sha256, "bytes": self.bytes})
     }
@@ -546,18 +724,7 @@ fn draw(args: &DrawArgs) -> WbResult<ExitCode> {
     }
     let reader = reader()?;
     let source = Source::open(&args.file)?;
-    if source.sha256 != args.capture_sha256 {
-        return Err(TypedFailure::new(
-            "RenderCaptureMismatch",
-            format!(
-                "the SHA-256 of {} is {}, not {}",
-                args.file.display(),
-                source.sha256,
-                args.capture_sha256
-            ),
-            "list this file with `makingrest-wb render capture`, and use the event and SHA-256 from there",
-        ));
-    }
+    source.expect(&args.file, &args.capture_sha256)?;
     let instances: Vec<String> = args.instances.iter().map(u32::to_string).collect();
     let stage = match args.stage {
         Stage::Vs => "vs",
@@ -590,6 +757,36 @@ fn draw(args: &DrawArgs) -> WbResult<ExitCode> {
         "constants": draw.constants,
         "constants_omitted": draw.constants_omitted,
         "meshes": draw.meshes,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn pixel(args: &PixelArgs) -> WbResult<ExitCode> {
+    let reader = reader()?;
+    let source = Source::open(&args.file)?;
+    source.expect(&args.file, &args.capture_sha256)?;
+    let request = [
+        "pixel".into(),
+        args.event.to_string(),
+        args.x.to_string(),
+        args.y.to_string(),
+        args.target.to_string(),
+    ];
+    let output = source.read(&reader, &request)?;
+    let (tool, pixel) = parse_pixel(&output, args)?;
+    common::print_json(&json!({
+        "source": source.json(),
+        "tool": tool,
+        "capture": pixel.capture,
+        "action": pixel.action,
+        "pixel": pixel.pixel,
+        "target": pixel.target,
+        "history": pixel.history,
+        "visibility": pixel.visibility,
+        "counts": pixel.counts,
+        "saturated": pixel.saturated,
+        "fragments": pixel.fragments,
+        "fragments_omitted": pixel.fragments_omitted,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -672,6 +869,64 @@ fn parse_draw(output: &[u8], args: &DrawArgs) -> WbResult<(String, Description)>
         }
     }
     Ok((tool, draw))
+}
+
+/// Checks that the answer is about the draw and pixel that were asked for, and agrees with itself.
+fn parse_pixel(output: &[u8], args: &PixelArgs) -> WbResult<(String, PixelHistory)> {
+    let (tool, pixel) = parse::<PixelHistory>(output)?;
+    let Some(draw) = (pixel.action.draw.as_ref()).filter(|_| pixel.action.event_id == args.event)
+    else {
+        return Err(broken(format!(
+            "it is about event {} and not the draw {}",
+            pixel.action.event_id, args.event
+        )));
+    };
+    let target = &pixel.target;
+    if (pixel.pixel, target.slot) != ([args.x, args.y], args.target)
+        || args.x >= target.width
+        || args.y >= target.height
+    {
+        return Err(broken("it is about another pixel".into()));
+    }
+    let shown = pixel.fragments.len();
+    if pixel.history > MAX_HISTORY
+        || shown > MAX_FRAGMENTS
+        || (pixel.fragments_omitted != 0 && shown != MAX_FRAGMENTS)
+    {
+        return Err(broken("it has a wrong number of fragments".into()));
+    }
+    let mut counts = Counts::default();
+    for (index, fragment) in (0..).zip(&pixel.fragments) {
+        let decided = fragment
+            .failed
+            .first()
+            .map_or(Visibility::Visible, |test| test.visibility());
+        if (fragment.index, fragment.event_id, fragment.action_id)
+            != (index, args.event, pixel.action.action_id)
+            || fragment
+                .instance
+                .is_some_and(|i| i >= draw.instances.max(1))
+            || fragment.visibility != decided
+        {
+            return Err(broken(format!("the fragment {index} does not fit")));
+        }
+        *counts.of(fragment.visibility) += 1;
+    }
+    let (all, listed) = (pixel.counts.all(), counts.all());
+    let total = all
+        .iter()
+        .try_fold(0u64, |sum, (_, count)| sum.checked_add(*count));
+    let furthest = all.iter().rev().find(|(_, count)| *count != 0);
+    if total != pixel.fragments_omitted.checked_add(shown as u64)
+        || all
+            .iter()
+            .zip(&listed)
+            .any(|(all, listed)| all.1 < listed.1)
+        || pixel.visibility != furthest.map_or(Visibility::NotSubmitted, |(v, _)| *v)
+    {
+        return Err(broken("its fragments do not add up".into()));
+    }
+    Ok((tool, pixel))
 }
 
 fn parse_listing(
@@ -761,6 +1016,38 @@ fn refused(problem: &Problem) -> TypedFailure {
         "mesh_data" => (
             "RenderMeshUnavailable",
             "RenderDoc has no usable vertices for this draw; pass another draw of the same object",
+        ),
+        "pixel_backend" => (
+            "RenderPixelBackendUnsupported",
+            "pass a D3D11 capture; the draws of others can still be described with `makingrest-wb render draw`",
+        ),
+        "target_missing" => (
+            "RenderTargetNotBound",
+            "pass the --target slot of a color target that the draw has",
+        ),
+        "target_unwritten" => (
+            "RenderTargetNotWritten",
+            "pass the --target slot of a color target that the draw writes, or a draw that writes color",
+        ),
+        "target_unsupported" => (
+            "RenderTargetUnsupported",
+            "pass a draw to a 2D target without multisampling, such as one of the same object in another pass",
+        ),
+        "pixel_range" => (
+            "RenderPixelOutOfRange",
+            "count --x and --y from 0 at the top left, and stay within the target",
+        ),
+        "history_limit" => (
+            "RenderPixelHistoryTooLong",
+            "pass a draw that comes earlier in the frame, or one to a target with fewer draws",
+        ),
+        "pixel_ambiguous" => (
+            "RenderPixelAmbiguous",
+            "pass a pixel where the draw covers itself less, or another draw of the same object",
+        ),
+        "pixel_data" => (
+            "RenderPixelHistoryUnavailable",
+            "RenderDoc has no usable history for this target; pass another draw of the same object",
         ),
         other => return failed(&format!("it gave the unknown reason {other:?}")),
     };

@@ -1,9 +1,9 @@
-// Makes fixtures/renderdoc/markers.rdc, transforms.rdc, and camera.rdc: each is one frame of a D3D11 program
+// Makes fixtures/renderdoc/markers.rdc, transforms.rdc, camera.rdc, and pixel.rdc: each is one frame of a D3D11 program
 // without a window, drawn by the software renderer of Windows, so any PC can replay it. It is
 // captured through the in-application API of the pinned renderdoc.dll. Only
 // `build-renderdoc.ps1 -WriteFixture` runs this.
 //
-//   make_fixture.exe <path without extension> <markers|transforms|camera>
+//   make_fixture.exe <path without extension> <markers|transforms|camera|pixel>
 
 #define NOMINMAX
 #include <winsock2.h>
@@ -96,6 +96,23 @@ Vertex vs(float4 p : POSITION, float4 color : COLOR, uint id : OBJECT, uint i : 
   return v;
 }
 float4 ps(Vertex v) : SV_Target { return v.color; }
+)";
+
+// Rectangles in pixels, each of two triangles and behind the one before by `step`.
+static const char PIXEL[] = R"(
+cbuffer Draw : register(b0) { float4 rect; float depth; float step; float discardFrom; };
+static const uint CORNERS[6] = {0, 1, 2, 2, 1, 3};
+float4 vs(uint v : SV_VertexID, uint i : SV_InstanceID) : SV_Position
+{
+  uint corner = CORNERS[v % 6];
+  float2 at = float2(corner & 1 ? rect.z : rect.x, corner >> 1 ? rect.w : rect.y);
+  return float4(at.x / 8 - 1, 1 - at.y / 8, depth + (v / 6 + i) * step, 1);
+}
+float4 ps(float4 at : SV_Position) : SV_Target
+{
+  if(at.x >= discardFrom) discard;
+  return float4(depth, 1, 0, 1);
+}
 )";
 
 static ID3DBlob *compile(const char *entry, const char *target, const char *source = SHADER)
@@ -310,6 +327,105 @@ static void camera(RENDERDOC_API_1_6_0 *rdoc, ID3D11Device *device, ID3D11Device
   }
 }
 
+// The third draw has pixels of each kind. The first two are what hides it: one with depth, and one
+// that only sets the stencil buffer. The others have several fragments at a pixel, or are behind the
+// far plane.
+static void pixel(RENDERDOC_API_1_6_0 *rdoc, ID3D11Device *device, ID3D11DeviceContext *context,
+                  ID3D11RenderTargetView *target)
+{
+  ID3DBlob *vsCode = compile("vs", "vs_5_0", PIXEL), *psCode = compile("ps", "ps_5_0", PIXEL);
+  ID3D11VertexShader *vs = nullptr;
+  ID3D11PixelShader *ps = nullptr;
+  check(SUCCEEDED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(),
+                                             nullptr, &vs)) &&
+            SUCCEEDED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(),
+                                                nullptr, &ps)),
+        "shaders");
+
+  const D3D11_TEXTURE2D_DESC depthDesc = {16, 16, 1, 1, DXGI_FORMAT_D24_UNORM_S8_UINT, {1, 0},
+                                          D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0, 0};
+  ID3D11Texture2D *depthTexture = nullptr;
+  ID3D11DepthStencilView *depth = nullptr;
+  check(SUCCEEDED(device->CreateTexture2D(&depthDesc, nullptr, &depthTexture)) &&
+            SUCCEEDED(device->CreateDepthStencilView(depthTexture, nullptr, &depth)),
+        "depth target");
+
+  const D3D11_DEPTH_STENCILOP_DESC keep = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+                                           D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_EQUAL};
+  const D3D11_DEPTH_STENCILOP_DESC replace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+                                              D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS};
+  const D3D11_DEPTH_STENCIL_DESC testDesc = {TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS,
+                                             TRUE, 0xff, 0xff, keep, keep};
+  const D3D11_DEPTH_STENCIL_DESC maskDesc = {FALSE, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS,
+                                             TRUE, 0xff, 0xff, replace, replace};
+  ID3D11DepthStencilState *test = nullptr, *mask = nullptr;
+  const D3D11_BLEND_DESC noColorDesc = {};
+  ID3D11BlendState *noColor = nullptr;
+  D3D11_RASTERIZER_DESC rasterDesc = {D3D11_FILL_SOLID, D3D11_CULL_BACK};
+  rasterDesc.DepthClipEnable = TRUE;
+  rasterDesc.ScissorEnable = TRUE;
+  ID3D11RasterizerState *raster = nullptr;
+  check(SUCCEEDED(device->CreateDepthStencilState(&testDesc, &test)) &&
+            SUCCEEDED(device->CreateDepthStencilState(&maskDesc, &mask)) &&
+            SUCCEEDED(device->CreateBlendState(&noColorDesc, &noColor)) &&
+            SUCCEEDED(device->CreateRasterizerState(&rasterDesc, &raster)),
+        "states");
+
+  struct Draw
+  {
+    float rect[4];
+    float depth, step, discardFrom, unused;
+  };
+  const Draw drawData[6] = {
+      {{4, 0, 8, 16}, 0.25f, 0, 99},       // hides by depth
+      {{8, 0, 12, 16}, 0, 0, 99},          // hides by stencil
+      {{0, 0, 14, 12}, 0.5f, 0, 12},       // the scissor ends at 8
+      {{0, 0, 4, 4}, 0.25f, 0.125f, 99},   // the second rectangle is behind the first
+      {{0, 4, 4, 8}, 0.375f, -0.125f, 99}, // the second instance is before the first
+      {{0, 0, 16, 16}, 1.5f, 0, 99},       // behind the far plane
+  };
+  ID3D11Buffer *draws[6];
+  for(int i = 0; i < 6; i++)
+    draws[i] = buffer(device, D3D11_BIND_CONSTANT_BUFFER, &drawData[i], sizeof(Draw));
+
+  rdoc->StartFrameCapture(nullptr, nullptr);
+  const float black[4] = {0, 0, 0, 1};
+  const D3D11_VIEWPORT viewport = {0, 0, 16, 16, 0, 1};
+  const D3D11_RECT everything = {0, 0, 16, 16}, top = {0, 0, 16, 8};
+  context->OMSetRenderTargets(1, &target, depth);
+  context->RSSetState(raster);
+  context->RSSetViewports(1, &viewport);
+  context->RSSetScissorRects(1, &everything);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(vs, nullptr, 0);
+  context->PSSetShader(ps, nullptr, 0);
+  context->ClearRenderTargetView(target, black);
+  context->ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
+  const auto use = [&](int i) {
+    context->VSSetConstantBuffers(0, 1, &draws[i]);
+    context->PSSetConstantBuffers(0, 1, &draws[i]);
+  };
+  context->OMSetDepthStencilState(test, 0);
+  use(0);
+  context->Draw(6, 0);
+  context->OMSetDepthStencilState(mask, 1);
+  context->OMSetBlendState(noColor, nullptr, 0xffffffff);
+  use(1);
+  context->Draw(6, 0);
+  context->OMSetDepthStencilState(test, 0);
+  context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+  context->RSSetScissorRects(1, &top);
+  use(2);
+  context->Draw(6, 0);
+  context->RSSetScissorRects(1, &everything);
+  use(3);
+  context->Draw(12, 0);
+  use(4);
+  context->DrawInstanced(6, 2, 0, 0);
+  use(5);
+  context->Draw(6, 0);
+}
+
 static void markers(RENDERDOC_API_1_6_0 *rdoc, ID3D11DeviceContext *context,
                     ID3DUserDefinedAnnotation *mark, ID3D11VertexShader *vs, ID3D11PixelShader *ps,
                     ID3D11ComputeShader *cs, ID3D11RenderTargetView *target, ID3D11Buffer *indices,
@@ -426,6 +542,8 @@ int main(int argc, char **argv)
     transforms(rdoc, device, context, mark, target);
   else if(strcmp(argv[2], "camera") == 0)
     camera(rdoc, device, context, target);
+  else if(strcmp(argv[2], "pixel") == 0)
+    pixel(rdoc, device, context, target);
   else
     markers(rdoc, context, mark, vs, ps, cs, target, indices, args, uav);
   check(rdoc->EndFrameCapture(nullptr, nullptr) == 1, "EndFrameCapture");

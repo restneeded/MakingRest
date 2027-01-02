@@ -1,4 +1,4 @@
-//! `render capture` and `render draw`: how the bundled RenderDoc reader is run, what is passed on of its answer, and
+//! `render capture`, `render draw`, and `render pixel`: how the bundled RenderDoc reader is run, what is passed on of its answer, and
 //! that each way it can fail has a code of its own.
 #![cfg(windows)]
 
@@ -47,6 +47,11 @@ impl Env {
     fn drawing(answer: &Value) -> Self {
         let request = ["draw", "19", "0+1", "0", "vs", "0", "256", "0", "16", "64"];
         Self::answering_to("transforms.rdc", &request, answer)
+    }
+
+    /// With a stand-in that gives `answer` for one pixel of a draw of `pixel.rdc`.
+    fn pixel_answering(event: &str, [x, y]: [&str; 2], answer: &Value) -> Self {
+        Self::answering_to("pixel.rdc", &["pixel", event, x, y, "0"], answer)
     }
 
     fn answering_to(name: &str, request: &[&str], answer: &Value) -> Self {
@@ -144,6 +149,31 @@ impl Env {
         let args = ["render", "draw", "--file", file, "--event", event];
         let more = ["--capture-sha256", &sha256, "--instance", "0,1", "--vsin"];
         self.render(&[&args[..], &more].concat())
+    }
+
+    /// Asks about a pixel of a draw.
+    fn pixel(&self, name: &str, event: &str, [x, y]: [&str; 2], more: &[&str]) -> (i32, Value) {
+        let file = fixture(name);
+        let sha256 = sha256_hex(&std::fs::read(&file).unwrap());
+        let file = file.to_str().unwrap();
+        let args = ["render", "pixel", "--file", file, "--event", event];
+        let at = ["--capture-sha256", &sha256, "--x", x, "--y", y];
+        self.render(&[&args[..], &at, more].concat())
+    }
+
+    #[track_caller]
+    fn pixel_found(&self, name: &str, event: &str, at: [&str; 2]) -> Value {
+        let (exit, value) = self.pixel(name, event, at, &[]);
+        assert_eq!(exit, 0, "{value}");
+        value
+    }
+
+    #[track_caller]
+    fn pixel_refused(&self, name: &str, event: &str, at: [&str; 2], more: &[&str], code: &str) {
+        let (exit, value) = self.pixel(name, event, at, more);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
     }
 
     /// Looks for the camera in `reports`.
@@ -919,6 +949,234 @@ fn reports_that_do_not_belong_together_are_refused() {
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["candidates"].as_array().unwrap().len(), 1);
     assert_eq!(value["candidates_omitted"], 2 + 2 + 1 + 4 * 2 - 1);
+}
+
+/// A pixel of `pixel.rdc`, with the draw that is asked about and what each of its fragments there
+/// is: the primitive, instance, visibility, and failed test.
+struct Pixel {
+    name: &'static str,
+    event: &'static str,
+    at: [&'static str; 2],
+    visibility: &'static str,
+    fragments: &'static [(Option<u32>, Option<u32>, &'static str, Option<&'static str>)],
+}
+
+/// Those with an expected answer next to the capture. The draw 24 has pixels of all kinds.
+#[rustfmt::skip]
+const PIXELS: [Pixel; 7] = [
+    Pixel { name: "visible", event: "24", at: ["1", "1"], visibility: "visible",
+        fragments: &[(Some(0), Some(0), "visible", None)] },
+    Pixel { name: "depth", event: "24", at: ["5", "1"], visibility: "depth_rejected",
+        fragments: &[(Some(0), Some(0), "depth_rejected", Some("depth_test"))] },
+    Pixel { name: "stencil", event: "24", at: ["9", "1"], visibility: "stencil_rejected",
+        fragments: &[(Some(0), Some(0), "stencil_rejected", Some("stencil_test"))] },
+    Pixel { name: "discarded", event: "24", at: ["13", "1"], visibility: "shader_discarded",
+        fragments: &[(Some(1), Some(0), "shader_discarded", Some("shader_discard"))] },
+    Pixel { name: "clipped", event: "24", at: ["1", "9"], visibility: "clipped",
+        fragments: &[(None, Some(0), "clipped", Some("scissor"))] },
+    Pixel { name: "empty", event: "24", at: ["15", "1"], visibility: "not_submitted",
+        fragments: &[] },
+    // The second rectangle of the draw is behind the first.
+    Pixel { name: "overlap", event: "28", at: ["1", "1"], visibility: "visible",
+        fragments: &[(Some(0), Some(0), "visible", None),
+            (Some(2), Some(0), "depth_rejected", Some("depth_test"))] },
+];
+
+/// Others, which only the real reader is asked about.
+#[rustfmt::skip]
+const MORE_PIXELS: [Pixel; 4] = [
+    // What hid the draw 24.
+    Pixel { name: "before", event: "13", at: ["5", "1"], visibility: "visible",
+        fragments: &[(Some(0), Some(0), "visible", None)] },
+    // Two instances, and RenderDoc does not say which is which.
+    Pixel { name: "instances", event: "31", at: ["1", "5"], visibility: "visible",
+        fragments: &[(Some(0), None, "visible", None), (Some(0), None, "visible", None)] },
+    // Behind the far plane.
+    Pixel { name: "far", event: "34", at: ["1", "1"], visibility: "clipped",
+        fragments: &[(None, Some(0), "clipped", Some("depth_clip"))] },
+    // Other draws cover this pixel, but this one does not.
+    Pixel { name: "elsewhere", event: "28", at: ["5", "1"], visibility: "not_submitted",
+        fragments: &[] },
+];
+
+fn pixel_answer(name: &str) -> Value {
+    let file = fixture(&format!("pixel-{name}.json"));
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+#[track_caller]
+fn check_pixel(found: &Value, pixel: &Pixel) {
+    let name = pixel.name;
+    let [x, y] = pixel.at.map(|n| n.parse::<u32>().unwrap());
+    let event: u32 = pixel.event.parse().unwrap();
+    assert_eq!(found["action"]["event_id"], event, "{name}");
+    assert_eq!(found["pixel"], json!([x, y]), "{name}");
+    assert_eq!(found["target"]["slot"], 0, "{name}");
+    assert_eq!(found["visibility"], pixel.visibility, "{name}: {found}");
+    let action = &found["action"]["action_id"];
+    let mut counts = json!({"not_submitted": 0, "clipped": 0, "shader_discarded": 0,
+        "depth_rejected": 0, "stencil_rejected": 0, "visible": 0});
+    let mut expected = Vec::new();
+    for (i, (primitive, instance, visibility, failed)) in pixel.fragments.iter().enumerate() {
+        counts[visibility] = json!(counts[visibility].as_u64().unwrap() + 1);
+        expected.push(json!({"index": i, "event_id": event, "action_id": action,
+            "primitive": primitive, "instance": instance, "visibility": visibility,
+            "failed": failed.iter().collect::<Vec<_>>()}));
+    }
+    assert_eq!(found["fragments"], json!(expected), "{name}");
+    assert_eq!(found["counts"], counts, "{name}");
+    assert_eq!(found["fragments_omitted"], 0, "{name}");
+    assert_eq!(found["saturated"], false, "{name}");
+}
+
+#[test]
+fn a_pixel_tells_what_became_of_each_fragment_of_the_draw() {
+    for pixel in &PIXELS {
+        let answer = pixel_answer(pixel.name);
+        let env = Env::pixel_answering(pixel.event, pixel.at, &answer);
+        let found = env.pixel_found("pixel.rdc", pixel.event, pixel.at);
+        check_pixel(&found, pixel);
+        // Nothing is lost on the way.
+        for (key, value) in answer["result"].as_object().unwrap() {
+            assert_eq!(&found[key], value, "{key}");
+        }
+    }
+}
+
+#[test]
+fn a_pixel_is_only_looked_up_as_it_was_asked_for() {
+    let env = Env::pixel_answering("24", ["1", "1"], &pixel_answer("visible"));
+    let file = fixture("pixel.rdc");
+    let args = ["render", "pixel", "--file", file.to_str().unwrap()];
+    let other = "0".repeat(64);
+    let at = ["--event", "24", "--x", "1", "--y", "1"];
+    let (exit, value) = env.render(&[&args[..], &at, &["--capture-sha256", &other]].concat());
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    assert_eq!(value["code"], "RenderCaptureMismatch", "{value}");
+    let (exit, value) = env.render(&[&args[..], &at].concat());
+    assert_eq!(exit, 2, "{value}");
+
+    let (exit, value) = env.pixel("pixel.rdc", "9", ["7", "8"], &["--target", "3"]);
+    assert_eq!(exit, 1, "{value}");
+    assert!(value.to_string().contains("pixel 9 7 8 3"), "{value}");
+    for (at, target) in [(["1", "1"], "8"), (["-1", "1"], "0"), (["1", "x"], "0")] {
+        let (exit, value) = env.pixel("pixel.rdc", "24", at, &["--target", target]);
+        assert_eq!(exit, 2, "{value}");
+    }
+}
+
+#[test]
+fn each_refusal_of_a_pixel_has_its_own_code() {
+    for (reason, code) in [
+        ("no_event", "RenderEventNotFound"),
+        ("not_draw", "RenderEventNotDraw"),
+        ("mesh_shader", "RenderMeshShaderUnsupported"),
+        ("tessellation", "RenderTessellationUnsupported"),
+        ("pixel_backend", "RenderPixelBackendUnsupported"),
+        ("target_missing", "RenderTargetNotBound"),
+        ("target_unwritten", "RenderTargetNotWritten"),
+        ("target_unsupported", "RenderTargetUnsupported"),
+        ("pixel_range", "RenderPixelOutOfRange"),
+        ("history_limit", "RenderPixelHistoryTooLong"),
+        ("pixel_ambiguous", "RenderPixelAmbiguous"),
+        ("pixel_data", "RenderPixelHistoryUnavailable"),
+    ] {
+        let answer = json!({"schema": 1, "tool": "x",
+            "error": {"code": reason, "message": "why"}});
+        let env = Env::pixel_answering("24", ["1", "1"], &answer);
+        env.pixel_refused("pixel.rdc", "24", ["1", "1"], &[], code);
+    }
+}
+
+#[test]
+fn a_pixel_that_does_not_fit_is_not_passed_on() {
+    for (path, value) in [
+        ("/action/event_id", json!(24)),
+        ("/action/draw", Value::Null),
+        ("/pixel", json!([1, 2])),
+        ("/target/slot", json!(1)),
+        ("/target/width", json!(1)),
+        ("/history", json!(4097)),
+        ("/visibility", json!("depth_rejected")),
+        ("/visibility", json!("occluded")),
+        ("/counts/visible", json!(2)),
+        ("/counts/depth_rejected", json!(0)),
+        ("/counts/visible", json!(u64::MAX)),
+        ("/fragments_omitted", json!(1)),
+        ("/fragments", json!([])),
+        ("/fragments/0/event_id", json!(24)),
+        ("/fragments/0/action_id", json!(5)),
+        ("/fragments/0/instance", json!(1)),
+        ("/fragments/1/index", json!(0)),
+        ("/fragments/1/visibility", json!("visible")),
+        ("/fragments/1/failed", json!([])),
+        ("/fragments/1/failed/0", json!("stencil_test")),
+        ("/fragments/1/failed/0", json!("bad luck")),
+    ] {
+        let mut answer = pixel_answer("overlap");
+        *answer["result"].pointer_mut(path).unwrap() = value;
+        let env = Env::pixel_answering("28", ["1", "1"], &answer);
+        env.pixel_refused("pixel.rdc", "28", ["1", "1"], &[], "RenderReaderFailed");
+    }
+}
+
+#[test]
+#[ignore = "needs the reader that scripts/build-renderdoc.ps1 puts together"]
+fn the_real_reader_tells_why_a_pixel_is_or_is_not_visible() {
+    let env = Env::real();
+    for pixel in PIXELS.iter().chain(&MORE_PIXELS) {
+        check_pixel(&env.pixel_found("pixel.rdc", pixel.event, pixel.at), pixel);
+    }
+    // A draw with two instances over each other, next to a pixel that it does not reach.
+    let found = env.pixel_found("transforms.rdc", "19", ["10", "6"]);
+    assert_eq!(found["counts"]["visible"], 2, "{found}");
+    let found = env.pixel_found("transforms.rdc", "19", ["11", "6"]);
+    assert_eq!(found["visibility"], "not_submitted", "{found}");
+}
+
+#[test]
+#[ignore = "needs the reader that scripts/build-renderdoc.ps1 puts together"]
+fn the_real_reader_refuses_pixels_it_cannot_judge() {
+    let env = Env::real();
+    for (name, event, at, more, code) in [
+        (
+            "pixel.rdc",
+            "23",
+            ["1", "1"],
+            &[][..],
+            "RenderEventNotFound",
+        ),
+        ("pixel.rdc", "8", ["1", "1"], &[], "RenderEventNotDraw"),
+        ("pixel.rdc", "24", ["16", "1"], &[], "RenderPixelOutOfRange"),
+        ("pixel.rdc", "24", ["1", "16"], &[], "RenderPixelOutOfRange"),
+        (
+            "pixel.rdc",
+            "24",
+            ["1", "1"],
+            &["--target", "1"],
+            "RenderTargetNotBound",
+        ),
+        // It only sets the stencil buffer.
+        ("pixel.rdc", "18", ["9", "1"], &[], "RenderTargetNotWritten"),
+        (
+            "transforms.rdc",
+            "27",
+            ["1", "1"],
+            &[],
+            "RenderTessellationUnsupported",
+        ),
+        // Two fragments after a geometry shader.
+        (
+            "transforms.rdc",
+            "22",
+            ["5", "6"],
+            &[],
+            "RenderPixelAmbiguous",
+        ),
+    ] {
+        env.pixel_refused(name, event, at, more, code);
+    }
 }
 
 #[test]

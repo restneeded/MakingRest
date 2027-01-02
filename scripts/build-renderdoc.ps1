@@ -9,7 +9,8 @@
 #
 # The result has to list fixtures/renderdoc/markers.rdc as it is in markers.json, and describe a draw
 # of transforms.rdc as it is in transforms.json, and two of camera.rdc, with what their vertex shader
-# read, as they are in camera-1.json and camera-2.json. It is then kept in -Cache, under a name that
+# read, as they are in camera-1.json and camera-2.json, and tell what became of draws of pixel.rdc at
+# one pixel as it is in pixel-*.json. It is then kept in -Cache, under a name that
 # changes with any of these inputs. -WriteFixture captures the files that are missing again with
 # scripts/renderdoc/make_fixture.cpp, and writes what the reader makes of each.
 
@@ -112,6 +113,13 @@ if ($WriteFixture -or -not (Test-Path (Join-Path $built 'render_capture.exe'))) 
             transforms = 'draw', '19', '0+1', '0', 'vs', '0', '256', '0', '16', '64'
             'camera-1' = 'draw', '12', '0+1', '0', 'vs', '0', '256', '0', '16', '0', 'vsin'
             'camera-2' = 'draw', '14', '0+1', '0', 'vs', '0', '256', '0', '16', '0', 'vsin'
+            'pixel-visible' = 'pixel', '24', '1', '1', '0'
+            'pixel-depth' = 'pixel', '24', '5', '1', '0'
+            'pixel-stencil' = 'pixel', '24', '9', '1', '0'
+            'pixel-discarded' = 'pixel', '24', '13', '1', '0'
+            'pixel-clipped' = 'pixel', '24', '1', '9', '0'
+            'pixel-empty' = 'pixel', '24', '15', '1', '0'
+            'pixel-overlap' = 'pixel', '28', '1', '1', '0'
         }
         $missing = @($checks.Keys | ForEach-Object { $_.Split('-')[0] } | Select-Object -Unique | Where-Object { -not (Test-Path (Join-Path $fixtures "$_.rdc")) })
         if ($WriteFixture -and $missing) {

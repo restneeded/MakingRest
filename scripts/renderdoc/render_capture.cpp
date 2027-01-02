@@ -1,11 +1,12 @@
-// Lists the actions of a RenderDoc capture (.rdc) as JSON, or describes one draw of it, with the
-// replay API of the pinned renderdoc.dll. scripts/build-renderdoc.ps1 compiles this and puts it next
-// to that DLL.
+// Lists the actions of a RenderDoc capture (.rdc) as JSON, describes one draw of it, or tells what
+// became of one draw at one pixel, with the replay API of the pinned renderdoc.dll.
+// scripts/build-renderdoc.ps1 compiles this and puts it next to that DLL.
 //
 //   render_capture.exe <capture> <output.json> <renderdoc log> <after> <limit> <all|draws>
 //   render_capture.exe <capture> <output.json> <renderdoc log> draw <event> <instance+instance...>
 //     <view> <vs|gs> <after vertex> <vertex limit> <first array element> <array elements> <raw bytes>
 //     [vsin]
+//   render_capture.exe <capture> <output.json> <renderdoc log> pixel <event> <x> <y> <target slot>
 //
 // With `vsin`, each mesh also has what the vertex shader read for the same places in the draw.
 //
@@ -63,6 +64,13 @@ const size_t MAX_DEPTH = 8;
 const size_t MAX_VARIABLES = 16384;
 const uint64_t MAX_REFLECTED = 1 << 18;
 const uint32_t MAX_VIEWPORTS = 16;
+
+// Of `pixel`. RenderDoc replays each write to the target up to the draw several times.
+const size_t MAX_HISTORY = 4096;
+const size_t MAX_FRAGMENTS = 64;
+const uint64_t MAX_TARGETS = 8;
+// RenderDoc counts the fragments of a draw at a pixel in a stencil buffer, which stops here.
+const size_t COUNTED_FRAGMENTS = 255;
 
 // Cut at a whole character, with anything that is not UTF-8 replaced, so that it is valid JSON.
 std::string quote(const char *data, size_t size, size_t most)
@@ -1225,12 +1233,13 @@ std::string viewports(const PipeState &pipe)
   return out + "]";
 }
 
-bool draw(const Session &session, const DrawRequest &request, std::string &out, Refusal &refused)
+// Finds a draw that has vertices.
+bool find(const Session &session, uint64_t id, size_t &at, Refusal &refused)
 {
-  size_t at = 0;
-  while(at < session.all.size() && session.all[at].action->eventId != request.event)
+  at = 0;
+  while(at < session.all.size() && session.all[at].action->eventId != id)
     at++;
-  const std::string event = "event " + std::to_string(request.event);
+  const std::string event = "event " + std::to_string(id);
   if(at == session.all.size())
   {
     refused = {"no_event", "no action has the " + event};
@@ -1247,6 +1256,30 @@ bool draw(const Session &session, const DrawRequest &request, std::string &out, 
     refused = {"mesh_shader", event + " is drawn with mesh shaders"};
     return false;
   }
+  return true;
+}
+
+// Replays up to a draw, and with it.
+bool seek(const Session &session, uint64_t id, Refusal &refused)
+{
+  session.replay->SetFrameEvent((uint32_t)id, true);
+  if(!session.healthy(refused))
+    return false;
+  if(session.replay->GetPipelineState().IsTessellationEnabled())
+  {
+    refused = {"tessellation", "event " + std::to_string(id) + " is drawn with tessellation"};
+    return false;
+  }
+  return true;
+}
+
+bool draw(const Session &session, const DrawRequest &request, std::string &out, Refusal &refused)
+{
+  size_t at = 0;
+  if(!find(session, request.event, at, refused))
+    return false;
+  const std::string event = "event " + std::to_string(request.event);
+  const ActionDescription &action = *session.all[at].action;
   for(uint32_t instance : request.instances)
   {
     if(instance >= instancesOf(action))
@@ -1257,15 +1290,9 @@ bool draw(const Session &session, const DrawRequest &request, std::string &out, 
     }
   }
 
-  session.replay->SetFrameEvent((uint32_t)request.event, true);
-  if(!session.healthy(refused))
+  if(!seek(session, request.event, refused))
     return false;
   const PipeState &pipe = session.replay->GetPipelineState();
-  if(pipe.IsTessellationEnabled())
-  {
-    refused = {"tessellation", event + " is drawn with tessellation"};
-    return false;
-  }
   if(request.view >= pipe.MultiviewBroadcastCount())
   {
     refused = {"view_range", event + " has " + std::to_string(pipe.MultiviewBroadcastCount()) +
@@ -1292,6 +1319,272 @@ bool draw(const Session &session, const DrawRequest &request, std::string &out, 
       return false;
   }
   out += "]";
+  return true;
+}
+
+struct PixelRequest
+{
+  uint64_t event = 0, x = 0, y = 0, slot = 0;
+};
+
+// From the one that gets least far to the one that gets furthest.
+enum Visibility
+{
+  NotSubmitted,
+  Clipped,
+  ShaderDiscarded,
+  DepthRejected,
+  StencilRejected,
+  Visible,
+  VisibilityCount
+};
+
+const char *const VISIBILITIES[VisibilityCount] = {"not_submitted",  "clipped",
+                                                   "shader_discarded", "depth_rejected",
+                                                   "stencil_rejected", "visible"};
+
+// `failed` gets each test that RenderDoc has as failed. The first of them in the order that RenderDoc
+// tries them decides.
+Visibility classify(const PixelModification &m, std::string &failed)
+{
+  const struct
+  {
+    bool failed;
+    const char *name;
+    Visibility visibility;
+  } TESTS[] = {
+      {m.predicationSkipped, "predication", NotSubmitted},
+      {m.sampleMasked, "sample_mask", Clipped},
+      {m.backfaceCulled, "backface_cull", Clipped},
+      {m.depthClipped, "depth_clip", Clipped},
+      {m.viewClipped, "viewport", Clipped},
+      {m.scissorClipped, "scissor", Clipped},
+      {m.shaderDiscarded, "shader_discard", ShaderDiscarded},
+      {m.depthBoundsFailed, "depth_bounds", DepthRejected},
+      {m.depthTestFailed, "depth_test", DepthRejected},
+      {m.stencilTestFailed, "stencil_test", StencilRejected},
+  };
+  Visibility visibility = Visible;
+  for(const auto &test : TESTS)
+  {
+    if(!test.failed)
+      continue;
+    if(visibility == Visible)
+      visibility = test.visibility;
+    failed += failed.empty() ? "\"" : ",\"";
+    failed += std::string(test.name) + "\"";
+  }
+  return visibility;
+}
+
+// What PixelHistory goes through.
+bool writes(ResourceUsage usage)
+{
+  switch(usage)
+  {
+    case ResourceUsage::ColorTarget:
+    case ResourceUsage::DepthStencilTarget:
+    case ResourceUsage::StreamOut:
+    case ResourceUsage::Clear:
+    case ResourceUsage::Discard:
+    case ResourceUsage::GenMips:
+    case ResourceUsage::Resolve:
+    case ResourceUsage::ResolveDst:
+    case ResourceUsage::Copy:
+    case ResourceUsage::CopyDst: return true;
+    default: return usage >= ResourceUsage::VS_RWResource && usage <= ResourceUsage::All_RWResource;
+  }
+}
+
+// Whether the draw has a color for the slot, and the blend state lets it through.
+bool writesColor(const PipeState &pipe, const D3D11Pipe::State &state, uint32_t slot)
+{
+  const D3D11Pipe::BlendState &blend = state.outputMerger.blendState;
+  const size_t at = blend.independentBlend ? slot : 0;
+  if(at < blend.blends.size() && (blend.blends[at].writeMask & 0xf) == 0)
+    return false;
+  const ShaderReflection *shader = pipe.GetShaderReflection(ShaderStage::Pixel);
+  if(!shader)
+    return false;
+  for(const SigParameter &output : shader->outputSignature)
+    if(output.systemValue == ShaderBuiltin::ColorOutput && output.semanticIndex == slot)
+      return true;
+  return false;
+}
+
+// RenderDoc tries the stencil test for a whole draw at once. It is the same for all its fragments at a
+// pixel unless they change the stencil buffer, or face to different sides.
+bool stencilVaries(const D3D11Pipe::State &state)
+{
+  const D3D11Pipe::DepthStencilState &depth = state.outputMerger.depthStencilState;
+  if(!depth.stencilEnable || state.outputMerger.depthTarget.resource == ResourceId())
+    return false;
+  const StencilFace &front = depth.frontFace, &back = depth.backFace;
+  if(front.function == CompareFunction::AlwaysTrue && back.function == CompareFunction::AlwaysTrue)
+    return false;
+  const auto keeps = [](const StencilFace &face) {
+    return face.writeMask == 0 ||
+           (face.failOperation == StencilOperation::Keep &&
+            face.depthFailOperation == StencilOperation::Keep &&
+            face.passOperation == StencilOperation::Keep);
+  };
+  return front.function != back.function || !keeps(front) || !keeps(back);
+}
+
+bool pixel(const Session &session, const PixelRequest &request, std::string &out, Refusal &refused)
+{
+  size_t at = 0;
+  if(!find(session, request.event, at, refused))
+    return false;
+  const std::string event = "event " + std::to_string(request.event);
+  const ActionDescription &action = *session.all[at].action;
+  IReplayController *replay = session.replay;
+  // An empty history only means that nothing was drawn there if the backend leaves out nothing else.
+  // That is known of the one of D3D11.
+  const APIProperties api = replay->GetAPIProperties();
+  if(!api.pixelHistory || api.pipelineType != GraphicsAPI::D3D11)
+  {
+    refused = {"pixel_backend", std::string("the history of a pixel is not read from ") +
+                                    apiName(api.pipelineType) + " captures"};
+    return false;
+  }
+  if(!seek(session, request.event, refused))
+    return false;
+  const PipeState &pipe = replay->GetPipelineState();
+  const D3D11Pipe::State &state = *replay->GetD3D11PipelineState();
+
+  // PixelHistory has an empty answer for all that it cannot do, which would look like a pixel that
+  // nothing was drawn to. So all of that is refused before.
+  const std::string slot = "the color target " + std::to_string(request.slot) + " of " + event;
+  const rdcarray<Descriptor> targets = pipe.GetOutputTargets();
+  if(request.slot >= targets.size() || targets[(size_t)request.slot].resource == ResourceId())
+  {
+    refused = {"target_missing", slot + " is not bound"};
+    return false;
+  }
+  const Descriptor target = targets[(size_t)request.slot];
+  if(!writesColor(pipe, state, (uint32_t)request.slot))
+  {
+    refused = {"target_unwritten", slot + " gets no color from it"};
+    return false;
+  }
+  const rdcarray<TextureDescription> textures = replay->GetTextures();
+  const TextureDescription *texture = nullptr;
+  for(const TextureDescription &t : textures)
+    if(t.resourceId == target.resource)
+      texture = &t;
+  if(!texture || texture->dimension != 2 || texture->msSamp > 1 || target.numSlices > 1 ||
+     target.firstMip >= texture->mips || target.firstSlice >= texture->arraysize)
+  {
+    refused = {"target_unsupported", slot + " is not a single 2D image with one sample per pixel"};
+    return false;
+  }
+  const uint32_t width = std::max(texture->width >> target.firstMip, 1u);
+  const uint32_t height = std::max(texture->height >> target.firstMip, 1u);
+  if(request.x >= width || request.y >= height)
+  {
+    refused = {"pixel_range", slot + " is " + std::to_string(width) + " by " + std::to_string(height) +
+                                  ", and has no pixel " + std::to_string(request.x) + ", " +
+                                  std::to_string(request.y)};
+    return false;
+  }
+
+  size_t history = 0;
+  bool listed = false, cleared = false;
+  for(const EventUsage &usage : replay->GetUsage(target.resource))
+  {
+    if(usage.eventId > request.event || !writes(usage.usage))
+      continue;
+    history++;
+    listed |= usage.eventId == request.event && usage.usage == ResourceUsage::ColorTarget;
+    cleared |= usage.usage == ResourceUsage::Clear;
+  }
+  if(history > MAX_HISTORY)
+  {
+    refused = {"history_limit", slot + " is written " + std::to_string(history) +
+                                    " times up to it, which is more than the limit of " +
+                                    std::to_string(MAX_HISTORY)};
+    return false;
+  }
+
+  Subresource subresource;
+  subresource.mip = target.firstMip;
+  subresource.slice = target.firstSlice;
+  subresource.sample = 0;
+  const rdcarray<PixelModification> modifications =
+      replay->PixelHistory(target.resource, (uint32_t)request.x, (uint32_t)request.y, subresource,
+                           target.format.compType);
+  if(!session.healthy(refused))
+    return false;
+  // A clear of the only image of a texture is in the history of each pixel.
+  const bool whole = texture->mips == 1 && texture->arraysize == 1;
+  if(!listed || (modifications.empty() && cleared && whole))
+  {
+    refused = {"pixel_data", "RenderDoc has no history of " + slot};
+    return false;
+  }
+
+  std::vector<const PixelModification *> fragments;
+  bool stencilFailed = false;
+  for(const PixelModification &m : modifications)
+  {
+    if(m.eventId != request.event || m.directShaderWrite)
+      continue;
+    fragments.push_back(&m);
+    stencilFailed |= m.stencilTestFailed;
+  }
+  // RenderDoc finds a fragment by its primitive, and a geometry shader need not pass that on.
+  const bool geometry = pipe.GetShader(ShaderStage::Geometry) != ResourceId();
+  if(fragments.size() > 1 && (geometry || (stencilVaries(state) && !stencilFailed)))
+  {
+    refused = {"pixel_ambiguous", event + " has " + std::to_string(fragments.size()) +
+                                      " fragments at the pixel, which cannot be told apart " +
+                                      (geometry ? "after a geometry shader" : "by the stencil test")};
+    return false;
+  }
+
+  size_t counts[VisibilityCount] = {};
+  Visibility furthest = NotSubmitted;
+  std::string shown;
+  for(size_t i = 0; i < fragments.size(); i++)
+  {
+    const PixelModification &m = *fragments[i];
+    std::string failed;
+    const Visibility visibility = classify(m, failed);
+    counts[visibility]++;
+    furthest = std::max(furthest, visibility);
+    if(i >= MAX_FRAGMENTS)
+      continue;
+    // RenderDoc draws again to find the primitive, and what is clipped is not drawn then either.
+    const bool primitive = !geometry && visibility != Clipped && visibility != NotSubmitted;
+    shown += i ? ",{" : "{";
+    shown += "\"index\":" + std::to_string(i);
+    shown += ",\"event_id\":" + std::to_string(m.eventId);
+    shown += ",\"action_id\":" + std::to_string(action.actionId);
+    shown += ",\"primitive\":" + (primitive ? std::to_string(m.primitiveID) : std::string("null"));
+    // RenderDoc does not tell instances apart.
+    shown += ",\"instance\":" + std::string(instancesOf(action) == 1 ? "0" : "null");
+    shown += ",\"visibility\":\"" + std::string(VISIBILITIES[visibility]) + "\"";
+    shown += ",\"failed\":[" + failed + "]}";
+  }
+
+  out = session.summary();
+  out += ",\"action\":" + describe(session.all, at, replay->GetStructuredFile());
+  out += ",\"pixel\":[" + std::to_string(request.x) + "," + std::to_string(request.y) + "]";
+  out += ",\"target\":{\"slot\":" + std::to_string(request.slot);
+  out += ",\"texture\":" + std::to_string(idOf(target.resource));
+  out += ",\"mip\":" + std::to_string(target.firstMip);
+  out += ",\"slice\":" + std::to_string(target.firstSlice);
+  out += ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + "}";
+  out += ",\"history\":" + std::to_string(history);
+  out += ",\"visibility\":\"" + std::string(VISIBILITIES[furthest]) + "\"";
+  out += ",\"counts\":{";
+  for(size_t i = 0; i < VisibilityCount; i++)
+    out += (i ? ",\"" : "\"") + std::string(VISIBILITIES[i]) + "\":" + std::to_string(counts[i]);
+  out += "},\"saturated\":" + boolean(fragments.size() >= COUNTED_FRAGMENTS);
+  out += ",\"fragments\":[" + shown + "]";
+  out += ",\"fragments_omitted\":" +
+         std::to_string(fragments.size() - std::min(fragments.size(), MAX_FRAGMENTS));
   return true;
 }
 
@@ -1344,6 +1637,14 @@ bool parseDraw(int argc, wchar_t **argv, DrawRequest &request)
          number(argv[13], request.rawBytes) && request.rawBytes <= MAX_RAW_BYTES;
 }
 
+bool parsePixel(int argc, wchar_t **argv, PixelRequest &request)
+{
+  return argc == 9 && std::wstring(argv[4]) == L"pixel" && number(argv[5], request.event) &&
+         request.event <= UINT32_MAX && number(argv[6], request.x) && request.x <= UINT32_MAX &&
+         number(argv[7], request.y) && request.y <= UINT32_MAX && number(argv[8], request.slot) &&
+         request.slot < MAX_TARGETS;
+}
+
 // RenderDoc starts renderdoccmd.exe for crashes and compilers for shaders. None of that is wanted.
 bool forbidChildren()
 {
@@ -1364,12 +1665,15 @@ int wmain(int argc, wchar_t **argv)
   const bool isList = argc == 7 && number(argv[4], after) && number(argv[5], limit) &&
                       limit <= MAX_LIMIT && (filter == L"all" || filter == L"draws");
   DrawRequest request;
-  if(!isList && !parseDraw(argc, argv, request))
+  PixelRequest pixelRequest;
+  const bool isPixel = parsePixel(argc, argv, pixelRequest);
+  if(!isList && !isPixel && !parseDraw(argc, argv, request))
   {
     fprintf(stderr,
             "usage: render_capture <capture> <output> <log> <after> <limit> <all|draws>\n"
             "       render_capture <capture> <output> <log> draw <event> <instance+instance...> "
-            "<view> <vs|gs> <after> <limit> <first element> <elements> <raw bytes> [vsin]\n");
+            "<view> <vs|gs> <after> <limit> <first element> <elements> <raw bytes> [vsin]\n"
+            "       render_capture <capture> <output> <log> pixel <event> <x> <y> <target slot>\n");
     return 2;
   }
   // A crash ends the process, without a window that waits for somebody.
@@ -1396,8 +1700,9 @@ int wmain(int argc, wchar_t **argv)
   {
     Session session;
     ok = session.open(rdcstr(utf8(argv[1]).c_str()), refused) &&
-         (isList ? list(session, after, limit, filter == L"draws", body)
-                 : draw(session, request, body, refused));
+         (isList    ? list(session, after, limit, filter == L"draws", body)
+          : isPixel ? pixel(session, pixelRequest, body, refused)
+                    : draw(session, request, body, refused));
   }
 
   std::string out = "{\"schema\":" + std::to_string(SCHEMA);
