@@ -477,7 +477,7 @@ pub fn phase_recipe(phase: TaskPhase) -> &'static str {
             "Import phase: bring the engine's types and offsets into the workbench database with the `dump run` or `dump import` that fits the target, then confirm them with `db stats` and `db find`. Report what was stored and what is missing. Do not build or launch."
         }
         TaskPhase::Analyze => {
-            "Analyze phase: query the database first (`db brief`, `db find`), then `re_inspect`, `re_search`, `re_decompile`, and `static` for gaps. Unreal: exact build/session-pinned layouts, then semantic discovery, then `mem unreal object|refs` on known addresses. Independent pure reads: `mem batch`. Keep findings with `re_evidence`, marked confirmed or inferred. Do not build or launch."
+            "Analyze phase: query first (`db brief`, `db find`), then `re_inspect`, `re_search`, `re_decompile`, and `static` for gaps. Unreal: exact build/session layout -> semantic roles: `mem unreal list` name/class/package/outer -> `mem unreal object|refs` on returned addresses; batch `unreal_list` -> `unreal_object` `[*]`. Keep findings with `re_evidence`, as confirmed or inferred. Do not build or launch."
         }
         TaskPhase::Build => {
             "Build phase: make the change, then run `build` for this run's mode and fix what it reports until it succeeds. Report the artifact's path. Do not launch it: live verification is a task of its own."
@@ -551,7 +551,7 @@ fn engine_recipe(kind: TargetKindHint) -> &'static str {
             unity_rigs!()
         ),
         TargetKindHint::Unreal => concat!(
-            "Unreal target. Use `re_probe`, then get layout evidence pinned to this exact build/session: `dump run ... --engine unreal` (Zircon) or Dumper-7/UE4SS output with `dump import --engine unreal`. Discover semantic objects/roles next; only then inspect known addresses with `mem unreal object|refs`. Independent pure reads: `mem batch`.",
+            "Unreal target. `re_probe`, then exact build/session-pinned layout: `dump run ... --engine unreal` (Zircon) or same-engine `dump import` (Dumper-7/UE4SS). Semantic roles: `mem unreal list` by name/class/package/outer -> `mem unreal object|refs` on returned addresses. One target: batch `unreal_list` -> `unreal_object` at `$<id>.objects[*].address`.",
             unreal_rigs!()
         ),
     }
@@ -824,7 +824,7 @@ pub fn update_note(profile: &ToolProfile) -> String {
         ),
         TargetKindHint::Unreal => {
             concat!(
-                "Unreal: dump run/import pinned to exact build/session -> semantic discovery -> known-address mem unreal object|refs; pure reads: mem batch.",
+                "Exact build/session layout -> roles: mem unreal list name/class/package/outer -> mem unreal object|refs on results; batch unreal_list -> unreal_object [*].",
                 unreal_rigs!()
             )
         }
@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn unreal_guidance_puts_pinned_layouts_and_discovery_before_known_addresses() {
+    fn unreal_guidance_orders_pinned_layout_list_then_returned_addresses() {
         let analyze = phase_recipe(TaskPhase::Analyze);
         for mode in MODES {
             let p = resolve(&inputs(mode, Some(EngineFamily::Unreal)));
@@ -1414,18 +1414,33 @@ mod tests {
                 assert_in_order(
                     text,
                     &[
-                        "exact build/session",
-                        "semantic",
+                        "build/session",
+                        "roles",
+                        "mem unreal list",
+                        "name",
+                        "class",
+                        "package",
+                        "outer",
                         "mem unreal object|refs",
-                        "mem batch",
+                        "batch",
+                        "unreal_list",
+                        "unreal_object",
                     ],
                 );
             }
-            // The only Unreal memory commands there are take a known address.
+            assert!(p.notes[0].contains("`$<id>.objects[*].address`"));
+            assert!(note.contains("batch unreal_list -> unreal_object [*]"));
+            assert!(analyze.contains("batch `unreal_list` -> `unreal_object` `[*]`"));
+            for text in [p.notes[0].as_str(), analyze] {
+                assert!(text.contains("emantic roles: `mem unreal list`"), "{text}");
+                assert!(text.contains("on returned addresses"), "{text}");
+            }
+            // Only commands that exist are named.
             for text in [prompt_block(&p).as_str(), note.as_str(), analyze] {
                 assert_eq!(
                     text.matches("mem unreal").count(),
-                    text.matches("mem unreal object|refs").count(),
+                    text.matches("mem unreal list").count()
+                        + text.matches("mem unreal object|refs").count(),
                     "{text}"
                 );
             }
@@ -1433,6 +1448,7 @@ mod tests {
                 let other = resolve(&inputs(mode, engine));
                 for text in [prompt_block(&other), update_note(&other)] {
                     assert!(!text.contains("mem unreal"), "{text}");
+                    assert!(!text.contains("unreal_list"), "{text}");
                 }
             }
         }
