@@ -1,11 +1,13 @@
-//! Reads a Roblox XML place or model (`.rbxlx`, `.rbxmx`) into the semantic graph of the
-//! artifact registry. It has nothing to do with [`crate::EngineModel`]: a file says what
-//! instances an asset has, not how a class is laid out in memory. Nothing is stored here.
+//! Reads a Roblox place or model, as XML (`.rbxlx`, `.rbxmx`) or binary (`.rbxl`, `.rbxm`),
+//! into the semantic graph of the artifact registry. It has nothing to do with
+//! [`crate::EngineModel`]: a file says what instances an asset has, not how a class is laid out
+//! in memory. Nothing is stored here. Both formats give the same graph for the same content with
+//! the same referents, and types have their XML names.
 //!
 //! # Nodes
 //!
-//! The file is the node `document` of the class `roblox_document`, with its `version`, the
-//! number of `shared_strings`, and its `Meta` entries as `properties`. Every `Item` is a node:
+//! The file is the node `document` of the class `roblox_document`, with the number of
+//! `shared_strings` that properties use and its `Meta` entries as `properties`. Every `Item` is a node:
 //!
 //! - The class is that of the instance, and the name its `Name`, or the class without one.
 //! - The key is `item:REFERENT`, escaped as in [`crate::registry`]. The second item with a
@@ -14,7 +16,9 @@
 //! - `referent` is as in the source, and `properties` has each property by its name as an
 //!   object with its `type` and one of:
 //!   - `value`. Structures are objects with the names of the source, such as `X`. A number that
-//!     is not finite is the text `INF`, `-INF`, or `NAN`. Binary data is Base64.
+//!     is not finite is the text `INF`, `-INF`, or `NAN`. All but a `double` are rounded to the
+//!     32 bits that Roblox has them in. Binary data is Base64. A shared string is `sha256:` and
+//!     the hash of its data.
 //!   - `null`, when the source says that there is none.
 //!   - `omitted` with the reason. Text that is too long also has its `bytes` and `sha256`.
 //!
@@ -35,7 +39,13 @@
 //! What is not in the graph has a diagnostic, and a file that is not well-formed or too large is
 //! refused as a whole.
 
+mod binary;
+
+pub use binary::parse_binary;
+
 use crate::registry::{DiagnosticCode, Diagnostics, Keys, Projection, escaped};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use makingrest_bindb::registry::{self, Adapter, Edge, Node, Severity, Space, Transform};
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{TypedFailure, WbResult};
@@ -86,7 +96,7 @@ const PARTS: [&str; 18] = [
 /// A file with its graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RobloxFile {
-    /// The version of the XML format.
+    /// The version of the format: 4 for XML, and 0 for binary files.
     pub version: String,
     /// Whether the top of the file has a `Workspace`, which only a place has.
     pub has_workspace: bool,
@@ -98,6 +108,14 @@ pub struct RobloxFile {
 pub fn adapter() -> Adapter {
     Adapter {
         name: "roblox-xml".into(),
+        version: "2".into(),
+    }
+}
+
+/// The same for a graph of [`parse_binary`].
+pub fn binary_adapter() -> Adapter {
+    Adapter {
+        name: "roblox-binary".into(),
         version: "1".into(),
     }
 }
@@ -121,18 +139,7 @@ pub fn is_xml(bytes: &[u8]) -> bool {
 pub fn parse_xml(text: &str) -> WbResult<RobloxFile> {
     let mut source = Source::new(text);
     source.file()?;
-    let has_workspace = source
-        .items
-        .iter()
-        .any(|item| item.parent.is_none() && item.class == "Workspace");
-    let version = source.version.clone();
-    let graph = project(source);
-    registry::check_graph(&graph.nodes, &graph.edges, &graph.diagnostics)?;
-    Ok(RobloxFile {
-        version,
-        has_workspace,
-        graph,
-    })
+    source.out.finish()
 }
 
 fn invalid(why: impl Into<String>) -> TypedFailure {
@@ -182,8 +189,9 @@ struct Item {
     properties: BTreeMap<String, Property>,
 }
 
-struct Source<'a> {
-    reader: Reader<&'a [u8]>,
+/// What a file says, in whichever format it is.
+#[derive(Default)]
+struct Asset {
     version: String,
     items: Vec<Item>,
     top: usize,
@@ -191,8 +199,131 @@ struct Source<'a> {
     /// The items with each referent.
     referents: HashMap<String, Vec<usize>>,
     meta: BTreeMap<String, Property>,
-    shared: HashSet<String>,
+    /// What the graph calls each shared string, by what the file calls it.
+    shared: HashMap<String, String>,
     diagnostics: Diagnostics<Code>,
+}
+
+impl Asset {
+    /// Adds an item after those before it in the file, and the one it is in.
+    fn add(
+        &mut self,
+        class: String,
+        referent: Option<String>,
+        parent: Option<usize>,
+    ) -> WbResult<usize> {
+        let at = self.items.len();
+        // The document is a node too.
+        if at + 1 >= registry::MAX_NODES {
+            return Err(too_many_items());
+        }
+        let (key, occurrence) = match &referent {
+            Some(referent) => {
+                let same = self.referents.entry(referent.clone()).or_default();
+                same.push(at);
+                self.keys.take(format!("item:{}", escaped(referent)))
+            }
+            None => {
+                let key = format!("index:{}", at + 1);
+                self.diagnostics.add(
+                    Code::MissingReferent,
+                    key.clone(),
+                    "the item has no referent, so its key is its place in the file",
+                );
+                (key, 1)
+            }
+        };
+        let siblings = match parent {
+            Some(parent) => &mut self.items[parent].children,
+            None => &mut self.top,
+        };
+        let ordinal = *siblings;
+        *siblings += 1;
+        self.items.push(Item {
+            key,
+            class,
+            referent,
+            occurrence,
+            parent,
+            ordinal,
+            children: 0,
+            properties: BTreeMap::new(),
+        });
+        Ok(at)
+    }
+
+    fn set(&mut self, at: usize, name: String, property: Property) {
+        let item = &mut self.items[at];
+        let subject = format!("{}.{name}", item.key);
+        if item.properties.insert(name, property).is_some() {
+            self.diagnostics.add(
+                Code::DuplicateProperty,
+                subject,
+                "the item has this property more than once; the last one is kept",
+            );
+        }
+    }
+
+    fn set_meta(&mut self, name: String, text: String) {
+        let property = Property {
+            ty: "Meta".into(),
+            parsed: Parsed::Value(text.into()),
+        };
+        let subject = format!("{DOCUMENT_KEY}.{name}");
+        if self.meta.insert(name, property).is_some() {
+            self.diagnostics.add(
+                Code::DuplicateProperty,
+                subject,
+                "the file has this entry more than once; the last one is kept",
+            );
+        }
+    }
+
+    fn unexpected(&mut self, subject: &str) {
+        self.diagnostics.add(
+            Code::UnexpectedContent,
+            subject.into(),
+            "something in this that the format does not have was left out",
+        );
+    }
+
+    /// The graph, if the registry can have it.
+    fn finish(self) -> WbResult<RobloxFile> {
+        let has_workspace = self
+            .items
+            .iter()
+            .any(|item| item.parent.is_none() && item.class == "Workspace");
+        let version = self.version.clone();
+        let graph = project(self);
+        registry::check_graph(&graph.nodes, &graph.edges, &graph.diagnostics)?;
+        Ok(RobloxFile {
+            version,
+            has_workspace,
+            graph,
+        })
+    }
+}
+
+/// The identifiers of files depend on what wrote them, and can be all the same. The data does
+/// not.
+fn shared_name(data: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(data))
+}
+
+fn too_many_items() -> TypedFailure {
+    TypedFailure::new(
+        "RegistryArtifactInvalid",
+        format!(
+            "the file makes more nodes than the limit of {}",
+            registry::MAX_NODES
+        ),
+        "save a part of the place as a model and import that",
+    )
+}
+
+struct Source<'a> {
+    reader: Reader<&'a [u8]>,
+    out: Asset,
 }
 
 impl<'a> Source<'a> {
@@ -201,14 +332,7 @@ impl<'a> Source<'a> {
         reader.config_mut().expand_empty_elements = true;
         Self {
             reader,
-            version: String::new(),
-            items: Vec::new(),
-            top: 0,
-            keys: Keys::default(),
-            referents: HashMap::new(),
-            meta: BTreeMap::new(),
-            shared: HashSet::new(),
-            diagnostics: Diagnostics::default(),
+            out: Asset::default(),
         }
     }
 
@@ -292,19 +416,11 @@ impl<'a> Source<'a> {
                 Event::End(_) => return Ok(None),
                 event => {
                     if self.text(&event)?.is_some_and(|t| !t.trim().is_empty()) {
-                        self.unexpected(subject);
+                        self.out.unexpected(subject);
                     }
                 }
             }
         }
-    }
-
-    fn unexpected(&mut self, subject: &str) {
-        self.diagnostics.add(
-            Code::UnexpectedContent,
-            subject.into(),
-            "something in this that the format does not have was left out",
-        );
     }
 
     fn file(&mut self) -> WbResult<()> {
@@ -321,8 +437,8 @@ impl<'a> Source<'a> {
         if root.name().as_ref() != "roblox" {
             return Err(self.bad("the root of the file is not `roblox`"));
         }
-        self.version = self.attribute(&root, "version")?.unwrap_or_default();
-        if self.version != "4" {
+        self.out.version = self.attribute(&root, "version")?.unwrap_or_default();
+        if self.out.version != "4" {
             return Err(self.bad("the file is not of version 4 of the format"));
         }
         self.items()?;
@@ -345,7 +461,7 @@ impl<'a> Source<'a> {
         loop {
             let parent = open.last().copied();
             let subject = match parent {
-                Some(at) => self.items[at].key.clone(),
+                Some(at) => self.out.items[at].key.clone(),
                 None => DOCUMENT_KEY.into(),
             };
             let Some(element) = self.child(&subject)? else {
@@ -365,7 +481,7 @@ impl<'a> Source<'a> {
                 // Every file has these two lines, which say nothing about the asset.
                 ("External", None) => self.skip(&element)?,
                 _ => {
-                    self.unexpected(&subject);
+                    self.out.unexpected(&subject);
                     self.skip(&element)?;
                 }
             }
@@ -373,18 +489,6 @@ impl<'a> Source<'a> {
     }
 
     fn item(&mut self, element: &BytesStart, parent: Option<usize>) -> WbResult<usize> {
-        let at = self.items.len();
-        // The document is a node too.
-        if at + 1 >= registry::MAX_NODES {
-            return Err(TypedFailure::new(
-                "RegistryArtifactInvalid",
-                format!(
-                    "the file makes more nodes than the limit of {}",
-                    registry::MAX_NODES
-                ),
-                "save a part of the place as a model and import that",
-            ));
-        }
         let class = self
             .attribute(element, "class")?
             .filter(|class| !class.trim().is_empty())
@@ -392,43 +496,11 @@ impl<'a> Source<'a> {
         let referent = self
             .attribute(element, "referent")?
             .filter(|referent| !referent.trim().is_empty());
-        let (key, occurrence) = match &referent {
-            Some(referent) => {
-                let same = self.referents.entry(referent.clone()).or_default();
-                same.push(at);
-                self.keys.take(format!("item:{}", escaped(referent)))
-            }
-            None => {
-                let key = format!("index:{}", at + 1);
-                self.diagnostics.add(
-                    Code::MissingReferent,
-                    key.clone(),
-                    "the item has no referent, so its key is its place in the file",
-                );
-                (key, 1)
-            }
-        };
-        let siblings = match parent {
-            Some(parent) => &mut self.items[parent].children,
-            None => &mut self.top,
-        };
-        let ordinal = *siblings;
-        *siblings += 1;
-        self.items.push(Item {
-            key,
-            class,
-            referent,
-            occurrence,
-            parent,
-            ordinal,
-            children: 0,
-            properties: BTreeMap::new(),
-        });
-        Ok(at)
+        self.out.add(class, referent, parent)
     }
 
     fn properties(&mut self, at: usize) -> WbResult<()> {
-        let key = self.items[at].key.clone();
+        let key = self.out.items[at].key.clone();
         while let Some(element) = self.child(&key)? {
             let ty = self.short(element.name().as_ref())?;
             if ty == "Item" {
@@ -436,7 +508,7 @@ impl<'a> Source<'a> {
             }
             let name = self.attribute(&element, "name")?;
             let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
-                self.unexpected(&key);
+                self.out.unexpected(&key);
                 self.skip(&element)?;
                 continue;
             };
@@ -447,16 +519,7 @@ impl<'a> Source<'a> {
                 self.skip(&element)?;
                 Parsed::Omitted(Code::UnsupportedType)
             };
-            let subject = format!("{key}.{name}");
-            let property = Property { ty, parsed };
-            let before = self.items[at].properties.insert(name, property);
-            if before.is_some() {
-                self.diagnostics.add(
-                    Code::DuplicateProperty,
-                    subject,
-                    "the item has this property more than once; the last one is kept",
-                );
-            }
+            self.out.set(at, name, Property { ty, parsed });
         }
         Ok(())
     }
@@ -465,20 +528,10 @@ impl<'a> Source<'a> {
         let name = self.attribute(element, "name")?;
         let value = self.element("Meta".into(), 0)?;
         let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
-            self.unexpected(DOCUMENT_KEY);
+            self.out.unexpected(DOCUMENT_KEY);
             return Ok(());
         };
-        let property = Property {
-            ty: "Meta".into(),
-            parsed: Parsed::Value(value.text.into()),
-        };
-        if self.meta.insert(name.clone(), property).is_some() {
-            self.diagnostics.add(
-                Code::DuplicateProperty,
-                format!("{DOCUMENT_KEY}.{name}"),
-                "the file has this entry more than once; the last one is kept",
-            );
-        }
+        self.out.set_meta(name, value.text);
         Ok(())
     }
 
@@ -486,13 +539,21 @@ impl<'a> Source<'a> {
         while let Some(element) = self.child(DOCUMENT_KEY)? {
             // The name is from when it was an MD5. It is only an identifier.
             let id = self.attribute(&element, "md5")?;
-            let is_shared = element.name().as_ref() == "SharedString";
-            self.skip(&element)?;
-            match id.filter(|_| is_shared) {
-                Some(id) => {
-                    self.shared.insert(id.trim().into());
-                }
-                None => self.unexpected(DOCUMENT_KEY),
+            if element.name().as_ref() != "SharedString" {
+                self.skip(&element)?;
+                self.out.unexpected(DOCUMENT_KEY);
+                continue;
+            }
+            let mut text = self.element(String::new(), 0)?.text;
+            text.retain(|c| !c.is_ascii_whitespace());
+            let Some((id, data)) = id.zip(STANDARD.decode(text).ok()) else {
+                self.out.unexpected(DOCUMENT_KEY);
+                continue;
+            };
+            let name = shared_name(&data);
+            let known = self.out.shared.entry(id.trim().into());
+            if *known.or_insert_with(|| name.clone()) != name {
+                self.out.unexpected(DOCUMENT_KEY);
             }
         }
         Ok(())
@@ -610,7 +671,7 @@ fn parse_value(e: &Element) -> Result<Parsed, Code> {
         "Axes" => fields(e, &["axes"], integer)?,
         "Color3" if !e.children.is_empty() => fields(e, &["R", "G", "B"], float)?,
         "Color3" => {
-            let [r, g, b] = packed(e)?.map(|channel| f64::from(channel) / 255.0);
+            let [r, g, b] = packed(e)?.map(|channel| f64::from(f32::from(channel) / 255.0));
             json!({"R": r, "G": g, "B": b})
         }
         "Color3uint8" => {
@@ -646,8 +707,10 @@ fn integer(e: &Element) -> Result<Value, Code> {
     number.map(Value::from).map_err(|_| Code::MalformedProperty)
 }
 
+/// A number that Roblox has in 32 bits, whatever digits it is written with.
 fn number(text: &str) -> Result<f64, Code> {
-    text.parse().map_err(|_| Code::MalformedProperty)
+    let number: Result<f32, _> = text.parse();
+    number.map(f64::from).map_err(|_| Code::MalformedProperty)
 }
 
 fn number_value(number: f64) -> Value {
@@ -661,7 +724,12 @@ fn number_value(number: f64) -> Value {
 }
 
 fn float(e: &Element) -> Result<Value, Code> {
-    number(leaf(e)?.trim()).map(number_value)
+    let text = leaf(e)?.trim();
+    let number = match e.tag.as_str() {
+        "double" => text.parse().map_err(|_| Code::MalformedProperty),
+        _ => number(text),
+    };
+    number.map(number_value)
 }
 
 fn scale_or_offset(e: &Element) -> Result<Value, Code> {
@@ -855,9 +923,8 @@ impl Frame {
 
 // Making the graph.
 
-fn project(source: Source) -> Projection {
-    let Source {
-        version,
+fn project(asset: Asset) -> Projection {
+    let Asset {
         items,
         keys,
         referents,
@@ -865,17 +932,28 @@ fn project(source: Source) -> Projection {
         shared,
         mut diagnostics,
         ..
-    } = source;
+    } = asset;
     let mut nodes = Vec::with_capacity(items.len() + 1);
     let mut edges = Vec::with_capacity(items.len());
 
-    let mut properties = BTreeMap::from([("version".to_string(), json!(version))]);
-    if !shared.is_empty() {
-        properties.insert("shared_strings".into(), json!(shared.len()));
+    let mut properties = BTreeMap::new();
+    // A binary file can have some that nothing uses, which the same XML does not have.
+    let used: HashSet<&str> = items
+        .iter()
+        .flat_map(|item| item.properties.values())
+        .filter(|property| property.ty == "SharedString")
+        .filter_map(|property| match &property.parsed {
+            Parsed::Value(Value::String(id)) => Some(id.as_str()),
+            _ => None,
+        })
+        .filter_map(|id| shared.get(id).map(String::as_str))
+        .collect();
+    if !used.is_empty() {
+        properties.insert("shared_strings".into(), json!(used.len()));
         diagnostics.add(
             Code::SharedStringsOmitted,
             DOCUMENT_KEY.into(),
-            "the graph has the identifiers of shared strings, not their data",
+            "the graph has the hashes of shared strings, not their data",
         );
     }
     let mut listed = BTreeMap::new();
@@ -918,7 +996,10 @@ fn project(source: Source) -> Projection {
             ordinal: ordinal(item.ordinal),
         });
 
-        let name = match item.properties.get("Name").map(|name| &name.parsed) {
+        // Bytes that are not text are no name, and are listed as what they are.
+        let own_name = item.properties.get("Name");
+        let own_name = own_name.filter(|name| name.ty != "BinaryString");
+        let name = match own_name.map(|name| &name.parsed) {
             Some(Parsed::Value(Value::String(name))) if name.len() <= registry::MAX_TEXT_BYTES => {
                 name.clone()
             }
@@ -931,17 +1012,21 @@ fn project(source: Source) -> Projection {
             let entry = match parsed {
                 // The transforms and the name of the node have these.
                 Parsed::Frame(_) => continue,
-                Parsed::Value(Value::String(text)) if property == "Name" && text == name => {
+                Parsed::Value(Value::String(text))
+                    if property == "Name" && ty != "BinaryString" && text == name =>
+                {
                     continue;
                 }
-                Parsed::Value(value) => {
-                    if ty == "SharedString" && value.as_str().is_some_and(|id| !shared.contains(id))
-                    {
-                        diagnostics.add(
-                            Code::UnresolvedSharedString,
-                            subject(),
-                            "the file does not have this shared string",
-                        );
+                Parsed::Value(mut value) => {
+                    if ty == "SharedString" {
+                        match value.as_str().and_then(|id| shared.get(id)) {
+                            Some(name) => value = name.as_str().into(),
+                            None => diagnostics.add(
+                                Code::UnresolvedSharedString,
+                                subject(),
+                                "the file does not have this shared string",
+                            ),
+                        }
                     }
                     value_entry(&ty, value, &item.key, &property, &mut diagnostics)
                 }

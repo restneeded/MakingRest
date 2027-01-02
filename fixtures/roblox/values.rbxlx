@@ -1,0 +1,763 @@
+<roblox version="4">
+  <Item class="Workspace" referent="29">
+    <Properties>
+      <string name="Name">Workspace</string>
+    </Properties>
+    <Item class="Folder" referent="0">
+      <Properties>
+        <string name="Name">Values 0 &lt;é&gt;</string>
+        <BinaryString name="AttributesSerialize">AQAAAAUAAABMZXZlbAYAAAAAAAAIQA==</BinaryString>
+        <BinaryString name="PhysicsData"><![CDATA[/wAA]]></BinaryString>
+        <Axes name="TAxes">
+          <axes>3</axes>
+        </Axes>
+        <bool name="TBool">false</bool>
+        <int name="TBrick">194</int>
+        <SecurityCapabilities name="TCapabilities">18446744073709551615</SecurityCapabilities>
+        <Color3 name="TColor3">
+          <R>0.1</R>
+          <G>1.2</G>
+          <B>1</B>
+        </Color3>
+        <Color3uint8 name="TColor8">116991</Color3uint8>
+        <ColorSequence name="TColors">0 0 0.3 1 0 0.5 0.5 0.3 1 0 1 1 0.3 1 0 </ColorSequence>
+        <Content name="TContent">
+          <uri>rbxassetid://9</uri>
+        </Content>
+        <double name="TDouble">0.1</double>
+        <token name="TEnum">256</token>
+        <Faces name="TFaces">
+          <faces>5</faces>
+        </Faces>
+        <float name="TFloat">0.1</float>
+        <Font name="TFont">
+          <Family>
+            <url>rbxasset://fonts/a.json</url>
+          </Family>
+          <Weight>700</Weight>
+          <Style>Italic</Style>
+        </Font>
+        <CoordinateFrame name="TFrame">
+          <X>1</X>
+          <Y>1</Y>
+          <Z>3.3</Z>
+          <R00>0.8</R00>
+          <R01>0</R01>
+          <R02>0.6</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>-0.6</R20>
+          <R21>0</R21>
+          <R22>0.8</R22>
+        </CoordinateFrame>
+        <float name="TInf">INF</float>
+        <int name="TInt">-2147483648</int>
+        <int64 name="TInt64">9223372036854775807</int64>
+        <NumberSequence name="TNumbers">0 0 0.1 1 0.3 0.1 </NumberSequence>
+        <Content name="TObject">
+          <Ref>29</Ref>
+        </Content>
+        <OptionalCoordinateFrame name="TOptional">
+        </OptionalCoordinateFrame>
+        <PhysicalProperties name="TPhysics">
+          <CustomPhysics>false</CustomPhysics>
+        </PhysicalProperties>
+        <NumberRange name="TRange">-0.1 4 </NumberRange>
+        <Ray name="TRay">
+          <origin>
+            <X>1</X>
+            <Y>2.1</Y>
+            <Z>3</Z>
+          </origin>
+          <direction>
+            <X>-4</X>
+            <Y>5</Y>
+            <Z>1</Z>
+          </direction>
+        </Ray>
+        <Rect2D name="TRect">
+          <min>
+            <X>1</X>
+            <Y>2</Y>
+          </min>
+          <max>
+            <X>3.5</X>
+            <Y>4</Y>
+          </max>
+        </Rect2D>
+        <Ref name="TRefNone">null</Ref>
+        <Ref name="TRefSelf">29</Ref>
+        <SharedString name="TShared">GCh39QKiVslb1rSD0KHqVA==</SharedString>
+        <string name="TString">text &amp; 0
+ second</string>
+        <UDim name="TUDim">
+          <S>0.3</S>
+          <O>-7</O>
+        </UDim>
+        <UDim2 name="TUDim2">
+          <XS>0.3</XS>
+          <XO>0</XO>
+          <YS>-0.7</YS>
+          <YO>9</YO>
+        </UDim2>
+        <UniqueId name="TUnique">11223344556677880a0b0c0d01020304</UniqueId>
+        <Vector3int16 name="TVector16">
+          <X>-3</X>
+          <Y>32767</Y>
+          <Z>0</Z>
+        </Vector3int16>
+        <Vector2 name="TVector2">
+          <X>0.1</X>
+          <Y>-2.5</Y>
+        </Vector2>
+        <Vector3 name="TVector3">
+          <X>0.1</X>
+          <Y>-2.5</Y>
+          <Z>0.000000001</Z>
+        </Vector3>
+        <BinaryString name="Tags">b25lAHR3bw==</BinaryString>
+        <ContentId name="TextureId">
+          <url>rbxassetid://7</url>
+        </ContentId>
+      </Properties>
+    </Item>
+    <Item class="Folder" referent="1">
+      <Properties>
+        <string name="Name">Values 1 &lt;é&gt;</string>
+        <BinaryString name="AttributesSerialize">AQAAAAUAAABMZXZlbAYAAAAAAAAIQA==</BinaryString>
+        <BinaryString name="PhysicsData"><![CDATA[/wAB]]></BinaryString>
+        <Axes name="TAxes">
+          <axes>4</axes>
+        </Axes>
+        <bool name="TBool">true</bool>
+        <int name="TBrick">199</int>
+        <SecurityCapabilities name="TCapabilities">18446744073709551614</SecurityCapabilities>
+        <Color3 name="TColor3">
+          <R>0.1</R>
+          <G>-0.8</G>
+          <B>1</B>
+        </Color3>
+        <Color3uint8 name="TColor8">116990</Color3uint8>
+        <ColorSequence name="TColors">0 0 0.3 1 0 1 1 0.3 1 0 </ColorSequence>
+        <Content name="TContent">
+          <null>
+          </null>
+        </Content>
+        <double name="TDouble">-0.1</double>
+        <token name="TEnum">257</token>
+        <Faces name="TFaces">
+          <faces>6</faces>
+        </Faces>
+        <float name="TFloat">-0.1</float>
+        <Font name="TFont">
+          <Family>
+            <url>rbxasset://fonts/a.json</url>
+          </Family>
+          <Weight>400</Weight>
+          <Style>Normal</Style>
+        </Font>
+        <CoordinateFrame name="TFrame">
+          <X>1</X>
+          <Y>-1</Y>
+          <Z>3.3</Z>
+          <R00>0.8</R00>
+          <R01>0</R01>
+          <R02>0.6</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>-0.6</R20>
+          <R21>0</R21>
+          <R22>0.8</R22>
+        </CoordinateFrame>
+        <float name="TInf">-INF</float>
+        <int name="TInt">-2147483647</int>
+        <int64 name="TInt64">9223372036854775806</int64>
+        <NumberSequence name="TNumbers">0 0 0.1 0.5 0.15 0.1 1 0.3 0.1 </NumberSequence>
+        <Content name="TObject">
+          <Ref>29</Ref>
+        </Content>
+        <OptionalCoordinateFrame name="TOptional">
+          <CFrame>
+            <X>1</X>
+            <Y>2</Y>
+            <Z>3</Z>
+            <R00>0.8</R00>
+            <R01>0</R01>
+            <R02>0.6</R02>
+            <R10>0</R10>
+            <R11>1</R11>
+            <R12>0</R12>
+            <R20>-0.6</R20>
+            <R21>0</R21>
+            <R22>0.8</R22>
+          </CFrame>
+        </OptionalCoordinateFrame>
+        <PhysicalProperties name="TPhysics">
+          <CustomPhysics>true</CustomPhysics>
+          <Density>0.7</Density>
+          <Friction>0.3</Friction>
+          <Elasticity>0.5</Elasticity>
+          <FrictionWeight>1</FrictionWeight>
+          <ElasticityWeight>2</ElasticityWeight>
+          <AcousticAbsorption>0.25</AcousticAbsorption>
+        </PhysicalProperties>
+        <NumberRange name="TRange">-0.1 4 </NumberRange>
+        <Ray name="TRay">
+          <origin>
+            <X>1</X>
+            <Y>2.1</Y>
+            <Z>3</Z>
+          </origin>
+          <direction>
+            <X>-4</X>
+            <Y>5</Y>
+            <Z>-1</Z>
+          </direction>
+        </Ray>
+        <Rect2D name="TRect">
+          <min>
+            <X>1</X>
+            <Y>2</Y>
+          </min>
+          <max>
+            <X>3.5</X>
+            <Y>-4</Y>
+          </max>
+        </Rect2D>
+        <Ref name="TRefNone">null</Ref>
+        <Ref name="TRefSelf">29</Ref>
+        <SharedString name="TShared">1NEo/016vmhJI/j4WzyGEA==</SharedString>
+        <string name="TString">text &amp; 1
+ second</string>
+        <UDim name="TUDim">
+          <S>-0.3</S>
+          <O>-7</O>
+        </UDim>
+        <UDim2 name="TUDim2">
+          <XS>0.3</XS>
+          <XO>1</XO>
+          <YS>-0.7</YS>
+          <YO>9</YO>
+        </UDim2>
+        <UniqueId name="TUnique">11223344556677870a0b0c0d01020305</UniqueId>
+        <Vector3int16 name="TVector16">
+          <X>-3</X>
+          <Y>32767</Y>
+          <Z>1</Z>
+        </Vector3int16>
+        <Vector2 name="TVector2">
+          <X>0.1</X>
+          <Y>2.5</Y>
+        </Vector2>
+        <Vector3 name="TVector3">
+          <X>0.1</X>
+          <Y>-2.5</Y>
+          <Z>-0.000000001</Z>
+        </Vector3>
+        <BinaryString name="Tags">b25lAHR3bw==</BinaryString>
+        <ContentId name="TextureId">
+          <null>
+          </null>
+        </ContentId>
+      </Properties>
+    </Item>
+    <Item class="Model" referent="28">
+      <Properties>
+        <string name="Name">Turns</string>
+      </Properties>
+      <Item class="Part" referent="3">
+        <Properties>
+          <string name="Name">Turn 0x00</string>
+          <CoordinateFrame name="CFrame">
+            <X>0</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0.8</R00>
+            <R01>0</R01>
+            <R02>0.6</R02>
+            <R10>0</R10>
+            <R11>1</R11>
+            <R12>0</R12>
+            <R20>-0.6</R20>
+            <R21>0</R21>
+            <R22>0.8</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Weld" referent="2">
+          <Properties>
+            <string name="Name">Weld</string>
+            <Ref name="Part0">26</Ref>
+            <Ref name="Part1">3</Ref>
+          </Properties>
+        </Item>
+      </Item>
+      <Item class="Part" referent="6">
+        <Properties>
+          <string name="Name">Turn 0x02</string>
+          <CoordinateFrame name="CFrame">
+            <X>2</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>1</R00>
+            <R01>0</R01>
+            <R02>0</R02>
+            <R10>0</R10>
+            <R11>1</R11>
+            <R12>0</R12>
+            <R20>0</R20>
+            <R21>0</R21>
+            <R22>1</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="5">
+          <Properties>
+            <string name="Name">Turn 0x03</string>
+            <CoordinateFrame name="CFrame">
+              <X>3</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>1</R00>
+              <R01>0</R01>
+              <R02>0</R02>
+              <R10>0</R10>
+              <R11>0</R11>
+              <R12>-1</R12>
+              <R20>0</R20>
+              <R21>1</R21>
+              <R22>0</R22>
+            </CoordinateFrame>
+          </Properties>
+          <Item class="Part" referent="4">
+            <Properties>
+              <string name="Name">Turn 0x05</string>
+              <CoordinateFrame name="CFrame">
+                <X>5</X>
+                <Y>0.1</Y>
+                <Z>-2</Z>
+                <R00>1</R00>
+                <R01>0</R01>
+                <R02>0</R02>
+                <R10>0</R10>
+                <R11>-1</R11>
+                <R12>0</R12>
+                <R20>0</R20>
+                <R21>0</R21>
+                <R22>-1</R22>
+              </CoordinateFrame>
+            </Properties>
+          </Item>
+        </Item>
+      </Item>
+      <Item class="Part" referent="9">
+        <Properties>
+          <string name="Name">Turn 0x06</string>
+          <CoordinateFrame name="CFrame">
+            <X>6</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>1</R00>
+            <R01>0</R01>
+            <R02>0</R02>
+            <R10>0</R10>
+            <R11>0</R11>
+            <R12>1</R12>
+            <R20>0</R20>
+            <R21>-1</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="8">
+          <Properties>
+            <string name="Name">Turn 0x07</string>
+            <CoordinateFrame name="CFrame">
+              <X>7</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>0</R00>
+              <R01>1</R01>
+              <R02>0</R02>
+              <R10>1</R10>
+              <R11>0</R11>
+              <R12>0</R12>
+              <R20>0</R20>
+              <R21>0</R21>
+              <R22>-1</R22>
+            </CoordinateFrame>
+          </Properties>
+          <Item class="Part" referent="7">
+            <Properties>
+              <string name="Name">Turn 0x09</string>
+              <CoordinateFrame name="CFrame">
+                <X>9</X>
+                <Y>0.1</Y>
+                <Z>-2</Z>
+                <R00>0</R00>
+                <R01>0</R01>
+                <R02>1</R02>
+                <R10>1</R10>
+                <R11>0</R11>
+                <R12>0</R12>
+                <R20>0</R20>
+                <R21>1</R21>
+                <R22>0</R22>
+              </CoordinateFrame>
+            </Properties>
+          </Item>
+        </Item>
+      </Item>
+      <Item class="Part" referent="10">
+        <Properties>
+          <string name="Name">Turn 0x0a</string>
+          <CoordinateFrame name="CFrame">
+            <X>10</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>-1</R01>
+            <R02>0</R02>
+            <R10>1</R10>
+            <R11>0</R11>
+            <R12>0</R12>
+            <R20>0</R20>
+            <R21>0</R21>
+            <R22>1</R22>
+          </CoordinateFrame>
+        </Properties>
+      </Item>
+      <Item class="Part" referent="12">
+        <Properties>
+          <string name="Name">Turn 0x0c</string>
+          <CoordinateFrame name="CFrame">
+            <X>12</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>0</R01>
+            <R02>-1</R02>
+            <R10>1</R10>
+            <R11>0</R11>
+            <R12>0</R12>
+            <R20>0</R20>
+            <R21>-1</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="11">
+          <Properties>
+            <string name="Name">Turn 0x0d</string>
+            <CoordinateFrame name="CFrame">
+              <X>13</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>0</R00>
+              <R01>1</R01>
+              <R02>0</R02>
+              <R10>0</R10>
+              <R11>0</R11>
+              <R12>1</R12>
+              <R20>1</R20>
+              <R21>0</R21>
+              <R22>0</R22>
+            </CoordinateFrame>
+          </Properties>
+        </Item>
+      </Item>
+      <Item class="Part" referent="13">
+        <Properties>
+          <string name="Name">Turn 0x0e</string>
+          <CoordinateFrame name="CFrame">
+            <X>14</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>0</R01>
+            <R02>-1</R02>
+            <R10>0</R10>
+            <R11>1</R11>
+            <R12>0</R12>
+            <R20>1</R20>
+            <R21>0</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+      </Item>
+      <Item class="Part" referent="15">
+        <Properties>
+          <string name="Name">Turn 0x10</string>
+          <CoordinateFrame name="CFrame">
+            <X>16</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>-1</R01>
+            <R02>0</R02>
+            <R10>0</R10>
+            <R11>0</R11>
+            <R12>-1</R12>
+            <R20>1</R20>
+            <R21>0</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="14">
+          <Properties>
+            <string name="Name">Turn 0x11</string>
+            <CoordinateFrame name="CFrame">
+              <X>17</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>0</R00>
+              <R01>0</R01>
+              <R02>1</R02>
+              <R10>0</R10>
+              <R11>-1</R11>
+              <R12>0</R12>
+              <R20>1</R20>
+              <R21>0</R21>
+              <R22>0</R22>
+            </CoordinateFrame>
+          </Properties>
+        </Item>
+      </Item>
+      <Item class="Part" referent="18">
+        <Properties>
+          <string name="Name">Turn 0x14</string>
+          <CoordinateFrame name="CFrame">
+            <X>20</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>-1</R00>
+            <R01>0</R01>
+            <R02>0</R02>
+            <R10>0</R10>
+            <R11>1</R11>
+            <R12>0</R12>
+            <R20>0</R20>
+            <R21>0</R21>
+            <R22>-1</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="17">
+          <Properties>
+            <string name="Name">Turn 0x15</string>
+            <CoordinateFrame name="CFrame">
+              <X>21</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>-1</R00>
+              <R01>0</R01>
+              <R02>0</R02>
+              <R10>0</R10>
+              <R11>0</R11>
+              <R12>1</R12>
+              <R20>0</R20>
+              <R21>1</R21>
+              <R22>0</R22>
+            </CoordinateFrame>
+          </Properties>
+          <Item class="Part" referent="16">
+            <Properties>
+              <string name="Name">Turn 0x17</string>
+              <CoordinateFrame name="CFrame">
+                <X>23</X>
+                <Y>0.1</Y>
+                <Z>-2</Z>
+                <R00>-1</R00>
+                <R01>0</R01>
+                <R02>0</R02>
+                <R10>0</R10>
+                <R11>-1</R11>
+                <R12>0</R12>
+                <R20>0</R20>
+                <R21>0</R21>
+                <R22>1</R22>
+              </CoordinateFrame>
+            </Properties>
+          </Item>
+        </Item>
+      </Item>
+      <Item class="Part" referent="21">
+        <Properties>
+          <string name="Name">Turn 0x18</string>
+          <CoordinateFrame name="CFrame">
+            <X>24</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>-1</R00>
+            <R01>0</R01>
+            <R02>0</R02>
+            <R10>0</R10>
+            <R11>0</R11>
+            <R12>-1</R12>
+            <R20>0</R20>
+            <R21>-1</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="20">
+          <Properties>
+            <string name="Name">Turn 0x19</string>
+            <CoordinateFrame name="CFrame">
+              <X>25</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>0</R00>
+              <R01>1</R01>
+              <R02>0</R02>
+              <R10>-1</R10>
+              <R11>0</R11>
+              <R12>0</R12>
+              <R20>0</R20>
+              <R21>0</R21>
+              <R22>1</R22>
+            </CoordinateFrame>
+          </Properties>
+          <Item class="Part" referent="19">
+            <Properties>
+              <string name="Name">Turn 0x1b</string>
+              <CoordinateFrame name="CFrame">
+                <X>27</X>
+                <Y>0.1</Y>
+                <Z>-2</Z>
+                <R00>0</R00>
+                <R01>0</R01>
+                <R02>-1</R02>
+                <R10>-1</R10>
+                <R11>0</R11>
+                <R12>0</R12>
+                <R20>0</R20>
+                <R21>1</R21>
+                <R22>0</R22>
+              </CoordinateFrame>
+            </Properties>
+          </Item>
+        </Item>
+      </Item>
+      <Item class="Part" referent="22">
+        <Properties>
+          <string name="Name">Turn 0x1c</string>
+          <CoordinateFrame name="CFrame">
+            <X>28</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>-1</R01>
+            <R02>0</R02>
+            <R10>-1</R10>
+            <R11>0</R11>
+            <R12>0</R12>
+            <R20>0</R20>
+            <R21>0</R21>
+            <R22>-1</R22>
+          </CoordinateFrame>
+        </Properties>
+      </Item>
+      <Item class="Part" referent="24">
+        <Properties>
+          <string name="Name">Turn 0x1e</string>
+          <CoordinateFrame name="CFrame">
+            <X>30</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>0</R01>
+            <R02>1</R02>
+            <R10>-1</R10>
+            <R11>0</R11>
+            <R12>0</R12>
+            <R20>0</R20>
+            <R21>-1</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="23">
+          <Properties>
+            <string name="Name">Turn 0x1f</string>
+            <CoordinateFrame name="CFrame">
+              <X>31</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>0</R00>
+              <R01>1</R01>
+              <R02>0</R02>
+              <R10>0</R10>
+              <R11>0</R11>
+              <R12>-1</R12>
+              <R20>-1</R20>
+              <R21>0</R21>
+              <R22>0</R22>
+            </CoordinateFrame>
+          </Properties>
+        </Item>
+      </Item>
+      <Item class="Part" referent="25">
+        <Properties>
+          <string name="Name">Turn 0x20</string>
+          <CoordinateFrame name="CFrame">
+            <X>32</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>0</R01>
+            <R02>1</R02>
+            <R10>0</R10>
+            <R11>1</R11>
+            <R12>0</R12>
+            <R20>-1</R20>
+            <R21>0</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+      </Item>
+      <Item class="Part" referent="27">
+        <Properties>
+          <string name="Name">Turn 0x22</string>
+          <CoordinateFrame name="CFrame">
+            <X>34</X>
+            <Y>0.1</Y>
+            <Z>-2</Z>
+            <R00>0</R00>
+            <R01>-1</R01>
+            <R02>0</R02>
+            <R10>0</R10>
+            <R11>0</R11>
+            <R12>1</R12>
+            <R20>-1</R20>
+            <R21>0</R21>
+            <R22>0</R22>
+          </CoordinateFrame>
+        </Properties>
+        <Item class="Part" referent="26">
+          <Properties>
+            <string name="Name">Turn 0x23</string>
+            <CoordinateFrame name="CFrame">
+              <X>35</X>
+              <Y>0.1</Y>
+              <Z>-2</Z>
+              <R00>0</R00>
+              <R01>0</R01>
+              <R02>-1</R02>
+              <R10>0</R10>
+              <R11>-1</R11>
+              <R12>0</R12>
+              <R20>-1</R20>
+              <R21>0</R21>
+              <R22>0</R22>
+            </CoordinateFrame>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Lighting" referent="30">
+    <Properties>
+      <string name="Name">Lighting</string>
+    </Properties>
+  </Item>
+  <SharedStrings>
+    <SharedString md5="GCh39QKiVslb1rSD0KHqVA==">AAD/</SharedString>
+    <SharedString md5="1NEo/016vmhJI/j4WzyGEA==">AQD/</SharedString>
+  </SharedStrings>
+</roblox>

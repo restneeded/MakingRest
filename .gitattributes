@@ -6,3 +6,6 @@
 *.yml text eol=lf
 *.dmp binary
 *.dll binary
+*.rbxl binary
+*.rbxm binary
+*.rbxlx text eol=lf

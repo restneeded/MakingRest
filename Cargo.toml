@@ -25,6 +25,9 @@ base64 = "0.22"
 tempfile = "3"
 toml = "0.9"
 quick-xml = "0.42"
+# The chunks of binary Roblox files. Both decoders are safe Rust.
+lz4_flex = { version = "1", default-features = false, features = ["alloc"] }
+ruzstd = { version = "0.9", default-features = false, features = ["hash", "std"] }
 # The bundled feature compiles SQLite into the binary, so Windows needs no system SQLite.
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 sha2 = "0.11"

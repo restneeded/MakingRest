@@ -12,6 +12,7 @@ use makingrest_bindb::registry::{
     EdgeFilter, ImportContext, NodeFilter, Outcome, Page, Paged, Validation,
 };
 use makingrest_dump::registry::Projection;
+use makingrest_dump::roblox::RobloxFile;
 use makingrest_dump::{EngineModel, adapters, registry, roblox};
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
@@ -29,7 +30,7 @@ const KIND: &str = "engine_dump";
 
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
-    /// Store an engine dump or a Roblox XML place or model as an immutable artifact with its
+    /// Store an engine dump or a Roblox place or model as an immutable artifact with its
     /// semantic graph. Writes no facts: `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
@@ -56,8 +57,8 @@ pub enum ArtifactCmd {
 /// What the artifact is of is only taken from here and from the file, never from the session.
 #[derive(Args)]
 pub struct ImportArgs {
-    /// A JSON or text dump, or a .rbxlx or .rbxmx file, of up to 64 MiB. Only this file is
-    /// read, not those next to it.
+    /// A JSON or text dump, or a .rbxlx, .rbxmx, .rbxl, or .rbxm file, of up to 64 MiB. Only
+    /// this file is read, not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is.
@@ -94,11 +95,15 @@ pub struct ImportArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    /// Roblox XML if the name ends in .rbxlx or .rbxmx or the file begins like one, and an engine
-    /// dump otherwise.
+    /// A Roblox file if the name ends like that of one or the file begins like one, and an engine
+    /// dump otherwise. Whether a Roblox file is binary or XML depends on how it begins, whatever
+    /// its name is.
     Auto,
     Engine,
+    /// A .rbxlx or .rbxmx file.
     RobloxXml,
+    /// A .rbxl or .rbxm file.
+    RobloxBinary,
 }
 
 #[derive(Args)]
@@ -174,8 +179,10 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     let name = args.file.file_name().unwrap_or_default();
     let name = name.to_string_lossy().into_owned();
     let content = match args.format {
-        Format::Auto if is_roblox(&name, &bytes) => roblox_content(&args.file, &name, bytes)?,
-        Format::RobloxXml => roblox_content(&args.file, &name, bytes)?,
+        Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
+        Format::Auto if is_roblox(&name, &bytes) => roblox_xml(&args.file, &name, bytes)?,
+        Format::RobloxXml => roblox_xml(&args.file, &name, bytes)?,
+        Format::RobloxBinary => roblox_binary(&name, &bytes)?,
         Format::Auto | Format::Engine => engine_content(parse(&args.file, &name, bytes)?)?,
     };
     if content.needs_asset && args.asset.is_none() {
@@ -297,32 +304,41 @@ fn has_extension(name: &str, extensions: &[&str]) -> bool {
         .is_some_and(|found| extensions.iter().any(|one| found.eq_ignore_ascii_case(one)))
 }
 
-/// Binary files are taken for Roblox too, so that they are refused as what they are.
+/// Whether a file that does not begin as a binary one is still one of Roblox.
 fn is_roblox(name: &str, bytes: &[u8]) -> bool {
-    has_extension(name, &["rbxlx", "rbxmx", "rbxl", "rbxm"])
-        || roblox::is_binary(bytes)
-        || roblox::is_xml(bytes)
+    has_extension(name, &["rbxlx", "rbxmx", "rbxl", "rbxm"]) || roblox::is_xml(bytes)
 }
 
-fn roblox_content(file: &Path, name: &str, bytes: Vec<u8>) -> WbResult<Content> {
+fn roblox_xml(file: &Path, name: &str, bytes: Vec<u8>) -> WbResult<Content> {
+    let invalid = |why: &str, fix: &str| {
+        let message = format!("{} {why}", file.display());
+        TypedFailure::new("RobloxXmlInvalid", message, fix)
+    };
     if roblox::is_binary(&bytes) {
-        return Err(TypedFailure::new(
-            "RobloxBinaryUnsupported",
-            format!("{} is a binary Roblox file", file.display()),
-            "save it in Roblox Studio as .rbxlx or .rbxmx",
+        return Err(invalid(
+            "is a binary Roblox file",
+            "pass --format roblox-binary or auto",
         ));
     }
     let text = String::from_utf8(bytes).map_err(|_| {
-        TypedFailure::new(
-            "RobloxXmlInvalid",
-            format!("{} is not UTF-8 text", file.display()),
+        invalid(
+            "is not UTF-8 text",
             "save the place or model again as .rbxlx or .rbxmx",
         )
     })?;
     let found = roblox::parse_xml(&text)?;
+    Ok(roblox_content(name, found, roblox::adapter()))
+}
+
+fn roblox_binary(name: &str, bytes: &[u8]) -> WbResult<Content> {
+    let found = roblox::parse_binary(bytes)?;
+    Ok(roblox_content(name, found, roblox::binary_adapter()))
+}
+
+fn roblox_content(name: &str, found: RobloxFile, adapter: Adapter) -> Content {
     let is_place = has_extension(name, &["rbxlx", "rbxl"])
         || (found.has_workspace && !has_extension(name, &["rbxmx", "rbxm"]));
-    Ok(Content {
+    Content {
         kind: if is_place {
             "roblox_place"
         } else {
@@ -331,13 +347,13 @@ fn roblox_content(file: &Path, name: &str, bytes: Vec<u8>) -> WbResult<Content> 
         engine: json!("roblox"),
         binary_id: None,
         // The file names its format, not the program that wrote it.
-        tool: "roblox-xml".into(),
+        tool: adapter.name.clone(),
         version: found.version,
         needs_asset: true,
         classification: Check::AssetTopology,
-        adapter: roblox::adapter(),
+        adapter,
         graph: found.graph,
-    })
+    }
 }
 
 /// Reads the file once, and never more of it than the limit and one byte.

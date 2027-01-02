@@ -541,6 +541,61 @@ fn a_roblox_file_is_imported_and_inspected_as_asset_topology() {
     assert_ne!(other["artifact_id"], again["artifact_id"]);
 }
 
+fn roblox_binary(name: &str) -> Vec<u8> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/roblox");
+    std::fs::read(root.join(name)).unwrap()
+}
+
+#[test]
+fn a_binary_roblox_file_has_the_graph_of_the_same_xml_and_its_own_source() {
+    let env = Env::new();
+    let list = |id: &str, section: &str| {
+        let items = env.all(&["inspect", id, "--section", section], "items", 200);
+        json!(items)
+    };
+    let xml = env.write("values.rbxlx", roblox_binary("values.rbxlx"));
+    let xml = env.import(&xml, &["--asset", "1"]);
+    assert_eq!(
+        xml["adapter"],
+        json!({"name": "roblox-xml", "version": "2"})
+    );
+    for (name, more) in [
+        ("values-lz4.rbxl", &[][..]),
+        ("values-zstd.rbxl", &["--format", "roblox-binary"]),
+    ] {
+        let bytes = roblox_binary(name);
+        let file = env.write(name, &bytes);
+        let stored = env.import(&file, &[&["--asset", "1"], more].concat());
+        assert_eq!(stored["classification"], "asset_topology");
+        assert_eq!(stored["identity"], xml["identity"]);
+        assert_eq!(
+            stored["source"],
+            json!({"tool": "roblox-binary", "version": "0", "sha256": sha256_hex(&bytes),
+                   "name": name, "bytes": bytes.len()})
+        );
+        assert_eq!(
+            stored["adapter"],
+            json!({"name": "roblox-binary", "version": "1"})
+        );
+        assert_ne!(stored["artifact_id"], xml["artifact_id"]);
+        for section in ["nodes", "edges", "diagnostics"] {
+            let (ours, theirs) = (list(&id(&stored), section), list(&id(&xml), section));
+            assert!(ours == theirs, "{name}: other {section}");
+        }
+    }
+    // The start of the file says what it is, and the name whether it is a place.
+    for (name, kind) in [
+        ("a.rbxm", "roblox_model"),
+        ("b.rbxlx", "roblox_place"),
+        ("c.bin", "roblox_place"),
+    ] {
+        let file = env.write(name, roblox_binary("values-raw.rbxl"));
+        let stored = env.import(&file, &["--asset", name]);
+        assert_eq!(stored["identity"]["kind"], kind, "{name}");
+        assert_eq!(stored["adapter"]["name"], "roblox-binary", "{name}");
+    }
+}
+
 #[test]
 fn the_format_of_a_roblox_file_is_detected_or_given() {
     let env = Env::new();
@@ -581,18 +636,36 @@ fn refused_roblox_files_make_no_db() {
         (&large, "FileTooLarge"),
         (&cut, "RobloxXmlInvalid"),
         (&bytes, "RobloxXmlInvalid"),
-        (&binary, "RobloxBinaryUnsupported"),
-        (&misnamed, "RobloxBinaryUnsupported"),
+        (&binary, "RobloxBinaryInvalid"),
+        (&misnamed, "RobloxBinaryInvalid"),
     ] {
         env.refused(&import_args(file, &["--asset", "1"]), code);
     }
+    let place = env.write("place.rbxl", roblox_binary("values-lz4.rbxl"));
+    for (file, format, code) in [
+        (&place, "roblox-xml", "RobloxXmlInvalid"),
+        (&good, "roblox-binary", "RobloxBinaryInvalid"),
+    ] {
+        let args = ["--asset", "1", "--format", format];
+        env.refused(&import_args(file, &args), code);
+    }
+    env.refused(&import_args(&place, &["--build", "1"]), "InvalidArgument");
     assert!(!env.path("binary.db").exists());
 }
 
 #[test]
 fn a_read_only_roblox_file_is_imported_and_not_changed() {
+    for (name, bytes) in [
+        ("place.rbxlx", roblox_xml().into_bytes()),
+        ("place.rbxl", roblox_binary("values-zstd.rbxl")),
+    ] {
+        import_read_only(name, &bytes);
+    }
+}
+
+fn import_read_only(name: &str, bytes: &[u8]) {
     let env = Env::new();
-    let file = env.write("place.rbxlx", roblox_xml());
+    let file = env.write(name, bytes);
     let set = |is_read_only: bool| {
         let mut permissions = std::fs::metadata(&file).unwrap().permissions();
         permissions.set_readonly(is_read_only);
@@ -605,5 +678,5 @@ fn a_read_only_roblox_file_is_imported_and_not_changed() {
     set(false);
     assert_eq!(code, 0, "{value}");
     assert!(is_kept);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), roblox_xml());
+    assert!(std::fs::read(&file).unwrap() == bytes);
 }
