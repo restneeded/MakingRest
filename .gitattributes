@@ -9,3 +9,6 @@
 *.rbxl binary
 *.rbxm binary
 *.rbxlx text eol=lf
+*.bundle binary
+*.assets binary
+fixtures/unity/*.json text eol=lf

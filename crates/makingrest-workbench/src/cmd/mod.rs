@@ -18,4 +18,5 @@ mod recovery;
 pub mod session;
 pub mod statics;
 pub mod target;
+mod unity_assets;
 pub mod verify;

@@ -68,6 +68,20 @@ archive = "Cpp2IL-5dceb929917288f7a956618968da4a9a95e9978f.zip"
 sha256 = "e5fc6241aa03df0a91f224ca953433cbcb6b1d32a91a20b97608a03c87513988"
 size = 112577832
 
+# Put together by scripts/build-unitypy.ps1 with an embedded Python and the packages it needs, which
+# are pinned there. The download is the source at one commit.
+[entries.unitypy]
+version = "1.26.3-a1144d09"
+kind = "tree"
+path = "tools/unitypy"
+entry = "tools/unitypy/python.exe"
+source = "bundle"
+built = true
+url = "https://github.com/K0lb3/UnityPy/archive/a1144d091088ccdb3f137c7071b9664735c8fbad.zip"
+archive = "UnityPy-a1144d091088ccdb3f137c7071b9664735c8fbad.zip"
+sha256 = "c38f4ab758cd6da2915486416baefbba8b42f83350f3e9dec0ac909895bd6253"
+size = 228441
+
 [entries.dnspyex]
 version = "6.6.0"
 kind = "tree"

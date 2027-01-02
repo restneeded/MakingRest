@@ -55,6 +55,33 @@ fn cpp2il_ships_from_pinned_source() {
 }
 
 #[test]
+fn unitypy_ships_from_pinned_source() {
+    let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
+    let unitypy = &pins.entries["unitypy"];
+    assert_eq!(unitypy.path, "tools/unitypy");
+    assert_eq!(unitypy.entry, "tools/unitypy/python.exe");
+    assert_eq!(unitypy.source, Some(EntrySource::Bundle));
+    assert!(unitypy.built);
+    let read = |path: &str| std::fs::read_to_string(repo(path)).unwrap();
+
+    let url = unitypy.url.as_deref().unwrap();
+    let commit = url.rsplit('/').next().unwrap().trim_end_matches(".zip");
+    assert_eq!(commit.len(), 40, "{url}");
+    assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+    let version = unitypy.version.as_deref().unwrap();
+    assert!(version.ends_with(&commit[..8]), "{version}");
+    assert_eq!(unitypy.sha256.as_ref().unwrap().len(), 64);
+
+    // The decoder says which UnityPy it is, and that is stored with every import.
+    let script = read("scripts/unitypy/unity_assets.py");
+    assert!(script.contains(&format!("UNITYPY = \"{commit}\"")));
+    assert!(read("scripts/build-payload.ps1").contains("'build-unitypy.ps1'"));
+    let license = read("payload/licenses/upstream/unitypy-lz4-LICENSE.txt");
+    assert!(license.contains("Yann Collet"));
+    assert!(read("NOTICE").contains("UnityPy"));
+}
+
+#[test]
 fn zword_ships() {
     let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
     let zword = &pins.entries["zword"];

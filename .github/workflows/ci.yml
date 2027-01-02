@@ -79,7 +79,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: &downloads target/payload-cache/*
-          key: payload-downloads-${{ hashFiles('payload/pins.toml', 'scripts/build-cpp2il.ps1', 'scripts/cpp2il/*') }}
+          key: payload-downloads-${{ hashFiles('payload/pins.toml', 'scripts/build-cpp2il.ps1', 'scripts/cpp2il/*', 'scripts/build-unitypy.ps1', 'scripts/unitypy/*') }}
       - name: Build the installer
         shell: pwsh
         run: |

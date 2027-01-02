@@ -16,6 +16,10 @@ own tool folder:
   Detect It Easy (https://github.com/horsicq/Detect-It-Easy), MIT License.
   Cpp2IL (https://github.com/SamboyCoding/Cpp2IL), Copyright (c) 2020 Sam Byass,
   MIT License; built from source by scripts\build-cpp2il.ps1.
+  UnityPy (https://github.com/K0lb3/UnityPy), MIT License; run by an embedded Python
+  (https://www.python.org, PSF License) with tpk_ar, brotli, and attrs, MIT License, and
+  lz4, BSD 3-Clause License, which has the LZ4 library, BSD 2-Clause License. Put together
+  by scripts\build-unitypy.ps1.
   Capstone (https://github.com/capstone-engine/capstone), BSD 3-Clause License; linked
   into the Rust tools for disassembly.
 

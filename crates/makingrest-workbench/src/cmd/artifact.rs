@@ -1,10 +1,12 @@
 //! `makingrest-wb artifact import|status|inspect`: engine dumps, Roblox files, Unreal
 //! and IDA mappings, UE4SS reflection dumps, Source 2 schemas, roots, buttons, and
-//! interfaces, and plain lists of named offsets in the semantic registry.
+//! interfaces, Unity bundles and serialized files, and plain lists of named offsets in the
+//! semantic registry.
 //!
 //! An import says what a file contains, not what is true of a running game. So it writes no
 //! facts, and the only validation it adds is what kind of import it is.
 
+use super::unity_assets as unity_decoder;
 use crate::common;
 use clap::{Args, Subcommand, ValueEnum};
 use makingrest_bindb::BinaryDb;
@@ -19,7 +21,7 @@ use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
 use makingrest_dump::{
     EngineModel, adapters, cs2_dumper, idamap, jmap, registry, roblox, source2, source2_roots,
-    usmap,
+    unity_assets, usmap,
 };
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
@@ -56,9 +58,9 @@ const NAMED_OFFSETS_KIND: &str = "named_offsets";
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
     /// Store an engine dump, a Roblox place or model, Unreal or IDA mappings, a .jmap file, a
-    /// UE4SS object dump, Source 2 schemas, roots, buttons, or interfaces, or a plain list of
-    /// named offsets as an immutable artifact with its semantic graph. Writes no facts:
-    /// `dump import` does that.
+    /// UE4SS object dump, Source 2 schemas, roots, buttons, or interfaces, a Unity bundle or
+    /// serialized file, or a plain list of named offsets as an immutable artifact with its
+    /// semantic graph. Writes no facts: `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -87,8 +89,9 @@ pub struct ImportArgs {
     /// A JSON or text dump, a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, .idmap, or .jmap file, a
     /// UE4SS_ObjectDump.txt, a schemas.json of DumpSource2, or an offsets.json, offsets.hpp,
     /// buttons.json, interfaces.json, or client_dll.json (or that of another module) of
-    /// cs2-dumper, or an INI or text file of named offsets, of up to 64 MiB. Only this file is
-    /// read, not those next to it.
+    /// cs2-dumper, a Unity AssetBundle or serialized file (such as sharedassets0.assets or
+    /// level0), or an INI or text file of named offsets, of up to 64 MiB. Only this file is read,
+    /// not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is. The buttons.json and interfaces.json of cs2-dumper need it, since nothing
@@ -144,6 +147,7 @@ pub struct ImportArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
+    /// A Unity bundle or serialized file if it begins like one, whatever its name is.
     /// A Roblox file, Unreal or IDA mappings, a .jmap file, or a UE4SS object dump if the name is
     /// like that of one or the file begins like one, Source 2 roots if it is named or begins like
     /// those, Source 2 schemas of DumpSource2 or cs2-dumper if it begins like those, and an engine
@@ -195,6 +199,11 @@ pub enum Format {
     /// `name: 16`, or `name 16`. A number without 0x is decimal. It needs --module, --binary, and
     /// --offset-mode. Any other line refuses the file. The values are not checked.
     NamedOffsets,
+    /// A Unity AssetBundle or serialized file of Unity 5 or later. It gives the GameObjects and
+    /// Transforms in the file with their parents, children, and local transforms, and nothing of
+    /// a running game. It needs no --module or --binary. What is in other files is named but not
+    /// read.
+    UnityAssets,
 }
 
 /// What all values of a list of named offsets are.
@@ -333,6 +342,9 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         Format::NamedOffsets => {
             named_offsets_content(&bytes, args.module.as_deref(), args.offset_mode)?
         }
+        Format::UnityAssets => unity_content(&bytes)?,
+        Format::Auto if unity_assets::is_bundle(&bytes) => unity_content(&bytes)?,
+        Format::Auto if unity_assets::is_serialized_file(&bytes) => unity_content(&bytes)?,
         Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
         Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
         Format::Auto if jmap::is_jmap(&bytes) => jmap_content(&bytes, args.module.as_deref())?,
@@ -562,6 +574,27 @@ fn roblox_content(name: &str, found: RobloxFile, adapter: Adapter) -> Content {
         adapter,
         graph: found.graph,
     }
+}
+
+fn unity_content(bytes: &[u8]) -> WbResult<Content> {
+    let found = unity_decoder::decode(bytes)?;
+    Ok(Content {
+        kind: if found.is_bundle {
+            "unity_bundle"
+        } else {
+            "unity_serialized_file"
+        },
+        engine: json!("unity"),
+        binary_id: None,
+        // The file names the version of Unity, not the program that wrote it.
+        tool: found.adapter.name.clone(),
+        version: found.version.unwrap_or_else(|| "unknown".into()),
+        needs_asset: false,
+        needs_binary: false,
+        classification: Check::AssetTopology,
+        adapter: found.adapter,
+        graph: found.graph,
+    })
 }
 
 fn usmap_content(bytes: &[u8]) -> WbResult<Content> {
@@ -859,7 +892,7 @@ fn read_source(file: &Path) -> WbResult<Vec<u8>> {
                 "{} is larger than the limit of {MAX_SOURCE_BYTES} bytes",
                 file.display()
             ),
-            "import a dump of fewer types, or save a part of the Roblox place as a model",
+            "import a dump of fewer types, a smaller Unity bundle, or a part of the Roblox place saved as a model",
         ));
     }
     Ok(bytes)
