@@ -10,3 +10,4 @@ that the pinned Dumper-7 source and release contain no upstream license file rat
 inventing a license grant. Cpp2IL is built from source, so its license is pinned there as well as
 copied from the source into its tool folder. The licenses of UnityPy and its packages are in its tool
 folder, and the one of the LZ4 library, which the lz4 package does not have, is pinned there.
+The license of RenderDoc is in its tool folder.

@@ -250,10 +250,10 @@ impl From<Ue4ssAddressMode> for AddressMode {
 pub struct PageArgs {
     /// The `next` of the page before.
     #[arg(long, default_value_t = 0, value_name = "CURSOR")]
-    after: u64,
+    pub(super) after: u64,
     /// Most entries of the page.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(1..=200))]
-    limit: u8,
+    pub(super) limit: u8,
 }
 
 impl PageArgs {

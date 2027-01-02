@@ -20,6 +20,9 @@ own tool folder:
   (https://www.python.org, PSF License) with tpk_ar, brotli, and attrs, MIT License, and
   lz4, BSD 3-Clause License, which has the LZ4 library, BSD 2-Clause License. Put together
   by scripts\build-unitypy.ps1.
+  RenderDoc (https://github.com/baldurk/renderdoc), MIT License; its replay library, with a
+  small reader that scripts\build-renderdoc.ps1 compiles against it, and the Microsoft
+  DirectX shader compilers and debug help library that its release has.
   Capstone (https://github.com/capstone-engine/capstone), BSD 3-Clause License; linked
   into the Rust tools for disassembly.
 

@@ -64,6 +64,11 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::artifact::ArtifactCmd,
     },
+    /// List what a saved RenderDoc capture of a frame draws. Starts no game.
+    Render {
+        #[command(subcommand)]
+        cmd: cmd::render::RenderCmd,
+    },
     /// Plan and bind goal-relevant fields.
     Goal(goal::GoalArgs),
     /// Compile a cheat from a build spec with the bundled clang and sysroot.
@@ -122,6 +127,7 @@ fn main() -> ExitCode {
         Command::Target { cmd } => cmd::target::run(cmd),
         Command::Dump { cmd } => cmd::dump::run(cmd),
         Command::Artifact { cmd } => cmd::artifact::run(cmd),
+        Command::Render { cmd } => cmd::render::run(cmd),
         Command::Goal(args) => goal::run(args),
         Command::Build(args) => build::run(args),
         Command::Menu { cmd } => cmd::menu::run(cmd),

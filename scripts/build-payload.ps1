@@ -203,6 +203,8 @@ if (-not $SkipDownloads) {
     & (Join-Path $PSScriptRoot 'build-cpp2il.ps1') -Root $Root -Cache $Cache -Out (Join-Path $Stage $pins.entries.cpp2il.path)
     Step 'Putting together UnityPy'
     & (Join-Path $PSScriptRoot 'build-unitypy.ps1') -Root $Root -Cache $Cache -Out (Join-Path $Stage $pins.entries.unitypy.path)
+    Step 'Building the RenderDoc capture reader'
+    & (Join-Path $PSScriptRoot 'build-renderdoc.ps1') -Root $Root -Cache $Cache -Out (Join-Path $Stage $pins.entries.renderdoc.path)
 }
 
 # Debug symbols are never runtime dependencies, and the harness does not use GUI-only

@@ -11,4 +11,6 @@
 *.rbxlx text eol=lf
 *.bundle binary
 *.assets binary
+*.rdc binary
 fixtures/unity/*.json text eol=lf
+fixtures/renderdoc/*.json text eol=lf

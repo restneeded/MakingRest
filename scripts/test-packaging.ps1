@@ -31,6 +31,9 @@ $required = @(
     'payload\tools\unitypy\lib\UnityPy\resources\lzma.tpk'
     'payload\tools\unitypy\licenses\UnityPy-LICENSE.txt'
     'payload\licenses\upstream\unitypy-lz4-LICENSE.txt'
+    'payload\tools\renderdoc\render_capture.exe'
+    'payload\tools\renderdoc\renderdoc.dll'
+    'payload\tools\renderdoc\licenses\RenderDoc-LICENSE.md'
     'payload\tools\dnspyex\dnSpy.Console.exe'
     'payload\tools\zword\zword-mcp.exe'
     'payload\tools\zword\zword.exe'
@@ -47,7 +50,7 @@ $required | Where-Object { $staged -notcontains $_ } | ForEach-Object { $problem
 # 2. The manifest, which is how a run finds its tools.
 $manifest = Get-Content -Raw (Join-Path $Stage 'payload\manifest.json') | ConvertFrom-Json
 $ids = @($manifest.entries.PSObject.Properties | ForEach-Object { $_.Name })
-foreach ($id in 'frida', 'il2cppdumper', 'cpp2il', 'unitypy', 'dnspyex', 'zword', 'detect-it-easy', 'memprocfs', 'llvm') {
+foreach ($id in 'frida', 'il2cppdumper', 'cpp2il', 'unitypy', 'renderdoc', 'dnspyex', 'zword', 'detect-it-easy', 'memprocfs', 'llvm') {
     if ($ids -notcontains $id) { $problems.Add("the manifest lacks $id") }
 }
 

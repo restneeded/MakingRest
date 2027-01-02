@@ -1,0 +1,10 @@
+; What render_capture.cpp uses of the pinned renderdoc.dll. The release has no import library.
+LIBRARY renderdoc.dll
+EXPORTS
+    RENDERDOC_AllocArrayMem
+    RENDERDOC_FreeArrayMem
+    RENDERDOC_GetCommitHash
+    RENDERDOC_InitialiseReplay
+    RENDERDOC_OpenCaptureFile
+    RENDERDOC_SetDebugLogFile
+    RENDERDOC_ShutdownReplay

@@ -82,6 +82,29 @@ fn unitypy_ships_from_pinned_source() {
 }
 
 #[test]
+fn renderdoc_ships_with_a_reader_of_the_same_commit() {
+    let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
+    let renderdoc = &pins.entries["renderdoc"];
+    assert_eq!(renderdoc.path, "tools/renderdoc");
+    assert_eq!(renderdoc.entry, "tools/renderdoc/render_capture.exe");
+    assert_eq!(renderdoc.source, Some(EntrySource::Bundle));
+    assert!(renderdoc.built);
+    assert_eq!(renderdoc.sha256.as_ref().unwrap().len(), 64);
+    let read = |path: &str| std::fs::read_to_string(repo(path)).unwrap();
+
+    let version = renderdoc.version.as_deref().unwrap();
+    let (release, commit) = version.split_once('-').unwrap();
+    let url = renderdoc.url.as_deref().unwrap();
+    assert!(url.contains(release), "{version}");
+    let script = read("scripts/build-renderdoc.ps1");
+    assert!(script.contains(&format!("$commit = '{commit}")));
+    let reader = read("scripts/renderdoc/render_capture.cpp");
+    assert!(reader.contains(&format!("VERSION = \"{release}\"")));
+    assert!(read("scripts/build-payload.ps1").contains("'build-renderdoc.ps1'"));
+    assert!(read("NOTICE").contains("RenderDoc"));
+}
+
+#[test]
 fn zword_ships() {
     let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
     let zword = &pins.entries["zword"];

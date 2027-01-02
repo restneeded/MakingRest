@@ -12,6 +12,7 @@ Everything a run needs ships in the installer. [`payload/pins.toml`](../payload/
 | `zircon`, `il2cppdumper`, `ue4ss`, `dumper7` | Unreal, IL2CPP, and Mono dumps |
 | `cpp2il` | Recovered IL for the method bodies of an IL2CPP dump |
 | `unitypy` | GameObject/Transform ancestry, skinned-mesh rig variants, and AnimationClip transform paths of Unity bundles and serialized files, for `makingrest-wb artifact import --format unity-assets` |
+| `renderdoc` | Draws, instances, and markers of a saved RenderDoc capture (`.rdc`), for `makingrest-wb render capture` |
 | `frida` | Injection for a produced cheat or an explicit inspection |
 | `llvm`, `win-sysroot`, `imgui` | Building x64 cheats without Visual Studio |
 | `memprocfs`, `leechcore`, `dmalibrary`, `dokany` | DMA memory access |
@@ -24,7 +25,7 @@ The install root is `MAKINGREST_ROOT`, or the nearest folder at or above the exe
 
 ## Building
 
-`pwsh scripts/build-installer.ps1` builds the programs, stages the payload in `target\installer-stage`, and writes both installers to `target\installer-output`. Downloads are cached in `target\payload-cache` and checked against their pinned size and SHA-256. `cpp2il` has no suitable release, so `scripts/build-cpp2il.ps1` builds it from pinned source with a pinned .NET SDK and locked packages, and keeps the result in the same cache. `scripts/build-unitypy.ps1` does the same for `unitypy`: pinned UnityPy source, an embedded Python, and pinned packages, which have to decode `fixtures/unity` before they are used. The [README](../README.md#build-from-source) lists what you need.
+`pwsh scripts/build-installer.ps1` builds the programs, stages the payload in `target\installer-stage`, and writes both installers to `target\installer-output`. Downloads are cached in `target\payload-cache` and checked against their pinned size and SHA-256. `cpp2il` has no suitable release, so `scripts/build-cpp2il.ps1` builds it from pinned source with a pinned .NET SDK and locked packages, and keeps the result in the same cache. `scripts/build-unitypy.ps1` does the same for `unitypy`: pinned UnityPy source, an embedded Python, and pinned packages, which have to decode `fixtures/unity` before they are used. `scripts/build-renderdoc.ps1` takes the replay DLLs of a pinned RenderDoc release and compiles `scripts/renderdoc/render_capture.cpp` against its headers, which needs the Visual Studio 2022 C++ tools and a Windows SDK. The result has to list `fixtures/renderdoc/markers.rdc` as `markers.json` has it. The [README](../README.md#build-from-source) lists what you need.
 
 - A downloaded tool without a license file needs a notice in `payload/licenses/upstream`, or staging fails.
 - To sign, set `MAKINGREST_SIGN_COMMAND` to a command with `%1` for the file. Sign the standalone DMA helper installer separately.

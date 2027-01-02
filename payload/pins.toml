@@ -82,6 +82,20 @@ archive = "UnityPy-a1144d091088ccdb3f137c7071b9664735c8fbad.zip"
 sha256 = "c38f4ab758cd6da2915486416baefbba8b42f83350f3e9dec0ac909895bd6253"
 size = 228441
 
+# Put together by scripts/build-renderdoc.ps1 from this release, with a small reader that is compiled
+# against the headers of the same commit, which are pinned there.
+[entries.renderdoc]
+version = "1.47-b0e13703"
+kind = "tree"
+path = "tools/renderdoc"
+entry = "tools/renderdoc/render_capture.exe"
+source = "bundle"
+built = true
+url = "https://renderdoc.org/stable/1.47/RenderDoc_1.47_64.zip"
+archive = "RenderDoc_1.47_64.zip"
+sha256 = "b51712e58d40066b34ca30c7869d15f72e4b5c001b2d92232f6783a636d5a3c1"
+size = 101729763
+
 [entries.dnspyex]
 version = "6.6.0"
 kind = "tree"
