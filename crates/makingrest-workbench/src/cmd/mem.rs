@@ -20,8 +20,8 @@ use makingrest_access::unity::{
 use makingrest_access::{
     ComparePage, ComparePlan, Comparison, DiffFilter, IndexedLayout, ManagedSnapshot, NativeAccess,
     NativeWatch, NativeWatchPlan, PropertyRequest, RobloxLayout, Snapshot, Tape, TapeLabels,
-    TargetIdentity, TournamentRequest, UnrealLayout, UnrealObjectFilter, UnrealPage,
-    UnrealSessionLayout, WatchFrame, WatchPlan, check_ref_depth, classify_properties,
+    TargetIdentity, TournamentRequest, UnrealLayout, UnrealObjectFilter, UnrealObjectList,
+    UnrealPage, UnrealSessionLayout, WatchFrame, WatchPlan, check_ref_depth, classify_properties,
     compare_bases, compare_tape, decode, indexed_minidump_unsupported, inspect_unreal_object,
     list_unreal_objects, managed_paths, managed_refs, native_probe_unsupported, open_entry_probe,
     open_native_probe, parse_path_offsets, read_roblox_camera, read_roblox_character, record_bases,
@@ -733,10 +733,12 @@ pub struct MemBatchArgs {
     /// `{"op":"roblox_character","layout":"roblox.json"}`,
     /// `{"op":"roblox_camera","layout":"roblox.json"}`,
     /// `{"op":"indexed_entity","layout":"entities.json","index":3,"serial":7}`,
+    /// `{"op":"unreal_list","layout":"unreal.json","class":"Actor"}` (`name`, `class`, `package`,
+    /// `outer`, `address` and `index` are all optional, and every one that is given has to fit),
     /// `{"op":"unreal_object","layout":"unreal.json","addr":"0x20000"}` and
-    /// `{"op":"unreal_refs","layout":"unreal.json","addr":"0x20000"}` (both with `offset`, and
+    /// `{"op":"unreal_refs","layout":"unreal.json","addr":"0x20000"}` (all three with `offset`, and
     /// `limit` up to 1024, by default 0 and 64; for a session layout also `layout_binary_sha256`
-    /// and `layout_runtime_session`, always together). Each `layout` of these five is the path of
+    /// and `layout_runtime_session`, always together). Each `layout` of these six is the path of
     /// a layout file, as in the single commands. The whole file, with the layout files it names,
     /// is checked before the target is opened. Results keep its order, and an operation that
     /// fails does not stop the others.
@@ -750,12 +752,19 @@ pub struct MemBatchArgs {
     /// An operation can have an `id`, and a later one can take a number from its `value`:
     /// `{"id":"p","op":"read","module":"game.exe","rva":"0x10","type":"ptr"}`, then
     /// `{"op":"struct","addr":"$p.value","layout":"health=0x4:u32"}`. This works in `addr`,
-    /// `rva`, `gom`, `base`, `ptr`, `len`, and each of `offsets` and `bases`, also as
-    /// `{"from":"p","path":"value"}`.
+    /// `rva`, `gom`, `base`, `ptr`, `len`, each of `offsets` and `bases`, and `outer`, `address`
+    /// and `index` of `unreal_list`, also as `{"from":"p","path":"value"}`.
     /// Other paths are `address`, `base_address`, `steps[0].pointer`, `fields[0].value`,
     /// `modules[0].base`, and `objects[0].view` of `unity_objects`, which is the `addr` of
-    /// `unity_object`. For `unreal_object` and `unreal_refs` such an address is `outer.address` of
-    /// an earlier `unreal_object`. Without that number the operation fails with `BadReference`.
+    /// `unity_object`. For `unreal_object` and `unreal_refs` such an address is
+    /// `objects[0].address` of an earlier `unreal_list`, or `outer.address` of an earlier
+    /// `unreal_object`. Without that number the operation fails with `BadReference`.
+    ///
+    /// `unreal_list` finds the objects that `unreal_object` inspects:
+    /// `{"id":"list","op":"unreal_list","layout":"unreal.json","class":"Actor"}`, then
+    /// `{"op":"unreal_object","layout":"unreal.json","addr":"$list.objects[*].address"}`. Its
+    /// `offset` is the first index to look at, and `outer` 0 is for objects without one. A `[*]`
+    /// takes at most 256 of its objects, so a larger `limit` can be too many.
     ///
     /// `unity_managed` reports the class and the fields of a managed object, as
     /// `mem unity-managed` does. Its `addr` is a managed address that an earlier `value` has:
@@ -774,8 +783,9 @@ pub struct MemBatchArgs {
     /// only these of each GameObject, and `"select":["components[1].enabled"]` the state of one
     /// component, which is missing if that is no Behaviour.
     ///
-    /// The `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes every item
-    /// of a list, up to 256, with one `[*]`: `{"id":"units","op":"unity_objects"}`, then
+    /// The `addr` of `unity_object`, `unity_gameobject`, `unity_managed` and `unreal_object` also
+    /// takes every item of a list, up to 256, with one `[*]`:
+    /// `{"id":"units","op":"unity_objects"}`, then
     /// `{"op":"unity_object","addr":"$units.objects[*].view"}`. Its `value` is
     /// `{count, succeeded, failed, items}`, where each of `items` has `index`, `ok`, and `value`
     /// or an error. It succeeds if one item does. An empty list fails with `BadReference`, and
@@ -1649,6 +1659,71 @@ impl UnrealQuery {
     }
 }
 
+/// The checked arguments of `mem unreal list`, or of such a batch operation.
+#[derive(Clone)]
+struct UnrealListQuery {
+    /// Shared like that of an [`UnrealQuery`].
+    layout: Rc<UnrealLayout>,
+    page: UnrealPage,
+    filter: UnrealObjectFilter,
+}
+
+impl UnrealListQuery {
+    fn new(
+        layout: &Path,
+        pins: UnrealPins,
+        filter: UnrealObjectFilter,
+        offset: usize,
+        limit: usize,
+    ) -> WbResult<Self> {
+        check_unreal_filter(&filter)?;
+        let page = UnrealPage::new(offset, limit)?;
+        Ok(Self {
+            layout: Rc::new(unreal_layout(layout, pins)?),
+            page,
+            filter,
+        })
+    }
+
+    /// The same with the numbers that are given in the place of those of the filter.
+    fn with_numbers(
+        &self,
+        outer: Option<u64>,
+        address: Option<u64>,
+        index: Option<u64>,
+    ) -> WbResult<Self> {
+        let mut query = self.clone();
+        let filter = &mut query.filter;
+        filter.outer = outer.or(filter.outer);
+        filter.address = address.or(filter.address);
+        filter.index = index.map(unreal_index).transpose()?.or(filter.index);
+        check_unreal_filter(filter)?;
+        Ok(query)
+    }
+
+    fn list(&self, root: &dyn MemoryAccess) -> WbResult<UnrealObjectList> {
+        list_unreal_objects(root, &self.layout, self.page, &self.filter, &|| false)
+    }
+}
+
+fn check_unreal_filter(filter: &UnrealObjectFilter) -> WbResult<()> {
+    // An outer of 0 is for the objects without one.
+    let outer = filter.outer.filter(|outer| *outer != 0);
+    for address in outer.into_iter().chain(filter.address) {
+        unreal_address(address)?;
+    }
+    Ok(())
+}
+
+fn unreal_index(index: u64) -> WbResult<u32> {
+    u32::try_from(index).map_err(|_| {
+        TypedFailure::invalid_argument(
+            format!("{index} is too large for an index of the object array"),
+            "pass the `index` of an Unreal object",
+        )
+    })
+}
+
 fn unreal_address(object: u64) -> WbResult<u64> {
     if !plausible_pointer(object) {
         return Err(TypedFailure::invalid_argument(
@@ -1709,26 +1784,18 @@ impl<Q> UnrealRequest<Q> {
 }
 
 fn unreal_list(args: MemUnrealListArgs) -> Result<ExitCode, TypedFailure> {
-    let address = |text: &str| unreal_address(parse_num(text)?);
-    let outer = |text: &str| match parse_num(text)? {
-        0 => Ok(0),
-        outer => unreal_address(outer),
-    };
     let request = UnrealRequest::open(&args.source, |layout, pins| {
         let filter = UnrealObjectFilter {
             name: args.name.clone(),
             class: args.class.clone(),
-            outer: args.outer.as_deref().map(outer).transpose()?,
+            outer: args.outer.as_deref().map(parse_num).transpose()?,
             package: args.package.clone(),
-            address: args.address.as_deref().map(address).transpose()?,
+            address: args.address.as_deref().map(parse_num).transpose()?,
             index: args.index,
         };
-        let page = UnrealPage::new(args.offset, args.limit)?;
-        Ok((unreal_layout(layout, pins)?, page, filter))
+        UnrealListQuery::new(layout, pins, filter, args.offset, args.limit)
     })?;
-    let root = request.target.root.as_ref();
-    let (layout, page, filter) = &request.query;
-    let result = list_unreal_objects(root, layout, *page, filter, &|| false)?;
+    let result = request.query.list(request.target.root.as_ref())?;
     let warning = (!result.complete)
         .then_some("something could not be read or checked, so objects can be missing; see `gaps`");
     request.print(warning, result)
@@ -3278,6 +3345,22 @@ enum RawOp {
         index: u32,
         serial: u32,
     },
+    #[serde(rename = "unreal_list")]
+    UnrealList {
+        layout: PathBuf,
+        layout_binary_sha256: Option<String>,
+        layout_runtime_session: Option<String>,
+        name: Option<String>,
+        class: Option<String>,
+        package: Option<String>,
+        outer: Option<BatchNumber>,
+        address: Option<BatchNumber>,
+        index: Option<BatchNumber>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_unreal_limit")]
+        limit: usize,
+    },
     #[serde(rename = "unreal_object")]
     UnrealObject {
         layout: PathBuf,
@@ -3337,6 +3420,7 @@ enum BatchOp {
         index: u32,
         serial: u32,
     },
+    UnrealList(UnrealListQuery),
     UnrealObject(UnrealQuery),
     UnrealRefs(UnrealQuery),
 }
@@ -3363,6 +3447,7 @@ impl BatchOp {
             Self::RobloxCharacter(_) => "roblox_character",
             Self::RobloxCamera(_) => "roblox_camera",
             Self::IndexedEntity { .. } => "indexed_entity",
+            Self::UnrealList(_) => "unreal_list",
             Self::UnrealObject(_) => "unreal_object",
             Self::UnrealRefs(_) => "unreal_refs",
         }
@@ -3514,6 +3599,36 @@ impl BatchOp {
                     serial,
                 }
             }
+            RawOp::UnrealList {
+                layout,
+                layout_binary_sha256: build,
+                layout_runtime_session: session,
+                name,
+                class,
+                package,
+                outer,
+                address,
+                index,
+                offset,
+                limit,
+            } => {
+                let number = |given: Option<BatchNumber>| given.map(|n| n.get()).transpose();
+                let filter = UnrealObjectFilter {
+                    name,
+                    class,
+                    outer: number(outer)?,
+                    package,
+                    address: number(address)?,
+                    index: number(index)?.map(unreal_index).transpose()?,
+                };
+                Self::UnrealList(UnrealListQuery::new(
+                    &layout,
+                    (build.as_deref(), session.as_deref()),
+                    filter,
+                    offset,
+                    limit,
+                )?)
+            }
             RawOp::UnrealObject {
                 layout,
                 layout_binary_sha256: build,
@@ -3548,8 +3663,14 @@ impl BatchOp {
     /// This checked operation with the numbers of its references, which are in `fields` now. A
     /// layout stays the one that was checked before the target was opened.
     fn with_numbers(&self, fields: Map<String, Value>) -> WbResult<Self> {
-        let address = fields.get("addr").and_then(Value::as_u64);
-        match (self, address) {
+        // Every number of a reference is a JSON number. What is text was checked with the rest.
+        let number = |name: &str| fields.get(name).and_then(Value::as_u64);
+        match (self, number("addr")) {
+            (Self::UnrealList(query), _) => Ok(Self::UnrealList(query.with_numbers(
+                number("outer"),
+                number("address"),
+                number("index"),
+            )?)),
             (Self::UnrealObject(query), Some(object)) => Ok(Self::UnrealObject(query.at(object)?)),
             (Self::UnrealRefs(query), Some(object)) => Ok(Self::UnrealRefs(query.at(object)?)),
             _ => checked_op(fields),
@@ -3617,6 +3738,7 @@ impl BatchOp {
                 index,
                 serial,
             } => Ok(json!(resolve_indexed(root, layout, *index, *serial)?)),
+            Self::UnrealList(query) => Ok(json!(query.list(root)?)),
             Self::UnrealObject(query) => Ok(json!(inspect_unreal_object(
                 root,
                 &query.layout,
@@ -3674,7 +3796,8 @@ struct Planned {
 
 impl Planned {
     /// The reference that stands for every item of a list. Only `unity_object`,
-    /// `unity_gameobject` and `unity_managed` can have one, and then they have no other.
+    /// `unity_gameobject`, `unity_managed` and `unreal_object` can have one, and then they have no
+    /// other.
     fn wildcard(&self) -> Option<&Reference> {
         self.references.iter().find(|r| r.is_wildcard())
     }
@@ -3742,7 +3865,11 @@ impl Planned {
             .map(|(index, number)| {
                 let outcome = each
                     .put(&mut fields, number)
-                    .and_then(|()| checked_op(fields.clone()).map_err(|e| bad_reference(e.message)))
+                    .and_then(|()| {
+                        self.op
+                            .with_numbers(fields.clone())
+                            .map_err(|e| bad_reference(e.message))
+                    })
                     .and_then(|op| op.run(root, binaries, scene));
                 self.done(json!({"index": index}), outcome)
             })
@@ -3823,7 +3950,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"op\": \"roblox_character\", \"layout\": \"roblox.json\"}, {\"op\": \"roblox_camera\", \"layout\": \"roblox.json\"}, {\"op\": \"indexed_entity\", \"layout\": \"entities.json\", \"index\": 3, \"serial\": 7}, {\"id\": \"actor\", \"op\": \"unreal_object\", \"layout\": \"unreal.json\", \"addr\": \"$p.value\", \"limit\": 64}, {\"op\": \"unreal_refs\", \"layout\": \"unreal.json\", \"addr\": \"$actor.outer.address\"}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"op\": \"roblox_character\", \"layout\": \"roblox.json\"}, {\"op\": \"roblox_camera\", \"layout\": \"roblox.json\"}, {\"op\": \"indexed_entity\", \"layout\": \"entities.json\", \"index\": 3, \"serial\": 7}, {\"id\": \"actor\", \"op\": \"unreal_object\", \"layout\": \"unreal.json\", \"addr\": \"$p.value\", \"limit\": 64}, {\"op\": \"unreal_refs\", \"layout\": \"unreal.json\", \"addr\": \"$actor.outer.address\"}, {\"id\": \"list\", \"op\": \"unreal_list\", \"layout\": \"unreal.json\", \"class\": \"Actor\", \"outer\": \"$actor.outer.address\", \"limit\": 64}, {\"op\": \"unreal_object\", \"layout\": \"unreal.json\", \"addr\": \"$list.objects[*].address\", \"select\": [\"name\", \"properties[0].value\"]}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -6463,6 +6590,398 @@ mod tests {
         assert_eq!(results[7]["value"], object(game.world, page(0, 64)));
     }
 
+    /// Runs a batch on `memory`. The layout files are gone once the target is open.
+    fn unreal_batch(ops: &Value, memory: unreal_memory::UnrealMemory, files: &[&str]) -> Value {
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            for file in files {
+                std::fs::remove_file(file).unwrap();
+            }
+            Ok((1234, Box::new(memory) as Box<dyn MemoryAccess>))
+        };
+        let report = batch_report(&ops.to_string(), open, || None, no_scene).unwrap();
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        let results = report["results"].as_array().unwrap();
+        assert_eq!(results.len(), ops.as_array().unwrap().len());
+        for (index, (result, op)) in results.iter().zip(ops.as_array().unwrap()).enumerate() {
+            assert_eq!(result["index"], index);
+            assert_eq!(result["op"], op["op"]);
+            assert_eq!(result.get("id"), op.get("id"));
+        }
+        report
+    }
+
+    /// The flat target with inline names, and the same one with chunks and a name pool.
+    fn unreal_forms() -> [(unreal_memory::UnrealMemory, Value); 2] {
+        let (flat, _, layout) = unreal_memory::mounted();
+        let (mut parts, ..) = unreal_memory::mounted();
+        parts.chunk(3);
+        parts.pool(32);
+        let other = unreal_memory::pooled(unreal_memory::chunked(layout.clone(), 3), 32);
+        [(flat, layout), (parts, other)]
+    }
+
+    /// The indexes of the objects in the `value` of an `unreal_list`.
+    fn listed(result: &Value) -> Vec<u64> {
+        let objects = result["value"]["objects"].as_array();
+        let objects = objects.unwrap_or_else(|| panic!("no objects: {result:#}"));
+        objects
+            .iter()
+            .map(|object| object["index"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// The objects are the classes Class, World, Level and Actor, then Arena, Main, Hero and Rivalin.
+    #[test]
+    fn a_batch_discovers_unreal_objects_and_inspects_them_on_one_target() {
+        let (expected, game, layout) = unreal_memory::mounted();
+        let parsed = UnrealLayout::parse(&layout.to_string()).unwrap();
+        let build = "ab".repeat(32);
+        let mut reports = Vec::new();
+        for (memory, layout) in unreal_forms() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = [("module", json!("missing.dll"))];
+            let no_game = layout_file(&dir, "no_game.json", layout.clone(), &missing);
+            let plain = layout_file(&dir, "plain.json", layout.clone(), &[]);
+            let session = json!({
+                "schema": 2,
+                "binary_sha256": build,
+                "runtime_session": "launch-1",
+                "layout": layout,
+            });
+            let pinned = layout_file(&dir, "pinned.json", session, &[]);
+            let ops = json!([
+                {"id": "actors", "op": "unreal_list", "layout": plain, "class": "actor",
+                 "select": ["objects[0].name"]},
+                {"op": "unreal_object", "layout": plain, "addr": "$actors.objects[0].address"},
+                {"op": "unreal_object", "layout": pinned, "addr": "$actors.objects[*].address",
+                 "layout_binary_sha256": build, "layout_runtime_session": "launch-1", "limit": 2},
+                {"id": "broken", "op": "unreal_list", "layout": no_game},
+                {"op": "unreal_object", "layout": plain, "addr": "$broken.objects[*].address"},
+                {"id": "all", "op": "unreal_list", "layout": pinned,
+                 "layout_binary_sha256": build, "layout_runtime_session": "launch-1"},
+                {"id": "outers", "op": "unreal_object", "layout": plain,
+                 "addr": "$all.objects[*].outer.address", "select": ["name"]},
+                {"id": "none", "op": "unreal_list", "layout": plain, "class": "Act"},
+                {"op": "unreal_object", "layout": plain, "addr": "$none.objects[*].address"},
+                {"op": "unreal_object", "layout": plain, "addr": "$none.objects[0].address"},
+                {"op": "unreal_refs", "layout": plain, "addr": "$actors.objects[1].address"},
+                {"op": "unreal_object", "layout": no_game, "addr": "$actors.objects[*].address"},
+                {"op": "modules"},
+            ]);
+            let report = unreal_batch(&ops, memory, &[&plain, &pinned, &no_game]);
+            assert_eq!(report["succeeded"], 8, "{report:#}");
+            let results = &report["results"];
+            for (index, code) in [
+                (3, "ModuleNotFound"),
+                (4, "BadReference"),
+                (8, "BadReference"),
+                (9, "BadReference"),
+                (11, "BatchItemsFailed"),
+            ] {
+                assert_failed_result(&results[index]);
+                assert_eq!(results[index]["code"], code, "{}", results[index]);
+            }
+            assert_eq!(results[4]["references"][0]["reason"], "source_failed");
+            assert_eq!(results[8]["references"][0]["reason"], "empty");
+            assert_eq!(results[11]["value"]["items"][1]["code"], "ModuleNotFound");
+
+            // The values are what the single commands report as their `result`.
+            let page = |limit| UnrealPage::new(0, limit).unwrap();
+            let object =
+                |at, page| json!(inspect_unreal_object(&expected, &parsed, at, page).unwrap());
+            let everything = UnrealObjectFilter::default();
+            let all = list_unreal_objects(&expected, &parsed, page(64), &everything, &|| false);
+            assert_eq!(results[0]["value"], json!({"objects[0].name": "Hero"}));
+            assert_eq!(results[1]["value"], object(game.hero, page(64)));
+            let each = &results[2];
+            assert_eq!(each["references"][0]["count"], 2);
+            assert_eq!(each["value"]["succeeded"], 2);
+            for (index, at) in [game.hero, game.rival].into_iter().enumerate() {
+                let item = &each["value"]["items"][index];
+                assert_eq!(item["index"], index);
+                assert_eq!(item["value"], object(at, page(2)));
+            }
+            assert_eq!(results[5]["value"], json!(all.unwrap()));
+            assert_eq!(listed(&results[7]), [0; 0]);
+            let refs = unreal_refs(&expected, &parsed, game.rival, page(64)).unwrap();
+            assert_eq!(results[10]["value"], json!(refs));
+
+            // An object without an outer fails alone.
+            let outers = &results[6]["value"];
+            assert_eq!(
+                (&outers["count"], &outers["failed"]),
+                (&json!(8), &json!(5))
+            );
+            assert_eq!(outers["items"][4]["code"], "BadReference");
+            for (index, name) in [(5, "Arena"), (6, "Main"), (7, "Main")] {
+                assert_eq!(outers["items"][index]["value"], json!({"name": name}));
+            }
+            reports.push(report);
+        }
+        assert_eq!(reports[0], reports[1]);
+    }
+
+    #[test]
+    fn a_batch_filters_and_pages_unreal_objects_also_by_reference() {
+        let (_, game, _) = unreal_memory::mounted();
+        let hex = |address: u64| format!("0x{address:x}");
+        let mut reports = Vec::new();
+        for (memory, layout) in unreal_forms() {
+            let dir = tempfile::tempdir().unwrap();
+            let plain = layout_file(&dir, "plain.json", layout, &[]);
+            let none = Value::Null;
+            // What the operation has, the indexes it lists, and where the next page starts.
+            let lists = [
+                (
+                    json!({"id": "all"}),
+                    &[0, 1, 2, 3, 4, 5, 6, 7][..],
+                    none.clone(),
+                ),
+                (json!({"name": "ER"}), &[6], none.clone()),
+                (
+                    json!({"id": "actors", "class": "actor"}),
+                    &[6, 7],
+                    none.clone(),
+                ),
+                (json!({"package": "arena"}), &[5, 6, 7], none.clone()),
+                (json!({"outer": 0}), &[0, 1, 2, 3, 4], none.clone()),
+                (json!({"outer": hex(game.level)}), &[6, 7], none.clone()),
+                (json!({"address": game.hero}), &[6], none.clone()),
+                (json!({"index": "4"}), &[4], none.clone()),
+                (json!({"index": 8}), &[], none.clone()),
+                (json!({"limit": 3}), &[0, 1, 2], json!(3)),
+                (json!({"offset": 3, "limit": 3}), &[3, 4, 5], json!(6)),
+                (json!({"class": "Actor", "limit": 1}), &[6], json!(7)),
+                (
+                    json!({"class": "Actor", "offset": 7, "limit": 1}),
+                    &[7],
+                    none.clone(),
+                ),
+                (
+                    json!({"outer": "$actors.objects[0].outer.address"}),
+                    &[6, 7],
+                    none.clone(),
+                ),
+                (
+                    json!({"address": "$actors.objects[1].address"}),
+                    &[7],
+                    none.clone(),
+                ),
+                (
+                    json!({"index": {"from": "all", "path": "objects[0].index"}}),
+                    &[0],
+                    none.clone(),
+                ),
+                // Text beside references stays, and all of them have to fit.
+                (
+                    json!({
+                        "name": "hero", "outer": "$actors.objects[0].outer.address",
+                        "address": hex(game.hero), "index": "$actors.objects[0].index",
+                    }),
+                    &[6],
+                    none.clone(),
+                ),
+                (
+                    json!({
+                        "address": hex(game.hero), "index": "$actors.objects[1].index",
+                    }),
+                    &[],
+                    none.clone(),
+                ),
+                // The world has no outer, so these are the objects that have none either.
+                (
+                    json!({"outer": "$null.value"}),
+                    &[0, 1, 2, 3, 4],
+                    none.clone(),
+                ),
+            ];
+            let health = game.hero + unreal_memory::HEALTH;
+            let mut ops = vec![
+                json!({"id": "null", "op": "read", "addr": game.world + 0x18, "type": "ptr"}),
+                json!({"id": "large", "op": "read", "addr": health, "type": "u64"}),
+            ];
+            let first = ops.len();
+            let refused = [
+                json!({"address": "$null.value"}),
+                json!({"address": "$large.value"}),
+                json!({"outer": "$large.value"}),
+                json!({"index": "$large.value"}),
+                json!({"index": "$all.objects[8].index"}),
+                json!({"outer": "$all.objects[0].outer.address"}),
+            ];
+            for fields in lists.iter().map(|list| &list.0).chain(&refused) {
+                let mut op = fields.clone();
+                op["op"] = json!("unreal_list");
+                op["layout"] = json!(plain);
+                ops.push(op);
+            }
+            let report = unreal_batch(&json!(ops), memory, &[&plain]);
+            let results = report["results"].as_array().unwrap();
+            let (good, bad) = results[first..].split_at(lists.len());
+            for ((fields, expected, next), result) in lists.iter().zip(good) {
+                assert_eq!(listed(result), *expected, "{fields}");
+                assert_eq!(result["value"]["next_offset"], *next, "{fields}");
+                assert_eq!(result["value"]["complete"], true, "{fields}");
+            }
+            for (fields, result) in refused.iter().zip(bad) {
+                assert_failed_result(result);
+                assert_eq!(result["code"], "BadReference", "{fields}: {result}");
+            }
+            assert_eq!(report["failed"], refused.len());
+            reports.push(report);
+        }
+        assert_eq!(reports[0], reports[1]);
+    }
+
+    #[test]
+    fn a_wildcard_takes_256_discovered_objects_and_refuses_more() {
+        for (count, code) in [(256, Value::Null), (257, json!("TooManyItems"))] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut memory = unreal_memory::UnrealMemory::new(0x1_0100, 0x2_0000);
+            let game = unreal_memory::game(&mut memory);
+            while memory.objects.len() < count {
+                let name = format!("Extra{}", memory.objects.len());
+                memory.object(&name, game.actor_class, game.level);
+            }
+            memory.finish(game.world);
+            let layout = unreal_memory::layout("game.exe", 0x100);
+            let plain = layout_file(&dir, "plain.json", layout, &[]);
+            let ops = json!([
+                {"id": "list", "op": "unreal_list", "layout": plain, "limit": 1024,
+                 "select": ["objects_scanned"]},
+                {"op": "unreal_object", "layout": plain, "addr": "$list.objects[*].address",
+                 "select": ["index"]},
+            ]);
+            let report = unreal_batch(&ops, memory, &[&plain]);
+            let [list, each] = [&report["results"][0], &report["results"][1]];
+            assert_eq!(list["value"], json!({"objects_scanned": count}));
+            assert_eq!(each["code"], code, "{each}");
+            if code.is_null() {
+                assert_eq!(each["value"]["succeeded"], count);
+                assert_eq!(each["value"]["items"][255]["value"]["index"], 255);
+            } else {
+                assert_failed_result(each);
+                assert!(each.get("value").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn batch_unreal_lists_are_checked_before_the_target_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, layout) = unreal_memory::mounted();
+        let build = "ab".repeat(32);
+        let session = json!({
+            "schema": 2,
+            "binary_sha256": build,
+            "runtime_session": "launch-1",
+            "layout": layout,
+        });
+        let wrong = [("object", json!({"class": 16, "name": 32, "outer": 16}))];
+        let bad = layout_file(&dir, "bad.json", layout.clone(), &wrong);
+        let plain = layout_file(&dir, "plain.json", layout, &[]);
+        let pinned = layout_file(&dir, "pinned.json", session, &[]);
+        let absent = dir.path().join("absent.json");
+        let list = |fields: Value| {
+            let mut op = json!({"op": "unreal_list", "layout": plain});
+            for (name, value) in fields.as_object().unwrap() {
+                op[name] = value.clone();
+            }
+            op
+        };
+        let pins = |layout: &str, build: &str, session: &str| {
+            list(json!({
+                "layout": layout, "layout_binary_sha256": build, "layout_runtime_session": session,
+            }))
+        };
+        let other = "cd".repeat(32);
+        let good = json!([list(json!({})), pins(&pinned, &build, "launch-1")]);
+        assert_eq!(parse_batch(&good.to_string()).unwrap().len(), 2);
+
+        let object = |addr: &str| json!({"op": "unreal_object", "layout": plain, "addr": addr});
+        for (op, why) in [
+            (json!({"op": "unreal_list"}), "layout"),
+            (list(json!({"layout": absent})), "could not read"),
+            (list(json!({"layout": bad})), "overlaps"),
+            (list(json!({"layout": pinned})), "not valid"),
+            (list(json!({"layout_binary_sha256": build})), "only one of"),
+            (
+                list(json!({"layout_runtime_session": "launch-1"})),
+                "only one of",
+            ),
+            (pins(&pinned, &other, "launch-1"), "not for this build"),
+            (
+                pins(&pinned, &build, "launch-2"),
+                "not for this runtime session",
+            ),
+            (pins(&plain, &build, "launch-1"), "not for this build"),
+            (list(json!({"limit": 0})), "limit of 0"),
+            (list(json!({"limit": 1025})), "limit of 1025"),
+            (list(json!({"limit": "$first.count"})), "invalid type"),
+            (list(json!({"offset": -1})), "invalid value"),
+            (list(json!({"name": 1})), "invalid type"),
+            (list(json!({"class": 1})), "invalid type"),
+            (list(json!({"package": 1})), "invalid type"),
+            (list(json!({"outer": "zz"})), "zz"),
+            (list(json!({"outer": "0x20004"})), "aligned"),
+            (list(json!({"address": "zz"})), "zz"),
+            (list(json!({"address": 0})), "aligned"),
+            (list(json!({"address": 0x20004})), "aligned"),
+            (list(json!({"index": "zz"})), "zz"),
+            (list(json!({"index": -1})), ""),
+            (list(json!({"index": 1_u64 << 32})), "too large"),
+            (list(json!({"addr": 0x20000})), "unknown field"),
+            (list(json!({"pid": 1})), "unknown field"),
+            (
+                list(json!({"outer": "$nope.value"})),
+                "no operation has the id",
+            ),
+            (list(json!({"index": "$later.count"})), "runs later"),
+            (
+                list(json!({"address": "$first.modules[*].base"})),
+                "which only",
+            ),
+            // What is wrong beside a good reference.
+            (
+                list(json!({"outer": "$first.modules[0].base", "limit": 0})),
+                "limit of 0",
+            ),
+            (
+                list(json!({"index": "$first.count", "address": 4})),
+                "aligned",
+            ),
+            (
+                list(json!({"index": "$first.count", "layout": bad})),
+                "overlaps",
+            ),
+            (
+                object("$list.names[*].address"),
+                "has lists only in objects, gaps",
+            ),
+            (object("$list.objects[*].x[*]"), "more than one index [*]"),
+            (
+                json!({"op": "unreal_refs", "layout": plain, "addr": "$list.objects[*].address"}),
+                "which only",
+            ),
+        ] {
+            let ops = json!([
+                {"id": "first", "op": "modules"},
+                {"id": "list", "op": "unreal_list", "layout": plain},
+                op,
+                {"id": "later", "op": "modules"},
+            ])
+            .to_string();
+            let failure =
+                batch_report(&ops, || panic!("opened for {ops}"), || None, no_scene).unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument", "{ops}");
+            let message = &failure.message;
+            assert!(message.starts_with("batch operation 2: "), "{message}");
+            assert!(message.contains(why), "{ops}: {message}");
+        }
+    }
+
     #[test]
     fn batch_unreal_arguments_are_checked_before_the_target_is_opened() {
         let dir = tempfile::tempdir().unwrap();
@@ -6514,8 +7033,12 @@ mod tests {
                 (
                     &good,
                     "addr",
-                    json!("$first.modules[*].base"),
-                    "has the index [*], which only",
+                    json!("$first.regions[*].base"),
+                    // Only `unreal_object` takes one, but not from that list.
+                    match op {
+                        "unreal_object" => "has lists only in modules",
+                        _ => "has the index [*], which only",
+                    },
                 ),
                 (&good, "offset", json!(-1), "invalid value"),
                 (&good, "limit", json!(0), "limit of 0"),

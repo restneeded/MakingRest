@@ -2,8 +2,8 @@
 //! `{"from": "id", "path": "path"}` stands for a number in the `value` of an earlier
 //! operation. Everything but that number is checked before the target is opened.
 //!
-//! In `addr` of `unity_object`, `unity_gameobject` and `unity_managed` one index can be `[*]`, which
-//! stands for every item of a list.
+//! In `addr` of `unity_object`, `unity_gameobject`, `unity_managed` and `unreal_object` one index can
+//! be `[*]`, which stands for every item of a list.
 //! `select` uses the same paths to name the parts of a `value` that are reported.
 
 use makingrest_access::PathStep;
@@ -22,7 +22,7 @@ pub(super) const MAX_ITEMS: usize = 256;
 /// Most paths of one `select`.
 const MAX_SELECTED: usize = 32;
 
-const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object`, `unity_gameobject` and `unity_managed` also takes one [*], such as \"$units.objects[*].view\"";
+const SYNTAX: &str = "write a reference as \"$id.path\" or {\"from\": \"id\", \"path\": \"path\"}, such as \"$manager.value\" or \"$player.fields[0].value\", where `id` is that of an earlier operation; only `addr` of `unity_object`, `unity_gameobject`, `unity_managed` and `unreal_object` also takes one [*], such as \"$units.objects[*].view\"";
 
 const SELECT_SYNTAX: &str = "write `select` as an array of 1 to 32 different paths in the operation's `value`, such as [\"view\", \"hierarchy.nodes[0].name\"]";
 
@@ -136,7 +136,10 @@ fn valid_id(id: &str) -> bool {
 
 /// Whether an operation is one whose `addr` can have a `[*]`.
 fn takes_each(op: &str) -> bool {
-    matches!(op, "unity_object" | "unity_gameobject" | "unity_managed")
+    matches!(
+        op,
+        "unity_object" | "unity_gameobject" | "unity_managed" | "unreal_object"
+    )
 }
 
 /// Finds the references of operation `index` and puts a number that is valid everywhere in
@@ -150,7 +153,7 @@ pub(super) fn take_references(
     let expands = name.is_some_and(takes_each);
     // These refuse an address that no object can have.
     let placeholder = match name {
-        Some("unity_managed" | "unreal_object" | "unreal_refs") => 0x10000,
+        Some("unity_managed" | "unreal_list" | "unreal_object" | "unreal_refs") => 0x10000,
         _ => 1,
     };
     let fields: &[&'static str] = match name {
@@ -161,6 +164,7 @@ pub(super) fn take_references(
         Some(
             "unity_object" | "unity_gameobject" | "unity_managed" | "unreal_object" | "unreal_refs",
         ) => &["addr"],
+        Some("unreal_list") => &["outer", "address", "index"],
         _ => &[],
     };
     let mut slots: Vec<Slot> = fields
@@ -220,7 +224,7 @@ pub(super) fn take_references(
             1 if expands => {}
             1 => {
                 return Err(bad_path(
-                    "has the index [*], which only `addr` of `unity_object`, `unity_gameobject` and `unity_managed` takes",
+                    "has the index [*], which only `addr` of `unity_object`, `unity_gameobject`, `unity_managed` and `unreal_object` takes",
                 ));
             }
             _ => return Err(bad_path("has more than one index [*]")),
@@ -230,8 +234,11 @@ pub(super) fn take_references(
             from,
             from_id: id.to_string(),
             path,
-            address: matches!(slot, Slot::Field("addr" | "gom") | Slot::Item("bases", _))
-                || matches!(slot, Slot::Field("base" | "ptr")) && !in_module,
+            // `outer` is not one of them, as 0 is for the objects without an outer.
+            address: matches!(
+                slot,
+                Slot::Field("addr" | "gom" | "address") | Slot::Item("bases", _)
+            ) || matches!(slot, Slot::Field("base" | "ptr")) && !in_module,
         });
         slot.put(op, placeholder);
     }
@@ -454,6 +461,7 @@ impl Reference {
             "unity_gameobject" => &["components"],
             "unity_cameras" => &["cameras"],
             "unity_managed" => &["fields", "classes"],
+            "unreal_list" => &["objects", "gaps"],
             "modules" => &["modules"],
             "regions" => &["regions"],
             "struct" => &["fields"],
