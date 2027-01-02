@@ -20,13 +20,13 @@ use makingrest_access::unity::{
 use makingrest_access::{
     ComparePage, ComparePlan, Comparison, DiffFilter, IndexedLayout, ManagedSnapshot, NativeAccess,
     NativeWatch, NativeWatchPlan, PropertyRequest, RobloxLayout, Snapshot, Tape, TapeLabels,
-    TargetIdentity, TournamentRequest, UnrealLayout, UnrealPage, UnrealSessionLayout, WatchFrame,
-    WatchPlan, check_ref_depth, classify_properties, compare_bases, compare_tape, decode,
-    indexed_minidump_unsupported, inspect_unreal_object, managed_paths, managed_refs,
-    native_probe_unsupported, open_entry_probe, open_native_probe, parse_path_offsets,
-    read_roblox_camera, read_roblox_character, record_bases, resolve_indexed,
-    roblox_minidump_unsupported, run_tournament, unreal_minidump_unsupported, unreal_refs,
-    watch_managed, watch_native,
+    TargetIdentity, TournamentRequest, UnrealLayout, UnrealObjectFilter, UnrealPage,
+    UnrealSessionLayout, WatchFrame, WatchPlan, check_ref_depth, classify_properties,
+    compare_bases, compare_tape, decode, indexed_minidump_unsupported, inspect_unreal_object,
+    list_unreal_objects, managed_paths, managed_refs, native_probe_unsupported, open_entry_probe,
+    open_native_probe, parse_path_offsets, read_roblox_camera, read_roblox_character, record_bases,
+    resolve_indexed, roblox_minidump_unsupported, run_tournament, unreal_minidump_unsupported,
+    unreal_refs, watch_managed, watch_native,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -368,6 +368,13 @@ pub struct MemIndexedArgs {
 
 #[derive(Subcommand)]
 pub enum MemUnrealCmd {
+    /// List the live objects of the object array by their `index`, each with its `address`, `name`,
+    /// `class` and direct `outer`, but without properties. Every filter that is given has to fit,
+    /// and texts are compared without regard to case. --offset is the first index to look at, not a
+    /// number of objects, and `next_offset` is the next page. Without `complete`, objects can be
+    /// missing: `gaps` has what could not be read, or not be decided for a filter. What could not
+    /// be read of a listed object is its `error`.
+    List(MemUnrealListArgs),
     /// Inspect one object of the object array: its `index`, `name`, `class`, `outer` and reflected
     /// `properties`. Numbers, names, object pointers, arrays, maps and sets are read, also in each
     /// other. Other types are `unsupported`. The elements of a container have their `ordinal`, the
@@ -386,14 +393,14 @@ pub enum MemUnrealCmd {
 }
 
 #[derive(Args)]
-pub struct MemUnrealArgs {
+pub struct MemUnrealSource {
     /// A minidump is not supported.
     #[command(flatten)]
     pub target: TargetArgs,
     /// JSON file that says where this build has its object array and the fields of its objects,
-    /// classes, properties and containers. Only flat object arrays and names stored as a length
-    /// with the text behind it (`inline_length_v1`) are known. A wrong file is refused before
-    /// anything is read.
+    /// classes, properties and containers. The object array can be flat or in chunks, and names
+    /// stored as a length with the text behind it (`inline_length_v1`) or in a pool
+    /// (`fname_pool_v1`). A wrong file is refused before anything is read.
     #[arg(long)]
     pub layout: PathBuf,
     /// Lowercase SHA-256 of the build that --layout has to be for. With it, --layout is a session
@@ -404,6 +411,42 @@ pub struct MemUnrealArgs {
     /// The `runtime_session` that the session layout has to be for.
     #[arg(long, value_name = "ID", requires = "layout_binary_sha256")]
     pub layout_runtime_session: Option<String>,
+}
+
+#[derive(Args)]
+pub struct MemUnrealListArgs {
+    #[command(flatten)]
+    pub source: MemUnrealSource,
+    /// A part of the name of the object.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// The whole name of its own class. Objects of derived classes do not fit.
+    #[arg(long)]
+    pub class: Option<String>,
+    /// The whole name of its last outer, which has none itself. A package is not in itself.
+    #[arg(long)]
+    pub package: Option<String>,
+    /// The address of its direct outer, or 0 for objects without one.
+    #[arg(long)]
+    pub outer: Option<String>,
+    /// The address of the object.
+    #[arg(long)]
+    pub address: Option<String>,
+    /// Its index in the whole object array.
+    #[arg(long)]
+    pub index: Option<u32>,
+    /// The first index of the object array to look at.
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// How many objects to report, 1 to 1024.
+    #[arg(long, default_value_t = 64)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct MemUnrealArgs {
+    #[command(flatten)]
+    pub source: MemUnrealSource,
     /// Object address, such as a `target` of an earlier report.
     #[arg(long)]
     pub addr: String,
@@ -1054,6 +1097,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::TraceWriter(args) => trace_writer(args),
         MemCmd::Native(MemNativeCmd::Watch(args)) => native_watch(args),
         MemCmd::Native(MemNativeCmd::Probe(args)) => native_probe(args),
+        MemCmd::Unreal(MemUnrealCmd::List(args)) => unreal_list(args),
         MemCmd::Unreal(MemUnrealCmd::Object(args)) => unreal_object(args),
         MemCmd::Unreal(MemUnrealCmd::Refs(args)) => unreal_object_refs(args),
         MemCmd::Indexed(MemIndexedCmd::Entity(args)) => indexed_entity(args),
@@ -1554,7 +1598,23 @@ fn roblox_camera(args: MemRobloxArgs) -> Result<ExitCode, TypedFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The checked arguments of a `mem unreal` command or of such a batch operation.
+/// The build and the runtime session that a session layout has to be for.
+type UnrealPins<'a> = (Option<&'a str>, Option<&'a str>);
+
+fn unreal_layout(layout: &Path, pins: UnrealPins) -> WbResult<UnrealLayout> {
+    match pins {
+        (None, None) => UnrealLayout::parse(&read_layout(layout)?),
+        (Some(build), Some(session)) => {
+            UnrealSessionLayout::parse(&read_layout(layout)?, build, session)
+        }
+        _ => Err(TypedFailure::invalid_argument(
+            "only one of `layout_binary_sha256` and `layout_runtime_session` was given",
+            "give both for a session layout, or neither",
+        )),
+    }
+}
+
+/// The checked arguments of `mem unreal object` or `refs`, or of such a batch operation.
 #[derive(Clone)]
 struct UnrealQuery {
     /// Shared, so that a batch does not read the file again for an address it learns later.
@@ -1564,30 +1624,17 @@ struct UnrealQuery {
 }
 
 impl UnrealQuery {
-    /// `pins` are the build and the runtime session that a session layout has to be for.
     fn new(
         layout: &Path,
-        pins: (Option<&str>, Option<&str>),
+        pins: UnrealPins,
         object: u64,
         offset: usize,
         limit: usize,
     ) -> WbResult<Self> {
         let object = unreal_address(object)?;
         let page = UnrealPage::new(offset, limit)?;
-        let layout = match pins {
-            (None, None) => UnrealLayout::parse(&read_layout(layout)?)?,
-            (Some(build), Some(session)) => {
-                UnrealSessionLayout::parse(&read_layout(layout)?, build, session)?
-            }
-            _ => {
-                return Err(TypedFailure::invalid_argument(
-                    "only one of `layout_binary_sha256` and `layout_runtime_session` was given",
-                    "give both for a session layout, or neither",
-                ));
-            }
-        };
         Ok(Self {
-            layout: Rc::new(layout),
+            layout: Rc::new(unreal_layout(layout, pins)?),
             object,
             page,
         })
@@ -1612,32 +1659,39 @@ fn unreal_address(object: u64) -> WbResult<u64> {
     Ok(object)
 }
 
-/// What both `mem unreal` commands were asked for, with the target open.
-struct UnrealRequest {
+/// What a `mem unreal` command was asked for, with the target open.
+struct UnrealRequest<Q> {
     pid: u32,
     target: common::SnapshotRoot,
-    query: UnrealQuery,
+    query: Q,
 }
 
-impl UnrealRequest {
-    /// Opens the target only once the arguments and the layout are known to be good.
-    fn open(args: &MemUnrealArgs) -> WbResult<Self> {
-        if args.target.root.trim().eq_ignore_ascii_case("minidump") {
+impl UnrealRequest<UnrealQuery> {
+    fn of_object(args: &MemUnrealArgs) -> WbResult<Self> {
+        Self::open(&args.source, |layout, pins| {
+            let object = parse_num(&args.addr)?;
+            UnrealQuery::new(layout, pins, object, args.offset, args.limit)
+        })
+    }
+}
+
+impl<Q> UnrealRequest<Q> {
+    /// Opens the target only once `check` has found the arguments and the layout to be good.
+    fn open(
+        source: &MemUnrealSource,
+        check: impl FnOnce(&Path, UnrealPins) -> WbResult<Q>,
+    ) -> WbResult<Self> {
+        let at = &source.target;
+        if at.root.trim().eq_ignore_ascii_case("minidump") {
             return Err(unreal_minidump_unsupported());
         }
-        let query = UnrealQuery::new(
-            &args.layout,
-            (
-                args.layout_binary_sha256.as_deref(),
-                args.layout_runtime_session.as_deref(),
-            ),
-            parse_num(&args.addr)?,
-            args.offset,
-            args.limit,
-        )?;
-        let (pid, root) =
-            common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
-        let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+        let pins = (
+            source.layout_binary_sha256.as_deref(),
+            source.layout_runtime_session.as_deref(),
+        );
+        let query = check(&source.layout, pins)?;
+        let (pid, root) = common::resolve_target(at.pid, at.session, &at.root)?;
+        let target = common::open_snapshot_root(root, pid, at.dma_root.as_deref())?;
         Ok(Self { pid, target, query })
     }
 
@@ -1654,8 +1708,34 @@ impl UnrealRequest {
     }
 }
 
+fn unreal_list(args: MemUnrealListArgs) -> Result<ExitCode, TypedFailure> {
+    let address = |text: &str| unreal_address(parse_num(text)?);
+    let outer = |text: &str| match parse_num(text)? {
+        0 => Ok(0),
+        outer => unreal_address(outer),
+    };
+    let request = UnrealRequest::open(&args.source, |layout, pins| {
+        let filter = UnrealObjectFilter {
+            name: args.name.clone(),
+            class: args.class.clone(),
+            outer: args.outer.as_deref().map(outer).transpose()?,
+            package: args.package.clone(),
+            address: args.address.as_deref().map(address).transpose()?,
+            index: args.index,
+        };
+        let page = UnrealPage::new(args.offset, args.limit)?;
+        Ok((unreal_layout(layout, pins)?, page, filter))
+    })?;
+    let root = request.target.root.as_ref();
+    let (layout, page, filter) = &request.query;
+    let result = list_unreal_objects(root, layout, *page, filter, &|| false)?;
+    let warning = (!result.complete)
+        .then_some("something could not be read or checked, so objects can be missing; see `gaps`");
+    request.print(warning, result)
+}
+
 fn unreal_object(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
-    let request = UnrealRequest::open(&args)?;
+    let request = UnrealRequest::of_object(&args)?;
     let root = request.target.root.as_ref();
     let query = &request.query;
     let result = inspect_unreal_object(root, &query.layout, query.object, query.page)?;
@@ -1666,7 +1746,7 @@ fn unreal_object(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
 }
 
 fn unreal_object_refs(args: MemUnrealArgs) -> Result<ExitCode, TypedFailure> {
-    let request = UnrealRequest::open(&args)?;
+    let request = UnrealRequest::of_object(&args)?;
     let root = request.target.root.as_ref();
     let query = &request.query;
     let result = unreal_refs(root, &query.layout, query.object, query.page)?;
