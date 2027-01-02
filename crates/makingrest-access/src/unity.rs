@@ -11,6 +11,7 @@ mod animator;
 mod behaviour;
 mod camera;
 pub use camera::{CameraQuery, MAX_CAMERAS, inspect_cameras};
+mod collider;
 mod lifetime;
 mod managed;
 pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
@@ -1728,6 +1729,16 @@ fn inspect_list(
 /// It is a `renderer_mesh_error` if it is not certain, or if a MeshRenderer without a MeshFilter has
 /// a mesh, as that of a TextMesh does. None of these errors changes the rest.
 ///
+/// A component whose managed class is or inherits from `UnityEngine.Collider` has a `collider`
+/// instead: the `kind` of the native object (`box`, `sphere`, `capsule`, `mesh`, `terrain`, `wheel`
+/// or `character_controller`), its `enabled` and `is_trigger`, and its `contact_offset`. One of the
+/// last three that is not certain is left out, and a `collider_state_error` has the name of the first
+/// as `property`. There is only that if the native object is not certain. The `bounds` are `center`
+/// and `extents` in the world. Unity does not keep them: PhysX computes them from the shape when asked
+/// for. So a Collider with a shape and a CharacterController have a `collider_bounds_error` that is
+/// `UncachedUnityColliderBounds`. Only for one without a shape, such as an inactive one, they are
+/// known: the position of its Transform, without a size, as Unity returns.
+///
 /// A component whose managed class is or inherits from `UnityEngine.Animator` has an `animator`
 /// beside its `enabled`: the `address` and `instance_id` of the native `controller` and `avatar` that
 /// are Unity's `runtimeAnimatorController`, which can be an AnimatorOverrideController, and `avatar`,
@@ -1972,7 +1983,8 @@ fn component_report(
                 Err(error) => out[camera::ERROR] = error,
             }
         }
-        // A Behaviour is no Renderer, and a class that could not be followed is an error already.
+        // A Behaviour is no Renderer or Collider, and a class that could not be followed is an error
+        // already.
         if out.get("enabled").is_none()
             && out.get("enabled_error").is_none()
             && let (Some(object), Ok(class)) = (object, class)
@@ -1981,6 +1993,11 @@ fn component_report(
                 Ok(true) => renderer::add_state(root, object, class, Some(native), &mut out),
                 Ok(false) => {}
                 Err(error) => out["renderer_error"] = error,
+            }
+            match collider::is_collider(root, class) {
+                Ok(true) => collider::add_state(root, object, class, Some(native), &mut out),
+                Ok(false) => {}
+                Err(error) => out[collider::ERROR] = error,
             }
         }
     }

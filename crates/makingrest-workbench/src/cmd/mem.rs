@@ -136,11 +136,17 @@ pub enum MemCmd {
     /// `main_camera_tag`, which is whether its GameObject has the tag `MainCamera`, can be a
     /// `camera_target_error`. `main` is whether Unity's `Camera.main` returns this one, or there is a
     /// `camera_main_error`. Cameras of inactive GameObjects are only in `mem unity-cameras`.
+    /// One that inherits from `UnityEngine.Collider` has a `collider` with its `kind`, `enabled`,
+    /// `is_trigger` and `contact_offset`. A `collider_state_error` names a value that is left out as
+    /// `property`, or is there instead of it all. Its `bounds` in the world are only known while it has
+    /// no shape, as when it is inactive. Otherwise PhysX computes them when asked for, and there is a
+    /// `collider_bounds_error`.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
     /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id`,
-    /// `enabled`, `renderer`, `animator` and `camera` of components, as in `mem unity-gameobjects`.
+    /// `enabled`, `renderer`, `animator`, `camera` and `collider` of components, as in
+    /// `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
     /// List all native Cameras at once, also those that are disabled, inactive or part of a prefab,

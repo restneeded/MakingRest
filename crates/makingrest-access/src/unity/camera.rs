@@ -25,6 +25,7 @@ mod matrices;
 mod target;
 
 pub use all::{CameraQuery, MAX_CAMERAS, inspect_cameras};
+pub(super) use matrices::{global_place, transform};
 
 /// The persistent type ID of Camera, which no native class inherits from.
 const TYPE: u32 = 20;

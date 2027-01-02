@@ -4153,6 +4153,84 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn collider_states_read_the_same_from_a_process_and_through_dma() {
+    const STATES: [&str; 3] = ["collider", "collider_state_error", "collider_bounds_error"];
+    let change = |memory: &mut UnityMemory| {
+        let natives = memory.colliders();
+        // One is destroyed, one has a shape, and two have a value that is none.
+        memory.pointer(memory.managed_of(natives[13]) + 0x10, 0);
+        memory.put(natives[0] + 0x30, &[1; 16]);
+        memory.put(natives[1] + 0x48, &f32::NAN.to_le_bytes());
+        memory.put(natives[8] + 0x4c, &[2]);
+        // The code of another is not known.
+        let getter = memory.word(memory.word(natives[9]) + 0xe8);
+        memory.put(getter, &[0xcc]);
+        natives
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let natives = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |command: &str, flag: &str, address: u64| {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for name in ["objects", "components"].iter().chain(&STATES) {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+        }
+        dma
+    };
+    let listed = read("unity-gameobjects", "--gom", GOM);
+    let single = read("unity-gameobject", "--addr", ENTRY_OBJECT);
+    assert_eq!(listed["objects"][0]["components"], single["components"]);
+    for (index, native) in natives.iter().enumerate() {
+        let component = &single["components"][index + 1];
+        let managed = read("unity-managed", "--addr", memory.managed_of(*native));
+        for name in STATES {
+            assert_eq!(component.get(name), managed.get(name), "{name}");
+        }
+        let code = |part: &str| managed[format!("collider_{part}_error")]["error"]["code"].clone();
+        let wanted = match index {
+            1 | 8 => Some("InvalidUnityCollider"),
+            13 => Some("NullUnityCollider"),
+            _ => None,
+        };
+        assert_eq!(code("state"), json!(wanted), "{managed}");
+        let wanted = match index {
+            0 | 6 => Some("UncachedUnityColliderBounds"),
+            9 => Some("UnsupportedUnityCollider"),
+            _ => None,
+        };
+        assert_eq!(code("bounds"), json!(wanted), "{managed}");
+        if index == 13 {
+            continue;
+        }
+        let state = &managed["collider"];
+        let (.., kind) = unity_memory::COLLIDER_KINDS[index % 7];
+        assert_eq!(state["kind"], kind, "{managed}");
+        assert_eq!(state["enabled"], index & 1 != 0, "{managed}");
+        let trigger = (index != 8).then_some(index & 2 != 0);
+        assert_eq!(state["is_trigger"], json!(trigger), "{managed}");
+        assert_eq!(state.get("contact_offset").is_some(), index != 1);
+        let center = wanted.is_none().then_some(unity_memory::COLLIDER_POSITION);
+        assert_eq!(state["bounds"]["center"], json!(center), "{managed}");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn renderer_states_read_the_same_from_a_process_and_through_dma() {
     const STATES: [&str; 7] = [
         "renderer",

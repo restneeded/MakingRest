@@ -14,6 +14,7 @@
 //! they call. Nothing virtual leads to the matrix without jitter, nor to the formulas themselves. That
 //! they are as here is only known because `Camera::CheckConsistency` is that of one of the players.
 
+use super::super::native::Subject;
 use super::super::{
     HierarchyPlace, MAX_TRANSFORM_DEPTH, TRS_SIZE, hierarchy_place, plausible_pointer, unity_bytes,
     unity_pointer,
@@ -291,25 +292,31 @@ fn view(root: &dyn MemoryAccess, fields: &State, native: u64) -> Result<Matrix, 
     if !fields.flag(IMPLICIT_VIEW).map_err(invalid)? {
         return stored(fields, VIEW).map_err(invalid);
     }
-    let (position, rotation) = global_place(root, &transform(root, native)?)?;
+    let place = transform(root, &CAMERA, TRANSFORM, native)?;
+    let (position, rotation) = global_place(root, &CAMERA, TRANSFORM, &place)?;
     let message = "the Transform gives a matrix with a number that is not finite";
     finite(look(position, rotation), VIEW, message).map_err(invalid)
 }
 
 /// The Transform of the GameObject of the component at `native`, which is its first component.
-fn transform(root: &dyn MemoryAccess, native: u64) -> Result<HierarchyPlace, Value> {
+pub(in crate::unity) fn transform(
+    root: &dyn MemoryAccess,
+    subject: &Subject,
+    stage: &'static str,
+    native: u64,
+) -> Result<HierarchyPlace, Value> {
     let pointer = |address: u64, offset: u64| {
-        let found = unity_pointer(root, address, offset, TRANSFORM)?;
+        let found = unity_pointer(root, address, offset, stage)?;
         if plausible_pointer(found) {
             return Ok(found);
         }
         let message = "the pointer is not an aligned user-space address";
-        Err(CAMERA.invalid(TRANSFORM, address + offset, message))
+        Err(subject.invalid(stage, address + offset, message))
     };
     let object = pointer(native, 0x20)?;
-    if unity_bytes(root, object, 0x30, 4, TRANSFORM)? == [0; 4] {
+    if unity_bytes(root, object, 0x30, 4, stage)? == [0; 4] {
         let message = "the GameObject has no component";
-        return Err(CAMERA.invalid(TRANSFORM, object + 0x30, message));
+        return Err(subject.invalid(stage, object + 0x30, message));
     }
     hierarchy_place(root, pointer(pointer(object, 0x20)?, 8)?)
 }
@@ -317,13 +324,15 @@ fn transform(root: &dyn MemoryAccess, native: u64) -> Result<HierarchyPlace, Val
 /// The position and the rotation (x, y, z, w) of a Transform in the world, as
 /// `CalculateGlobalPositionAndRotation` has them. A mirrored ancestor also mirrors the rotation, but
 /// no other scale changes it.
-fn global_place(
+pub(in crate::unity) fn global_place(
     root: &dyn MemoryAccess,
+    subject: &Subject,
+    stage: &'static str,
     place: &HierarchyPlace,
 ) -> Result<([f32; 3], [f32; 4]), Value> {
     let local = |index: i32| {
         let at = index as u64 * TRS_SIZE as u64;
-        let bytes = unity_bytes(root, place.transforms, at, TRS_SIZE, TRANSFORM)?;
+        let bytes = unity_bytes(root, place.transforms, at, TRS_SIZE, stage)?;
         let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         Ok::<_, Value>((
             [0x0, 0x4, 0x8].map(float),
@@ -335,14 +344,14 @@ fn global_place(
     let mut index = place.index;
     for _ in 0..MAX_TRANSFORM_DEPTH {
         let at = index as u64 * 4;
-        let parent = unity_bytes(root, place.parents, at, 4, TRANSFORM)?;
+        let parent = unity_bytes(root, place.parents, at, 4, stage)?;
         index = i32::from_le_bytes(parent.try_into().unwrap());
         if index == -1 {
             return Ok((position, rotation));
         }
         if !(0..place.count).contains(&index) {
             let message = "the hierarchy has no Transform with the index of the parent";
-            let mut error = CAMERA.invalid(TRANSFORM, place.parents + at, message);
+            let mut error = subject.invalid(stage, place.parents + at, message);
             error["value"] = json!(index);
             return Err(error);
         }
@@ -361,7 +370,7 @@ fn global_place(
         rotation = multiply(turn, rotation);
     }
     let message = "the Transform has too many ancestors";
-    Err(CAMERA.invalid(TRANSFORM, place.native, message))
+    Err(subject.invalid(stage, place.native, message))
 }
 
 fn rotate([x, y, z, w]: [f32; 4], [a, b, c]: [f32; 3]) -> [f32; 3] {

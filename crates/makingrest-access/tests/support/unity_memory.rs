@@ -845,6 +845,58 @@ pub const CAMERA_INDEX: u32 = 0x150;
 /// The hash that Unity has for the tag ID 5.
 pub const MAIN_TAG_HASH: u32 = 0x01f2_66ee;
 
+/// The code of a Collider in one version.
+pub struct ColliderCode {
+    /// `SupportedMessagesDidChange`
+    pub messages: &'static str,
+    /// How far `CreateShape` is before that, and what it has at [`CONTACT_OFFSET_CODE`].
+    pub create_shape: u64,
+    pub contact_offset: &'static str,
+    /// How far `SetIsTrigger` is after it, and how that starts.
+    pub set_trigger: u64,
+    pub trigger: &'static str,
+    pub get_bounds: &'static str,
+}
+
+pub const CONTACT_OFFSET_CODE: u64 = 0x2c9;
+
+/// Those of 6000.0 and 6000.3, with the distances that they have.
+#[rustfmt::skip]
+pub const COLLIDER_CODE: [ColliderCode; 2] = [
+    // 6000.0.85f2
+    ColliderCode {
+        messages: "48895c2408574883ec5048837930008bfa488bd974514883793800744a33c04c8d4c24304889442438488d542420668944244041b803000010488b41384889442420488b4140488b49304889442428ff15338d940148837c243800750a8bd7488bcbe819000000488b5c24604883c4505fc3",
+        create_shape: 0x540,
+        contact_offset: "488b46384c8d4d60f30f104648488d542430488b4e3041b8100000104889442430488b46404889442438f30f114560ff15",
+        set_trigger: 0x3e0,
+        trigger: "48897c241855488bec4883ec60488bf93a514c0f848c010000803df11a97010088514c",
+        get_bounds: "48895c2408574883ec304883793000488bfa488bd974364883793800742f488b057328950180b8da000000007405e8cdc30100488d4b30488bd7e891b8ffff488bc7488b5c24404883c4305fc3488b4120488b503048c1e20448035020488b4020483bc27421448b05f7828a01448b0dec828a018b08412bc9413bc872474883c010483bc275ed33c9488d542420e85daffbff488b5c2440f20f1000f20f11078b4008894708f20f100542be9d01f20f11470c8b053fbe9d01894714488bc74883c4305fc3488b4808ebbe",
+    },
+    // 6000.3.31f1
+    ColliderCode {
+        messages: "48895c2408574883ec5048837930008bfa488bd974514883793800744a33c04c8d4c24304889442438488d542420668944244041b803000010488b41384889442420488b4140488b49304889442428ff157b84b70148837c243800750a8bd7488bcbe819000000488b5c24604883c4505fc3",
+        create_shape: 0x4f0,
+        contact_offset: "488b46384c8d4d60f30f104648488d542430488b4e3041b80f0000104889442430488b46404889442438f30f114560ff15",
+        set_trigger: 0x3c0,
+        trigger: "48897c241855488bec4883ec60488bf93a514c0f848b010000803d01acc0010088514c",
+        get_bounds: "48895c2408574883ec304883793000488bfa488bd974364883793800742f488b05b3b3b90180b8d6000000007405e8adce0100488d4b30488bd7e881c1ffff488bc7488b5c24404883c4305fc3488b4120488b503048c1e20448035020488b4020483bc27421448b05a7cdae01448b0d9ccdae018b08412bc9413bc872474883c010483bc275ed33c9488d542420e88df2fbff488b5c2440f20f1000f20f11078b4008894708f20f100532f7c701f20f11470c8b052ff7c701894714488bc74883c4305fc3488b4808ebbe",
+    },
+];
+
+/// The persistent type of every kind of Collider, its class, and how it is reported.
+pub const COLLIDER_KINDS: [(u32, &str, &str); 7] = [
+    (65, "BoxCollider", "box"),
+    (135, "SphereCollider", "sphere"),
+    (136, "CapsuleCollider", "capsule"),
+    (64, "MeshCollider", "mesh"),
+    (154, "TerrainCollider", "terrain"),
+    (146, "WheelCollider", "wheel"),
+    (143, "CharacterController", "character_controller"),
+];
+
+/// Where the GameObject of [`UnityMemory::colliders`] is in the world.
+pub const COLLIDER_POSITION: [f32; 3] = [12.0, 24.0, -36.0];
+
 /// The bytes from `BASE` on.
 pub struct UnityMemory(pub Vec<u8>);
 
@@ -2076,6 +2128,82 @@ impl UnityMemory {
         // A name is read with what is after it.
         self.allocate(0x200);
         natives
+    }
+
+    /// A native Collider of a GameObject like [`Self::component`], of this persistent type and with the
+    /// code of 6000.0 or 6000.3. It has no shape.
+    pub fn collider(&mut self, object: u64, class: u64, version: usize, kind: u32) -> u64 {
+        let native = self.component(object, class, 0);
+        let table = self.allocate(0x140);
+        self.pointer(native, table);
+        self.native_type(table, kind);
+        let code = &COLLIDER_CODE[version];
+        let [shared, enabled, bounds] = [0xa00, 0x10, 0xd0].map(|size| {
+            let code = self.allocate(size);
+            self.put(code, &vec![0xcc; size]);
+            code
+        });
+        let messages = shared + code.create_shape;
+        for (at, text) in [
+            (messages, code.messages),
+            (shared + CONTACT_OFFSET_CODE, code.contact_offset),
+            (messages + code.set_trigger, code.trigger),
+            (enabled, "0fb6414dc3"),
+            (bounds, code.get_bounds),
+        ] {
+            self.hex_code(at, text, &[]);
+        }
+        self.pointer(table + 0xa8, messages);
+        self.pointer(table + 0xc8, enabled);
+        // A CharacterController has its own.
+        let bounds = if kind == 143 { shared } else { bounds };
+        self.pointer(table + 0xe8, bounds);
+        self.put(native + 0x48, &0.01f32.to_le_bytes());
+        native
+    }
+
+    /// Makes what [`Self::scene`] has one GameObject with a Collider of each of [`COLLIDER_KINDS`] in
+    /// each version. The bits of the index are whether it is enabled and a trigger. The spheres are of
+    /// a class of the game.
+    pub fn colliders(&mut self) -> Vec<u64> {
+        let [.., renderer] = self.engine_classes();
+        let collider = self.class("UnityEngine", "Collider", self.word(renderer + 0x58));
+        let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
+        let (parent, parent_object) = (self.allocate(0x40), self.allocate(0x80));
+        self.transforms(&[(parent, parent_object, -1), (first, ENTRY_OBJECT, 0)]);
+        let places = self.word(self.word(first + 0x28) + 0x18);
+        for (at, values) in [
+            (places, [10.0f32, 20.0, -30.0]),
+            (places + 0x20, [2.0; 3]),
+            (places + 0x30, [1.0, 2.0, -3.0]),
+        ] {
+            self.put(at, &values.map(f32::to_le_bytes).concat());
+        }
+        let classes = COLLIDER_KINDS.map(|(kind, name, _)| {
+            let class = self.class("UnityEngine", name, collider);
+            match kind {
+                135 => self.class("Game", "CustomCollider", class),
+                _ => class,
+            }
+        });
+        let mut natives = vec![first];
+        for version in 0..2 {
+            for (class, (kind, ..)) in classes.iter().zip(COLLIDER_KINDS) {
+                let index = natives.len() - 1;
+                let native = self.collider(ENTRY_OBJECT, *class, version, kind);
+                self.put(native + 0x4c, &[(index >> 1 & 1) as u8, (index & 1) as u8]);
+                natives.push(native);
+            }
+        }
+        let components = self.allocate(natives.len() * 0x10);
+        for (index, native) in natives.iter().enumerate() {
+            self.pointer(components + index as u64 * 0x10 + 8, *native);
+        }
+        self.pointer(ENTRY_OBJECT + 0x20, components);
+        self.put(ENTRY_OBJECT + 0x30, &(natives.len() as u32).to_le_bytes());
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        natives.split_off(1)
     }
 
     /// The virtual table of the GameObjects of 6000.0 or 6000.3. Its code leads to the manager of
