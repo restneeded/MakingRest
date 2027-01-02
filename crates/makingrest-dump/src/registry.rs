@@ -127,7 +127,7 @@ fn check_count(model: &EngineModel, types: usize) -> WbResult<()> {
 }
 
 /// A name as a part of a key, without the signs that keys are put together with.
-fn escaped(name: &str) -> String {
+pub(crate) fn escaped(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         match c {
@@ -142,7 +142,7 @@ fn escaped(name: &str) -> String {
 
 /// Tells things with the same key apart by their order in the source.
 #[derive(Default)]
-struct Keys {
+pub(crate) struct Keys {
     /// How many have the key, in the order they were first seen.
     seen: Vec<(String, usize)>,
     at: HashMap<String, usize>,
@@ -150,7 +150,7 @@ struct Keys {
 
 impl Keys {
     /// The key to use, and the how manieth with it this is.
-    fn take(&mut self, key: String) -> (String, usize) {
+    pub(crate) fn take(&mut self, key: String) -> (String, usize) {
         let at = *self.at.entry(key.clone()).or_insert_with(|| {
             self.seen.push((key.clone(), 0));
             self.seen.len() - 1
@@ -162,7 +162,7 @@ impl Keys {
         }
     }
 
-    fn repeated(self) -> impl Iterator<Item = (String, usize)> {
+    pub(crate) fn repeated(self) -> impl Iterator<Item = (String, usize)> {
         self.seen.into_iter().filter(|(_, count)| *count > 1)
     }
 }
@@ -387,7 +387,7 @@ type InstanceRvas = BTreeMap<usize, Vec<u64>>;
 struct Builder {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
-    diagnostics: Diagnostics,
+    diagnostics: Diagnostics<Code>,
 }
 
 impl Builder {
@@ -707,7 +707,13 @@ enum Code {
     GlobalsOmitted,
 }
 
-impl Code {
+/// What a diagnostic is about. They are listed in the order of the codes.
+pub(crate) trait DiagnosticCode: Copy + Ord {
+    fn as_str(self) -> &'static str;
+    fn severity(self) -> Severity;
+}
+
+impl DiagnosticCode for Code {
     fn as_str(self) -> &'static str {
         match self {
             Self::Discarded => "discarded",
@@ -742,12 +748,17 @@ impl Code {
 }
 
 /// The first subjects and messages of each code, and how many there are in all.
-#[derive(Default)]
-struct Diagnostics(BTreeMap<Code, (usize, Vec<(String, String)>)>);
+pub(crate) struct Diagnostics<C>(BTreeMap<C, (usize, Vec<(String, String)>)>);
 
-impl Diagnostics {
+impl<C> Default for Diagnostics<C> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<C: DiagnosticCode> Diagnostics<C> {
     /// The message must not repeat text of the dump, which can be of any length.
-    fn add(&mut self, code: Code, subject: String, message: impl Into<String>) {
+    pub(crate) fn add(&mut self, code: C, subject: String, message: impl Into<String>) {
         let (count, listed) = self.0.entry(code).or_default();
         *count += 1;
         if listed.len() < MAX_LISTED {
@@ -755,14 +766,14 @@ impl Diagnostics {
         }
     }
 
-    fn repeated(&mut self, code: Code, key: &str, count: usize) {
+    pub(crate) fn repeated(&mut self, code: C, key: &str, count: usize) {
         let message = format!(
             "the source has this {count} times; the keys of the others end in #2 to #{count}"
         );
         self.add(code, key.into(), message);
     }
 
-    fn finish(self) -> Vec<Diagnostic> {
+    pub(crate) fn finish(self) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         for (code, (count, listed)) in self.0 {
             let diagnostic = |subject, message| Diagnostic {

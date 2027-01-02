@@ -2395,6 +2395,7 @@ dependencies = [
  "makingrest-bindb",
  "makingrest-static",
  "makingrest-wbcore",
+ "quick-xml",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,4 +1,5 @@
-//! `makingrest-wb artifact import|status|inspect`: engine dumps in the semantic registry.
+//! `makingrest-wb artifact import|status|inspect`: engine dumps and Roblox files in the
+//! semantic registry.
 //!
 //! An import says what a file contains, not what is true of a running game. So it writes no
 //! facts, and the only validation it adds is what kind of import it is.
@@ -7,10 +8,11 @@ use crate::common;
 use clap::{Args, Subcommand, ValueEnum};
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::registry::{
-    ArtifactFilter, ArtifactIdentity, ArtifactImport, ArtifactSource, Check, Dependency,
+    Adapter, ArtifactFilter, ArtifactIdentity, ArtifactImport, ArtifactSource, Check, Dependency,
     EdgeFilter, ImportContext, NodeFilter, Outcome, Page, Paged, Validation,
 };
-use makingrest_dump::{EngineModel, adapters, registry};
+use makingrest_dump::registry::Projection;
+use makingrest_dump::{EngineModel, adapters, registry, roblox};
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
 use serde::Serialize;
@@ -19,7 +21,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// The largest dump that is imported.
+/// The largest file that is imported.
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The kind of every artifact made from an engine model.
@@ -27,8 +29,8 @@ const KIND: &str = "engine_dump";
 
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
-    /// Store the engine dump in a file as an immutable artifact with its semantic graph. Writes
-    /// no facts: `dump import` does that.
+    /// Store an engine dump or a Roblox XML place or model as an immutable artifact with its
+    /// semantic graph. Writes no facts: `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -51,12 +53,16 @@ pub enum ArtifactCmd {
     },
 }
 
-/// What the artifact is of is only taken from here and from the dump, never from the session.
+/// What the artifact is of is only taken from here and from the file, never from the session.
 #[derive(Args)]
 pub struct ImportArgs {
-    /// A JSON or text dump of up to 64 MiB. Only this file is read, not those next to it.
+    /// A JSON or text dump, or a .rbxlx or .rbxmx file, of up to 64 MiB. Only this file is
+    /// read, not those next to it.
     #[arg(long)]
     file: PathBuf,
+    /// What the file is.
+    #[arg(long, value_enum, default_value = "auto")]
+    format: Format,
     #[arg(long)]
     game: String,
     /// The module the dump describes, such as `GameAssembly.dll`.
@@ -69,6 +75,8 @@ pub struct ImportArgs {
     /// The build as the game names it.
     #[arg(long)]
     build: Option<String>,
+    /// The asset the file is of, such as a place ID. A Roblox file needs it, since it does not
+    /// say so itself.
     #[arg(long)]
     asset: Option<String>,
     /// The tool that made the dump, when the dump does not say or is wrong.
@@ -82,6 +90,15 @@ pub struct ImportArgs {
     /// A stored artifact this one was made with. Can be given several times.
     #[arg(long, value_name = "ROLE=ARTIFACT_ID", value_parser = parse_dependency)]
     depends: Vec<Dependency>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// Roblox XML if the name ends in .rbxlx or .rbxmx or the file begins like one, and an engine
+    /// dump otherwise.
+    Auto,
+    Engine,
+    RobloxXml,
 }
 
 #[derive(Args)]
@@ -156,13 +173,23 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     let size = bytes.len() as u64;
     let name = args.file.file_name().unwrap_or_default();
     let name = name.to_string_lossy().into_owned();
-    let model = parse(&args.file, &name, bytes)?;
+    let content = match args.format {
+        Format::Auto if is_roblox(&name, &bytes) => roblox_content(&args.file, &name, bytes)?,
+        Format::RobloxXml => roblox_content(&args.file, &name, bytes)?,
+        Format::Auto | Format::Engine => engine_content(parse(&args.file, &name, bytes)?)?,
+    };
+    if content.needs_asset && args.asset.is_none() {
+        return Err(TypedFailure::invalid_argument(
+            "a Roblox file does not say which place or model it is",
+            "pass --asset with the place ID, the asset ID, or your own name for it",
+        ));
+    }
 
     let identity = ArtifactIdentity {
-        kind: KIND.into(),
+        kind: content.kind.into(),
         game: args.game,
         module: args.module,
-        binary_sha256: binary(args.binary, model.binary_id.as_deref())?,
+        binary_sha256: binary(args.binary, content.binary_id.as_deref())?,
         build: args.build,
         asset: args.asset,
     };
@@ -172,13 +199,9 @@ fn import(args: ImportArgs) -> WbResult<Value> {
             "pass --build, --binary with the SHA-256 of the module, or --asset",
         ));
     }
-    let (tool, version) = match model.source.rsplit_once('@') {
-        Some((tool, version)) => (tool, version),
-        None => (model.source.as_str(), "unknown"),
-    };
     let source = ArtifactSource {
-        tool: args.source_tool.unwrap_or_else(|| tool.into()),
-        version: args.source_version.unwrap_or_else(|| version.into()),
+        tool: args.source_tool.unwrap_or(content.tool),
+        version: args.source_version.unwrap_or(content.version),
         commit: args.source_commit,
         sha256: sha256.clone(),
         name,
@@ -186,12 +209,7 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     };
     let run_id = std::env::var("MAKINGREST_RUN_ID").ok();
     let run_id = run_id.filter(|id| !id.trim().is_empty());
-    let classification = if has_layout(&model) {
-        Check::GeneratedLayout
-    } else {
-        Check::ImportedCandidate
-    };
-    let graph = registry::project(&model)?;
+    let (classification, graph) = (content.classification, content.graph);
     let import = ArtifactImport {
         validations: vec![Validation {
             check: classification,
@@ -207,7 +225,7 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         }],
         identity,
         source,
-        adapter: registry::adapter(),
+        adapter: content.adapter,
         context: ImportContext {
             run_id,
             ..ImportContext::default()
@@ -226,7 +244,7 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         "graph_id": stored.graph_id,
         "created": stored.created,
         "classification": classification,
-        "engine": model.engine,
+        "engine": content.engine,
         "identity": import.identity,
         "source": import.source,
         "adapter": import.adapter,
@@ -234,6 +252,92 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         "edge_count": import.edges.len(),
         "diagnostic_count": import.diagnostics.len(),
     }))
+}
+
+/// What a format gives for the import.
+struct Content {
+    kind: &'static str,
+    engine: Value,
+    binary_id: Option<String>,
+    tool: String,
+    version: String,
+    needs_asset: bool,
+    classification: Check,
+    adapter: Adapter,
+    graph: Projection,
+}
+
+fn engine_content(model: EngineModel) -> WbResult<Content> {
+    let (tool, version) = match model.source.rsplit_once('@') {
+        Some((tool, version)) => (tool, version),
+        None => (model.source.as_str(), "unknown"),
+    };
+    Ok(Content {
+        kind: KIND,
+        engine: json!(model.engine),
+        tool: tool.into(),
+        version: version.into(),
+        needs_asset: false,
+        classification: if has_layout(&model) {
+            Check::GeneratedLayout
+        } else {
+            Check::ImportedCandidate
+        },
+        adapter: registry::adapter(),
+        graph: registry::project(&model)?,
+        binary_id: model.binary_id,
+    })
+}
+
+/// Whether the name ends in one of these, in any case.
+fn has_extension(name: &str, extensions: &[&str]) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|found| found.to_str())
+        .is_some_and(|found| extensions.iter().any(|one| found.eq_ignore_ascii_case(one)))
+}
+
+/// Binary files are taken for Roblox too, so that they are refused as what they are.
+fn is_roblox(name: &str, bytes: &[u8]) -> bool {
+    has_extension(name, &["rbxlx", "rbxmx", "rbxl", "rbxm"])
+        || roblox::is_binary(bytes)
+        || roblox::is_xml(bytes)
+}
+
+fn roblox_content(file: &Path, name: &str, bytes: Vec<u8>) -> WbResult<Content> {
+    if roblox::is_binary(&bytes) {
+        return Err(TypedFailure::new(
+            "RobloxBinaryUnsupported",
+            format!("{} is a binary Roblox file", file.display()),
+            "save it in Roblox Studio as .rbxlx or .rbxmx",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        TypedFailure::new(
+            "RobloxXmlInvalid",
+            format!("{} is not UTF-8 text", file.display()),
+            "save the place or model again as .rbxlx or .rbxmx",
+        )
+    })?;
+    let found = roblox::parse_xml(&text)?;
+    let is_place = has_extension(name, &["rbxlx", "rbxl"])
+        || (found.has_workspace && !has_extension(name, &["rbxmx", "rbxm"]));
+    Ok(Content {
+        kind: if is_place {
+            "roblox_place"
+        } else {
+            "roblox_model"
+        },
+        engine: json!("roblox"),
+        binary_id: None,
+        // The file names its format, not the program that wrote it.
+        tool: "roblox-xml".into(),
+        version: found.version,
+        needs_asset: true,
+        classification: Check::AssetTopology,
+        adapter: roblox::adapter(),
+        graph: found.graph,
+    })
 }
 
 /// Reads the file once, and never more of it than the limit and one byte.
@@ -245,7 +349,7 @@ fn read_source(file: &Path) -> WbResult<Vec<u8>> {
             TypedFailure::new(
                 "FileReadFailed",
                 format!("could not read {}: {e}", file.display()),
-                "pass the path of a readable dump file",
+                "pass the path of a readable file",
             )
         })?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
@@ -255,7 +359,7 @@ fn read_source(file: &Path) -> WbResult<Vec<u8>> {
                 "{} is larger than the limit of {MAX_SOURCE_BYTES} bytes",
                 file.display()
             ),
-            "import a dump of fewer types, such as one assembly or package at a time",
+            "import a dump of fewer types, or save a part of the Roblox place as a model",
         ));
     }
     Ok(bytes)

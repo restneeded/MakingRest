@@ -472,3 +472,138 @@ fn reads_do_not_migrate_an_older_db() {
     env.refused(&["inspect", &"0".repeat(64)], "RegistryArtifactNotFound");
     assert!(files(env.0.path()) == before, "a file changed");
 }
+
+/// A place with a part in another one, and a weld between them.
+fn roblox_xml() -> String {
+    let part = |referent: &str, x: u32, inside: &str| {
+        format!(
+            "<Item class=\"Part\" referent=\"{referent}\"><Properties>\
+             <string name=\"Name\">Part{referent}</string>\
+             <CoordinateFrame name=\"CFrame\"><X>{x}</X><Y>0</Y><Z>0</Z>\
+             <R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12>\
+             <R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>\
+             </Properties>{inside}</Item>"
+        )
+    };
+    let weld = "<Item class=\"Weld\" referent=\"W\"><Properties><Ref name=\"Part0\">A</Ref>\
+                <Hologram name=\"New\">?</Hologram></Properties></Item>";
+    let inside = part("A", 3, &(part("B", 5, "") + weld));
+    format!(
+        "<roblox version=\"4\"><Item class=\"Workspace\" referent=\"S\">{inside}</Item></roblox>"
+    )
+}
+
+#[test]
+fn a_roblox_file_is_imported_and_inspected_as_asset_topology() {
+    let env = Env::new();
+    let file = env.write("place.rbxlx", roblox_xml());
+    let stored = env.import(&file, &["--asset", "12345"]);
+    assert_eq!(stored["classification"], "asset_topology");
+    assert_eq!(stored["engine"], "roblox");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "roblox_place", "game": GAME, "asset": "12345"})
+    );
+    assert_eq!(
+        stored["source"],
+        json!({"tool": "roblox-xml", "version": "4", "sha256": sha256_hex(roblox_xml().as_bytes()),
+               "name": "place.rbxlx", "bytes": roblox_xml().len()})
+    );
+    let id = id(&stored);
+
+    let before = files(env.0.path());
+    let list = |section: &str| env.all(&["inspect", &id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(nodes.len(), 5);
+    let text = json!(nodes).to_string();
+    assert!(
+        text.contains("PartB") && text.contains("CFrame.world"),
+        "{text}"
+    );
+    let edges = json!(list("edges")).to_string();
+    assert_eq!(edges.matches("\"contains\"").count(), 4, "{edges}");
+    assert_eq!(edges.matches("\"references\"").count(), 1, "{edges}");
+    let diagnostics = list("diagnostics");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["diagnostic"]["code"], "unsupported_type");
+    // It is never said to be checked against a game.
+    let shown = env.ok(&["inspect", &id]);
+    assert_eq!(
+        shown["status"]["checks"],
+        json!({"asset_topology": "passed"})
+    );
+    env.ok(&["status", "--game", GAME]);
+    assert!(files(env.0.path()) == before, "a file changed");
+
+    let again = env.import(&file, &["--asset", "12345"]);
+    assert_eq!(again["created"], false);
+    let other = env.import(&file, &["--asset", "54321"]);
+    assert_ne!(other["artifact_id"], again["artifact_id"]);
+}
+
+#[test]
+fn the_format_of_a_roblox_file_is_detected_or_given() {
+    let env = Env::new();
+    for (name, more, kind) in [
+        ("a.RBXMX", &[][..], "roblox_model"),
+        ("b.xml", &[], "roblox_place"),
+        ("c.json", &["--format", "roblox-xml"], "roblox_place"),
+    ] {
+        let file = env.write(name, roblox_xml());
+        let mut args = vec!["--asset", name];
+        args.extend(more);
+        assert_eq!(env.import(&file, &args)["identity"]["kind"], kind, "{name}");
+    }
+    let dump = env.fixture("zircon-mini.json");
+    let stored = env.import(&dump, &["--build", "1", "--format", "engine"]);
+    assert_eq!(stored["identity"]["kind"], "engine_dump");
+    env.refused(
+        &import_args(&dump, &["--asset", "1", "--format", "roblox-xml"]),
+        "RobloxXmlInvalid",
+    );
+}
+
+#[test]
+fn refused_roblox_files_make_no_db() {
+    let env = Env::new();
+    let good = env.write("good.rbxlx", roblox_xml());
+    // A build does not say which asset it is.
+    env.refused(&import_args(&good, &["--build", "1"]), "InvalidArgument");
+    let large = env.write("large.rbxlx", "<roblox version=\"4\">");
+    let source = std::fs::File::options().write(true).open(&large).unwrap();
+    source.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(source);
+    let cut = env.write("cut.rbxlx", &roblox_xml()[..200]);
+    let bytes = env.write("bytes.rbxmx", [0xff, 0xfe]);
+    let binary = env.write("binary.rbxl", b"<roblox!\x89\xff\r\n\x1a\n\0\0");
+    let misnamed = env.write("binary.rbxlx", b"<roblox!\x89\xff\r\n\x1a\n\0\0");
+    for (file, code) in [
+        (&large, "FileTooLarge"),
+        (&cut, "RobloxXmlInvalid"),
+        (&bytes, "RobloxXmlInvalid"),
+        (&binary, "RobloxBinaryUnsupported"),
+        (&misnamed, "RobloxBinaryUnsupported"),
+    ] {
+        env.refused(&import_args(file, &["--asset", "1"]), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}
+
+#[test]
+fn a_read_only_roblox_file_is_imported_and_not_changed() {
+    let env = Env::new();
+    let file = env.write("place.rbxlx", roblox_xml());
+    let set = |is_read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(is_read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    set(true);
+    let (code, value) = env.run(&import_args(&file, &["--asset", "1"]));
+    let is_kept = std::fs::metadata(&file).unwrap().permissions().readonly();
+    // Windows does not delete a read-only file with the folder.
+    set(false);
+    assert_eq!(code, 0, "{value}");
+    assert!(is_kept);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), roblox_xml());
+}
