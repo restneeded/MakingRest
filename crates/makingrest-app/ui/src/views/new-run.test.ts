@@ -258,18 +258,66 @@ test("picked and dropped images are shown, removed, and sent with the goal", asy
   assert.deepEqual(names(), ["a.png", "c.webp"], "an image dropped on the questions is not added");
 });
 
-test("the preview asks, asks again for a driver, and starts its demo run", async () => {
+const INTENT_PROMPT = "Is this run for a game cheat or other work?";
+const MODE_PROMPT = "Which mode should the run use?";
+const WORKDIR_PROMPT = "Which folder should it work in? Leave it empty for the Desktop.";
+const DRIVER_PROMPT = "External mode needs a runtime driver. Which one should it use?";
+
+test("the preview asks for the intent, then a cheat's settings and driver, and starts its demo run", async () => {
   const v = await open();
   await v.press("Start");
   assert.deepEqual(v.prompts(), ["What should the run get done?"]);
   await v.press("Back");
+  calls = [];
+
   v.goal().type("Build it");
   await v.press("Start");
+  assert.deepEqual(v.prompts(), [INTENT_PROMPT]);
+  assert.deepEqual(v.labels(), ["cheat", "other_work", "Continue", "Back"]);
+  await v.press("Continue");
+  assert.deepEqual(v.prompts(), [INTENT_PROMPT], "the intent has no default");
+  await v.press("cheat");
+  await v.press("Continue");
+  assert.deepEqual(v.prompts(), [MODE_PROMPT, WORKDIR_PROMPT]);
   await v.press("external");
   await v.press("Continue");
-  assert.match(v.prompts().join(), /^External mode needs a runtime driver/);
+  assert.deepEqual(v.prompts(), [DRIVER_PROMPT]);
+  assert.deepEqual(started(), []);
   await v.press("ironshield");
   await v.press("Continue");
-  assert.deepEqual(started().map((r) => [r.goal, r.mode, r.runtime_driver]), [["Build it", "external", "ironshield"]]);
+
+  const intent = { id: "work_intent", value: "cheat" };
+  const settings = [intent, { id: "mode", value: "external" }, { id: "workdir", value: "" }];
+  assert.deepEqual(interviews().map((s) => s.answers), [
+    [], [{ id: "work_intent", value: "" }], [intent], settings, [...settings, { id: "runtime_driver", value: "ironshield" }],
+  ]);
+  assert.deepEqual(started().map((r) => [r.goal, r.work_intent, r.mode, r.runtime_driver]), [["Build it", "cheat", "external", "ironshield"]]);
+  assert.deepEqual(v.went, [{ view: "run", id: "demo-run" }]);
+});
+
+test("the preview asks other work only for its folder, and starts it without cheat settings", async () => {
+  // The first request comes with every cheat setting, to see them cleared.
+  answers = { run_interview: ({ request }) => preview("run_interview", { request: { ...request, request: {
+    ...FULL, ...request.request, mode: "external", game_dir: "D:\\Game", overlay_provider: "nvidia", runtime_driver: "ironshield",
+    menu_template: "mine", game_id: "g2", remote_target: "C:\\Games\\demo.exe", remote_game_dir: "C:\\Games", local_desktop: true,
+  } } }) };
+  const v = await open();
+  v.goal().type("Write a parser");
+  await v.press("Start");
+  assert.deepEqual(v.prompts(), [INTENT_PROMPT]);
+  await v.press("other_work");
+  await v.press("Continue");
+  assert.deepEqual(v.prompts(), [WORKDIR_PROMPT]);
+  v.field(WORKDIR_PROMPT).type("C:\\Work");
+  await v.press("Continue");
+
+  const intent = { id: "work_intent", value: "other_work" };
+  assert.deepEqual(interviews().map((s) => s.answers), [[], [intent], [intent, { id: "workdir", value: "C:\\Work" }]]);
+  assert.equal(started().length, 1);
+  const [run] = started();
+  assert.deepEqual([run.goal, run.work_intent, run.workdir, run.game_dir], ["Write a parser", "other_work", "C:\\Work", ""]);
+  for (const key of ["mode", "runtime_driver", "overlay_provider", "menu_template", "game_id", "remote_target", "remote_game_dir", "local_desktop"] as const) {
+    assert.equal(run[key], undefined, key);
+  }
   assert.deepEqual(v.went, [{ view: "run", id: "demo-run" }]);
 });

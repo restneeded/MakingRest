@@ -93,6 +93,7 @@ pub enum RunInterviewResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     Goal,
+    WorkIntent,
     Mode,
     RuntimeDriver,
     OverlayProvider,
@@ -114,8 +115,9 @@ enum Field {
 }
 
 impl Field {
-    const ALL: [Field; 19] = [
+    const ALL: [Field; 20] = [
         Field::Goal,
+        Field::WorkIntent,
         Field::Mode,
         Field::RuntimeDriver,
         Field::OverlayProvider,
@@ -139,6 +141,7 @@ impl Field {
     fn id(self) -> &'static str {
         match self {
             Field::Goal => "goal",
+            Field::WorkIntent => "work_intent",
             Field::Mode => "mode",
             Field::RuntimeDriver => "runtime_driver",
             Field::OverlayProvider => "overlay_provider",
@@ -176,6 +179,22 @@ impl Field {
                 | Field::Processes
                 | Field::MaxSteps
                 | Field::MaxTime
+        )
+    }
+
+    /// Whether only a run for a game cheat has it. `set_work_intent` clears these.
+    fn is_cheat_only(self) -> bool {
+        matches!(
+            self,
+            Field::Mode
+                | Field::RuntimeDriver
+                | Field::OverlayProvider
+                | Field::GameDir
+                | Field::RemoteTarget
+                | Field::RemoteGameDir
+                | Field::LocalDesktop
+                | Field::MenuTemplate
+                | Field::GameId
         )
     }
 }
@@ -300,6 +319,10 @@ fn interview(
 ) -> Result<RunInterviewResult, String> {
     let mut base = input.request.clone();
     let answered = ctx.apply_answers(&mut base, &input.answers)?;
+    if is_other_work(&base) {
+        // The request can come with the intent and settings that do not go with it.
+        set_work_intent(&mut base, "other_work");
+    }
     ctx.fill_sole_driver(&mut base);
 
     let mut open = ctx.problems(&base);
@@ -393,7 +416,10 @@ impl Context<'_> {
         }
     }
 
-    fn applies(&self, field: Field, mode: Mode) -> bool {
+    fn applies(&self, req: &StartRequest, field: Field, mode: Mode) -> bool {
+        if field.is_cheat_only() && is_other_work(req) {
+            return false;
+        }
         match field {
             Field::Mode => self.workbench(),
             Field::RuntimeDriver | Field::OverlayProvider => {
@@ -413,7 +439,7 @@ impl Context<'_> {
             && filled(&req.runtime_driver).is_none()
             && self
                 .mode(req)
-                .is_ok_and(|mode| self.applies(Field::RuntimeDriver, mode))
+                .is_ok_and(|mode| self.applies(req, Field::RuntimeDriver, mode))
         {
             req.runtime_driver = Some(driver.clone());
         }
@@ -494,6 +520,7 @@ impl Context<'_> {
                 .collect::<Vec<_>>()
         };
         match field {
+            Field::WorkIntent => list(&["cheat", "other_work"], &[]),
             Field::Mode => list(&["external", "internal", "dma"], &[]),
             Field::RuntimeDriver => self.drivers.clone(),
             Field::OverlayProvider => list(&["none", OVERLAYS[0], OVERLAYS[1], OVERLAYS[2]], &[]),
@@ -537,12 +564,22 @@ impl Context<'_> {
             }
             fields.push((field, answer.value.trim()));
         }
-        // The mode decides which other settings exist, so it goes first.
-        fields.sort_by_key(|(field, _)| *field != Field::Mode);
+        // Intent decides whether cheat settings exist; mode then decides their details.
+        fields.sort_by_key(|(field, _)| match field {
+            Field::WorkIntent => 0,
+            Field::Mode => 1,
+            _ => 2,
+        });
         for (field, value) in fields {
+            if field.is_cheat_only() && is_other_work(req) {
+                if value.is_empty() {
+                    continue;
+                }
+                return Err(format!("`{}` does not apply to other work.", field.id()));
+            }
             if field != Field::Mode
                 && let Ok(mode) = self.mode(req)
-                && !self.applies(field, mode)
+                && !self.applies(req, field, mode)
             {
                 if value.is_empty() {
                     continue;
@@ -571,7 +608,7 @@ impl Context<'_> {
         if value.is_empty()
             && matches!(
                 field,
-                Field::Goal | Field::Mode | Field::RuntimeDriver | Field::Model
+                Field::Goal | Field::WorkIntent | Field::Mode | Field::RuntimeDriver | Field::Model
             )
         {
             return Ok(());
@@ -581,6 +618,7 @@ impl Context<'_> {
                 req.goal = text();
                 req.goal_file = None;
             }
+            Field::WorkIntent => set_work_intent(req, &self.listed(field, value)?),
             Field::Mode => set_mode(req, value.parse()?),
             Field::RuntimeDriver => req.runtime_driver = Some(self.listed(field, value)?),
             Field::OverlayProvider => req.overlay_provider = choice("none")?,
@@ -696,6 +734,16 @@ impl Context<'_> {
             }
             _ => {}
         }
+        if filled(&req.goal).is_some() || filled(&req.goal_file).is_some() {
+            // The other questions depend on this one, so it is asked before them.
+            if !matches!(filled(&req.work_intent), Some("cheat" | "other_work")) {
+                found.push((
+                    Field::WorkIntent,
+                    "Is this run for a game cheat or other work?".into(),
+                ));
+                return found;
+            }
+        }
         self.mode_problems(req, &mut found);
         self.model_problems(req, &mut found);
 
@@ -746,6 +794,9 @@ impl Context<'_> {
     }
 
     fn mode_problems(&self, req: &StartRequest, found: &mut Vec<(Field, String)>) {
+        if is_other_work(req) {
+            return;
+        }
         let remote = [
             (Field::RemoteTarget, filled(&req.remote_target)),
             (Field::RemoteGameDir, filled(&req.remote_game_dir)),
@@ -972,7 +1023,7 @@ impl Context<'_> {
         let mode = self.mode(req).unwrap_or_default();
         Field::ALL
             .into_iter()
-            .filter(|field| *field != Field::Goal && self.applies(*field, mode))
+            .filter(|field| *field != Field::Goal && self.applies(req, *field, mode))
             .collect()
     }
 
@@ -999,7 +1050,7 @@ impl Context<'_> {
             "goal": goal,
             "current": {
                 "model": req.model, "executor": req.executor, "no_executor": req.no_executor,
-                "judge_model": req.judge_model,
+                "work_intent": req.work_intent, "judge_model": req.judge_model,
                 "mode": self.mode(req).unwrap_or_default().as_str(),
                 "runtime_driver": req.runtime_driver, "overlay_provider": req.overlay_provider,
                 "menu_template": req.menu_template, "game_id": req.game_id, "monitor": req.monitor,
@@ -1130,10 +1181,13 @@ impl Context<'_> {
             (Field::RuntimeDriver, rec.runtime_driver.is_some()),
             (Field::OverlayProvider, rec.overlay_provider.is_some()),
             (Field::LocalDesktop, rec.local_desktop == Some(true)),
+            (Field::GameDir, rec.game_dir.is_some()),
             (Field::RemoteTarget, rec.remote_target.is_some()),
             (Field::RemoteGameDir, rec.remote_game_dir.is_some()),
+            (Field::MenuTemplate, rec.menu_template.is_some()),
+            (Field::GameId, rec.game_id.is_some()),
         ] {
-            if used && !self.applies(field, mode) {
+            if used && !self.applies(&req, field, mode) {
                 return Err(format!("`{}` does not apply to this run", field.id()));
             }
         }
@@ -1297,6 +1351,23 @@ fn set_mode(req: &mut StartRequest, mode: Mode) {
     }
 }
 
+fn is_other_work(req: &StartRequest) -> bool {
+    filled(&req.work_intent) == Some("other_work")
+}
+
+/// Sets what the run is for, and clears the cheat settings of a run for other work.
+fn set_work_intent(req: &mut StartRequest, intent: &str) {
+    req.work_intent = Some(intent.into());
+    if is_other_work(req) {
+        set_mode(req, Mode::External);
+        req.runtime_driver = None;
+        req.overlay_provider = None;
+        req.game_dir.clear();
+        req.menu_template = None;
+        req.game_id = None;
+    }
+}
+
 fn not_an_option(field: Field, value: &str) -> String {
     format!("`{value}` is not one of the options for {}", field.id())
 }
@@ -1430,6 +1501,7 @@ mod tests {
     fn external() -> StartRequest {
         StartRequest {
             goal: Some("Build the demo".into()),
+            work_intent: Some("cheat".into()),
             mode: Some("external".into()),
             runtime_driver: Some("ironshield".into()),
             no_executor: true,
@@ -1516,6 +1588,7 @@ mod tests {
             goal_images: Vec::new(),
             executor: Some(CHEAP.into()),
             no_executor: false,
+            work_intent: Some("cheat".into()),
             mode: Some("external".into()),
             overlay_provider: Some("discord".into()),
             runtime_driver: Some("ironshield".into()),
@@ -1658,6 +1731,7 @@ mod tests {
         // No mode is set either, so this is the default external mode.
         let request = StartRequest {
             goal: Some("Show health in Demo Quest".into()),
+            work_intent: Some("cheat".into()),
             ..StartRequest::default()
         };
         let mut model = fake(&[recommend(json!({}))]);
@@ -1706,6 +1780,7 @@ mod tests {
         ctx.drivers.push("other".into());
         let of = |mode: &str| StartRequest {
             goal: Some("Build the demo".into()),
+            work_intent: Some("cheat".into()),
             mode: Some(mode.into()),
             ..StartRequest::default()
         };
@@ -1752,6 +1827,7 @@ mod tests {
         let config = config("[run]\napps = [\"demo.exe\"]\n");
         let mut request = input(StartRequest {
             goal: Some("Build the demo".into()),
+            work_intent: Some("cheat".into()),
             mode: Some("dma".into()),
             ..StartRequest::default()
         });
@@ -2129,6 +2205,122 @@ mod tests {
             let result = interview(&ctx, &input(external()), Some(&mut model)).unwrap();
             assert_eq!(started(result), external());
         }
+    }
+
+    /// A request with every cheat setting, even ones of different modes.
+    fn with_cheat_settings() -> StartRequest {
+        StartRequest {
+            work_intent: None,
+            game_dir: "C:\\Games\\Demo".into(),
+            mode: Some("dma".into()),
+            overlay_provider: Some("discord".into()),
+            menu_template: Some("default".into()),
+            game_id: Some("none".into()),
+            remote_target: Some("C:\\Games\\Demo\\demo.exe".into()),
+            remote_game_dir: Some("C:\\Games\\Demo".into()),
+            local_desktop: true,
+            ..external()
+        }
+    }
+
+    #[test]
+    fn a_missing_or_invalid_work_intent_is_the_only_question() {
+        let dir = TempDir::new().unwrap();
+        let config = config("");
+        let ctx = context(&dir, &config);
+        for intent in [None, Some("  "), Some("other"), Some("games")] {
+            // The driver, model, and time limit would be questions too.
+            let request = StartRequest {
+                work_intent: intent.map(str::to_string),
+                runtime_driver: Some("gone".into()),
+                model: Some(NO_KEY.into()),
+                max_time: Some("soon".into()),
+                ..external()
+            };
+            let mut model = fake(&[recommend(json!({}))]);
+            let questions = asked(interview(&ctx, &input(request), Some(&mut model)).unwrap());
+            assert_eq!(ids(&questions), ["work_intent"], "{intent:?}");
+            assert_eq!(questions[0].options, ["cheat", "other_work"]);
+            assert_eq!(model.requests().len(), 0);
+        }
+    }
+
+    #[test]
+    fn other_work_clears_the_cheat_settings_and_keeps_them_out() {
+        let dir = TempDir::new().unwrap();
+        let config = config("");
+        let ctx = context(&dir, &config);
+        let expected = StartRequest {
+            work_intent: Some("other_work".into()),
+            runtime_driver: None,
+            ..external()
+        };
+        let mut answered = input(with_cheat_settings());
+        answered.answers = vec![answer("work_intent", "other_work")];
+        // The only driver is not filled in again.
+        assert_eq!(started(interview(&ctx, &answered, None).unwrap()), expected);
+        // The same when the request came with the intent.
+        let preset = StartRequest {
+            work_intent: Some("other_work".into()),
+            ..with_cheat_settings()
+        };
+        assert_eq!(
+            started(interview(&ctx, &input(preset), None).unwrap()),
+            expected
+        );
+
+        let fields = ctx.question_fields(&expected);
+        assert!(!fields.iter().any(|field| field.is_cheat_only()));
+        assert!(!fields.contains(&Field::GameDir));
+        assert!(fields.contains(&Field::Workdir));
+        assert_eq!(
+            ctx.describe(&expected)["current"]["work_intent"],
+            "other_work"
+        );
+
+        // Neither an answer nor the model can bring one back, even a folder that exists.
+        let folder = dir.path().display().to_string();
+        for (id, value) in [
+            ("game_dir", folder.as_str()),
+            ("mode", "internal"),
+            ("runtime_driver", "ironshield"),
+            ("menu_template", "default"),
+            ("game_id", "none"),
+        ] {
+            let mut request = input(external());
+            request.answers = vec![answer(id, value), answer("work_intent", "other_work")];
+            assert!(interview(&ctx, &request, None).is_err(), "{id}");
+
+            let bad = recommend(json!({ id: value }));
+            let mut model = fake(&[bad.clone(), bad]);
+            let result = interview(&ctx, &input(expected.clone()), Some(&mut model)).unwrap();
+            assert_eq!(started(result), expected, "{id}");
+            assert_eq!(model.requests().len(), 2, "{id}");
+        }
+
+        // The model sees the intent but has no setting to change it.
+        let bad = recommend(json!({ "work_intent": "cheat" }));
+        let mut model = fake(&[bad.clone(), bad]);
+        let result = interview(&ctx, &input(expected.clone()), Some(&mut model)).unwrap();
+        assert_eq!(started(result), expected);
+        assert_eq!(model.requests().len(), 2);
+    }
+
+    #[test]
+    fn cheat_keeps_the_existing_settings() {
+        let dir = TempDir::new().unwrap();
+        let config = config("");
+        let mut request = with_cheat_settings();
+        context(&dir, &config)
+            .apply_answers(&mut request, &[answer("work_intent", "cheat")])
+            .unwrap();
+        assert_eq!(
+            request,
+            StartRequest {
+                work_intent: Some("cheat".into()),
+                ..with_cheat_settings()
+            }
+        );
     }
 
     #[test]

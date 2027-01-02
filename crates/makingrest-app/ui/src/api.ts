@@ -206,6 +206,8 @@ export interface StartRequest {
   no_default_checks?: boolean; no_allow_control?: boolean; monitor?: string;
   goal_images?: string[];
   executor?: string; no_executor?: boolean;
+  /** Declared intent: cheat or other_work. Required by the interview. */
+  work_intent?: string;
   /** external, internal, or dma. */
   mode?: string;
   /** Trusted overlay provider for an External run: nvidia, steelseries, or discord. */

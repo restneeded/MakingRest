@@ -226,6 +226,8 @@ pub struct StartRequest {
     pub executor: Option<String>,
     /// Let one model do all the work even if the config names an executor.
     pub no_executor: bool,
+    /// Declared run intent: `cheat` or `other_work`. The interview requires this choice.
+    pub work_intent: Option<String>,
     /// Workbench mode for the produced cheat: external, internal, or dma.
     pub mode: Option<String>,
     /// Trusted overlay provider selected for an External run.
@@ -268,6 +270,10 @@ fn push_each(args: &mut Vec<String>, flag: &str, values: &[String]) {
 /// window can get wrong. The CLI still validates everything.
 pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
     let mut args = vec!["run".to_string(), "--quiet".to_string()];
+    let other_work = filled(&req.work_intent) == Some("other_work");
+    if other_work {
+        args.push("--no-workbench".into());
+    }
     match (filled(&req.goal), filled(&req.goal_file)) {
         (_, Some(file)) => {
             args.push("--goal-file".into());
@@ -284,7 +290,7 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--workdir".into());
         args.push(req.workdir.trim().into());
     }
-    if !req.game_dir.trim().is_empty() {
+    if !other_work && !req.game_dir.trim().is_empty() {
         args.push("--game-dir".into());
         args.push(req.game_dir.trim().into());
     }
@@ -348,27 +354,27 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--monitor".into());
         args.push(monitor.into());
     }
-    if let Some(mode) = filled(&req.mode) {
+    if let Some(mode) = filled(&req.mode).filter(|_| !other_work) {
         args.push("--mode".into());
         args.push(mode.into());
     }
-    if let Some(provider) = filled(&req.overlay_provider) {
+    if let Some(provider) = filled(&req.overlay_provider).filter(|_| !other_work) {
         args.push("--overlay-provider".into());
         args.push(provider.into());
     }
-    if let Some(driver) = filled(&req.runtime_driver) {
+    if let Some(driver) = filled(&req.runtime_driver).filter(|_| !other_work) {
         args.push("--runtime-driver".into());
         args.push(driver.into());
     }
-    if let Some(template) = filled(&req.menu_template) {
+    if let Some(template) = filled(&req.menu_template).filter(|_| !other_work) {
         args.push("--menu-template".into());
         args.push(template.into());
     }
-    if let Some(game) = filled(&req.game_id) {
+    if let Some(game) = filled(&req.game_id).filter(|_| !other_work) {
         args.push("--game".into());
         args.push(game.into());
     }
-    if let Some(target) = filled(&req.remote_target) {
+    if let Some(target) = filled(&req.remote_target).filter(|_| !other_work) {
         if !is_drive_path(target) {
             return Err(
                 "Give the game program on the paired PC as a full path, such as C:\\Games\\Demo\\demo.exe."
@@ -378,7 +384,7 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--remote-target".into());
         args.push(target.into());
     }
-    if let Some(dir) = filled(&req.remote_game_dir) {
+    if let Some(dir) = filled(&req.remote_game_dir).filter(|_| !other_work) {
         if !is_drive_path(dir) {
             return Err(
                 "Give the game folder on the paired PC as a full path, such as C:\\Games\\Demo."
@@ -388,7 +394,7 @@ pub fn run_args(req: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--remote-game-dir".into());
         args.push(dir.into());
     }
-    if req.local_desktop {
+    if req.local_desktop && !other_work {
         args.push("--local-desktop".into());
     }
     push_each(&mut args, "--goal-image", &req.goal_images);
@@ -2514,6 +2520,97 @@ mod tests {
         })
         .unwrap();
         assert!(!args.contains(&"--mode".to_string()));
+    }
+
+    /// A request with every cheat-only setting filled in.
+    fn with_every_cheat_setting(work_intent: Option<&str>) -> StartRequest {
+        StartRequest {
+            goal: Some("make it".into()),
+            workdir: r"C:\work".into(),
+            game_dir: r"C:\Games\Demo".into(),
+            work_intent: work_intent.map(str::to_string),
+            mode: Some("dma".into()),
+            overlay_provider: Some("discord".into()),
+            runtime_driver: Some("driver".into()),
+            menu_template: Some("neon".into()),
+            game_id: Some("demo".into()),
+            remote_target: Some(r"D:\Games\Demo\demo.exe".into()),
+            remote_game_dir: Some(r"D:\Games\Demo".into()),
+            local_desktop: true,
+            ..Default::default()
+        }
+    }
+
+    /// What `with_every_cheat_setting` becomes when the run is for a cheat.
+    const EVERY_CHEAT_ARG: [&str; 23] = [
+        "run",
+        "--quiet",
+        "--goal",
+        "make it",
+        "--workdir",
+        r"C:\work",
+        "--game-dir",
+        r"C:\Games\Demo",
+        "--mode",
+        "dma",
+        "--overlay-provider",
+        "discord",
+        "--runtime-driver",
+        "driver",
+        "--menu-template",
+        "neon",
+        "--game",
+        "demo",
+        "--remote-target",
+        r"D:\Games\Demo\demo.exe",
+        "--remote-game-dir",
+        r"D:\Games\Demo",
+        "--local-desktop",
+    ];
+
+    #[test]
+    fn other_work_turns_the_workbench_off_and_drops_every_cheat_setting() {
+        assert_eq!(
+            run_args(&with_every_cheat_setting(Some("other_work"))).unwrap(),
+            [
+                "run",
+                "--quiet",
+                "--no-workbench",
+                "--goal",
+                "make it",
+                "--workdir",
+                r"C:\work",
+            ]
+        );
+    }
+
+    #[test]
+    fn cheat_work_passes_every_cheat_setting() {
+        assert_eq!(
+            run_args(&with_every_cheat_setting(Some("cheat"))).unwrap(),
+            EVERY_CHEAT_ARG
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_work_intent_keeps_its_cheat_settings() {
+        let old: StartRequest = serde_json::from_str(r#"{"goal":"make it"}"#).unwrap();
+        assert_eq!(old.work_intent, None);
+        assert_eq!(
+            run_args(&with_every_cheat_setting(None)).unwrap(),
+            EVERY_CHEAT_ARG
+        );
+    }
+
+    #[test]
+    fn only_the_canonical_other_work_value_turns_the_workbench_off() {
+        for alias in ["other", "other-work"] {
+            assert_eq!(
+                run_args(&with_every_cheat_setting(Some(alias))).unwrap(),
+                EVERY_CHEAT_ARG,
+                "{alias}"
+            );
+        }
     }
 
     #[test]

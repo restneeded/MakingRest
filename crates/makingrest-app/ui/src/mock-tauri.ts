@@ -104,24 +104,35 @@ const drivers = [
   { id: "ironshield", name: "Ironshield", adapter: "ironshield", source: "builtin" },
 ];
 
-// An interview without a model: it asks for the mode and the work folder once, then for what is
-// still missing, and gives the request with the answers in it.
-function interview({ request, answers, asked }: RunInterviewRequest): RunInterviewResult {
+const INTENTS = ["cheat", "other_work"];
+
+// An interview without a model: it asks what the run is for, then for the mode (of a cheat) and the
+// work folder once, then for what is still missing, and gives the request with the answers in it.
+function interview({ request, answers }: RunInterviewRequest): RunInterviewResult {
   const next: StartRequest = { ...request };
-  const given = Object.fromEntries(answers.map((a) => [a.id, a.value.trim()]));
+  const given: Record<string, string | undefined> = Object.fromEntries(answers.map((a) => [a.id, a.value.trim()]));
   if (given.goal) next.goal = given.goal;
+  if (given.work_intent) next.work_intent = given.work_intent;
   if (given.mode) next.mode = given.mode;
   if (given.workdir) next.workdir = given.workdir;
   if (given.runtime_driver) next.runtime_driver = given.runtime_driver;
   if (next.mode !== "external") next.runtime_driver = next.overlay_provider = undefined;
+  const otherWork = next.work_intent === "other_work";
+  if (otherWork) Object.assign(next, {
+    game_dir: "", mode: undefined, runtime_driver: undefined, overlay_provider: undefined, menu_template: undefined,
+    game_id: undefined, remote_target: undefined, remote_game_dir: undefined, local_desktop: undefined,
+  });
 
   const questions: InterviewQuestion[] = [];
   if (!next.goal?.trim() && !next.goal_file) questions.push({ id: "goal", prompt: "What should the run get done?", options: [] });
-  else if (!asked) questions.push(
-    { id: "mode", prompt: "Which mode should the run use?", options: ["external", "internal", "dma"] },
-    { id: "workdir", prompt: "Which folder should it work in? Leave it empty for the Desktop.", options: [] },
-  );
-  else if (next.mode === "external" && !next.runtime_driver) questions.push({
+  else if (!INTENTS.includes(next.work_intent ?? "")) questions.push({
+    id: "work_intent", prompt: "Is this run for a game cheat or other work?", options: INTENTS,
+  });
+  // An empty answer is the default, so these are asked only until they have one.
+  else if (given.workdir === undefined) {
+    if (!otherWork) questions.push({ id: "mode", prompt: "Which mode should the run use?", options: ["external", "internal", "dma"] });
+    questions.push({ id: "workdir", prompt: "Which folder should it work in? Leave it empty for the Desktop.", options: [] });
+  } else if (next.mode === "external" && !next.runtime_driver) questions.push({
     id: "runtime_driver", prompt: "External mode needs a runtime driver. Which one should it use?", options: drivers.map((d) => d.id),
   });
   return questions.length ? { action: "ask", questions } : { action: "start", request: next };
