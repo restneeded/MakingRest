@@ -789,7 +789,61 @@ pub mod camera_code {
         (0x6e, "894a38"),
         (0x7c, "c742280000104248c7422c0000c04144894234"),
     ];
+
+    /// `AwakeFromLoad` of a GameObject, and `UpdateActiveGONode`, which this calls.
+    pub const AWAKE: Parts = &[
+        (0x0, "40534883ec20488bd983fa037516c64147ffe8"),
+        (0x17, "488bcb4883c4205be9"),
+        (0x24, "e8"),
+        (0x29, "488bcbe8"),
+    ];
+    #[rustfmt::skip]
+    pub const UPDATE_NODE: Parts = &[
+        (0x0, "40564883ec6033f64c8bd948397158741f488b5158488b416048894208488b5160488b41584889024889715848897160e8"),
+        (0x35, "84c00f84"),
+        (0x3d, "48899c2480000000498d5b5866413973440f84"),
+        (0x54, "410fb743444c8d4c2478488b0d"),
+        (0x65, "4c8d442470488d542440894424704889bc24880000004889742478e8"),
+    ];
+    /// `VirtualRedirectTransfer` of a GameObject, `TransferComponents`, which this calls, and how that
+    /// reads the pointer to a component.
+    pub const TRANSFER: Parts = &[(0x0, "48895c2408574883ec20488bda488bf9e8")];
+    #[rustfmt::skip]
+    pub const TRANSFER_COMPONENTS: [Parts; 2] = [
+        &[
+            (0x0, "4c8bdc55564156498d6ba14881ece00000008b02488bf248c1e80e4c8bf1f6d0a8010f84"),
+            (0xa0, "488d4b08488bd6e8"),
+            (0xac, "4c3963087414488b43088b400c48c1e815"),
+        ],
+        &[
+            (0x0, "4c8bdc55564881ece80000008b02488bf248c1e80e488be9f6d0a8010f84"),
+            (0xa0, "488d4b08488bd6e8"),
+            (0xac, "4c3963087414488b43088b400c48c1e815"),
+        ],
+    ];
+    #[rustfmt::skip]
+    pub const TRANSFER_POINTER: [Parts; 2] = [
+        &[
+            (0x0, "48894c240855535657488d6c24c14881eca800000033ff488bdaf60201488bf1"),
+            (0x370, "8b45b7488d4d6f89456fe8"),
+            (0x37f, "4885c074148b480cc1e9152b0d"),
+        ],
+        &[
+            (0x0, "40535741544883ec40488b423833ff4883c00448897c2428f60201488bda4c8be1"),
+            (0x2f1, "8b442420488d4c246889442468e8"),
+            (0x303, "4885c074148b480cc1e9152b0d"),
+        ],
+    ];
+    /// Where each version looks up the instance ID of a component.
+    pub const LOOKUP_CALLS: [u64; 2] = [0x37a, 0x2fe];
 }
+
+/// The instance IDs of the Cameras of [`UnityMemory::cameras`].
+pub const CAMERA_IDS: [i32; 4] = [-9000, 8002, 8004, -8006];
+/// The index of the type Camera, that is only known while a game runs.
+pub const CAMERA_INDEX: u32 = 0x150;
+/// The hash that Unity has for the tag ID 5.
+pub const MAIN_TAG_HASH: u32 = 0x01f2_66ee;
 
 /// The bytes from `BASE` on.
 pub struct UnityMemory(pub Vec<u8>);
@@ -1892,7 +1946,9 @@ impl UnityMemory {
         self.pointer(self.managed_of(small) + 0x10, native);
         let table = self.allocate(0x110);
         self.pointer(native, table);
-        self.native_type(table, 20);
+        let class = self.native_type(table, 20);
+        self.put(class + 0x30, &CAMERA_INDEX.to_le_bytes());
+        self.put(class + 0x34, &1u32.to_le_bytes());
         let sizes = [0x280, 0x10, 0x1b0, 0xb0, 0xa0, 0x190, 0x110];
         let [check, smart, reset, add, initialize, projection, view] = sizes.map(|size| {
             let code = self.allocate(size);
@@ -1986,16 +2042,33 @@ impl UnityMemory {
         for (kind, id) in CAMERA_TEXTURES {
             textures.extend(self.native_objects(kind, &[id]));
         }
-        let map = self.object_map(&textures);
         let objects = self.allocate(8);
-        self.pointer(objects, map);
         let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
         self.transforms(&[(first, ENTRY_OBJECT, -1)]);
         let natives: Vec<_> = [(camera, 0), (custom, 0), (camera, 1), (custom, 1)]
             .map(|(class, version)| self.camera(ENTRY_OBJECT, class, version, objects))
             .into();
+        // Those of one version have one virtual table, as all in a game.
+        for pair in natives.chunks(2) {
+            self.pointer(pair[1], self.word(pair[0]));
+        }
+        for (id, native) in CAMERA_IDS.into_iter().zip(&natives) {
+            self.put(native + 8, &id.to_le_bytes());
+            textures.push((id, *native));
+        }
+        let map = self.object_map(&textures);
+        self.pointer(objects, map);
+        let table = self.game_object_table(0, objects);
+        self.pointer(ENTRY_OBJECT, table);
+        // The node of the tag list is where the scene has the name.
+        let name = self.allocate(0x40);
+        self.put(name, b"UnityEntry\0");
+        self.pointer(ENTRY_OBJECT + 0x50, name);
+        self.tagged(&[]);
         let components = self.allocate(5 * 0x10);
         for (index, native) in [first].iter().chain(&natives).enumerate() {
+            let kind = CAMERA_INDEX - u32::from(index == 0);
+            self.put(components + index as u64 * 0x10, &kind.to_le_bytes());
             self.pointer(components + index as u64 * 0x10 + 8, *native);
         }
         self.pointer(ENTRY_OBJECT + 0x20, components);
@@ -2003,6 +2076,139 @@ impl UnityMemory {
         // A name is read with what is after it.
         self.allocate(0x200);
         natives
+    }
+
+    /// The virtual table of the GameObjects of 6000.0 or 6000.3. Its code leads to the manager of
+    /// [`Self::scene`], and to `objects` as that of [`Self::camera`] does.
+    pub fn game_object_table(&mut self, version: usize, objects: u64) -> u64 {
+        let table = self.allocate(0x110);
+        self.native_type(table, 1);
+        let sizes = [0x40, 0x100, 0x40, 0x100, 0x3a0, 0x90];
+        let [awake, update, transfer, components, pointer, lookup] = sizes.map(|size| {
+            let code = self.allocate(size);
+            self.put(code, &vec![0xcc; size]);
+            code
+        });
+        self.pointer(table + 0x10, awake);
+        self.pointer(table + 0x90, transfer);
+        for (code, parts) in [
+            (awake, camera_code::AWAKE),
+            (update, camera_code::UPDATE_NODE),
+            (transfer, camera_code::TRANSFER),
+            (components, camera_code::TRANSFER_COMPONENTS[version]),
+            (pointer, camera_code::TRANSFER_POINTER[version]),
+            (lookup, camera_code::LOOKUP),
+        ] {
+            for (at, text) in parts {
+                self.hex_code(code + at, text, &[]);
+            }
+        }
+        for (at, target) in [
+            (awake + 0x2c, update),
+            (transfer + 0x10, components),
+            (components + 0xa7, pointer),
+            (pointer + camera_code::LOOKUP_CALLS[version], lookup),
+        ] {
+            self.relative(at, b"\xe8", target, b"");
+        }
+        self.relative(update + 0x5e, b"\x48\x8b\x0d", GOM_POINTER, b"");
+        self.relative(lookup + 0x1d, b"\x48\x8b\x3d", objects, b"");
+        table
+    }
+
+    /// Another GameObject with a Transform and a Camera like the one at `like`, which is of this
+    /// version. Returns both. Unity knows the Camera as `id`, but no list has the GameObject.
+    pub fn camera_object(
+        &mut self,
+        like: u64,
+        version: usize,
+        objects: u64,
+        id: i32,
+        tag: u16,
+    ) -> [u64; 2] {
+        let object = self.allocate(0x80);
+        let table = self.game_object_table(version, objects);
+        self.pointer(object, table);
+        self.put(object + 8, &(id + 1).to_le_bytes());
+        let class = self.word(self.managed_of(like));
+        let transform = self.component(object, class, 1);
+        let small = self.component(object, class, 1);
+        self.transforms(&[(transform, object, -1)]);
+        let native = self.allocate(0x800);
+        let at = (like - BASE) as usize;
+        let bytes = self.0[at..at + 0x800].to_vec();
+        self.put(native, &bytes);
+        self.put(native + 8, &id.to_le_bytes());
+        self.pointer(native + 0x18, self.word(small + 0x18));
+        self.pointer(native + 0x20, object);
+        self.pointer(self.managed_of(small) + 0x10, native);
+        let components = self.allocate(0x20);
+        for (at, kind, native) in [
+            (components, CAMERA_INDEX - 1, transform),
+            (components + 0x10, CAMERA_INDEX, native),
+        ] {
+            self.put(at, &kind.to_le_bytes());
+            self.pointer(at + 8, native);
+        }
+        self.pointer(object + 0x20, components);
+        self.put(object + 0x30, &2u32.to_le_bytes());
+        self.put(object + 0x44, &tag.to_le_bytes());
+        self.put(object + 0x46, &[1, 1]);
+        let name = self.allocate(0x40);
+        self.put(name, format!("Camera {id}").as_bytes());
+        self.pointer(object + 0x50, name);
+        let mut known = self.known_objects(objects);
+        known.push((id, native));
+        let map = self.object_map(&known);
+        self.pointer(objects, map);
+        self.allocate(0x200);
+        [object, native]
+    }
+
+    /// The global that has the map of all objects, once there are [`Self::cameras`].
+    pub fn objects_global(&self) -> u64 {
+        let follow = |at: u64| (at + 5).wrapping_add_signed((self.word(at + 1) as i32).into());
+        let components = follow(self.word(self.word(ENTRY_OBJECT) + 0x90) + 0x10);
+        let lookup = follow(follow(components + 0xa7) + camera_code::LOOKUP_CALLS[0]);
+        follow(lookup + 0x1f)
+    }
+
+    /// All that the map of the global `objects` has.
+    pub fn known_objects(&self, objects: u64) -> Vec<(i32, u64)> {
+        let map = self.word(objects);
+        let (buckets, mask) = (self.word(map), self.word(map + 8) as u32);
+        (0..=u64::from(mask / 8))
+            .map(|index| buckets + index * 0x18)
+            .filter(|bucket| (self.word(*bucket) as u32) < u32::MAX - 1)
+            .map(|bucket| (self.word(bucket + 8) as i32, self.word(bucket + 0x10)))
+            .collect()
+    }
+
+    /// Makes these GameObjects the list that Unity has for the tag `MainCamera`, in this order, and
+    /// returns its address. Without any there is no list, and the address is 0.
+    pub fn tagged(&mut self, objects: &[u64]) -> u64 {
+        let buckets = self.allocate(0x18);
+        self.pointer(GOM, buckets);
+        self.put(GOM + 8, &0u32.to_le_bytes());
+        self.put(buckets, &u32::MAX.to_le_bytes());
+        if objects.is_empty() {
+            return 0;
+        }
+        let list = self.allocate(0x10);
+        self.put(buckets, &(MAIN_TAG_HASH & !3).to_le_bytes());
+        self.put(buckets + 8, &5i32.to_le_bytes());
+        self.pointer(buckets + 0x10, list);
+        let mut before = list;
+        for object in objects {
+            let node = object + 0x58;
+            self.pointer(before + 8, node);
+            self.pointer(node, before);
+            self.pointer(node + 0x10, *object);
+            before = node;
+        }
+        self.pointer(before + 8, list);
+        self.pointer(list, before);
+        list
     }
 
     /// The managed object of a native component.

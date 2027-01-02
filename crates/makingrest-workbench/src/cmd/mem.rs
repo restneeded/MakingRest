@@ -12,8 +12,8 @@ use crate::remote_target::local_copy;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::unity::{
-    GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_game_object,
-    inspect_game_objects, inspect_managed_object, plausible_pointer,
+    CameraQuery, GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_cameras,
+    inspect_game_object, inspect_game_objects, inspect_managed_object, plausible_pointer,
 };
 use makingrest_access::{
     DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, check_ref_depth, decode,
@@ -69,7 +69,7 @@ pub enum MemCmd {
     /// Read a struct from a layout string or the binary DB.
     Struct(MemStructArgs),
     /// Run up to 32 read, ptr, struct, modules, regions, unity_gameobjects, unity_gameobject,
-    /// unity_objects, unity_object and unity_managed operations on one open target.
+    /// unity_cameras, unity_objects, unity_object and unity_managed operations on one open target.
     Batch(MemBatchArgs),
     /// List the native GameObjects of any Unity game, with their native and managed components.
     /// Each also has its `layer` (0 to 31), its `tag` as the numeric ID that Unity keeps, its own
@@ -130,8 +130,12 @@ pub enum MemCmd {
     /// `orthographic`, `orthographic_size` and `viewport` (Unity's `rect`), whether Unity derives the
     /// aspect (`implicit_aspect`), and its `projection_mode` (`custom`, `implicit` or `physical`).
     /// `field_of_view_effective` is false if its stereo state lets a device replace that. A
-    /// `camera_error` names a value that is left out as `property`, or is there instead of it all. No
-    /// matrix is read, and nothing says which Camera is the main one.
+    /// `camera_error` names a value that is left out as `property`, or is there instead of it all. Its
+    /// matrices are `world_to_camera`, `projection` and `non_jittered_projection`, column-major, or there is
+    /// a `camera_matrix_error`. Its `target_texture`, null where none is set, `target_display` and
+    /// `main_camera_tag`, which is whether its GameObject has the tag `MainCamera`, can be a
+    /// `camera_target_error`. `main` is whether Unity's `Camera.main` returns this one, or there is a
+    /// `camera_main_error`. Cameras of inactive GameObjects are only in `mem unity-cameras`.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
@@ -139,6 +143,17 @@ pub enum MemCmd {
     /// `enabled`, `renderer`, `animator` and `camera` of components, as in `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
+    /// List all native Cameras at once, also those that are disabled, inactive or part of a prefab,
+    /// in Unity 6000.0.85f2 and 6000.3.31f1. Each has its `native` address, `instance_id`,
+    /// `managed` object, `enabled` and `camera` as in `mem unity-gameobjects`, and its `game_object`
+    /// without components. An error of one leaves the others. They are in the order of their
+    /// `instance_id`, which is not the one they render in. `camera_count` has all, and `truncated`
+    /// says whether `--limit` leaves out some. `main` is the Camera that Unity's `Camera.main`
+    /// returns, also if it is left out, null if there is none, or a `main_error`. If `ok` is false,
+    /// `error` says why Unity's objects are not found. Objects that cannot be told apart from a
+    /// Camera are `object_errors`.
+    #[command(name = "unity-cameras")]
+    UnityCameras(MemUnityCamerasArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
     /// values of primitive, string, reference, enum and struct fields. References are identified,
     /// not followed. The members of a struct are its `value.fields`, up to 4 structs deep and 512
@@ -326,6 +341,7 @@ pub struct MemBatchArgs {
     /// `{"op":"unity_gameobjects","module":"UnityPlayer.dll","rva":"0x10","name":"Player"}` (or
     /// `gom`; `lists` as an array of offsets, `limit`, `max_nodes`),
     /// `{"op":"unity_gameobject","addr":"0x1000"}`,
+    /// `{"op":"unity_cameras","module":"UnityPlayer.dll","rva":"0x10","limit":64}` (or `gom`),
     /// `{"op":"unity_managed","addr":"0x20000"}`. The whole file is checked before the target is
     /// opened. Results keep its order, and an operation that fails does not stop the others.
     /// As in the single commands, a Unity object path that breaks off is a report with an
@@ -345,8 +361,8 @@ pub struct MemBatchArgs {
     /// `unity_managed` reports the class and the fields of a managed object, as
     /// `mem unity-managed` does. Its `addr` is a managed address that an earlier `value` has:
     /// `view`, `movement` or `transform` of `unity_objects` and `unity_object`, `managed` of a
-    /// component of `unity_gameobjects` and `unity_gameobject`, or `fields[0].value.address` of
-    /// another `unity_managed`. `native_transform`, the nodes of a hierarchy, and `object` and
+    /// component of `unity_gameobjects` and `unity_gameobject` or of one of the `cameras` of
+    /// `unity_cameras`, or `fields[0].value.address` of another `unity_managed`. `native_transform`, the nodes of a hierarchy, and `object` and
     /// `native` of a GameObject are native objects, which are not converted.
     ///
     /// `unity_gameobjects` and `unity_gameobject` work with any Unity game. They lead from a scene
@@ -402,6 +418,24 @@ pub struct MemUnityGameObjectsArgs {
     /// Maximum nodes to follow in each list, up to 65536.
     #[arg(long, default_value_t = 4096)]
     pub max_nodes: usize,
+}
+
+#[derive(Args)]
+pub struct MemUnityCamerasArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Module that holds the pointer to the GameObjectManager, normally UnityPlayer.dll.
+    #[arg(long)]
+    pub module: Option<String>,
+    /// RVA of the pointer to the GameObjectManager.
+    #[arg(long)]
+    pub rva: Option<String>,
+    /// Address of the GameObjectManager itself, instead of --module and --rva.
+    #[arg(long, conflicts_with_all = ["module", "rva"])]
+    pub gom: Option<String>,
+    /// Maximum Cameras to return, up to 256.
+    #[arg(long, default_value_t = 64)]
+    pub limit: usize,
 }
 
 #[derive(Args)]
@@ -593,6 +627,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
+        MemCmd::UnityCameras(args) => unity_cameras(args),
         MemCmd::UnityManaged(args) => unity_managed(args),
         MemCmd::UnitySnapshot(args) => unity_snapshot(args),
         MemCmd::UnityDiff(args) => unity_diff(args),
@@ -620,18 +655,8 @@ fn game_objects_report(
     args: &MemUnityGameObjectsArgs,
     open: impl FnOnce() -> WbResult<Box<dyn MemoryAccess>>,
 ) -> WbResult<Value> {
-    let manager = match (&args.gom, &args.module, &args.rva) {
-        (Some(gom), ..) => ManagerAt::Address(parse_num(gom)?),
-        (None, Some(module), Some(rva)) => {
-            ManagerAt::Pointer(AddressRef::module_rva(module.as_str(), parse_num(rva)?))
-        }
-        _ => {
-            return Err(TypedFailure::invalid_argument(
-                "no GameObjectManager was given",
-                "pass --module UnityPlayer.dll --rva <hex> of its pointer, or --gom <hex>",
-            ));
-        }
-    };
+    let (gom, module, rva) = (&args.gom, &args.module, &args.rva);
+    let manager = ManagerAt::from_args(gom.as_deref(), module.as_deref(), rva.as_deref())?;
     let lists = args.lists.iter().map(|list| parse_num(list));
     let wanted = GameObjectList {
         manager,
@@ -653,6 +678,50 @@ enum ManagerAt {
     Address(u64),
     /// Where the pointer to it is in a module.
     Pointer(AddressRef),
+}
+
+impl ManagerAt {
+    fn from_args(gom: Option<&str>, module: Option<&str>, rva: Option<&str>) -> WbResult<Self> {
+        match (gom, module, rva) {
+            (Some(gom), ..) => Ok(Self::Address(parse_num(gom)?)),
+            (None, Some(module), Some(rva)) => {
+                let slot = AddressRef::module_rva(module, parse_num(rva)?);
+                Ok(Self::Pointer(slot))
+            }
+            _ => Err(TypedFailure::invalid_argument(
+                "no GameObjectManager was given",
+                "pass --module UnityPlayer.dll --rva <hex> of its pointer, or --gom <hex>",
+            )),
+        }
+    }
+
+    fn from_batch(
+        gom: Option<BatchNumber>,
+        module: Option<String>,
+        rva: Option<BatchNumber>,
+    ) -> WbResult<Self> {
+        match (gom, module, rva) {
+            (Some(gom), None, None) => Ok(Self::Address(gom.get()?)),
+            (None, Some(module), Some(rva)) if !module.trim().is_empty() => {
+                Ok(Self::Pointer(AddressRef::module_rva(module, rva.get()?)))
+            }
+            _ => Err(TypedFailure::invalid_argument(
+                "the GameObjectManager is missing or ambiguous",
+                "give `module` and `rva` of the pointer to it, or `gom` alone",
+            )),
+        }
+    }
+
+    /// `resolve` gives the address of a pointer in a module.
+    fn find(
+        &self,
+        resolve: impl FnOnce(&AddressRef) -> WbResult<u64>,
+    ) -> WbResult<GameObjectManager> {
+        Ok(match self {
+            Self::Address(gom) => GameObjectManager::At(*gom),
+            Self::Pointer(slot) => GameObjectManager::PointedToBy(resolve(slot)?),
+        })
+    }
 }
 
 /// What `mem unity-gameobjects` and the `unity_gameobjects` of a batch list.
@@ -690,11 +759,57 @@ impl GameObjectList {
         root: &dyn MemoryAccess,
         resolve: impl FnOnce(&AddressRef) -> WbResult<u64>,
     ) -> WbResult<Value> {
-        let manager = match &self.manager {
-            ManagerAt::Address(gom) => GameObjectManager::At(*gom),
-            ManagerAt::Pointer(slot) => GameObjectManager::PointedToBy(resolve(slot)?),
-        };
-        inspect_game_objects(root, &self.query(manager))
+        inspect_game_objects(root, &self.query(self.manager.find(resolve)?))
+    }
+}
+
+fn unity_cameras(args: MemUnityCamerasArgs) -> Result<ExitCode, TypedFailure> {
+    let report = cameras_report(&args, || Ok(args.target.open()?.1))?;
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Opens the target only once the arguments are known to be good.
+fn cameras_report(
+    args: &MemUnityCamerasArgs,
+    open: impl FnOnce() -> WbResult<Box<dyn MemoryAccess>>,
+) -> WbResult<Value> {
+    let (module, rva) = (args.module.as_deref(), args.rva.as_deref());
+    let wanted = CameraList {
+        manager: ManagerAt::from_args(args.gom.as_deref(), module, rva)?,
+        limit: args.limit,
+    }
+    .checked()?;
+    let root = open()?;
+    wanted.report(root.as_ref(), |_| {
+        Ok(resolve_from_args(root.as_ref(), module, rva, None)?.0)
+    })
+}
+
+/// What `mem unity-cameras` and the `unity_cameras` of a batch list.
+struct CameraList {
+    manager: ManagerAt,
+    limit: usize,
+}
+
+impl CameraList {
+    fn query(&self, manager: GameObjectManager) -> CameraQuery {
+        let limit = self.limit;
+        CameraQuery { manager, limit }
+    }
+
+    fn checked(self) -> WbResult<Self> {
+        self.query(GameObjectManager::At(0)).check()?;
+        Ok(self)
+    }
+
+    /// `resolve` gives the address of a pointer in a module.
+    fn report(
+        &self,
+        root: &dyn MemoryAccess,
+        resolve: impl FnOnce(&AddressRef) -> WbResult<u64>,
+    ) -> WbResult<Value> {
+        inspect_cameras(root, &self.query(self.manager.find(resolve)?))
     }
 }
 
@@ -1999,6 +2114,14 @@ enum RawOp {
     UnityGameObject {
         addr: BatchNumber,
     },
+    #[serde(rename = "unity_cameras")]
+    UnityCameras {
+        gom: Option<BatchNumber>,
+        module: Option<String>,
+        rva: Option<BatchNumber>,
+        #[serde(default = "default_unity_limit")]
+        limit: usize,
+    },
     #[serde(rename = "unity_managed")]
     UnityManaged {
         addr: BatchNumber,
@@ -2030,6 +2153,7 @@ enum BatchOp {
     UnityObject(u64),
     UnityGameObjects(GameObjectList),
     UnityGameObject(u64),
+    UnityCameras(CameraList),
     UnityManaged(u64),
 }
 
@@ -2049,6 +2173,7 @@ impl BatchOp {
             Self::UnityObject(_) => "unity_object",
             Self::UnityGameObjects(_) => "unity_gameobjects",
             Self::UnityGameObject(_) => "unity_gameobject",
+            Self::UnityCameras(_) => "unity_cameras",
             Self::UnityManaged(_) => "unity_managed",
         }
     }
@@ -2135,18 +2260,7 @@ impl BatchOp {
                 limit,
                 max_nodes,
             } => {
-                let manager = match (gom, module, rva) {
-                    (Some(gom), None, None) => ManagerAt::Address(gom.get()?),
-                    (None, Some(module), Some(rva)) if !module.trim().is_empty() => {
-                        ManagerAt::Pointer(AddressRef::module_rva(module, rva.get()?))
-                    }
-                    _ => {
-                        return Err(TypedFailure::invalid_argument(
-                            "the GameObjectManager is missing or ambiguous",
-                            "give `module` and `rva` of the pointer to it, or `gom` alone",
-                        ));
-                    }
-                };
+                let manager = ManagerAt::from_batch(gom, module, rva)?;
                 let lists = lists.iter().map(BatchNumber::get);
                 Self::UnityGameObjects(
                     GameObjectList {
@@ -2160,6 +2274,15 @@ impl BatchOp {
                 )
             }
             RawOp::UnityGameObject { addr } => Self::UnityGameObject(addr.get()?),
+            RawOp::UnityCameras {
+                gom,
+                module,
+                rva,
+                limit,
+            } => {
+                let manager = ManagerAt::from_batch(gom, module, rva)?;
+                Self::UnityCameras(CameraList { manager, limit }.checked()?)
+            }
             RawOp::UnityManaged { addr } => Self::UnityManaged(managed_address(addr.get()?)?),
         })
     }
@@ -2215,6 +2338,7 @@ impl BatchOp {
                 wanted.report(root, |slot| binaries.resolve(root, slot))
             }
             Self::UnityGameObject(address) => Ok(inspect_game_object(root, *address)),
+            Self::UnityCameras(wanted) => wanted.report(root, |slot| binaries.resolve(root, slot)),
             Self::UnityManaged(address) => Ok(inspect_managed_object(root, *address)),
         }
     }
@@ -2408,7 +2532,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -2899,6 +3023,103 @@ mod tests {
         assert_eq!(report["gom"], "0x9000");
         assert!(report.get("gom_pointer").is_none(), "{report}");
         assert_eq!(offsets(&report), ["0x30", "0x18"]);
+    }
+
+    fn cameras_args(args: &[&str]) -> MemUnityCamerasArgs {
+        let words = ["mem", "unity-cameras"].iter().chain(args);
+        match <Cli as clap::Parser>::try_parse_from(words) {
+            Ok(Cli {
+                cmd: MemCmd::UnityCameras(args),
+            }) => args,
+            Ok(_) => panic!("another command"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn bad_camera_arguments_do_not_open_the_target() {
+        for args in [
+            &[][..],
+            &["--module", "fake.dll"],
+            &["--rva", "0x8"],
+            &["--module", "fake.dll", "--rva", "zz"],
+            &["--gom", "zz"],
+            &["--gom", "0x9000", "--limit", "0"],
+            &["--gom", "0x9000", "--limit", "257"],
+        ] {
+            let failure = cameras_report(&cameras_args(args), || panic!("opened for {args:?}"));
+            assert_eq!(failure.unwrap_err().code, "InvalidArgument", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_batch_lists_all_cameras_as_the_command_does_and_refers_to_them() {
+        let scene = || {
+            let mut memory = unity_scene();
+            let natives = memory.cameras();
+            let objects = memory.objects_global();
+            let [object, camera] = memory.camera_object(natives[0], 0, objects, 700, 5);
+            // It is disabled, so the first of the other GameObject is the main one.
+            memory.put(camera + 0x28, &[0]);
+            memory.put(ENTRY_OBJECT + 0x44, &[5, 0, 1, 1]);
+            memory.tagged(&[object, ENTRY_OBJECT]);
+            (memory, object, camera)
+        };
+        let (gom, rva) = (format!("0x{GOM:x}"), format!("0x{GOM_RVA:x}"));
+        let player = "UnityPlayer.dll";
+        let cases = [
+            (
+                json!({"id": "all", "op": "unity_cameras", "module": player, "rva": rva}),
+                &["--module", player, "--rva", &rva][..],
+            ),
+            (
+                json!({"op": "unity_cameras", "gom": gom, "limit": 2}),
+                &["--gom", &gom, "--limit", "2"],
+            ),
+            (
+                json!({"op": "unity_cameras", "gom": "0x10"}),
+                &["--gom", "0x10"],
+            ),
+        ];
+        let mut ops: Vec<Value> = cases.iter().map(|(op, _)| op.clone()).collect();
+        ops.push(json!({"op": "unity_cameras", "gom": "$all.gom", "select": ["main.instance_id", "cameras[2].enabled"]}));
+        ops.push(json!({"op": "unity_managed", "addr": "$all.cameras[*].managed", "select": ["camera.main"]}));
+        ops.push(json!({"op": "unity_gameobject", "addr": "$all.cameras[2].game_object.object", "select": ["name"]}));
+        let (memory, object, camera) = scene();
+        let (report, loaded) = unity_batch(&json!(ops), Box::new(memory), Ok(scene_role()));
+        assert_eq!(loaded, 0);
+        assert_eq!(report["failed"], 0, "{report:#}");
+        let results = &report["results"];
+        for (index, (op, args)) in cases.iter().enumerate() {
+            let open = || Ok(Box::new(scene().0) as Box<dyn MemoryAccess>);
+            let single = cameras_report(&cameras_args(args), open).unwrap();
+            assert_eq!(results[index]["op"], "unity_cameras");
+            assert_eq!(results[index]["value"], single, "{op}");
+        }
+        let all = &results[0]["value"];
+        assert_eq!(all["ok"], true, "{all:#}");
+        assert_eq!(all["camera_count"], 5);
+        assert_eq!(all["main"]["instance_id"], CAMERA_IDS[0]);
+        assert_eq!(address_of(&all["cameras"][2]["native"]), camera);
+        assert_eq!(
+            address_of(&all["cameras"][2]["game_object"]["object"]),
+            object
+        );
+        assert_eq!(results[1]["value"]["cameras"].as_array().unwrap().len(), 2);
+        assert_eq!(results[1]["value"]["truncated"], true);
+        assert_eq!(results[2]["value"]["ok"], false);
+        assert_eq!(
+            results[3]["value"],
+            json!({"main.instance_id": CAMERA_IDS[0], "cameras[2].enabled": false})
+        );
+        let items = results[4]["value"]["items"].as_array().unwrap();
+        let main: Vec<_> = items
+            .iter()
+            .map(|item| &item["value"]["camera.main"])
+            .collect();
+        // Two of them have no state that can be read.
+        assert_eq!(json!(main), json!([true, null, false, false, null]));
+        assert_eq!(results[5]["value"]["name"], "Camera 700");
     }
 
     #[test]
@@ -4836,6 +5057,15 @@ mod tests {
             json!({"op": "unity_gameobjects", "gom": 8, "max_nodes": 65537}),
             json!({"op": "unity_gameobjects", "gom": 8, "name": 1}),
             json!({"op": "unity_gameobjects", "gom": 8, "addr": 1}),
+            json!({"op": "unity_cameras"}),
+            json!({"op": "unity-cameras", "gom": 8}),
+            json!({"op": "unity_cameras", "gom": "zz"}),
+            json!({"op": "unity_cameras", "module": "a.dll"}),
+            json!({"op": "unity_cameras", "module": " ", "rva": 8}),
+            json!({"op": "unity_cameras", "gom": 8, "module": "a.dll", "rva": 8}),
+            json!({"op": "unity_cameras", "gom": 8, "limit": 0}),
+            json!({"op": "unity_cameras", "gom": 8, "limit": 257}),
+            json!({"op": "unity_cameras", "gom": 8, "lists": [8]}),
             json!({"op": "unity_gameobject"}),
             json!({"op": "unity_gameobject", "addr": "zz"}),
             json!({"op": "unity_gameobject", "addr": null}),

@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod animator;
 mod behaviour;
 mod camera;
+pub use camera::{CameraQuery, MAX_CAMERAS, inspect_cameras};
 mod lifetime;
 mod managed;
 pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
@@ -1483,6 +1484,27 @@ pub enum GameObjectManager {
     PointedToBy(u64),
 }
 
+impl GameObjectManager {
+    /// Where it is, which is added as `gom`. Adds the `error` instead if its pointer cannot be read.
+    fn find(self, root: &dyn MemoryAccess, out: &mut Value) -> Option<u64> {
+        let gom = match self {
+            Self::At(gom) => gom,
+            Self::PointedToBy(slot) => {
+                out["gom_pointer"] = json!(format!("0x{slot:x}"));
+                match unity_pointer(root, slot, 0, "gom_pointer") {
+                    Ok(gom) => gom,
+                    Err(error) => {
+                        out["error"] = error;
+                        return None;
+                    }
+                }
+            }
+        };
+        out["gom"] = json!(format!("0x{gom:x}"));
+        Some(gom)
+    }
+}
+
 /// Which GameObjects [`inspect_game_objects`] reports.
 #[derive(Debug, Clone)]
 pub struct GameObjectQuery<'a> {
@@ -1572,20 +1594,9 @@ pub fn inspect_game_objects(
 ) -> WbResult<Value> {
     query.check()?;
     let mut out = json!({"ok": false, "lists": [], "objects": []});
-    let gom = match query.manager {
-        GameObjectManager::At(gom) => gom,
-        GameObjectManager::PointedToBy(slot) => {
-            out["gom_pointer"] = json!(format!("0x{slot:x}"));
-            match unity_pointer(root, slot, 0, "gom_pointer") {
-                Ok(gom) => gom,
-                Err(error) => {
-                    out["error"] = error;
-                    return Ok(out);
-                }
-            }
-        }
+    let Some(gom) = query.manager.find(root, &mut out) else {
+        return Ok(out);
     };
-    out["gom"] = json!(format!("0x{gom:x}"));
     let mut seen = HashSet::new();
     let mut objects = Vec::new();
     let mut lists = Vec::new();
@@ -1809,11 +1820,15 @@ fn inspect_list(
 /// `address` and the `instance_id` of the native RenderTexture or CustomRenderTexture, or null if it
 /// has none. `target_display` is its `targetDisplay`, a number from 0 on that Unity does not check, so
 /// it can be any (i32), and it has no effect if there is a texture. `main_camera_tag` is whether its
-/// GameObject has the tag `MainCamera`. Several can have it: `Camera.main` is the first of those
-/// that is enabled and whose GameObject is active, and nothing here says which one that is. What is
-/// not certain is left out, and a `camera_target_error` has the name of the first as `property`, such
-/// as for a texture that is destroyed. Without a `property`, neither the texture nor the display is
-/// certain. It changes none of the other values, and there is none if there is no `camera`.
+/// GameObject has the tag `MainCamera`, which several can have. What is not certain is left out, and a
+/// `camera_target_error` has the name of the first as `property`, such as for a texture that is
+/// destroyed. Without a `property`, neither the texture nor the display is certain. It changes none of
+/// the other values, and there is none if there is no `camera`.
+///
+/// `main` is whether the `camera` is the one that Unity's `Camera.main` returns now: the first enabled
+/// one in Unity's own list of the active GameObjects with the tag `MainCamera`. If that list or the
+/// version of Unity is not certain, there is a `camera_main_error` instead, which leaves the rest. It is
+/// `UnityCameraChanged` if the list changed each time while it was read.
 ///
 /// The `camera` also has the matrices that Unity's properties would return now: `world_to_camera`
 /// (`worldToCameraMatrix`), `projection` (`projectionMatrix`) and `non_jittered_projection`
@@ -1890,6 +1905,33 @@ fn add_components(
     Ok(())
 }
 
+/// Adds the managed object of the native component at `native` and its type, and returns it and its
+/// class. Without one, adds and returns neither.
+fn add_managed(
+    root: &dyn MemoryAccess,
+    native: u64,
+    out: &mut Value,
+) -> Option<(u64, Result<u64, Value>)> {
+    let managed = managed_handle(root, native).and_then(|handle| {
+        out["managed_handle"] = json!(format!("0x{handle:x}"));
+        managed_object(root, handle)
+    });
+    let managed = match managed {
+        Ok(managed) => managed?,
+        Err(error) => {
+            out["managed_error"] = error;
+            return None;
+        }
+    };
+    out["managed"] = json!(format!("0x{managed:x}"));
+    let class = managed_class(root, managed);
+    match class.clone().and_then(|class| class_identity(root, class)) {
+        Ok(found) => out["managed_type"] = found,
+        Err(error) => out["managed_type_error"] = error,
+    }
+    Some((managed, class))
+}
+
 /// Reports one component, and where it is in its hierarchy if it is a Transform.
 fn component_report(
     root: &dyn MemoryAccess,
@@ -1902,25 +1944,7 @@ fn component_report(
         "transform": false,
     });
     add_instance_id(root, native, &mut out);
-    let mut class = None;
-    let mut object = None;
-    let managed = managed_handle(root, native).and_then(|handle| {
-        out["managed_handle"] = json!(format!("0x{handle:x}"));
-        managed_object(root, handle)
-    });
-    match managed {
-        Ok(Some(managed)) => {
-            out["managed"] = json!(format!("0x{managed:x}"));
-            object = Some(managed);
-            let found = class.insert(managed_class(root, managed));
-            match found.clone().and_then(|class| class_identity(root, class)) {
-                Ok(found) => out["managed_type"] = found,
-                Err(error) => out["managed_type_error"] = error,
-            }
-        }
-        Ok(None) => {}
-        Err(error) => out["managed_error"] = error,
-    }
+    let (object, class) = add_managed(root, native, &mut out).unzip();
     let place = hierarchy_place(root, native);
     match &place {
         Ok(_) => out["transform"] = json!(true),

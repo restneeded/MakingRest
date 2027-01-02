@@ -665,6 +665,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "batch"
                     | "unity-gameobjects"
                     | "unity-gameobject"
+                    | "unity-cameras"
                     | "unity-managed"
                     | "unity-diff"
                     | "unity-watch"

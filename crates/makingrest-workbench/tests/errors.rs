@@ -100,6 +100,7 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "unity-refs", "--addr", "0x10000", "--depth", "-1"],
         &["mem", "unity-watch", "--addr", "0x10000", "--frames", "-1"],
         &["mem", "unity-gameobjects", "--gom", "1", "--rva", "1"],
+        &["mem", "unity-cameras", "--gom", "1", "--rva", "1"],
     ] {
         let value = env.fails(args, 2, "InvalidArgument");
         assert_eq!(value["retryable"], false);
@@ -165,6 +166,7 @@ fn every_command_family_fails_with_the_envelope() {
         (&["mem", "ptr", "--base", "0x1"], "InvalidArgument"),
         (&["mem", "struct"], "InvalidArgument"),
         (&["mem", "unity-gameobjects"], "InvalidArgument"),
+        (&["mem", "unity-cameras"], "InvalidArgument"),
         (
             &["mem", "unity-gameobject", "--addr", "1"],
             "InvalidArgument",
@@ -664,6 +666,8 @@ fn a_bad_memory_batch_fails_before_the_target_is_opened() {
             r#"{"op":"unity_gameobjects","gom":8,"limit":257}"#,
             "limit 257",
         ),
+        (r#"{"op":"unity_cameras"}"#, "GameObjectManager"),
+        (r#"{"op":"unity_cameras","gom":8,"limit":257}"#, "limit 257"),
         (r#"{"op":"unity_gameobject"}"#, "missing field `addr`"),
         (r#"{"op":"unity_gameobject","addr":"zz"}"#, "zz"),
         (

@@ -20,8 +20,13 @@ use std::collections::{HashMap, HashSet};
 /// `TypeManager::RegisterType` gives it.
 const GET_TYPE: u64 = 0x40;
 const TYPE_ID: u64 = 0x28;
-/// The most buckets that are looked at for one instance ID.
+/// The most buckets that are looked at for one key.
 const MAX_PROBES: u32 = 128;
+/// A bucket of a `core::hash_map`: the hash (u32), or one of the next two, the key (i32) at 8, and the
+/// pointer at 16.
+pub(super) const BUCKET: usize = 0x18;
+pub(super) const EMPTY: u32 = u32::MAX;
+pub(super) const DELETED: u32 = u32::MAX - 1;
 
 /// The class of native objects whose state is read, and how the errors call it.
 pub(super) struct Subject {
@@ -207,11 +212,21 @@ impl Subject {
         native: u64,
         stage: &'static str,
     ) -> Result<u32, Value> {
-        let getter = self.virtual_method(root, native, GET_TYPE, stage)?;
-        // lea rax, [rip + distance]; ret
-        let class = self.relative(root, getter, &[0x48, 0x8d, 0x05], &[0xc3], stage)?;
+        let class = self.type_info(root, native, stage)?;
         let id = unity_bytes(root, class, TYPE_ID, 4, stage)?;
         Ok(u32::from_le_bytes(id.try_into().unwrap()))
+    }
+
+    /// Where the `RTTI` of the class of a native object is.
+    pub(super) fn type_info(
+        &self,
+        root: &dyn MemoryAccess,
+        native: u64,
+        stage: &'static str,
+    ) -> Result<u64, Value> {
+        let getter = self.virtual_method(root, native, GET_TYPE, stage)?;
+        // lea rax, [rip + distance]; ret
+        self.relative(root, getter, &[0x48, 0x8d, 0x05], &[0xc3], stage)
     }
 
     /// The objects that the `core::hash_map` at `map` has for these instance IDs. Those that it does
@@ -223,29 +238,50 @@ impl Subject {
         ids: impl Iterator<Item = i32>,
         stage: &'static str,
     ) -> Result<HashMap<i32, u64>, Value> {
-        const BUCKET: usize = 0x18;
-        const EMPTY: u32 = u32::MAX;
+        let keys = ids.map(|id| (id, (id as u32).wrapping_mul(0x9e37_79b1)));
+        self.find_keys(root, map, keys, "map of instance IDs", stage)
+    }
+
+    /// Where the `core::hash_map` at `map` has its buckets, and the mask of a position in them, which
+    /// is 8 for each. `name` is how the errors call the map.
+    pub(super) fn map_buckets(
+        &self,
+        root: &dyn MemoryAccess,
+        map: u64,
+        name: &str,
+        stage: &'static str,
+    ) -> Result<(u64, u32), Value> {
+        let header = unity_bytes(root, map, 0, 12, stage)?;
+        let buckets = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let mask = u32::from_le_bytes(header[8..].try_into().unwrap());
+        if !plausible_pointer(buckets) || mask % 8 != 0 || !(mask / 8 + 1).is_power_of_two() {
+            return Err(self.invalid(stage, map, &format!("the {name} is invalid")));
+        }
+        Ok((buckets, mask))
+    }
+
+    /// The pointers that the `core::hash_map` at `map` has for these keys, each with its hash. Those
+    /// that it does not have are left out.
+    pub(super) fn find_keys(
+        &self,
+        root: &dyn MemoryAccess,
+        map: u64,
+        keys: impl Iterator<Item = (i32, u32)>,
+        name: &str,
+        stage: &'static str,
+    ) -> Result<HashMap<i32, u64>, Value> {
         struct Probe {
             id: i32,
             hash: u32,
             /// 8 for each bucket, as is the mask.
             at: u32,
         }
-        let header = unity_bytes(root, map, 0, 12, stage)?;
-        let buckets = u64::from_le_bytes(header[..8].try_into().unwrap());
-        let mask = u32::from_le_bytes(header[8..].try_into().unwrap());
-        if !plausible_pointer(buckets) || mask % 8 != 0 || !(mask / 8 + 1).is_power_of_two() {
-            let message = "the map of instance IDs is invalid";
-            return Err(self.invalid(stage, map, message));
-        }
-        let mut probes: Vec<_> = ids
-            .map(|id| {
-                let hash = (id as u32).wrapping_mul(0x9e37_79b1);
-                Probe {
-                    id,
-                    hash: hash & !3,
-                    at: hash & mask,
-                }
+        let (buckets, mask) = self.map_buckets(root, map, name, stage)?;
+        let mut probes: Vec<_> = keys
+            .map(|(id, hash)| Probe {
+                id,
+                hash: hash & !3,
+                at: hash & mask,
             })
             .collect();
         let mut found = HashMap::new();
@@ -273,8 +309,8 @@ impl Subject {
             }
             probes = rest;
         }
-        let message = "the map of instance IDs has no end to a search";
-        Err(self.invalid(stage, map, message))
+        let message = format!("the {name} has no end to a search");
+        Err(self.invalid(stage, map, &message))
     }
 
     pub(super) fn unsupported(&self, stage: &str, address: u64, message: &str) -> Value {

@@ -3994,12 +3994,13 @@ fn animator_states_are_the_same(states: &[&str], error: Option<&str>) {
 
 #[test]
 fn camera_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 5] = [
+    const STATES: [&str; 6] = [
         "enabled",
         "camera",
         "camera_error",
         "camera_matrix_error",
         "camera_target_error",
+        "camera_main_error",
     ];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.cameras();
@@ -4020,6 +4021,14 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
         let check = memory.word(memory.word(natives[2]) + 0x20);
         memory.put(check, &[0xcc]);
         memory.pointer(memory.managed_of(natives[3]) + 0x10, 0);
+        // The first two in Unity's list are disabled and inactive. The third has the first Camera above.
+        let objects = memory.objects_global();
+        let [disabled, inactive] =
+            [700, -700].map(|id| memory.camera_object(natives[0], 0, objects, id, 5));
+        memory.put(disabled[1] + 0x28, &[0]);
+        memory.put(inactive[0] + 0x46, &[0, 0]);
+        memory.put(ENTRY_OBJECT + 0x46, &[1, 1]);
+        memory.tagged(&[disabled[0], inactive[0], ENTRY_OBJECT]);
         natives
     };
     let (env, mount) = Env::with_unity_scene(|memory| {
@@ -4042,7 +4051,10 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
         ];
         let mut local = local_env.dma_ok(&mount, &args);
         move_back(&mut local, moved, memory.0.len() as u64);
-        for name in ["objects", "components"].iter().chain(&STATES) {
+        for name in ["objects", "components", "cameras", "camera_count", "main"]
+            .iter()
+            .chain(&STATES)
+        {
             assert_eq!(local.get(name), dma.get(name), "{name}");
         }
         dma
@@ -4050,6 +4062,34 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
     let listed = read("unity-gameobjects", "--gom", GOM);
     let single = read("unity-gameobject", "--addr", ENTRY_OBJECT);
     assert_eq!(listed["objects"][0]["components"], single["components"]);
+    let all = read("unity-cameras", "--gom", GOM);
+    assert_eq!(all["ok"], true, "{all}");
+    assert_eq!(all["main"]["address"], format!("0x{:x}", natives[0]));
+    let found: Vec<_> = all["cameras"].as_array().unwrap().iter().collect();
+    let found: Vec<_> = found
+        .iter()
+        .map(|camera| {
+            json!([
+                camera["instance_id"],
+                camera["enabled"],
+                camera["game_object"]["active_in_hierarchy"],
+                camera["camera"]["main"],
+            ])
+        })
+        .collect();
+    let [first, second, third, fourth] = unity_memory::CAMERA_IDS;
+    let active = &single["active_in_hierarchy"];
+    assert_eq!(
+        json!(found),
+        json!([
+            [first, true, active, true],
+            [fourth, true, active, null],
+            [-700, true, false, false],
+            [700, false, true, false],
+            [second, true, active, false],
+            [third, true, active, null],
+        ])
+    );
     let far = f64::from(1000.0f32);
     let wanted = [
         (json!([far, false]), json!([null, null])),

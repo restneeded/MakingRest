@@ -143,7 +143,7 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// `animator_human_bones_error`, `animator_layers_error`, `animator_parameters_error`,
 /// `animator_clips_error`, `animator_playables_error`, `animator_motion_error` or `animator_schedule_error`.
 /// One that is or inherits from `UnityEngine.Camera` has a `camera`, a `camera_error`, a
-/// `camera_target_error` or a `camera_matrix_error` in the same way. None changes `ok`.
+/// `camera_target_error`, a `camera_main_error` or a `camera_matrix_error` in the same way. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }

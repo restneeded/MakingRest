@@ -157,7 +157,7 @@ pub(super) fn take_references(
         Some("read") => &["rva", "addr", "len"],
         Some("ptr") => &["base", "len"],
         Some("struct") => &["ptr", "rva", "addr"],
-        Some("unity_gameobjects") => &["gom", "rva"],
+        Some("unity_gameobjects" | "unity_cameras") => &["gom", "rva"],
         Some("unity_object" | "unity_gameobject" | "unity_managed") => &["addr"],
         _ => &[],
     };
@@ -445,6 +445,7 @@ impl Reference {
             "unity_objects" => &["objects"],
             "unity_gameobjects" => &["objects", "lists"],
             "unity_gameobject" => &["components"],
+            "unity_cameras" => &["cameras"],
             "unity_managed" => &["fields", "classes"],
             "modules" => &["modules"],
             "regions" => &["regions"],

@@ -54,6 +54,8 @@ const MATRICES: [&str; 4] = [
 
 /// What it has of its target and its role.
 const TARGET: [&str; 3] = ["target_texture", "target_display", "main_camera_tag"];
+/// Whether it is the one of several with that role that Unity uses.
+const MAIN: &str = "main";
 
 struct Scene {
     memory: UnityMemory,
@@ -91,6 +93,8 @@ impl Scene {
         }
         let component = &object["components"][index + 1];
         assert_eq!(component["enabled"], true, "{component}");
+        let main_error = component.get("camera_main_error");
+        assert_eq!(main_error, managed.get("camera_main_error"), "{managed}");
         let names = [
             "camera",
             "camera_error",
@@ -103,13 +107,15 @@ impl Scene {
         })
     }
 
-    /// The `camera` without its matrices and its target, and the `camera_error`.
+    /// The `camera` without its matrices, its target and its `main`, and the `camera_error`.
     #[track_caller]
     fn read(&self, index: usize, hole: Range<u64>) -> [Value; 2] {
         let [mut camera, error, ..] = self.report(index, hole);
         if let Some(camera) = camera.as_object_mut() {
             camera.retain(|name, _| {
-                !MATRICES.contains(&name.as_str()) && !TARGET.contains(&name.as_str())
+                !MATRICES.contains(&name.as_str())
+                    && !TARGET.contains(&name.as_str())
+                    && name != MAIN
             });
         }
         [camera, error]
@@ -936,6 +942,8 @@ impl Scene {
     /// Gives a Camera a GameObject of its own with this tag.
     fn separate(&mut self, index: usize, tag: u16) -> u64 {
         let object = self.memory.allocate(0x80);
+        let table = self.memory.word(ENTRY_OBJECT);
+        self.memory.pointer(object, table);
         let components = self.memory.allocate(0x20);
         let first = self.memory.transform_of(ENTRY_OBJECT);
         self.memory.pointer(components + 8, first);

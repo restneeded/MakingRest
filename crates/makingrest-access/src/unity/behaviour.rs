@@ -14,7 +14,7 @@ use std::collections::HashSet;
 
 /// Where a native Behaviour has whether it is enabled (u8). It is what `Behaviour::GetEnabled` reads
 /// in the Windows x64 players of Unity 6000.0 and 6000.3. The byte after it is another state.
-const ENABLED: u64 = 0x28;
+pub(super) const ENABLED: u64 = 0x28;
 /// The most classes that are looked at, from that of the object up.
 const MAX_CLASSES: usize = 64;
 
@@ -45,7 +45,8 @@ pub(super) fn add_enabled(
     }
 }
 
-fn enabled(root: &dyn MemoryAccess, native: u64) -> Result<bool, Value> {
+/// Whether the native Behaviour at `native` is enabled.
+pub(super) fn enabled(root: &dyn MemoryAccess, native: u64) -> Result<bool, Value> {
     const STAGE: &str = "behaviour_enabled";
     match unity_bytes(root, native, ENABLED, 1, STAGE)?[0] {
         0 => Ok(false),

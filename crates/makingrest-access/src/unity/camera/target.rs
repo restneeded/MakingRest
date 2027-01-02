@@ -6,9 +6,9 @@
 //! else takes that of the display. Its lookup has the global `Object::ms_IDToPointer`. All of this has
 //! to be exactly what is known of the same player.
 //!
-//! `Camera.main` is the first enabled Camera of the active GameObjects with the tag ID 5, which
-//! `TagManager::RegisterDefaultTagsAndLayerMasks` of both players registers as `MainCamera`. Only the
-//! tag is read here, so several Cameras can have that role. No other Camera is looked at.
+//! The role is only that the GameObject has the tag ID 5, which
+//! `TagManager::RegisterDefaultTagsAndLayerMasks` of both players registers as `MainCamera`. Several
+//! Cameras can have it, and [`super::main`] has which of them is `Camera.main`.
 
 use super::super::native::{Kind, identity};
 use super::super::{
@@ -30,7 +30,7 @@ const OWNER: &str = "camera_owner";
 const TARGET_TEXTURE: u64 = 0x33c;
 const TARGET_DISPLAY: u64 = 0x3d0;
 /// The ID of the tag `MainCamera`.
-const MAIN_CAMERA: u16 = 5;
+pub(super) const MAIN_CAMERA: u16 = 5;
 
 /// A RenderTexture, or the CustomRenderTexture that inherits from it. No other native class does.
 const TEXTURE: Kind = Kind {
@@ -136,8 +136,17 @@ fn objects(root: &dyn MemoryAccess, native: u64, version: usize) -> Result<u64, 
     check_code(root, target, &[TARGET_RECT], LAYOUT)?;
     check_code(root, target, &[DISPLAY_RECT[version]], LAYOUT)?;
     let lookup = call(target + CALLS_LOOKUP)?;
-    check_code(root, lookup, &[LOOKUP], LAYOUT)?;
-    CAMERA.relative(root, lookup + LOADS_OBJECTS, b"\x48\x8b\x3d", &[], LAYOUT)
+    looked_up_in(root, lookup, LAYOUT)
+}
+
+/// The global that the lookup of an instance ID at `lookup` uses. Fails unless it is one.
+pub(super) fn looked_up_in(
+    root: &dyn MemoryAccess,
+    lookup: u64,
+    stage: &'static str,
+) -> Result<u64, Value> {
+    check_code(root, lookup, &[LOOKUP], stage)?;
+    CAMERA.relative(root, lookup + LOADS_OBJECTS, b"\x48\x8b\x3d", &[], stage)
 }
 
 /// The native RenderTexture with this instance ID, or null for 0.
@@ -153,7 +162,7 @@ fn texture(root: &dyn MemoryAccess, objects: u64, id: i32) -> Result<Value, Valu
 }
 
 /// The native GameObject of the Camera at `native`, which has to have it as a component.
-fn owner(root: &dyn MemoryAccess, native: u64) -> Result<u64, Value> {
+pub(super) fn owner(root: &dyn MemoryAccess, native: u64) -> Result<u64, Value> {
     let pointer = |address: u64, offset: u64, found: u64| {
         if plausible_pointer(found) {
             return Ok(found);

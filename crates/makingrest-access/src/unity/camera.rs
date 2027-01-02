@@ -1,7 +1,8 @@
 //! What a Camera sees, as far as its native object has that in single numbers: `Camera.nearClipPlane`,
 //! `farClipPlane`, `fieldOfView`, `aspect`, `cullingMask`, `orthographic`, `orthographicSize` and
-//! `rect`, and how Unity makes its projection matrix. Its [`matrices`] and its [`target`] are apart,
-//! so that these values do not depend on them.
+//! `rect`, and how Unity makes its projection matrix. Its [`matrices`], its [`target`] and whether it
+//! is the [`main`] one are apart, so that these values do not depend on them. [`all`] finds every
+//! Camera that there is.
 //!
 //! Where these are is the same in the Windows x64 players of Unity 6000.0.85f2 and 6000.3.31f1. Their
 //! getters are not virtual. But the virtual `Camera::CheckConsistency`, which differs between the two
@@ -18,8 +19,12 @@ use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
 use std::ops::Range;
 
+mod all;
+mod main;
 mod matrices;
 mod target;
+
+pub use all::{CameraQuery, MAX_CAMERAS, inspect_cameras};
 
 /// The persistent type ID of Camera, which no native class inherits from.
 const TYPE: u32 = 20;
@@ -177,7 +182,8 @@ pub(super) fn is_camera(root: &dyn MemoryAccess, class: u64) -> Result<bool, Val
 /// `camera_error` if the native object or the version of Unity is not certain. `listed` is the native
 /// component that led to the object, if one did. A value that is none that there can be is left out,
 /// and the first of those is the error, with its name as `property`. If the Camera is certain, its
-/// [`matrices`] and its [`target`] are added to the `camera` too, each with an error of its own.
+/// [`matrices`], its [`target`] and whether it is the [`main`] one are added to the `camera` too, each
+/// with an error of its own.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -185,20 +191,31 @@ pub(super) fn add_state(
     listed: Option<u64>,
     out: &mut Value,
 ) {
-    let found = CAMERA
-        .native(root, object, class, listed)
-        .and_then(|native| {
-            let version = check_layout(root, native)?;
-            // One read has all, so that the matrices match the values. If only what the matrices need
-            // cannot be read, the values still can.
-            let all = State::read(root, native, matrices::FIELDS, matrices::STATE);
-            let own = match &all {
-                Ok(_) => None,
-                Err(_) => Some(State::read(root, native, FIELDS, STATE)?),
-            };
-            Ok((native, version, all, own))
-        });
-    let (native, version, all, own) = match found {
+    match CAMERA.native(root, object, class, listed) {
+        Ok(native) => add_native_state(root, native, None, out),
+        Err(error) => out[ERROR] = error,
+    }
+}
+
+/// Adds what [`add_state`] does for the native Camera at `native`. `main` is which one is the main one,
+/// if that is known already.
+fn add_native_state(
+    root: &dyn MemoryAccess,
+    native: u64,
+    main: Option<&main::Main>,
+    out: &mut Value,
+) {
+    let found = check_layout(root, native).and_then(|version| {
+        // One read has all, so that the matrices match the values. If only what the matrices need
+        // cannot be read, the values still can.
+        let all = State::read(root, native, matrices::FIELDS, matrices::STATE);
+        let own = match &all {
+            Ok(_) => None,
+            Err(_) => Some(State::read(root, native, FIELDS, STATE)?),
+        };
+        Ok((version, all, own))
+    });
+    let (version, all, own) = match found {
         Ok(found) => found,
         Err(error) => {
             out[ERROR] = error;
@@ -244,6 +261,7 @@ pub(super) fn add_state(
         out["camera"]["field_of_view_effective"] = json!(effective);
     }
     target::add(root, native, version, state, out);
+    main::add(root, native, main, out);
     matrices::add(root, native, version, all, out);
 }
 
