@@ -17,6 +17,7 @@
 //! | `renderer_variant` | `FILE/object:PATH_ID/variant:SHA256` | `file_sha256`, `renderer_path_id`, `mesh`, `mesh_file_sha256`, `skin_sha256`, `avatar`, `bones` |
 //! | `Avatar` | `FILE/object:PATH_ID` | bounded HumanDescription skeleton/human mappings and generic status |
 //! | `Animator` | `FILE/object:PATH_ID` | GameObject, Transform, and Avatar links |
+//! | `AnimationClip` | `FILE/object:PATH_ID` | `path_id`, `paths`, `path_list`, `linked_paths`, `unlinked_paths`, `typetree` |
 //!
 //! The hash in a key is that of the serialized file as it is unpacked. So a key stays the same
 //! when a bundle is renamed or packed in another way, and changes with any content. A second file
@@ -47,6 +48,14 @@
 //! - A `renderer_variant` is one way to put a mesh on bones. The hash in its key is of the
 //!   serialized file, the path ID of the renderer, the pointer to the mesh, the file and skin of
 //!   the mesh if they are known, and all bone pointers in their order.
+//! - `paths` is how many different paths an AnimationClip has bindings for, and `path_list` has the
+//!   first of them, as many as fit. Unity stores the CRC-32 of a path, which is its `hash`. `path`
+//!   is there if the clip, a Transform, or an Avatar has the text. `classes` are those the path is
+//!   bound for. The samples, the muscle data, and the events of a clip are not read.
+//! - A path without an `animation_path` edge has a `resolution`, and `unlinked_paths` counts them:
+//!   `empty` is the Animator itself, `no_hierarchy` if no Animator of the import has a Transform,
+//!   `unmatched`, `ambiguous` if more than one Transform has the path, `other_file` if the only one
+//!   is not in the file of the clip, or `limit`.
 //!
 //! The transform `local` is the serialized one, in the left-handed space of the parent with Y up.
 //! The layout of a RectTransform also depends on its anchors, which are not in the graph.
@@ -61,6 +70,11 @@
 //!
 //! A renderer has `game_object`, `transform`, `mesh`, and `root_bone` edges, one `variant` edge, and
 //! a `bone` edge for each bone that is a node, with its place in `m_Bones` as the ordinal.
+//!
+//! `animation_path` goes from an AnimationClip to the only Transform whose whole path, from the
+//! Transform of an Animator down, is one that the clip has. The ordinal is the place of the path in
+//! the clip. It only says that the clip can move this Transform. Nothing says that the Animator
+//! plays the clip, or that the Transform is a certain bone.
 
 use crate::registry::{DiagnosticCode, Diagnostics, Keys, Projection};
 use makingrest_bindb::registry::{self, Adapter, Edge, Node, Severity, Space, Transform};
@@ -68,7 +82,7 @@ use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const SCHEMA: u32 = 1;
 const DOCUMENT_KEY: &str = "document";
@@ -78,9 +92,22 @@ const MESH: i32 = 43;
 const SKINNED_MESH_RENDERER: i32 = 137;
 const RECT_TRANSFORM: i32 = 224;
 const AVATAR: i32 = 90;
+const ANIMATOR: i32 = 95;
+const ANIMATION_CLIP: i32 = 74;
 /// How many unresolved children of one Transform or bones of one renderer are listed, and classes
 /// of one file counted.
 const MAX_LISTED: usize = 64;
+/// What `path_list` of one clip and of all clips can take as JSON. The registry has limits for the
+/// properties of a node and of all nodes, and clips must not make it refuse the rest.
+const MAX_PATH_LIST: usize = 8 * 1024;
+const MAX_PATH_LISTS: usize = 16 * 1024 * 1024;
+/// The most `animation_path` edges, which leaves most of [`registry::MAX_EDGES`] to the others.
+const MAX_ANIMATION_EDGES: usize = 250_000;
+/// The bytes of names that are hashed for the paths of Transforms. Each Animator above a Transform
+/// gives it another path.
+const MAX_HASHED: usize = 64 * 1024 * 1024;
+/// The longest path that is written out.
+const MAX_PATH_TEXT: usize = 1000;
 
 /// What the file is, with its graph.
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +222,7 @@ struct File {
     meshes: Vec<Mesh>,
     avatars: Vec<Avatar>,
     animators: Vec<Animator>,
+    clips: Vec<Clip>,
     failed: Vec<FailedObject>,
     /// The class of each object that a pointer of any file could mean.
     targets: Vec<(i64, i32)>,
@@ -323,6 +351,21 @@ struct Animator {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Clip {
+    path_id: i64,
+    class_id: i32,
+    stripped: bool,
+    typetree: String,
+    name: String,
+    paths: Vec<ClipPath>,
+}
+
+/// The CRC-32 of a path, the classes it is bound for, and its text if the clip has it.
+#[derive(Deserialize)]
+struct ClipPath(u32, Vec<i32>, Option<String>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FailedObject {
     path_id: i64,
     class_id: i32,
@@ -377,7 +420,7 @@ pub fn parse(output: &[u8]) -> WbResult<UnityAssets> {
         adapter: Adapter {
             name: "unity-assets".into(),
             // The first number changes whenever the same output gives another graph.
-            version: format!("3+{}", output.decoder),
+            version: format!("4+{}", output.decoder),
         },
         graph,
     })
@@ -419,6 +462,7 @@ enum Object<'a> {
     Mesh(&'a Mesh),
     Avatar(&'a Avatar),
     Animator(&'a Animator),
+    Clip(&'a Clip),
     Failed(&'a FailedObject),
 }
 
@@ -431,6 +475,7 @@ impl Object<'_> {
             Self::Mesh(one) => one.class_id,
             Self::Avatar(one) => one.class_id,
             Self::Animator(one) => one.class_id,
+            Self::Clip(one) => one.class_id,
             Self::Failed(one) => one.class_id,
         }
     }
@@ -495,6 +540,11 @@ impl<'a> Files<'a> {
             objects.extend(all);
             let all = file.animators.iter().map(|one| {
                 let object = Object::Animator(one);
+                ((at, one.path_id), object)
+            });
+            objects.extend(all);
+            let all = file.clips.iter().map(|one| {
+                let object = Object::Clip(one);
                 ((at, one.path_id), object)
             });
             objects.extend(all);
@@ -656,11 +706,149 @@ fn renderer_avatar(
     }
 }
 
+/// The CRC-32 that Unity has of a path, of `text` after what `before` is the one of.
+fn crc32(before: u32, text: &str) -> u32 {
+    let crc = text.bytes().fold(!before, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    });
+    !crc
+}
+
+/// The whole name of a Transform, as paths have it.
+fn path_name<'a>(files: &Files<'a>, id: Id) -> Option<&'a str> {
+    let Object::Transform(one) = files.objects.get(&id)? else {
+        return None;
+    };
+    let Target::Node(owner) = files.find(id.0, one.game_object, &[GAME_OBJECT]) else {
+        return None;
+    };
+    match files.objects[&owner] {
+        Object::Game(owner) if owner.name_note.is_none() => Some(&owner.name),
+        _ => None,
+    }
+}
+
+/// The path from `root` down to a Transform below it, unless it is too long.
+fn path_text(files: &Files, parents: &HashMap<Id, Id>, root: Id, mut id: Id) -> Option<String> {
+    let (mut names, mut size) = (Vec::new(), 0);
+    while id != root {
+        let name = path_name(files, id)?;
+        size += name.len() + 1;
+        if size > MAX_PATH_TEXT + 1 {
+            return None;
+        }
+        names.push(name);
+        id = *parents.get(&id)?;
+    }
+    names.reverse();
+    Some(names.join("/"))
+}
+
+/// The Transforms below an Animator that have a path which a clip has too.
+#[derive(Default)]
+struct AnimationPaths {
+    /// Why no path can be linked.
+    unusable: Option<&'static str>,
+    transforms: HashMap<u32, Vec<Id>>,
+    texts: HashMap<u32, String>,
+}
+
+impl AnimationPaths {
+    fn new(files: &Files, owned: &HashMap<Id, Vec<Id>>, parents: &HashMap<Id, Id>) -> Self {
+        let mut out = Self::default();
+        let clips = files.files.iter().flat_map(|file| &file.clips);
+        let wanted: HashSet<u32> = clips
+            .flat_map(|clip| clip.paths.iter().map(|path| path.0))
+            .collect();
+        if wanted.is_empty() {
+            return out;
+        }
+        for (hash, text) in files
+            .files
+            .iter()
+            .flat_map(|file| file.avatars.iter().flat_map(|avatar| &avatar.tos))
+        {
+            if wanted.contains(hash) && crc32(0, text) == *hash {
+                out.texts.entry(*hash).or_insert_with(|| text.clone());
+            }
+        }
+
+        let mut roots = BTreeSet::new();
+        for (at, file) in files.files.iter().enumerate() {
+            let all = file.animators.iter();
+            roots.extend(all.filter_map(|one| object_transform(files, at, one.game_object, owned)));
+        }
+        if roots.is_empty() {
+            out.unusable = Some("no_hierarchy");
+            return out;
+        }
+        let mut children: HashMap<Id, Vec<Id>> = HashMap::new();
+        for (child, parent) in parents {
+            children.entry(*parent).or_default().push(*child);
+        }
+        let mut left = MAX_HASHED;
+        for root in roots {
+            let mut open = vec![(root, None)];
+            while let Some((parent, before)) = open.pop() {
+                for child in children.get(&parent).map_or(&[][..], Vec::as_slice) {
+                    // Without its name, no path through it is known.
+                    let Some(name) = path_name(files, *child) else {
+                        continue;
+                    };
+                    let Some(rest) = left.checked_sub(name.len() + 1) else {
+                        // One that was not reached could have the same path as another.
+                        out.transforms.clear();
+                        out.unusable = Some("limit");
+                        return out;
+                    };
+                    left = rest;
+                    let hash = crc32(before.map_or(0, |before| crc32(before, "/")), name);
+                    if wanted.contains(&hash) {
+                        out.transforms.entry(hash).or_default().push(*child);
+                        if !out.texts.contains_key(&hash)
+                            && let Some(text) = path_text(files, parents, root, *child)
+                        {
+                            out.texts.insert(hash, text);
+                        }
+                    }
+                    open.push((*child, Some(hash)));
+                }
+            }
+        }
+        for found in out.transforms.values_mut() {
+            found.sort_unstable();
+            found.dedup();
+        }
+        out
+    }
+
+    /// The only Transform that a path of a clip in the file `at` can mean, or why there is none.
+    fn find(&self, at: usize, hash: u32) -> Result<Id, &'static str> {
+        // The CRC-32 of no text.
+        if hash == 0 {
+            return Err("empty");
+        }
+        if let Some(why) = self.unusable {
+            return Err(why);
+        }
+        match self.transforms.get(&hash).map_or(&[][..], Vec::as_slice) {
+            [] => Err("unmatched"),
+            [only] if only.0 == at => Ok(*only),
+            [_] => Err("other_file"),
+            _ => Err("ambiguous"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Builder {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     diagnostics: Diagnostics<Code>,
+    animation_edges: usize,
+    path_lists: usize,
 }
 
 impl Builder {
@@ -737,6 +925,7 @@ fn project(decoded: Decoded) -> Projection {
         );
     }
     let owned = owned(&files);
+    let paths = AnimationPaths::new(&files, &owned, &parents);
     for at in 0..files.files.len() {
         out.file(&files, at);
         out.objects(&files, at, &parents, &loops);
@@ -744,6 +933,9 @@ fn project(decoded: Decoded) -> Projection {
         out.avatars(&files, at, &owned, &parents);
         for one in &files.files[at].animators {
             out.animator(&files, at, one, &owned);
+        }
+        for one in &files.files[at].clips {
+            out.clip(&files, at, one, &paths);
         }
         for one in &files.files[at].renderers {
             out.renderer(&files, at, one, &owned, &parents);
@@ -1045,6 +1237,76 @@ impl Builder {
                 "game_object": game_object,
                 "avatar": avatar,
                 "transform_linked": object_transform(files, at, one.game_object, owned).is_some(),
+                "typetree": one.typetree,
+                "stripped": one.stripped.then_some(true),
+            }),
+        );
+    }
+
+    fn clip(&mut self, files: &Files, at: usize, one: &Clip, paths: &AnimationPaths) {
+        let key = files.key((at, one.path_id));
+        let (mut list, mut size, mut full) = (Vec::new(), 0, false);
+        let mut linked = 0;
+        // How many there are of each reason, and the first.
+        let mut unlinked: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+        for (n, ClipPath(hash, classes, text)) in one.paths.iter().enumerate() {
+            let mut found = paths.find(at, *hash);
+            if found.is_ok() && self.animation_edges == MAX_ANIMATION_EDGES {
+                found = Err("limit");
+            }
+            let text = text.as_ref().or_else(|| paths.texts.get(hash));
+            if let Ok(target) = found {
+                self.edge(&key, "animation_path", &files.key(target), n);
+                self.animation_edges += 1;
+                linked += 1;
+            } else if let Err(why) = found {
+                let first = || match text {
+                    Some(text) => (0, format!("{hash:#010x} {text:?}")),
+                    None => (0, format!("{hash:#010x}")),
+                };
+                unlinked.entry(why).or_insert_with(first).0 += 1;
+            }
+            if full || list.len() == MAX_LISTED {
+                continue;
+            }
+            let mut entry = json!({
+                "hash": hash,
+                "classes": classes.iter().take(MAX_LISTED).collect::<Vec<_>>(),
+            });
+            if let Some(text) = text {
+                entry["path"] = json!(text);
+            }
+            if let Err(why) = found {
+                entry["resolution"] = json!(why);
+            }
+            let with = size + entry.to_string().len() + 1;
+            full = with > MAX_PATH_LIST || self.path_lists + with > MAX_PATH_LISTS;
+            if !full {
+                size = with;
+                list.push(entry);
+            }
+        }
+        self.path_lists += size;
+        for (why, (count, first)) in &unlinked {
+            // The text of a diagnostic has a limit too.
+            let first: String = first.chars().take(200).collect();
+            self.diagnostics.add(
+                Code::AnimationPathUnlinked,
+                key.clone(),
+                format!("{count} paths of the clip are {why}, the first is {first}"),
+            );
+        }
+        let unlinked: BTreeMap<_, _> = unlinked.iter().map(|(why, one)| (*why, one.0)).collect();
+        self.node(
+            &key,
+            class_name(one.class_id),
+            &one.name,
+            json!({
+                "path_id": one.path_id,
+                "paths": one.paths.len(),
+                "path_list": list,
+                "linked_paths": linked,
+                "unlinked_paths": (!unlinked.is_empty()).then_some(unlinked),
                 "typetree": one.typetree,
                 "stripped": one.stripped.then_some(true),
             }),
@@ -1365,6 +1627,9 @@ fn class_name(class_id: i32) -> &'static str {
         RECT_TRANSFORM => "RectTransform",
         SKINNED_MESH_RENDERER => "SkinnedMeshRenderer",
         MESH => "Mesh",
+        AVATAR => "Avatar",
+        ANIMATOR => "Animator",
+        ANIMATION_CLIP => "AnimationClip",
         _ => "Transform",
     }
 }
@@ -1413,6 +1678,7 @@ enum Code {
     TransformInvalid,
     NameChanged,
     ExternalFile,
+    AnimationPathUnlinked,
 }
 
 impl DiagnosticCode for Code {
@@ -1431,13 +1697,14 @@ impl DiagnosticCode for Code {
             Self::TransformInvalid => "transform_invalid",
             Self::NameChanged => "name_changed",
             Self::ExternalFile => "external_file",
+            Self::AnimationPathUnlinked => "animation_path_unlinked",
         }
     }
 
     fn severity(self) -> Severity {
         match self {
             Self::FileUndecoded | Self::ObjectUndecoded => Severity::Error,
-            Self::ExternalFile => Severity::Info,
+            Self::ExternalFile | Self::AnimationPathUnlinked => Severity::Info,
             _ => Severity::Warning,
         }
     }

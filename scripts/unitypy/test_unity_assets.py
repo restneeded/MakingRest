@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 TOOL, FIXTURES = (os.path.abspath(path) for path in sys.argv[1:3])
 WRITE = "--write" in sys.argv[3:]
@@ -25,11 +26,12 @@ import lz4.block  # noqa: E402
 from UnityPy.helpers import TypeTreeHelper  # noqa: E402
 from UnityPy.helpers.Tpk import get_typetree_node  # noqa: E402
 from UnityPy.helpers.UnityVersion import UnityVersion  # noqa: E402
-from UnityPy.streams import EndianBinaryWriter  # noqa: E402
+from UnityPy.streams import EndianBinaryReader, EndianBinaryWriter  # noqa: E402
 
 UNITY = "2022.3.10f1"
 WINDOWS = 19
 GAME_OBJECT, TRANSFORM, MATERIAL, MESH, AVATAR, ANIMATOR, SKINNED_MESH_RENDERER, RECT_TRANSFORM = 1, 4, 21, 43, 90, 95, 137, 224
+ANIMATION_CLIP = 74
 
 
 def ptr(path_id, file_id=0):
@@ -58,8 +60,8 @@ def transform(owner, father=0, children=(), position=(0, 0, 0), rotation=(0, 0, 
     }
 
 
-def tree_of(class_id):
-    node = get_typetree_node(class_id, UnityVersion.from_str(UNITY))
+def tree_of(class_id, version=UNITY):
+    node = get_typetree_node(class_id, UnityVersion.from_str(version))
     for index, one in enumerate(node.traverse()):
         one.m_Index = index
         one.m_TypeFlags = one.m_TypeFlags or 0
@@ -81,6 +83,19 @@ def blank(node):
     return {child.m_Name: blank(child) for child in node.m_Children}
 
 
+def filled(node):
+    """A value of the type with one entry in each list, and no number that is zero."""
+    if node.m_Type == "string":
+        return "other"
+    if node.m_Type == "TypelessData":
+        return b"data!"
+    if node.m_Type in TypeTreeHelper.FUNCTION_READ_MAP:
+        return 1
+    if node.m_Children[0].m_Type == "Array":
+        return [filled(node.m_Children[0].m_Children[1])]
+    return {child.m_Name: filled(child) for child in node.m_Children}
+
+
 def renderer(owner, mesh, bones, root=0):
     return {
         **blank(tree_of(SKINNED_MESH_RENDERER)),
@@ -99,8 +114,9 @@ def animator(owner, avatar_id):
     }
 
 
-def avatar(name, human=(), skeleton=()):
+def avatar(name, human=(), skeleton=(), tos=()):
     out = blank(tree_of(AVATAR))
+    out["m_TOS"] = [(zlib.crc32(path.encode()), path) for path in tos]
     out["m_Name"] = name
     tree = tree_of(AVATAR)
     human_type = next(node for node in tree.traverse() if node.m_Type == "HumanBone")
@@ -113,6 +129,22 @@ def avatar(name, human=(), skeleton=()):
         {**blank(skeleton_type), "m_Name": bone, "m_ParentName": parent}
         for bone, parent in skeleton
     ]
+    return out
+
+
+def clip(name, bindings=(), version=UNITY, **curves):
+    """`bindings` are (path, class), and `curves` the paths of each list of curves. All else has
+    something in it too, which must not be taken for a path."""
+    out = filled(tree_of(ANIMATION_CLIP, version))
+    out["m_Name"] = name
+    binding = out["m_ClipBindingConstant"]["genericBindings"][0]
+    kind = "typeID" if "typeID" in binding else "classID"
+    out["m_ClipBindingConstant"]["genericBindings"] = [
+        {**binding, "path": zlib.crc32(path.encode()), kind: class_id} for path, class_id in bindings
+    ]
+    for field, key in unity_assets.TRANSFORM_CURVES.items():
+        if field in out:
+            out[field] = [{**out[field][0], key: path} for path in curves.get(field, ())]
     return out
 
 
@@ -329,6 +361,96 @@ def fixtures():
     )
 
 
+    # Both hands have one name and different paths, and both fingers have one path. 18 is not below an
+    # Animator. The second clip has its paths as text, and the last is cut off.
+    yield (
+        "clips.assets",
+        serialized(
+            [
+                (1, GAME_OBJECT, game_object("Hero", [11, 21])),
+                (2, GAME_OBJECT, game_object("LeftArm", [12])),
+                (3, GAME_OBJECT, game_object("RightArm", [13])),
+                (4, GAME_OBJECT, game_object("Hand", [14])),
+                (5, GAME_OBJECT, game_object("Hand", [15])),
+                (6, GAME_OBJECT, game_object("Finger", [16])),
+                (7, GAME_OBJECT, game_object("Finger", [17])),
+                (8, GAME_OBJECT, game_object("Loose", [18])),
+                (11, TRANSFORM, transform(1, children=[12, 13])),
+                (12, TRANSFORM, transform(2, 11, children=[14])),
+                (13, TRANSFORM, transform(3, 11, children=[15])),
+                (14, TRANSFORM, transform(4, 12, children=[16, 17])),
+                (15, TRANSFORM, transform(5, 13)),
+                (16, TRANSFORM, transform(6, 14)),
+                (17, TRANSFORM, transform(7, 14)),
+                (18, TRANSFORM, transform(8)),
+                (21, ANIMATOR, animator(1, 31)),
+                (31, AVATAR, avatar("Generic")),
+                (
+                    51,
+                    ANIMATION_CLIP,
+                    clip(
+                        "Wave",
+                        [
+                            ("LeftArm/Hand", TRANSFORM),
+                            ("LeftArm/Hand", SKINNED_MESH_RENDERER),
+                            ("LeftArm/Hand", TRANSFORM),
+                            ("RightArm/Hand", TRANSFORM),
+                            ("LeftArm/Hand/Finger", TRANSFORM),
+                            ("", ANIMATOR),
+                            ("Hand", TRANSFORM),
+                            ("Loose", TRANSFORM),
+                        ],
+                    ),
+                ),
+                (
+                    52,
+                    ANIMATION_CLIP,
+                    clip(
+                        "Legacy",
+                        m_RotationCurves=["LeftArm"],
+                        m_CompressedRotationCurves=["RightArm"],
+                        m_EulerCurves=["LeftArm"],
+                        m_PositionCurves=["RightArm/Hand"],
+                        m_ScaleCurves=["Gone"],
+                    ),
+                ),
+                (53, ANIMATION_CLIP, bytes(6)),
+            ],
+            typetrees=False,
+        ),
+    )
+
+    # A clip without the hierarchy it is for. Only the Avatar knows the text of a path.
+    yield (
+        "clip_only.assets",
+        serialized(
+            [
+                (31, AVATAR, avatar("Human", tos=["Hips", "Hips/Spine"])),
+                (51, ANIMATION_CLIP, clip("Idle", [("Hips/Spine", TRANSFORM), ("Hips/Tail", TRANSFORM)])),
+            ]
+        ),
+    )
+
+
+def check_clip_layouts():
+    """Every layout of a clip, against what UnityPy reads of it as a whole."""
+    for version in ("5.0.0f4", "5.3.0f4", "5.6.0f3", "2018.4.0f1", "2022.1.0f1", UNITY, "6000.0.1f1", "6000.5.0f1"):
+        for endian in "<>":
+            node = tree_of(ANIMATION_CLIP, version)
+            value = clip("Any", [("A/B", TRANSFORM), ("C", ANIMATOR)], version, m_RotationCurves=["A/B", "D"])
+            writer = EndianBinaryWriter(endian=endian)
+            TypeTreeHelper.write_typetree(value, node, writer)
+            data = writer.bytes
+            whole = TypeTreeHelper.read_typetree(
+                node, EndianBinaryReader(data, endian), byte_size=len(data), check_read=True
+            )
+            assert whole["m_ClipBindingConstant"]["genericBindings"][1]["path"] == zlib.crc32(b"C"), version
+            found = unity_assets.clip(unity_assets.ClipReader(EndianBinaryReader(data, endian)).read(node))
+            expected = [("A/B", [TRANSFORM], "A/B"), ("D", [TRANSFORM], "D"), ("C", [ANIMATOR], None)]
+            expected = [[zlib.crc32(path.encode()), *rest] for path, *rest in expected]
+            assert found == {"name": "Any", "paths": expected}, (version, endian, found)
+
+
 def error_cases():
     plain = serialized([(1, GAME_OBJECT, game_object("A"))])
     yield "not_unity", b"no such file" * 40
@@ -380,6 +502,7 @@ def compare(name, data):
 
 
 def main():
+    check_clip_layouts()
     for name, data in fixtures():
         out = run(data)
         assert out == run(data), name

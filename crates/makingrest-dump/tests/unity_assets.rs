@@ -422,6 +422,125 @@ fn avatars_keep_unique_human_mappings_and_generic_rigs() {
     assert_eq!(codes(&graph), ["unresolved_reference"]);
 }
 
+/// The entry of a path in `path_list`.
+#[track_caller]
+fn listed<'a>(clip: &'a Node, path: &str) -> &'a Value {
+    let list = clip.properties["path_list"].as_array().unwrap();
+    list.iter().find(|one| one["path"] == path).unwrap()
+}
+
+#[test]
+fn clips_are_linked_only_by_a_whole_path_that_one_transform_has() {
+    let out = output("clips.assets");
+    let graph = graph_of(&out).graph;
+    let wave = object(&graph, &out, 0, 51);
+    assert_eq!((&*wave.class, &*wave.name), ("AnimationClip", "Wave"));
+    // Both are named Hand.
+    assert_eq!(to(&graph, &wave.key, "animation_path"), [14, 15]);
+    assert_eq!(wave.properties["paths"], 6);
+    assert_eq!(wave.properties["linked_paths"], 2);
+    assert_eq!(
+        wave.properties["unlinked_paths"],
+        json!({"ambiguous": 1, "empty": 1, "unmatched": 2})
+    );
+    let hand = listed(wave, "LeftArm/Hand");
+    assert_eq!(hand["classes"], json!([4, 137]));
+    assert!(hand.get("resolution").is_none());
+    assert_eq!(
+        listed(wave, "LeftArm/Hand/Finger")["resolution"],
+        "ambiguous"
+    );
+    // No text is known of the name alone, or of what is not below an Animator.
+    let list = wave.properties["path_list"].as_array().unwrap();
+    let unknown = list.iter().filter(|one| one.get("path").is_none());
+    let unknown: Vec<_> = unknown.map(|one| &one["resolution"]).collect();
+    assert_eq!(unknown, ["empty", "unmatched", "unmatched"]);
+
+    let legacy = object(&graph, &out, 0, 52);
+    assert_eq!(to(&graph, &legacy.key, "animation_path"), [12, 13, 15]);
+    assert_eq!(listed(legacy, "Gone")["resolution"], "unmatched");
+
+    let broken = object(&graph, &out, 0, 53);
+    assert_eq!(broken.class, "AnimationClip");
+    assert_eq!(broken.properties["undecoded"], "malformed");
+    assert_eq!(
+        codes(&graph),
+        ["object_undecoded", "animation_path_unlinked"]
+    );
+
+    // A path is only evidence for its Transform.
+    let others = graph.edges.iter().filter(|edge| {
+        [&wave.key, &legacy.key].contains(&&edge.from) && edge.kind != "animation_path"
+    });
+    assert_eq!(others.count(), 0);
+}
+
+#[test]
+fn a_clip_without_a_hierarchy_of_its_own_is_not_linked() {
+    let out = output("clip_only.assets");
+    let graph = graph_of(&out).graph;
+    let clip = object(&graph, &out, 0, 51);
+    assert_eq!(
+        clip.properties["unlinked_paths"],
+        json!({"no_hierarchy": 2})
+    );
+    // The Avatar has the text of one.
+    assert_eq!(listed(clip, "Hips/Spine")["resolution"], "no_hierarchy");
+    assert_eq!(codes(&graph), ["animation_path_unlinked"]);
+
+    // The hierarchy is in another file of the bundle.
+    let mut out = output("clips.assets");
+    let files = out["result"]["files"].as_array_mut().unwrap();
+    let mut other = files[0].clone();
+    for (name, list) in other.as_object_mut().unwrap() {
+        if list.is_array() && name != "clips" {
+            *list = json!([]);
+        }
+    }
+    other["name"] = json!("CAB-clips");
+    other["sha256"] = json!("a".repeat(64));
+    files[0]["clips"] = json!([]);
+    files.push(other);
+    let graph = graph_of(&out).graph;
+    let wave = object(&graph, &out, 1, 51);
+    assert_eq!(wave.properties["linked_paths"], 0);
+    assert_eq!(wave.properties["unlinked_paths"]["other_file"], 2);
+    assert!(graph.edges.iter().all(|edge| edge.kind != "animation_path"));
+}
+
+#[test]
+fn another_animator_with_the_same_path_makes_it_ambiguous() {
+    let mut out = output("clips.assets");
+    let file = &mut out["result"]["files"][0];
+    // 18 is renamed and moved below an Animator of its own, on 13.
+    file["game_objects"][7]["name"] = json!("LeftArm");
+    file["transforms"][7]["father"] = json!([0, 13]);
+    let mut animator = file["animators"][0].clone();
+    animator["path_id"] = json!(22);
+    animator["game_object"] = json!([0, 3]);
+    file["animators"].as_array_mut().unwrap().push(animator);
+    let graph = graph_of(&out).graph;
+    let legacy = object(&graph, &out, 0, 52);
+    assert_eq!(to(&graph, &legacy.key, "animation_path"), [13, 15]);
+    assert_eq!(listed(legacy, "LeftArm")["resolution"], "ambiguous");
+}
+
+#[test]
+fn the_paths_of_a_large_clip_are_listed_only_in_part() {
+    let mut out = output("clip_only.assets");
+    let text = "\u{1}".repeat(300);
+    let few: Vec<_> = (1..=500).map(|hash| json!([hash, [4], text])).collect();
+    let many: Vec<_> = (1..=500).map(|hash| json!([hash, [4], null])).collect();
+    for (paths, listed) in [(few, 4), (many, 64)] {
+        out["result"]["files"][0]["clips"][0]["paths"] = json!(paths);
+        let graph = graph_of(&out).graph;
+        let clip = object(&graph, &out, 0, 51);
+        assert_eq!(clip.properties["paths"], 500);
+        let list = clip.properties["path_list"].as_array().unwrap();
+        assert_eq!(list.len(), listed);
+    }
+}
+
 #[test]
 fn keys_depend_on_the_content_and_not_on_the_name_of_a_file() {
     let mut out = output("rig.bundle");

@@ -1,5 +1,5 @@
-"""Reads the GameObjects, Transforms, SkinnedMeshRenderers, and the bones of Meshes of a Unity bundle
-or serialized file with UnityPy.
+"""Reads the GameObjects, Transforms, SkinnedMeshRenderers, Avatars, Animators, the bones of Meshes, and
+the paths that AnimationClips move of a Unity bundle or serialized file with UnityPy.
 
     python.exe -I -B unity_assets.py <input> <output.json>
 
@@ -22,6 +22,7 @@ import os
 import struct
 import sys
 import types
+import zlib
 
 SCHEMA = 1
 UNITYPY = "a1144d091088ccdb3f137c7071b9664735c8fbad"
@@ -39,6 +40,8 @@ MAX_TREE_NODES = 2_000_000
 MAX_OBJECT = 16 * 1024 * 1024
 # Objects that are read. The registry takes no more nodes than this, and a renderer can make two.
 MAX_DECODED = 250_000
+# Different paths in each AnimationClip, of all clips together.
+MAX_CLIP_PATHS = 2_000_000
 MAX_TEXT = 1000
 
 # Unity 5.0 is the first release with 15. Before 12, TypeTrees are not stored as blobs.
@@ -48,6 +51,7 @@ NEWEST_FORMAT = 26
 GAME_OBJECT = 1
 TRANSFORM = 4
 MESH = 43
+ANIMATION_CLIP = 74
 AVATAR = 90
 ANIMATOR = 95
 SKINNED_MESH_RENDERER = 137
@@ -104,6 +108,7 @@ class Budget:
 unpacked = Budget(MAX_UNPACKED, "bytes of unpacked data")
 tree_nodes = Budget(MAX_TREE_NODES, "TypeTree nodes")
 decoded = Budget(MAX_DECODED, "GameObjects, Transforms, renderers, and Meshes")
+clip_paths = Budget(MAX_CLIP_PATHS, "paths in AnimationClips")
 
 
 def load_unitypy():
@@ -409,6 +414,15 @@ def mesh(tree):
     }
 
 
+def clip(tree):
+    """A path is [the CRC-32 that bindings have of it, the classes it is bound for, its text]. The
+    text is null unless a curve of the clip has it."""
+    return {
+        "name": plain(tree["m_Name"]),
+        "paths": [[path, sorted(classes), known] for path, (classes, known) in tree["paths"].items()],
+    }
+
+
 # The list of the output that a class is in, and what makes an entry of it.
 CLASSES = {
     GAME_OBJECT: ("game_objects", game_object),
@@ -418,6 +432,7 @@ CLASSES = {
     MESH: ("meshes", mesh),
     AVATAR: ("avatars", avatar),
     ANIMATOR: ("animators", animator),
+    ANIMATION_CLIP: ("clips", clip),
 }
 
 
@@ -432,6 +447,172 @@ def read_mesh(node, reader, asset):
         if needed <= tree.keys():
             break
     return tree
+
+
+# The curves of a clip that move Transforms, and where each has its path.
+TRANSFORM_CURVES = {
+    "m_RotationCurves": "path",
+    "m_CompressedRotationCurves": "m_Path",
+    "m_EulerCurves": "path",
+    "m_PositionCurves": "path",
+    "m_ScaleCurves": "path",
+}
+SIZES = {
+    **dict.fromkeys(("SInt8", "UInt8", "char", "bool"), 1),
+    **dict.fromkeys(("short", "SInt16", "unsigned short", "UInt16"), 2),
+    **dict.fromkeys(("int", "SInt32", "unsigned int", "UInt32", "Type*", "float"), 4),
+    **dict.fromkeys(("long long", "SInt64", "unsigned long long", "UInt64", "FileSize", "double"), 8),
+}
+
+
+def is_aligned(node):
+    return TypeTreeHelper.metaflag_is_aligned(node.m_MetaFlag)
+
+
+def item_of(node):
+    """What a list has, or None if the node is not a list."""
+    children = node.m_Children
+    return children[0].m_Children[1] if children and children[0].m_Type == "Array" else None
+
+
+class ClipReader:
+    """Reads the paths of an AnimationClip. Everything else is stepped over, as its samples can be
+    most of a file. Places are the same as those of TypeTreeHelper.read_value."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.sizes = {}
+        self.paths = {}
+
+    def read(self, node):
+        name = None
+        for child in node.m_Children:
+            if child.m_Name == "m_Name":
+                name = self.reader.read_aligned_string()
+            elif child.m_Name in TRANSFORM_CURVES:
+                self.curves(child, TRANSFORM_CURVES[child.m_Name])
+            elif child.m_Name == "m_ClipBindingConstant":
+                for part in child.m_Children:
+                    if part.m_Name == "genericBindings":
+                        self.bindings(part)
+                        # Only other objects and the events come after it.
+                        return {"m_Name": name, "paths": self.paths}
+                    self.skip(part)
+            else:
+                self.skip(child)
+        raise malformed("the TypeTree lacks a field that this class has")
+
+    def add(self, path, class_id, known=None):
+        if path not in self.paths:
+            clip_paths.take(1)
+            self.paths[path] = (set(), known)
+        classes, old = self.paths[path]
+        classes.add(class_id)
+        if old is None and known is not None:
+            self.paths[path] = (classes, known)
+
+    def move(self, size):
+        if size < 0 or size > self.reader.Length - self.reader.Position:
+            raise malformed("the data is cut off")
+        self.reader.Position += size
+
+    def align(self):
+        self.move(-self.reader.Position % 4)
+
+    def count(self):
+        count = self.reader.read_int()
+        if count < 0:
+            raise malformed("a list has a negative length")
+        return count
+
+    def end(self, node, start):
+        """Where a value ends that starts at `start`, counted from a multiple of 4. None if that
+        depends on the data."""
+        size = SIZES.get(node.m_Type)
+        if size is not None:
+            start += size
+        elif node.m_Type in TypeTreeHelper.FUNCTION_READ_MAP or item_of(node) is not None:
+            return None
+        else:
+            for child in node.m_Children:
+                start = self.end(child, start)
+                if start is None:
+                    return None
+        return start + (-start % 4 if is_aligned(node) else 0)
+
+    def skip(self, node, align=True):
+        if node.m_Type in SIZES:
+            self.move(SIZES[node.m_Type])
+        elif node.m_Type == "string":
+            self.reader.read_aligned_string()
+        elif node.m_Type == "TypelessData":
+            self.move(self.count())
+        elif node.m_Type.startswith(("ReferencedObject", "ManagedReferences")):
+            raise unsupported("an AnimationClip has managed references")
+        elif item_of(node) is not None:
+            self.skip_items(item_of(node), self.count())
+            if is_aligned(node.m_Children[0]):
+                self.align()
+        else:
+            for child in node.m_Children:
+                self.skip(child)
+        if align and is_aligned(node):
+            self.align()
+
+    def skip_items(self, item, count):
+        if id(item) not in self.sizes:
+            self.sizes[id(item)] = self.end(item, 0)
+        size = self.sizes[id(item)]
+        if item.m_Type in SIZES:
+            self.move(SIZES[item.m_Type] * count)
+        elif size is not None and size % 4 == 0 and self.reader.Position % 4 == 0:
+            self.move(size * count)
+        else:
+            for _ in range(count):
+                self.skip(item, align=False)
+        # UnityPy aligns once after all of them.
+        if is_aligned(item):
+            self.align()
+
+    def curves(self, node, name):
+        item = item_of(node)
+        for _ in range(self.count()):
+            for child in item.m_Children:
+                if child.m_Name != name:
+                    self.skip(child)
+                    continue
+                path = self.reader.read_aligned_string()
+                known, note = text(path)
+                path = zlib.crc32(path.encode("utf-8", "surrogateescape"))
+                self.add(path, TRANSFORM, known if note is None else None)
+        if is_aligned(node) or is_aligned(node.m_Children[0]):
+            self.align()
+
+    def bindings(self, node):
+        """Takes two numbers out of each binding. Before Unity 5.6, `typeID` is `classID`."""
+        item = item_of(node)
+        layout, at = self.reader.endian, 0
+        taken = []
+        for child in item.m_Children:
+            end = self.end(child, at)
+            if end is None:
+                raise unsupported("the bindings of an AnimationClip have no fixed size")
+            letter = {"path": "I", "classID": "H", "typeID": "i"}.get(child.m_Name)
+            if letter is None:
+                layout += f"{end - at}x"
+            elif end - at != struct.calcsize("=" + letter):
+                raise unsupported("the bindings of an AnimationClip have another layout")
+            else:
+                layout += letter
+                taken.append(child.m_Name)
+            at = end
+        if len(taken) != 2 or taken[0] != "path" or at % 4:
+            raise unsupported("the bindings of an AnimationClip have another layout")
+        size = self.count() * at
+        if self.reader.Position % 4 or size > self.reader.Length - self.reader.Position:
+            raise malformed("the data is cut off")
+        for path, class_id in struct.iter_unpack(layout, self.reader.read_bytes(size)):
+            self.add(path, class_id)
 
 
 def read_object(asset, item, data, checked):
@@ -452,6 +633,8 @@ def read_object(asset, item, data, checked):
     own = EndianBinaryReader(data[item.byte_start : item.byte_start + item.byte_size], asset.header.endian)
     if item.class_id == MESH:
         tree = read_mesh(node, own, asset)
+    elif item.class_id == ANIMATION_CLIP:
+        tree = ClipReader(own).read(node)
     else:
         tree = TypeTreeHelper.read_typetree(
             node, own, as_dict=True, byte_size=item.byte_size, check_read=True, assetsfile=asset
@@ -497,6 +680,7 @@ def read_serialized(name, data, parent):
         "meshes": [],
         "avatars": [],
         "animators": [],
+        "clips": [],
         "failed": [],
     }
     classes = {}
