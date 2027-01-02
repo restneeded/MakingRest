@@ -19,12 +19,14 @@ use makingrest_access::unity::{
 };
 use makingrest_access::{
     ComparePage, ComparePlan, Comparison, DiffFilter, IndexedLayout, ManagedSnapshot, NativeAccess,
-    NativeWatch, NativeWatchPlan, PropertyRequest, Snapshot, Tape, TapeLabels, TargetIdentity,
-    TournamentRequest, UnrealLayout, UnrealPage, WatchFrame, WatchPlan, check_ref_depth,
-    classify_properties, compare_bases, compare_tape, decode, indexed_minidump_unsupported,
-    inspect_unreal_object, managed_paths, managed_refs, native_probe_unsupported, open_entry_probe,
-    open_native_probe, parse_path_offsets, record_bases, resolve_indexed, run_tournament,
-    unreal_minidump_unsupported, unreal_refs, watch_managed, watch_native,
+    NativeWatch, NativeWatchPlan, PropertyRequest, RobloxLayout, Snapshot, Tape, TapeLabels,
+    TargetIdentity, TournamentRequest, UnrealLayout, UnrealPage, WatchFrame, WatchPlan,
+    check_ref_depth, classify_properties, compare_bases, compare_tape, decode,
+    indexed_minidump_unsupported, inspect_unreal_object, managed_paths, managed_refs,
+    native_probe_unsupported, open_entry_probe, open_native_probe, parse_path_offsets,
+    read_roblox_camera, read_roblox_character, record_bases, resolve_indexed,
+    roblox_minidump_unsupported, run_tournament, unreal_minidump_unsupported, unreal_refs,
+    watch_managed, watch_native,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -316,6 +318,24 @@ pub enum MemCmd {
     /// Read entities of a flat array by index and serial, by a layout file.
     #[command(subcommand)]
     Indexed(MemIndexedCmd),
+    /// Read a generation-safe Roblox Character/RootPart or CurrentCamera by an explicit layout.
+    #[command(subcommand)]
+    Roblox(MemRobloxCmd),
+}
+
+#[derive(Subcommand)]
+pub enum MemRobloxCmd {
+    Character(MemRobloxArgs),
+    Camera(MemRobloxArgs),
+}
+
+#[derive(Args)]
+pub struct MemRobloxArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Explicit Roblox pointer, parent, class, generation and CFrame layout JSON.
+    #[arg(long)]
+    pub layout: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -1016,6 +1036,8 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Unreal(MemUnrealCmd::Object(args)) => unreal_object(args),
         MemCmd::Unreal(MemUnrealCmd::Refs(args)) => unreal_object_refs(args),
         MemCmd::Indexed(MemIndexedCmd::Entity(args)) => indexed_entity(args),
+        MemCmd::Roblox(MemRobloxCmd::Character(args)) => roblox_character(args),
+        MemCmd::Roblox(MemRobloxCmd::Camera(args)) => roblox_camera(args),
     }
 }
 
@@ -1478,6 +1500,36 @@ fn indexed_entity(args: MemIndexedArgs) -> Result<ExitCode, TypedFailure> {
         "provider": target.provider,
         "result": result,
     }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn roblox_character(args: MemRobloxArgs) -> Result<ExitCode, TypedFailure> {
+    if args.target.root.trim().eq_ignore_ascii_case("minidump") {
+        return Err(roblox_minidump_unsupported());
+    }
+    let layout = RobloxLayout::parse(&read_layout(&args.layout)?)?;
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let result = read_roblox_character(target.root.as_ref(), &layout)?;
+    common::print_json(
+        &json!({"ok": true, "pid": pid, "provider": target.provider, "result": result}),
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn roblox_camera(args: MemRobloxArgs) -> Result<ExitCode, TypedFailure> {
+    if args.target.root.trim().eq_ignore_ascii_case("minidump") {
+        return Err(roblox_minidump_unsupported());
+    }
+    let layout = RobloxLayout::parse(&read_layout(&args.layout)?)?;
+    let (pid, root) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    let target = common::open_snapshot_root(root, pid, args.target.dma_root.as_deref())?;
+    let result = read_roblox_camera(target.root.as_ref(), &layout)?;
+    common::print_json(
+        &json!({"ok": true, "pid": pid, "provider": target.provider, "result": result}),
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 

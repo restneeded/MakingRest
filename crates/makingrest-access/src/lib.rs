@@ -13,6 +13,7 @@ pub mod managed_snapshot;
 pub mod managed_watch;
 pub mod native_probe;
 pub mod property;
+pub mod roblox_runtime;
 pub mod roots;
 pub mod scene;
 pub mod snapshot;
@@ -60,6 +61,10 @@ pub use property::{
     ActionExpectation, Direction, PropertyCandidate, PropertyChange, PropertyClass,
     PropertyFinding, PropertyGroup, PropertyOutcome, PropertyRejection, PropertyReport,
     PropertyRequest, PropertySemantic, PropertyType, classify_properties,
+};
+pub use roblox_runtime::{
+    RobloxCamera, RobloxCharacter, RobloxLayout, read_roblox_camera, read_roblox_character,
+    roblox_minidump_unsupported,
 };
 pub use roots::process::ProcessRoot;
 pub use roots::{
