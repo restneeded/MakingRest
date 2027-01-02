@@ -1,6 +1,6 @@
 //! `makingrest-wb artifact import|status|inspect`: engine dumps, Roblox files, Unreal
-//! and IDA mappings, UE4SS reflection dumps, and Source 2 schemas, roots, buttons, and
-//! interfaces in the semantic registry.
+//! and IDA mappings, UE4SS reflection dumps, Source 2 schemas, roots, buttons, and
+//! interfaces, and plain lists of named offsets in the semantic registry.
 //!
 //! An import says what a file contains, not what is true of a running game. So it writes no
 //! facts, and the only validation it adds is what kind of import it is.
@@ -13,6 +13,7 @@ use makingrest_bindb::registry::{
     EdgeFilter, ImportContext, NodeFilter, Outcome, Page, Paged, Validation,
 };
 use makingrest_dump::cs2_dumper::Feed;
+use makingrest_dump::named_offsets::{self, OffsetMode};
 use makingrest_dump::objectdump::{self, AddressMode};
 use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
@@ -49,11 +50,15 @@ const SOURCE2_ROOTS_KIND: &str = "source2_roots";
 /// The kind of an artifact made from the schemas that cs2-dumper writes of one module.
 const CS2_DUMPER_KIND: &str = "cs2_dumper_schema";
 
+/// The kind of an artifact made from a plain list of named numbers.
+const NAMED_OFFSETS_KIND: &str = "named_offsets";
+
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
     /// Store an engine dump, a Roblox place or model, Unreal or IDA mappings, a .jmap file, a
-    /// UE4SS object dump, or Source 2 schemas, roots, buttons, or interfaces as an immutable
-    /// artifact with its semantic graph. Writes no facts: `dump import` does that.
+    /// UE4SS object dump, Source 2 schemas, roots, buttons, or interfaces, or a plain list of
+    /// named offsets as an immutable artifact with its semantic graph. Writes no facts:
+    /// `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -82,28 +87,35 @@ pub struct ImportArgs {
     /// A JSON or text dump, a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, .idmap, or .jmap file, a
     /// UE4SS_ObjectDump.txt, a schemas.json of DumpSource2, or an offsets.json, offsets.hpp,
     /// buttons.json, interfaces.json, or client_dll.json (or that of another module) of
-    /// cs2-dumper, of up to 64 MiB. Only this file is read, not those next to it.
+    /// cs2-dumper, or an INI or text file of named offsets, of up to 64 MiB. Only this file is
+    /// read, not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is. The buttons.json and interfaces.json of cs2-dumper need it, since nothing
-    /// in them tells them apart.
+    /// in them tells them apart, and so does a list of named offsets.
     #[arg(long, value_enum, default_value = "auto")]
     format: Format,
     /// What the function addresses of a UE4SS object dump are, since the file does not say so.
     #[arg(long, value_enum, default_value = "auto")]
     ue4ss_address_mode: Ue4ssAddressMode,
+    /// What all values of a named-offsets file are, since it does not say so. That format needs
+    /// it, and no other one takes it.
+    #[arg(long, value_enum)]
+    offset_mode: Option<NamedOffsetMode>,
     #[arg(long)]
     game: String,
     /// The module the dump describes, such as `GameAssembly.dll`. A .idmap or .jmap file,
     /// or a UE4SS object dump or Source 2 schemas with offsets or addresses, needs it. It must be
     /// the one that a .jmap file names, if it names one. For Source 2 roots and the files of
     /// cs2-dumper it is the one of the modules in the file that is imported, such as `client.dll`.
+    /// A list of named offsets needs it too.
     #[arg(long)]
     module: Option<String>,
     /// SHA-256 of that module. It must be the one the dump names, if it names one. One of
     /// this, --build, and --asset is needed when the dump names none. A .idmap or .jmap file,
-    /// Source 2 roots, any file of cs2-dumper, or a UE4SS object dump or Source 2 schemas with
-    /// offsets or addresses, always need this one, since those are only right for one module.
+    /// Source 2 roots, any file of cs2-dumper, a list of named offsets, or a UE4SS object dump or
+    /// Source 2 schemas with offsets or addresses, always need this one, since those are only right
+    /// for one module.
     #[arg(long, value_name = "SHA256", value_parser = parse_sha256)]
     binary: Option<String>,
     /// The build as the game names it.
@@ -136,7 +148,7 @@ pub enum Format {
     /// like that of one or the file begins like one, Source 2 roots if it is named or begins like
     /// those, Source 2 schemas of DumpSource2 or cs2-dumper if it begins like those, and an engine
     /// dump otherwise. The buttons and interfaces of cs2-dumper are refused, since they need their
-    /// own format. Whether a Roblox file is binary or XML depends on how it begins, whatever
+    /// own format. A list of named offsets is never detected. Whether a Roblox file is binary or XML depends on how it begins, whatever
     /// its name is.
     Auto,
     Engine,
@@ -179,6 +191,28 @@ pub enum Format {
     /// only the one of --module is imported. It needs --binary too. The addresses are not checked.
     #[value(name = "cs2-dumper-interfaces")]
     Cs2DumperInterfaces,
+    /// An INI or text file with only [sections], comments, and lines like `name = 0x10`,
+    /// `name: 16`, or `name 16`. A number without 0x is decimal. It needs --module, --binary, and
+    /// --offset-mode. Any other line refuses the file. The values are not checked.
+    NamedOffsets,
+}
+
+/// What all values of a list of named offsets are.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NamedOffsetMode {
+    /// From the base of the --module. Each is a global.
+    Rva,
+    /// From the start of an object. Each is a member, and no RVA is made of it.
+    Offset,
+}
+
+impl From<NamedOffsetMode> for OffsetMode {
+    fn from(mode: NamedOffsetMode) -> Self {
+        match mode {
+            NamedOffsetMode::Rva => Self::Rva,
+            NamedOffsetMode::Offset => Self::Offset,
+        }
+    }
 }
 
 /// How UE4SS was set when it made an object dump.
@@ -270,6 +304,12 @@ pub fn run(cmd: ArtifactCmd) -> WbResult<ExitCode> {
 }
 
 fn import(args: ImportArgs) -> WbResult<Value> {
+    if args.offset_mode.is_some() && args.format != Format::NamedOffsets {
+        return Err(TypedFailure::invalid_argument(
+            "--offset-mode is only for a list of named offsets",
+            "leave it out, or pass --format named-offsets",
+        ));
+    }
     let bytes = read_source(&args.file)?;
     let sha256 = sha256_hex(&bytes);
     let size = bytes.len() as u64;
@@ -289,6 +329,9 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         }
         Format::Cs2DumperInterfaces => {
             cs2_dumper_flat_content(&bytes, args.module.as_deref(), Feed::Interfaces)?
+        }
+        Format::NamedOffsets => {
+            named_offsets_content(&bytes, args.module.as_deref(), args.offset_mode)?
         }
         Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
         Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
@@ -689,6 +732,34 @@ fn cs2_dumper_flat_content(bytes: &[u8], module: Option<&str>, feed: Feed) -> Wb
         // Nothing has compared the addresses with the module.
         classification: Check::ImportedCandidate,
         adapter,
+        graph,
+    })
+}
+
+fn named_offsets_content(
+    bytes: &[u8],
+    module: Option<&str>,
+    mode: Option<NamedOffsetMode>,
+) -> WbResult<Content> {
+    let mode = mode.ok_or_else(|| {
+        TypedFailure::invalid_argument(
+            "the file does not say what its values are",
+            "pass --offset-mode rva if they are from the base of the module, or offset if they are from the start of an object",
+        )
+    })?;
+    let graph = named_offsets::parse(bytes, module.ok_or_else(needs_module)?, mode.into())?;
+    Ok(Content {
+        kind: NAMED_OFFSETS_KIND,
+        engine: json!("unknown"),
+        binary_id: None,
+        // The file does not name its tool or version.
+        tool: "named-text".into(),
+        version: "unknown".into(),
+        needs_asset: false,
+        needs_binary: true,
+        // Nothing has compared the values with the module.
+        classification: Check::ImportedCandidate,
+        adapter: named_offsets::adapter(),
         graph,
     })
 }

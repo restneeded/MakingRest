@@ -8,6 +8,7 @@ pub mod il2cpp;
 pub mod import;
 pub mod jmap;
 pub mod model;
+pub mod named_offsets;
 pub mod objectdump;
 pub mod registry;
 pub mod roblox;

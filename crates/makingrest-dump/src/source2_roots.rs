@@ -558,7 +558,7 @@ fn graph(contents: &Contents, module: &Module, file_bytes: usize) -> Projection 
     out
 }
 
-fn node(out: &mut Projection, key: &str, class: &str, name: &str, properties: Value) {
+pub(crate) fn node(out: &mut Projection, key: &str, class: &str, name: &str, properties: Value) {
     let properties = match properties {
         Value::Object(properties) => properties.into_iter().collect(),
         _ => Default::default(),
@@ -572,7 +572,7 @@ fn node(out: &mut Projection, key: &str, class: &str, name: &str, properties: Va
     });
 }
 
-fn edge(out: &mut Projection, from: &str, to: &str, ordinal: usize) {
+pub(crate) fn edge(out: &mut Projection, from: &str, to: &str, ordinal: usize) {
     out.edges.push(Edge {
         from: from.into(),
         kind: "contains".into(),

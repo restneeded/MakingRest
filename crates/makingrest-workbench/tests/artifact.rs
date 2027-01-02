@@ -659,11 +659,11 @@ fn a_read_only_roblox_file_is_imported_and_not_changed() {
         ("place.rbxlx", roblox_xml().into_bytes()),
         ("place.rbxl", roblox_binary("values-zstd.rbxl")),
     ] {
-        import_read_only(name, &bytes);
+        import_read_only_with(name, &bytes, &["--asset", "1"]);
     }
 }
 
-fn import_read_only(name: &str, bytes: &[u8]) {
+fn import_read_only_with(name: &str, bytes: &[u8], more: &[&str]) {
     let env = Env::new();
     let file = env.write(name, bytes);
     let set = |is_read_only: bool| {
@@ -672,7 +672,7 @@ fn import_read_only(name: &str, bytes: &[u8]) {
         std::fs::set_permissions(&file, permissions).unwrap();
     };
     set(true);
-    let (code, value) = env.run(&import_args(&file, &["--asset", "1"]));
+    let (code, value) = env.run(&import_args(&file, more));
     let is_kept = std::fs::metadata(&file).unwrap().permissions().readonly();
     // Windows does not delete a read-only file with the folder.
     set(false);
@@ -1971,4 +1971,162 @@ fn refused_cs2_dumper_buttons_and_interfaces_make_no_db() {
         env.refused(&import_args(&file, &args), code);
     }
     assert!(!env.path("binary.db").exists());
+}
+
+const NAMED_OFFSETS: &str = "; by hand\nbase = 4096\n[Globals]\nEntityList = 0x2000 ; list\n\
+    [Player]\nhealth: 0x3000\nEntityList 12288\n";
+
+/// The arguments that a list of named numbers needs, without the mode.
+fn named_args(binary: &str) -> Vec<&str> {
+    let args = ["--format", "named-offsets", "--module", "Game.exe"];
+    [&args[..], &["--binary", binary]].concat()
+}
+
+#[test]
+fn named_offsets_are_candidates_in_the_mode_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let file = env.write("offsets.ini", NAMED_OFFSETS);
+    let mut ids = Vec::new();
+    for (mode, class, kind) in [
+        ("rva", "global", "global"),
+        ("offset", "global_member", "member"),
+    ] {
+        let args = [&named_args(&binary)[..], &["--offset-mode", mode]].concat();
+        let stored = env.import(&file, &args);
+        assert_eq!(stored["created"], true);
+        assert_eq!(stored["classification"], "imported_candidate");
+        assert_eq!(
+            stored["identity"],
+            json!({"kind": "named_offsets", "game": GAME, "module": "Game.exe",
+                   "binary_sha256": binary})
+        );
+        assert_eq!(
+            stored["source"],
+            json!({"tool": "named-text", "version": "unknown", "name": "offsets.ini",
+                   "sha256": sha256_hex(NAMED_OFFSETS.as_bytes()), "bytes": NAMED_OFFSETS.len()})
+        );
+        assert_eq!(
+            stored["adapter"],
+            json!({"name": "named-offsets", "version": "1"})
+        );
+        let again = env.import(&file, &args);
+        assert_eq!(again["created"], false);
+        assert_eq!(id(&again), id(&stored));
+
+        let stored_id = id(&stored);
+        let list =
+            |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+        let nodes = list("nodes");
+        assert_eq!(nodes.len(), 8);
+        // The same name in two sections is two things.
+        for (section, value) in [("Globals", 0x2000), ("Player", 12288)] {
+            let key = format!("module:Game.exe/section:{section}/{kind}:EntityList");
+            let found = nodes.iter().find(|one| one["node"]["key"] == key).unwrap();
+            assert_eq!(found["node"]["class"], class);
+            let mut properties =
+                json!({"module": "Game.exe", "symbol": "EntityList", "section": section});
+            properties[mode] = json!(value);
+            assert_eq!(found["node"]["properties"], properties);
+        }
+        assert_eq!(list("edges").len(), 7);
+        let diagnostics = json!(list("diagnostics")).to_string();
+        assert!(diagnostics.contains("offset_mode_given"), "{diagnostics}");
+        let validations = list("validations");
+        assert_eq!(validations.len(), 1);
+        assert_eq!(validations[0]["validation"]["check"], "imported_candidate");
+        assert_eq!(validations[0]["validation"]["binary_sha256"], binary);
+        ids.push(stored_id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    let status = env.ok(&["status", "--game", GAME, "--module", "Game.exe"]);
+    assert_eq!(status["artifacts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn named_offsets_keep_the_source_and_binary_given() {
+    let env = Env::new();
+    let (one, other) = ("a".repeat(64), "b".repeat(64));
+    let file = env.write("offsets.txt", NAMED_OFFSETS);
+    let mode = ["--offset-mode", "rva"];
+    let first = env.import(&file, &[&named_args(&one)[..], &mode].concat());
+    let second = env.import(&file, &[&named_args(&other)[..], &mode].concat());
+    assert_ne!(id(&first), id(&second));
+    assert_eq!(first["graph_id"], second["graph_id"]);
+
+    let source = ["--source-tool", "my-dumper", "--source-version", "2.1"];
+    let third = env.import(&file, &[&named_args(&one)[..], &mode, &source].concat());
+    assert_eq!(third["source"]["tool"], "my-dumper");
+    assert_eq!(third["source"]["version"], "2.1");
+    assert_ne!(id(&first), id(&third));
+}
+
+#[test]
+fn refused_named_offsets_make_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let good = env.write("offsets.ini", NAMED_OFFSETS);
+    let named = named_args(&binary);
+    let rva = [&named[..], &["--offset-mode", "rva"]].concat();
+    let offset = [&named[..], &["--offset-mode", "offset"]].concat();
+
+    // Neither the mode nor the module is guessed.
+    env.refused(&import_args(&good, &named), "InvalidArgument");
+    let format = ["--format", "named-offsets", "--offset-mode", "rva"];
+    for args in [
+        &[][..],
+        &["--build", "1", "--asset", "2"],
+        &["--module", "Game.exe", "--build", "1"],
+        &["--binary", &binary],
+        &["--module", "bin/Game.exe", "--binary", &binary],
+    ] {
+        let args = [&format[..], args].concat();
+        env.refused(&import_args(&good, &args), "InvalidArgument");
+    }
+    // The format is never detected, and the mode is for no other one.
+    let of_game = ["--module", "Game.exe", "--binary", &binary];
+    let (exit, value) = env.run(&import_args(&good, &of_game));
+    assert_eq!(exit, 1, "{value}");
+    assert_error(&value);
+    let dump = env.fixture("zircon-mini.json");
+    let args = ["--build", "1", "--offset-mode", "rva"];
+    env.refused(&import_args(&dump, &args), "InvalidArgument");
+
+    for (text, args, code) in [
+        ("", &rva, "Invalid"),
+        ("; nothing\n[Globals]\n", &rva, "Invalid"),
+        ("a = 0x10\nthis is not a value", &rva, "Invalid"),
+        ("a = -16", &offset, "Invalid"),
+        ("a = 16\na = 32", &rva, "Contradictory"),
+        ("a = 0x140001000", &rva, "Absolute"),
+        ("a = 0x140001000", &offset, "Overflow"),
+        (CS2_BUTTONS, &rva, "Invalid"),
+    ] {
+        let file = env.write("bad.ini", text);
+        env.refused(&import_args(&file, args), &format!("NamedOffsets{code}"));
+    }
+    let large = env.path("large.ini");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    env.refused(&import_args(large.to_str().unwrap(), &rva), "FileTooLarge");
+    assert!(!env.path("binary.db").exists());
+}
+
+#[test]
+fn a_read_only_list_of_named_offsets_is_imported_and_not_changed() {
+    let binary = "a".repeat(64);
+    let args = [&named_args(&binary)[..], &["--offset-mode", "offset"]].concat();
+    import_read_only_with("offsets.ini", NAMED_OFFSETS.as_bytes(), &args);
+
+    // Reads change no file either.
+    let env = Env::new();
+    let file = env.write("offsets.ini", NAMED_OFFSETS);
+    let stored = id(&env.import(&file, &args));
+    let before = files(env.0.path());
+    for section in ["nodes", "edges", "diagnostics", "validations"] {
+        env.ok(&["inspect", &stored, "--section", section]);
+    }
+    env.ok(&["status"]);
+    assert!(files(env.0.path()) == before);
 }
