@@ -5,6 +5,7 @@ pub mod adapters;
 pub mod idamap;
 pub mod il2cpp;
 pub mod import;
+pub mod jmap;
 pub mod model;
 pub mod registry;
 pub mod roblox;

@@ -982,3 +982,182 @@ fn refused_ida_mappings_make_no_db() {
     }
     assert!(!env.path("binary.db").exists());
 }
+
+/// A .jmap file with a class, its base, a property, and a native function.
+fn jmap() -> Value {
+    let object = |ty: &str, address: &str, outer: Value, more: Value| {
+        let mut out = json!({
+            "type": ty, "address": address, "vtable": "0x140004000", "object_flags": "",
+            "outer": outer, "class": format!("/Script/CoreUObject.{ty}"), "children": [],
+            "property_values": {}, "super_struct": null, "properties": [],
+            "properties_size": 48, "min_alignment": 8, "script": "", "class_flags": "",
+            "class_cast_flags": "", "class_default_object": null, "interfaces": [],
+            "instance_vtable": "0x140004000",
+        });
+        out.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        out
+    };
+    let health = json!({
+        "address": "0x9000", "name": "Health", "offset": 40, "array_dim": 1, "size": 4,
+        "type": "FloatProperty", "flags": "",
+    });
+    json!({
+        "metadata": {
+            "tool": "UE4SS JMapGenerator", "timestamp": "2026-01-01T00:00:00Z",
+            "source": "Game.exe", "engine_version": {"major": 5, "minor": 1},
+            "build_change_list": null,
+        },
+        "image_base_address": "0x140000000",
+        "objects": {
+            "/Script/Game": object("Package", "0x1000", Value::Null, json!({})),
+            "/Script/Game.Base": object("Class", "0x1100", json!("/Script/Game"), json!({})),
+            "/Script/Game.Pawn": object("Class", "0x1200", json!("/Script/Game"), json!({
+                "super_struct": "/Script/Game.Base", "properties": [health]})),
+            "/Script/Game.Pawn:Fire": object("Function", "0x1300", json!("/Script/Game.Pawn"),
+                json!({"function_flags": "FUNC_Native", "func": "0x140001000"})),
+        },
+        "vtables": {"0x140004000": ["0x140001100"]},
+    })
+}
+
+fn jmap_bytes() -> Vec<u8> {
+    serde_json::to_vec_pretty(&jmap()).unwrap()
+}
+
+#[test]
+fn a_jmap_is_imported_and_inspected_as_a_candidate() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let schema = env.write("Mappings.usmap", usmap());
+    let schema = id(&env.import(&schema, &["--binary", &binary]));
+    let file = env.write("Game.jmap", jmap_bytes());
+    let depends = format!("schema={schema}");
+    let args = ["--module", "game.exe", "--binary", &binary];
+    let args = [&args[..], &["--depends", &depends]].concat();
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["classification"], "imported_candidate");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "unreal_jmap", "game": GAME, "module": "game.exe",
+               "binary_sha256": binary})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "ue4ss-jmap", "version": "1"})
+    );
+    assert_eq!(stored["source"]["tool"], "UE4SS JMapGenerator");
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let stored_id = id(&stored);
+    let list = |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    let fire = "object:%2FScript%2FGame.Pawn:Fire";
+    let fire = nodes.iter().find(|one| one["node"]["key"] == fire);
+    let fire = &fire.unwrap()["node"]["properties"];
+    assert_eq!(fire["rva"], 0x1000);
+    assert_eq!(fire["role"], "exec_thunk");
+    let edges = json!(list("edges")).to_string();
+    for kind in ["inherits", "contains", "has_vtable"] {
+        assert!(edges.contains(&format!("\"{kind}\"")), "{edges}");
+    }
+    let diagnostics = json!(list("diagnostics")).to_string();
+    assert!(diagnostics.contains("no_binary_identity"), "{diagnostics}");
+    let validations = list("validations");
+    assert_eq!(validations.len(), 1);
+    let validation = &validations[0]["validation"];
+    assert_eq!(validation["check"], "imported_candidate");
+    assert_eq!(validation["binary_sha256"], binary);
+    assert_eq!(
+        env.ok(&["inspect", &stored_id])["dependencies"],
+        json!([{"role": "schema", "artifact_id": schema}])
+    );
+}
+
+#[test]
+fn a_jmap_without_an_image_base_is_stored_without_rvas() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let mut file = jmap();
+    file["image_base_address"] = Value::Null;
+    let file = env.write("Game.jmap", file.to_string());
+    let stored = env.import(&file, &["--module", "Game.exe", "--binary", &binary]);
+    let nodes = json!(env.all(&["inspect", &id(&stored)], "items", 50)).to_string();
+    assert!(nodes.contains("\"base_unknown\""), "{nodes}");
+    assert!(nodes.contains("\"0x140001000\""), "{nodes}");
+    assert!(!nodes.contains("\"rva\""), "{nodes}");
+}
+
+#[test]
+fn a_jmap_of_another_binary_than_its_schema_is_refused() {
+    let env = Env::new();
+    let (own, other) = ("a".repeat(64), "b".repeat(64));
+    let schema = env.write("Mappings.usmap", usmap());
+    let schema = id(&env.import(&schema, &["--binary", &own]));
+    let file = env.write("Game.jmap", jmap_bytes());
+    let refused = |binary: &str, schema: &str, code: &str| {
+        let depends = format!("schema={schema}");
+        let args = ["--module", "Game.exe", "--binary", binary];
+        let args = [&args[..], &["--depends", &depends]].concat();
+        env.refused(&import_args(&file, &args), code);
+    };
+    refused(&other, &schema, "ArtifactBinaryConflict");
+    refused(&own, &"0".repeat(64), "RegistryDependencyMissing");
+    let stored = env.import(&file, &["--module", "Game.exe", "--binary", &own]);
+    refused(&own, &id(&stored), "InvalidArgument");
+}
+
+#[test]
+fn the_format_of_a_jmap_is_detected_or_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let mut without_base = jmap();
+    let fields = without_base.as_object_mut().unwrap();
+    fields.remove("image_base_address");
+    for (name, bytes, more) in [
+        ("a.json", jmap_bytes(), &[][..]),
+        ("b.txt", jmap_bytes(), &["--format", "ue4ss-jmap"]),
+        ("c.JMAP", without_base.to_string().into_bytes(), &[]),
+    ] {
+        let file = env.write(name, bytes);
+        let args = ["--module", "Game.exe", "--binary", &binary];
+        let stored = env.import(&file, &[&args, more].concat());
+        assert_eq!(stored["adapter"]["name"], "ue4ss-jmap", "{name}");
+    }
+}
+
+#[test]
+fn a_refused_jmap_makes_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let good = env.write("good.jmap", jmap_bytes());
+    for args in [
+        &[][..],
+        &["--build", "1", "--asset", "2"],
+        &["--module", "Game.exe", "--build", "1"],
+        &["--binary", &binary],
+    ] {
+        env.refused(&import_args(&good, args), "InvalidArgument");
+    }
+    let args = ["--module", "Other.exe", "--binary", &binary];
+    env.refused(&import_args(&good, &args), "ArtifactModuleConflict");
+
+    let text = String::from_utf8(jmap_bytes()).unwrap();
+    let twice = text.replacen("\"vtables\":", "\"vtables\": {}, \"vtables\":", 1);
+    let other = text.replacen("\"Package\"", "\"Other\"", 1);
+    for (name, text, code) in [
+        ("cut.jmap", &text[..text.len() - 1], "JmapInvalid"),
+        ("empty.jmap", "", "JmapInvalid"),
+        ("twice.jmap", &twice, "JmapContradictory"),
+        ("other.jmap", &other, "JmapUnsupported"),
+    ] {
+        let file = env.write(name, text);
+        let args = ["--module", "Game.exe", "--binary", &binary];
+        env.refused(&import_args(&file, &args), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}
