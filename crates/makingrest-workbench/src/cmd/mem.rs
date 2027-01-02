@@ -685,8 +685,13 @@ pub struct MemBatchArgs {
     /// `gom`; `lists` as an array of offsets, `limit`, `max_nodes`),
     /// `{"op":"unity_gameobject","addr":"0x1000"}`,
     /// `{"op":"unity_cameras","module":"UnityPlayer.dll","rva":"0x10","limit":64}` (or `gom`),
-    /// `{"op":"unity_managed","addr":"0x20000"}`. The whole file is checked before the target is
-    /// opened. Results keep its order, and an operation that fails does not stop the others.
+    /// `{"op":"unity_managed","addr":"0x20000"}`,
+    /// `{"op":"roblox_character","layout":"roblox.json"}`,
+    /// `{"op":"roblox_camera","layout":"roblox.json"}`,
+    /// `{"op":"indexed_entity","layout":"entities.json","index":3,"serial":7}` (`layout` is the
+    /// path of a layout file, as in the single commands). The whole file, with the layout files
+    /// it names, is checked before the target is opened. Results keep its order, and an operation
+    /// that fails does not stop the others.
     /// As in the single commands, a Unity object path that breaks off is a report with an
     /// `error` in its `value`, and an address that has no GameObject or managed object is one
     /// with `ok` false and a `name_error`, `components_error` or `type_error`, not a failed
@@ -3123,6 +3128,20 @@ enum RawOp {
     UnityManaged {
         addr: BatchNumber,
     },
+    #[serde(rename = "roblox_character")]
+    RobloxCharacter {
+        layout: PathBuf,
+    },
+    #[serde(rename = "roblox_camera")]
+    RobloxCamera {
+        layout: PathBuf,
+    },
+    #[serde(rename = "indexed_entity")]
+    IndexedEntity {
+        layout: PathBuf,
+        index: u32,
+        serial: u32,
+    },
 }
 
 /// One checked operation. Only what the target holds can still make it fail.
@@ -3153,6 +3172,13 @@ enum BatchOp {
     UnityGameObject(u64),
     UnityCameras(CameraList),
     UnityManaged(u64),
+    RobloxCharacter(RobloxLayout),
+    RobloxCamera(RobloxLayout),
+    IndexedEntity {
+        layout: IndexedLayout,
+        index: u32,
+        serial: u32,
+    },
 }
 
 /// The Unity scene role of the session's binary, or why there is none. It is looked up when
@@ -3174,6 +3200,9 @@ impl BatchOp {
             Self::UnityGameObject(_) => "unity_gameobject",
             Self::UnityCameras(_) => "unity_cameras",
             Self::UnityManaged(_) => "unity_managed",
+            Self::RobloxCharacter(_) => "roblox_character",
+            Self::RobloxCamera(_) => "roblox_camera",
+            Self::IndexedEntity { .. } => "indexed_entity",
         }
     }
 
@@ -3304,6 +3333,25 @@ impl BatchOp {
                 Self::UnityCameras(CameraList { manager, limit }.checked()?)
             }
             RawOp::UnityManaged { addr } => Self::UnityManaged(managed_address(addr.get()?)?),
+            RawOp::RobloxCharacter { layout } => {
+                Self::RobloxCharacter(RobloxLayout::parse(&read_layout(&layout)?)?)
+            }
+            RawOp::RobloxCamera { layout } => {
+                Self::RobloxCamera(RobloxLayout::parse(&read_layout(&layout)?)?)
+            }
+            RawOp::IndexedEntity {
+                layout,
+                index,
+                serial,
+            } => {
+                let layout = IndexedLayout::parse(&read_layout(&layout)?)?;
+                layout.check_entity(index, serial)?;
+                Self::IndexedEntity {
+                    layout,
+                    index,
+                    serial,
+                }
+            }
         })
     }
 
@@ -3361,6 +3409,13 @@ impl BatchOp {
             Self::UnityGameObject(address) => Ok(inspect_game_object(root, *address)),
             Self::UnityCameras(wanted) => wanted.report(root, |slot| binaries.resolve(root, slot)),
             Self::UnityManaged(address) => Ok(inspect_managed_object(root, *address)),
+            Self::RobloxCharacter(layout) => Ok(json!(read_roblox_character(root, layout)?)),
+            Self::RobloxCamera(layout) => Ok(json!(read_roblox_camera(root, layout)?)),
+            Self::IndexedEntity {
+                layout,
+                index,
+                serial,
+            } => Ok(json!(resolve_indexed(root, layout, *index, *serial)?)),
         }
     }
 }
@@ -3553,7 +3608,7 @@ fn checked_op(fields: Map<String, Value>) -> WbResult<BatchOp> {
     BatchOp::check(raw)
 }
 
-const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}]";
+const BATCH_FIX: &str = "pass a file with a JSON array like [{\"id\": \"p\", \"op\": \"read\", \"module\": \"game.exe\", \"rva\": \"0x10\", \"type\": \"ptr\"}, {\"op\": \"struct\", \"addr\": \"$p.value\", \"layout\": \"health=0x4:u32\"}, {\"op\": \"ptr\", \"base\": \"game.exe+0x10\", \"offsets\": [\"0x8\"]}, {\"op\": \"compare\", \"bases\": [\"$p.value\", \"game.exe+0x10\"], \"len\": 256}, {\"op\": \"modules\"}, {\"op\": \"regions\"}, {\"id\": \"units\", \"op\": \"unity_objects\", \"limit\": 64}, {\"op\": \"unity_object\", \"addr\": \"$units.objects[*].view\", \"select\": [\"view\", \"hierarchy.nodes[0].name\"]}, {\"op\": \"unity_managed\", \"addr\": \"$units.objects[*].view\", \"select\": [\"type\", \"fields[0].value\"]}, {\"id\": \"all\", \"op\": \"unity_gameobjects\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"id\": \"go\", \"op\": \"unity_gameobject\", \"addr\": \"$all.objects[0].object\"}, {\"op\": \"unity_managed\", \"addr\": \"$go.components[*].managed\"}, {\"op\": \"unity_cameras\", \"module\": \"UnityPlayer.dll\", \"rva\": \"0x10\"}, {\"op\": \"roblox_character\", \"layout\": \"roblox.json\"}, {\"op\": \"roblox_camera\", \"layout\": \"roblox.json\"}, {\"op\": \"indexed_entity\", \"layout\": \"entities.json\", \"index\": 3, \"serial\": 7}]";
 
 /// Parses and checks the whole batch, so that a mistake in it is found before the target is
 /// opened.
@@ -5892,6 +5947,225 @@ mod tests {
             assert_eq!(result.get("id"), op.get("id"));
         }
         report
+    }
+
+    /// The word of a `LayoutRoot` that is one more each time it is read, from 9 on. It is the
+    /// serial of entity 2.
+    const TICKING: u64 = 0x1348;
+
+    /// A Character, a camera and an array of entities in a `LinkedRoot`.
+    struct LayoutRoot {
+        memory: LinkedRoot,
+        ticks: AtomicUsize,
+        calls: Arc<Calls>,
+    }
+
+    impl LayoutRoot {
+        fn new(calls: Arc<Calls>) -> Self {
+            let mut bytes = vec![0; 0x400];
+            for (at, word) in [
+                (0x00, 7),      // The generation.
+                (0x08, 0x1020), // The local player.
+                (0x10, 0x1200), // The current camera.
+                (0x20, 0x1040), // The Character of the player.
+                (0x30, 0x1100), // The RootPart of the Humanoid.
+                (0x40, 0x1030), // The Humanoid of the Character, its parent, and its rig.
+                (0x48, 0x1018),
+                (0x50, 15),
+                (0x108, 0x1040), // The parent of the RootPart.
+                (0x328, 5),      // The serial and the value of entity 1.
+                (0x330, 0x1122),
+            ] {
+                bytes[at..at + 8].copy_from_slice(&u64::to_le_bytes(word));
+            }
+            for n in 0..16 {
+                for (at, first) in [(0x120, 1.0), (0x220, 101.0)] {
+                    let number = first + n as f32;
+                    bytes[at + n * 4..][..4].copy_from_slice(&number.to_le_bytes());
+                }
+            }
+            Self {
+                memory: LinkedRoot(bytes),
+                ticks: AtomicUsize::new(9),
+                calls,
+            }
+        }
+    }
+
+    impl MemoryAccess for LayoutRoot {
+        fn info(&self) -> RootInfo {
+            self.memory.info()
+        }
+
+        fn regions(&self) -> WbResult<Vec<Region>> {
+            self.memory.regions()
+        }
+
+        fn modules(&self) -> WbResult<Vec<ModuleInfo>> {
+            self.calls.modules.fetch_add(1, Ordering::Relaxed);
+            self.memory.modules()
+        }
+
+        fn read(&self, addr: u64, len: usize) -> WbResult<Vec<u8>> {
+            self.calls.reads.fetch_add(1, Ordering::Relaxed);
+            if addr == TICKING {
+                let now = self.ticks.fetch_add(1, Ordering::Relaxed) as u64;
+                return Ok(now.to_le_bytes()[..len].to_vec());
+            }
+            self.memory.read(addr, len)
+        }
+
+        fn write(&self, addr: u64, bytes: &[u8]) -> WbResult<()> {
+            self.memory.write(addr, bytes)
+        }
+    }
+
+    fn roblox_layout() -> Value {
+        json!({
+            "module": "fake.dll", "data_model_rva": 0x18, "local_player_rva": 8,
+            "current_camera_rva": 0x10, "generation_rva": 0, "character_offset": 0,
+            "humanoid_offset": 0, "root_part_offset": 0, "parent_offset": 8,
+            "class_offset": 0x10, "cframe_offset": 0x20,
+        })
+    }
+
+    fn entity_layout() -> Value {
+        json!({
+            "module": "fake.dll", "array_rva": "0x300", "stride": "0x20", "max_entities": 4,
+            "serial_offset": 8, "value_offset": "0x10", "value_len": 8,
+        })
+    }
+
+    /// Writes `layout` with `changes` to a file, and returns its path.
+    fn layout_file(
+        dir: &tempfile::TempDir,
+        name: &str,
+        mut layout: Value,
+        changes: &[(&str, Value)],
+    ) -> String {
+        for (field, value) in changes {
+            layout[*field] = value.clone();
+        }
+        let path = dir.path().join(name);
+        std::fs::write(&path, layout.to_string()).unwrap();
+        path.to_str().unwrap().into()
+    }
+
+    #[test]
+    fn batch_layout_operations_share_one_target_and_fail_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let roblox = layout_file(&dir, "roblox.json", roblox_layout(), &[]);
+        let ticking = [("generation_rva", json!(TICKING - 0x1000))];
+        let stale = layout_file(&dir, "stale.json", roblox_layout(), &ticking);
+        let missing = [("module", json!("missing.dll"))];
+        let no_game = layout_file(&dir, "no_game.json", roblox_layout(), &missing);
+        let entities = layout_file(&dir, "entities.json", entity_layout(), &[]);
+        let no_array = layout_file(&dir, "no_array.json", entity_layout(), &missing);
+        let ops = json!([
+            {"id": "camera", "op": "roblox_camera", "layout": roblox},
+            {"op": "indexed_entity", "layout": entities, "index": 1, "serial": 4},
+            {"op": "indexed_entity", "layout": entities, "index": 2, "serial": 9},
+            {"op": "indexed_entity", "layout": entities, "index": 1, "serial": 5},
+            {"op": "indexed_entity", "layout": no_array, "index": 1, "serial": 5},
+            {"op": "roblox_character", "layout": stale},
+            {"op": "roblox_camera", "layout": stale},
+            {"op": "roblox_character", "layout": no_game},
+            {"op": "roblox_character", "layout": roblox, "select": ["rig", "matrix[15]"]},
+            {"op": "struct", "addr": "$camera.address", "layout": "x=0x20:f32"},
+            {"op": "roblox_character", "layout": roblox},
+        ]);
+        let calls = Arc::new(Calls::default());
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            Ok((
+                7,
+                Box::new(LayoutRoot::new(calls.clone())) as Box<dyn MemoryAccess>,
+            ))
+        };
+        let report = batch_report(&ops.to_string(), open, || None, no_scene).unwrap();
+
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.modules.load(Ordering::Relaxed), 1);
+        assert_eq!(report["succeeded"], 5, "{report:#}");
+        assert_eq!(report["failed"], 6);
+        let results = report["results"].as_array().unwrap();
+        assert_eq!(results.len(), 11);
+        for (index, (result, op)) in results.iter().zip(ops.as_array().unwrap()).enumerate() {
+            assert_eq!(result["index"], index);
+            assert_eq!(result["op"], op["op"]);
+        }
+        for (index, code) in [
+            (1, "StaleSerial"),
+            (2, "TornRead"),
+            (4, "ModuleNotFound"),
+            (5, "RobloxStaleGeneration"),
+            (6, "RobloxStaleGeneration"),
+            (7, "ModuleNotFound"),
+        ] {
+            assert_failed_result(&results[index]);
+            assert_eq!(results[index]["code"], code, "{}", results[index]);
+            assert!(results[index].get("value").is_none());
+        }
+
+        // The values are what the single commands report as their `result`.
+        let root = LayoutRoot::new(Arc::default());
+        let layout = RobloxLayout::parse(&roblox_layout().to_string()).unwrap();
+        let camera = json!(read_roblox_camera(&root, &layout).unwrap());
+        let character = json!(read_roblox_character(&root, &layout).unwrap());
+        let layout = IndexedLayout::parse(&entity_layout().to_string()).unwrap();
+        let entity = json!(resolve_indexed(&root, &layout, 1, 5).unwrap());
+        assert_eq!(results[0]["value"], camera);
+        assert_eq!(camera["address"], 0x1200);
+        assert_eq!(results[3]["value"], entity);
+        assert_eq!(entity["bytes"], "2211000000000000");
+        assert_eq!(
+            results[8]["value"],
+            json!({"rig": "R15", "matrix[15]": 16.0})
+        );
+        assert_eq!(results[9]["value"]["fields"][0]["value"], 101.0);
+        assert_eq!(results[10]["value"], character);
+    }
+
+    #[test]
+    fn batch_layouts_are_checked_before_the_target_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let roblox = layout_file(&dir, "roblox.json", roblox_layout(), &[]);
+        let unnamed = [("module", json!(" "))];
+        let bad_roblox = layout_file(&dir, "bad_roblox.json", roblox_layout(), &unnamed);
+        let entities = layout_file(&dir, "entities.json", entity_layout(), &[]);
+        let outside = [("serial_offset", json!(29))];
+        let bad_entities = layout_file(&dir, "bad_entities.json", entity_layout(), &outside);
+        let absent = dir.path().join("absent.json");
+        let mut cases = vec![
+            json!({"op": "indexed_entity", "layout": absent, "index": 1, "serial": 5}),
+            json!({"op": "indexed_entity", "layout": bad_entities, "index": 1, "serial": 5}),
+            json!({"op": "indexed_entity", "index": 1, "serial": 5}),
+            json!({"op": "indexed_entity", "layout": entities, "serial": 5}),
+            json!({"op": "indexed_entity", "layout": entities, "index": 1}),
+            json!({"op": "indexed_entity", "layout": entities, "index": -1, "serial": 5}),
+            json!({"op": "indexed_entity", "layout": entities, "index": 4, "serial": 5}),
+            json!({"op": "indexed_entity", "layout": entities, "index": 1, "serial": 0}),
+            json!({"op": "indexed_entity", "layout": entities, "index": 1, "serial": 5, "x": 1}),
+        ];
+        for op in ["roblox_character", "roblox_camera"] {
+            cases.extend([
+                json!({"op": op}),
+                json!({"op": op, "layout": 1}),
+                json!({"op": op, "layout": roblox, "pid": 1}),
+                json!({"op": op, "layout": absent}),
+                json!({"op": op, "layout": bad_roblox}),
+            ]);
+        }
+        for op in cases {
+            // A good operation before it does not get the target opened either.
+            let ops = json!([{"op": "roblox_camera", "layout": roblox}, op]).to_string();
+            let failure =
+                batch_report(&ops, || panic!("opened for {ops}"), || None, no_scene).unwrap_err();
+            assert_eq!(failure.code, "InvalidArgument", "{ops}");
+            let message = &failure.message;
+            assert!(message.starts_with("batch operation 1: "), "{message}");
+        }
     }
 
     #[test]
