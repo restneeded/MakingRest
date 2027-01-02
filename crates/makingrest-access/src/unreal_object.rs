@@ -873,73 +873,173 @@ pub struct UnrealDiscoveredObject {
     pub outer: Option<UnrealRef>,
 }
 
+/// Which live objects to list. Every part that is given has to fit, and without any all do. Texts are
+/// compared without regard to case.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnrealObjectFilter {
+    /// A part of the name of the object.
+    pub name: Option<String>,
+    /// The whole name of its own class. Objects of derived classes do not fit.
+    pub class: Option<String>,
+    /// The address of its direct outer. 0 is for objects without one.
+    pub outer: Option<u64>,
+    /// The whole name of its last outer, which has none itself. An object without an outer is in no
+    /// package, so a package is not in itself.
+    pub package: Option<String>,
+    /// The address of the object.
+    pub address: Option<u64>,
+    /// Its global index, which is the first one if it is in the array more than once.
+    pub index: Option<u32>,
+}
+
 /// A page of the live objects of the object array, in the order of their indexes.
 #[derive(Debug, Clone, Serialize)]
 pub struct UnrealObjectList {
-    /// What could not be read of one object is an error of that one, and no gap.
+    /// The objects that fit the filter. What could not be read of one that is listed is an error of
+    /// that one, and no gap.
     pub objects: Vec<UnrealDiscoveredObject>,
-    /// The live objects that this page looked at.
+    /// The live objects that this page looked at, whether they fit or not.
     pub objects_scanned: usize,
     /// The global index where the next page starts, or null if no live object is after this one.
     pub next_offset: Option<usize>,
-    /// Whether the whole object array could be read. Other pages do not count against it.
+    /// Whether the whole object array could be read, and the filter could be decided for every
+    /// object that this page looked at. Other pages do not count against it.
     pub complete: bool,
-    /// What could not be read of the whole object array, not only of this page. Up to 32 are listed.
+    /// What could not be read of the whole object array, not only of this page, and after it the
+    /// objects of this page that may fit the filter, each with the part of the filter that could not
+    /// be decided as its label. Up to 32 are listed.
     pub gaps: Vec<UnrealGap>,
     pub gap_count: usize,
 }
 
-/// Lists live objects by their global indexes. The offset of `page` is the first index to look at,
-/// not a number of objects. An object that is in the array more than once has its first index.
-/// Every call reads the array again, so pages of a target that runs are of different moments.
+/// Lists the live objects that fit `filter` by their global indexes. The offset of `page` is the
+/// first index to look at, not a number of objects, and its limit is for the objects that fit. An
+/// object that is in the array more than once has its first index. Every call reads the array again,
+/// so pages of a target that runs are of different moments.
 ///
-/// `cancelled` is asked before the array is read, after it, and before each window of objects. If it
-/// says so, the failure is `UnrealDiscoveryCancelled` and there is no partial page.
+/// `cancelled` is asked before the array is read, after it, before each window of objects, and
+/// before each step to the outers of a window. If it says so, the failure is
+/// `UnrealDiscoveryCancelled` and there is no partial page.
 pub fn list_unreal_objects(
     root: &dyn MemoryAccess,
     layout: &UnrealLayout,
     page: UnrealPage,
+    filter: &UnrealObjectFilter,
     cancelled: &dyn Fn() -> bool,
 ) -> WbResult<UnrealObjectList> {
     check_cancelled(cancelled)?;
     let mut reader = Reader::open(root, layout)?;
     // A page without objects has no window that would ask.
     check_cancelled(cancelled)?;
-    // The objects are in the order of their indexes.
-    let skipped = reader
-        .objects
-        .partition_point(|&(index, _)| (index as usize) < page.offset);
-    let rest = &reader.objects[skipped..];
-    let (listed, later) = rest.split_at(page.limit.min(rest.len()));
-    let next_offset = match listed.last() {
-        Some(&(last, _)) if !later.is_empty() => Some(last as usize + 1),
-        _ => None,
+    let array_gaps = std::mem::take(&mut reader.array_gaps);
+    let mut gaps: Vec<_> = array_gaps
+        .into_iter()
+        .map(|(at, error)| UnrealGap {
+            at: Address(at),
+            label: "object_array".into(),
+            error,
+        })
+        .collect();
+    let mut gap_count = reader.array_gap_count;
+    // Without a filter every object fits, and no more than the page are needed.
+    let size = match *filter == UnrealObjectFilter::default() {
+        true => page.limit,
+        false => WINDOW,
     };
-    let listed: Vec<_> = listed.iter().map(|&(_, object)| object).collect();
-    let mut objects = Vec::with_capacity(listed.len());
-    for window in listed.chunks(WINDOW) {
+    let filter = filter.folded();
+    // The objects are in the order of their indexes.
+    let live = std::mem::take(&mut reader.objects);
+    let first = live.partition_point(|&(index, _)| (index as usize) < page.offset);
+    let mut at = first;
+    let mut objects = Vec::new();
+    while at < live.len() && objects.len() < page.limit {
         check_cancelled(cancelled)?;
-        reader.describe(window)?;
-        let outers: Vec<_> = window.iter().filter_map(|at| reader.outer(*at)).collect();
+        let window = &live[at..live.len().min(at + size)];
+        let mut scanned = window.len();
+        let mut fitting = Vec::new();
+        for candidate in reader.sift(window, &filter, cancelled)? {
+            if let Some((label, error)) = candidate.undecided {
+                gap_count += 1;
+                if gaps.len() < MAX_GAPS {
+                    gaps.push(UnrealGap {
+                        at: Address(candidate.object),
+                        label: label.into(),
+                        error,
+                    });
+                }
+                continue;
+            }
+            fitting.push(candidate.object);
+            if objects.len() + fitting.len() == page.limit {
+                // What is after it is for the next page.
+                scanned = candidate.position + 1;
+                break;
+            }
+        }
+        at += scanned;
+        reader.describe(&fitting)?;
+        let outers: Vec<_> = fitting.iter().filter_map(|at| reader.outer(*at)).collect();
         reader.describe(&outers)?;
-        objects.extend(window.iter().map(|&object| UnrealDiscoveredObject {
+        objects.extend(fitting.iter().map(|&object| UnrealDiscoveredObject {
             object: reader.discovered(object),
             outer: reader.outer(object).map(|outer| reader.discovered(outer)),
         }));
     }
-    let gaps = reader.array_gaps.into_iter().map(|(at, error)| UnrealGap {
-        at: Address(at),
-        label: "object_array".into(),
-        error,
-    });
+    let next_offset = match at < live.len() {
+        true if at > first => Some(live[at - 1].0 as usize + 1),
+        _ => None,
+    };
     Ok(UnrealObjectList {
-        objects_scanned: objects.len(),
         objects,
+        objects_scanned: at - first,
         next_offset,
-        complete: reader.array_gap_count == 0,
-        gaps: gaps.collect(),
-        gap_count: reader.array_gap_count,
+        complete: gap_count == 0,
+        gaps,
+        gap_count,
     })
+}
+
+impl UnrealObjectFilter {
+    /// The same filter with its texts as [`fold`] has them.
+    fn folded(&self) -> Self {
+        let text = |text: &Option<String>| text.as_deref().map(fold);
+        Self {
+            name: text(&self.name),
+            class: text(&self.class),
+            package: text(&self.package),
+            ..self.clone()
+        }
+    }
+}
+
+/// A text without its case. Each character is on its own, so that a part of a text stays one.
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// An object that no part of a filter has excluded so far.
+struct Candidate {
+    /// Where it is in its window.
+    position: usize,
+    object: u64,
+    /// The first part of the filter that could not be decided, and why.
+    undecided: Option<(&'static str, TypedFailure)>,
+}
+
+/// Drops the candidates that one part of a filter excludes. One for which it cannot be decided
+/// stays, as another part can still exclude it.
+fn decide(
+    candidates: &mut Vec<Candidate>,
+    part: &'static str,
+    fits: impl Fn(u64) -> WbResult<bool>,
+) {
+    candidates.retain_mut(|candidate| match fits(candidate.object) {
+        Ok(fits) => fits,
+        Err(error) => {
+            candidate.undecided.get_or_insert((part, error));
+            true
+        }
+    });
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> WbResult<()> {
@@ -1291,6 +1391,15 @@ fn invalid(message: String) -> TypedFailure {
     )
 }
 
+fn checked_class(object: u64, class: u64) -> WbResult<u64> {
+    if plausible_pointer(class) {
+        return Ok(class);
+    }
+    Err(invalid(format!(
+        "the object at 0x{object:x} has no class, but 0x{class:x}"
+    )))
+}
+
 /// Whether `size` bytes at `address`, both multiples of 8, can be in user space.
 fn holds(address: u64, size: u64) -> bool {
     let last = address.checked_add(size.saturating_sub(8));
@@ -1361,6 +1470,9 @@ struct Reader<'a> {
     array_gaps: Vec<(u64, TypedFailure)>,
     array_gap_count: usize,
     headers: HashMap<u64, WbResult<Header>>,
+    /// Pointers to classes and outers of one window that a filter needed before the headers, by
+    /// where they are.
+    slots: HashMap<u64, WbResult<u64>>,
     /// Names by the address of their length or comparison index.
     texts: HashMap<u64, WbResult<String>>,
     classes: HashMap<u64, Rc<Class>>,
@@ -1410,6 +1522,7 @@ impl<'a> Reader<'a> {
             array_gaps: Vec::new(),
             array_gap_count: 0,
             headers: HashMap::new(),
+            slots: HashMap::new(),
             texts: HashMap::new(),
             classes: HashMap::new(),
         };
@@ -1689,22 +1802,147 @@ impl<'a> Reader<'a> {
         let reads: Vec<_> = new
             .iter()
             .flat_map(|object| [(object + at.class.0, 8), (object + at.outer.0, 8)])
+            .filter(|(slot, _)| !self.slots.contains_key(slot))
             .collect();
         let mut read = self.fetch(&reads)?.into_iter();
+        let mut pointer = |slot| match self.slots.get(&slot) {
+            Some(known) => known.clone(),
+            None => read.next().unwrap().map(|bytes| word(&bytes, 0)),
+        };
         for object in new {
-            let (class, outer) = (read.next().unwrap(), read.next().unwrap());
+            let (class, outer) = (pointer(object + at.class.0), pointer(object + at.outer.0));
             let header = class.and_then(|class| {
-                let (class, outer) = (word(&class, 0), word(&outer?, 0));
-                if !plausible_pointer(class) {
-                    return Err(invalid(format!(
-                        "the object at 0x{object:x} has no class, but 0x{class:x}"
-                    )));
-                }
+                let outer = outer?;
+                let class = checked_class(object, class)?;
                 Ok(Header { class, outer })
             });
             self.headers.insert(object, header);
         }
         Ok(())
+    }
+
+    /// Reads one pointer of each candidate whose header is not known.
+    fn read_slots(&mut self, candidates: &[Candidate], at: Offset) -> WbResult<()> {
+        let unknown = candidates.iter().map(|candidate| candidate.object);
+        let unknown = unknown.filter(|object| !matches!(self.headers.get(object), Some(Ok(_))));
+        let reads: Vec<_> = unknown.map(|object| (object + at.0, 8)).collect();
+        for (read, bytes) in reads.iter().zip(self.fetch(&reads)?) {
+            self.slots
+                .insert(read.0, bytes.map(|bytes| word(&bytes, 0)));
+        }
+        Ok(())
+    }
+
+    /// The candidates of a window that fit a folded filter, or for which that cannot be decided. What
+    /// costs the least is decided first, and nothing more is read of an object that is excluded.
+    fn sift(
+        &mut self,
+        window: &[(u32, u64)],
+        filter: &UnrealObjectFilter,
+        cancelled: &dyn Fn() -> bool,
+    ) -> WbResult<Vec<Candidate>> {
+        let layout = self.layout;
+        let (at, name_at) = (&layout.object, layout.object.name.0);
+        self.slots.clear();
+        let mut left: Vec<_> = window
+            .iter()
+            .enumerate()
+            .filter(|(_, (index, object))| {
+                filter.index.is_none_or(|wanted| wanted == *index)
+                    && filter.address.is_none_or(|wanted| wanted == *object)
+            })
+            .map(|(position, &(_, object))| Candidate {
+                position,
+                object,
+                undecided: None,
+            })
+            .collect();
+        if let Some(wanted) = filter.outer {
+            self.read_slots(&left, at.outer)?;
+            decide(&mut left, "outer", |object| {
+                let outer = match self.headers.get(&object) {
+                    Some(Ok(header)) => header.outer,
+                    _ => self.slots[&(object + at.outer.0)].clone()?,
+                };
+                Ok(outer == wanted)
+            });
+        }
+        if let Some(wanted) = &filter.class {
+            self.read_slots(&left, at.class)?;
+            let class = |reader: &Self, object| match reader.headers.get(&object) {
+                Some(Ok(header)) => Ok(header.class),
+                _ => checked_class(object, reader.slots[&(object + at.class.0)].clone()?),
+            };
+            let classes = left.iter().filter_map(|of| class(self, of.object).ok());
+            let names: Vec<_> = classes.map(|class| class + name_at).collect();
+            self.read_texts(names)?;
+            decide(&mut left, "class", |object| {
+                Ok(fold(self.known_name(class(self, object)?)?) == *wanted)
+            });
+        }
+        if let Some(wanted) = &filter.name {
+            self.read_texts(left.iter().map(|of| of.object + name_at))?;
+            decide(&mut left, "name", |object| {
+                Ok(fold(self.known_name(object)?).contains(wanted))
+            });
+        }
+        if let Some(wanted) = &filter.package {
+            self.read_outers(&left, cancelled)?;
+            let mut roots = HashMap::new();
+            let mut names = Vec::new();
+            for &Candidate { object, .. } in &left {
+                let root = self.last_outer(object)?;
+                names.extend(root.iter().flatten().map(|root| root + name_at));
+                roots.insert(object, root);
+            }
+            self.read_texts(names)?;
+            decide(&mut left, "package", |object| {
+                let Some(root) = roots[&object].clone()? else {
+                    return Ok(false);
+                };
+                Ok(fold(self.known_name(root)?) == *wanted)
+            });
+        }
+        Ok(left)
+    }
+
+    /// Reads the headers that [`Self::chain`] needs for all candidates, one step at a time.
+    fn read_outers(
+        &mut self,
+        candidates: &[Candidate],
+        cancelled: &dyn Fn() -> bool,
+    ) -> WbResult<()> {
+        let mut seen = HashSet::new();
+        let mut step: Vec<_> = candidates.iter().map(|of| of.object).collect();
+        for _ in 0..=MAX_OUTERS {
+            step.retain(|object| self.indexes.contains_key(object) && seen.insert(*object));
+            if step.is_empty() {
+                break;
+            }
+            check_cancelled(cancelled)?;
+            self.read_headers(&step)?;
+            step = step.iter().filter_map(|at| self.outer(*at)).collect();
+        }
+        Ok(())
+    }
+
+    /// The outer of an object that has none itself, or why it is not known.
+    fn last_outer(&mut self, object: u64) -> WbResult<WbResult<Option<u64>>> {
+        let (chain, end) = self.chain(object)?;
+        let last = chain[chain.len() - 1];
+        Ok(match end {
+            OuterEnd::Root => Ok((chain.len() > 1).then_some(last)),
+            OuterEnd::Cycle => Err(invalid(format!(
+                "the outers of the object at 0x{object:x} go round in a circle"
+            ))),
+            OuterEnd::Limit => Err(invalid(format!(
+                "the object at 0x{object:x} has more than {MAX_OUTERS} outers"
+            ))),
+            OuterEnd::NotListed => Err(invalid(format!(
+                "the outer 0x{last:x} of the object at 0x{object:x} is not in the object array"
+            ))),
+            OuterEnd::Unreadable => self.headers[&last].clone().map(|_| None),
+        })
     }
 
     /// Reads the names whose lengths or comparison indexes are at these addresses.
@@ -1880,6 +2118,14 @@ impl<'a> Reader<'a> {
 
     fn name(&self, object: u64) -> Option<&WbResult<String>> {
         self.texts.get(&(object + self.layout.object.name.0))
+    }
+
+    /// The name of an object that was read.
+    fn known_name(&self, object: u64) -> WbResult<&str> {
+        match &self.texts[&(object + self.layout.object.name.0)] {
+            Ok(name) => Ok(name),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn class_ref(&self, class: u64) -> UnrealClass {
@@ -2166,7 +2412,8 @@ impl<'a> Reader<'a> {
         self.read_texts(texts)
     }
 
-    fn ancestry(&mut self, object: u64) -> WbResult<UnrealAncestry> {
+    /// An object and its outers, and why there are no more.
+    fn chain(&mut self, object: u64) -> WbResult<(Vec<u64>, OuterEnd)> {
         let mut chain = vec![object];
         let end = loop {
             let last = chain[chain.len() - 1];
@@ -2188,6 +2435,11 @@ impl<'a> Reader<'a> {
             }
             chain.push(outer);
         };
+        Ok((chain, end))
+    }
+
+    fn ancestry(&mut self, object: u64) -> WbResult<UnrealAncestry> {
+        let (chain, end) = self.chain(object)?;
         self.describe(&chain)?;
         let chain: Vec<_> = chain.iter().map(|at| self.reference(*at)).collect();
         let is_world = |at: &&UnrealRef| {

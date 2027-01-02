@@ -4,8 +4,8 @@
 mod unreal_memory;
 
 use makingrest_access::{
-    MemoryAccess, UnrealDiscoveredObject, UnrealLayout, UnrealObjectList, UnrealPage,
-    UnrealSessionLayout, inspect_unreal_object, list_unreal_objects, unreal_refs,
+    MemoryAccess, UnrealDiscoveredObject, UnrealLayout, UnrealObjectFilter, UnrealObjectList,
+    UnrealPage, UnrealSessionLayout, inspect_unreal_object, list_unreal_objects, unreal_refs,
 };
 #[cfg(windows)]
 use makingrest_access::{ProcessRoot, roots::module_at};
@@ -1065,7 +1065,16 @@ fn a_bad_name_of_an_object_costs_no_reference() {
 }
 
 fn list(memory: &UnrealMemory, layout: &Value, page: UnrealPage) -> UnrealObjectList {
-    list_unreal_objects(memory, &parsed(layout), page, &|| false).unwrap()
+    find(memory, layout, page, &UnrealObjectFilter::default())
+}
+
+fn find(
+    memory: &UnrealMemory,
+    layout: &Value,
+    page: UnrealPage,
+    filter: &UnrealObjectFilter,
+) -> UnrealObjectList {
+    list_unreal_objects(memory, &parsed(layout), page, filter, &|| false).unwrap()
 }
 
 /// The index and address of each listed object.
@@ -1117,22 +1126,37 @@ fn listed_objects_have_pages_by_their_global_index() {
     }
 }
 
+/// Where the object with an index in a [`crowd`] is.
+fn member(index: usize) -> u64 {
+    0x4_0000 + index as u64 * 0x40
+}
+
+/// A target with so many actors, which have their indexes as names. Only their heads are mapped,
+/// behind the heap of the target.
+fn crowd(
+    count: usize,
+    per: Option<usize>,
+    outer: impl Fn(usize) -> u64,
+) -> (UnrealMemory, Vec<u64>, Value) {
+    let (_, game, _) = mounted();
+    let objects: Vec<_> = (0..count).map(member).collect();
+    let (mut memory, layout) = with_objects(&objects, per);
+    assert_eq!(memory.heap_at + memory.heap.len() as u64, objects[0]);
+    for index in 0..count {
+        let mut head = [0; 0x40];
+        head[0x10..0x18].copy_from_slice(&game.actor_class.to_le_bytes());
+        head[0x18..0x20].copy_from_slice(&outer(index).to_le_bytes());
+        head[0x20..0x24].copy_from_slice(&4i32.to_le_bytes());
+        head[0x24..0x28].copy_from_slice(format!("{index:04}").as_bytes());
+        memory.heap.extend(head);
+    }
+    (memory, objects, layout)
+}
+
 #[test]
 fn large_pages_of_objects_list_each_once_in_few_requests() {
-    // Only the heads of the objects are mapped. They are behind the heap of the target.
-    let (_, game, _) = mounted();
-    let objects: Vec<_> = (0..2200).map(|index| 0x4_0000 + index * 0x40).collect();
     for per in [None, Some(550)] {
-        let (mut memory, layout) = with_objects(&objects, per);
-        assert_eq!(memory.heap_at + memory.heap.len() as u64, objects[0]);
-        for index in 0..objects.len() {
-            let mut head = [0; 0x40];
-            head[0x10..0x18].copy_from_slice(&game.actor_class.to_le_bytes());
-            head[0x18..0x20].copy_from_slice(&objects[0].to_le_bytes());
-            head[0x20..0x24].copy_from_slice(&4i32.to_le_bytes());
-            head[0x24..0x28].copy_from_slice(format!("{index:04}").as_bytes());
-            memory.heap.extend(head);
-        }
+        let (memory, objects, layout) = crowd(2200, per, |_| member(0));
         let (mut found, mut sizes, mut next) = (Vec::new(), Vec::new(), Some(0));
         while let Some(offset) = next {
             memory.requests.borrow_mut().clear();
@@ -1410,7 +1434,8 @@ fn a_cancelled_listing_of_objects_has_no_partial_page() {
             let asked = std::cell::Cell::new(0);
             let cancelled = || asked.replace(asked.get() + 1) >= allowed;
             let page = page(offset, 64);
-            let error = list_unreal_objects(&memory, &layout, page, &cancelled).unwrap_err();
+            let all = UnrealObjectFilter::default();
+            let error = list_unreal_objects(&memory, &layout, page, &all, &cancelled).unwrap_err();
             assert_eq!(error.code, "UnrealDiscoveryCancelled");
             assert_eq!(asked.get(), allowed + 1);
             assert_eq!(!memory.requests.borrow().is_empty(), reads);
@@ -1434,5 +1459,532 @@ fn a_chunk_that_is_replaced_meanwhile_is_no_result() {
         memory.change.set(Some((requests - 1, at, value)));
         let error = inspect_by(&memory, &layout, game.hero).unwrap_err();
         assert_eq!(error.code, "UnrealObjectChanged");
+    }
+}
+
+fn all_of(parts: &[UnrealObjectFilter]) -> UnrealObjectFilter {
+    let mut all = UnrealObjectFilter::default();
+    for part in parts.iter().cloned() {
+        all.name = part.name.or(all.name);
+        all.class = part.class.or(all.class);
+        all.outer = part.outer.or(all.outer);
+        all.package = part.package.or(all.package);
+        all.address = part.address.or(all.address);
+        all.index = part.index.or(all.index);
+    }
+    all
+}
+
+fn by_name(name: &str) -> UnrealObjectFilter {
+    UnrealObjectFilter {
+        name: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+fn by_class(class: &str) -> UnrealObjectFilter {
+    UnrealObjectFilter {
+        class: Some(class.into()),
+        ..Default::default()
+    }
+}
+
+fn by_outer(outer: u64) -> UnrealObjectFilter {
+    UnrealObjectFilter {
+        outer: Some(outer),
+        ..Default::default()
+    }
+}
+
+fn by_package(package: &str) -> UnrealObjectFilter {
+    UnrealObjectFilter {
+        package: Some(package.into()),
+        ..Default::default()
+    }
+}
+
+fn by_address(address: u64) -> UnrealObjectFilter {
+    UnrealObjectFilter {
+        address: Some(address),
+        ..Default::default()
+    }
+}
+
+fn by_index(index: u32) -> UnrealObjectFilter {
+    UnrealObjectFilter {
+        index: Some(index),
+        ..Default::default()
+    }
+}
+
+// Where the objects of the target are in its array.
+const CLASS_CLASS: usize = 0;
+const WORLD_CLASS: usize = 1;
+const LEVEL_CLASS: usize = 2;
+const ACTOR_CLASS: usize = 3;
+const WORLD: usize = 4;
+const LEVEL: usize = 5;
+const HERO: usize = 6;
+const RIVAL: usize = 7;
+
+#[test]
+fn a_filter_lists_what_fits_on_every_page_of_every_form() {
+    for (memory, game, layout) in every_form() {
+        let whole = list_json(&memory, &layout);
+        let count = memory.objects.len();
+        assert_eq!(count, RIVAL + 1);
+        let at = |index: usize| memory.objects[index];
+        assert_eq!((at(WORLD), at(HERO)), (game.world, game.hero));
+        let roots = vec![CLASS_CLASS, WORLD_CLASS, LEVEL_CLASS, ACTOR_CLASS, WORLD];
+        let cases = [
+            (UnrealObjectFilter::default(), (0..count).collect()),
+            // A part of the name.
+            (by_name("LASS"), vec![CLASS_CLASS]),
+            (by_name("aReN"), vec![WORLD]),
+            (by_name("RIVALIN Ä"), vec![RIVAL]),
+            (
+                by_name("A"),
+                vec![CLASS_CLASS, ACTOR_CLASS, WORLD, LEVEL, RIVAL],
+            ),
+            (by_name(""), (0..count).collect()),
+            (by_name("heros"), vec![]),
+            // The whole name of the class.
+            (by_class("class"), (0..WORLD).collect()),
+            (by_class("LEVEL"), vec![LEVEL]),
+            (by_class("aCTOR"), vec![HERO, RIVAL]),
+            (by_class("Act"), vec![]),
+            (by_class(""), vec![]),
+            // The direct outer.
+            (by_outer(0), roots),
+            (by_outer(game.world), vec![LEVEL]),
+            (by_outer(game.level), vec![HERO, RIVAL]),
+            (by_outer(game.hero), vec![]),
+            // The last outer, which is the direct one of the level only.
+            (by_package("ARENA"), vec![LEVEL, HERO, RIVAL]),
+            (by_package("Main"), vec![]),
+            (by_package("Aren"), vec![]),
+            // One object.
+            (by_address(at(CLASS_CLASS)), vec![CLASS_CLASS]),
+            (by_address(game.world), vec![WORLD]),
+            (by_address(game.rival), vec![RIVAL]),
+            (by_address(game.hero + 8), vec![]),
+            (by_index(0), vec![0]),
+            (by_index(5), vec![5]),
+            (by_index(7), vec![7]),
+            (by_index(8), vec![]),
+            // Several parts, which all have to fit.
+            (
+                all_of(&[by_name("r"), by_class("actor"), by_package("arena")]),
+                vec![HERO, RIVAL],
+            ),
+            (
+                all_of(&[by_name("a"), by_package("arena")]),
+                vec![LEVEL, RIVAL],
+            ),
+            (all_of(&[by_name("a"), by_outer(game.level)]), vec![RIVAL]),
+            (
+                all_of(&[by_class("class"), by_outer(0)]),
+                (0..WORLD).collect(),
+            ),
+            (all_of(&[by_outer(0), by_package("arena")]), vec![]),
+            (
+                all_of(&[by_outer(game.world), by_package("arena")]),
+                vec![LEVEL],
+            ),
+            (all_of(&[by_address(game.hero), by_index(6)]), vec![HERO]),
+            (all_of(&[by_address(game.hero), by_index(7)]), vec![]),
+            (all_of(&[by_index(6), by_name("rival")]), vec![]),
+            (
+                all_of(&[
+                    by_name("ERO"),
+                    by_class("Actor"),
+                    by_outer(game.level),
+                    by_package("Arena"),
+                    by_address(game.hero),
+                    by_index(6),
+                ]),
+                vec![HERO],
+            ),
+        ];
+        for (filter, fitting) in cases {
+            for offset in 0..=count {
+                for limit in 1..=count + 1 {
+                    let list = find(&memory, &layout, page(offset, limit), &filter);
+                    let after = fitting.iter().filter(|index| **index >= offset);
+                    let expected: Vec<_> = after.take(limit).copied().collect();
+                    // The page ends right after the object that fills it.
+                    let end = match expected.len() == limit {
+                        true => expected[limit - 1] + 1,
+                        false => count,
+                    };
+                    let what = format!("{filter:?} {offset} {limit}");
+                    let objects: Vec<_> = expected.iter().map(|at| whole[*at].clone()).collect();
+                    assert_eq!(json!(list.objects), json!(objects), "{what}");
+                    assert_eq!(list.objects_scanned, end - offset, "{what}");
+                    assert_eq!(list.next_offset, (end < count).then_some(end), "{what}");
+                    assert!(list.complete && list.gaps.is_empty(), "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_filter_keeps_global_indexes_over_free_and_duplicate_items() {
+    let (_, game, _) = mounted();
+    let (hero, rival, level) = (game.hero, game.rival, game.level);
+    for per in [None, Some(1), Some(PER_CHUNK)] {
+        let array = [0, hero, 0, hero, level, 0, rival, game.world, 0];
+        let (memory, layout) = with_objects(&array, per);
+        let actors = by_class("actor");
+        let first = find(&memory, &layout, page(0, 1), &actors);
+        assert_eq!(
+            (listed(&first), first.next_offset),
+            (vec![(1, hero)], Some(2))
+        );
+        assert_eq!(first.objects_scanned, 1);
+        let second = find(&memory, &layout, page(2, 1), &actors);
+        assert_eq!(
+            (listed(&second), second.next_offset),
+            (vec![(6, rival)], Some(7))
+        );
+        assert_eq!(second.objects_scanned, 2);
+        // The world is still there to look at, and only then is the end.
+        let third = find(&memory, &layout, page(7, 1), &actors);
+        assert_eq!((listed(&third), third.next_offset), (vec![], None));
+        assert_eq!(third.objects_scanned, 1);
+        // A free item and the second index of an object are no objects.
+        for index in [0, 3, 8] {
+            let list = find(&memory, &layout, page(0, 8), &by_index(index));
+            assert_eq!((listed(&list), list.objects_scanned), (vec![], 4));
+        }
+    }
+}
+
+#[test]
+fn a_filter_looks_through_many_windows_in_few_requests() {
+    for per in [None, Some(550)] {
+        // All are in the first, half of them by way of the second.
+        let outer = |index| match index {
+            0 => 0,
+            1 => member(0),
+            _ => member(index % 2),
+        };
+        let (memory, objects, layout) = crowd(2200, per, outer);
+        let requests = |page, filter: &UnrealObjectFilter| {
+            memory.requests.borrow_mut().clear();
+            let list = find(&memory, &layout, page, filter);
+            assert!(list.complete);
+            (list, memory.requests.take().len())
+        };
+        for index in [0, 1023, 1024, 1500, 2199] {
+            let name = format!("{index:04}");
+            for filter in [
+                by_name(&name),
+                by_address(objects[index]),
+                by_index(index as u32),
+                all_of(&[by_name(&name), by_package("0000"), by_class("ACTOR")]),
+            ] {
+                // The first has no package.
+                if index == 0 && filter.package.is_some() {
+                    continue;
+                }
+                let (list, count) = requests(page(0, 1), &filter);
+                assert_eq!(listed(&list), [(index, objects[index])], "{filter:?}");
+                assert_eq!(list.objects_scanned, index + 1);
+                let next = (index < 2199).then_some(index + 1);
+                assert_eq!(list.next_offset, next);
+                assert!(count < 40, "{count} requests for {filter:?}");
+                let (list, _) = requests(page(index + 1, 1), &filter);
+                assert!(list.objects.is_empty() && list.next_offset.is_none());
+                assert_eq!(list.objects_scanned, 2199 - index);
+            }
+        }
+
+        // A page that is filled from several windows, and the one after it.
+        let filter = all_of(&[by_outer(member(1)), by_package("0000")]);
+        let expected: Vec<_> = (3..2200).step_by(2).map(|at| (at, objects[at])).collect();
+        let (list, count) = requests(page(0, 1000), &filter);
+        assert_eq!(listed(&list), expected[..1000]);
+        assert_eq!(list.objects_scanned, expected[999].0 + 1);
+        assert_eq!(list.next_offset, Some(expected[999].0 + 1));
+        assert!(count < 40, "{count} requests");
+        let (list, _) = requests(page(expected[999].0 + 1, 1000), &filter);
+        assert_eq!(listed(&list), expected[1000..]);
+        assert_eq!(list.next_offset, None);
+
+        // An exact part that excludes an object saves the reads of the others.
+        let (_, opened) = requests(page(usize::MAX, 1), &UnrealObjectFilter::default());
+        let rest = all_of(&[by_name("x"), by_class("x"), by_package("x")]);
+        for exact in [by_address(8), by_index(5000)] {
+            let (_, count) = requests(page(0, 1), &all_of(&[exact, rest.clone()]));
+            assert_eq!(count, opened);
+        }
+        // Only the outers are read, once for each of the three windows.
+        let (_, count) = requests(page(0, 1), &all_of(&[by_outer(8), rest]));
+        // A window has more reads than fit into one batch.
+        assert_eq!(count, opened + 2 + 2 + 1);
+    }
+}
+
+/// What a filter has to find after a change: the indexes of the objects, and those of the gaps with
+/// the part that could not be decided and why.
+type Found = (Vec<usize>, Vec<(usize, &'static str, String)>);
+
+#[test]
+fn what_a_filter_cannot_decide_is_a_gap() {
+    let (class_at, outer_at) = (0x10, 0x18);
+    type Change<'a> = &'a dyn Fn(&mut UnrealMemory, &Game);
+    type Cases<'a> = &'a dyn Fn(&Game) -> Vec<(UnrealObjectFilter, Found)>;
+    let changed = |change: Change, cases: Cases| {
+        for (mut memory, game, layout) in every_form() {
+            change(&mut memory, &game);
+            for (filter, (fitting, gaps)) in cases(&game) {
+                let list = find(&memory, &layout, page(0, 64), &filter);
+                let found: Vec<_> = listed(&list).into_iter().map(|(index, _)| index).collect();
+                assert_eq!(found, fitting, "{filter:?}");
+                let index = |at| memory.objects.iter().position(|object| *object == at);
+                let found = list.gaps.iter();
+                let found: Vec<_> = found
+                    .map(|gap| {
+                        let code = gap.error.code.to_string();
+                        (index(gap.at.0).unwrap(), gap.label.clone(), code)
+                    })
+                    .collect();
+                let gaps = gaps
+                    .into_iter()
+                    .map(|(at, part, code)| (at, part.into(), code));
+                assert_eq!(found, gaps.collect::<Vec<_>>(), "{filter:?}");
+                assert_eq!(list.gap_count, found.len());
+                assert_eq!(list.complete, found.is_empty());
+                assert_eq!((list.objects_scanned, list.next_offset), (8, None));
+            }
+        }
+    };
+    let gap = |index, part, code: &str| (index, part, code.to_string());
+
+    // The name of the hero, which matters to nothing but a filter for names.
+    let bad_name: Change = &|memory, game| memory.int(game.hero + NAME, i32::MAX);
+    let no_name: Change = &|memory, game| {
+        let at = game.hero + NAME;
+        memory.hole.set(Some((at, at + 4)));
+    };
+    for (change, code) in [(bad_name, INVALID.to_string()), (no_name, unmapped())] {
+        changed(change, &|game| {
+            let hero = || vec![gap(HERO, "name", &code)];
+            vec![
+                (by_name("main"), (vec![LEVEL], hero())),
+                (by_name("nobody"), (vec![], hero())),
+                (by_class("actor"), (vec![HERO, RIVAL], vec![])),
+                (by_outer(game.level), (vec![HERO, RIVAL], vec![])),
+                (by_package("arena"), (vec![LEVEL, HERO, RIVAL], vec![])),
+                (by_address(game.hero), (vec![HERO], vec![])),
+                // Another part excludes it, before or after its name is needed.
+                (
+                    all_of(&[by_name("main"), by_class("level")]),
+                    (vec![LEVEL], vec![]),
+                ),
+                (
+                    all_of(&[by_name("hero"), by_package("main")]),
+                    (vec![], vec![]),
+                ),
+                (all_of(&[by_name("hero"), by_index(6)]), (vec![], hero())),
+            ]
+        });
+    }
+
+    // It has no class.
+    changed(
+        &|memory, game| memory.pointer(game.hero + class_at, 0),
+        &|game| {
+            let hero = |part| vec![gap(HERO, part, INVALID)];
+            vec![
+                (by_class("actor"), (vec![RIVAL], hero("class"))),
+                (by_name("hero"), (vec![HERO], vec![])),
+                (by_outer(game.level), (vec![HERO, RIVAL], vec![])),
+                (by_package("arena"), (vec![LEVEL, RIVAL], hero("package"))),
+                // The first part that could not be decided is named.
+                (
+                    all_of(&[by_class("actor"), by_package("arena")]),
+                    (vec![RIVAL], hero("class")),
+                ),
+                (all_of(&[by_class("actor"), by_name("x")]), (vec![], vec![])),
+            ]
+        },
+    );
+    // The name of a class is bad, which its objects and the class itself suffer from.
+    changed(
+        &|memory, game| memory.int(game.actor_class + NAME, i32::MAX),
+        &|_| {
+            let both = vec![gap(HERO, "class", INVALID), gap(RIVAL, "class", INVALID)];
+            vec![
+                (by_class("level"), (vec![LEVEL], both)),
+                (
+                    by_name("hero"),
+                    (vec![HERO], vec![gap(ACTOR_CLASS, "name", INVALID)]),
+                ),
+                (by_package("arena"), (vec![LEVEL, HERO, RIVAL], vec![])),
+            ]
+        },
+    );
+
+    // The outer of the hero cannot be read.
+    changed(
+        &|memory, game| {
+            let at = game.hero + outer_at;
+            memory.hole.set(Some((at, at + 8)));
+        },
+        &|game| {
+            let hero = |part| vec![gap(HERO, part, &unmapped())];
+            vec![
+                (by_outer(game.level), (vec![RIVAL], hero("outer"))),
+                (by_package("arena"), (vec![LEVEL, RIVAL], hero("package"))),
+                (by_class("actor"), (vec![HERO, RIVAL], vec![])),
+                (by_name("hero"), (vec![HERO], vec![])),
+            ]
+        },
+    );
+    // It is no live object, so that nobody knows what is after it.
+    changed(
+        &|memory, game| memory.set_outer(game.hero, 0x5000_0000),
+        &|_| {
+            vec![
+                (by_outer(0x5000_0000), (vec![HERO], vec![])),
+                (
+                    by_package("arena"),
+                    (vec![LEVEL, RIVAL], vec![gap(HERO, "package", INVALID)]),
+                ),
+            ]
+        },
+    );
+
+    // A bad name on the way does not matter, but that of the last outer does.
+    changed(
+        &|memory, game| memory.int(game.level + NAME, i32::MAX),
+        &|_| vec![(by_package("arena"), (vec![LEVEL, HERO, RIVAL], vec![]))],
+    );
+    let package = |of: &[usize]| of.iter().map(|at| gap(*at, "package", INVALID)).collect();
+    changed(
+        &|memory, game| memory.int(game.world + NAME, i32::MAX),
+        &|_| {
+            vec![(
+                by_package("arena"),
+                (vec![], package(&[LEVEL, HERO, RIVAL])),
+            )]
+        },
+    );
+
+    // Outers in a circle have no last one.
+    changed(
+        &|memory, game| memory.set_outer(game.world, game.level),
+        &|game| {
+            let round = || package(&[WORLD, LEVEL, HERO, RIVAL]);
+            vec![
+                (by_package("arena"), (vec![], round())),
+                (by_package("main"), (vec![], round())),
+                (by_outer(game.level), (vec![WORLD, HERO, RIVAL], vec![])),
+            ]
+        },
+    );
+    changed(
+        &|memory, game| memory.set_outer(game.hero, game.hero),
+        &|game| {
+            vec![
+                (by_package("arena"), (vec![LEVEL, RIVAL], package(&[HERO]))),
+                (by_outer(game.hero), (vec![HERO], vec![])),
+            ]
+        },
+    );
+}
+
+#[test]
+fn gaps_of_a_filter_are_of_their_page_and_bounded() {
+    // The gap is on the page that looks at the object, and takes no place of one that fits.
+    let (mut memory, game, layout) = mounted();
+    memory.int(game.hero + NAME, i32::MAX);
+    let first = find(&memory, &layout, page(LEVEL, 1), &by_name("a"));
+    assert_eq!(
+        (listed(&first), first.next_offset),
+        (vec![(LEVEL, game.level)], Some(HERO))
+    );
+    assert!(first.complete && first.gap_count == 0);
+    let second = find(&memory, &layout, page(HERO, 1), &by_name("a"));
+    assert_eq!(
+        (listed(&second), second.next_offset),
+        (vec![(RIVAL, game.rival)], None)
+    );
+    assert_eq!((second.complete, second.gap_count), (false, 1));
+    assert_eq!(second.gaps[0].at.0, game.hero);
+
+    // Those of the array come first, and an exact filter has them too.
+    let (mut memory, game, layout, table, _) = chunked_target(PER_CHUNK);
+    memory.pointer(table, 0);
+    memory.int(game.hero + NAME, i32::MAX);
+    let list = find(&memory, &layout, page(0, 64), &by_name("main"));
+    assert_eq!(listed(&list), [(LEVEL, game.level)]);
+    let labels: Vec<_> = list.gaps.iter().map(|gap| gap.label.as_str()).collect();
+    assert_eq!((labels, list.gap_count), (vec!["object_array", "name"], 2));
+    let list = find(&memory, &layout, page(0, 64), &by_index(0));
+    assert_eq!((listed(&list), list.complete), (vec![], false));
+
+    // Many are counted over all windows, and few are listed.
+    let (mut memory, objects, layout) = crowd(2200, None, |_| 0);
+    memory.int(game.actor_class + NAME, i32::MAX);
+    let list = find(&memory, &layout, page(0, 1), &by_class("actor"));
+    assert_eq!((list.gaps.len(), list.gap_count), (32, 2200));
+    assert_eq!(list.gaps[31].at.0, objects[31]);
+    assert_eq!((list.objects_scanned, list.next_offset), (2200, None));
+}
+
+#[test]
+fn a_package_is_known_for_as_many_outers_as_there_can_be() {
+    let outer = |index: usize| index.checked_sub(1).map_or(0, member);
+    let (memory, objects, layout) = crowd(70, None, outer);
+    let list = find(&memory, &layout, page(0, 128), &by_package("0000"));
+    let expected: Vec<_> = (1..=64).map(|index| (index, objects[index])).collect();
+    assert_eq!(listed(&list), expected);
+    let gaps: Vec<_> = list.gaps.iter().map(|gap| gap.at.0).collect();
+    assert_eq!(gaps, objects[65..]);
+    assert!(list.gaps[0].error.message.contains("more than 64"));
+    let ancestry = |index: usize| {
+        refs_by(&memory, &layout, objects[index]).unwrap()["ancestry"]["end"].clone()
+    };
+    assert_eq!(
+        (ancestry(64), ancestry(65)),
+        (json!("root"), json!("limit"))
+    );
+}
+
+#[test]
+fn a_filtered_listing_is_cancelled_after_windows_without_a_match() {
+    for per in [None, Some(550)] {
+        let (memory, _, layout) = crowd(2200, per, |_| 0);
+        let layout = parsed(&layout);
+        let run = |filter: &UnrealObjectFilter, limit, allowed| {
+            let asked = std::cell::Cell::new(0);
+            let cancelled = || asked.replace(asked.get() + 1) >= allowed;
+            let list = list_unreal_objects(&memory, &layout, page(0, limit), filter, &cancelled);
+            (list, asked.get())
+        };
+        // Twice for the array, and once for each of the three windows. The last filter also asks
+        // for the one step to the outers of each window.
+        for (filter, asks) in [
+            (by_name("nobody"), 5),
+            (by_index(5000), 5),
+            (by_outer(8), 5),
+            (by_name("0000"), 5),
+            (by_package("nobody"), 8),
+        ] {
+            for allowed in 0..asks {
+                let (list, asked) = run(&filter, 64, allowed);
+                assert_eq!(list.unwrap_err().code, "UnrealDiscoveryCancelled");
+                assert_eq!(asked, allowed + 1);
+            }
+            let (list, asked) = run(&filter, 64, asks);
+            assert_eq!((list.unwrap().objects_scanned, asked), (2200, asks));
+        }
+        // A full page does not go on to the next window.
+        let (list, asked) = run(&by_name("0000"), 1, 3);
+        assert_eq!((list.unwrap().next_offset, asked), (Some(1), 3));
     }
 }
