@@ -1,5 +1,5 @@
 //! `makingrest-wb artifact import|status|inspect`: engine dumps, Roblox files, and Unreal
-//! mappings in the semantic registry.
+//! and IDA mappings in the semantic registry.
 //!
 //! An import says what a file contains, not what is true of a running game. So it writes no
 //! facts, and the only validation it adds is what kind of import it is.
@@ -13,7 +13,7 @@ use makingrest_bindb::registry::{
 };
 use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
-use makingrest_dump::{EngineModel, adapters, registry, roblox, usmap};
+use makingrest_dump::{EngineModel, adapters, idamap, registry, roblox, usmap};
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
 use serde::Serialize;
@@ -28,10 +28,13 @@ const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 /// The kind of every artifact made from an engine model.
 const KIND: &str = "engine_dump";
 
+/// The kind of an artifact made from a .usmap file.
+const USMAP_KIND: &str = "unreal_mappings";
+
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
-    /// Store an engine dump, a Roblox place or model, or Unreal mappings as an immutable artifact
-    /// with its semantic graph. Writes no facts: `dump import` does that.
+    /// Store an engine dump, a Roblox place or model, or Unreal or IDA mappings as an immutable
+    /// artifact with its semantic graph. Writes no facts: `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -57,8 +60,8 @@ pub enum ArtifactCmd {
 /// What the artifact is of is only taken from here and from the file, never from the session.
 #[derive(Args)]
 pub struct ImportArgs {
-    /// A JSON or text dump, or a .rbxlx, .rbxmx, .rbxl, .rbxm, or .usmap file, of up to 64 MiB.
-    /// Only this file is read, not those next to it.
+    /// A JSON or text dump, or a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, or .idmap file, of up to
+    /// 64 MiB. Only this file is read, not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is.
@@ -66,11 +69,12 @@ pub struct ImportArgs {
     format: Format,
     #[arg(long)]
     game: String,
-    /// The module the dump describes, such as `GameAssembly.dll`.
+    /// The module the dump describes, such as `GameAssembly.dll`. A .idmap file needs it.
     #[arg(long)]
     module: Option<String>,
     /// SHA-256 of that module. It must be the one the dump names, if it names one. One of
-    /// this, --build, and --asset is needed when the dump names none.
+    /// this, --build, and --asset is needed when the dump names none. A .idmap file always needs
+    /// this one, since its addresses are only right for one module.
     #[arg(long, value_name = "SHA256", value_parser = parse_sha256)]
     binary: Option<String>,
     /// The build as the game names it.
@@ -88,16 +92,17 @@ pub struct ImportArgs {
     /// The commit of that tool.
     #[arg(long)]
     source_commit: Option<String>,
-    /// A stored artifact this one was made with. Can be given several times.
+    /// A stored artifact this one was made with. Can be given several times. For a .idmap file,
+    /// `schema` is the role of the Unreal mappings of the same game.
     #[arg(long, value_name = "ROLE=ARTIFACT_ID", value_parser = parse_dependency)]
     depends: Vec<Dependency>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    /// A Roblox file or Unreal mappings if the name ends like that of one or the file begins like
-    /// one, and an engine dump otherwise. Whether a Roblox file is binary or XML depends on how it begins, whatever
-    /// its name is.
+    /// A Roblox file or Unreal or IDA mappings if the name ends like that of one or the file
+    /// begins like one, and an engine dump otherwise. Whether a Roblox file is binary or XML
+    /// depends on how it begins, whatever its name is.
     Auto,
     Engine,
     /// A .rbxlx or .rbxmx file.
@@ -107,6 +112,9 @@ pub enum Format {
     /// A .usmap file, without compression or with Zstandard. It has types but no offsets, and
     /// does not say which game or build it is of.
     UnrealUsmap,
+    /// A .idmap file of Dumper-7. It names addresses of a module but does not say which one, so it
+    /// needs --module and --binary. The addresses are not checked.
+    UnrealIdamap,
 }
 
 #[derive(Args)]
@@ -183,9 +191,12 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     let name = name.to_string_lossy().into_owned();
     let content = match args.format {
         Format::UnrealUsmap => usmap_content(&bytes)?,
+        Format::UnrealIdamap => idamap_content(&bytes)?,
         Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
+        Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
         Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
         Format::Auto if has_extension(&name, &["usmap"]) => usmap_content(&bytes)?,
+        Format::Auto if has_extension(&name, &["idmap"]) => idamap_content(&bytes)?,
         Format::Auto if is_roblox(&name, &bytes) => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxXml => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxBinary => roblox_binary(&name, &bytes)?,
@@ -195,6 +206,12 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         return Err(TypedFailure::invalid_argument(
             "a Roblox file does not say which place or model it is",
             "pass --asset with the place ID, the asset ID, or your own name for it",
+        ));
+    }
+    if content.needs_binary && (args.module.is_none() || args.binary.is_none()) {
+        return Err(TypedFailure::invalid_argument(
+            "IDA mappings do not say which module their addresses are of",
+            "pass both --module and --binary with the SHA-256 of the module that was dumped",
         ));
     }
 
@@ -211,6 +228,9 @@ fn import(args: ImportArgs) -> WbResult<Value> {
             "nothing says which version of the game the dump is of",
             "pass --build, --binary with the SHA-256 of the module, or --asset",
         ));
+    }
+    if content.needs_binary {
+        check_schemas(&identity, &args.depends)?;
     }
     let source = ArtifactSource {
         tool: args.source_tool.unwrap_or(content.tool),
@@ -275,6 +295,8 @@ struct Content {
     tool: String,
     version: String,
     needs_asset: bool,
+    /// Whether it only means something for one known module.
+    needs_binary: bool,
     classification: Check,
     adapter: Adapter,
     graph: Projection,
@@ -291,6 +313,7 @@ fn engine_content(model: EngineModel) -> WbResult<Content> {
         tool: tool.into(),
         version: version.into(),
         needs_asset: false,
+        needs_binary: false,
         classification: if has_layout(&model) {
             Check::GeneratedLayout
         } else {
@@ -356,6 +379,7 @@ fn roblox_content(name: &str, found: RobloxFile, adapter: Adapter) -> Content {
         tool: adapter.name.clone(),
         version: found.version,
         needs_asset: true,
+        needs_binary: false,
         classification: Check::AssetTopology,
         adapter,
         graph: found.graph,
@@ -366,18 +390,70 @@ fn usmap_content(bytes: &[u8]) -> WbResult<Content> {
     let found = usmap::parse(bytes)?;
     let adapter = usmap::adapter();
     Ok(Content {
-        kind: "unreal_mappings",
+        kind: USMAP_KIND,
         engine: json!("unreal"),
         binary_id: None,
         // The file names its format, not the program that wrote it.
         tool: adapter.name.clone(),
         version: found.version,
         needs_asset: false,
+        needs_binary: false,
         // There are no offsets in it, so it is never a layout.
         classification: Check::ImportedCandidate,
         adapter,
         graph: found.graph,
     })
+}
+
+fn idamap_content(bytes: &[u8]) -> WbResult<Content> {
+    let found = idamap::parse(bytes)?;
+    let adapter = idamap::adapter();
+    Ok(Content {
+        kind: "unreal_idamap",
+        engine: json!("unreal"),
+        binary_id: None,
+        // The file names its format, not the program that wrote it.
+        tool: adapter.name.clone(),
+        version: found.version,
+        needs_asset: false,
+        needs_binary: true,
+        // Nothing has compared the addresses with the module.
+        classification: Check::ImportedCandidate,
+        adapter,
+        graph: found.graph,
+    })
+}
+
+/// Fails if a `schema` is not one of Unreal mappings, or is of another game or binary. One that
+/// is not stored is left to the import, which refuses it.
+fn check_schemas(identity: &ArtifactIdentity, depends: &[Dependency]) -> WbResult<()> {
+    let mut schemas = depends.iter().filter(|one| one.role == "schema").peekable();
+    if schemas.peek().is_none() {
+        return Ok(());
+    }
+    let Some(db) = BinaryDb::open_read_only(&common::db_path())? else {
+        return Ok(());
+    };
+    for schema in schemas {
+        let Some(found) = db.registry_artifact(&schema.artifact_id)? else {
+            continue;
+        };
+        let found = found.status.artifact.identity;
+        if found.kind != USMAP_KIND || found.game != identity.game {
+            return Err(TypedFailure::invalid_argument(
+                "the schema is not one of Unreal mappings of this game",
+                "pass the id of an imported .usmap file of this game, or another role",
+            ));
+        }
+        if found.binary_sha256.is_some() && found.binary_sha256 != identity.binary_sha256 {
+            return Err(TypedFailure::new(
+                "ArtifactBinaryConflict",
+                "the schema is of another binary than these mappings",
+                "pass the .usmap artifact of the same binary",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Reads the file once, and never more of it than the limit and one byte.

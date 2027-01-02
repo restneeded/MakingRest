@@ -744,7 +744,7 @@ fn type_name(tag: u8) -> Option<&'static str> {
 
 // Making the graph.
 
-enum Resolved {
+pub(crate) enum Resolved {
     Exact(usize),
     /// Only the case of the name differs.
     Inferred(usize),
@@ -753,7 +753,7 @@ enum Resolved {
 }
 
 impl Resolved {
-    fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Exact(_) => "exact",
             Self::Inferred(_) => "inferred",
@@ -762,7 +762,7 @@ impl Resolved {
         }
     }
 
-    fn found(&self) -> Option<usize> {
+    pub(crate) fn found(&self) -> Option<usize> {
         match self {
             Self::Exact(at) | Self::Inferred(at) => Some(*at),
             _ => None,
@@ -772,17 +772,17 @@ impl Resolved {
 
 /// The enums or schemas by their names, which are all that others refer to them with.
 #[derive(Default)]
-struct Index<'a> {
+pub(crate) struct Index<'a> {
     /// The key and occurrence of each.
-    keys: Vec<(String, usize)>,
+    pub(crate) keys: Vec<(String, usize)>,
     exact: HashMap<&'a str, Vec<usize>>,
     any_case: HashMap<String, Vec<usize>>,
     /// The keys that several have, with how many.
-    repeated: Vec<(String, usize)>,
+    pub(crate) repeated: Vec<(String, usize)>,
 }
 
 impl<'a> Index<'a> {
-    fn new(space: &str, names: impl Iterator<Item = &'a str>) -> Self {
+    pub(crate) fn new(space: &str, names: impl Iterator<Item = &'a str>) -> Self {
         let mut out = Self::default();
         let mut keys = Keys::default();
         for (at, name) in names.enumerate() {
@@ -796,7 +796,7 @@ impl<'a> Index<'a> {
         out
     }
 
-    fn find(&self, name: &str) -> Resolved {
+    pub(crate) fn find(&self, name: &str) -> Resolved {
         if let Some(found) = self.exact.get(name) {
             return match found[..] {
                 [one] => Resolved::Exact(one),
@@ -812,7 +812,7 @@ impl<'a> Index<'a> {
 }
 
 /// Which schemas derive from themselves over others, by the base of each.
-fn cyclic(bases: &[Option<usize>]) -> Vec<bool> {
+pub(crate) fn cyclic(bases: &[Option<usize>]) -> Vec<bool> {
     let mut out = vec![false; bases.len()];
     // In which walk each was first seen.
     let mut seen = vec![0; bases.len()];

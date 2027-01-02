@@ -795,3 +795,190 @@ fn refused_unreal_mappings_make_no_db() {
     env.refused(&import_args(&dump, &args), "UsmapInvalid");
     assert!(!env.path("binary.db").exists());
 }
+
+/// IDA mappings of `AActor` with a vtable and a function, and of `GObjects`.
+fn idamap() -> Vec<u8> {
+    let mut texts = Vec::new();
+    let mut text = |text: &str| {
+        let at = texts.len() as u32;
+        texts.extend((text.len() as u16).to_le_bytes());
+        texts.extend(text.as_bytes());
+        at
+    };
+    let none = u32::MAX;
+    let actor = [text("AActor"), none, 0x28, 8, 0];
+    let global = [0x5000, text("TUObjectArray"), text("GObjects")];
+    let vtable = [0x4000, none, text("AActor_VFT")];
+    let (symbol, name) = (text("_ZN6AActor8execFireEv"), text("AActor::Fire"));
+    let function = [symbol, name, 0x1000, none, text("void\x1f0\x1f0")];
+    let bytes =
+        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|n| n.to_le_bytes()).collect() };
+    let mut out = vec![0xd7, 2, 0];
+    out.extend(bytes(&[texts.len() as u32, 51]));
+    let mut at = 51 + texts.len() as u32;
+    for (count, size) in [(0, 0), (1, 20), (1, 12), (1, 12), (1, 20)] {
+        out.extend(bytes(&[count, at]));
+        at += size;
+    }
+    out.extend(texts);
+    for record in [&actor[..], &global, &vtable, &function] {
+        out.extend(bytes(record));
+    }
+    out
+}
+
+#[test]
+fn ida_mappings_are_imported_and_inspected_as_a_candidate() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let schema = env.write("Mappings.usmap", usmap());
+    let schema = id(&env.import(&schema, &["--binary", &binary]));
+    let file = env.write("Game.idmap", idamap());
+    let depends = format!("schema={schema}");
+    let args = [
+        "--module",
+        "Game.exe",
+        "--binary",
+        &binary,
+        "--depends",
+        &depends,
+    ];
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["classification"], "imported_candidate");
+    assert_eq!(stored["engine"], "unreal");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "unreal_idamap", "game": GAME, "module": "Game.exe",
+               "binary_sha256": binary})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "unreal-idamap", "version": "1"})
+    );
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let stored_id = id(&stored);
+    let list = |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    for (key, rva) in [
+        ("function:AActor::Fire", 0x1000),
+        ("vtable:AActor_VFT", 0x4000),
+        ("global:GObjects", 0x5000),
+    ] {
+        let found = nodes.iter().find(|one| one["node"]["key"] == key);
+        assert_eq!(found.unwrap()["node"]["properties"]["rva"], rva, "{key}");
+    }
+    let edges = json!(list("edges")).to_string();
+    assert!(edges.contains("\"has_vtable\""), "{edges}");
+    assert!(edges.contains("\"has_function\""), "{edges}");
+    let diagnostics = json!(list("diagnostics")).to_string();
+    assert!(diagnostics.contains("no_binary_identity"), "{diagnostics}");
+    let validations = list("validations");
+    assert_eq!(validations.len(), 1);
+    let validation = &validations[0]["validation"];
+    assert_eq!(validation["check"], "imported_candidate");
+    assert_eq!(validation["binary_sha256"], binary);
+    assert_eq!(
+        env.ok(&["inspect", &stored_id])["dependencies"],
+        json!([{"role": "schema", "artifact_id": schema}])
+    );
+}
+
+#[test]
+fn ida_mappings_of_another_binary_than_their_schema_are_refused() {
+    let env = Env::new();
+    let (own, other) = ("a".repeat(64), "b".repeat(64));
+    let schema = env.write("Mappings.usmap", usmap());
+    let file = env.write("Game.idmap", idamap());
+    let bound = id(&env.import(&schema, &["--binary", &own]));
+    let unbound = id(&env.import(&schema, &["--build", "1"]));
+    let with = |binary: &str, schema: &str| -> Vec<String> {
+        let depends = format!("schema={schema}");
+        let args = ["--module", "Game.exe", "--binary", binary, "--depends"];
+        args.into_iter().map(Into::into).chain([depends]).collect()
+    };
+    let refused = |args: Vec<String>, code: &str| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        env.refused(&import_args(&file, &args), code);
+    };
+    refused(with(&other, &bound), "ArtifactBinaryConflict");
+    refused(with(&own, &"0".repeat(64)), "RegistryDependencyMissing");
+    let mut args = with(&own, &bound);
+    args.extend(["--game".into(), "other".into()]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    env.refused(
+        &[&["import", "--file", &file][..], &args].concat(),
+        "InvalidArgument",
+    );
+    // Mappings that do not say their binary fit any, and each binary is its own artifact.
+    let import = |binary: &str| {
+        let args = with(binary, &unbound);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        id(&env.import(&file, &args))
+    };
+    let first = import(&own);
+    assert_ne!(first, import(&other));
+    // Other IDA mappings are no schema.
+    refused(with(&own, &first), "InvalidArgument");
+}
+
+#[test]
+fn the_format_of_ida_mappings_is_detected_or_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    for (name, more) in [
+        ("a.bin", &[][..]),
+        ("b.json", &["--format", "unreal-idamap"]),
+        ("c.usmap", &[]),
+    ] {
+        let file = env.write(name, idamap());
+        let args = ["--module", "Game.exe", "--binary", &binary];
+        let stored = env.import(&file, &[&args, more].concat());
+        assert_eq!(stored["adapter"]["name"], "unreal-idamap", "{name}");
+    }
+}
+
+#[test]
+fn refused_ida_mappings_make_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let good = env.write("good.idmap", idamap());
+    for args in [
+        &[][..],
+        &["--build", "1", "--asset", "2"],
+        &["--module", "Game.exe", "--build", "1"],
+        &["--binary", &binary],
+    ] {
+        env.refused(&import_args(&good, args), "InvalidArgument");
+    }
+    let args = ["--module", "Game.exe", "--binary", "abc"];
+    assert_eq!(env.run(&import_args(&good, &args)).0, 2);
+
+    let changed = |at: usize, to: u8| {
+        let mut bytes = idamap();
+        bytes[at] = to;
+        bytes
+    };
+    let size = idamap().len();
+    for (name, bytes, code) in [
+        ("cut.idmap", idamap()[..size - 1].to_vec(), "IdamapInvalid"),
+        ("text.idmap", b"{}".to_vec(), "IdamapInvalid"),
+        ("empty.idmap", Vec::new(), "IdamapInvalid"),
+        ("version.idmap", changed(1, 1), "IdamapUnsupported"),
+        // The address of the function, which is 12 bytes before the end.
+        ("address.idmap", changed(size - 9, 0x80), "IdamapInvalid"),
+        (
+            "twice.idmap",
+            changed(size - 11, 0x40),
+            "IdamapContradictory",
+        ),
+    ] {
+        let file = env.write(name, bytes);
+        let args = ["--module", "Game.exe", "--binary", &binary];
+        env.refused(&import_args(&file, &args), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}
