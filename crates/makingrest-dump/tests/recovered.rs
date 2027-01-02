@@ -170,6 +170,42 @@ fn an_address_the_dump_contradicts_is_not_usable() {
 }
 
 #[test]
+fn an_address_inside_code_finds_every_method_that_has_it() {
+    let mut map = both(0x1250);
+    let names = |map: &RecoveredMap, rva| -> Vec<String> {
+        let index = map.code_index();
+        let found = index.containing(rva).map(|at| &map.methods[at]);
+        found.map(|m| format!("{}.{}", m.class, m.name)).collect()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(names(&map, 0xfff), none);
+    assert_eq!(names(&map, 0x1000), ["Game.Entity.Hit"]);
+    assert_eq!(names(&map, 0x103f), ["Game.Entity.Hit"]);
+    assert_eq!(names(&map, 0x1040), none);
+    let shared = ["Game.Entity.Dispose", "Game.Player.OnDisable"];
+    assert_eq!(names(&map, 0x1102), shared);
+    assert_eq!(names(&map, 0x1103), none);
+    // The dump contradicts the address, or does not have the method.
+    assert_eq!(names(&map, 0x1260), none);
+    assert_eq!(names(&map, 0x1a00), none);
+
+    // A length that reaches over later code gives both, also past the end of the later one.
+    let entity = |m: &&mut MappedMethod| m.class == "Game.Entity" && m.name == "Hit";
+    map.methods.iter_mut().find(entity).unwrap().native_length = Some(0x104);
+    let over = [&shared[..], &["Game.Entity.Hit"]].concat();
+    assert_eq!(names(&map, 0x1101), over);
+    assert_eq!(names(&map, 0x1103), ["Game.Entity.Hit"]);
+    // Without a length only the start is known.
+    map.methods.iter_mut().find(entity).unwrap().native_length = None;
+    assert_eq!(names(&map, 0x1000), none);
+    assert_eq!(map.at_rva(0x1000).count(), 1);
+    // One of two that share their code still counts without its own length.
+    let dispose = |m: &&mut MappedMethod| m.class == "Game.Entity" && m.name == "Dispose";
+    map.methods.iter_mut().find(dispose).unwrap().native_length = None;
+    assert_eq!(names(&map, 0x1102), shared);
+}
+
+#[test]
 fn only_recovered_bodies_count_as_recovered() {
     let map = both(0x1200);
     let states = |name, signature| find(&map, "Game.", name, signature).body_state;

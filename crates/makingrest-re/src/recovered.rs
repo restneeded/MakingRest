@@ -4,6 +4,7 @@
 
 use crate::dotnet::{DotnetAnalysis, FileStamp, file_stamp};
 use crate::managed;
+use crate::symbols::{ManagedSymbols, Native};
 use makingrest_dump::il2cpp::recovered::{
     AddressCheck, BodyState, CACHE_DIR, Link, MAP_FILE, MappedMethod, Origin, RecoveredMap, SCHEMA,
     Unmatched,
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-const LIBRARY: &str = "GameAssembly.dll";
+pub(crate) const LIBRARY: &str = "GameAssembly.dll";
 const DUMP_AGAIN: &str = "run `makingrest-wb dump game --engine unity_il2cpp` for this game";
 /// Most methods named when several fit.
 const SHOWN: usize = 6;
@@ -174,6 +175,14 @@ impl RecoveredIl {
                 "map": source.path,
             },
         }))
+    }
+
+    /// The methods of `library` by address, for naming native frames. The caller has checked
+    /// that it is the build the frames are from.
+    pub fn symbols(&self, library: &Path) -> Result<ManagedSymbols, Native> {
+        self.locate(library, library)
+            .map(|source| ManagedSymbols::new(source.map, source.path))
+            .map_err(|why| Native::new(why.status, why.reason))
     }
 
     fn locate(&self, library: &Path, program: &Path) -> Result<Source, Fallback> {
@@ -533,7 +542,7 @@ pub(crate) fn native_view(method: &MappedMethod, view: &str) -> Fallback {
 mod cpp2il_dll;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::cpp2il_dll::*;
     use super::*;
     use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
@@ -548,12 +557,12 @@ mod tests {
     const CODE: &str = "public void Hit(float amount) { /* recovered */ }";
 
     /// A game, its dump, and the assembly recovered from it.
-    struct Game {
+    pub(crate) struct Game {
         dir: tempfile::TempDir,
     }
 
     impl Game {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let game = Self {
                 dir: tempfile::tempdir().unwrap(),
             };
@@ -583,7 +592,7 @@ mod tests {
             game
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
 
@@ -591,7 +600,7 @@ mod tests {
             self.path("game/Game.exe")
         }
 
-        fn library(&self) -> PathBuf {
+        pub(crate) fn library(&self) -> PathBuf {
             self.path("game/GameAssembly.dll")
         }
 
@@ -600,7 +609,7 @@ mod tests {
             entry.join("assemblies").join(DLL)
         }
 
-        fn map_file(&self) -> PathBuf {
+        pub(crate) fn map_file(&self) -> PathBuf {
             self.path("dumps/il2cpp-1").join(MAP_FILE)
         }
 
@@ -608,10 +617,27 @@ mod tests {
             std::fs::write(self.map_file(), serde_json::to_vec(map).unwrap()).unwrap();
         }
 
-        fn change(&self, change: impl FnOnce(&mut RecoveredMap)) {
+        pub(crate) fn change(&self, change: impl FnOnce(&mut RecoveredMap)) {
             let mut map = parse(&self.map_file()).unwrap();
             change(&mut map);
             self.save(&map);
+        }
+
+        /// Gives the library a timestamp and size, and makes the map one of that build.
+        pub(crate) fn set_build(&self, timestamp: u32, size: u32) {
+            let mut bytes = tiny_pe(false);
+            bytes[0x88..0x8c].copy_from_slice(&timestamp.to_le_bytes());
+            bytes[0x98 + 56..0x98 + 60].copy_from_slice(&size.to_le_bytes());
+            std::fs::write(self.library(), bytes).unwrap();
+            let hash = BinaryId::of_file(&self.library()).unwrap().0;
+            self.change(|map| map.origin.as_mut().unwrap().library_sha256 = hash);
+        }
+
+        /// The direct engine with this game's dumps and no external tools.
+        pub(crate) fn engine(&self) -> DirectAnalysis {
+            let dotnet = DotnetAnalysis::new(None, self.path("cache"), Duration::from_secs(1));
+            DirectAnalysis::with_parts(AnalysisTools::default(), dotnet)
+                .with_dumps(self.path("dumps"))
         }
 
         fn cache_code(&self, token: u32, code: &str) {
@@ -628,9 +654,6 @@ mod tests {
             address: Option<u64>,
             view: &str,
         ) -> Result<Value, String> {
-            let dotnet = DotnetAnalysis::new(None, self.path("cache"), Duration::from_secs(1));
-            let engine = DirectAnalysis::with_parts(AnalysisTools::default(), dotnet)
-                .with_dumps(self.path("dumps"));
             let request = DecompileRequest {
                 path,
                 function: function.map(str::to_string),
@@ -638,7 +661,7 @@ mod tests {
                 view: view.to_string(),
                 limit: None,
             };
-            engine.decompile(&request, &|| false)
+            self.engine().decompile(&request, &|| false)
         }
 
         fn named(&self, function: &str) -> Result<Value, String> {

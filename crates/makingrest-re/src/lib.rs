@@ -20,6 +20,7 @@ pub mod query;
 mod recovered;
 mod router;
 pub mod spill;
+pub mod symbols;
 mod zword;
 
 pub use analysis::{Analysis, DecompileRequest, DirectAnalysis, LocalAnalysis, dotnet_target};

@@ -3,12 +3,15 @@
 //! A dump is parsed and its crashing thread unwound here, without symbols and without
 //! REA. What comes back is the compact part the model needs to start (exception, where
 //! it faulted as module plus RVA, the top frames, registers, the main modules) and the
-//! full stack walk and module list, which the caller keeps behind a handle.
+//! full stack walk and module list, which the caller keeps behind a handle. Frames in the
+//! library of an IL2CPP game also get the names of their managed methods.
 
+use crate::symbols::{self, ManagedFrame, ManagedSymbols, Native};
 use makingrest_memory::CrashSignature;
 use minidump::{Minidump, MinidumpException, MinidumpModule, Module};
 use minidump_unwind::{FrameTrust, StackFrame, Symbolizer, simple_symbol_supplier};
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,6 +39,8 @@ pub struct Site {
     pub timestamp: u32,
     /// A Windows or C runtime module, which is rarely where the bug is.
     pub system: bool,
+    /// The managed methods with this code, in the library of an IL2CPP game.
+    pub managed: Option<ManagedFrame>,
 }
 
 impl Site {
@@ -51,12 +56,47 @@ impl Site {
             rva: address.saturating_sub(module.base_address()),
             address,
             timestamp: module.raw.time_date_stamp,
+            managed: None,
         }
     }
 
     /// `game.dll+0x1a2b3c`.
     pub fn label(&self) -> String {
         format!("{}+{:#x}", self.name, self.rva)
+    }
+
+    /// The label, then the managed method when it is known.
+    pub fn described(&self) -> String {
+        match &self.managed {
+            Some(managed) => format!("{} {}", self.label(), managed.label()),
+            None => self.label(),
+        }
+    }
+}
+
+/// The managed methods of the IL2CPP libraries on the stacks, by the base of the library.
+struct Managed(HashMap<u64, Result<ManagedSymbols, Native>>);
+
+impl Managed {
+    fn at(&self, module: &MinidumpModule, address: u64) -> Option<ManagedFrame> {
+        let symbols = self.0.get(&module.base_address())?.as_ref().ok()?;
+        symbols.at(address.checked_sub(module.base_address())?)
+    }
+
+    fn of_frame(&self, frame: &StackFrame) -> Option<ManagedFrame> {
+        self.at(frame.module.as_ref()?, frame.instruction)
+    }
+
+    fn site(&self, module: &MinidumpModule, address: u64) -> Site {
+        Site {
+            managed: self.at(module, address),
+            ..Site::of(module, address)
+        }
+    }
+
+    /// A process has one such library, so one status says it all. None without any.
+    fn status(&self) -> Option<Value> {
+        self.0.values().next().map(symbols::status_json)
     }
 }
 
@@ -85,6 +125,18 @@ pub fn analyze(
     max_frames: usize,
     max_modules: usize,
 ) -> Result<CrashAnalysis, String> {
+    let none = |_: &Site| Err(Native::new("unavailable", "no IL2CPP map was looked for"));
+    analyze_with(path, max_frames, max_modules, &none)
+}
+
+/// `analyze`, with `symbols` to find the managed methods of an IL2CPP library. It is asked
+/// only when a frame is in one, and must check that what it gives is for the same build.
+pub fn analyze_with(
+    path: &Path,
+    max_frames: usize,
+    max_modules: usize,
+    symbols: &dyn Fn(&Site) -> Result<ManagedSymbols, Native>,
+) -> Result<CrashAnalysis, String> {
     let dump = Minidump::read_path(path)
         .map_err(|e| format!("{} is not a readable minidump: {e}", path.display()))?;
     let exception = dump.get_stream::<MinidumpException>().ok();
@@ -108,19 +160,38 @@ pub fn analyze(
         .or_else(|| state.threads.first());
 
     let frames: &[StackFrame] = crashing.map(|t| t.frames.as_slice()).unwrap_or(&[]);
-    let sites: Vec<Site> = frames
-        .iter()
-        .filter_map(|f| f.module.as_ref().map(|m| Site::of(m, f.instruction)))
-        .take(SITE_FRAMES)
-        .collect();
 
     // The faulting instruction: the exception record's address, or the top frame's.
     let fault_ip = record
         .map(|r| r.exception_address)
         .filter(|a| *a != 0)
         .or_else(|| frames.first().map(|f| f.instruction));
-    let faulting =
-        fault_ip.and_then(|ip| state.modules.module_at_address(ip).map(|m| Site::of(m, ip)));
+    let fault_module = fault_ip.and_then(|ip| state.modules.module_at_address(ip).map(|m| (m, ip)));
+
+    let mut managed = Managed(HashMap::new());
+    let walked = state.threads.iter().flat_map(|t| &t.frames);
+    for (module, address) in walked
+        .filter_map(|f| f.module.as_ref().map(|m| (m, f.instruction)))
+        .chain(fault_module)
+    {
+        if managed.0.contains_key(&module.base_address()) {
+            continue;
+        }
+        let site = Site::of(module, address);
+        if symbols::is_library(&site) {
+            managed.0.insert(site.base, symbols(&site));
+        }
+    }
+
+    let sites: Vec<Site> = frames
+        .iter()
+        .filter_map(|f| {
+            let module = f.module.as_ref()?;
+            Some(managed.site(module, f.instruction))
+        })
+        .take(SITE_FRAMES)
+        .collect();
+    let faulting = fault_module.map(|(m, ip)| managed.site(m, ip));
     let blamed = match &faulting {
         Some(site) if !site.system => Some(site.clone()),
         _ => sites
@@ -210,10 +281,14 @@ pub fn analyze(
         .enumerate()
         .map(|(i, f)| {
             guessed |= scanned(f.trust);
-            frame_line(i, f)
+            frame_line(i, f, managed.of_frame(f).as_ref())
         })
         .collect();
     out.insert("frames".into(), json!(top));
+    let managed_status = managed.status();
+    if let Some(status) = &managed_status {
+        out.insert("managed_symbols".into(), status.clone());
+    }
     if frames.len() > max_frames {
         out.insert("frames_total".into(), json!(frames.len()));
     }
@@ -277,6 +352,8 @@ pub fn analyze(
     );
 
     // ---- the full record -------------------------------------------------------------
+    // What each address can be, once, as the lines name only some of many candidates.
+    let mut managed_frames: BTreeMap<String, Value> = BTreeMap::new();
     let threads: Vec<Value> = state
         .threads
         .iter()
@@ -285,7 +362,16 @@ pub fn analyze(
                 "id": t.thread_id,
                 "name": t.thread_name,
                 "crashed": crashing.is_some_and(|c| c.thread_id == t.thread_id),
-                "frames": t.frames.iter().take(FULL_FRAMES).enumerate().map(|(i, f)| frame_line(i, f)).collect::<Vec<_>>(),
+                "frames": t.frames.iter().take(FULL_FRAMES).enumerate().map(|(i, f)| {
+                    let found = managed.of_frame(f);
+                    if let (Some(found), Some(module)) = (&found, &f.module) {
+                        let rva = f.instruction - module.base_address();
+                        managed_frames
+                            .entry(format!("{rva:#x}"))
+                            .or_insert_with(|| found.full_json());
+                    }
+                    frame_line(i, f, found.as_ref())
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -309,13 +395,17 @@ pub fn analyze(
         .by_addr()
         .map(|m| format!("{} {:#x}", file_name(&m.code_file()), m.base_address()))
         .collect();
-    let full = json!({
+    let mut full = json!({
         "dump": path.display().to_string(),
         "exception_params": params.iter().map(|p| format!("{p:#x}")).collect::<Vec<_>>(),
         "threads": threads,
         "modules": all_modules,
         "unloaded_modules": unloaded,
     });
+    if let Some(status) = managed_status {
+        full["managed_symbols"] = status;
+        full["managed_frames"] = json!(managed_frames);
+    }
 
     Ok(CrashAnalysis {
         summary: Value::Object(out),
@@ -330,21 +420,26 @@ pub fn analyze(
 }
 
 fn site_json(site: &Site) -> Value {
-    json!({
+    let mut out = json!({
         "module": site.name,
         "path": site.path,
         "base": format!("{:#x}", site.base),
         "rva": format!("{:#x}", site.rva),
         "address": format!("{:#x}", site.address),
-    })
+    });
+    if let Some(managed) = &site.managed {
+        out["managed"] = managed.to_json();
+    }
+    out
 }
 
 fn scanned(trust: FrameTrust) -> bool {
     matches!(trust, FrameTrust::Scan | FrameTrust::CfiScan)
 }
 
-/// `3 game.dll+0x1a2b3c Update ~`.
-fn frame_line(i: usize, frame: &StackFrame) -> String {
+/// `3 game.dll+0x1a2b3c Update ~`. The address is the instruction's, which for a caller is
+/// the return address minus one, and an offset into a managed method is that address's.
+fn frame_line(i: usize, frame: &StackFrame, managed: Option<&ManagedFrame>) -> String {
     let mut line = match &frame.module {
         Some(m) => format!(
             "{i} {}+{:#x}",
@@ -356,6 +451,10 @@ fn frame_line(i: usize, frame: &StackFrame) -> String {
     if let Some(name) = &frame.function_name {
         line.push(' ');
         line.push_str(&crate::clip(name, 120));
+    }
+    if let Some(managed) = managed {
+        line.push(' ');
+        line.push_str(&managed.label());
     }
     if scanned(frame.trust) {
         line.push_str(" ~");
@@ -614,11 +713,15 @@ pub(crate) mod tests {
     /// What a synthetic dump holds.
     pub struct Synth {
         pub code: u32,
+        /// The path of the module that `in_ntdll` and the RVAs call game.dll.
+        pub game_name: &'static str,
         /// The fault is in ntdll, called from game.dll at `return_rva`.
         pub in_ntdll: bool,
         pub fault_rva: u64,
         /// The return address in game.dll on top of the stack.
         pub return_rva: u64,
+        /// Those of the callers above it.
+        pub more_returns: &'static [u64],
         pub game_size: u32,
         pub game_timestamp: u32,
     }
@@ -627,9 +730,11 @@ pub(crate) mod tests {
         fn default() -> Self {
             Self {
                 code: 0xC000_0005,
+                game_name: "C:\\Games\\Demo\\game.dll",
                 in_ntdll: false,
                 fault_rva: 0x1a2b3c,
                 return_rva: 0x1a2b3c + 0x40,
+                more_returns: &[],
                 game_size: 0x40_0000,
                 game_timestamp: 0x6512_3456,
             }
@@ -670,12 +775,12 @@ pub(crate) mod tests {
         // A stack whose first slot is a return address into game.dll, so the walker
         // finds a caller frame by scanning.
         let stack_base = 0x0000_00e0_0000_0000u64;
-        let stack = Memory::with_section(
-            Section::with_endian(Endian::Little)
-                .D64(caller)
-                .append_repeated(0, 0x1000 - 8),
-            stack_base,
-        );
+        let mut slots = Section::with_endian(Endian::Little).D64(caller);
+        for rva in spec.more_returns {
+            slots = slots.D64(GAME_BASE + rva);
+        }
+        let used = 8 * (1 + spec.more_returns.len());
+        let stack = Memory::with_section(slots.append_repeated(0, 0x1000 - used), stack_base);
         let context = minidump_synth::amd64_context_with_registers(
             Endian::Little,
             &[
@@ -690,7 +795,7 @@ pub(crate) mod tests {
         let context_label = context.file_offset();
         // Adding the context to the dump is what resolves these labels.
         let dump = SynthMinidump::with_endian(Endian::Little).add(context);
-        let game_name = DumpString::new("C:\\Games\\Demo\\game.dll", Endian::Little);
+        let game_name = DumpString::new(spec.game_name, Endian::Little);
         let exe_name = DumpString::new("C:\\Games\\Demo\\game.exe", Endian::Little);
         let ntdll_name = DumpString::new("C:\\Windows\\System32\\ntdll.dll", Endian::Little);
         let game = SynthModule::new(

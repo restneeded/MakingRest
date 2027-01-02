@@ -178,11 +178,75 @@ impl RecoveredMap {
             .filter(move |m| m.native_rva == Some(rva) && m.is_confirmed())
     }
 
+    /// An index of the code whose place is certain, to look up addresses inside methods.
+    pub fn code_index(&self) -> CodeIndex {
+        let mut starts: BTreeMap<u64, (u64, Vec<usize>)> = BTreeMap::new();
+        for (at, method) in self.methods.iter().enumerate() {
+            if let Some(start) = method.native_rva.filter(|_| method.is_confirmed()) {
+                let (length, methods) = starts.entry(start).or_default();
+                *length = (*length).max(method.native_length.unwrap_or(0));
+                methods.push(at);
+            }
+        }
+        let mut reach = 0;
+        let spans = starts
+            .into_iter()
+            .filter(|(_, (length, _))| *length > 0)
+            .map(|(start, (length, methods))| {
+                let end = start.saturating_add(length);
+                reach = end.max(reach);
+                Span {
+                    start,
+                    end,
+                    reach,
+                    methods,
+                }
+            })
+            .collect();
+        CodeIndex { spans }
+    }
+
     /// The recovered method that joined a method of the model.
     pub fn of_method(&self, class: &str, method: usize) -> Option<&MappedMethod> {
         self.methods.iter().find(|m| {
             matches!(&m.link, Link::Joined { class: c, method: at, .. } if c == class && *at == method)
         })
+    }
+}
+
+/// The code of a map's methods by address. Only methods where the dump agrees on the
+/// address and Cpp2IL gives a length are in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeIndex {
+    /// By start.
+    spans: Vec<Span>,
+}
+
+/// Code that one or more methods have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Span {
+    start: u64,
+    /// The first address after it. Methods with one start have the same code, so the
+    /// longest length counts for all.
+    end: u64,
+    /// The furthest end of this and all earlier spans.
+    reach: u64,
+    /// Indexes into the methods of the map.
+    methods: Vec<usize>,
+}
+
+impl CodeIndex {
+    /// Every method whose code contains an address, as indexes into the methods of the map.
+    /// There are several when code is shared or the lengths overlap, and then nothing here
+    /// says which one ran.
+    pub fn containing(&self, rva: u64) -> impl Iterator<Item = usize> + '_ {
+        let before = self.spans.partition_point(|span| span.start <= rva);
+        self.spans[..before]
+            .iter()
+            .rev()
+            .take_while(move |span| span.reach > rva)
+            .filter(move |span| span.end > rva)
+            .flat_map(|span| span.methods.iter().copied())
     }
 }
 

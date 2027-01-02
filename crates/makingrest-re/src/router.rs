@@ -9,6 +9,7 @@ use crate::crashlogs::{self, LogQuery};
 use crate::probe::{self, Probe, TargetKind};
 use crate::query::{self, Query};
 use crate::spill::{self, Spill};
+use crate::symbols::{self, Native};
 use crate::{ReConfig, clip};
 use makingrest_memory::{
     FactOutcome, FixStatus, NewCrash, NewFact, ReFactKind, ReStatus, ReTarget, SqliteStore,
@@ -288,7 +289,7 @@ fn operation_specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_crash_analyze",
-            description: "Read a Windows minidump locally: exception, faulting module, base, RVA, thread, top frames as module+RVA, registers, main modules; full stack walk and module list via handle. Saves the crash signature, so repeats show earlier diagnoses.",
+            description: "Read a Windows minidump locally: exception, faulting module, base, RVA, thread, top frames as module+RVA (IL2CPP: method), registers, main modules; full stack walk and module list via handle. Saves the signature, so repeats show earlier diagnoses.",
             parameters: object(
                 json!({
                     "path": {"type": "string", "description": "The .dmp file."},
@@ -785,6 +786,34 @@ impl ReToolkit {
 
     // ---- crash diagnosis -----------------------------------------------------------
 
+    /// Reads a minidump, naming the managed methods of an IL2CPP game whose library is found.
+    fn read_dump(
+        &self,
+        path: &Path,
+        workdir: &Path,
+        frames: usize,
+        modules: usize,
+    ) -> Result<CrashAnalysis, String> {
+        crash::analyze_with(path, frames, modules, &|site| {
+            let library = locate_binary(site, workdir, path.parent());
+            self.managed_symbols(library.as_deref(), site)
+        })
+    }
+
+    fn managed_symbols(
+        &self,
+        library: Option<&Path>,
+        site: &Site,
+    ) -> Result<symbols::ManagedSymbols, Native> {
+        let library = library.ok_or_else(|| {
+            Native::new(
+                "missing_library",
+                format!("{} was not found on this machine", site.name),
+            )
+        })?;
+        self.engine.managed_symbols(library, site)
+    }
+
     fn re_crash_analyze(
         &self,
         inner: &mut Inner,
@@ -794,7 +823,7 @@ impl ReToolkit {
         let path = resolve(workdir, str_arg(args, "path")?);
         let frames = args["frames"].as_u64().unwrap_or(12).clamp(1, 64) as usize;
         let modules = args["modules"].as_u64().unwrap_or(12).clamp(1, 200) as usize;
-        let analysis = crash::analyze(&path, frames, modules)?;
+        let analysis = self.read_dump(&path, workdir, frames, modules)?;
         let mut out = analysis.summary.clone();
 
         // The full stack walk is always kept, however small the summary.
@@ -974,13 +1003,15 @@ impl ReToolkit {
         let mut out = json!({});
         let mut dump_dir = None;
         let mut signature = None;
-        let sites: Vec<Site> = if let Some(dump) = args["dump"].as_str().filter(|d| !d.is_empty()) {
+        let mut sites: Vec<Site> = if let Some(dump) =
+            args["dump"].as_str().filter(|d| !d.is_empty())
+        {
             let path = resolve(workdir, dump);
             dump_dir = path.parent().map(Path::to_path_buf);
             let analysis = match inner.crashes.get(&path) {
                 Some(a) => a.clone(),
                 None => {
-                    let a = crash::analyze(&path, 12, 12)?;
+                    let a = self.read_dump(&path, workdir, 12, 12)?;
                     inner.crashes.insert(path.clone(), a.clone());
                     a
                 }
@@ -1011,7 +1042,7 @@ impl ReToolkit {
                 .iter()
                 .filter(|f| f.name != blamed.name && !f.system)
                 .take(4)
-                .map(Site::label)
+                .map(Site::described)
                 .collect();
             if !others.is_empty() {
                 out["other_modules_on_stack"] = json!(others);
@@ -1030,6 +1061,7 @@ impl ReToolkit {
                 address: 0,
                 timestamp: 0,
                 system: false,
+                managed: None,
             }]
         };
         let blamed = sites[0].clone();
@@ -1061,6 +1093,16 @@ impl ReToolkit {
             )),
         }
 
+        // The names must come from the binary read here, which can be another than the one
+        // found when the dump was analysed.
+        if symbols::is_library(&blamed) {
+            let found = self.managed_symbols(binary.as_deref(), &blamed);
+            for site in &mut sites {
+                site.managed = found.as_ref().ok().and_then(|f| f.at(site.rva));
+            }
+            out["managed_symbols"] = symbols::status_json(&found);
+        }
+
         let mut site_values: Vec<Value> = sites
             .iter()
             .enumerate()
@@ -1069,6 +1111,9 @@ impl ReToolkit {
                     "frame": if i == 0 { "fault" } else { "caller" },
                     "at": s.label(),
                 });
+                if let Some(managed) = &s.managed {
+                    v["managed"] = managed.to_json();
+                }
                 if let Some(pe) = &pe {
                     v["va"] = json!(format!("{:#x}", pe.image_base + s.rva));
                     if let Some(section) = pe.section_of(s.rva) {
