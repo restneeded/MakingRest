@@ -15,6 +15,7 @@ pub mod crashlogs;
 pub mod dotnet;
 mod failure;
 mod managed;
+pub mod managed_log;
 pub mod probe;
 pub mod query;
 mod recovered;

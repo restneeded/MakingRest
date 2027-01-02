@@ -1,8 +1,9 @@
 //! Finding recent crashes on this machine in one pass: the Windows Event Log's crash
 //! entries, dump files Windows Error Reporting and applications leave behind, and the
-//! error lines of recent log files.
+//! error lines and managed exceptions of recent log files.
 
 use crate::crash::{exception_name, file_name, iso_secs};
+use crate::managed_log::{self, ManagedLog};
 use makingrest_memory::CrashSignature;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WALK_BUDGET: usize = 6000;
 /// Bytes read from the end of a log file.
 const LOG_TAIL: u64 = 256 * 1024;
+/// Bytes read from the start, where Unity says where the game is.
+const LOG_HEAD: u64 = 16 * 1024;
 const LOG_LINES: usize = 6;
 
 /// What to look for.
@@ -149,6 +152,10 @@ pub struct LogEntry {
     pub size: u64,
     pub lines: Vec<String>,
     pub exit_codes: Vec<String>,
+    /// Exceptions and error stacks of managed code.
+    pub managed: ManagedLog,
+    /// Only the end of the file was read.
+    pub tail_only: bool,
 }
 
 /// Everything found.
@@ -223,13 +230,17 @@ pub fn collect(query: &LogQuery, log_dirs: &[PathBuf]) -> CrashLogs {
             .into_iter()
             .take(query.limit)
             .map(|(time, path, size)| {
-                let (lines, exit_codes) = error_lines(&path);
+                let (text, tail_only) = tail(&path);
+                let (lines, exit_codes) = error_lines_in(&text);
+                let managed = managed_log_in(&path, &text, tail_only);
                 LogEntry {
                     time,
                     path,
                     size,
                     lines,
                     exit_codes,
+                    managed,
+                    tail_only,
                 }
             })
             .collect();
@@ -707,17 +718,43 @@ const ERROR_WORDS: [&str; 12] = [
     "abort",
 ];
 
-/// The last error-looking lines of a log, and the exit codes it mentions.
-pub fn error_lines(path: &Path) -> (Vec<String>, Vec<String>) {
+/// The end of a log, and whether the file has more before it.
+fn tail(path: &Path) -> (String, bool) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
-        return (Vec::new(), Vec::new());
+        return (String::new(), false);
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)));
+    let start = len.saturating_sub(LOG_TAIL);
+    let _ = file.seek(SeekFrom::Start(start));
     let mut bytes = Vec::new();
     let _ = file.take(LOG_TAIL).read_to_end(&mut bytes);
-    let text = decode(&bytes);
+    (decode(&bytes), start > 0)
+}
+
+fn managed_log_in(path: &Path, text: &str, cut: bool) -> ManagedLog {
+    use std::io::Read;
+    let (groups, omitted) = managed_log::groups(text, cut);
+    if groups.is_empty() {
+        return ManagedLog::default();
+    }
+    let mut head = Vec::new();
+    if cut && let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(LOG_HEAD).read_to_end(&mut head);
+    }
+    ManagedLog {
+        groups,
+        omitted,
+        runtime: managed_log::runtime(&[&decode(&head), text]),
+    }
+}
+
+/// The last error-looking lines of a log, and the exit codes it mentions.
+pub fn error_lines(path: &Path) -> (Vec<String>, Vec<String>) {
+    error_lines_in(&tail(path).0)
+}
+
+fn error_lines_in(text: &str) -> (Vec<String>, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let mut codes: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -953,5 +990,31 @@ C:\\Users\\me\\AppData\\Local\\Temp\\WER1.tmp.mdmp&#xA;C:\\Users\\me\\AppData\\L
         assert!(log.lines[0].contains("texture missing"));
         assert_eq!(log.exit_codes, vec!["3221225477", "0xc0000005"]);
         assert!(logs.notes.is_empty());
+        assert!(log.managed.groups.is_empty());
+        assert!(!log.tail_only);
+    }
+
+    #[test]
+    fn a_long_log_gives_its_last_exceptions_and_the_game_named_at_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("GameAssembly.dll");
+        std::fs::write(&library, b"MZ").unwrap();
+        let data = dir.path().join("Game_Data/data.unity3d");
+        let mut text = format!("Loading player data from {}\n", data.display());
+        let stack = "FooException: x\n  at Game.A.B () [0x0] in <0>:0 \n\n";
+        text.push_str(stack);
+        while text.len() < 2 * LOG_TAIL as usize {
+            text.push_str("info: frame\n");
+        }
+        text.push_str(stack);
+        let path = dir.path().join("Player.log");
+        std::fs::write(&path, &text).unwrap();
+        let (end, cut) = tail(&path);
+        assert!(cut);
+        let managed = managed_log_in(&path, &end, cut);
+        assert_eq!(managed.groups.len(), 1);
+        assert_eq!(managed.groups[0].count, 1);
+        assert!(!managed.runtime.mono);
+        assert_eq!(managed.runtime.library, Some(library));
     }
 }

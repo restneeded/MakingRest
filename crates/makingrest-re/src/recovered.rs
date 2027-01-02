@@ -4,6 +4,7 @@
 
 use crate::dotnet::{DotnetAnalysis, FileStamp, file_stamp};
 use crate::managed;
+use crate::managed_log::{self, LogFrame, LogSymbols};
 use crate::symbols::{ManagedSymbols, Native};
 use makingrest_dump::il2cpp::recovered::{
     AddressCheck, BodyState, CACHE_DIR, Link, MAP_FILE, MappedMethod, Origin, RecoveredMap, SCHEMA,
@@ -22,6 +23,8 @@ pub(crate) const LIBRARY: &str = "GameAssembly.dll";
 const DUMP_AGAIN: &str = "run `makingrest-wb dump game --engine unity_il2cpp` for this game";
 /// Most methods named when several fit.
 const SHOWN: usize = 6;
+/// Most maps read to find the one a log fits, since each can be large.
+const LOG_MAPS: usize = 3;
 
 /// What to look for. An address wins over a name, which then only chooses between methods
 /// that share the address.
@@ -183,6 +186,80 @@ impl RecoveredIl {
         self.locate(library, library)
             .map(|source| ManagedSymbols::new(source.map, source.path))
             .map_err(|why| Native::new(why.status, why.reason))
+    }
+
+    /// The methods that the frames of a log name. Without a library, a map is used only if
+    /// it is the only one with most of the methods that are the game's own.
+    pub fn log_symbols(
+        &self,
+        library: Option<&Path>,
+        frames: &[&LogFrame],
+    ) -> Result<LogSymbols, Native> {
+        if let Some(library) = library {
+            let source = self
+                .locate(library, library)
+                .map_err(|why| Native::new(why.status, why.reason))?;
+            let basis = "local_library";
+            return Ok(managed_log::match_frames(
+                &source.map,
+                source.path,
+                basis,
+                frames,
+            ));
+        }
+        // The newest map of each library.
+        let mut maps: BTreeMap<String, FileStamp> = BTreeMap::new();
+        for stamp in self.maps() {
+            let Some(origin) = self.header(&stamp).ok().and_then(|header| header.origin) else {
+                continue;
+            };
+            let hash = origin.library_sha256.to_ascii_lowercase();
+            if maps.get(&hash).is_none_or(|other| stamp.2 > other.2) {
+                maps.insert(hash, stamp);
+            }
+        }
+        if maps.is_empty() {
+            return Err(Native::new(
+                "missing_map",
+                format!(
+                    "the log leads to no local {LIBRARY}, and there is no usable {MAP_FILE}; {DUMP_AGAIN}"
+                ),
+            ));
+        }
+        if maps.len() > LOG_MAPS {
+            return Err(Native::new(
+                "ambiguous_map",
+                format!(
+                    "the log leads to no local {LIBRARY}, and there are maps of {} libraries it could be from",
+                    maps.len()
+                ),
+            ));
+        }
+        let mut fitting = Vec::new();
+        for stamp in maps.into_values() {
+            if let Ok(map) = self.read(&stamp) {
+                let basis = "only_fitting_map";
+                let symbols = managed_log::match_frames(&map, stamp.0, basis, frames);
+                if managed_log::fits(&symbols, frames) {
+                    fitting.push(symbols);
+                }
+            }
+        }
+        match fitting.len() {
+            1 => Ok(fitting.remove(0)),
+            0 => Err(Native::new(
+                "unrelated_map",
+                format!(
+                    "the log leads to no local {LIBRARY}, and no map has most of the game methods in its stacks"
+                ),
+            )),
+            several => Err(Native::new(
+                "ambiguous_map",
+                format!(
+                    "the log leads to no local {LIBRARY}, and {several} maps have the methods in its stacks"
+                ),
+            )),
+        }
     }
 
     fn locate(&self, library: &Path, program: &Path) -> Result<Source, Fallback> {

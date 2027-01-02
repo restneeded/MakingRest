@@ -9,6 +9,7 @@
 use crate::backends::AnalysisTools;
 use crate::crash::Site;
 use crate::dotnet::DotnetAnalysis;
+use crate::managed_log::{LogFrame, LogSymbols};
 use crate::probe::{self};
 use crate::recovered::{self, Fallback, RecoveredIl, Wanted};
 use crate::spill::DEFAULT_CAP_BYTES;
@@ -62,6 +63,19 @@ pub trait Analysis: Send + Sync + std::fmt::Debug {
     /// The managed methods in `library`, a local copy of the IL2CPP library that crashed, if
     /// it is the same build. `crashed` is any place in the crashed one.
     fn managed_symbols(&self, _library: &Path, _crashed: &Site) -> Result<ManagedSymbols, Native> {
+        Err(Native::new(
+            "unavailable",
+            "this analysis engine reads no IL2CPP maps",
+        ))
+    }
+    /// The methods that the frames of a log name, from the map of `library`, the IL2CPP
+    /// library the log leads to, or else from the only map that fits. The build is never
+    /// certain.
+    fn log_symbols(
+        &self,
+        _library: Option<&Path>,
+        _frames: &[&LogFrame],
+    ) -> Result<LogSymbols, Native> {
         Err(Native::new(
             "unavailable",
             "this analysis engine reads no IL2CPP maps",
@@ -1080,6 +1094,14 @@ impl Analysis for DirectAnalysis {
                 Some(managed) if view == "pseudocode" => format!("{managed}; native code: {e}"),
                 _ => e,
             })
+    }
+
+    fn log_symbols(
+        &self,
+        library: Option<&Path>,
+        frames: &[&LogFrame],
+    ) -> Result<LogSymbols, Native> {
+        self.recovered.log_symbols(library, frames)
     }
 
     fn managed_symbols(&self, library: &Path, crashed: &Site) -> Result<ManagedSymbols, Native> {

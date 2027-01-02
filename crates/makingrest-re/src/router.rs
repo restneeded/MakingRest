@@ -6,6 +6,7 @@ mod compose;
 use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
+use crate::managed_log::{self, ManagedLog};
 use crate::probe::{self, Probe, TargetKind};
 use crate::query::{self, Query};
 use crate::spill::{self, Spill};
@@ -301,7 +302,7 @@ fn operation_specs() -> Vec<ReSpec> {
         },
         ReSpec {
             name: "re_crash_logs",
-            description: "Find recent crashes, newest first: Event Log Application Error (1000), WER (1001), and .NET (1026) with module+offset and exception code; WER, CrashDumps, and engine dump files; recent logs with error lines and exit codes.",
+            description: "Find recent crashes, newest first: Event Log Application Error (1000), WER (1001), and .NET (1026) with module+offset and exception code; WER, CrashDumps, engine dump files; recent log errors, exit codes, managed stacks.",
             parameters: object(
                 json!({
                     "process": {"type": "string", "description": "Only this program, e.g. game.exe."},
@@ -962,6 +963,7 @@ impl ReToolkit {
             out["dumps"] = json!(found.dumps.iter().map(|d| d.line()).collect::<Vec<_>>());
         }
         if query.logs {
+            let mut full = Vec::new();
             out["logs"] = json!(
                 found
                     .logs
@@ -975,10 +977,42 @@ impl ReToolkit {
                         if !l.exit_codes.is_empty() {
                             v["exit_codes"] = json!(l.exit_codes);
                         }
+                        if !l.managed.groups.is_empty() {
+                            let found = self.log_symbols(&l.managed);
+                            let status = managed_log::status_json(&found);
+                            full.push(json!({
+                                "file": l.path.display().to_string(),
+                                "tail_only": l.tail_only,
+                                "groups_omitted": l.managed.omitted,
+                                "managed_symbols": status,
+                                "exceptions": managed_log::full_json(&l.managed, &found),
+                            }));
+                            let shown = managed_log::short_json(&l.managed, &found);
+                            let more = l.managed.groups.len() + l.managed.omitted
+                                - shown.as_array().map_or(0, Vec::len);
+                            v["exceptions"] = shown;
+                            if more > 0 {
+                                v["more_exceptions"] = json!(more);
+                            }
+                            if l.tail_only {
+                                v["tail_only"] = json!(true);
+                            }
+                            v["managed_symbols"] = status;
+                        }
                         v
                     })
                     .collect::<Vec<_>>()
             );
+            if !full.is_empty() {
+                // The parsed frames are always kept, however short the answer.
+                out["full_exceptions"] = match self.spill.keep("re_crash_logs", &json!(full)) {
+                    Ok((handle, file, bytes)) => {
+                        self.note_spill(inner, &handle, &file, "re_crash_logs", bytes, bytes);
+                        json!({"handle": handle, "has": "every kept exception with parsed frames and the methods they match"})
+                    }
+                    Err(e) => json!(format!("not saved: {e}")),
+                };
+            }
         }
         if !found.notes.is_empty() {
             out["notes"] = json!(found.notes);
@@ -990,6 +1024,19 @@ impl ReToolkit {
             ));
         }
         Ok(self.spilled_raw(inner, "re_crash_logs", &out))
+    }
+
+    /// The methods that the stacks of a log name, when a map can be tied to it.
+    fn log_symbols(&self, log: &ManagedLog) -> managed_log::Resolution {
+        if log.runtime.mono {
+            return Err(Native::new(
+                "mono_runtime",
+                "the game runs on Mono, so its methods are read by name from its own assemblies with re_decompile",
+            ));
+        }
+        let frames: Vec<_> = log.groups.iter().flat_map(|group| group.frames()).collect();
+        self.engine
+            .log_symbols(log.runtime.library.as_deref(), &frames)
     }
 
     fn re_crash_correlate(
