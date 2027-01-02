@@ -12,6 +12,7 @@ pub mod game_link;
 pub mod prebuilt;
 mod projection;
 pub mod query;
+pub mod registry;
 pub mod restmemory;
 pub mod schema;
 mod shared;

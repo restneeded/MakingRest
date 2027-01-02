@@ -2,6 +2,7 @@
 
 use crate::facts;
 use crate::projection;
+use crate::registry;
 use crate::restmemory::{ArtifactEnvelope, ArtifactRole};
 use crate::schema;
 use makingrest_wbcore::TypedFailure;
@@ -239,10 +240,77 @@ impl BinaryDb {
         Ok(())
     }
 
+    /// Stores an artifact and its graph, or nothing on a failure. One that is already stored is
+    /// left as it is, with the context and validations of its first import.
+    pub fn registry_import(
+        &mut self,
+        import: &registry::ArtifactImport,
+    ) -> Result<registry::ImportOutcome, TypedFailure> {
+        registry::import(&mut self.conn, import)
+    }
+
+    /// Appends a validation to an artifact and gives its status with it.
+    pub fn registry_validate(
+        &mut self,
+        artifact_id: &str,
+        validation: &registry::Validation,
+    ) -> Result<registry::ArtifactStatus, TypedFailure> {
+        registry::validate(&mut self.conn, artifact_id, validation)
+    }
+
+    /// The artifacts that match `filter`, in the order they were imported. Like the other reads
+    /// of the registry, it finds nothing in an older DB that was opened for reading only.
+    pub fn registry_status(
+        &self,
+        filter: &registry::ArtifactFilter,
+        page: registry::Page,
+    ) -> Result<registry::Paged<registry::ArtifactStatus>, TypedFailure> {
+        registry::status(&self.conn, filter, page)
+    }
+
+    /// One artifact with its dependencies and diagnostics, or `None` when it is not stored.
+    pub fn registry_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Option<registry::ArtifactDetail>, TypedFailure> {
+        registry::artifact(&self.conn, artifact_id)
+    }
+
+    /// The nodes of an artifact in the order of their keys. An artifact that is not stored has
+    /// none: [`Self::registry_artifact`] tells it from one with an empty graph.
+    pub fn registry_nodes(
+        &self,
+        artifact_id: &str,
+        filter: &registry::NodeFilter,
+        page: registry::Page,
+    ) -> Result<registry::Paged<registry::NodeRecord>, TypedFailure> {
+        registry::nodes(&self.conn, artifact_id, filter, page)
+    }
+
+    /// The edges of an artifact in the order of their `from` key, kind, ordinal, and `to` key.
+    pub fn registry_edges(
+        &self,
+        artifact_id: &str,
+        filter: &registry::EdgeFilter,
+        page: registry::Page,
+    ) -> Result<registry::Paged<registry::EdgeRecord>, TypedFailure> {
+        registry::edges(&self.conn, artifact_id, filter, page)
+    }
+
+    /// Every validation of an artifact, oldest first.
+    pub fn registry_validations(
+        &self,
+        artifact_id: &str,
+        page: registry::Page,
+    ) -> Result<registry::Paged<registry::ValidationRecord>, TypedFailure> {
+        registry::validations(&self.conn, artifact_id, page)
+    }
+
     pub fn stats(&self) -> Result<crate::stats::DbStats, TypedFailure> {
         crate::stats::stats(&self.conn)
     }
 
+    /// Deletes a binary and its facts. The artifacts of the registry stay.
     pub fn delete_binary(&mut self, binary_id: &str) -> Result<(), TypedFailure> {
         self.conn
             .execute(

@@ -89,7 +89,10 @@ CREATE INDEX IF NOT EXISTS idx_sources_fact ON fact_sources(fact_id, revision);
 /// Creates tables and checks the schema version. A newer DB is a typed failure rather
 /// than a destructive migration.
 pub fn migrate(conn: &Connection) -> Result<(), TypedFailure> {
-    conn.execute_batch(SCHEMA_SQL).map_err(|e| {
+    let created = conn
+        .execute_batch(SCHEMA_SQL)
+        .and_then(|()| crate::registry::migrate(conn));
+    created.map_err(|e| {
         TypedFailure::new(
             "DbSchemaFailed",
             format!("could not create the binary DB schema: {e}"),
