@@ -88,8 +88,9 @@ pub use ui_tree::{
     parse_ui_recording, pick_screen, reduce_ui,
 };
 pub use unreal_object::{
-    UnrealLayout, UnrealObject, UnrealPage, UnrealRefs, UnrealSessionLayout, UnrealValue,
-    inspect_unreal_object, unreal_minidump_unsupported, unreal_refs,
+    UnrealLayout, UnrealObject, UnrealObjectList, UnrealPage, UnrealRefs, UnrealSessionLayout,
+    UnrealValue, inspect_unreal_object, list_unreal_objects, unreal_minidump_unsupported,
+    unreal_refs,
 };
 pub use unreal_replication::{
     NetIdentity, NetObject, ObjectReplication, ReplicationEvent, ReplicationJoinOptions,

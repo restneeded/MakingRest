@@ -4,7 +4,8 @@
 mod unreal_memory;
 
 use makingrest_access::{
-    MemoryAccess, UnrealLayout, UnrealPage, UnrealSessionLayout, inspect_unreal_object, unreal_refs,
+    MemoryAccess, UnrealLayout, UnrealObjectList, UnrealPage, UnrealSessionLayout,
+    inspect_unreal_object, list_unreal_objects, unreal_refs,
 };
 #[cfg(windows)]
 use makingrest_access::{ProcessRoot, roots::module_at};
@@ -1060,6 +1061,150 @@ fn a_bad_name_of_an_object_costs_no_reference() {
         // An object without a name is not inspected.
         let error = inspect_by(&memory, &layout, game.hero).unwrap_err();
         assert_eq!(error.code, code);
+    }
+}
+
+fn list(memory: &UnrealMemory, layout: &Value, page: UnrealPage) -> UnrealObjectList {
+    list_unreal_objects(memory, &parsed(layout), page, &|| false).unwrap()
+}
+
+/// The index and address of each listed object.
+fn listed(list: &UnrealObjectList) -> Vec<(usize, u64)> {
+    let objects = list.objects.iter();
+    objects
+        .map(|object| (object.index.unwrap() as usize, object.address.0))
+        .collect()
+}
+
+/// The target with these objects in its array, flat or in chunks of `per`.
+fn with_objects(objects: &[u64], per: Option<usize>) -> (UnrealMemory, Value) {
+    let (mut memory, game, layout) = mounted();
+    memory.objects = objects.to_vec();
+    memory.finish(game.world);
+    match per {
+        Some(per) => {
+            memory.chunk(per);
+            (memory, chunked(layout, per))
+        }
+        None => (memory, layout),
+    }
+}
+
+#[test]
+fn listed_objects_have_pages_by_their_global_index() {
+    let (a, b, c, d) = (0x5000_0000, 0x5000_0100, 0x5000_0200, 0x5000_0300);
+    // With free items, one object twice, and nothing live at the end.
+    let array = [0, a, b, 0, 0, a, c, d, 0, 0];
+    for per in [None, Some(1), Some(PER_CHUNK), Some(64)] {
+        let (memory, layout) = with_objects(&array, per);
+        for (offset, limit, expected, next) in [
+            (0, 2, vec![(1, a), (2, b)], Some(3)),
+            (2, 1, vec![(2, b)], Some(3)),
+            (3, 1, vec![(6, c)], Some(7)),
+            // The items after the last object are no reason for one more page.
+            (7, 1, vec![(7, d)], None),
+            (3, 2, vec![(6, c), (7, d)], None),
+            (0, 1024, vec![(1, a), (2, b), (6, c), (7, d)], None),
+            (8, 1, vec![], None),
+            (usize::MAX, 1024, vec![], None),
+        ] {
+            let list = list(&memory, &layout, page(offset, limit));
+            assert_eq!(listed(&list), expected, "{per:?} {offset} {limit}");
+            assert_eq!(list.objects_scanned, expected.len());
+            assert_eq!(list.next_offset, next, "{per:?} {offset} {limit}");
+            assert!(list.complete && list.gaps.is_empty() && list.gap_count == 0);
+        }
+    }
+}
+
+#[test]
+fn large_pages_of_objects_list_each_once_and_read_only_the_array() {
+    // None of them is mapped, so a read of one would be seen as a failed request.
+    let objects: Vec<_> = (0..2200).map(|index| 0x5000_0000 + index * 0x10).collect();
+    for per in [None, Some(550)] {
+        let (memory, layout) = with_objects(&objects, per);
+        let (mut found, mut sizes, mut next) = (Vec::new(), Vec::new(), Some(0));
+        while let Some(offset) = next {
+            memory.requests.borrow_mut().clear();
+            let list = list(&memory, &layout, page(offset, 1024));
+            // The head, the chunks if there are any, and the items.
+            let requests = memory.requests.borrow().len();
+            assert_eq!(requests, if per.is_some() { 3 } else { 2 });
+            sizes.push(list.objects.len());
+            found.extend(listed(&list));
+            for object in &list.objects {
+                assert!(object.name.is_none() && object.class.is_none() && object.error.is_none());
+            }
+            next = list.next_offset;
+        }
+        assert_eq!(sizes, [1024, 1024, 152]);
+        let expected: Vec<_> = objects.iter().copied().enumerate().collect();
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn gaps_of_the_array_are_listed_with_every_page_of_objects() {
+    // A bad chunk moves no index.
+    let (mut memory, _, layout, table, _) = chunked_target(PER_CHUNK);
+    memory.pointer(table + 8, 0);
+    let all: Vec<_> = memory.objects.iter().copied().enumerate().collect();
+    let first = list(&memory, &layout, page(0, PER_CHUNK));
+    assert_eq!(listed(&first), all[..PER_CHUNK]);
+    assert_eq!(first.next_offset, Some(PER_CHUNK));
+    let second = list(&memory, &layout, page(PER_CHUNK, 64));
+    assert_eq!(listed(&second), all[2 * PER_CHUNK..]);
+    assert_eq!(second.next_offset, None);
+    for list in [first, second] {
+        assert_eq!((list.complete, list.gap_count), (false, 1));
+        assert_eq!(list.gaps[0].at.0, table + 8);
+        assert_eq!(list.gaps[0].label, "object_array");
+        assert_eq!(list.gaps[0].error.code, INVALID);
+    }
+
+    // An unreadable part of a flat array.
+    let objects: Vec<_> = (0..300).map(|index| 0x5000_0000 + index * 0x10).collect();
+    let (memory, layout) = with_objects(&objects, None);
+    let items = u64::from_le_bytes(memory.statics[0x20..0x28].try_into().unwrap());
+    memory.hole.set(Some((items, items + 8)));
+    let report = list(&memory, &layout, page(0, 1));
+    assert_eq!(listed(&report), [(128, objects[128])]);
+    assert_eq!(report.next_offset, Some(129));
+    assert_eq!((report.complete, report.gap_count), (false, 1));
+    assert_eq!(report.gaps[0].at.0, items);
+
+    // Many gaps are counted, and few are listed.
+    let (mut memory, layout) = with_objects(&objects, Some(1));
+    memory.pointer(memory.statics_at + CHUNKS, memory.heap_at + 0x1_e000);
+    memory.put(memory.heap_at + 0x1_e000, &[0; 300 * 8]);
+    let report = list(&memory, &layout, page(0, 1));
+    assert_eq!((report.gaps.len(), report.gap_count), (32, 300));
+    assert_eq!((report.objects_scanned, report.next_offset), (0, None));
+    assert!(!report.complete);
+}
+
+#[test]
+fn a_cancelled_listing_of_objects_has_no_partial_page() {
+    let (flat, _, flat_layout) = mounted();
+    let (parts, _, parts_layout, ..) = chunked_target(PER_CHUNK);
+    for (memory, layout) in [(flat, flat_layout), (parts, parts_layout)] {
+        let layout = parsed(&layout);
+        // Before the array is read, while it is, also for a page after its end, and before a window.
+        for (offset, allowed, reads) in [
+            (0, 0, false),
+            (0, 1, true),
+            (usize::MAX, 1, true),
+            (0, 2, true),
+        ] {
+            memory.requests.borrow_mut().clear();
+            let asked = std::cell::Cell::new(0);
+            let cancelled = || asked.replace(asked.get() + 1) >= allowed;
+            let page = page(offset, 64);
+            let error = list_unreal_objects(&memory, &layout, page, &cancelled).unwrap_err();
+            assert_eq!(error.code, "UnrealDiscoveryCancelled");
+            assert_eq!(asked.get(), allowed + 1);
+            assert_eq!(!memory.requests.borrow().is_empty(), reads);
+        }
     }
 }
 

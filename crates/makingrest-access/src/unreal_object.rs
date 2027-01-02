@@ -863,6 +863,85 @@ pub struct UnrealGap {
     pub error: TypedFailure,
 }
 
+/// A page of the live objects of the object array, in the order of their indexes.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnrealObjectList {
+    /// Only the address and the index of each are known. Nothing of the objects themselves is read.
+    pub objects: Vec<UnrealRef>,
+    /// The live objects that this page looked at.
+    pub objects_scanned: usize,
+    /// The global index where the next page starts, or null if no live object is after this one.
+    pub next_offset: Option<usize>,
+    /// Whether the whole object array could be read. Other pages do not count against it.
+    pub complete: bool,
+    /// What could not be read of the whole object array, not only of this page. Up to 32 are listed.
+    pub gaps: Vec<UnrealGap>,
+    pub gap_count: usize,
+}
+
+/// Lists live objects by their global indexes. The offset of `page` is the first index to look at,
+/// not a number of objects. An object that is in the array more than once has its first index.
+/// Every call reads the array again, so pages of a target that runs are of different moments.
+///
+/// `cancelled` is asked before the array is read, after it, and before each window of objects. If it
+/// says so, the failure is `UnrealDiscoveryCancelled` and there is no partial page.
+pub fn list_unreal_objects(
+    root: &dyn MemoryAccess,
+    layout: &UnrealLayout,
+    page: UnrealPage,
+    cancelled: &dyn Fn() -> bool,
+) -> WbResult<UnrealObjectList> {
+    check_cancelled(cancelled)?;
+    let reader = Reader::open(root, layout)?;
+    // A page without objects has no window that would ask.
+    check_cancelled(cancelled)?;
+    // The objects are in the order of their indexes.
+    let skipped = reader
+        .objects
+        .partition_point(|&(index, _)| (index as usize) < page.offset);
+    let rest = &reader.objects[skipped..];
+    let (listed, later) = rest.split_at(page.limit.min(rest.len()));
+    let mut objects = Vec::with_capacity(listed.len());
+    for window in listed.chunks(WINDOW) {
+        check_cancelled(cancelled)?;
+        objects.extend(window.iter().map(|&(index, object)| UnrealRef {
+            address: Address(object),
+            index: Some(index),
+            name: None,
+            class: None,
+            error: None,
+        }));
+    }
+    let next_offset = match listed.last() {
+        Some(&(last, _)) if !later.is_empty() => Some(last as usize + 1),
+        _ => None,
+    };
+    let gaps = reader.array_gaps.into_iter().map(|(at, error)| UnrealGap {
+        at: Address(at),
+        label: "object_array".into(),
+        error,
+    });
+    Ok(UnrealObjectList {
+        objects_scanned: objects.len(),
+        objects,
+        next_offset,
+        complete: reader.array_gap_count == 0,
+        gaps: gaps.collect(),
+        gap_count: reader.array_gap_count,
+    })
+}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> WbResult<()> {
+    if !cancelled() {
+        return Ok(());
+    }
+    Err(TypedFailure::new(
+        "UnrealDiscoveryCancelled",
+        "the listing of Unreal objects was cancelled",
+        "list them again from the same offset",
+    ))
+}
+
 /// Inspects the object at `object`, which has to be in the object array. The offset of `page` is for
 /// the containers of the object itself. Nested ones start at their first element.
 pub fn inspect_unreal_object(
