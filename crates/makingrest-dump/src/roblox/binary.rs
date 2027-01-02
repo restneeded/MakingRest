@@ -10,14 +10,13 @@ use super::{
     Asset, Code, MAX_LIST_BYTES, MAX_NAME_BYTES, Parsed, Property, RobloxFile, is_finite,
     number_value, shared_name, too_many_items,
 };
+use crate::zstd;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use makingrest_bindb::registry;
 use makingrest_wbcore::{TypedFailure, WbResult};
-use ruzstd::decoding::StreamingDecoder;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::io::Read;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -31,8 +30,6 @@ const MAX_PROPERTIES: usize = 2_000_000;
 const MAX_PROPERTY_NAME_BYTES: usize = 64 * 1024 * 1024;
 /// How deep instances can be in each other.
 const MAX_DEPTH: usize = 4096;
-/// The window that every Zstandard decoder should have at least, by RFC 8878.
-const MIN_ZSTD_WINDOW: usize = 8 * 1024 * 1024;
 
 /// Properties that are a `ContentId`, in any class.
 const CONTENT_IDS: [&str; 50] = [
@@ -365,7 +362,7 @@ fn basic_rotation(id: u8) -> Option<[f32; 9]> {
 
 fn decompress(data: &[u8], size: usize) -> Found<Vec<u8>> {
     let bad = || Refused::from("the compressed data is damaged or not of the size it says");
-    if !data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+    if !data.starts_with(&zstd::MAGIC) {
         // No byte of LZ4 stands for more than 255.
         if size / 256 > data.len() {
             return Err(bad());
@@ -377,25 +374,7 @@ fn decompress(data: &[u8], size: usize) -> Found<Vec<u8>> {
             _ => Err(bad()),
         };
     }
-    let mut rest = data;
-    let window = size.max(MIN_ZSTD_WINDOW) as u64;
-    let mut decoder =
-        StreamingDecoder::new_with_max_window_size(&mut rest, window).map_err(|_| bad())?;
-    let mut out = Vec::new();
-    (&mut decoder)
-        .take(size as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|_| bad())?;
-    let frame = decoder.into_frame_decoder();
-    let sum = frame.get_checksum_from_data();
-    if out.len() != size
-        || !frame.is_finished()
-        || (sum.is_some() && sum != frame.get_calculated_checksum())
-        || !rest.is_empty()
-    {
-        return Err(bad());
-    }
-    Ok(out)
+    zstd::decompress(data, size).ok_or_else(bad)
 }
 
 // Reading the file.

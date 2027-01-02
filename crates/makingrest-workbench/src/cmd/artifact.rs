@@ -1,5 +1,5 @@
-//! `makingrest-wb artifact import|status|inspect`: engine dumps and Roblox files in the
-//! semantic registry.
+//! `makingrest-wb artifact import|status|inspect`: engine dumps, Roblox files, and Unreal
+//! mappings in the semantic registry.
 //!
 //! An import says what a file contains, not what is true of a running game. So it writes no
 //! facts, and the only validation it adds is what kind of import it is.
@@ -13,7 +13,7 @@ use makingrest_bindb::registry::{
 };
 use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
-use makingrest_dump::{EngineModel, adapters, registry, roblox};
+use makingrest_dump::{EngineModel, adapters, registry, roblox, usmap};
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
 use serde::Serialize;
@@ -30,8 +30,8 @@ const KIND: &str = "engine_dump";
 
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
-    /// Store an engine dump or a Roblox place or model as an immutable artifact with its
-    /// semantic graph. Writes no facts: `dump import` does that.
+    /// Store an engine dump, a Roblox place or model, or Unreal mappings as an immutable artifact
+    /// with its semantic graph. Writes no facts: `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -57,8 +57,8 @@ pub enum ArtifactCmd {
 /// What the artifact is of is only taken from here and from the file, never from the session.
 #[derive(Args)]
 pub struct ImportArgs {
-    /// A JSON or text dump, or a .rbxlx, .rbxmx, .rbxl, or .rbxm file, of up to 64 MiB. Only
-    /// this file is read, not those next to it.
+    /// A JSON or text dump, or a .rbxlx, .rbxmx, .rbxl, .rbxm, or .usmap file, of up to 64 MiB.
+    /// Only this file is read, not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is.
@@ -95,8 +95,8 @@ pub struct ImportArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    /// A Roblox file if the name ends like that of one or the file begins like one, and an engine
-    /// dump otherwise. Whether a Roblox file is binary or XML depends on how it begins, whatever
+    /// A Roblox file or Unreal mappings if the name ends like that of one or the file begins like
+    /// one, and an engine dump otherwise. Whether a Roblox file is binary or XML depends on how it begins, whatever
     /// its name is.
     Auto,
     Engine,
@@ -104,6 +104,9 @@ pub enum Format {
     RobloxXml,
     /// A .rbxl or .rbxm file.
     RobloxBinary,
+    /// A .usmap file, without compression or with Zstandard. It has types but no offsets, and
+    /// does not say which game or build it is of.
+    UnrealUsmap,
 }
 
 #[derive(Args)]
@@ -179,7 +182,10 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     let name = args.file.file_name().unwrap_or_default();
     let name = name.to_string_lossy().into_owned();
     let content = match args.format {
+        Format::UnrealUsmap => usmap_content(&bytes)?,
+        Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
         Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
+        Format::Auto if has_extension(&name, &["usmap"]) => usmap_content(&bytes)?,
         Format::Auto if is_roblox(&name, &bytes) => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxXml => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxBinary => roblox_binary(&name, &bytes)?,
@@ -354,6 +360,24 @@ fn roblox_content(name: &str, found: RobloxFile, adapter: Adapter) -> Content {
         adapter,
         graph: found.graph,
     }
+}
+
+fn usmap_content(bytes: &[u8]) -> WbResult<Content> {
+    let found = usmap::parse(bytes)?;
+    let adapter = usmap::adapter();
+    Ok(Content {
+        kind: "unreal_mappings",
+        engine: json!("unreal"),
+        binary_id: None,
+        // The file names its format, not the program that wrote it.
+        tool: adapter.name.clone(),
+        version: found.version,
+        needs_asset: false,
+        // There are no offsets in it, so it is never a layout.
+        classification: Check::ImportedCandidate,
+        adapter,
+        graph: found.graph,
+    })
 }
 
 /// Reads the file once, and never more of it than the limit and one byte.

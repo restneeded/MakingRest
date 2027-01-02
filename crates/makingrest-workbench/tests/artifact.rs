@@ -680,3 +680,118 @@ fn import_read_only(name: &str, bytes: &[u8]) {
     assert!(is_kept);
     assert!(std::fs::read(&file).unwrap() == bytes);
 }
+
+/// Mappings in version 4 of the format and without compression: `Actor`, and `Pawn` with a
+/// `Health` and a base.
+fn usmap() -> Vec<u8> {
+    let mut data = 3u32.to_le_bytes().to_vec();
+    for name in ["Actor", "Pawn", "Health"] {
+        data.extend((name.len() as u16).to_le_bytes());
+        data.extend(name.as_bytes());
+    }
+    data.extend(0u32.to_le_bytes());
+    data.extend(2u32.to_le_bytes());
+    // The name, the base, and how many properties there are, twice.
+    data.extend([0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+    data.extend([1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]);
+    // The place, the array size, the name, and the type of a float.
+    data.extend([0, 0, 1, 2, 0, 0, 0, 3]);
+    let size = (data.len() as u32).to_le_bytes();
+    let header = [0xc4, 0x30, 4, 0, 0, 0, 0, 0];
+    [&header[..], &size, &size, &data].concat()
+}
+
+#[test]
+fn unreal_mappings_are_imported_and_inspected_as_a_candidate() {
+    let env = Env::new();
+    let file = env.write("Mappings.usmap", usmap());
+    let args = ["--build", "1.2", "--source-tool", "Dumper-7"];
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["created"], true);
+    assert_eq!(stored["classification"], "imported_candidate");
+    assert_eq!(stored["engine"], "unreal");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "unreal_mappings", "game": GAME, "build": "1.2"})
+    );
+    assert_eq!(
+        stored["source"],
+        json!({"tool": "Dumper-7", "version": "4", "sha256": sha256_hex(&usmap()),
+               "name": "Mappings.usmap", "bytes": usmap().len()})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "unreal-usmap", "version": "1"})
+    );
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let list = |section: &str| {
+        let id = id(&stored);
+        env.all(&["inspect", &id, "--section", section], "items", 2)
+    };
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    let text = json!(nodes).to_string();
+    for key in [
+        "mappings",
+        "type:Actor",
+        "type:Pawn",
+        "type:Pawn/field:Health",
+    ] {
+        assert!(text.contains(&format!("\"key\":\"{key}\"")), "{text}");
+    }
+    assert!(text.contains("\"compression\":\"none\""), "{text}");
+    let edges = list("edges");
+    assert_eq!(json!(edges.len()), stored["edge_count"]);
+    assert!(json!(edges).to_string().contains("\"inherits\""));
+    let diagnostics = json!(list("diagnostics")).to_string();
+    assert!(diagnostics.contains("no_engine_version"), "{diagnostics}");
+    let validations = list("validations");
+    assert_eq!(validations.len(), 1);
+    assert_eq!(validations[0]["validation"]["check"], "imported_candidate");
+}
+
+#[test]
+fn the_format_of_unreal_mappings_is_detected_or_given() {
+    let env = Env::new();
+    for (name, more) in [
+        ("a.bin", &[][..]),
+        ("b.json", &["--format", "unreal-usmap"]),
+        // How a file begins counts more than its name.
+        ("c.rbxlx", &[]),
+    ] {
+        let file = env.write(name, usmap());
+        let stored = env.import(&file, &[&["--asset", name], more].concat());
+        assert_eq!(stored["adapter"]["name"], "unreal-usmap", "{name}");
+    }
+}
+
+#[test]
+fn refused_unreal_mappings_make_no_db() {
+    let env = Env::new();
+    let good = env.write("good.usmap", usmap());
+    // The file does not say what it is of.
+    env.refused(&import_args(&good, &[]), "InvalidArgument");
+    let changed = |at: usize, to: u8| {
+        let mut bytes = usmap();
+        bytes[at] = to;
+        bytes
+    };
+    for (name, bytes, code) in [
+        ("cut.usmap", usmap()[..40].to_vec(), "UsmapInvalid"),
+        ("text.usmap", b"{}".to_vec(), "UsmapInvalid"),
+        ("empty.usmap", Vec::new(), "UsmapInvalid"),
+        ("version.usmap", changed(2, 6), "UsmapUnsupported"),
+        ("oodle.usmap", changed(7, 1), "UsmapUnsupported"),
+        ("large.usmap", changed(15, 0x7f), "UsmapTooLarge"),
+    ] {
+        let file = env.write(name, bytes);
+        env.refused(&import_args(&file, &["--build", "1"]), code);
+    }
+    let dump = env.fixture("zircon-mini.json");
+    let args = ["--build", "1", "--format", "unreal-usmap"];
+    env.refused(&import_args(&dump, &args), "UsmapInvalid");
+    assert!(!env.path("binary.db").exists());
+}
