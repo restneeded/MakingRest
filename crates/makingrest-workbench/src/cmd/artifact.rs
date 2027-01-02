@@ -1,0 +1,393 @@
+//! `makingrest-wb artifact import|status|inspect`: engine dumps in the semantic registry.
+//!
+//! An import says what a file contains, not what is true of a running game. So it writes no
+//! facts, and the only validation it adds is what kind of import it is.
+
+use crate::common;
+use clap::{Args, Subcommand, ValueEnum};
+use makingrest_bindb::BinaryDb;
+use makingrest_bindb::registry::{
+    ArtifactFilter, ArtifactIdentity, ArtifactImport, ArtifactSource, Check, Dependency,
+    EdgeFilter, ImportContext, NodeFilter, Outcome, Page, Paged, Validation,
+};
+use makingrest_dump::{EngineModel, adapters, registry};
+use makingrest_wbcore::menu::sha256_hex;
+use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// The largest dump that is imported.
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The kind of every artifact made from an engine model.
+const KIND: &str = "engine_dump";
+
+#[derive(Subcommand)]
+pub enum ArtifactCmd {
+    /// Store the engine dump in a file as an immutable artifact with its semantic graph. Writes
+    /// no facts: `dump import` does that.
+    Import(Box<ImportArgs>),
+    /// List stored artifacts with the latest outcome of their checks. Reads only.
+    Status {
+        /// Only artifacts of exactly this game.
+        #[arg(long)]
+        game: Option<String>,
+        /// Only artifacts of exactly this module.
+        #[arg(long)]
+        module: Option<String>,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    /// Show one artifact and a page of one of its lists. Reads only.
+    Inspect {
+        artifact_id: String,
+        #[arg(long, value_enum, default_value = "nodes")]
+        section: Section,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+}
+
+/// What the artifact is of is only taken from here and from the dump, never from the session.
+#[derive(Args)]
+pub struct ImportArgs {
+    /// A JSON or text dump of up to 64 MiB. Only this file is read, not those next to it.
+    #[arg(long)]
+    file: PathBuf,
+    #[arg(long)]
+    game: String,
+    /// The module the dump describes, such as `GameAssembly.dll`.
+    #[arg(long)]
+    module: Option<String>,
+    /// SHA-256 of that module. It must be the one the dump names, if it names one. One of
+    /// this, --build, and --asset is needed when the dump names none.
+    #[arg(long, value_name = "SHA256", value_parser = parse_sha256)]
+    binary: Option<String>,
+    /// The build as the game names it.
+    #[arg(long)]
+    build: Option<String>,
+    #[arg(long)]
+    asset: Option<String>,
+    /// The tool that made the dump, when the dump does not say or is wrong.
+    #[arg(long)]
+    source_tool: Option<String>,
+    #[arg(long)]
+    source_version: Option<String>,
+    /// The commit of that tool.
+    #[arg(long)]
+    source_commit: Option<String>,
+    /// A stored artifact this one was made with. Can be given several times.
+    #[arg(long, value_name = "ROLE=ARTIFACT_ID", value_parser = parse_dependency)]
+    depends: Vec<Dependency>,
+}
+
+#[derive(Args)]
+pub struct PageArgs {
+    /// The `next` of the page before.
+    #[arg(long, default_value_t = 0, value_name = "CURSOR")]
+    after: u64,
+    /// Most entries of the page.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(1..=200))]
+    limit: u8,
+}
+
+impl PageArgs {
+    fn page(&self) -> Page {
+        Page {
+            after: self.after,
+            limit: self.limit.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Section {
+    Nodes,
+    Edges,
+    Diagnostics,
+    Validations,
+}
+
+fn parse_sha256(text: &str) -> Result<String, String> {
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(text.to_ascii_lowercase());
+    }
+    Err("pass the full SHA-256 as 64 hex digits".into())
+}
+
+fn parse_dependency(text: &str) -> Result<Dependency, String> {
+    let (role, id) = text
+        .split_once('=')
+        .filter(|(role, _)| !role.trim().is_empty())
+        .ok_or("write it as ROLE=ARTIFACT_ID, such as base=<artifact id>")?;
+    Ok(Dependency {
+        role: role.into(),
+        artifact_id: parse_sha256(id)?,
+    })
+}
+
+pub fn run(cmd: ArtifactCmd) -> WbResult<ExitCode> {
+    let answer = match cmd {
+        ArtifactCmd::Import(args) => import(*args)?,
+        ArtifactCmd::Status { game, module, page } => {
+            let filter = ArtifactFilter {
+                game,
+                module,
+                ..ArtifactFilter::default()
+            };
+            status(&filter, page.page())?
+        }
+        ArtifactCmd::Inspect {
+            artifact_id,
+            section,
+            page,
+        } => inspect(&artifact_id.to_ascii_lowercase(), section, page.page())?,
+    };
+    common::print_json(&answer)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn import(args: ImportArgs) -> WbResult<Value> {
+    let bytes = read_source(&args.file)?;
+    let sha256 = sha256_hex(&bytes);
+    let size = bytes.len() as u64;
+    let name = args.file.file_name().unwrap_or_default();
+    let name = name.to_string_lossy().into_owned();
+    let model = parse(&args.file, &name, bytes)?;
+
+    let identity = ArtifactIdentity {
+        kind: KIND.into(),
+        game: args.game,
+        module: args.module,
+        binary_sha256: binary(args.binary, model.binary_id.as_deref())?,
+        build: args.build,
+        asset: args.asset,
+    };
+    if identity.binary_sha256.is_none() && identity.build.is_none() && identity.asset.is_none() {
+        return Err(TypedFailure::invalid_argument(
+            "nothing says which version of the game the dump is of",
+            "pass --build, --binary with the SHA-256 of the module, or --asset",
+        ));
+    }
+    let (tool, version) = match model.source.rsplit_once('@') {
+        Some((tool, version)) => (tool, version),
+        None => (model.source.as_str(), "unknown"),
+    };
+    let source = ArtifactSource {
+        tool: args.source_tool.unwrap_or_else(|| tool.into()),
+        version: args.source_version.unwrap_or_else(|| version.into()),
+        commit: args.source_commit,
+        sha256: sha256.clone(),
+        name,
+        bytes: size,
+    };
+    let run_id = std::env::var("MAKINGREST_RUN_ID").ok();
+    let run_id = run_id.filter(|id| !id.trim().is_empty());
+    let classification = if has_layout(&model) {
+        Check::GeneratedLayout
+    } else {
+        Check::ImportedCandidate
+    };
+    let graph = registry::project(&model)?;
+    let import = ArtifactImport {
+        validations: vec![Validation {
+            check: classification,
+            outcome: Outcome::Passed,
+            tool: "makingrest-wb".into(),
+            tool_version: common::workbench_version(),
+            binary_sha256: identity.binary_sha256.clone(),
+            evidence_sha256: Some(sha256),
+            detail: Some("what the file contains; not checked against a running game".into()),
+            run_id: run_id.clone(),
+            session_id: None,
+            at: 0,
+        }],
+        identity,
+        source,
+        adapter: registry::adapter(),
+        context: ImportContext {
+            run_id,
+            ..ImportContext::default()
+        },
+        dependencies: args.depends,
+        nodes: graph.nodes,
+        edges: graph.edges,
+        diagnostics: graph.diagnostics,
+    };
+
+    // Only now, so that a refused dump makes no DB.
+    let stored = common::open_db()?.registry_import(&import)?;
+    Ok(json!({
+        "ok": true,
+        "artifact_id": stored.artifact_id,
+        "graph_id": stored.graph_id,
+        "created": stored.created,
+        "classification": classification,
+        "engine": model.engine,
+        "identity": import.identity,
+        "source": import.source,
+        "adapter": import.adapter,
+        "node_count": import.nodes.len(),
+        "edge_count": import.edges.len(),
+        "diagnostic_count": import.diagnostics.len(),
+    }))
+}
+
+/// Reads the file once, and never more of it than the limit and one byte.
+fn read_source(file: &Path) -> WbResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|source| source.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| {
+            TypedFailure::new(
+                "FileReadFailed",
+                format!("could not read {}: {e}", file.display()),
+                "pass the path of a readable dump file",
+            )
+        })?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(TypedFailure::new(
+            "FileTooLarge",
+            format!(
+                "{} is larger than the limit of {MAX_SOURCE_BYTES} bytes",
+                file.display()
+            ),
+            "import a dump of fewer types, such as one assembly or package at a time",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Makes the model from `bytes` alone, since the artifact has the hash of nothing else.
+fn parse(file: &Path, name: &str, bytes: Vec<u8>) -> WbResult<EngineModel> {
+    let invalid = |why: &str, fix: &str| {
+        let message = format!("{} {why}", file.display());
+        TypedFailure::new("DumpImportInvalid", message, fix)
+    };
+    // The layout of an assembly depends on the assemblies next to it.
+    if bytes.starts_with(b"MZ") {
+        return Err(invalid(
+            "is a program or assembly, not a dump",
+            "pass a JSON or text dump; `makingrest-wb dump import` reads managed assemblies",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        invalid(
+            "is not UTF-8 text",
+            "pass a JSON or text dump produced by an engine dumper",
+        )
+    })?;
+    if name.eq_ignore_ascii_case("script.json") && text.contains("\"ScriptMethod\"") {
+        return Err(invalid(
+            "has no fields; those are in the dump.cs of the same Il2CppDumper run",
+            "import that dump.cs",
+        ));
+    }
+    // The IL2CPP adapter also reads files next to the path. Nothing can be inside a file, so
+    // with this path it finds none, and the name is still the one the adapter is chosen by.
+    adapters::detect(&file.join(name), &text)
+}
+
+/// The module's hash, from the argument or the dump. They must not differ.
+fn binary(given: Option<String>, in_dump: Option<&str>) -> WbResult<Option<String>> {
+    let Some(in_dump) = in_dump else {
+        return Ok(given);
+    };
+    let in_dump = parse_sha256(in_dump).map_err(|_| {
+        TypedFailure::new(
+            "DumpImportInvalid",
+            "the `binary_id` of the dump is not a SHA-256",
+            "make the dump again with the SHA-256 of the module as its `binary_id`, or without one",
+        )
+    })?;
+    match given {
+        Some(given) if given != in_dump => Err(TypedFailure::new(
+            "ArtifactBinaryConflict",
+            format!("the dump is of binary {in_dump}, not of {given}"),
+            "pass the dump of this binary, or the SHA-256 of the module the dump was made from",
+        )),
+        _ => Ok(Some(in_dump)),
+    }
+}
+
+/// Whether the model says where anything is. Adapters give a field without a known place the
+/// offset 0 and low confidence.
+fn has_layout(model: &EngineModel) -> bool {
+    model.classes.iter().any(|class| {
+        class.size.is_some()
+            || class.methods.iter().any(|method| method.rva.is_some())
+            || class.fields.iter().any(|field| {
+                field.offset != 0
+                    || field.confidence != Confidence::Low
+                    || field.static_address.is_some()
+                    || field.static_path.is_some()
+            })
+    })
+}
+
+fn status(filter: &ArtifactFilter, page: Page) -> WbResult<Value> {
+    let found = match BinaryDb::open_read_only(&common::db_path())? {
+        Some(db) => db.registry_status(filter, page)?,
+        None => Paged {
+            items: Vec::new(),
+            next: None,
+        },
+    };
+    Ok(json!({"ok": true, "artifacts": found.items, "next": found.next}))
+}
+
+fn inspect(id: &str, section: Section, page: Page) -> WbResult<Value> {
+    let not_found = || {
+        TypedFailure::new(
+            "RegistryArtifactNotFound",
+            "no artifact with this id is stored",
+            "list the stored ones with `makingrest-wb artifact status`",
+        )
+    };
+    let db = BinaryDb::open_read_only(&common::db_path())?.ok_or_else(not_found)?;
+    let detail = db.registry_artifact(id)?.ok_or_else(not_found)?;
+    let (name, (items, next)) = match section {
+        Section::Nodes => (
+            "nodes",
+            encoded(db.registry_nodes(id, &NodeFilter::default(), page)?)?,
+        ),
+        Section::Edges => (
+            "edges",
+            encoded(db.registry_edges(id, &EdgeFilter::default(), page)?)?,
+        ),
+        Section::Validations => ("validations", encoded(db.registry_validations(id, page)?)?),
+        Section::Diagnostics => {
+            let all: Vec<Value> = (1u64..)
+                .zip(&detail.diagnostics)
+                .map(|(at, one)| json!({"position": at, "diagnostic": one}))
+                .collect();
+            let start = usize::try_from(page.after).unwrap_or(usize::MAX);
+            let start = start.min(all.len());
+            let end = all.len().min(start + page.limit);
+            let next = (end < all.len()).then_some(end as u64);
+            ("diagnostics", (json!(all[start..end]), next))
+        }
+    };
+    Ok(json!({
+        "ok": true,
+        "status": detail.status,
+        "dependencies": detail.dependencies,
+        "section": name,
+        "items": items,
+        "next": next,
+    }))
+}
+
+fn encoded<T: Serialize>(page: Paged<T>) -> WbResult<(Value, Option<u64>)> {
+    let items = serde_json::to_value(page.items).map_err(|e| {
+        TypedFailure::new(
+            "EncodeFailed",
+            format!("could not encode output: {e}"),
+            "report this as a bug",
+        )
+    })?;
+    Ok((items, page.next))
+}

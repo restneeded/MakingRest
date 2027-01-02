@@ -76,8 +76,9 @@ pub enum DbCmd {
         #[arg(long)]
         binary: Option<String>,
     },
-    /// Count the artifacts the session binary's facts make, by role, or show those of one
-    /// role. With a RestMemory server in the config, its cached artifacts are updated first.
+    /// Count the RestMemory artifacts the session binary's facts make, by role, or show those
+    /// of one role. With a RestMemory server in the config, its cached artifacts are updated
+    /// first. Imported engine dumps are under `makingrest-wb artifact` instead.
     Artifacts {
         #[arg(long, value_parser = parse_role)]
         role: Option<ArtifactRole>,

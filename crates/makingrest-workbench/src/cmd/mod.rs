@@ -1,6 +1,7 @@
 //! The workbench subcommands.
 
 pub mod agent;
+pub mod artifact;
 pub mod backend;
 mod batch_refs;
 pub mod db;

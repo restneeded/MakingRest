@@ -58,6 +58,12 @@ enum Command {
         #[command(subcommand)]
         cmd: cmd::dump::DumpCmd,
     },
+    /// Keep engine dumps as immutable artifacts with a semantic graph, and inspect them. Not the
+    /// RestMemory artifacts of `db artifacts`.
+    Artifact {
+        #[command(subcommand)]
+        cmd: cmd::artifact::ArtifactCmd,
+    },
     /// Plan and bind goal-relevant fields.
     Goal(goal::GoalArgs),
     /// Compile a cheat from a build spec with the bundled clang and sysroot.
@@ -115,6 +121,7 @@ fn main() -> ExitCode {
         Command::Session { cmd } => cmd::session::run(cmd),
         Command::Target { cmd } => cmd::target::run(cmd),
         Command::Dump { cmd } => cmd::dump::run(cmd),
+        Command::Artifact { cmd } => cmd::artifact::run(cmd),
         Command::Goal(args) => goal::run(args),
         Command::Build(args) => build::run(args),
         Command::Menu { cmd } => cmd::menu::run(cmd),

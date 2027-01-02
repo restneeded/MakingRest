@@ -655,6 +655,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
             | ["static", "inspect", ..]
             | ["static", "sig", "find", ..]
             | ["dump", "show" | "refs", ..]
+            | ["artifact", "status" | "inspect", ..]
             | [
                 "mem",
                 "read"
