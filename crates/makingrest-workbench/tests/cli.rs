@@ -2735,3 +2735,138 @@ fn an_interrupted_native_watch_detaches_first() {
     fixture.command("probe-start");
     assert_still_counting(&env, &mut fixture);
 }
+
+/// The arguments that probe the function which changes the cell of the fixture.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn entry_probe_args(fixture: &Fixture) -> Vec<String> {
+    let rva = fixture.values["PROBE_ACCESS"] - fixture.values["BASE"];
+    [
+        "mem",
+        "native",
+        "probe",
+        "--pid",
+        &fixture.pid().to_string(),
+        "--module",
+        "makingrest-target-fixture.exe",
+        "--rva",
+        &format!("0x{rva:x}"),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// An installation whose Frida is a script that fails to attach.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn stage_failing_frida(env: &Env) -> PathBuf {
+    let root = env.dir.path().join("MakingRest");
+    let payload = root.join("payload");
+    std::fs::create_dir_all(payload.join("tools/frida")).unwrap();
+    std::fs::write(
+        payload.join("tools/frida/frida-inject.cmd"),
+        "@echo off\r\necho no luck 1>&2\r\nexit /b 4\r\n",
+    )
+    .unwrap();
+    let pins = env.dir.path().join("pins.toml");
+    std::fs::write(
+        &pins,
+        r#"
+schema = 1
+payload_revision = 2
+[entries.frida]
+version = "17.32.1"
+kind = "tree"
+path = "tools/frida"
+entry = "tools/frida/frida-inject.cmd"
+"#,
+    )
+    .unwrap();
+    env.ok_json(&[
+        "payload",
+        "manifest",
+        "--pins",
+        pins.to_str().unwrap(),
+        "--stage",
+        payload.to_str().unwrap(),
+        "--out",
+        payload.join("manifest.json").to_str().unwrap(),
+    ]);
+    root
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn a_native_probe_that_cannot_start_leaves_reading_alone() {
+    let env = Env::new();
+    let mut fixture = Fixture::start();
+    fixture.command("probe-start");
+    let args = entry_probe_args(&fixture);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let fails = |root: &std::path::Path, more: &[&str]| -> Value {
+        let out = env
+            .command(&[&args[..], more].concat())
+            .env("MAKINGREST_ROOT", root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let missing = fails(&env.dir.path().join("nowhere"), &[]);
+    assert!(
+        missing["code"].as_str().unwrap().contains("Payload"),
+        "{missing}"
+    );
+    let root = stage_failing_frida(&env);
+    let refused = fails(&root, &[]);
+    assert_eq!(refused["code"], "NativeAttachUnavailable", "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("no luck"));
+    for caps in [["--ttl-ms", "10001"], ["--max-hits", "0"]] {
+        assert_eq!(fails(&root, &caps)["code"], "InvalidArgument");
+    }
+    assert_still_counting(&env, &mut fixture);
+}
+
+/// `MAKINGREST_TEST_FRIDA_ROOT=<install root> cargo test -p makingrest-workbench --test cli -- --ignored native_probe`.
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[ignore = "needs an installed payload with Frida"]
+fn native_probe_reports_both_callers_and_lets_the_target_go() {
+    let root = std::env::var_os("MAKINGREST_TEST_FRIDA_ROOT").expect("MAKINGREST_TEST_FRIDA_ROOT");
+    let env = Env::new();
+    let mut fixture = Fixture::start();
+    fixture.command("probe-start");
+    let args = entry_probe_args(&fixture);
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.extend(["--ttl-ms", "5000", "--max-hits", "40"]);
+    let out = env
+        .command(&args)
+        .env("MAKINGREST_ROOT", root)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    let result = &report["result"];
+    assert_eq!(result["stop"]["reason"], "hit_limit");
+    assert_eq!(result["detached"], true);
+    assert_eq!(result["totals"]["kept"], 40);
+    let mut seen: Vec<(String, f64)> = result["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|context| {
+            assert_eq!(context["instruction"]["bytes"], "f041830001");
+            assert!(context["callers"][0]["rva"].is_string());
+            (
+                context["this"].as_str().unwrap().to_string(),
+                context["registers"]["xmm_f32"]["xmm1"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = vec![
+        (fixture.rva("PROBE_A"), 1.5),
+        (fixture.rva("PROBE_B"), -2.25),
+    ];
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(seen, expected);
+    assert_still_counting(&env, &mut fixture);
+}

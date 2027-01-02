@@ -48,7 +48,7 @@ pub use managed_snapshot::{
 pub use managed_watch::{ManagedWatch, WatchEvent, WatchFrame, WatchPlan, watch_managed};
 pub use native_probe::{
     NativeAccess, NativeProbe, NativeWatch, NativeWatchPlan, StopReason, native_probe_unsupported,
-    open_native_probe, watch_native,
+    open_entry_probe, open_native_probe, watch_native,
 };
 pub use property::{
     ActionExpectation, Direction, PropertyCandidate, PropertyChange, PropertyClass,

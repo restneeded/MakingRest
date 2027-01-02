@@ -98,6 +98,9 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "native"],
         &["mem", "native", "watch", "--access", "jump"],
         &["mem", "native", "watch", "--ttl-ms", "-1"],
+        &["mem", "native", "probe", "--module", "a.exe"],
+        &["mem", "native", "probe", "--rva", "0x1000"],
+        &["mem", "native", "probe", "--ttl-ms", "-1"],
         &["mem", "unity-managed"],
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
@@ -529,6 +532,19 @@ fn every_command_family_fails_with_the_envelope() {
         (
             &[
                 "mem", "native", "watch", "--addr", "0x10000", "--pid", "4", "--root", "dma",
+            ],
+            "Unsupported",
+        ),
+        (
+            &[
+                "mem", "native", "probe", "--module", "a.exe", "--rva", "0x1000",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem", "native", "probe", "--module", "a.exe", "--rva", "0x1000", "--pid", "4",
+                "--root", "dma",
             ],
             "Unsupported",
         ),

@@ -18,11 +18,12 @@ use makingrest_access::unity::{
     inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
-    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, NativeAccess,
+    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, NativeAccess, NativeWatch,
     NativeWatchPlan, PropertyRequest, Snapshot, Tape, TapeLabels, TargetIdentity,
     TournamentRequest, WatchFrame, WatchPlan, check_ref_depth, classify_properties, compare_bases,
-    compare_tape, decode, managed_paths, managed_refs, native_probe_unsupported, open_native_probe,
-    parse_path_offsets, record_bases, run_tournament, watch_managed, watch_native,
+    compare_tape, decode, managed_paths, managed_refs, native_probe_unsupported, open_entry_probe,
+    open_native_probe, parse_path_offsets, record_bases, run_tournament, watch_managed,
+    watch_native,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -316,6 +317,12 @@ pub enum MemNativeCmd {
     /// read, write or execute an address. Every hit stops the target for a moment. The target can
     /// see the debugger, and ending this command by force can end the target. Not for DMA.
     Watch(MemNativeWatchArgs),
+    /// Hook the entry of a function for a short time with the bundled Frida and report what calls
+    /// of it start with: registers, flags, XMM, stack, callers and `this`. Calls with the same
+    /// `this` and caller are one context. This loads Frida into the target and changes the first
+    /// bytes of the function until it ends, which the target can see. About 33 MB of Frida that no
+    /// longer runs stay mapped in the target for each probe, until the target ends. Not for DMA.
+    Probe(MemNativeProbeArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -347,6 +354,23 @@ pub struct MemNativeWatchArgs {
     #[arg(long, default_value_t = 1000)]
     pub ttl_ms: u64,
     /// End after this many hits, 1 to 10000.
+    #[arg(long, default_value_t = 256)]
+    pub max_hits: u64,
+}
+
+#[derive(Args)]
+pub struct MemNativeProbeArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[arg(long)]
+    pub module: String,
+    /// The first byte of the function.
+    #[arg(long)]
+    pub rva: String,
+    /// How long to probe once the hook is in, 1 to 10000.
+    #[arg(long, default_value_t = 1000)]
+    pub ttl_ms: u64,
+    /// End after this many calls, 1 to 10000.
     #[arg(long, default_value_t = 256)]
     pub max_hits: u64,
 }
@@ -913,6 +937,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Diff(args) => diff(args),
         MemCmd::TraceWriter(args) => trace_writer(args),
         MemCmd::Native(MemNativeCmd::Watch(args)) => native_watch(args),
+        MemCmd::Native(MemNativeCmd::Probe(args)) => native_probe(args),
     }
 }
 
@@ -3630,7 +3655,37 @@ fn native_watch(args: MemNativeWatchArgs) -> Result<ExitCode, TypedFailure> {
     let mut probe = open_native_probe(&root.info())?;
     interrupt::install()?;
     let watch = watch_native(probe.as_mut(), plan, &modules, &interrupt::requested)?;
+    print_native(root.as_ref(), pid, &reference, &watch)
+}
 
+fn native_probe(args: MemNativeProbeArgs) -> Result<ExitCode, TypedFailure> {
+    let (pid, kind) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    // Before the mount is opened: no mount would help.
+    if kind == "dma" {
+        return Err(native_probe_unsupported(kind));
+    }
+    let root = common::open_root(kind, pid, None)?;
+    let (address, reference) =
+        resolve_from_args(root.as_ref(), Some(&args.module), Some(&args.rva), None)?;
+    let ttl = Duration::from_millis(args.ttl_ms);
+    let plan = NativeWatchPlan::new(address, 1, NativeAccess::Execute, ttl, args.max_hits)?;
+    let modules = root.modules()?;
+    let helper = common::payload()?
+        .resolve("frida")
+        .map_err(common::payload_error)?;
+    interrupt::install()?;
+    let mut probe = open_entry_probe(&root.info(), helper.path, interrupt::requested)?;
+    let watch = watch_native(probe.as_mut(), plan, &modules, &interrupt::requested)?;
+    print_native(root.as_ref(), pid, &reference, &watch)
+}
+
+fn print_native(
+    root: &dyn MemoryAccess,
+    pid: u32,
+    reference: &AddressRef,
+    watch: &NativeWatch,
+) -> Result<ExitCode, TypedFailure> {
     let totals = &watch.totals;
     let warning = if watch.coverage.threads_unarmed > 0 {
         Some("some threads could not be watched, so accesses of theirs are missing")

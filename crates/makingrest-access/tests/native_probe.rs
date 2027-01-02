@@ -351,12 +351,13 @@ fn calls_are_told_from_other_code() {
 mod live {
     use super::*;
     use makingrest_access::NativeProbe;
-    use makingrest_access::native_probe::WindowsProbe;
+    use makingrest_access::native_probe::{FridaProbe, WindowsProbe};
     use makingrest_access::roots::MemoryAccess;
     use makingrest_access::roots::process::ProcessRoot;
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
     struct Fixture {
@@ -610,5 +611,319 @@ mod live {
         for pid in [fixture.pid(), std::process::id()] {
             assert!(watch_native(&mut WindowsProbe::new(pid), plan, &[], &|| false).is_err());
         }
+    }
+
+    fn never() -> bool {
+        false
+    }
+
+    /// A stand-in for `frida-inject`: prints `lines`, then does what `then` says.
+    fn helper(dir: &Path, lines: &[String], then: &str) -> PathBuf {
+        let output = dir.join("lines.txt");
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&output, text).unwrap();
+        let script = dir.join("helper.cmd");
+        let text = format!("@echo off\r\ntype \"{}\"\r\n{then}\r\n", output.display());
+        std::fs::write(&script, text).unwrap();
+        script
+    }
+
+    /// Waits to be asked to end, and says that the hook is out.
+    fn says_bye(seen: u64, restored: bool) -> String {
+        format!("set /p asked=\r\necho {{\"t\":\"bye\",\"seen\":{seen},\"restored\":{restored}}}")
+    }
+
+    fn ready() -> String {
+        r#"{"t":"ready","before":"","after":"f041830001c3"}"#.into()
+    }
+
+    fn entry_line(fixture: &Fixture, object: &str, scale: f32) -> String {
+        let mut general = vec!["0x0".to_string(); 16];
+        general[1] = format!("0x{:x}", fixture.values[object]);
+        general[4] = "0x10000".into();
+        let mut xmm = vec![0u8; 256];
+        xmm[16..20].copy_from_slice(&scale.to_le_bytes());
+        let xmm: String = xmm.iter().map(|byte| format!("{byte:02x}")).collect();
+        let rip = fixture.values["PROBE_ACCESS"];
+        let back = (fixture.values["PROBE_CALLER_A"] + 9).to_le_bytes();
+        let stack: String = back.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!(
+            r#"{{"t":"hit","thread":7,"rip":"0x{rip:x}","general":{general:?},"flags":582,"xmm":"{xmm}","stack":"{stack}"}}"#
+        )
+    }
+
+    fn probe_with(fixture: &Fixture, helper: PathBuf, plan: NativeWatchPlan) -> NativeWatch {
+        let modules = ProcessRoot::open(fixture.pid()).unwrap().modules().unwrap();
+        let mut probe = FridaProbe::new(helper, fixture.pid(), never);
+        watch_native(&mut probe, plan, &modules, &|| false).unwrap()
+    }
+
+    #[test]
+    fn calls_the_helper_prints_become_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::start();
+        let lines = [
+            ready(),
+            entry_line(&fixture, "PROBE_A", 1.5),
+            entry_line(&fixture, "PROBE_B", -2.25),
+            entry_line(&fixture, "PROBE_A", 1.5),
+        ];
+        let helper = helper(dir.path(), &lines, &says_bye(5, true));
+        let watch = probe_with(
+            &fixture,
+            helper,
+            fixture.plan(NativeAccess::Execute, 1000, 100),
+        );
+        assert_eq!(watch.stop, StopReason::Timeout);
+        assert_eq!(watch.error, None);
+        assert_eq!(watch.detach_error, None);
+        assert!(watch.detached);
+        assert_adds_up(&watch);
+        assert_eq!(watch.totals.kept, 3);
+        assert_eq!(watch.totals.dropped_by_probe, 2);
+        assert_eq!(watch.contexts.len(), 2);
+        let first = &watch.contexts[0];
+        assert_eq!(first.hits, 2);
+        assert_eq!(first.this, Some(fixture.values["PROBE_A"]));
+        assert_eq!(first.registers.rflags, 582);
+        assert_eq!(first.registers.xmm[1] as u32, 1.5f32.to_bits());
+        assert_eq!(first.instruction.as_ref().unwrap().bytes, "f041830001");
+        // The first slot is the return address, whatever is before it.
+        assert_eq!(
+            first.callers[0].return_to.address,
+            fixture.values["PROBE_CALLER_A"] + 9
+        );
+    }
+
+    #[test]
+    fn a_helper_that_cannot_hook_leaves_reading_alone() {
+        let fixture = Fixture::start();
+        let fail = |why: &str| format!(r#"{{"t":"fail","why":"{why}","message":"no luck"}}"#);
+        for (lines, then, code) in [
+            (
+                vec![],
+                "echo no luck 1>&2\r\nexit /b 4",
+                "NativeAttachUnavailable",
+            ),
+            (
+                vec![fail("attach")],
+                "set /p asked=",
+                "NativeAttachUnavailable",
+            ),
+            (vec![fail("entry")], "set /p asked=", "InvalidArgument"),
+            (
+                vec!["no luck".to_string()],
+                "set /p asked=",
+                "NativeProbeFailed",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let helper = helper(dir.path(), &lines, then);
+            let mut probe = FridaProbe::new(helper, fixture.pid(), never);
+            let plan = fixture.plan(NativeAccess::Execute, 1000, 10);
+            let error = watch_native(&mut probe, plan, &[], &|| false).unwrap_err();
+            assert_eq!(error.code, code, "{error:?}");
+            assert!(error.message.contains("no luck"), "{error:?}");
+            fixture.cell();
+        }
+        let mut missing = FridaProbe::new("gone/frida-inject.exe".into(), fixture.pid(), never);
+        let plan = fixture.plan(NativeAccess::Execute, 1000, 10);
+        let error = watch_native(&mut missing, plan, &[], &|| false).unwrap_err();
+        assert_eq!(error.code, "NativeAttachUnavailable");
+        fixture.cell();
+    }
+
+    #[test]
+    fn a_hook_that_fails_or_stays_is_reported() {
+        let fixture = Fixture::start();
+        let fail = r#"{"t":"fail","why":"capture","message":"no luck"}"#.to_string();
+        let plan = fixture.plan(NativeAccess::Execute, 5000, 10);
+
+        let dir = tempfile::tempdir().unwrap();
+        let broken = helper(dir.path(), &[ready(), fail], &says_bye(1, true));
+        let watch = probe_with(&fixture, broken, plan);
+        assert_eq!(watch.stop, StopReason::Error);
+        assert!(watch.error.unwrap().message.contains("no luck"));
+        assert!(watch.detached);
+
+        let dir = tempfile::tempdir().unwrap();
+        let lost = helper(
+            dir.path(),
+            &[ready()],
+            "echo session gone 1>&2\r\nexit /b 1",
+        );
+        let watch = probe_with(&fixture, lost, plan);
+        assert_eq!(watch.stop, StopReason::Error);
+        assert!(watch.error.unwrap().message.contains("session gone"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [ready(), entry_line(&fixture, "PROBE_A", 1.5)];
+        let stuck = helper(dir.path(), &lines, &says_bye(1, false));
+        let one = fixture.plan(NativeAccess::Execute, 5000, 1);
+        let watch = probe_with(&fixture, stuck, one);
+        assert_eq!(watch.stop, StopReason::HitLimit);
+        assert!(!watch.detached);
+        assert_eq!(watch.detach_error.unwrap().code, "NativeDetachFailed");
+    }
+
+    /// The helper leaves a file behind only when it was asked to end.
+    #[test]
+    fn a_cancel_or_a_panic_asks_the_helper_to_end() {
+        let fixture = Fixture::start();
+        let plan = fixture.plan(NativeAccess::Execute, 5000, 10);
+        let asked = |dir: &Path| {
+            let mark = dir.join("asked");
+            let then = format!("set /p asked=\r\necho %asked%>\"{}\"", mark.display());
+            (then + "\r\n" + &says_bye(0, true), mark)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (then, mark) = asked(dir.path());
+        let mut probe =
+            FridaProbe::new(helper(dir.path(), &[ready()], &then), fixture.pid(), never);
+        let watch = watch_native(&mut probe, plan, &[], &|| true).unwrap();
+        assert_eq!(watch.stop, StopReason::Cancelled);
+        assert!(watch.detached);
+        assert_eq!(std::fs::read_to_string(mark).unwrap().trim(), "end");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (then, mark) = asked(dir.path());
+        let mut probe =
+            FridaProbe::new(helper(dir.path(), &[ready()], &then), fixture.pid(), never);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watch_native(&mut probe, plan, &[], &|| panic!("on purpose"))
+        }));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(mark).unwrap().trim(), "end");
+
+        // Before the hook is in.
+        let dir = tempfile::tempdir().unwrap();
+        let (then, mark) = asked(dir.path());
+        let mut probe = FridaProbe::new(helper(dir.path(), &[], &then), fixture.pid(), || true);
+        let error = watch_native(&mut probe, plan, &[], &|| false).unwrap_err();
+        assert_eq!(error.code, "NativeProbeCancelled");
+        assert_eq!(std::fs::read_to_string(mark).unwrap().trim(), "end");
+    }
+
+    #[test]
+    fn a_hook_is_only_for_entries_of_another_process() {
+        let fixture = Fixture::start();
+        let gone = || PathBuf::from("gone/frida-inject.exe");
+        let mut probe = FridaProbe::new(gone(), fixture.pid(), never);
+        let data = fixture.plan(NativeAccess::Write, 1000, 10);
+        let error = watch_native(&mut probe, data, &[], &|| false).unwrap_err();
+        assert_eq!(error.code, "InvalidArgument");
+        let code = fixture.plan(NativeAccess::Execute, 1000, 10);
+        let mut probe = FridaProbe::new(gone(), std::process::id(), never);
+        let error = watch_native(&mut probe, code, &[], &|| false).unwrap_err();
+        assert_eq!(error.code, "InvalidArgument");
+    }
+
+    /// `frida-inject.exe` of the payload. Run these with
+    /// `MAKINGREST_TEST_FRIDA=<exe> cargo test -p makingrest-access --test native_probe -- --ignored`.
+    fn frida() -> PathBuf {
+        std::env::var_os("MAKINGREST_TEST_FRIDA")
+            .expect("MAKINGREST_TEST_FRIDA")
+            .into()
+    }
+
+    /// The code is as it was. That Frida left is part of `detached`.
+    #[track_caller]
+    fn assert_unhooked(fixture: &mut Fixture) {
+        let root = ProcessRoot::open(fixture.pid()).unwrap();
+        let code = root.read(fixture.values["PROBE_ACCESS"], 6).unwrap();
+        assert_eq!(code, [0xf0, 0x41, 0x83, 0x00, 0x01, 0xc3]);
+        fixture.assert_lives();
+    }
+
+    #[test]
+    #[ignore = "needs the frida-inject of the payload"]
+    fn a_hook_sees_what_a_debugger_sees_at_the_entry() {
+        let mut fixture = Fixture::start();
+        fixture.command("probe-start");
+        let debugger = fixture.watch(fixture.plan(NativeAccess::Execute, 5000, 20), &|| false);
+        let plan = fixture.plan(NativeAccess::Execute, 5000, 200);
+        let watch = probe_with(&fixture, frida(), plan);
+        assert_eq!(watch.stop, StopReason::HitLimit, "{:?}", watch.error);
+        assert_eq!(watch.detach_error, None);
+        assert_eq!(watch.totals.kept, 200);
+        assert_adds_up(&watch);
+        assert_two_objects(&fixture, &watch);
+        const RESUME: u32 = 1 << 16;
+        for context in &watch.contexts {
+            let same = debugger
+                .contexts
+                .iter()
+                .find(|other| other.this == context.this)
+                .unwrap();
+            let (hook, stop) = (&context.registers, &same.registers);
+            assert_eq!(hook.rip, stop.rip);
+            assert_eq!(hook.rflags, stop.rflags & !RESUME);
+            // The stack pointer, and the cell in R8.
+            assert_eq!(hook.general[4], stop.general[4]);
+            assert_eq!(hook.general[8], stop.general[8]);
+            assert_eq!(hook.xmm[1], stop.xmm[1]);
+            assert_eq!(context.stack[0], same.stack[0]);
+        }
+        assert_unhooked(&mut fixture);
+    }
+
+    #[test]
+    #[ignore = "needs the frida-inject of the payload"]
+    fn hooks_end_cleanly_however_the_probe_ends() {
+        let mut fixture = Fixture::start();
+        let plan = fixture.plan(NativeAccess::Execute, 200, 10_000);
+        // Nothing calls the function yet.
+        let watch = probe_with(&fixture, frida(), plan);
+        assert_eq!(watch.stop, StopReason::Timeout);
+        assert_eq!((watch.totals.hits, watch.detached), (0, true));
+
+        fixture.command("probe-start");
+        assert_unhooked(&mut fixture);
+        let mut probe = FridaProbe::new(frida(), fixture.pid(), never);
+        let watch = watch_native(&mut probe, plan, &[], &|| true).unwrap();
+        assert_eq!(
+            (watch.stop, watch.detached),
+            (StopReason::Cancelled, true),
+            "{:?}",
+            watch.detach_error
+        );
+        assert_unhooked(&mut fixture);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watch_native(&mut probe, plan, &[], &|| panic!("on purpose"))
+        }));
+        assert!(result.is_err());
+        assert_unhooked(&mut fixture);
+
+        // In the middle of the instruction sequence of a function with unwind data.
+        let inside = fixture.values["PROBE_CALLER_A"] + 4;
+        let ttl = Duration::from_millis(200);
+        let inside = NativeWatchPlan::new(inside, 1, NativeAccess::Execute, ttl, 1).unwrap();
+        let error = watch_native(&mut probe, inside, &[], &|| false).unwrap_err();
+        assert_eq!(error.code, "InvalidArgument", "{error:?}");
+        assert_unhooked(&mut fixture);
+    }
+
+    #[test]
+    #[ignore = "needs the frida-inject of the payload"]
+    fn a_target_that_ends_ends_the_hook() {
+        let mut fixture = Fixture::start();
+        let plan = fixture.plan(NativeAccess::Execute, 10_000, 10);
+        let mut probe = FridaProbe::new(frida(), fixture.pid(), never);
+        let sent = Cell::new(false);
+        let stdin = std::cell::RefCell::new(&mut fixture.stdin);
+        let watch = watch_native(&mut probe, plan, &[], &|| {
+            if !sent.replace(true) {
+                writeln!(stdin.borrow_mut(), "exit 7").unwrap();
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(watch.stop, StopReason::TargetExited { code: 7 });
+        assert!(watch.detached);
+        // Detaching waited for the end, and made it happen if Frida was in its way.
+        let status = fixture.child.try_wait().unwrap();
+        assert_eq!(status.unwrap().code(), Some(7));
     }
 }

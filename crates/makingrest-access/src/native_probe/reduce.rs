@@ -233,6 +233,7 @@ pub struct NativeWatch {
     pub detached: bool,
     #[serde(skip)]
     pub detach_error: Option<TypedFailure>,
+    #[serde(skip_serializing_if = "ProbeCoverage::is_by_code")]
     pub coverage: ProbeCoverage,
     pub totals: NativeTotals,
     pub contexts: Vec<NativeContext>,

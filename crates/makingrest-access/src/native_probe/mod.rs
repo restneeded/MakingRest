@@ -3,14 +3,21 @@
 //! that cannot be attached to can still be read.
 //!
 //! The Windows backend is an ordinary debugger with one hardware watchpoint. It does not hide
-//! itself, and the target can tell that it is being debugged.
+//! itself, and the target can tell that it is being debugged. The Frida backend hooks the entry of
+//! one function instead, which is faster but changes the code of the target for that time.
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod frida;
 mod instruction;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod process;
 mod reduce;
 mod synthetic;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use frida::FridaProbe;
 pub use reduce::{
     BaseEvidence, BaseSource, CallerEvidence, CodeAddress, InstructionEvidence, InstructionSource,
     NativeContext, NativeEvent, NativeReducer, NativeTotals, NativeWatch, StopReason,
@@ -22,6 +29,7 @@ pub use windows::WindowsProbe;
 use crate::roots::{ModuleInfo, RootInfo};
 use makingrest_wbcore::{TypedFailure, WbResult};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// The most events a report lists. Later ones push out the oldest.
@@ -189,12 +197,19 @@ pub enum ProbePoll {
     Exited(u32),
 }
 
-/// How much of the target a probe covers.
+/// How much of the target a probe covers. Both are 0 for a probe that is in the code, which every
+/// thread runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct ProbeCoverage {
     pub threads_armed: u64,
     /// Threads whose accesses are not seen, because they could not be armed.
     pub threads_unarmed: u64,
+}
+
+impl ProbeCoverage {
+    pub(crate) fn is_by_code(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A way to see which code touches an address of one process. A backend may need all calls to
@@ -224,7 +239,7 @@ pub trait NativeProbe {
 /// The failure for a target that no probe can attach to, such as one read over DMA.
 pub fn native_probe_unsupported(root_kind: &str) -> TypedFailure {
     TypedFailure::unsupported(
-        format!("a native watch cannot attach to a target that is read through `{root_kind}`"),
+        format!("native code cannot be watched in a target that is read through `{root_kind}`"),
         "watch a process on this machine, or find the code with `mem trace-writer`",
     )
 }
@@ -243,6 +258,31 @@ pub fn open_native_probe(root: &RootInfo) -> WbResult<Box<dyn NativeProbe>> {
         let _ = pid;
         Err(TypedFailure::unsupported(
             "native watches are built for Windows on x86-64",
+            "run the helper on Windows",
+        ))
+    }
+}
+
+/// The probe of a function's entry for an open root, made with the `frida-inject` at `helper`. It
+/// takes a plan for [`NativeAccess::Execute`]. Attaching ends early once `cancelled` says so. Fails
+/// with `Unsupported` if the root has no process here.
+pub fn open_entry_probe(
+    root: &RootInfo,
+    helper: PathBuf,
+    cancelled: fn() -> bool,
+) -> WbResult<Box<dyn NativeProbe>> {
+    let Some(pid) = root.pid.filter(|_| root.kind != "dma") else {
+        return Err(native_probe_unsupported(&root.kind));
+    };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        Ok(Box::new(FridaProbe::new(helper, pid, cancelled)))
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (pid, helper, cancelled);
+        Err(TypedFailure::unsupported(
+            "native probes are built for Windows on x86-64",
             "run the helper on Windows",
         ))
     }
