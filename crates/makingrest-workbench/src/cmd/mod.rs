@@ -13,6 +13,7 @@ pub mod mem;
 pub mod menu;
 pub mod mode;
 pub mod payload;
+mod recovery;
 pub mod session;
 pub mod statics;
 pub mod target;

@@ -19,6 +19,41 @@ fn dnspyex_ships() {
     assert_eq!(dnspyex.source, Some(EntrySource::Bundle));
 }
 
+/// Its release has no `dll_il_recovery`, so the repository has to hold all that a build needs.
+#[test]
+fn cpp2il_ships_from_pinned_source() {
+    let pins = Pins::load(&repo("payload/pins.toml")).unwrap();
+    let cpp2il = &pins.entries["cpp2il"];
+    assert_eq!(cpp2il.path, "tools/cpp2il");
+    assert_eq!(cpp2il.entry, "tools/cpp2il/Cpp2IL.exe");
+    assert_eq!(cpp2il.source, Some(EntrySource::Bundle));
+    assert!(cpp2il.built);
+    let read = |path: &str| std::fs::read_to_string(repo(path)).unwrap();
+
+    let url = cpp2il.url.as_deref().unwrap();
+    let commit = url.rsplit('/').next().unwrap();
+    assert_eq!(commit.len(), 40, "{url}");
+    assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+    let version = cpp2il.version.as_deref().unwrap();
+    assert!(version.ends_with(&commit[..8]), "{version}");
+    assert_eq!(cpp2il.sha256.as_ref().unwrap().len(), 64);
+
+    for project in [
+        "Cpp2IL",
+        "Cpp2IL.Core",
+        "LibCpp2IL",
+        "StableNameDotNet",
+        "WasmDisassembler",
+    ] {
+        let lock = read(&format!("scripts/cpp2il/{project}.lock.json"));
+        assert!(lock.contains("\"dependencies\""), "{project}");
+    }
+    assert!(read("scripts/build-payload.ps1").contains("'build-cpp2il.ps1'"));
+    let license = read("payload/licenses/upstream/cpp2il-LICENSE.txt");
+    assert!(license.starts_with("MIT License"));
+    assert!(read("NOTICE").contains("Cpp2IL"));
+}
+
 #[test]
 fn zword_ships() {
     let pins = Pins::load(&repo("payload/pins.toml")).unwrap();

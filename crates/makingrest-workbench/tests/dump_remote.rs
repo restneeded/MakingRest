@@ -4,6 +4,9 @@
 //! need its hash use such copies too.
 #![cfg(windows)]
 
+#[path = "../../makingrest-static/tests/cpp2il_dll/mod.rs"]
+mod cpp2il_dll;
+
 use makingrest_bindb::BinaryDb;
 use makingrest_bindb::facts::sources_for;
 use makingrest_control::FakeDesktop;
@@ -23,8 +26,23 @@ public class Player // TypeDefIndex: 0
 {
 	// Fields
 	private int health; // 0x10
+
+	// Methods
+
+	// RVA: 0x1200 Offset: 0x600 VA: 0x180001200
+	public void Hit(float amount) { }
 }
 "#;
+
+/// Stands in for Cpp2IL: logs how it was run, writes a fixed assembly, and then fails for a
+/// library that says `broken`.
+const CPP2IL: &str = "@echo off\r\n\
+    echo cwd %cd%\r\n\
+    dir /b\r\n\
+    echo args %*\r\n\
+    copy /y \"%~dp0sample.bin\" \"%~2\\Assembly-CSharp.dll\" >nul\r\n\
+    findstr broken \"%~8\" >nul && exit /b 1\r\n\
+    exit /b 0\r\n";
 
 /// Stands in for the bundled dumper: records what it was given and writes a fixed dump.
 const DUMPER: &str = "@echo off\r\n\
@@ -89,6 +107,10 @@ impl Env {
         std::fs::create_dir_all(&tool).unwrap();
         std::fs::write(tool.join("dumper.cmd"), DUMPER).unwrap();
         std::fs::write(tool.join("sample.txt"), DUMP).unwrap();
+        let tool = payload.join("tools").join("cpp2il");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(tool.join("cpp2il.cmd"), CPP2IL).unwrap();
+        std::fs::write(tool.join("sample.bin"), recovered_game()).unwrap();
         let tool = payload.join("tools").join("zircon");
         std::fs::create_dir_all(&tool).unwrap();
         std::fs::write(tool.join("zircon.cmd"), ZIRCON).unwrap();
@@ -104,6 +126,11 @@ version = "1.0"
 kind = "tree"
 path = "tools/il2cppdumper"
 entry = "tools/il2cppdumper/dumper.cmd"
+[entries.cpp2il]
+version = "1.0"
+kind = "tree"
+path = "tools/cpp2il"
+entry = "tools/cpp2il/cpp2il.cmd"
 [entries.zircon]
 version = "1.0"
 kind = "tree"
@@ -210,6 +237,130 @@ fn dumps_the_copied_files(env: &Env, game: &Game) {
     assert_eq!(exit, 0, "{value}");
     assert_eq!(value["status"], "dumped");
     assert_eq!(std::fs::read(&assembly).unwrap(), b"updated library");
+}
+
+/// What Cpp2IL recovers of the game that `DUMP` is a dump of.
+fn recovered_game() -> Vec<u8> {
+    use cpp2il_dll::{FLOAT, VOID, assembly, method, recovered, ty};
+    let hit = method("Hit", &[&[VOID], &[FLOAT]])
+        .token(0x0600_0001)
+        .at(0x1200, 0x40)
+        .body(recovered());
+    assembly("Assembly-CSharp", true, vec![ty("", "Player", vec![hit])])
+}
+
+/// Writes a library whose version resource names `version` of Unity.
+fn write_unity_player(game: &Game, version: &str) {
+    let utf16 =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let mut bytes = std::fs::read(&game.exe).unwrap();
+    let old = utf16("WinBuild.160101");
+    let new = utf16(&format!("{version:<15}"));
+    assert_eq!(old.len(), new.len());
+    let at = bytes.windows(old.len()).position(|w| w == old);
+    let at = at.expect("where.exe has a version resource");
+    bytes[at..at + old.len()].copy_from_slice(&new);
+    std::fs::write(game.dir.join("UnityPlayer.dll"), bytes).unwrap();
+}
+
+fn recovers_method_bodies_after_the_dump(env: &Env) {
+    let wb = "wb-recovery";
+    let game = Game::new(env.path("games").join("Recovery"));
+    let sha256 = sha256_hex(&std::fs::read(&game.exe).unwrap());
+    let dump = || {
+        let args = ["game", "--engine", "unity_il2cpp"];
+        let (exit, value) = env.dump(wb, &game.exe, Some(&game.dir), &args);
+        // The dump is complete whatever becomes of the recovery.
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(
+            (&value["ok"], &value["status"]),
+            (&json!(true), &json!("dumped"))
+        );
+        assert!(Path::new(value["output"].as_str().unwrap()).is_file());
+        let db = BinaryDb::open(&env.path(wb).join("binary.db")).unwrap();
+        assert!(!db.facts_of_kind(&sha256, "field").unwrap().is_empty());
+        let outcomes = ["recovery", "recovery_skipped", "recovery_error"];
+        let given = outcomes.iter().filter(|name| !value[**name].is_null());
+        assert_eq!(given.count(), 1, "{value}");
+        value
+    };
+    let key = key(&game.exe);
+    let out_dir = env.path(wb).join("dumps").join(format!("il2cpp-{key}"));
+    let (map, log) = (
+        out_dir.join("recovered-map.json"),
+        out_dir.join("cpp2il.log"),
+    );
+    let cache = env.path(wb).join("dumps").join("cpp2il");
+    let entries = || std::fs::read_dir(&cache).map_or(0, |dir| dir.count());
+
+    // Without the version of Unity, Cpp2IL is not run.
+    let value = dump();
+    assert_eq!(value["recovery_skipped"]["stage"], "unity_version");
+    assert!(!map.exists() && !log.exists() && entries() == 0);
+
+    write_unity_player(&game, "2021.3.16f1");
+    let value = dump();
+    let recovery = &value["recovery"];
+    assert_eq!(recovery["cached"], false, "{value}");
+    assert_eq!(recovery["map"], json!(map));
+    assert_eq!(recovery["assembly_count"], 1);
+    let stored: Value = serde_json::from_slice(&std::fs::read(&map).unwrap()).unwrap();
+    assert_eq!(stored["summary"], recovery["summary"]);
+    assert_eq!(stored["methods"][0]["name"], "Hit", "{stored}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let files = env.path(wb).join("target-files").join(&key);
+    for part in [
+        "--output-as dll_il_recovery --use-processor attributeinjector".to_string(),
+        "--force-unity-version 2021.3.16f1".to_string(),
+        files.join("GameAssembly.dll").display().to_string(),
+    ] {
+        assert!(text.contains(&part), "{part}: {text}");
+    }
+    // It ran in an empty folder of its own in the cache, which is gone.
+    let mut lines = text.lines();
+    let cwd = lines.next().unwrap().strip_prefix("cwd ").unwrap();
+    assert!(Path::new(cwd).starts_with(&cache), "{cwd}");
+    assert!(lines.next().unwrap().starts_with("args "), "{text}");
+    assert!(!Path::new(cwd).exists());
+    assert_eq!(entries(), 1);
+
+    // The same files are not recovered again, so there is no new log.
+    let value = dump();
+    assert_eq!(value["recovery"]["cached"], true, "{value}");
+    assert_eq!(value["recovery"]["summary"], stored["summary"]);
+    assert!(map.exists() && !log.exists());
+
+    // A result that lost a file is made again.
+    let assemblies = PathBuf::from(value["recovery"]["assemblies"].as_str().unwrap());
+    std::fs::remove_file(assemblies.join("Assembly-CSharp.dll")).unwrap();
+    assert_eq!(dump()["recovery"]["cached"], false);
+
+    // So is one for another version of Unity or an updated game.
+    write_unity_player(&game, "2021.3.17f1");
+    assert_eq!(dump()["recovery"]["cached"], false);
+    std::fs::write(&game.metadata, b"updated metadata").unwrap();
+    assert_eq!(dump()["recovery"]["cached"], false);
+    assert_eq!(entries(), 3);
+
+    // A failure leaves no map of an earlier dump, and is not stored though it wrote a file.
+    std::fs::write(game.dir.join("GameAssembly.dll"), b"broken library").unwrap();
+    for _ in 0..2 {
+        let value = dump();
+        let error = &value["recovery_error"];
+        assert_eq!(error["stage"], "run", "{value}");
+        assert_eq!(error["code"], "RecoveryToolFailed");
+        assert_eq!(error["log"], json!(log));
+        assert!(log.is_file() && !map.exists());
+        assert_eq!(entries(), 3);
+    }
+
+    // So is a payload without Cpp2IL.
+    let tool = env.path("root").join(r"payload\tools\cpp2il");
+    let away = env.path("cpp2il-away");
+    std::fs::rename(&tool, &away).unwrap();
+    let value = dump();
+    std::fs::rename(&away, &tool).unwrap();
+    assert_eq!(value["recovery_error"]["stage"], "payload", "{value}");
 }
 
 /// A pid in a DMA run belongs to the paired machine, even if a process here has it too.
@@ -1015,6 +1166,7 @@ fn a_dma_run_dumps_the_declared_game_from_copies_of_its_files() {
             let _stop = Stop(&stop);
             pair_now(&env.endpoint).unwrap();
             dumps_the_copied_files(&env, &game);
+            recovers_method_bodies_after_the_dump(&env);
             ignores_local_processes(&env, &game);
             an_engine_it_cannot_dump_is_not_guessed(&env, &game);
             a_refused_copy_keeps_its_code_and_runs_no_dumper(&env, &game);

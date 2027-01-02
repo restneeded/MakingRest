@@ -1,6 +1,7 @@
 //! `makingrest-wb dump import|show|refs|run|<target>`
 
 use crate::cmd::backend;
+use crate::cmd::recovery::{self, UnitySource};
 use crate::common;
 use crate::remote_target::{RemoteFiles, RemoteGame};
 use clap::Subcommand;
@@ -527,13 +528,12 @@ fn run_target(
             )
         })?;
         let assembly = root.join("GameAssembly.dll");
-        let data = image
+        let exe = image
             .file_stem()
             .and_then(|name| name.to_str())
-            .map(|name| format!("{name}_Data"))
             .unwrap_or_default();
         let metadata = root
-            .join(data)
+            .join(format!("{exe}_Data"))
             .join("il2cpp_data")
             .join("Metadata")
             .join("global-metadata.dat");
@@ -552,6 +552,10 @@ fn run_target(
             &payload,
             &assembly,
             &metadata,
+            &UnitySource::Game {
+                dir: root.to_path_buf(),
+                exe: exe.to_string(),
+            },
             &dump_dir.join(format!("il2cpp-{pid}")),
             &binary_id,
         );
@@ -727,10 +731,34 @@ fn run_remote(
     let payload = common::payload()?;
     let assembly = files.fetch(&["GameAssembly.dll"])?;
     let metadata = files.fetch(&[&data, "il2cpp_data", "Metadata", "global-metadata.dat"])?;
+    let unity = remote_unity_version(&files, &exe);
     let out_dir = common::workbench_dir()
         .join("dumps")
         .join(format!("il2cpp-{}", game.key()));
-    run_il2cpp(&payload, &assembly, &metadata, &out_dir, &binary_id)
+    run_il2cpp(&payload, &assembly, &metadata, &unity, &out_dir, &binary_id)
+}
+
+/// Finds the version of Unity in UnityPlayer.dll, or in the program for a game so old that it
+/// has none. The files Cpp2IL would look in are not ones the agent sends. The dump does not
+/// need the version, so no problem here is a failure.
+fn remote_unity_version(files: &RemoteFiles, exe: &Path) -> UnitySource {
+    let (player, problem) = match files.fetch_optional(&["UnityPlayer.dll"]) {
+        Ok(Some(player)) => (player, "UnityPlayer.dll does not name one".to_string()),
+        Ok(None) => (
+            exe.to_path_buf(),
+            "there is no UnityPlayer.dll, and the program does not name one".to_string(),
+        ),
+        Err(e) => {
+            return UnitySource::Unknown(format!(
+                "the version of Unity is not known: UnityPlayer.dll could not be copied: {}",
+                e.message
+            ));
+        }
+    };
+    match recovery::unity_version(&player) {
+        Some(version) => UnitySource::Version(version),
+        None => UnitySource::Unknown(format!("the version of Unity is not known: {problem}")),
+    }
 }
 
 /// Dumps an Unreal game from a copy of the full-memory minidump that MemProcFS makes of it.
@@ -829,11 +857,13 @@ fn run_remote_mono(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Runs the bundled offline IL2CPP dumper on local files and stores what it finds.
+/// Runs the bundled offline IL2CPP dumper on local files and stores what it finds. Then the
+/// method bodies are recovered too, which can fail without losing the dump.
 fn run_il2cpp(
     payload: &Payload,
     assembly: &Path,
     metadata: &Path,
+    unity: &UnitySource,
     out_dir: &Path,
     binary_id: &str,
 ) -> Result<ExitCode, TypedFailure> {
@@ -849,6 +879,7 @@ fn run_il2cpp(
     })?;
     let out = out_dir.join("dump.cs");
     let _ = std::fs::remove_file(&out);
+    recovery::clear(out_dir);
     let output = std::process::Command::new(&dumper.path)
         .arg(assembly)
         .arg(metadata)
@@ -886,7 +917,8 @@ fn run_il2cpp(
     model.binary_id = Some(binary_id.to_string());
     let mut db2: BinaryDb = common::open_db()?;
     let facts = makingrest_dump::apply_to_db(&mut db2, binary_id, &model, None)?;
-    common::print_json(&json!({
+    drop(db2);
+    let mut report = json!({
         "ok": true,
         "status": "dumped",
         "engine": model.engine,
@@ -896,6 +928,16 @@ fn run_il2cpp(
         "facts_written": facts.total(),
         "import": facts,
         "il2cppdumper": dumper.path,
-    }))?;
+    });
+    recovery::add_to_report(
+        &mut report,
+        payload,
+        (assembly, metadata),
+        unity,
+        &model,
+        out_dir,
+        &common::workbench_dir().join("dumps").join("cpp2il"),
+    );
+    common::print_json(&report)?;
     Ok(ExitCode::SUCCESS)
 }

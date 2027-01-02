@@ -23,6 +23,9 @@ $staged = @(Get-ChildItem $Stage -Recurse -File -Force | ForEach-Object { $_.Ful
 $required = @(
     'payload\tools\frida\frida-inject.exe'
     'payload\tools\il2cppdumper\Il2CppDumper.exe'
+    'payload\tools\cpp2il\Cpp2IL.exe'
+    'payload\tools\cpp2il\LICENSE'
+    'payload\licenses\upstream\cpp2il-LICENSE.txt'
     'payload\tools\dnspyex\dnSpy.Console.exe'
     'payload\tools\zword\zword-mcp.exe'
     'payload\tools\zword\zword.exe'
@@ -39,7 +42,7 @@ $required | Where-Object { $staged -notcontains $_ } | ForEach-Object { $problem
 # 2. The manifest, which is how a run finds its tools.
 $manifest = Get-Content -Raw (Join-Path $Stage 'payload\manifest.json') | ConvertFrom-Json
 $ids = @($manifest.entries.PSObject.Properties | ForEach-Object { $_.Name })
-foreach ($id in 'frida', 'il2cppdumper', 'dnspyex', 'zword', 'detect-it-easy', 'memprocfs', 'llvm') {
+foreach ($id in 'frida', 'il2cppdumper', 'cpp2il', 'dnspyex', 'zword', 'detect-it-easy', 'memprocfs', 'llvm') {
     if ($ids -notcontains $id) { $problems.Add("the manifest lacks $id") }
 }
 

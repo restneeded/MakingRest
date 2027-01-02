@@ -54,6 +54,20 @@ sha256 = "d1117d66b9f8a130fd4933ae99f8eb9a0ecbbdb79d1fc494eb738ad910ff765a"
 size = 788161
 strip = 0
 
+# Built by scripts/build-cpp2il.ps1, because no release has dll_il_recovery. The download is the
+# source at one commit.
+[entries.cpp2il]
+version = "2022.1.0-5dceb929"
+kind = "tree"
+path = "tools/cpp2il"
+entry = "tools/cpp2il/Cpp2IL.exe"
+source = "bundle"
+built = true
+url = "https://codeload.github.com/SamboyCoding/Cpp2IL/zip/5dceb929917288f7a956618968da4a9a95e9978f"
+archive = "Cpp2IL-5dceb929917288f7a956618968da4a9a95e9978f.zip"
+sha256 = "e5fc6241aa03df0a91f224ca953433cbcb6b1d32a91a20b97608a03c87513988"
+size = 112577832
+
 [entries.dnspyex]
 version = "6.6.0"
 kind = "tree"

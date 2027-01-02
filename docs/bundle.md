@@ -10,6 +10,7 @@ Everything a run needs ships in the installer. [`payload/pins.toml`](../payload/
 | `zword` | Native decompilation and cross-references: the `zword-mcp` server and the `zword` command line |
 | `detect-it-easy` | Packer and compiler detection |
 | `zircon`, `il2cppdumper`, `ue4ss`, `dumper7` | Unreal, IL2CPP, and Mono dumps |
+| `cpp2il` | Recovered IL for the method bodies of an IL2CPP dump |
 | `frida` | Injection for a produced cheat or an explicit inspection |
 | `llvm`, `win-sysroot`, `imgui` | Building x64 cheats without Visual Studio |
 | `memprocfs`, `leechcore`, `dmalibrary`, `dokany` | DMA memory access |
@@ -22,7 +23,7 @@ The install root is `MAKINGREST_ROOT`, or the nearest folder at or above the exe
 
 ## Building
 
-`pwsh scripts/build-installer.ps1` builds the programs, stages the payload in `target\installer-stage`, and writes both installers to `target\installer-output`. Downloads are cached in `target\payload-cache` and checked against their pinned size and SHA-256. The [README](../README.md#build-from-source) lists what you need.
+`pwsh scripts/build-installer.ps1` builds the programs, stages the payload in `target\installer-stage`, and writes both installers to `target\installer-output`. Downloads are cached in `target\payload-cache` and checked against their pinned size and SHA-256. `cpp2il` has no suitable release, so `scripts/build-cpp2il.ps1` builds it from pinned source with a pinned .NET SDK and locked packages, and keeps the result in the same cache. The [README](../README.md#build-from-source) lists what you need.
 
 - A downloaded tool without a license file needs a notice in `payload/licenses/upstream`, or staging fails.
 - To sign, set `MAKINGREST_SIGN_COMMAND` to a command with `%1` for the file. Sign the standalone DMA helper installer separately.
