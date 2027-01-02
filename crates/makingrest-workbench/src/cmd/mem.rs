@@ -12,9 +12,10 @@ use crate::remote_target::local_copy;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::unity::{
-    CameraQuery, DEFAULT_TEXTURE_BYTES, GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery,
-    TextureAt, TextureQuery, inspect_cameras, inspect_game_object, inspect_game_objects,
-    inspect_managed_object, inspect_texture, plausible_pointer,
+    CameraQuery, DEFAULT_MESH_BYTES, DEFAULT_TEXTURE_BYTES, GAME_OBJECT_LISTS, GameObjectManager,
+    GameObjectQuery, MeshAt, MeshPart, MeshQuery, TextureAt, TextureQuery, inspect_cameras,
+    inspect_game_object, inspect_game_objects, inspect_managed_object, inspect_mesh,
+    inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
     DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, check_ref_depth, decode,
@@ -181,6 +182,20 @@ pub enum MemCmd {
     /// compressed, streamed or only on the GPU is an `UnsupportedUnityTexture`.
     #[command(name = "unity-texture")]
     UnityTexture(MemUnityTextureArgs),
+    /// Read the raw vertex or index bytes of a readable Mesh in Unity 6000.0.85f2 and 6000.3.31f1,
+    /// without decoding them. There is its `native` address, `managed` object (null if it has none),
+    /// `instance_id`, `readable`, `compression`, `vertex_count`, `vertex_data_size`, and the
+    /// `vertex_channels` with Unity's `attribute` and `format`, the `stream`, `offset` in a vertex and
+    /// `dimension`. The `vertex_streams` have their `index`, `offset`, `stride` and `size`. There is
+    /// also `index_format`, `index_count` (null if the indices were freed), `index_data_size`, and the
+    /// `submeshes` with `index_start`, `index_count`, `topology`, `base_vertex`, `first_vertex` and
+    /// `vertex_count`. The `payload` has the `offset`, `address` and `size` in bytes of what was asked
+    /// for, and the first `bytes_read` of them as `raw_hex`. `truncated` says whether `--max-bytes`
+    /// leaves out some. All vertices are one stream after the other, with gaps of up to 15 bytes, and
+    /// indices are without the base vertex. If `ok` is false, `error` has the `stage` and why: one that
+    /// is compressed, streamed, stripped or only on the GPU is an `UnsupportedUnityMesh`.
+    #[command(name = "unity-mesh")]
+    UnityMesh(MemUnityMeshArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
     /// values of primitive, string, reference, enum and struct fields. References are identified,
     /// not followed. The members of a struct are its `value.fields`, up to 4 structs deep and 512
@@ -485,6 +500,36 @@ pub struct MemUnityTextureArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityMeshArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Native Mesh address.
+    #[arg(long, required_unless_present = "managed")]
+    pub addr: Option<String>,
+    /// Address of the managed Mesh, such as a field of `mem unity-managed`, instead of --addr.
+    #[arg(long, conflicts_with = "addr")]
+    pub managed: Option<String>,
+    /// The bytes to read.
+    #[arg(long, value_enum)]
+    pub part: MeshPartArg,
+    /// Only the vertices of this stream, 0 to 3.
+    #[arg(long, conflicts_with = "submesh")]
+    pub stream: Option<u32>,
+    /// Only the indices of this submesh, from 0 on.
+    #[arg(long)]
+    pub submesh: Option<u32>,
+    /// Maximum bytes to return, up to 16777216 (16 MiB).
+    #[arg(long, default_value_t = DEFAULT_MESH_BYTES)]
+    pub max_bytes: usize,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum MeshPartArg {
+    Vertices,
+    Indices,
+}
+
+#[derive(Args)]
 pub struct MemUnityGameObjectArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -675,6 +720,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::UnityGameObject(args) => unity_game_object(args),
         MemCmd::UnityCameras(args) => unity_cameras(args),
         MemCmd::UnityTexture(args) => unity_texture(args),
+        MemCmd::UnityMesh(args) => unity_mesh(args),
         MemCmd::UnityManaged(args) => unity_managed(args),
         MemCmd::UnitySnapshot(args) => unity_snapshot(args),
         MemCmd::UnityDiff(args) => unity_diff(args),
@@ -879,6 +925,38 @@ fn unity_texture(args: MemUnityTextureArgs) -> Result<ExitCode, TypedFailure> {
     query.check()?;
     let (_, root) = args.target.open()?;
     common::print_json(&inspect_texture(root.as_ref(), &query)?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unity_mesh(args: MemUnityMeshArgs) -> Result<ExitCode, TypedFailure> {
+    let mesh = match (&args.addr, &args.managed) {
+        (Some(native), _) => MeshAt::Native(parse_num(native)?),
+        (None, Some(object)) => MeshAt::Managed(parse_num(object)?),
+        (None, None) => {
+            return Err(TypedFailure::invalid_argument(
+                "no mesh was given",
+                "pass --addr or --managed",
+            ));
+        }
+    };
+    let part = match (args.part, args.stream, args.submesh) {
+        (MeshPartArg::Vertices, stream, None) => MeshPart::Vertices { stream },
+        (MeshPartArg::Indices, None, submesh) => MeshPart::Indices { submesh },
+        _ => {
+            return Err(TypedFailure::invalid_argument(
+                "only vertices have a stream, and only indices a submesh",
+                "pass --stream with --part vertices, or --submesh with --part indices",
+            ));
+        }
+    };
+    let query = MeshQuery {
+        mesh,
+        part,
+        max_bytes: args.max_bytes,
+    };
+    query.check()?;
+    let (_, root) = args.target.open()?;
+    common::print_json(&inspect_mesh(root.as_ref(), &query)?)?;
     Ok(ExitCode::SUCCESS)
 }
 

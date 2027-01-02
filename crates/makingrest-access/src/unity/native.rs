@@ -74,6 +74,14 @@ pub(super) fn has_code(
     Ok(code.iter().all(same))
 }
 
+pub(super) fn word(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+pub(super) fn int(bytes: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
 impl Subject {
     /// The native object of the managed one at `object`, whose class is at `class`. `listed` is the
     /// native component that led to it, if one did. Both have to lead to each other, as what is at
@@ -109,6 +117,56 @@ impl Subject {
             return Err(self.invalid(stage, native, message));
         }
         Ok(native)
+    }
+
+    /// The native object of the managed one at `object`, as [`Self::native`] has it.
+    pub(super) fn native_of(&self, root: &dyn MemoryAccess, object: u64) -> Result<u64, Value> {
+        let class = unity_pointer(root, object, 0, self.class_stage)?;
+        if !plausible_pointer(class) {
+            let message = "the class is not at an aligned user-space address";
+            return Err(self.invalid(self.class_stage, object, message));
+        }
+        self.native(root, object, class, None)
+    }
+
+    /// The managed object of a native one, which has to lead back to it. Unity only makes one for an
+    /// object that a script uses, and can collect it again.
+    pub(super) fn managed_of(
+        &self,
+        root: &dyn MemoryAccess,
+        native: u64,
+    ) -> Result<Option<u64>, Value> {
+        let object = managed_object(root, managed_handle(root, native)?)?;
+        let Some(object) = object.filter(|object| *object != 0) else {
+            return Ok(None);
+        };
+        if !plausible_pointer(object) {
+            let message = "the managed object is not at an aligned user-space address";
+            return Err(self.invalid(self.native_stage, native, message));
+        }
+        if self.native_of(root, object)? != native {
+            let message = "the managed object belongs to another native object";
+            return Err(self.invalid(self.native_stage, native, message));
+        }
+        Ok(Some(object))
+    }
+
+    /// Whether the class of a native object has this persistent type ID.
+    pub(super) fn check_type(
+        &self,
+        root: &dyn MemoryAccess,
+        native: u64,
+        wanted: u32,
+        stage: &'static str,
+    ) -> Result<(), Value> {
+        let id = self.type_id(root, native, stage)?;
+        if id != wanted {
+            let message = format!("the native object is no {}", self.name);
+            let mut error = self.invalid(stage, native, &message);
+            error["type_id"] = json!(id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The address of the code that the virtual table of `native` has at `slot`.

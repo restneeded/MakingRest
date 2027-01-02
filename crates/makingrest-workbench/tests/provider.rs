@@ -4213,6 +4213,90 @@ fn textures_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn meshes_read_the_same_from_a_process_and_through_dma() {
+    let change = |memory: &mut UnityMemory| {
+        let interleaved = unity_memory::MeshShape {
+            version: 0,
+            vertex_count: 300,
+            channels: &[(0, [0, 0, 0, 3]), (1, [0, 12, 0, 3])],
+            wide: false,
+            index_count: 600,
+            submeshes: &[[0, 300, 0, 0, 0, 300], [300, 300, 0, 2, 0, 200]],
+        };
+        let streamed = unity_memory::MeshShape {
+            version: 1,
+            vertex_count: 5,
+            channels: &[(0, [0, 0, 0, 3]), (4, [1, 0, 0, 2])],
+            wide: true,
+            ..interleaved
+        };
+        let good = [interleaved, streamed].map(|shape| memory.mesh(&shape));
+        let compressed = memory.mesh(&interleaved);
+        memory.put(compressed.native + 0x80, &[2]);
+        let hidden = memory.mesh(&streamed);
+        memory.put(hidden.native + 0x81, &[0]);
+        let destroyed = memory.mesh(&interleaved);
+        memory.pointer(destroyed.managed + 0x10, 0);
+        (good, [compressed, hidden, destroyed])
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let ([interleaved, streamed], failing) = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |flag: &str, address: u64, more: &[&str]| {
+        let at = format!("0x{address:x}");
+        let mut args = vec!["mem", "unity-mesh", "--session", flag, &at, "--part"];
+        args.extend(more);
+        let dma = env.dma_ok(&mount, &args);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let mut args = vec!["mem", "unity-mesh", "--pid", &pid, "--root", "process"];
+        args.extend([flag, &at, "--part"]);
+        args.extend(more);
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        assert_eq!(local, dma);
+        dma
+    };
+    let hex = |range: std::ops::Range<usize>, byte: fn(usize) -> u8| -> String {
+        range.map(|at| format!("{:02x}", byte(at))).collect()
+    };
+    let (vertex, index) = (unity_memory::texture_byte, unity_memory::index_byte);
+    let full = read("--addr", interleaved.native, &["vertices"]);
+    assert_eq!(full["ok"], true, "{full}");
+    assert_eq!(full["payload"]["raw_hex"], hex(0..7200, vertex));
+    let managed = read("--managed", interleaved.managed, &["vertices"]);
+    assert_eq!(managed, full);
+    let part = ["indices", "--submesh", "1", "--max-bytes", "9"];
+    let part = read("--addr", interleaved.native, &part);
+    assert_eq!(part["payload"]["raw_hex"], hex(600..609, index));
+    assert_eq!(part["payload"]["size"], 600);
+    assert_eq!(part["payload"]["truncated"], true);
+    let part = read("--addr", streamed.native, &["vertices", "--stream", "1"]);
+    assert_eq!(part["payload"]["raw_hex"], hex(64..104, vertex));
+    let part = read("--addr", streamed.native, &["indices"]);
+    assert_eq!(part["index_format"]["name"], "UInt32");
+    assert_eq!(part["payload"]["raw_hex"], hex(0..2400, index));
+    let codes = [
+        "UnsupportedUnityMesh",
+        "UnsupportedUnityMesh",
+        "NullUnityMesh",
+    ];
+    for (mesh, code) in failing.iter().zip(codes) {
+        let report = read("--addr", mesh.native, &["indices"]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error"]["error"]["code"], code, "{report}");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn rigidbody_states_read_the_same_from_a_process_and_through_dma() {
     const STATES: [&str; 3] = [
         "rigidbody",

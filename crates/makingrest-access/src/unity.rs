@@ -17,6 +17,10 @@ mod managed;
 pub use lifetime::{Lifetime, LifetimeReader, NativeIdentity, Presence, SceneToken};
 pub use managed::inspect_managed_object;
 pub(crate) use managed::{ManagedClasses, StaticClasses};
+mod mesh;
+pub use mesh::{
+    DEFAULT_MESH_BYTES, MAX_MESH_BYTES, MeshAt, MeshPart, MeshQuery, VERTEX_STREAMS, inspect_mesh,
+};
 mod native;
 mod renderer;
 mod rigidbody;

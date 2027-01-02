@@ -979,6 +979,46 @@ pub fn texture_byte(at: usize) -> u8 {
     (at * 7 + at / 256) as u8
 }
 
+/// The code of a Mesh in both players, which the reader has as well.
+#[path = "../../src/unity/mesh/code.rs"]
+pub mod mesh_code;
+
+/// What a [`UnityMemory::mesh`] has.
+#[derive(Debug, Clone, Copy)]
+pub struct MeshShape<'a> {
+    /// 0 for 6000.0 and 1 for 6000.3.
+    pub version: usize,
+    pub vertex_count: u32,
+    /// The index of each used channel, and its stream, offset, format and dimension.
+    pub channels: &'a [(usize, [u8; 4])],
+    /// Whether the indices have 32 bits.
+    pub wide: bool,
+    pub index_count: u32,
+    /// The first index, count of indices, topology, base vertex, first vertex and count of vertices.
+    pub submeshes: &'a [[i32; 6]],
+}
+
+/// Where the parts of a [`UnityMemory::mesh`] are.
+#[derive(Debug, Clone, Copy)]
+pub struct Mesh {
+    pub native: u64,
+    pub managed: u64,
+    /// The `SharedMeshData`, and what it has.
+    pub shared: u64,
+    pub vertices: u64,
+    pub indices: u64,
+    pub submeshes: u64,
+    /// The player's table of sizes of the vertex formats.
+    pub formats: u64,
+    /// The functions of [`mesh_code::Player`].
+    pub functions: [u64; mesh_code::FUNCTIONS],
+}
+
+/// The byte at `at` of the indices of a [`UnityMemory::mesh`].
+pub fn index_byte(at: usize) -> u8 {
+    texture_byte(at) ^ 0xa5
+}
+
 /// The virtual getters of a Texture2D and of its `SharedTextureData`, as both 6000.0.85f2 and
 /// 6000.3.31f1 have them.
 #[rustfmt::skip]
@@ -2550,6 +2590,122 @@ impl UnityMemory {
             shared,
             data,
             formats,
+        }
+    }
+
+    /// A native Mesh that is readable, with its data and a managed object. Byte `n` of the vertices,
+    /// with the gaps between the streams, is that of [`texture_byte`], and byte `n` of the indices
+    /// that of [`index_byte`].
+    pub fn mesh(&mut self, shape: &MeshShape) -> Mesh {
+        let [.., renderer] = self.engine_classes();
+        let object = self.word(self.word(renderer + 0x58) + 0x58);
+        let class = self.class("UnityEngine", "Mesh", object);
+        let native = self.allocate(0x1b0);
+        let (handle, managed) = (self.allocate(8), self.instance(class));
+        self.pointer(managed + 0x10, native);
+        self.pointer(handle, managed);
+        self.pointer(native + 0x18, handle);
+        let table = self.allocate(0x98);
+        self.pointer(native, table);
+        self.native_type(table, 43);
+
+        let formats = self.allocate(0x10);
+        self.put(formats, &[4, 2, 1, 1, 2, 2, 1, 1, 2, 2, 4, 4]);
+        let player = &mesh_code::PLAYERS[shape.version];
+        let functions = player.functions.map(|function| {
+            let parts = function.code.iter().map(|(at, bytes)| at + bytes.len());
+            let leads = function.leads.iter().map(|(at, _)| at + 4);
+            let size = parts.chain(leads).max().unwrap();
+            let code = self.allocate(size);
+            self.put(code, &vec![0xcc; size]);
+            for (at, bytes) in function.code {
+                self.put(code + *at as u64, bytes);
+            }
+            code
+        });
+        for (code, function) in functions.iter().zip(player.functions) {
+            for (at, target) in function.leads {
+                let to = match target {
+                    mesh_code::Target::Function(index) => functions[*index],
+                    mesh_code::Target::Formats => formats,
+                };
+                let at = code + *at as u64;
+                self.put(at, &(to.wrapping_sub(at + 4) as i32).to_le_bytes());
+            }
+        }
+        for (slot, index) in mesh_code::SLOTS {
+            self.pointer(table + slot, functions[index]);
+        }
+
+        let shared = self.allocate(0x1c8);
+        let (mut strides, mut masks) = ([0u32; 4], [0u32; 4]);
+        for (index, channel) in shape.channels {
+            self.put(shared + 8 + *index as u64 * 4, channel);
+            let [stream, _, format, dimension] = *channel;
+            let size = self.word(formats + u64::from(format)) as u8;
+            strides[usize::from(stream)] += u32::from(size * (dimension & 0xf));
+            masks[usize::from(stream)] |= 1 << index;
+        }
+        let mut size = 0u32;
+        for (index, (stride, mask)) in strides.into_iter().zip(masks).enumerate() {
+            if stride == 0 {
+                continue;
+            }
+            let offset = size.div_ceil(16) * 16;
+            size = offset + stride * shape.vertex_count;
+            for (part, value) in [mask, offset, stride].into_iter().enumerate() {
+                let at = shared + 0x40 + (index * 12 + part * 4) as u64;
+                self.put(at, &value.to_le_bytes());
+            }
+        }
+        let bytes: Vec<u8> = (0..size as usize).map(texture_byte).collect();
+        let vertices = self.allocate(bytes.len() + 16);
+        self.put(vertices, &bytes);
+        let shift = if shape.wide { 2 } else { 1 };
+        let index_size = (shape.index_count << shift) as usize;
+        let bytes: Vec<u8> = (0..index_size).map(index_byte).collect();
+        let indices = self.allocate(bytes.len() + 16);
+        self.put(indices, &bytes);
+        let submeshes = self.allocate(shape.submeshes.len() * 0x38 + 8);
+        for (index, [start, rest @ ..]) in shape.submeshes.iter().enumerate() {
+            let at = submeshes + index as u64 * 0x38;
+            self.put(at + 0x20, &(start << shift).to_le_bytes());
+            for (part, value) in rest.iter().enumerate() {
+                self.put(at + 0x24 + part as u64 * 4, &value.to_le_bytes());
+            }
+        }
+        for (offset, value) in [
+            (4, 1),
+            (0x70, strides.iter().sum()),
+            (0x74, masks.iter().fold(0, |all, mask| all | mask)),
+            (0x78, shape.vertex_count),
+            (0x80, size),
+            (0xb8, index_size as u32),
+            (0xc8, shape.wide.into()),
+            (0xe0, shape.submeshes.len() as u32),
+        ] {
+            self.put(shared + offset, &value.to_le_bytes());
+        }
+        self.pointer(shared + 0xa0, vertices);
+        self.pointer(shared + 0xa8, indices);
+        self.pointer(shared + 0xd0, submeshes);
+
+        self.put(native + 8, &(-431i32).to_le_bytes());
+        self.pointer(native + 0x28, shared);
+        self.put(native + 0x81, &[1, 1, 1]);
+        // The path that data is streamed from is empty.
+        self.put(native + 0x1a7, &[0x1f]);
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        Mesh {
+            native,
+            managed,
+            shared,
+            vertices,
+            indices,
+            submeshes,
+            formats,
+            functions,
         }
     }
 

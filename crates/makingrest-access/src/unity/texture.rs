@@ -9,10 +9,9 @@
 //! Only a readable Texture2D whose format has no blocks is read. Nothing is decoded, and what is only
 //! on the GPU, streamed or compressed is an error.
 
-use super::native::{Code, Subject, has_code};
+use super::native::{Code, Subject, has_code, int, word};
 use super::{
-    INSTANCE_ID, USER_SPACE, active_error, managed_handle, managed_object, plausible_pointer,
-    read_pages, staged_error, unity_bytes, unity_pointer,
+    INSTANCE_ID, USER_SPACE, active_error, plausible_pointer, read_pages, staged_error, unity_bytes,
 };
 use crate::roots::MemoryAccess;
 use makingrest_wbcore::ids::hex;
@@ -382,12 +381,12 @@ fn add_texture(
         TextureAt::Native(native) => native,
         TextureAt::Managed(object) => {
             out["managed"] = json!(format!("0x{object:x}"));
-            native_of(root, object)?
+            TEXTURE.native_of(root, object)?
         }
     };
     out["native"] = json!(format!("0x{native:x}"));
-    check_type(root, native)?;
-    let managed = managed_of(root, native)?;
+    TEXTURE.check_type(root, native, TYPE, TYPE_STAGE)?;
+    let managed = TEXTURE.managed_of(root, native)?;
     out["managed"] = json!(managed.map(|object| format!("0x{object:x}")));
     check_code(root, native, &TEXTURE_CODE, LAYOUT)?;
 
@@ -451,43 +450,6 @@ fn add_texture(
     Ok(())
 }
 
-fn native_of(root: &dyn MemoryAccess, object: u64) -> Result<u64, Value> {
-    let class = unity_pointer(root, object, 0, TEXTURE.class_stage)?;
-    if !plausible_pointer(class) {
-        let message = "the class is not at an aligned user-space address";
-        return Err(TEXTURE.invalid(TEXTURE.class_stage, object, message));
-    }
-    TEXTURE.native(root, object, class, None)
-}
-
-/// The managed object of a native one, which has to lead back to it. Unity only makes one for a
-/// texture that a script uses, and can collect it again.
-fn managed_of(root: &dyn MemoryAccess, native: u64) -> Result<Option<u64>, Value> {
-    let object = managed_object(root, managed_handle(root, native)?)?;
-    let Some(object) = object.filter(|object| *object != 0) else {
-        return Ok(None);
-    };
-    if !plausible_pointer(object) {
-        let message = "the managed object is not at an aligned user-space address";
-        return Err(TEXTURE.invalid(TEXTURE.native_stage, native, message));
-    }
-    if native_of(root, object)? != native {
-        let message = "the managed object belongs to another native object";
-        return Err(TEXTURE.invalid(TEXTURE.native_stage, native, message));
-    }
-    Ok(Some(object))
-}
-
-fn check_type(root: &dyn MemoryAccess, native: u64) -> Result<(), Value> {
-    let id = TEXTURE.type_id(root, native, TYPE_STAGE)?;
-    if id != TYPE {
-        let mut error = TEXTURE.invalid(TYPE_STAGE, native, "the native object is no Texture2D");
-        error["type_id"] = json!(id);
-        return Err(error);
-    }
-    Ok(())
-}
-
 /// Whether the virtual table of `object` has all of these getters.
 fn check_code(
     root: &dyn MemoryAccess,
@@ -544,12 +506,4 @@ fn check_format(root: &dyn MemoryAccess, shared: u64, format: i32, pixel: u8) ->
         return Err(error);
     }
     Ok(())
-}
-
-fn word(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
-}
-
-fn int(bytes: &[u8], at: usize) -> i32 {
-    i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }

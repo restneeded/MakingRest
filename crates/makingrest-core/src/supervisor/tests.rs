@@ -3871,6 +3871,7 @@ fn planner_workbench_commands_are_read_only() {
         "mem unity-gameobject --pid 42 --addr 0x10",
         "mem unity-cameras --pid 42 --module UnityPlayer.dll --rva 0x10",
         "mem unity-texture --pid 42 --addr 0x10000 --mip 1",
+        "mem unity-mesh --pid 42 --addr 0x10000 --part indices --submesh 1",
         "mem unity-managed --pid 42 --addr 0x10000",
         "mem unity-diff --before a --after b",
         "mem unity-watch --pid 42 --addr 0x10000 --frames 8 --interval-ms 100",
