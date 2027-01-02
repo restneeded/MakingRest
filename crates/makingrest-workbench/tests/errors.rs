@@ -95,6 +95,9 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "tape", "compare"],
         &["mem", "tape", "tournament"],
         &["mem", "tape", "classify"],
+        &["mem", "native"],
+        &["mem", "native", "watch", "--access", "jump"],
+        &["mem", "native", "watch", "--ttl-ms", "-1"],
         &["mem", "unity-managed"],
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
@@ -519,6 +522,16 @@ fn every_command_family_fails_with_the_envelope() {
             "SnapshotReadFailed",
         ),
         (&["mem", "trace-writer", "--addr", "1"], "InvalidArgument"),
+        (
+            &["mem", "native", "watch", "--addr", "0x10000"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem", "native", "watch", "--addr", "0x10000", "--pid", "4", "--root", "dma",
+            ],
+            "Unsupported",
+        ),
         // static
         (&["static", "inspect", "--binary", gone], "FileReadFailed"),
         (&["static", "inspect", "--binary", exe], "InvalidPe"),

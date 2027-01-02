@@ -9,7 +9,7 @@ use crate::cmd::statics::batch_text;
 use crate::common;
 use crate::envelope::ErrorEnvelope;
 use crate::remote_target::local_copy;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::unity::{
     CameraQuery, DEFAULT_MESH_BYTES, DEFAULT_TEXTURE_BYTES, GAME_OBJECT_LISTS, GameObjectManager,
@@ -18,10 +18,11 @@ use makingrest_access::unity::{
     inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
-    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, PropertyRequest, Snapshot,
-    Tape, TapeLabels, TargetIdentity, TournamentRequest, WatchFrame, WatchPlan, check_ref_depth,
-    classify_properties, compare_bases, compare_tape, decode, managed_paths, managed_refs,
-    parse_path_offsets, record_bases, run_tournament, watch_managed,
+    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, NativeAccess,
+    NativeWatchPlan, PropertyRequest, Snapshot, Tape, TapeLabels, TargetIdentity,
+    TournamentRequest, WatchFrame, WatchPlan, check_ref_depth, classify_properties, compare_bases,
+    compare_tape, decode, managed_paths, managed_refs, native_probe_unsupported, open_native_probe,
+    parse_path_offsets, record_bases, run_tournament, watch_managed, watch_native,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -304,6 +305,50 @@ pub enum MemCmd {
     Diff(MemDiffArgs),
     /// Find code that may write a module address, from static references in its file.
     TraceWriter(MemTraceArgs),
+    /// See which native code touches an address while the target runs.
+    #[command(subcommand)]
+    Native(MemNativeCmd),
+}
+
+#[derive(Subcommand)]
+pub enum MemNativeCmd {
+    /// Attach as a debugger for a short time and report the code, registers and callers that
+    /// read, write or execute an address. Every hit stops the target for a moment. The target can
+    /// see the debugger, and ending this command by force can end the target. Not for DMA.
+    Watch(MemNativeWatchArgs),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum NativeAccessArg {
+    Read,
+    Write,
+    ReadWrite,
+    Execute,
+}
+
+#[derive(Args)]
+pub struct MemNativeWatchArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[arg(long)]
+    pub module: Option<String>,
+    #[arg(long)]
+    pub rva: Option<String>,
+    #[arg(long)]
+    pub addr: Option<String>,
+    /// What to watch for. With `read`, hits that are known to have only written are left out.
+    #[arg(long, value_enum, default_value = "write")]
+    pub access: NativeAccessArg,
+    /// How many bytes to watch: 1, 2, 4 or 8, and the address is a multiple of it. By default 4,
+    /// and for `execute` always 1.
+    #[arg(long)]
+    pub size: Option<u8>,
+    /// How long to watch, 1 to 10000.
+    #[arg(long, default_value_t = 1000)]
+    pub ttl_ms: u64,
+    /// End after this many hits, 1 to 10000.
+    #[arg(long, default_value_t = 256)]
+    pub max_hits: u64,
 }
 
 #[derive(Args)]
@@ -867,6 +912,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Snap(args) => snap(args),
         MemCmd::Diff(args) => diff(args),
         MemCmd::TraceWriter(args) => trace_writer(args),
+        MemCmd::Native(MemNativeCmd::Watch(args)) => native_watch(args),
     }
 }
 
@@ -3552,6 +3598,121 @@ fn trace_writer(args: MemTraceArgs) -> Result<ExitCode, TypedFailure> {
         "traced_at": now_ms(),
     }))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn native_watch(args: MemNativeWatchArgs) -> Result<ExitCode, TypedFailure> {
+    let access = match args.access {
+        NativeAccessArg::Read => NativeAccess::Read,
+        NativeAccessArg::Write => NativeAccess::Write,
+        NativeAccessArg::ReadWrite => NativeAccess::ReadWrite,
+        NativeAccessArg::Execute => NativeAccess::Execute,
+    };
+    let size = args.size.unwrap_or(match access {
+        NativeAccess::Execute => 1,
+        _ => 4,
+    });
+    let (pid, kind) =
+        common::resolve_target(args.target.pid, args.target.session, &args.target.root)?;
+    // Before the mount is opened: no mount would help.
+    if kind == "dma" {
+        return Err(native_probe_unsupported(kind));
+    }
+    let root = common::open_root(kind, pid, None)?;
+    let (address, reference) = resolve_from_args(
+        root.as_ref(),
+        args.module.as_deref(),
+        args.rva.as_deref(),
+        args.addr.as_deref(),
+    )?;
+    let ttl = Duration::from_millis(args.ttl_ms);
+    let plan = NativeWatchPlan::new(address, size, access, ttl, args.max_hits)?;
+    let modules = root.modules()?;
+    let mut probe = open_native_probe(&root.info())?;
+    interrupt::install()?;
+    let watch = watch_native(probe.as_mut(), plan, &modules, &interrupt::requested)?;
+
+    let totals = &watch.totals;
+    let warning = if watch.coverage.threads_unarmed > 0 {
+        Some("some threads could not be watched, so accesses of theirs are missing")
+    } else if totals.without_context > 0 {
+        Some(
+            "there were more contexts than the limits allow; `totals.without_context` counts the hits left out",
+        )
+    } else if totals.events_dropped > 0 || totals.dropped_by_probe > 0 {
+        Some("`events` does not list every hit; see `totals`")
+    } else if totals.hits == 0 {
+        Some("nothing touched the address in this time; that does not show that nothing does")
+    } else {
+        None
+    };
+    let report = json!({
+        "ok": true,
+        "pid": pid,
+        "process_start_time": root.start_time(),
+        "address_ref": reference,
+        "warning": warning,
+        "result": watch,
+    });
+    // A target that was not let go cleanly matters more than why the watch ended.
+    let (failure, other) = match (&watch.detach_error, &watch.error) {
+        (Some(detach), other) => (Some(detach), other.as_ref()),
+        (None, error) => (error.as_ref(), None),
+    };
+    let Some(failure) = failure else {
+        common::print_json(&report)?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let mut report = ErrorEnvelope::from(failure.clone()).with_result(report);
+    if let Some(other) = other {
+        report["probe_failure"] = json!(ErrorEnvelope::from(other.clone()));
+    }
+    common::print_json(&report)?;
+    Ok(ExitCode::from(1))
+}
+
+/// Turns Ctrl+C into a request, so that a watch can detach first. Ending at once would leave
+/// the watchpoint in the target, which then ends at the next hit.
+mod interrupt {
+    use super::WbResult;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub fn install() -> WbResult<()> {
+        use windows::Win32::System::Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+        };
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn handler(event: u32) -> BOOL {
+            REQUESTED.store(true, Ordering::Relaxed);
+            // When the console closes, Windows ends the process once this returns.
+            if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            }
+            true.into()
+        }
+
+        unsafe { SetConsoleCtrlHandler(Some(handler), true) }.map_err(|e| {
+            makingrest_wbcore::TypedFailure::new(
+                "NativeProbeFailed",
+                format!("could not prepare for Ctrl+C: {e}"),
+                "run the command again",
+            )
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn install() -> WbResult<()> {
+        // No probe can be opened here, so there is nothing to detach.
+        let _ = &REQUESTED;
+        Ok(())
+    }
 }
 
 /// The module's file. A DMA target's path is on the other machine, so the session's binary

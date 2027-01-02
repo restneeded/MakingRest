@@ -1,4 +1,5 @@
-//! Read and write target memory through a root. The harness never injects or hooks.
+//! Read and write target memory through a root. The harness never injects or hooks. The optional
+//! [`native_probe`] attaches as a debugger for a short time, and nothing else needs it.
 
 pub mod classify;
 pub mod collision;
@@ -9,6 +10,7 @@ pub mod managed_paths;
 pub mod managed_refs;
 pub mod managed_snapshot;
 pub mod managed_watch;
+pub mod native_probe;
 pub mod property;
 pub mod roots;
 pub mod scene;
@@ -44,6 +46,10 @@ pub use managed_snapshot::{
     ManagedChange, ManagedDiff, ManagedSnapshot, PathStep, diff_managed, managed_snapshot,
 };
 pub use managed_watch::{ManagedWatch, WatchEvent, WatchFrame, WatchPlan, watch_managed};
+pub use native_probe::{
+    NativeAccess, NativeProbe, NativeWatch, NativeWatchPlan, StopReason, native_probe_unsupported,
+    open_native_probe, watch_native,
+};
 pub use property::{
     ActionExpectation, Direction, PropertyCandidate, PropertyChange, PropertyClass,
     PropertyFinding, PropertyGroup, PropertyOutcome, PropertyRejection, PropertyReport,

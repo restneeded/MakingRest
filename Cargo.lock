@@ -2268,6 +2268,7 @@ checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
 name = "makingrest-access"
 version = "2.1.7"
 dependencies = [
+ "capstone",
  "makingrest-bindb",
  "makingrest-wbcore",
  "serde",

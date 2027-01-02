@@ -2597,3 +2597,141 @@ fn a_module_lookup_relocates_signatures_of_the_file_before_the_update() {
     assert_eq!(carried.revision, 1);
     assert!(signature_of(&env, &new, "elsewhere").is_none());
 }
+
+/// The fixture, and the arguments that watch its probe cell. `probe-start` makes it change.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn probed_fixture() -> (Fixture, Vec<String>) {
+    let fixture = Fixture::start();
+    let rva = fixture.values["PROBE_CELL"] - fixture.values["BASE"];
+    let args = [
+        "mem",
+        "native",
+        "watch",
+        "--pid",
+        &fixture.pid().to_string(),
+        "--module",
+        "makingrest-target-fixture.exe",
+        "--rva",
+        &format!("0x{rva:x}"),
+    ]
+    .map(String::from);
+    (fixture, args.to_vec())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn assert_still_counting(env: &Env, fixture: &mut Fixture) {
+    let pid = fixture.pid().to_string();
+    let cell = format!("0x{:x}", fixture.values["PROBE_CELL"]);
+    let read = || env.ok_json(&["mem", "read", "--pid", &pid, "--addr", &cell])["value"].clone();
+    let before = read();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_ne!(read(), before);
+    assert_eq!(fixture.child.try_wait().unwrap(), None);
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_watch_reports_both_objects_and_lets_the_target_go() {
+    let env = Env::new();
+    let (mut fixture, args) = probed_fixture();
+    fixture.command("probe-start");
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.extend(["--ttl-ms", "5000", "--max-hits", "20"]);
+    let report = env.ok_json(&args);
+    assert_eq!(report["ok"], true, "{report}");
+    let result = &report["result"];
+    assert_eq!(result["stop"]["reason"], "hit_limit");
+    assert_eq!(result["detached"], true);
+    let totals = &result["totals"];
+    assert_eq!(totals["kept"], 20);
+    // Hits that were already waiting when the watch ended are counted, not hidden.
+    assert_eq!(
+        totals["hits"].as_u64().unwrap(),
+        20 + totals["dropped_by_probe"].as_u64().unwrap()
+    );
+    assert_eq!(result["events"].as_array().unwrap().len(), 20);
+    let mut seen: Vec<(String, f64)> = result["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|context| {
+            assert_eq!(context["instruction"]["bytes"], "f041830001");
+            assert!(context["callers"][0]["rva"].is_string());
+            (
+                context["this"].as_str().unwrap().to_string(),
+                context["registers"]["xmm_f32"]["xmm1"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = vec![
+        (fixture.rva("PROBE_A"), 1.5),
+        (fixture.rva("PROBE_B"), -2.25),
+    ];
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(seen, expected);
+    assert_still_counting(&env, &mut fixture);
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_watch_that_cannot_attach_leaves_reading_alone() {
+    use makingrest_access::native_probe::WindowsProbe;
+    use makingrest_access::{NativeAccess, NativeProbe, NativeWatchPlan};
+
+    let env = Env::new();
+    let (mut fixture, args) = probed_fixture();
+    fixture.command("probe-start");
+    let cell = fixture.values["PROBE_CELL"];
+    let ttl = std::time::Duration::from_secs(1);
+    let plan = NativeWatchPlan::new(cell, 4, NativeAccess::Write, ttl, 1).unwrap();
+    // Only one debugger can be attached.
+    let mut other = WindowsProbe::new(fixture.pid());
+    other.attach(&plan).unwrap();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (exit, stdout, _) = env.run(&args);
+    let pid = fixture.pid().to_string();
+    let read = env.ok_json(&[
+        "mem",
+        "read",
+        "--pid",
+        &pid,
+        "--addr",
+        &format!("0x{cell:x}"),
+    ]);
+    other.detach().unwrap();
+    assert_eq!(exit, 1, "{stdout}");
+    let failure: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(failure["code"], "NativeAttachUnavailable", "{failure}");
+    assert_eq!(read["ok"], true);
+    assert_still_counting(&env, &mut fixture);
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn an_interrupted_native_watch_detaches_first() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    use windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+
+    let env = Env::new();
+    let (mut fixture, args) = probed_fixture();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.extend(["--ttl-ms", "10000", "--max-hits", "10000"]);
+    let child = env
+        .command(&args)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP.0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // Only the group of the child gets it.
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) }.unwrap();
+    let out = child.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["result"]["stop"]["reason"], "cancelled", "{report}");
+    assert_eq!(report["result"]["detached"], true);
+    // A watchpoint left behind would end the target at the first write.
+    fixture.command("probe-start");
+    assert_still_counting(&env, &mut fixture);
+}
