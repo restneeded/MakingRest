@@ -682,6 +682,16 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "diff",
                 ..
             ]
+            | ["mem", "unreal", "object" | "refs", ..]
+            | ["mem", "roblox", "character" | "camera", ..]
+            | ["mem", "indexed", "entity", ..]
+            | [
+                "mem",
+                "tape",
+                "compare" | "tournament" | "classify",
+                ..
+            ]
+            | ["render", "capture" | "draw" | "pixel" | "camera", ..]
             | ["mode", "show", ..]
             | ["backend", "status" | "probe", ..]
             | [
@@ -690,6 +700,12 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                 ..
             ]
     ) || matches!(command.as_slice(), ["goal", "visual-status", rest @ ..] if visual_status_args(rest))
+        // Without `--apply` it only reports its plan.
+        || matches!(
+            command.as_slice(),
+            ["db", "reconcile", rest @ ..]
+                if !rest.iter().any(|word| *word == "--apply" || word.starts_with("--apply="))
+        )
 }
 
 /// Whether `rest` is what `goal visual-status` takes: `--binary <id>` and
