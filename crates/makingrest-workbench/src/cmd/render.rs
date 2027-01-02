@@ -5,6 +5,8 @@
 //! of the pinned RenderDoc in a process of its own, and answers with JSON. There is no other way to
 //! read a capture: if the reader refuses it or fails, that is the answer.
 
+mod camera;
+
 use super::artifact::{PageArgs, parse_sha256};
 use super::isolated::Work;
 use crate::common;
@@ -54,6 +56,10 @@ pub enum RenderCmd {
     /// the constants of all its shaders, and its viewports. Replays the capture on the GPU of this
     /// PC. Starts no game and stores nothing.
     Draw(DrawArgs),
+    /// Find the constant that holds the camera, from saved answers of `render draw --vsin` about two
+    /// or more draws of one view. Reads only those files. It names a camera only if exactly one
+    /// constant explains every vertex; otherwise the result is `ambiguous` or `insufficient`.
+    Camera(camera::CameraArgs),
 }
 
 #[derive(Args)]
@@ -94,6 +100,10 @@ pub struct DrawArgs {
     /// have up to 4096.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=16384))]
     raw_bytes: u16,
+    /// Also give what the vertex shader read for each vertex, matched by `element`. Not with
+    /// `--stage gs`, which has other vertices.
+    #[arg(long)]
+    vsin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum, Deserialize, Serialize)]
@@ -107,6 +117,7 @@ pub fn run(cmd: RenderCmd) -> WbResult<ExitCode> {
     match cmd {
         RenderCmd::Capture { file, draws, page } => capture(&file, draws, &page),
         RenderCmd::Draw(args) => draw(&args),
+        RenderCmd::Camera(args) => camera::run(&args),
     }
 }
 
@@ -325,6 +336,75 @@ struct Mesh {
     attributes: Vec<Attribute>,
     vertices: Vec<Vertex>,
     next: Option<u64>,
+    /// Only if it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vsin: Option<Inputs>,
+}
+
+/// What the input assembler read for the same elements as `vertices`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Inputs {
+    attributes: Vec<InputAttribute>,
+    vertices: Vec<InputVertex>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InputAttribute {
+    name: String,
+    /// How it is stored. Null if it is packed in a way that is not decoded.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    components: u32,
+    used: bool,
+    per_instance: bool,
+    buffer: Option<u64>,
+    byte_offset: u64,
+    byte_stride: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InputVertex {
+    element: u64,
+    /// The place in the vertex buffers of the game. Null where a strip starts again.
+    index: Option<i64>,
+    /// As in `attributes`. Null for what is not decoded or past the end of its buffer.
+    values: Vec<Option<Vec<Scalar>>>,
+}
+
+impl Mesh {
+    /// Whether each vertex has what the attributes say, and the inputs are of the same elements.
+    fn is_shaped(&self) -> bool {
+        let vertices = self.vertices.iter().all(|vertex| match vertex.vertex {
+            None => vertex.values.is_empty(),
+            Some(_) => vertex
+                .values
+                .iter()
+                .map(|values| values.len() as u64)
+                .eq(self.attributes.iter().map(|a| u64::from(a.components))),
+        });
+        let inputs = self.vsin.as_ref().is_none_or(|inputs| {
+            inputs.vertices.len() == self.vertices.len()
+                && inputs.vertices.iter().zip(&self.vertices).all(|(i, v)| {
+                    i.element == v.element
+                        && i.index.is_some() == v.vertex.is_some()
+                        && match i.index {
+                            None => i.values.is_empty(),
+                            Some(_) => {
+                                i.values.len() == inputs.attributes.len()
+                                    && i.values.iter().zip(&inputs.attributes).all(|(v, a)| {
+                                        v.as_ref().is_none_or(|v| {
+                                            v.len() as u64 == u64::from(a.components)
+                                        })
+                                    })
+                            }
+                        }
+                })
+        });
+        vertices && inputs
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -457,6 +537,13 @@ fn draw(args: &DrawArgs) -> WbResult<ExitCode> {
             "ask for the others in another call",
         ));
     }
+    if args.vsin && args.stage != Stage::Vs {
+        return Err(TypedFailure::new(
+            "InvalidArgument",
+            "the vertices of a geometry shader are not those that the vertex shader read",
+            "use --vsin with --stage vs",
+        ));
+    }
     let reader = reader()?;
     let source = Source::open(&args.file)?;
     if source.sha256 != args.capture_sha256 {
@@ -476,7 +563,7 @@ fn draw(args: &DrawArgs) -> WbResult<ExitCode> {
         Stage::Vs => "vs",
         Stage::Gs => "gs",
     };
-    let request = [
+    let mut request = vec![
         "draw".into(),
         args.event.to_string(),
         // A comma would separate arguments for a batch file.
@@ -489,6 +576,9 @@ fn draw(args: &DrawArgs) -> WbResult<ExitCode> {
         args.elements.to_string(),
         args.raw_bytes.to_string(),
     ];
+    if args.vsin {
+        request.push("vsin".into());
+    }
     let output = source.read(&reader, &request)?;
     let (tool, draw) = parse_draw(&output, args)?;
     common::print_json(&json!({
@@ -570,17 +660,15 @@ fn parse_draw(output: &[u8], args: &DrawArgs) -> WbResult<(String, Description)>
             return of("has a wrong cursor");
         }
         for (element, vertex) in (start..).zip(&mesh.vertices) {
-            let shaped = match vertex.vertex {
-                None => vertex.values.is_empty(),
-                Some(_) => vertex
-                    .values
-                    .iter()
-                    .map(|values| values.len() as u64)
-                    .eq(mesh.attributes.iter().map(|a| u64::from(a.components))),
-            };
-            if vertex.element != element || !shaped {
+            if vertex.element != element {
                 return of("has a vertex that does not fit");
             }
+        }
+        if !mesh.is_shaped() {
+            return of("has a vertex that does not fit");
+        }
+        if mesh.vsin.is_some() != args.vsin {
+            return of("does not have the inputs as they were asked for");
         }
     }
     Ok((tool, draw))

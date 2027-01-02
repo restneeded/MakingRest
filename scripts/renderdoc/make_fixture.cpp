@@ -1,9 +1,9 @@
-// Makes fixtures/renderdoc/markers.rdc and transforms.rdc: each is one frame of a D3D11 program
+// Makes fixtures/renderdoc/markers.rdc, transforms.rdc, and camera.rdc: each is one frame of a D3D11 program
 // without a window, drawn by the software renderer of Windows, so any PC can replay it. It is
 // captured through the in-application API of the pinned renderdoc.dll. Only
 // `build-renderdoc.ps1 -WriteFixture` runs this.
 //
-//   make_fixture.exe <path without extension> <markers|transforms>
+//   make_fixture.exe <path without extension> <markers|transforms|camera>
 
 #define NOMINMAX
 #include <winsock2.h>
@@ -79,6 +79,23 @@ Vertex ds(Factors f, float3 at : SV_DomainLocation, const OutputPatch<Vertex, 3>
 }
 cbuffer Light : register(b0) { float4 light; int2 mode; };
 float4 ps(Vertex v) : SV_Target { return v.tint * light * mode.y; }
+)";
+
+// The camera is used on the other side than the matrices of the objects, so it is the transposed one.
+// `model` and `previous` are near misses: the matrix of only the first instance, and another camera.
+static const char CAMERA[] = R"(
+cbuffer PerDraw : register(b0) { float4x4 model; };
+cbuffer Frame : register(b1) { float4x4 previous; float4x4 viewProjection; };
+cbuffer Objects : register(b2) { float4x4 objects[4]; };
+struct Vertex { float4 color : COLOR; float4 position : SV_Position; };
+Vertex vs(float4 p : POSITION, float4 color : COLOR, uint id : OBJECT, uint i : SV_InstanceID)
+{
+  Vertex v;
+  v.color = i == 0 ? color : color.bgra;
+  v.position = mul(mul(i == 0 ? model : objects[id], float4(p.xyz, 1)), viewProjection);
+  return v;
+}
+float4 ps(Vertex v) : SV_Target { return v.color; }
 )";
 
 static ID3DBlob *compile(const char *entry, const char *target, const char *source = SHADER)
@@ -212,6 +229,87 @@ static void transforms(RENDERDOC_API_1_6_0 *rdoc, ID3D11Device *device, ID3D11De
   context->DrawIndexedInstanced(6, 2, 0, 1, 0);
 }
 
+// One mesh with depth in two draws of two objects each, seen by a camera that is turned and off the
+// center. The second draw starts at the third object.
+static void camera(RENDERDOC_API_1_6_0 *rdoc, ID3D11Device *device, ID3D11DeviceContext *context,
+                   ID3D11RenderTargetView *target)
+{
+  ID3DBlob *vsCode = compile("vs", "vs_5_0", CAMERA), *psCode = compile("ps", "ps_5_0", CAMERA);
+  ID3D11VertexShader *vs = nullptr;
+  ID3D11PixelShader *ps = nullptr;
+  ID3D11InputLayout *layout = nullptr;
+  const D3D11_INPUT_ELEMENT_DESC elements[] = {
+      {"POSITION", 0, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"OBJECT", 0, DXGI_FORMAT_R32_UINT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
+  check(SUCCEEDED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(),
+                                             nullptr, &vs)) &&
+            SUCCEEDED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(),
+                                                nullptr, &ps)) &&
+            SUCCEEDED(device->CreateInputLayout(elements, 3, vsCode->GetBufferPointer(),
+                                                vsCode->GetBufferSize(), &layout)),
+        "shaders");
+
+  // Half floats: 0x3C00 is 1, 0xBC00 is -1, and 0x4000 is 2. The draws start at the second vertex.
+  struct Point
+  {
+    unsigned short position[4];
+    unsigned char bgra[4];
+  };
+  const Point vertexData[5] = {{{0x4000, 0x4000, 0x4000, 0x3C00}, {9, 9, 9, 9}},
+                               {{0xBC00, 0xBC00, 0, 0x3C00}, {0, 0, 255, 255}},
+                               {{0xBC00, 0x3C00, 0, 0x3C00}, {0, 255, 0, 255}},
+                               {{0x3C00, 0xBC00, 0, 0x3C00}, {255, 0, 0, 255}},
+                               {{0, 0, 0x4000, 0x3C00}, {255, 255, 255, 0}}};
+  const unsigned short indexData[15] = {4, 4, 4, 0, 1, 2, 2, 1, 3, 1, 0, 3, 0, 2, 3};
+  const UINT ids[4] = {0, 1, 2, 3};
+  // Each row has what one of x, y, z, and w is made of. HLSL stores matrices in columns and the shader
+  // has the vector on the left, so this is how it is in memory.
+  const float cameras[2][4][4] = {
+      {{0.5f, 0, 0.25f, 0.5f}, {0, 0.75f, 0, -0.5f}, {0.25f, 0, 0.5f, 2}, {0.5f, 0, 1, 8}},
+      {{0.5f, 0, 0.25f, 1}, {0, 0.75f, 0, -0.5f}, {0.25f, 0, 0.5f, 2}, {0.5f, 0, 1, 8}}};
+  // Scaled by n / 2, and moved by n, -n, n / 4, like those of `transforms`.
+  float objectData[4][4][4] = {};
+  for(int i = 0; i < 4; i++)
+  {
+    const float n = (float)(i + 1);
+    float(&o)[4][4] = objectData[i];
+    o[0][0] = o[1][1] = o[2][2] = n / 2;
+    o[3][0] = n;
+    o[3][1] = -n;
+    o[3][2] = n / 4;
+    o[3][3] = 1;
+  }
+  ID3D11Buffer *vertices[2] = {buffer(device, D3D11_BIND_VERTEX_BUFFER, vertexData, sizeof(vertexData)),
+                               buffer(device, D3D11_BIND_VERTEX_BUFFER, ids, sizeof(ids))};
+  ID3D11Buffer *indices = buffer(device, D3D11_BIND_INDEX_BUFFER, indexData, sizeof(indexData));
+  ID3D11Buffer *models[2] = {
+      buffer(device, D3D11_BIND_CONSTANT_BUFFER, objectData[0], sizeof(objectData[0])),
+      buffer(device, D3D11_BIND_CONSTANT_BUFFER, objectData[2], sizeof(objectData[2]))};
+  ID3D11Buffer *shared[2] = {buffer(device, D3D11_BIND_CONSTANT_BUFFER, cameras, sizeof(cameras)),
+                             buffer(device, D3D11_BIND_CONSTANT_BUFFER, objectData, sizeof(objectData))};
+
+  rdoc->StartFrameCapture(nullptr, nullptr);
+  const float black[4] = {0, 0, 0, 1};
+  const D3D11_VIEWPORT viewport = {3, 2, 10, 6.5f, 0.25f, 0.75f};
+  const UINT strides[2] = {sizeof(Point), sizeof(UINT)}, offsets[2] = {0, 0};
+  context->OMSetRenderTargets(1, &target, nullptr);
+  context->RSSetViewports(1, &viewport);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->IASetInputLayout(layout);
+  context->IASetVertexBuffers(0, 2, vertices, strides, offsets);
+  context->IASetIndexBuffer(indices, DXGI_FORMAT_R16_UINT, 0);
+  context->VSSetShader(vs, nullptr, 0);
+  context->PSSetShader(ps, nullptr, 0);
+  context->VSSetConstantBuffers(1, 2, shared);
+  context->ClearRenderTargetView(target, black);
+  for(UINT i = 0; i < 2; i++)
+  {
+    context->VSSetConstantBuffers(0, 1, &models[i]);
+    context->DrawIndexedInstanced(12, 2, 3, 1, i * 2);
+  }
+}
+
 static void markers(RENDERDOC_API_1_6_0 *rdoc, ID3D11DeviceContext *context,
                     ID3DUserDefinedAnnotation *mark, ID3D11VertexShader *vs, ID3D11PixelShader *ps,
                     ID3D11ComputeShader *cs, ID3D11RenderTargetView *target, ID3D11Buffer *indices,
@@ -326,6 +424,8 @@ int main(int argc, char **argv)
 
   if(isTransforms)
     transforms(rdoc, device, context, mark, target);
+  else if(strcmp(argv[2], "camera") == 0)
+    camera(rdoc, device, context, target);
   else
     markers(rdoc, context, mark, vs, ps, cs, target, indices, args, uav);
   check(rdoc->EndFrameCapture(nullptr, nullptr) == 1, "EndFrameCapture");

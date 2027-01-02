@@ -5,6 +5,9 @@
 //   render_capture.exe <capture> <output.json> <renderdoc log> <after> <limit> <all|draws>
 //   render_capture.exe <capture> <output.json> <renderdoc log> draw <event> <instance+instance...>
 //     <view> <vs|gs> <after vertex> <vertex limit> <first array element> <array elements> <raw bytes>
+//     [vsin]
+//
+// With `vsin`, each mesh also has what the vertex shader read for the same places in the draw.
 //
 // The output is a file, since RenderDoc logs to stdout and stderr. It has either `result` or
 // `error`, and the exit code is 0 for both. Any other exit code means that there is no answer.
@@ -473,6 +476,7 @@ struct DrawRequest
   uint64_t after = 0, limit = 0;
   uint64_t firstElement = 0, elements = 0;
   uint64_t rawBytes = 0;
+  bool inputs = false;
 };
 
 // JSON has no number for these.
@@ -648,8 +652,187 @@ std::string component(VarType type, const byte *data)
   }
 }
 
-bool mesh(const Session &session, const DrawRequest &request, uint32_t instance, std::string &out,
-          Refusal &refused)
+const char *inputType(const ResourceFormat &format)
+{
+  const uint32_t width = format.compByteWidth;
+  if(format.Special() || format.compCount < 1 || format.compCount > 4)
+    return nullptr;
+  switch(format.compType)
+  {
+    case CompType::Float: return width == 2 ? "half" : width == 4 ? "float" : width == 8 ? "double" : nullptr;
+    case CompType::UNorm: return width == 1 || width == 2 ? "unorm" : nullptr;
+    case CompType::SNorm: return width == 1 || width == 2 ? "snorm" : nullptr;
+    case CompType::UInt: return width == 1 || width == 2 || width == 4 ? "uint" : nullptr;
+    case CompType::SInt: return width == 1 || width == 2 || width == 4 ? "int" : nullptr;
+    case CompType::UScaled: return width == 1 || width == 2 ? "uscaled" : nullptr;
+    case CompType::SScaled: return width == 1 || width == 2 ? "sscaled" : nullptr;
+    default: return nullptr;
+  }
+}
+
+// As the shader gets it. Only for formats that have an `inputType`.
+std::string inputComponent(const ResourceFormat &format, const byte *data)
+{
+  const uint32_t width = format.compByteWidth;
+  if(format.compType == CompType::Float)
+    return width == 2   ? real(RENDERDOC_HalfToFloat(load<uint16_t>(data)))
+           : width == 4 ? real(load<float>(data))
+                        : real(load<double>(data), 17);
+  const uint32_t u = width == 1 ? load<uint8_t>(data) : width == 2 ? load<uint16_t>(data) : load<uint32_t>(data);
+  const int32_t s = width == 1 ? load<int8_t>(data) : width == 2 ? load<int16_t>(data) : load<int32_t>(data);
+  switch(format.compType)
+  {
+    case CompType::UNorm: return real((float)u / (width == 1 ? 255.0f : 65535.0f));
+    case CompType::SNorm: return real(std::max((float)s / (width == 1 ? 127.0f : 32767.0f), -1.0f));
+    case CompType::SInt:
+    case CompType::SScaled: return std::to_string(s);
+    default: return std::to_string(u);
+  }
+}
+
+// Of all inputs of a vertex that are written out.
+uint64_t inputBytes(const PipeState &pipe)
+{
+  uint64_t size = 16;
+  for(const VertexInputAttribute &attribute : pipe.GetVertexInputs())
+    size += inputType(attribute.format) ? (uint64_t)attribute.format.compCount * 4 : 4;
+  return size;
+}
+
+// What the input assembler read for the places [after, after + count) of an instance. `vertices` has
+// what the shader made of the same places.
+bool inputs(const Session &session, const ActionDescription &action, uint32_t instance, uint64_t after,
+            const std::vector<size_t> &vertices, std::string &out, Refusal &refused)
+{
+  IReplayController *replay = session.replay;
+  const PipeState &pipe = replay->GetPipelineState();
+  const size_t count = vertices.size();
+  const std::string where = "instance " + std::to_string(instance) + ": ";
+
+  std::vector<int64_t> indices(count);
+  if(has(action.flags, ActionFlags::Indexed) && count != 0)
+  {
+    const BoundVBuffer buffer = pipe.GetIBuffer();
+    const uint64_t width = buffer.byteStride;
+    bytebuf data;
+    if((width == 1 || width == 2 || width == 4) && buffer.resourceId != ResourceId())
+      data = replay->GetBufferData(buffer.resourceId, buffer.byteOffset + (action.indexOffset + after) * width,
+                                   count * width);
+    if(!session.healthy(refused))
+      return false;
+    if(data.empty() || data.size() < count * width)
+    {
+      refused = {"mesh_data", where + "the indices of its inputs cannot be read"};
+      return false;
+    }
+    for(size_t i = 0; i < count; i++)
+    {
+      uint32_t index = 0;
+      memcpy(&index, data.data() + i * width, (size_t)width);
+      indices[i] = (int64_t)index + action.baseVertex;
+    }
+  }
+  else
+  {
+    for(size_t i = 0; i < count; i++)
+      indices[i] = (int64_t)(action.vertexOffset + after + i);
+  }
+
+  const rdcarray<VertexInputAttribute> attributes = pipe.GetVertexInputs();
+  const rdcarray<BoundVBuffer> buffers = pipe.GetVBuffers();
+  // For each attribute and place. Empty for what is past the end of the buffer.
+  std::vector<std::vector<std::string>> values(attributes.size(), std::vector<std::string>(count));
+  out += ",\"vsin\":{\"attributes\":[";
+  for(size_t a = 0; a < attributes.size(); a++)
+  {
+    const VertexInputAttribute &attribute = attributes[a];
+    const ResourceFormat &format = attribute.format;
+    const char *type = inputType(format);
+    out += a ? ",{" : "{";
+    out += "\"name\":" + quote(attribute.name);
+    out += ",\"type\":" + (type ? "\"" + std::string(type) + "\"" : std::string("null"));
+    out += ",\"components\":" + std::to_string(type ? format.compCount : 0);
+    out += ",\"used\":" + boolean(attribute.used);
+    out += ",\"per_instance\":" + boolean(attribute.perInstance);
+    const bool bound = !attribute.genericEnabled && attribute.vertexBuffer >= 0 &&
+                       (size_t)attribute.vertexBuffer < buffers.size() &&
+                       buffers[attribute.vertexBuffer].resourceId != ResourceId();
+    const BoundVBuffer buffer = bound ? buffers[attribute.vertexBuffer] : BoundVBuffer();
+    out += ",\"buffer\":" + idOrNull(buffer.resourceId);
+    out += ",\"byte_offset\":" + std::to_string(bound ? buffer.byteOffset + attribute.byteOffset : 0);
+    out += ",\"byte_stride\":" + std::to_string(buffer.byteStride) + "}";
+    if(!type || !bound)
+      continue;
+
+    // The record for each place. A rate of 0 is one for all instances.
+    std::vector<int64_t> records = indices;
+    if(attribute.perInstance)
+      std::fill(records.begin(), records.end(),
+                (int64_t)action.instanceOffset +
+                    (attribute.instanceRate > 0 ? instance / (uint32_t)attribute.instanceRate : 0));
+    std::vector<int64_t> wanted;
+    for(size_t i = 0; i < count; i++)
+      if(vertices[i] != NONE && records[i] >= 0)
+        wanted.push_back(records[i]);
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    const uint64_t size = (uint64_t)format.compCount * format.compByteWidth;
+    std::vector<std::string> read(wanted.size());
+    for(size_t from = 0; from < wanted.size();)
+    {
+      size_t to = from + 1;
+      while(to < wanted.size() && (uint64_t)(wanted[to] - wanted[to - 1]) * buffer.byteStride <= MAX_GAP)
+        to++;
+      const uint64_t begin = (uint64_t)wanted[from] * buffer.byteStride + attribute.byteOffset;
+      uint64_t length = (uint64_t)(wanted[to - 1] - wanted[from]) * buffer.byteStride + size;
+      length = begin < buffer.byteSize ? std::min(length, buffer.byteSize - begin) : 0;
+      bytebuf data;
+      if(length != 0)
+        data = replay->GetBufferData(buffer.resourceId, buffer.byteOffset + begin, length);
+      if(!session.healthy(refused))
+        return false;
+      for(size_t i = from; i < to; i++)
+      {
+        const uint64_t at = (uint64_t)(wanted[i] - wanted[from]) * buffer.byteStride;
+        if(at + size > data.size())
+          continue;
+        for(uint32_t c = 0; c < format.compCount; c++)
+        {
+          // Stored as blue, green, red.
+          const uint32_t stored = format.BGRAOrder() && c < 3 ? 2 - c : c;
+          read[i] += (c ? "," : "[") +
+                     inputComponent(format, data.data() + at + (uint64_t)stored * format.compByteWidth);
+        }
+        read[i] += "]";
+      }
+      from = to;
+    }
+    for(size_t i = 0; i < count; i++)
+      if(vertices[i] != NONE && records[i] >= 0)
+        values[a][i] = read[std::lower_bound(wanted.begin(), wanted.end(), records[i]) - wanted.begin()];
+  }
+
+  out += "],\"vertices\":[";
+  for(size_t i = 0; i < count; i++)
+  {
+    out += i ? ",{" : "{";
+    out += "\"element\":" + std::to_string(after + i);
+    if(vertices[i] == NONE)
+    {
+      out += ",\"index\":null,\"values\":[]}";
+      continue;
+    }
+    out += ",\"index\":" + std::to_string(indices[i]) + ",\"values\":[";
+    for(size_t a = 0; a < attributes.size(); a++)
+      out += (a ? "," : "") + (values[a][i].empty() ? "null" : values[a][i]);
+    out += "]}";
+  }
+  out += "]}";
+  return true;
+}
+
+bool mesh(const Session &session, const DrawRequest &request, const ActionDescription &action,
+          uint32_t instance, std::string &out, Refusal &refused)
 {
   IReplayController *replay = session.replay;
   const PipeState &pipe = replay->GetPipelineState();
@@ -682,7 +865,20 @@ bool mesh(const Session &session, const DrawRequest &request, uint32_t instance,
 
   const uint64_t total = format.numIndices;
   const uint64_t after = std::min(request.after, total);
-  const uint64_t count = std::min({total - after, request.limit, budget / stride});
+  const uint64_t each = stride + (request.inputs ? inputBytes(pipe) : 0);
+  if(each > budget)
+  {
+    refused = {"mesh_data", where + "its vertices are too large"};
+    return false;
+  }
+  // Otherwise the places of the two are not the same.
+  if(request.inputs && total != action.numIndices)
+  {
+    refused = {"mesh_data", where + "the shader has " + std::to_string(total) + " vertices for " +
+                                std::to_string(action.numIndices) + " inputs"};
+    return false;
+  }
+  const uint64_t count = std::min({total - after, request.limit, budget / each});
 
   // The vertex for each place in the draw, or NONE where a strip starts again.
   std::vector<size_t> vertices((size_t)count);
@@ -795,7 +991,10 @@ bool mesh(const Session &session, const DrawRequest &request, uint32_t instance,
     out += "]}";
   }
   const bool more = request.limit != 0 && after + count < total;
-  out += "],\"next\":" + (more ? std::to_string(after + count) : "null") + "}";
+  out += "],\"next\":" + (more ? std::to_string(after + count) : "null");
+  if(request.inputs && !inputs(session, action, instance, after, vertices, out, refused))
+    return false;
+  out += "}";
   return true;
 }
 
@@ -1089,7 +1288,7 @@ bool draw(const Session &session, const DrawRequest &request, std::string &out, 
   for(size_t i = 0; i < request.instances.size(); i++)
   {
     out += i ? "," : "";
-    if(!mesh(session, request, request.instances[i], out, refused))
+    if(!mesh(session, request, action, request.instances[i], out, refused))
       return false;
   }
   out += "]";
@@ -1117,10 +1316,14 @@ bool number(const wchar_t *text, uint64_t &value)
 
 bool parseDraw(int argc, wchar_t **argv, DrawRequest &request)
 {
-  if(argc != 14 || std::wstring(argv[4]) != L"draw")
+  if((argc != 14 && argc != 15) || std::wstring(argv[4]) != L"draw")
     return false;
   const std::wstring stage = argv[8];
   request.geometry = stage == L"gs";
+  request.inputs = argc == 15;
+  // A geometry shader has other vertices than the draw.
+  if(request.inputs && (request.geometry || std::wstring(argv[14]) != L"vsin"))
+    return false;
   std::wstring rest = argv[6];
   for(bool last = false; !last;)
   {
@@ -1166,7 +1369,7 @@ int wmain(int argc, wchar_t **argv)
     fprintf(stderr,
             "usage: render_capture <capture> <output> <log> <after> <limit> <all|draws>\n"
             "       render_capture <capture> <output> <log> draw <event> <instance+instance...> "
-            "<view> <vs|gs> <after> <limit> <first element> <elements> <raw bytes>\n");
+            "<view> <vs|gs> <after> <limit> <first element> <elements> <raw bytes> [vsin]\n");
     return 2;
   }
   // A crash ends the process, without a window that waits for somebody.

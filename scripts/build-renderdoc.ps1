@@ -8,8 +8,9 @@
 # tools and a Windows SDK.
 #
 # The result has to list fixtures/renderdoc/markers.rdc as it is in markers.json, and describe a draw
-# of transforms.rdc as it is in transforms.json. It is then kept in -Cache, under a name that changes
-# with any of these inputs. -WriteFixture captures the files that are missing again with
+# of transforms.rdc as it is in transforms.json, and two of camera.rdc, with what their vertex shader
+# read, as they are in camera-1.json and camera-2.json. It is then kept in -Cache, under a name that
+# changes with any of these inputs. -WriteFixture captures the files that are missing again with
 # scripts/renderdoc/make_fixture.cpp, and writes what the reader makes of each.
 
 param(
@@ -105,12 +106,14 @@ if ($WriteFixture -or -not (Test-Path (Join-Path $built 'render_capture.exe'))) 
             "$work\obj\renderdoc.lib" "/IMPLIB:$work\obj\render_capture.lib" "/OUT:$staging\render_capture.exe" | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "render_capture.cpp did not compile" }
 
-        # What the reader is asked about each.
+        # What the reader is asked about each. What is before the dash is the name of the capture.
         $checks = [ordered]@{
             markers = '0', '200', 'all'
             transforms = 'draw', '19', '0+1', '0', 'vs', '0', '256', '0', '16', '64'
+            'camera-1' = 'draw', '12', '0+1', '0', 'vs', '0', '256', '0', '16', '0', 'vsin'
+            'camera-2' = 'draw', '14', '0+1', '0', 'vs', '0', '256', '0', '16', '0', 'vsin'
         }
-        $missing = @($checks.Keys | Where-Object { -not (Test-Path (Join-Path $fixtures "$_.rdc")) })
+        $missing = @($checks.Keys | ForEach-Object { $_.Split('-')[0] } | Select-Object -Unique | Where-Object { -not (Test-Path (Join-Path $fixtures "$_.rdc")) })
         if ($WriteFixture -and $missing) {
             New-Item -ItemType Directory -Force $fixtures, "$work\fixture" | Out-Null
             & "$bin\cl.exe" @flags @includes "/Fo$work\obj\" "$inputs\make_fixture.cpp" /link @libs `
@@ -125,7 +128,7 @@ if ($WriteFixture -or -not (Test-Path (Join-Path $built 'render_capture.exe'))) 
         }
 
         foreach ($name in $checks.Keys) {
-            $fixture = Join-Path $fixtures "$name.rdc"
+            $fixture = Join-Path $fixtures "$($name.Split('-')[0]).rdc"
             $expected = Join-Path $fixtures "$name.json"
             $request = $checks[$name]
             & "$staging\render_capture.exe" $fixture "$work\$name.json" "$work\log.txt" @request | Out-Null

@@ -21,6 +21,8 @@ const READER: &str = "@echo off\r\n\
     set \"request=%1 %2 %3 %4 %5 %6 %7 %8 %9\"\r\n\
     shift /1\r\n\
     set \"request=%request% %9\"\r\n\
+    shift /1\r\n\
+    set \"request=%request% %9\"\r\n\
     if not \"%request%\"==\"REQUEST\" (echo arguments %request% 1>&2 & exit /b 4)\r\n\
     copy /y \"%~dp0answer.json\" \"%out%\" >nul\r\n";
 
@@ -49,9 +51,9 @@ impl Env {
 
     fn answering_to(name: &str, request: &[&str], answer: &Value) -> Self {
         let env = Self::new();
-        // The stand-in puts spaces between ten arguments, whether they are there or not.
+        // The stand-in puts spaces between eleven arguments, whether they are there or not.
         let mut request = request.to_vec();
-        request.resize(10, "");
+        request.resize(11, "");
         let reader = READER.replace("REQUEST", &request.join(" "));
         std::fs::write(env.tool().join("reader.cmd"), reader).unwrap();
         std::fs::copy(fixture(name), env.tool().join("expected.bin")).unwrap();
@@ -132,6 +134,45 @@ impl Env {
         let file = file.to_str().unwrap();
         let args = ["render", "draw", "--file", file, "--event", event];
         self.render(&[&args, &["--capture-sha256", &sha256][..], more].concat())
+    }
+
+    /// Describes a draw of `camera.rdc` with what its vertex shader read.
+    fn draw_with_inputs(&self, event: &str) -> (i32, Value) {
+        let file = fixture("camera.rdc");
+        let sha256 = sha256_hex(&std::fs::read(&file).unwrap());
+        let file = file.to_str().unwrap();
+        let args = ["render", "draw", "--file", file, "--event", event];
+        let more = ["--capture-sha256", &sha256, "--instance", "0,1", "--vsin"];
+        self.render(&[&args[..], &more].concat())
+    }
+
+    /// Looks for the camera in `reports`.
+    fn camera(&self, reports: &[Value], more: &[&str]) -> (i32, Value) {
+        let mut args = vec!["render".to_string(), "camera".into()];
+        for (i, report) in reports.iter().enumerate() {
+            let file = self.path(&format!("draw-{i}.json"));
+            std::fs::write(&file, report.to_string()).unwrap();
+            args.extend(["--draw".into(), file.to_str().unwrap().into()]);
+        }
+        args.extend(more.iter().map(|a| a.to_string()));
+        self.render(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[track_caller]
+    fn judged(&self, reports: &[Value], outcome: &str, reason: Option<&str>) -> Value {
+        let (exit, value) = self.camera(reports, &[]);
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(value["outcome"], outcome, "{value}");
+        assert_eq!(value["reason"], json!(reason), "{value}");
+        assert_eq!(value["recipe"].is_null(), outcome != "camera", "{value}");
+        for candidate in value["candidates"].as_array().unwrap() {
+            let score = &candidate["score"];
+            assert!(
+                score.is_null() || (0.0..=1.0).contains(&score.as_f64().unwrap()),
+                "{candidate}"
+            );
+        }
+        value
     }
 
     #[track_caller]
@@ -380,6 +421,12 @@ fn assert_numbers(found: &Value, expected: &Value) {
                 assert_numbers(a, b);
             }
         }
+        (Value::Object(a), Value::Object(b)) => {
+            assert!(a.keys().eq(b.keys()), "{found} {expected}");
+            for (a, b) in a.values().zip(b.values()) {
+                assert_numbers(a, b);
+            }
+        }
         _ => assert_eq!(found.as_f64().unwrap(), expected.as_f64().unwrap()),
     }
 }
@@ -553,6 +600,339 @@ fn a_description_of_another_draw_or_instance_is_not_passed_on() {
         let env = Env::drawing(&answer);
         env.draw_refused("19", &DRAW, "RenderReaderFailed");
     }
+}
+
+/// What the real reader answers for the first or second draw of `camera.rdc`.
+fn camera_answer(n: u32) -> Value {
+    let name = format!("camera-{n}.json");
+    serde_json::from_slice(&std::fs::read(fixture(&name)).unwrap()).unwrap()
+}
+
+/// What `render draw --vsin` prints for both draws of `camera.rdc`.
+fn reports() -> Vec<Value> {
+    let bytes = std::fs::read(fixture("camera.rdc")).unwrap();
+    let source = json!({"name": "camera.rdc", "sha256": sha256_hex(&bytes), "bytes": bytes.len()});
+    [1, 2]
+        .map(|n| {
+            let answer = camera_answer(n);
+            let mut report = answer["result"].clone();
+            report["source"] = source.clone();
+            report["tool"] = answer["tool"].clone();
+            report
+        })
+        .into()
+}
+
+/// Sets what is at `path` in both reports.
+fn edited(path: &str, value: &Value) -> Vec<Value> {
+    let mut reports = reports();
+    for report in &mut reports {
+        *report.pointer_mut(path).unwrap() = value.clone();
+    }
+    reports
+}
+
+/// The verdicts on a constant, in any orientation.
+fn verdicts<'a>(judged: &'a Value, name: &str) -> Vec<&'a str> {
+    let candidates = judged["candidates"].as_array().unwrap();
+    candidates
+        .iter()
+        .filter(|c| c["constant"]["name"] == name)
+        .map(|c| c["verdict"].as_str().unwrap())
+        .collect()
+}
+
+const PREVIOUS: &str = "/constants/1/variables/0/values";
+const CAMERA: &str = "/constants/1/variables/1/values";
+
+/// The camera of `make_fixture.cpp` for vectors on the right.
+const WORLD_TO_CLIP: [[f64; 4]; 4] = [
+    [0.5, 0.0, 0.25, 1.0],
+    [0.0, 0.75, 0.0, -0.5],
+    [0.25, 0.0, 0.5, 2.0],
+    [0.5, 0.0, 1.0, 8.0],
+];
+
+#[test]
+fn a_draw_has_what_its_vertex_shader_read_for_the_same_elements() {
+    let request = [
+        "draw", "12", "0+1", "0", "vs", "0", "256", "0", "16", "0", "vsin",
+    ];
+    let env = Env::answering_to("camera.rdc", &request, &camera_answer(1));
+    let (exit, drawn) = env.draw_with_inputs("12");
+    assert_eq!(exit, 0, "{drawn}");
+    assert_eq!(drawn, reports()[0]);
+
+    let mesh = &drawn["meshes"][1];
+    // The draw starts at the fourth index, and adds 1 to each.
+    let corners = [[-1, -1, 0], [-1, 1, 0], [1, -1, 0], [0, 0, 2]];
+    let order = [0, 1, 2, 2, 1, 3, 1, 0, 3, 0, 2, 3];
+    for (element, corner) in order.into_iter().enumerate() {
+        let read = &mesh["vsin"]["vertices"][element];
+        assert_eq!(read["element"], element);
+        assert_eq!(read["index"], corner + 1);
+        let [x, y, z] = corners[corner];
+        assert_numbers(&read["values"][0], &json!([x, y, z, 1]));
+        // Of the instance, and not of the vertex.
+        assert_eq!(read["values"][2], json!([1]));
+        // The second object is twice as large as the first, and at (2, -2, 0.5).
+        let world = [x + 2, y - 2, z].map(f64::from);
+        let world = [world[0], world[1], world[2] + 0.5, 1.0];
+        let clip = WORLD_TO_CLIP.map(|row| row.iter().zip(world).map(|(a, b)| a * b).sum::<f64>());
+        assert_numbers(&mesh["vertices"][element]["values"][0], &json!(clip));
+    }
+
+    for (path, value) in [
+        ("/meshes/0/vsin", Value::Null),
+        ("/meshes/0/vsin/vertices/2/element", json!(1)),
+        ("/meshes/0/vsin/vertices/2/index", Value::Null),
+        ("/meshes/0/vsin/vertices/2/values", json!([])),
+        ("/meshes/0/vsin/vertices/2/values/0", json!([1, 2])),
+        ("/meshes/0/vsin/vertices", json!([])),
+    ] {
+        let mut answer = camera_answer(1);
+        *answer["result"].pointer_mut(path).unwrap() = value;
+        let env = Env::answering_to("camera.rdc", &request, &answer);
+        let (exit, value) = env.draw_with_inputs("12");
+        assert_eq!(
+            (exit, &value["code"]),
+            (1, &json!("RenderReaderFailed")),
+            "{path} {value}"
+        );
+    }
+    env.draw_refused("19", &["--vsin", "--stage", "gs"], "InvalidArgument");
+}
+
+#[test]
+fn the_one_shared_matrix_that_explains_all_draws_is_the_camera() {
+    let judged = Env::new().judged(&reports(), "camera", None);
+    let recipe = &judged["recipe"];
+    assert_eq!(
+        recipe["constant"],
+        json!({"block": "Frame", "space": 0, "register": 1, "array_element": 0,
+            "name": "viewProjection"})
+    );
+    assert_eq!(recipe["orientation"], "transposed");
+    assert_eq!(
+        recipe["layout"],
+        json!({"flip_y": false, "remap_depth": false})
+    );
+    assert_eq!(recipe["row_major"], false);
+    assert_eq!(recipe["memory_order"], "rows");
+    assert_eq!(recipe["perspective"], true);
+    assert_numbers(&recipe["world_to_clip"], &json!(WORLD_TO_CLIP));
+    // The viewport is 10 by 6.5 at (3, 2), with depths from 0.25 to 0.75.
+    assert_numbers(
+        &recipe["screen"],
+        &json!({"offset": [8, 5.25, 0.25], "scale": [5, -3.25, 0.5]}),
+    );
+    assert_eq!(recipe["max_pixel_error"], 0.0);
+
+    // Where it is from: each draw, and the matrix of each instance.
+    let reports = reports();
+    for (binding, report) in recipe["bindings"].as_array().unwrap().iter().zip(&reports) {
+        let block = &report["constants"][1];
+        assert_eq!(binding["event_id"], report["action"]["event_id"]);
+        for key in ["shader", "slot", "buffer", "byte_offset"] {
+            assert_eq!(binding[key], block[key]);
+        }
+    }
+    let models: Vec<Value> = recipe["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let names = m["constants"].as_array().unwrap().iter();
+            let names: Vec<&Value> = names.map(|c| &c["name"]).collect();
+            assert_eq!(m["orientation"], "as_given");
+            json!([m["event_id"], m["instance"], names])
+        })
+        .collect();
+    assert_eq!(
+        models,
+        [
+            json!([12, 0, ["objects[0]", "model"]]),
+            json!([12, 1, ["objects[1]"]]),
+            json!([14, 0, ["objects[2]", "model"]]),
+            json!([14, 1, ["objects[3]"]]),
+        ]
+    );
+    assert_eq!(judged["vertices"], 4 * 4);
+    assert_eq!(judged["constants_omitted"], 0);
+    assert_eq!(judged["candidates"][0]["constant"], recipe["constant"]);
+    assert_eq!(judged["candidates"][0]["score"], 1.0);
+}
+
+#[test]
+fn model_matrices_are_never_the_camera() {
+    let env = Env::new();
+    let judged = env.judged(&reports(), "camera", None);
+    // One is set for each draw. The others are in all draws, but each is of one instance.
+    assert_eq!(verdicts(&judged, "model"), ["per_draw"]);
+    for i in 0..4 {
+        let found = verdicts(&judged, &format!("objects[{i}]"));
+        assert_eq!(found, ["model", "model"], "{judged}");
+    }
+    assert_eq!(verdicts(&judged, "previous"), ["mismatch", "mismatch"]);
+
+    // Without the camera, nothing takes its place.
+    let without = edited("/constants/1/variables", &json!([]));
+    let judged = env.judged(&without, "insufficient", Some("no_fit"));
+    assert!(
+        judged["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["matched"] == 0)
+    );
+
+    // A matrix of the camera and the model together is another one for each draw. An identity that
+    // all share does not make a camera of it.
+    let mut whole = edited(
+        PREVIOUS,
+        &json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+    );
+    for (report, x) in whole.iter_mut().zip([1, 2]) {
+        *report.pointer_mut(CAMERA).unwrap() =
+            json!([1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        for mesh in report["meshes"].as_array_mut().unwrap() {
+            for i in 0..12 {
+                let p = mesh["vsin"]["vertices"][i]["values"][0].clone();
+                let moved = json!([p[0].as_f64().unwrap() + f64::from(x), p[1], p[2], 1]);
+                mesh["vertices"][i]["values"][0] = moved;
+            }
+        }
+    }
+    let judged = env.judged(&whole, "insufficient", Some("no_fit"));
+    assert_eq!(verdicts(&judged, "previous"), ["identity"]);
+    assert_eq!(verdicts(&judged, "viewProjection"), ["per_draw"]);
+}
+
+#[test]
+fn two_constants_that_fit_are_ambiguous() {
+    // As when the camera did not move since the last frame.
+    let camera = reports()[0].pointer(CAMERA).unwrap().clone();
+    let judged = Env::new().judged(&edited(PREVIOUS, &camera), "ambiguous", Some("several_fit"));
+    // What a report leaves out is not hidden.
+    let omitted = Env::new().judged(&edited("/constants_omitted", &json!(3)), "camera", None);
+    assert_eq!(omitted["constants_omitted"], 6);
+    for name in ["previous", "viewProjection"] {
+        assert!(verdicts(&judged, name).contains(&"ambiguous"), "{judged}");
+    }
+    assert_eq!(judged["candidates"][0]["score"], 1.0);
+    assert_eq!(judged["candidates"][1]["score"], 1.0);
+}
+
+#[test]
+fn too_little_evidence_is_insufficient() {
+    let env = Env::new();
+    // The same draw twice is still one.
+    let one = reports().remove(0);
+    for reports in [vec![one.clone()], vec![one.clone(), one]] {
+        let judged = env.judged(&reports, "insufficient", Some("too_few_draws"));
+        assert!(judged["candidates"][0]["score"].is_null());
+    }
+    let mut other = reports();
+    other[1]["viewports"][0]["width"] = json!(20);
+    env.judged(&other, "insufficient", Some("viewports"));
+
+    // Both draws have the same objects, one of them in each.
+    let mut single = reports();
+    let (constants, meshes) = (single[0]["constants"].clone(), single[0]["meshes"].clone());
+    single[1]["constants"] = constants;
+    single[1]["meshes"] = meshes;
+    for report in &mut single {
+        let event = report["action"]["event_id"].clone();
+        report["meshes"].as_array_mut().unwrap().truncate(1);
+        report["meshes"][0]["event_id"] = event;
+    }
+    env.judged(&single, "insufficient", Some("single_model"));
+
+    // One vertex that is somewhere else, by more than rounding.
+    let mut off = reports();
+    let x = &mut off[1]["meshes"][0]["vertices"][5]["values"][0][0];
+    *x = json!(x.as_f64().unwrap() + 0.001);
+    let judged = env.judged(&off, "insufficient", Some("no_fit"));
+    assert!(verdicts(&judged, "viewProjection").contains(&"partial"));
+    assert_eq!(judged["candidates"][0]["matched"], 15);
+}
+
+#[test]
+fn what_the_shader_does_after_the_camera_is_part_of_the_recipe() {
+    let mut flipped = reports();
+    for report in &mut flipped {
+        for mesh in report["meshes"].as_array_mut().unwrap() {
+            for vertex in mesh["vertices"].as_array_mut().unwrap() {
+                let p = vertex["values"][0].clone();
+                let p: Vec<f64> = (0..4).map(|i| p[i].as_f64().unwrap()).collect();
+                vertex["values"][0] = json!([p[0], -p[1], (p[2] + p[3]) / 2.0, p[3]]);
+            }
+        }
+    }
+    let judged = Env::new().judged(&flipped, "camera", None);
+    let recipe = &judged["recipe"];
+    assert_eq!(
+        recipe["layout"],
+        json!({"flip_y": true, "remap_depth": true})
+    );
+    assert_numbers(
+        &recipe["world_to_clip"],
+        &json!([
+            WORLD_TO_CLIP[0],
+            [0.0, -0.75, 0.0, 0.5],
+            [0.375, 0.0, 0.75, 5.0],
+            WORLD_TO_CLIP[3]
+        ]),
+    );
+}
+
+#[test]
+fn reports_that_do_not_belong_together_are_refused() {
+    let env = Env::new();
+    let refused = |reports: &[Value], more: &[&str], code: &str| {
+        let (exit, value) = env.camera(reports, more);
+        assert_eq!(exit, 1, "{value}");
+        assert_error(&value);
+        assert_eq!(value["code"], code, "{value}");
+    };
+    let mut other = reports();
+    other[1]["source"]["sha256"] = json!("0".repeat(64));
+    refused(&other, &[], "RenderReportMismatch");
+    let mut other = reports();
+    other[1]["meshes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("vsin");
+    refused(&other, &[], "RenderReportInvalid");
+    refused(&[json!({})], &[], "RenderReportInvalid");
+    refused(
+        &edited("/capture/api", &json!("opengl")),
+        &[],
+        "RenderCaptureBackendUnsupported",
+    );
+    refused(
+        &reports(),
+        &["--position", "OBJECT"],
+        "RenderPositionNotFound",
+    );
+    let (exit, value) = env.camera(&reports(), &["--position", "position", "--limit", "1"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(value["candidates_omitted"], 2 + 2 + 1 + 4 * 2 - 1);
+}
+
+#[test]
+#[ignore = "needs the reader that scripts/build-renderdoc.ps1 puts together"]
+fn the_camera_is_found_in_what_the_real_reader_gives() {
+    let env = Env::real();
+    let drawn = ["12", "14"].map(|event| {
+        let (exit, value) = env.draw_with_inputs(event);
+        assert_eq!(exit, 0, "{value}");
+        value
+    });
+    assert_eq!(drawn[..], reports()[..]);
+    let judged = env.judged(&drawn, "camera", None);
+    assert_eq!(judged["recipe"]["constant"]["name"], "viewProjection");
 }
 
 #[test]
