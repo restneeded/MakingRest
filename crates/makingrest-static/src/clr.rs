@@ -5,6 +5,8 @@
 //! beside the one being read, because a class starts where its base class ends. An offset
 //! that cannot be known, such as one after a field of an open type parameter, is `None`.
 
+pub mod cpp2il;
+
 use crate::pe::{PeFile, PeSection};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2230,6 +2232,39 @@ fn thread_statics(image: &Image) -> HashSet<u32> {
     out
 }
 
+/// How many bytes follow an IL opcode. `rest` is the code after it. None when a switch is
+/// cut off before the count of its targets.
+fn operand_len(op: u16, rest: &[u8]) -> Option<usize> {
+    Some(match op {
+        0x0E..=0x13 | 0x1F | 0x2B..=0x37 | 0xDE | 0xFE12 | 0xFE19 => 1,
+        0xFE09..=0xFE0E => 2,
+        0x20
+        | 0x22
+        | 0x27..=0x29
+        | 0x38..=0x44
+        | 0x6F..=0x75
+        | 0x79
+        | 0x7B..=0x81
+        | 0x8C
+        | 0x8D
+        | 0x8F
+        | 0xA3..=0xA5
+        | 0xC2
+        | 0xC6
+        | 0xD0
+        | 0xDD
+        | 0xFE06
+        | 0xFE07
+        | 0xFE15
+        | 0xFE16
+        | 0xFE1C => 4,
+        0x21 | 0x23 => 8,
+        // A switch lists its targets after their count.
+        0x45 => 4 + le(rest.get(..4)?) as usize * 4,
+        _ => 0,
+    })
+}
+
 /// The member instructions of an IL body: their offset, what they do, and their token.
 fn instructions(code: &[u8]) -> Vec<(u32, UseKind, u32)> {
     let mut out = Vec::new();
@@ -2252,36 +2287,8 @@ fn instructions(code: &[u8]) -> Vec<(u32, UseKind, u32)> {
             0x7C | 0x7F => Some(UseKind::Address),
             _ => None,
         };
-        let operand = match op {
-            0x0E..=0x13 | 0x1F | 0x2B..=0x37 | 0xDE | 0xFE12 | 0xFE19 => 1,
-            0xFE09..=0xFE0E => 2,
-            0x20
-            | 0x22
-            | 0x27..=0x29
-            | 0x38..=0x44
-            | 0x6F..=0x75
-            | 0x79
-            | 0x7B..=0x81
-            | 0x8C
-            | 0x8D
-            | 0x8F
-            | 0xA3..=0xA5
-            | 0xC2
-            | 0xC6
-            | 0xD0
-            | 0xDD
-            | 0xFE06
-            | 0xFE07
-            | 0xFE15
-            | 0xFE16
-            | 0xFE1C => 4,
-            0x21 | 0x23 => 8,
-            // A switch lists its targets after their count.
-            0x45 => match code.get(at..at + 4) {
-                Some(count) => 4 + le(count) as usize * 4,
-                None => break,
-            },
-            _ => 0,
+        let Some(operand) = operand_len(op, &code[at..]) else {
+            break;
         };
         if let Some(kind) = kind
             && let Some(target) = code.get(at..at + 4)

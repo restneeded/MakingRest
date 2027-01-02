@@ -6,6 +6,7 @@
 //! is marked as inferred, and what stays open is left out.
 
 pub mod names;
+pub mod recovered;
 pub mod refs;
 
 pub use names::{Kind, TypeName};
