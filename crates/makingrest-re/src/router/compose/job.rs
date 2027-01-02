@@ -80,6 +80,7 @@ fn file_args(op: &str, args: &Value) -> &'static [&'static str] {
         CASE if args["case_id"].is_string() => &[],
         "re_evidence_query" | "re_crash_logs" | SCHEMA => &[],
         "re_crash_correlate" => &["dump", "binary"],
+        "re_binary_diff" => &["old_path", "new_path"],
         _ => &["path"],
     }
 }

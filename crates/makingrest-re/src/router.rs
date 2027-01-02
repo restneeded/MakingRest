@@ -4,6 +4,7 @@ mod case;
 mod compose;
 
 use crate::analysis::{Analysis, DecompileRequest, DirectAnalysis};
+use crate::bindiff::{self, DiffBuild};
 use crate::crash::{self, CrashAnalysis, Site};
 use crate::crashlogs::{self, LogQuery};
 use crate::managed_log::{self, ManagedLog};
@@ -23,11 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Every analysis tool the toolpack offers, in the order the model sees them.
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 15] = [
     "re_probe",
     "re_inspect",
     "re_search",
     "re_decompile",
+    "re_binary_diff",
     "re_evidence",
     "re_evidence_query",
     "re_crash_analyze",
@@ -182,6 +184,28 @@ fn operation_specs() -> Vec<ReSpec> {
                     "limit": limit,
                 }),
                 &["path"],
+            ),
+        },
+        ReSpec {
+            name: "re_binary_diff",
+            description: "Compare the functions of two native builds (Zword, static). summary: counts and most changed; unmatched: several equal candidates; pair: one function's code and pseudocode changes. Rows have names, RVAs, stable ids, basis, similarity, and confidence. Matches are inferred; `partial` says what was missed.",
+            parameters: object(
+                json!({
+                    "old_path": {"type": "string"},
+                    "new_path": {"type": "string"},
+                    "old_sha256": {"type": "string", "description": "Refuse any other file."},
+                    "new_sha256": {"type": "string"},
+                    "view": {"type": "string", "enum": bindiff::VIEWS},
+                    "function": {"type": "string", "description": "For pair: name, VA, RVA, or a row's id."},
+                    "side": {"type": "string", "enum": ["old", "new"], "description": "Build of function, from, and to. Default old; new for added."},
+                    "name_contains": {"type": "string"},
+                    "from": {"type": "string", "description": "VA or RVA."},
+                    "to": {"type": "string"},
+                    "detail": {"type": "string", "enum": ["brief", "full"]},
+                    "offset": {"type": "integer", "description": "From next_offset."},
+                    "limit": {"type": "integer", "description": "Default 32, max 256."},
+                }),
+                &["old_path", "new_path"],
             ),
         },
         ReSpec {
@@ -501,6 +525,7 @@ impl ReToolkit {
             "re_inspect" => self.re_inspect(&mut inner, args, workdir, cancel),
             "re_search" => self.re_search(&mut inner, args, workdir, cancel),
             "re_decompile" => self.re_decompile(&mut inner, args, workdir, cancel),
+            "re_binary_diff" => self.re_binary_diff(&mut inner, args, workdir, cancel),
             "re_evidence" => self.re_evidence(&mut inner, args, workdir),
             "re_evidence_query" => self.re_evidence_query(&mut inner, args),
             "re_crash_analyze" => self.re_crash_analyze(&mut inner, args, workdir),
@@ -652,6 +677,48 @@ impl ReToolkit {
         };
         let value = self.engine.decompile(&req, cancel)?;
         Ok(self.spilled(inner, "re_decompile", &value))
+    }
+
+    fn re_binary_diff(
+        &self,
+        inner: &mut Inner,
+        args: &Value,
+        workdir: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        bindiff::check(args)?;
+        let mut notes = Vec::new();
+        let mut build = |side: &str| -> Result<DiffBuild, String> {
+            // Hashed on every call: a page must be about the same bytes as the one before.
+            let path = resolve(workdir, str_arg(args, &format!("{side}_path"))?);
+            inner.probes.remove(&path);
+            let (_, target, probe) = self.probe_target(inner, workdir, &path.to_string_lossy())?;
+            if probe.kind == TargetKind::DotnetAssembly {
+                notes.push(format!(
+                    "{side} is a .NET assembly: only its native code is compared, not its IL methods"
+                ));
+            }
+            inner.current = Some(probe.sha256.clone());
+            Ok(DiffBuild::new(target, &probe.sha256))
+        };
+        let old = build("old")?;
+        let new = build("new")?;
+        let req = bindiff::request(args, old, new)?;
+        let mut value = self.engine.binary_diff(&req, cancel)?;
+        if !notes.is_empty() {
+            value["notes"] = json!(notes);
+        }
+        // An outline may leave out where the page is, so it is put beside the preview.
+        let page = bindiff::page(&value);
+        let given = inner.budget;
+        let cap = given.unwrap_or(self.spill.cap());
+        inner.budget = Some(cap.saturating_sub(page.to_string().len() + 8));
+        let (mut out, capped) = self.spilled_with(inner, "re_binary_diff", &value);
+        inner.budget = given;
+        if capped.handle.is_some() {
+            out["result"]["page"] = page;
+        }
+        Ok(out)
     }
 
     fn re_evidence(
@@ -2005,6 +2072,42 @@ mod tests {
             }
         }
 
+        /// Seventy equal functions, paged as Zword pages them.
+        fn binary_diff(
+            &self,
+            req: &bindiff::BinaryDiffRequest,
+            _cancel: &dyn Fn() -> bool,
+        ) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("binary_diff:{}", req.view));
+            let total = 70;
+            let offset = req.args["offset"].as_u64().unwrap_or(0).min(total);
+            let end = (offset + req.args["limit"].as_u64().unwrap_or(32)).min(total);
+            let rows: Vec<Value> = (offset..end)
+                .map(|i| {
+                    let at = |base: u64| {
+                        json!({"address": format!("{:#x}", 0x1_4000_0000 + base + i * 16), "name": format!("Keep{i}")})
+                    };
+                    json!({"basis": "name", "similarity": 1000, "confidence": 1000, "old": at(0x1000), "new": at(0x2000)})
+                })
+                .collect();
+            bindiff::shape(
+                req,
+                json!({
+                    "status": "partial",
+                    "partial": ["old_function_index_partial: bounded"],
+                    "old": {"binary_id": req.old.sha256},
+                    "new": {"binary_id": req.new.sha256},
+                    "total": total,
+                    "offset": offset,
+                    "next_offset": (end < total).then_some(end),
+                    "rows": rows,
+                }),
+            )
+        }
+
         fn counters(&self) -> AnalysisCounters {
             *self.stats.lock().unwrap()
         }
@@ -2088,6 +2191,58 @@ mod tests {
         assert!(!ok);
         assert!(out.as_str().unwrap().contains("unknown view"), "{out}");
         assert_eq!(f.kit.stats().analysis_runs, 0);
+    }
+
+    #[test]
+    fn a_binary_diff_pages_and_spills_without_losing_its_place() {
+        let f = fixture(64 * 1024);
+        let mut newer = tiny_pe(false);
+        *newer.last_mut().unwrap() ^= 1;
+        std::fs::write(f.dir.path().join("new.exe"), newer).unwrap();
+        let ask = |f: &Fixture, offset: u64, limit: u64| {
+            let (ok, out) = call(
+                f,
+                "re_binary_diff",
+                json!({"old_path": "game.exe", "new_path": "new.exe", "view": "identical",
+                    "offset": offset, "limit": limit}),
+            );
+            assert!(ok, "{out}");
+            out["result"].clone()
+        };
+        let (mut offset, mut sizes, mut ids) = (0, Vec::new(), std::collections::HashSet::new());
+        loop {
+            let page = ask(&f, offset, 32);
+            let rows = page["rows"].as_array().unwrap();
+            sizes.push(rows.len());
+            ids.extend(
+                rows.iter()
+                    .map(|r| r["old"]["id"].as_str().unwrap().to_string()),
+            );
+            assert_ne!(page["old"]["binary_id"], page["new"]["binary_id"]);
+            match page["next_offset"].as_u64() {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(sizes, [32, 32, 6]);
+        assert_eq!(ids.len(), 70);
+        // A page that ends exactly at the last row names no next one.
+        assert!(ask(&f, 0, 70)["next_offset"].is_null());
+        assert!(ask(&f, 70, 32)["rows"].as_array().unwrap().is_empty());
+
+        let small = fixture(2048);
+        std::fs::write(small.dir.path().join("new.exe"), tiny_pe(false)).unwrap();
+        let out = small.kit.call(
+            "re_binary_diff",
+            &json!({"old_path": "game.exe", "new_path": "new.exe", "view": "identical"}),
+            small.dir.path(),
+            &never,
+        );
+        assert!(out.ok && out.content.len() <= 2048, "{}", out.content);
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(value["result"]["page"]["next_offset"], 32, "{value}");
+        assert_eq!(value["result"]["page"]["status"], "partial");
+        assert!(out.content.contains("rs_"), "{}", out.content);
     }
 
     #[test]
@@ -2286,7 +2441,7 @@ mod tests {
             .iter()
             .map(|s| s.name.len() + s.description.len() + s.parameters.to_string().len())
             .sum();
-        assert!(bytes < 14_000, "{bytes}");
+        assert!(bytes < 15_500, "{bytes}");
     }
 
     #[test]

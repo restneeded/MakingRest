@@ -7,6 +7,7 @@
 //! eval supply a deterministic fake engine, while runs use `DirectAnalysis`.
 
 use crate::backends::AnalysisTools;
+use crate::bindiff::{self, BinaryDiffRequest};
 use crate::crash::Site;
 use crate::dotnet::DotnetAnalysis;
 use crate::managed_log::{LogFrame, LogSymbols};
@@ -60,6 +61,16 @@ pub trait Analysis: Send + Sync + std::fmt::Debug {
     ) -> Result<Value, String>;
     fn decompile(&self, req: &DecompileRequest, cancel: &dyn Fn() -> bool)
     -> Result<Value, String>;
+    /// Compares the functions of two native builds.
+    fn binary_diff(
+        &self,
+        _req: &BinaryDiffRequest,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        Err(bindiff::unavailable(
+            "this analysis engine compares no binaries",
+        ))
+    }
     /// The managed methods in `library`, a local copy of the IL2CPP library that crashed, if
     /// it is the same build. `crashed` is any place in the crashed one.
     fn managed_symbols(&self, _library: &Path, _crashed: &Site) -> Result<ManagedSymbols, Native> {
@@ -1094,6 +1105,15 @@ impl Analysis for DirectAnalysis {
                 Some(managed) if view == "pseudocode" => format!("{managed}; native code: {e}"),
                 _ => e,
             })
+    }
+
+    fn binary_diff(
+        &self,
+        req: &BinaryDiffRequest,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        check_cancel(cancel)?;
+        self.zword.binary_diff(req, cancel)
     }
 
     fn log_symbols(

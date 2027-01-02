@@ -89,7 +89,7 @@ Paths must be full paths with a drive letter, on the game PC. A resume keeps the
 
 ### Binary analysis
 
-Name the file in the goal. dnSpyEx, Zword, and Detect It Easy are bundled. Native code gets pseudocode, function discovery, and callers and callees through Zword; local assembly and direct references remain available as fallbacks.
+Name the file in the goal. dnSpyEx, Zword, and Detect It Easy are bundled. Native code gets pseudocode, function discovery, and callers and callees through Zword; local assembly and direct references remain available as fallbacks. Name two builds of a native program to compare them: which functions changed, moved, were added, or were removed.
 
 ## Memory
 

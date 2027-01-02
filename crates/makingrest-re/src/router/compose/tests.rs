@@ -417,7 +417,7 @@ fn schemas_are_the_tools_own() {
         .iter()
         .map(|op| op["op"].as_str().unwrap())
         .collect();
-    assert_eq!(names, TOOL_NAMES[..10]);
+    assert_eq!(names, TOOL_NAMES[..11]);
     for name in names {
         let args = json!({"op": name});
         let out = f.kit.call(SCHEMA, &args, f.dir.path(), &|| false);

@@ -3,6 +3,7 @@
 //! One stdio server is kept per analysis engine. Its content-addressed store is shared by
 //! all runs, while the model continues to see only MakingRest's compact RE tools.
 
+use crate::bindiff::{self, BinaryDiffRequest};
 use makingrest_static::PeFile;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -176,6 +177,13 @@ struct BinaryStamp {
     id: String,
 }
 
+/// How a tool call ended.
+enum Reply {
+    /// The server refused it, with the content of its error.
+    Refused(Value),
+    Done(Value),
+}
+
 /// A persistent connection to Zword, created only when native analysis needs it.
 #[derive(Debug)]
 pub(crate) struct ZwordAnalysis {
@@ -246,11 +254,6 @@ impl ZwordAnalysis {
         mut args: Value,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        let Some(tool) = &self.tool else {
-            return Err(
-                "Zword MCP is not available; reinstall MakingRest with the Zword payload".into(),
-            );
-        };
         let (path, binary_id) = Self::target(path, &lock(&self.binaries));
         if let Some(object) = args.as_object_mut() {
             object.remove("path");
@@ -261,7 +264,42 @@ impl ZwordAnalysis {
         } else {
             args["path"] = json!(path);
         }
-        args["budget_ms"] = json!(self.timeout.as_millis().min(600_000) as u64);
+        args["budget_ms"] = json!(self.budget_ms());
+        let value = match self.settle(name, &args, cancel, &|value| {
+            self.remember(path.clone(), value);
+        })? {
+            Reply::Done(value) => value,
+            Reply::Refused(content) => return Err(format!("Zword {name}: {content}")),
+        };
+        match value["status"].as_str() {
+            Some("failed" | "unsupported" | "not_found" | "unavailable") => Err(format!(
+                "Zword {name}: {}",
+                value["message"]
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string)
+            )),
+            _ => Ok(value),
+        }
+    }
+
+    fn budget_ms(&self) -> u64 {
+        self.timeout.as_millis().min(600_000) as u64
+    }
+
+    /// Calls a tool until it has an answer and not only a promise of one. `seen` gets every
+    /// answer on the way.
+    fn settle(
+        &self,
+        name: &str,
+        args: &Value,
+        cancel: &dyn Fn() -> bool,
+        seen: &dyn Fn(&Value),
+    ) -> Result<Reply, String> {
+        let Some(tool) = &self.tool else {
+            return Err(
+                "Zword MCP is not available; reinstall MakingRest with the Zword payload".into(),
+            );
+        };
         let deadline = Instant::now() + self.timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -289,7 +327,7 @@ impl ZwordAnalysis {
                 }
             };
             if result["isError"].as_bool() == Some(true) {
-                return Err(format!("Zword {name}: {}", result["content"]));
+                return Ok(Reply::Refused(result["content"].clone()));
             }
             let text = result["content"]
                 .as_array()
@@ -297,24 +335,38 @@ impl ZwordAnalysis {
                 .ok_or_else(|| format!("Zword {name} returned no text result"))?;
             let value: Value = serde_json::from_str(text)
                 .map_err(|e| format!("Zword {name} returned invalid JSON: {e}"))?;
-            self.remember(path.clone(), &value);
+            seen(&value);
             match value["status"].as_str() {
                 Some("preparing" | "busy" | "server_closing") => {
                     std::thread::sleep(Duration::from_millis(
                         value["retry_after_ms"].as_u64().unwrap_or(25).min(250),
                     ));
                 }
-                Some("failed" | "unsupported" | "not_found" | "unavailable") => {
-                    return Err(format!(
-                        "Zword {name}: {}",
-                        value["message"].as_str().unwrap_or(text)
-                    ));
-                }
-                _ => return Ok(value),
+                _ => return Ok(Reply::Done(value)),
             }
             if cancel() {
                 return Err("Zword analysis was cancelled".into());
             }
+        }
+    }
+
+    /// Compares two binaries. Both are given by path each time, so that the answer is always
+    /// about the files as they are now.
+    pub(crate) fn binary_diff(
+        &self,
+        req: &BinaryDiffRequest,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        if self.tool.is_none() {
+            return Err(bindiff::unavailable("it needs Zword"));
+        }
+        let mut args = req.args.clone();
+        args["budget_ms"] = json!(self.budget_ms());
+        // The compact tool set the server runs with reaches this tool only by name.
+        let call = json!({"name": "diff_binaries", "arguments": args});
+        match self.settle("invoke_tool", &call, cancel, &|_| ())? {
+            Reply::Done(value) => bindiff::shape(req, value),
+            Reply::Refused(content) => Err(bindiff::refused(req, &content)),
         }
     }
 

@@ -713,6 +713,25 @@ fn reverse_engineering_errors_are_envelopes() {
                 "UnsupportedTarget",
                 false,
             ),
+            ("re_binary_diff", json!({}), INVALID, false),
+            (
+                "re_binary_diff",
+                json!({"old_path": "a.txt", "new_path": "a.txt", "view": "pair"}),
+                INVALID,
+                false,
+            ),
+            (
+                "re_binary_diff",
+                json!({"old_path": "a.txt", "new_path": "none.dll"}),
+                "NotFound",
+                false,
+            ),
+            (
+                "re_binary_diff",
+                json!({"old_path": "a.txt", "new_path": "a.txt", "old_sha256": "0000000000000000"}),
+                "WrongBinary",
+                false,
+            ),
             ("re_evidence", json!({}), INVALID, false),
             ("re_evidence", json!({"handle": "rs_x"}), "NotFound", false),
             (

@@ -388,6 +388,7 @@ fn a_declared_engine_keeps_every_other_choice_of_the_profile() {
                         "re_inspect",
                         "re_search",
                         "re_decompile",
+                        "re_binary_diff",
                         "re_evidence",
                         "re_evidence_query",
                         "re_crash_analyze",
@@ -3230,6 +3231,7 @@ fn a_planner_can_probe_the_workbench_but_delegates_changes() {
         .description;
     assert!(workbench.contains("Read workbench targets"), "{workbench}");
     assert!(planner_tool_kept("re_probe"));
+    assert!(planner_tool_kept("re_binary_diff"));
     assert!(planner_tool_kept("re_evidence"));
     assert!(planner_tool_kept("re_evidence_query"));
     assert!(planner_tool_kept("re_analysis_case"));

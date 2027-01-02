@@ -26,7 +26,10 @@ pub fn classify(message: &str) -> Failure {
             "correct the step the message names, then call again; re_analysis_schema gives each operation's arguments",
             false,
         )
-    } else if message.starts_with("malformed case ") || message.starts_with("malformed job ") {
+    } else if message.starts_with("malformed case ")
+        || message.starts_with("malformed job ")
+        || message.starts_with("malformed diff ")
+    {
         (
             "InvalidArgument",
             "correct the argument the message names, then call again",
@@ -108,6 +111,36 @@ pub fn classify(message: &str) -> Failure {
         (
             "DiffTooLarge",
             "name fewer fields in `compare` and `select`, or save a filtered query of each side and compare those",
+            false,
+        )
+    } else if message.starts_with("binary diff wrong binary") {
+        (
+            "WrongBinary",
+            "give two builds of the same program, format, and architecture, with the hashes re_probe shows for them",
+            false,
+        )
+    } else if message.starts_with("binary diff corrupt target") {
+        (
+            "CorruptTarget",
+            "get a complete copy of the file; re_probe shows its size and hash",
+            false,
+        )
+    } else if message.starts_with("binary diff unsupported target") {
+        (
+            "UnsupportedTarget",
+            "re_binary_diff compares native PE, ELF, and Mach-O files; see what each file is with re_probe",
+            false,
+        )
+    } else if message.starts_with("binary diff ambiguous function") {
+        (
+            "Ambiguous",
+            "view `unmatched` lists the candidates of both builds; read them with re_decompile",
+            false,
+        )
+    } else if message.starts_with("binary diff found no ") {
+        (
+            "NotFound",
+            "find it with re_search kind `procedures` on that build, or set `side`; read an added or removed function with re_decompile",
             false,
         )
     } else if has(&["was cancelled"]) {

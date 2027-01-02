@@ -151,13 +151,14 @@ const RETIRED_CAPABILITIES: [&str; 2] = ["analysis_call_graph", "memory_ce_bridg
 const RETIRED_RE_TOOL: &str = "re_trace";
 const RETIRED_HELPER: &str = "ce";
 /// The tools added since profiles were first stored.
-const ADDED_RE_TOOLS: [&str; 6] = [
+const ADDED_RE_TOOLS: [&str; 7] = [
     "re_evidence_query",
     "re_analysis_case",
     "re_analysis_schema",
     "re_analysis_compose",
     "re_analysis_start",
     "re_analysis_collect",
+    "re_binary_diff",
 ];
 
 /// A profile as stored, before retired names are dropped.
@@ -286,11 +287,12 @@ pub struct ProfileItem {
 }
 
 /// All analysis tools, in display order.
-pub const ALL_RE_TOOLS: [&str; 14] = [
+pub const ALL_RE_TOOLS: [&str; 15] = [
     "re_probe",
     "re_inspect",
     "re_search",
     "re_decompile",
+    "re_binary_diff",
     "re_evidence",
     "re_evidence_query",
     "re_crash_analyze",
@@ -1057,7 +1059,7 @@ mod tests {
             let p = resolve(&inputs(Mode::External, engine.clone()));
             assert_eq!(
                 p.re_tools.len(),
-                14,
+                15,
                 "engine {:?}: {:?}",
                 engine,
                 p.re_tools
@@ -1073,6 +1075,7 @@ mod tests {
                 "re_inspect",
                 "re_search",
                 "re_decompile",
+                "re_binary_diff",
                 "re_evidence",
                 "re_evidence_query",
                 "re_crash_analyze",
@@ -1103,14 +1106,14 @@ mod tests {
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::DotNet);
-        assert_eq!(p.re_tools.len(), 14);
+        assert_eq!(p.re_tools.len(), 15);
 
         // A named engine wins over the target kind.
         let mut i = inputs(Mode::External, Some(EngineFamily::UnityIl2Cpp));
         i.target_kind = Some(TargetKindHint::DotNet);
         let p = resolve(&i);
         assert_eq!(p.target_kind, TargetKindHint::UnityIl2Cpp);
-        assert_eq!(p.re_tools.len(), 14);
+        assert_eq!(p.re_tools.len(), 15);
 
         assert_eq!(TargetKindHint::parse("pe"), Some(TargetKindHint::NativePe));
         assert_eq!(
@@ -1151,7 +1154,7 @@ mod tests {
         assert!(ids.contains(&"overlay_menu"));
         assert!(ids.contains(&"desktop_capture"));
         assert!(ids.contains(&"desktop_control"));
-        assert_eq!(v.tool_count, 14);
+        assert_eq!(v.tool_count, 15);
     }
 
     #[test]
@@ -1209,7 +1212,7 @@ mod tests {
         let v = view(&p);
         assert_eq!(v.mode, Mode::Dma);
         assert_eq!(v.engine, EngineFamily::Unreal);
-        assert_eq!(v.tool_count, 14);
+        assert_eq!(v.tool_count, 15);
         let group_ids: Vec<&str> = v.groups.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(group_ids, ["analysis", "memory", "build", "extras"]);
         assert!(v.groups[0].items.iter().any(|i| i.id == "analysis_native"));
@@ -1340,11 +1343,12 @@ mod tests {
     ];
 
     /// The analysis tools every run is offered, whatever is known about its target.
-    const STABLE_RE_TOOLS: [&str; 14] = [
+    const STABLE_RE_TOOLS: [&str; 15] = [
         "re_probe",
         "re_inspect",
         "re_search",
         "re_decompile",
+        "re_binary_diff",
         "re_evidence",
         "re_evidence_query",
         "re_crash_analyze",
