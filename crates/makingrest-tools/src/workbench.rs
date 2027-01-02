@@ -216,8 +216,8 @@ fn take_cap(tokens: &mut Vec<String>) -> Result<usize, ToolFailure> {
     Ok(cap)
 }
 
-/// Options that name what the helper only reads: a file, or for `--entry` a value in memory,
-/// whose module may be given by its path.
+/// Options that name what the helper only reads: a file or folder, or for `--entry` a value
+/// in memory, whose module may be given by its path.
 pub(crate) const INPUTS: &[&str] = &[
     "--file",
     "--batch-file",
@@ -226,6 +226,13 @@ pub(crate) const INPUTS: &[&str] = &[
     "--manifest",
     "--old-dump",
     "--new-dump",
+    "--layout",
+    "--from-artifacts",
+    "--to-artifacts",
+    "--from-models",
+    "--to-models",
+    "--from-offsets",
+    "--to-offsets",
 ];
 
 /// Whether an argument other than an input file names MakingRest's state folder. What the
@@ -938,6 +945,60 @@ mod tests {
             assert!(out.ok && out.content.contains("ran"), "{}", out.content);
         }
         assert_eq!(std::fs::read_to_string(&goals).unwrap(), "keep");
+    }
+
+    #[test]
+    fn layout_and_reconcile_inputs_are_read_from_protected_folders_and_outputs_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let [state, game, work] = ["state", "game", "work"].map(|name| dir.path().join(name));
+        for folder in [&state, &game, &work] {
+            std::fs::create_dir_all(folder.join("data")).unwrap();
+        }
+        let profile = profile(Mode::External);
+        let tools = Toolbox::standard().with_workbench(&profile);
+        let mut ctx = ToolContext::new(&work);
+        ctx.game_dir = Some(game.clone());
+        ctx.workbench = Some(context_for(
+            fake_helper(dir.path(), "echo ran"),
+            &state,
+            state.join("runs/r/workbench"),
+            None,
+            profile,
+        ));
+        let run =
+            |command: &str| tools.call(&ctx, "workbench", &json!({"command": command}).to_string());
+        for (folder, code) in [(&state, "StateProtected"), (&game, "GameReadOnly")] {
+            let path = folder.join("data").display().to_string();
+            let forms = |flag: &str| [format!("{flag} '{path}'"), format!("'{flag}={path}'")];
+            for (command, flag) in [
+                ("mem object", "--layout"),
+                ("db reconcile", "--from-artifacts"),
+                ("db reconcile", "--to-artifacts"),
+                ("db reconcile", "--from-models"),
+                ("db reconcile", "--to-models"),
+                ("db reconcile", "--from-offsets"),
+                ("db reconcile", "--to-offsets"),
+            ] {
+                for input in forms(flag) {
+                    let read = format!("{command} {input}");
+                    let out = run(&read);
+                    assert!(
+                        out.ok && out.content.contains("ran"),
+                        "{read}: {}",
+                        out.content
+                    );
+                    // Reading from there does not let the same command write there.
+                    for output in forms("--out") {
+                        let out = run(&format!("{read} {output}"));
+                        crate::failure::check::error(&out, code, false);
+                    }
+                }
+            }
+            for output in forms("--out") {
+                let out = run(&format!("db export {output}"));
+                crate::failure::check::error(&out, code, false);
+            }
+        }
     }
 
     #[cfg(windows)]
