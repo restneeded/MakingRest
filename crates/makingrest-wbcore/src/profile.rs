@@ -160,6 +160,8 @@ const ADDED_RE_TOOLS: [&str; 7] = [
     "re_analysis_collect",
     "re_binary_diff",
 ];
+/// The helper families added since profiles were first stored.
+const ADDED_HELPERS: [&str; 2] = ["artifact", "render"];
 
 /// A profile as stored, before retired names are dropped.
 #[derive(Deserialize)]
@@ -214,11 +216,19 @@ impl TryFrom<StoredProfile> for ToolProfile {
         if held_all {
             re_tools = current.re_tools.clone();
         }
-        let helper_commands = without(
+        let mut helper_commands = without(
             stored.helper_commands,
             RETIRED_HELPER,
             &current.helper_commands,
         );
+        // Likewise for the helper families of its mode.
+        let held_all = current
+            .helper_commands
+            .iter()
+            .all(|name| ADDED_HELPERS.contains(&name.as_str()) || helper_commands.contains(name));
+        if held_all {
+            helper_commands = current.helper_commands.clone();
+        }
 
         // The notes of such a profile tell the model to use what was dropped. Each one is
         // replaced with what this version says on the same subject.
@@ -340,7 +350,7 @@ pub fn resolve(inputs: &ProfileInputs) -> ToolProfile {
 
     let mut helper: Vec<&str> = vec![
         "payload", "target", "session", "db", "static", "dump", "menu", "build", "launch",
-        "verify", "mode",
+        "verify", "mode", "artifact", "render",
     ];
     match inputs.mode {
         Mode::External => {
@@ -810,10 +820,11 @@ pub fn update_note(profile: &ToolProfile) -> String {
             concat!("Unreal: dump run/import with that engine.", unreal_rigs!())
         }
     };
+    // The note names the anti-cheat before this, so this says only what follows from it.
     let extra = match profile.anti_cheat {
-        AntiCheatClass::Kernel => " Anti-cheat is kernel: DMA mode is recommended.",
-        AntiCheatClass::DmaAware => " Anti-cheat is DMA-aware: DMA mode is recommended.",
-        AntiCheatClass::UserMode => " Anti-cheat is user-mode: process reads are acceptable.",
+        AntiCheatClass::Kernel => " DMA mode is recommended.",
+        AntiCheatClass::DmaAware => " DMA mode is recommended.",
+        AntiCheatClass::UserMode => " Process reads are acceptable.",
         AntiCheatClass::None | AntiCheatClass::Unknown => "",
     };
     let mut note = format!(
@@ -881,9 +892,7 @@ pub fn prompt_block(profile: &ToolProfile) -> String {
     }
     text.push_str("- Save every address, signature, struct, and field with its source.\n");
     text.push_str("- Read by module+RVA where possible. Use `mem ptr` for pointer chains, `mem struct` for layouts; never guess offsets.\n");
-    text.push_str(
-        "- If `verify number` (polls the screen) fails, revert through the configured action.\n",
-    );
+    text.push_str("- If `verify number` fails, revert through the configured action.\n");
     text.push_str("- Native and managed analysis tools remain available.\n");
     text
 }
@@ -1377,7 +1386,7 @@ mod tests {
     fn assert_helper_families(p: &ToolProfile) {
         let mut expected = vec![
             "payload", "target", "session", "db", "static", "dump", "menu", "build", "launch",
-            "verify", "mode", "mem",
+            "verify", "mode", "artifact", "render", "mem",
         ];
         if p.mode == Mode::Dma {
             expected.extend(["dma", "agent"]);
@@ -1609,6 +1618,54 @@ mod tests {
             for part in unreal.iter().chain(&source) {
                 assert!(!text.contains(part), "{part}: {text}");
             }
+        }
+    }
+
+    /// A current profile of `mode`, read back with `helpers` stored as its helper list.
+    fn read_with_helpers(mode: Mode, helpers: &[String]) -> ToolProfile {
+        let mut stored = serde_json::to_value(resolve(&inputs(mode, None))).unwrap();
+        stored["helper_commands"] = serde_json::json!(helpers);
+        serde_json::from_value(stored).unwrap()
+    }
+
+    #[test]
+    fn every_mode_resolves_the_artifact_and_render_helpers() {
+        for mode in MODES {
+            let p = resolve(&inputs(mode, None));
+            for family in ["artifact", "render"] {
+                let given = p.helper_commands.iter().filter(|f| *f == family).count();
+                assert_eq!(given, 1, "{mode} {family}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_complete_stored_helper_list_gains_the_added_helpers() {
+        for mode in MODES {
+            let current = resolve(&inputs(mode, None));
+            let mut helpers = current.helper_commands.clone();
+            helpers.retain(|f| f != "artifact" && f != "render");
+            assert_eq!(helpers.len(), current.helper_commands.len() - 2, "{mode}");
+            assert_eq!(read_with_helpers(mode, &helpers), current, "{mode}");
+
+            // Also when it still holds the retired family.
+            helpers.push("ce".into());
+            let read = read_with_helpers(mode, &helpers);
+            assert_eq!(read.helper_commands, current.helper_commands, "{mode}");
+
+            // One family short of complete is a choice, and is kept as stored.
+            helpers.retain(|f| f != "ce" && f != "menu");
+            let read = read_with_helpers(mode, &helpers);
+            assert_eq!(read.helper_commands, helpers, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_reduced_stored_helper_list_only_loses_the_retired_helper() {
+        for mode in MODES {
+            let helpers = ["target", "ce", "build"].map(String::from);
+            let read = read_with_helpers(mode, &helpers);
+            assert_eq!(read.helper_commands, ["target", "build"], "{mode}");
         }
     }
 
