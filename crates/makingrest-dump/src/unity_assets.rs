@@ -14,7 +14,9 @@
 //! | `Transform`, `RectTransform` | `FILE/object:PATH_ID` | `path_id`, `position`, `rotation`, `scale`, `active`, `children`, `typetree`, `parent`, `game_object`, `unresolved_children` |
 //! | `SkinnedMeshRenderer` | `FILE/object:PATH_ID` | `path_id`, `active`, `bones`, `typetree`, `game_object`, `transform`, `mesh`, `root_bone`, `unresolved_bones`, `unresolved_bone_count`, `invalid`, `bind_poses` |
 //! | `Mesh` | `FILE/object:PATH_ID` | `path_id`, `bind_poses`, `bone_name_hashes`, `skin_sha256`, `typetree` |
-//! | `renderer_variant` | `FILE/object:PATH_ID/variant:SHA256` | `file_sha256`, `renderer_path_id`, `mesh`, `mesh_file_sha256`, `skin_sha256`, `bones` |
+//! | `renderer_variant` | `FILE/object:PATH_ID/variant:SHA256` | `file_sha256`, `renderer_path_id`, `mesh`, `mesh_file_sha256`, `skin_sha256`, `avatar`, `bones` |
+//! | `Avatar` | `FILE/object:PATH_ID` | bounded HumanDescription skeleton/human mappings and generic status |
+//! | `Animator` | `FILE/object:PATH_ID` | GameObject, Transform, and Avatar links |
 //!
 //! The hash in a key is that of the serialized file as it is unpacked. So a key stays the same
 //! when a bundle is renamed or packed in another way, and changes with any content. A second file
@@ -75,6 +77,7 @@ const TRANSFORM: i32 = 4;
 const MESH: i32 = 43;
 const SKINNED_MESH_RENDERER: i32 = 137;
 const RECT_TRANSFORM: i32 = 224;
+const AVATAR: i32 = 90;
 /// How many unresolved children of one Transform or bones of one renderer are listed, and classes
 /// of one file counted.
 const MAX_LISTED: usize = 64;
@@ -190,6 +193,8 @@ struct File {
     transforms: Vec<TransformObject>,
     renderers: Vec<Renderer>,
     meshes: Vec<Mesh>,
+    avatars: Vec<Avatar>,
+    animators: Vec<Animator>,
     failed: Vec<FailedObject>,
     /// The class of each object that a pointer of any file could mean.
     targets: Vec<(i64, i32)>,
@@ -279,6 +284,45 @@ impl Mesh {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Avatar {
+    path_id: i64,
+    class_id: i32,
+    stripped: bool,
+    typetree: String,
+    name: String,
+    tos: Vec<(u32, String)>,
+    human: Vec<HumanBone>,
+    skeleton: Vec<SkeletonBone>,
+    root_motion_bone_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanBone {
+    bone_name: String,
+    human_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkeletonBone {
+    name: String,
+    parent_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Animator {
+    path_id: i64,
+    class_id: i32,
+    stripped: bool,
+    typetree: String,
+    game_object: Pointer,
+    avatar: Pointer,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FailedObject {
     path_id: i64,
     class_id: i32,
@@ -333,7 +377,7 @@ pub fn parse(output: &[u8]) -> WbResult<UnityAssets> {
         adapter: Adapter {
             name: "unity-assets".into(),
             // The first number changes whenever the same output gives another graph.
-            version: format!("2+{}", output.decoder),
+            version: format!("3+{}", output.decoder),
         },
         graph,
     })
@@ -373,6 +417,8 @@ enum Object<'a> {
     Transform(&'a TransformObject),
     Renderer(&'a Renderer),
     Mesh(&'a Mesh),
+    Avatar(&'a Avatar),
+    Animator(&'a Animator),
     Failed(&'a FailedObject),
 }
 
@@ -383,6 +429,8 @@ impl Object<'_> {
             Self::Transform(one) => one.class_id,
             Self::Renderer(one) => one.class_id,
             Self::Mesh(one) => one.class_id,
+            Self::Avatar(one) => one.class_id,
+            Self::Animator(one) => one.class_id,
             Self::Failed(one) => one.class_id,
         }
     }
@@ -392,6 +440,7 @@ impl Object<'_> {
 type Id = (usize, i64);
 
 /// What a pointer that is not null means.
+#[derive(PartialEq, Eq)]
 enum Target {
     /// It is a node, even if it was not read.
     Node(Id),
@@ -436,6 +485,16 @@ impl<'a> Files<'a> {
             objects.extend(all);
             let all = file.meshes.iter().map(|one| {
                 let object = Object::Mesh(one);
+                ((at, one.path_id), object)
+            });
+            objects.extend(all);
+            let all = file.avatars.iter().map(|one| {
+                let object = Object::Avatar(one);
+                ((at, one.path_id), object)
+            });
+            objects.extend(all);
+            let all = file.animators.iter().map(|one| {
+                let object = Object::Animator(one);
                 ((at, one.path_id), object)
             });
             objects.extend(all);
@@ -550,6 +609,53 @@ fn owned(files: &Files) -> HashMap<Id, Vec<Id>> {
     owned
 }
 
+fn object_transform(
+    files: &Files,
+    at: usize,
+    pointer: Pointer,
+    owned: &HashMap<Id, Vec<Id>>,
+) -> Option<Id> {
+    let Target::Node(owner) = files.find(at, pointer, &[GAME_OBJECT]) else {
+        return None;
+    };
+    match owned.get(&owner).map_or(&[][..], Vec::as_slice) {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+fn renderer_avatar(
+    files: &Files,
+    at: usize,
+    renderer: &Renderer,
+    owned: &HashMap<Id, Vec<Id>>,
+    parents: &HashMap<Id, Id>,
+) -> Option<Id> {
+    let mut transform = object_transform(files, at, renderer.game_object, owned)?;
+    let mut found = None;
+    loop {
+        for (file_at, file) in files.files.iter().enumerate() {
+            for animator in &file.animators {
+                if object_transform(files, file_at, animator.game_object, owned) != Some(transform)
+                {
+                    continue;
+                }
+                let Target::Node(avatar) = files.find(file_at, animator.avatar, &[AVATAR]) else {
+                    continue;
+                };
+                if found.is_some_and(|old| old != avatar) {
+                    return None;
+                }
+                found = Some(avatar);
+            }
+        }
+        match parents.get(&transform) {
+            Some(parent) => transform = *parent,
+            None => return found,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Builder {
     nodes: Vec<Node>,
@@ -635,8 +741,12 @@ fn project(decoded: Decoded) -> Projection {
         out.file(&files, at);
         out.objects(&files, at, &parents, &loops);
         out.meshes(&files, at);
+        out.avatars(&files, at, &owned, &parents);
+        for one in &files.files[at].animators {
+            out.animator(&files, at, one, &owned);
+        }
         for one in &files.files[at].renderers {
-            out.renderer(&files, at, one, &owned);
+            out.renderer(&files, at, one, &owned, &parents);
         }
     }
     out.children(&files, &parents);
@@ -832,7 +942,123 @@ impl Builder {
         }
     }
 
-    fn renderer(&mut self, files: &Files, at: usize, one: &Renderer, owned: &HashMap<Id, Vec<Id>>) {
+    fn avatars(
+        &mut self,
+        files: &Files,
+        at: usize,
+        owned: &HashMap<Id, Vec<Id>>,
+        parents: &HashMap<Id, Id>,
+    ) {
+        for one in &files.files[at].avatars {
+            let id = (at, one.path_id);
+            let key = files.key(id);
+            self.node(
+                &key,
+                "Avatar",
+                &one.name,
+                json!({
+                    "path_id": one.path_id,
+                    "human_bones": one.human.len(),
+                    "skeleton_bones": one.skeleton.len(),
+                    "skeleton": one.skeleton.iter().take(MAX_LISTED).map(|bone| json!({"name": bone.name, "parent_name": bone.parent_name})).collect::<Vec<_>>(),
+                    "tos_entries": one.tos.len(),
+                    "generic": one.human.is_empty(),
+                    "root_motion_bone_name": one.root_motion_bone_name,
+                    "typetree": one.typetree,
+                    "stripped": one.stripped.then_some(true),
+                }),
+            );
+            for (ordinal, human) in one.human.iter().enumerate() {
+                let mut matches = Vec::new();
+                for (file_at, file) in files.files.iter().enumerate() {
+                    for animator in &file.animators {
+                        if files.find(file_at, animator.avatar, &[AVATAR]) != Target::Node(id) {
+                            continue;
+                        }
+                        let Some(root) =
+                            object_transform(files, file_at, animator.game_object, owned)
+                        else {
+                            continue;
+                        };
+                        for (transform_at, transform_file) in files.files.iter().enumerate() {
+                            for transform in &transform_file.transforms {
+                                let transform_id = (transform_at, transform.path_id);
+                                let Target::Node(game) =
+                                    files.find(transform_at, transform.game_object, &[GAME_OBJECT])
+                                else {
+                                    continue;
+                                };
+                                let Object::Game(game) = files.objects[&game] else {
+                                    continue;
+                                };
+                                if game.name != human.bone_name {
+                                    continue;
+                                }
+                                let mut ancestor = Some(transform_id);
+                                while let Some(current) = ancestor {
+                                    if current == root {
+                                        matches.push(transform_id);
+                                        break;
+                                    }
+                                    ancestor = parents.get(&current).copied();
+                                }
+                            }
+                        }
+                    }
+                }
+                matches.sort_unstable();
+                matches.dedup();
+                if let [target] = matches.as_slice() {
+                    self.edge(&key, "human_bone", &files.key(*target), ordinal);
+                } else {
+                    self.diagnostics.add(
+                        Code::UnresolvedReference,
+                        key.clone(),
+                        format!(
+                            "human bone {} has {} matching Transforms",
+                            human.human_name,
+                            matches.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn animator(&mut self, files: &Files, at: usize, one: &Animator, owned: &HashMap<Id, Vec<Id>>) {
+        let key = files.key((at, one.path_id));
+        let (_, game_object) = self.link(
+            files,
+            at,
+            &key,
+            ("game_object", "GameObject"),
+            one.game_object,
+            &[GAME_OBJECT],
+        );
+        let (_, avatar) = self.link(files, at, &key, ("avatar", "Avatar"), one.avatar, &[AVATAR]);
+        self.node(
+            &key,
+            "Animator",
+            "",
+            json!({
+                "path_id": one.path_id,
+                "game_object": game_object,
+                "avatar": avatar,
+                "transform_linked": object_transform(files, at, one.game_object, owned).is_some(),
+                "typetree": one.typetree,
+                "stripped": one.stripped.then_some(true),
+            }),
+        );
+    }
+
+    fn renderer(
+        &mut self,
+        files: &Files,
+        at: usize,
+        one: &Renderer,
+        owned: &HashMap<Id, Vec<Id>>,
+        parents: &HashMap<Id, Id>,
+    ) {
         let key = files.key((at, one.path_id));
         let (mut name, mut active, mut transform) = ("", None, None);
         let (owner, game_object) = self.link(
@@ -921,6 +1147,10 @@ impl Builder {
         }
 
         let file_sha256 = &files.files[at].sha256;
+        let avatar = renderer_avatar(files, at, one, owned, parents);
+        if let Some(avatar) = avatar {
+            self.edge(&key, "avatar", &files.key(avatar), 0);
+        }
         let mesh_file = mesh_id.map(|(file, _)| &files.files[file].sha256);
         let skin_sha256 = skin.map(Mesh::skin_sha256);
         let identity = json!([
@@ -929,7 +1159,8 @@ impl Builder {
             one.mesh,
             mesh_file,
             skin_sha256,
-            one.bones
+            one.bones,
+            avatar,
         ]);
         let variant = format!(
             "{key}/variant:{}",
@@ -945,10 +1176,14 @@ impl Builder {
                 "mesh": {"file_id": one.mesh.0, "path_id": one.mesh.1},
                 "mesh_file_sha256": mesh_file,
                 "skin_sha256": skin_sha256,
+                "avatar": avatar.map(|id| files.key(id)),
                 "bones": one.bones.len(),
             }),
         );
         self.edge(&key, "variant", &variant, 0);
+        if let Some(avatar) = avatar {
+            self.edge(&variant, "avatar", &files.key(avatar), 0);
+        }
     }
 
     /// Adds the edges of the bones that are nodes, and returns what to say about the others.

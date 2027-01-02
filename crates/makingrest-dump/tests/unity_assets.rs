@@ -402,6 +402,27 @@ fn a_mesh_can_be_in_another_file_of_the_bundle() {
 }
 
 #[test]
+fn avatars_keep_unique_human_mappings_and_generic_rigs() {
+    let out = output("avatars.assets");
+    let graph = graph_of(&out).graph;
+    let human = object(&graph, &out, 0, 31);
+    assert_eq!(human.properties["human_bones"], 1);
+    assert_eq!(to(&graph, &human.key, "human_bone"), [12]);
+    let generic = object(&graph, &out, 0, 32);
+    assert_eq!(generic.properties["generic"], true);
+    let animator = object(&graph, &out, 0, 21);
+    assert_eq!(to(&graph, &animator.key, "avatar"), [31]);
+    let renderer = object(&graph, &out, 0, 41);
+    assert_eq!(to(&graph, &renderer.key, "avatar"), [31]);
+    let variant = variant(&graph, renderer).unwrap();
+    assert_eq!(variant.properties["avatar"], human.key);
+    assert_eq!(to(&graph, &variant.key, "avatar"), [31]);
+    let missing = object(&graph, &out, 0, 22);
+    assert_eq!(missing.properties["avatar"]["resolution"], "missing");
+    assert_eq!(codes(&graph), ["unresolved_reference"]);
+}
+
+#[test]
 fn keys_depend_on_the_content_and_not_on_the_name_of_a_file() {
     let mut out = output("rig.bundle");
     let before = graph_of(&out).graph;

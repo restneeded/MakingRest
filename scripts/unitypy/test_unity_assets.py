@@ -29,7 +29,7 @@ from UnityPy.streams import EndianBinaryWriter  # noqa: E402
 
 UNITY = "2022.3.10f1"
 WINDOWS = 19
-GAME_OBJECT, TRANSFORM, MATERIAL, MESH, SKINNED_MESH_RENDERER, RECT_TRANSFORM = 1, 4, 21, 43, 137, 224
+GAME_OBJECT, TRANSFORM, MATERIAL, MESH, AVATAR, ANIMATOR, SKINNED_MESH_RENDERER, RECT_TRANSFORM = 1, 4, 21, 43, 90, 95, 137, 224
 
 
 def ptr(path_id, file_id=0):
@@ -89,6 +89,31 @@ def renderer(owner, mesh, bones, root=0):
         "m_Bones": [one if isinstance(one, dict) else ptr(one) for one in bones],
         "m_RootBone": ptr(root),
     }
+
+
+def animator(owner, avatar_id):
+    return {
+        **blank(tree_of(ANIMATOR)),
+        "m_GameObject": ptr(owner),
+        "m_Avatar": ptr(avatar_id),
+    }
+
+
+def avatar(name, human=(), skeleton=()):
+    out = blank(tree_of(AVATAR))
+    out["m_Name"] = name
+    tree = tree_of(AVATAR)
+    human_type = next(node for node in tree.traverse() if node.m_Type == "HumanBone")
+    skeleton_type = next(node for node in tree.traverse() if node.m_Type == "SkeletonBone")
+    out["m_HumanDescription"]["m_Human"] = [
+        {**blank(human_type), "m_BoneName": bone, "m_HumanName": human_name}
+        for bone, human_name in human
+    ]
+    out["m_HumanDescription"]["m_Skeleton"] = [
+        {**blank(skeleton_type), "m_Name": bone, "m_ParentName": parent}
+        for bone, parent in skeleton
+    ]
+    return out
 
 
 def mesh(count):
@@ -278,6 +303,28 @@ def fixtures():
             ],
             typetrees=False,
             externals=["archive:/CAB-base/CAB-base"],
+        ),
+    )
+
+    # Human retargeting entries, a generic Avatar, duplicate skeleton names, and a missing Avatar.
+    yield (
+        "avatars.assets",
+        serialized(
+            [
+                (1, GAME_OBJECT, game_object("Rig", [11, 21, 41])),
+                (2, GAME_OBJECT, game_object("Head", [12])),
+                (3, GAME_OBJECT, game_object("Other", [13, 22])),
+                (11, TRANSFORM, transform(1, children=[12])),
+                (12, TRANSFORM, transform(2, 11)),
+                (13, TRANSFORM, transform(3)),
+                (21, ANIMATOR, animator(1, 31)),
+                (22, ANIMATOR, animator(3, 99)),
+                (31, AVATAR, avatar("Human", [("Head", "Head")], [("Head", "Rig")])),
+                (32, AVATAR, avatar("Generic")),
+                (41, SKINNED_MESH_RENDERER, renderer(1, 42, [11, 12], 11)),
+                (42, MESH, mesh(2)),
+            ],
+            typetrees=False,
         ),
     )
 

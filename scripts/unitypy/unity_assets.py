@@ -48,6 +48,8 @@ NEWEST_FORMAT = 26
 GAME_OBJECT = 1
 TRANSFORM = 4
 MESH = 43
+AVATAR = 90
+ANIMATOR = 95
 SKINNED_MESH_RENDERER = 137
 RECT_TRANSFORM = 224
 
@@ -374,6 +376,28 @@ def renderer(tree):
     }
 
 
+def avatar(tree):
+    """The retargeting description, not the large runtime skeleton poses."""
+    description = tree["m_HumanDescription"]
+    return {
+        "name": plain(tree["m_Name"]),
+        "tos": [[first, plain(second)] for first, second in tree["m_TOS"]],
+        "human": [
+            {"bone_name": plain(bone["m_BoneName"]), "human_name": plain(bone["m_HumanName"])}
+            for bone in description["m_Human"]
+        ],
+        "skeleton": [
+            {"name": plain(bone["m_Name"]), "parent_name": plain(bone["m_ParentName"])}
+            for bone in description["m_Skeleton"]
+        ],
+        "root_motion_bone_name": plain(description["m_RootMotionBoneName"]),
+    }
+
+
+def animator(tree):
+    return {"game_object": pointer(tree["m_GameObject"]), "avatar": pointer(tree["m_Avatar"])}
+
+
 MATRIX = [f"e{row}{column}" for row in range(4) for column in range(4)]
 
 
@@ -392,6 +416,8 @@ CLASSES = {
     RECT_TRANSFORM: ("transforms", transform),
     SKINNED_MESH_RENDERER: ("renderers", renderer),
     MESH: ("meshes", mesh),
+    AVATAR: ("avatars", avatar),
+    ANIMATOR: ("animators", animator),
 }
 
 
@@ -464,7 +490,15 @@ def read_serialized(name, data, parent):
         # Nothing says which of them a reference means.
         raise malformed("two objects of the file have the same path ID")
 
-    found = {"game_objects": [], "transforms": [], "renderers": [], "meshes": [], "failed": []}
+    found = {
+        "game_objects": [],
+        "transforms": [],
+        "renderers": [],
+        "meshes": [],
+        "avatars": [],
+        "animators": [],
+        "failed": [],
+    }
     classes = {}
     checked = {}
     for path_id, item in sorted(asset.objects.items()):
@@ -575,6 +609,9 @@ def read(data):
                 wanted.add(path_id)
         for one in about["renderers"]:
             for _, path_id in (one["game_object"], one["mesh"], one["root_bone"], *one["bones"]):
+                wanted.add(path_id)
+        for one in about["animators"]:
+            for _, path_id in (one["game_object"], one["avatar"]):
                 wanted.add(path_id)
     for about, objects in zip(files, ids):
         about["targets"] = [[path_id, objects[path_id]] for path_id in sorted(wanted & objects.keys())]
