@@ -2466,6 +2466,52 @@ fn a_tournament_judges_a_recorded_tape_without_its_target() {
 }
 
 #[test]
+fn a_recorded_tape_is_classified_without_its_target() {
+    let (env, mount) = Env::with_dma_target();
+    let args = [
+        &["mem", "tape", "record", "--session", "--base", "0x1100"][..],
+        &["--len", "8", "--samples", "7", "--interval-ms", "0"],
+        &["--sample-label", "0=idle", "--sample-label", "1=movement"],
+        &["--sample-label", "2=idle", "--sample-label", "3=movement"],
+        &["--sample-label", "4=idle"],
+        &["--sample-label", "5=camera_rotation"],
+        &["--sample-label", "6=camera_rotation"],
+    ]
+    .concat();
+    let taped = env.dma_ok(&mount, &args);
+    std::fs::remove_dir_all(&mount).unwrap();
+
+    // The memory of the fake target does not move, so the tape is given a value that does.
+    let tapes = env.dir.path().join("tapes");
+    let mut tape = Tape::load(&tapes, taped["tape"].as_str().unwrap()).unwrap();
+    for (sample, x) in tape.samples.iter_mut().zip([1, 2, 2, 3, 3, 3, 3_u32]) {
+        sample.took_us = 10;
+        sample.reads = vec![Ok([x.to_le_bytes(), [0; 4]].concat())];
+    }
+    let id = tape.save(&tapes).unwrap();
+    let file = env.dir.path().join("request.json");
+    let candidate = |offset: usize| json!({"base_index": 0, "offset": offset, "value_type": "u32", "semantic": "local_player"});
+    let request = json!({
+        "candidates": [candidate(0), candidate(4)],
+        "actions": [{"sample": 1, "direction": "increase"}],
+    });
+    std::fs::write(&file, request.to_string()).unwrap();
+    let before = std::fs::read_dir(&tapes).unwrap().count();
+    let (exit, report) = env.wb(&["mem", "tape", "classify", &id, file.to_str().unwrap()]);
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["tape_id"], json!(id), "{report}");
+    assert_eq!(
+        report["classes"],
+        json!([{"semantic": "local_player", "status": "winner", "candidate_index": 0}])
+    );
+    assert_eq!(report["findings"][0]["address"], "0x1100", "{report}");
+    assert_eq!(report["findings"][1]["rejection"], "static", "{report}");
+    assert_eq!(std::fs::read_dir(&tapes).unwrap().count(), before);
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn a_comparison_in_a_batch_finds_what_the_single_command_does() {
     let (env, mount) = Env::with_dma_target();
     let file = env.dir.path().join("ops.json");

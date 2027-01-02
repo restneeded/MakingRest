@@ -94,6 +94,7 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "tape", "record"],
         &["mem", "tape", "compare"],
         &["mem", "tape", "tournament"],
+        &["mem", "tape", "classify"],
         &["mem", "unity-managed"],
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
@@ -896,6 +897,32 @@ fn a_bad_tournament_is_refused_without_a_target() {
         let value = fails(&env.file("request.json", text), "InvalidArgument");
         let message = value["message"].as_str().unwrap();
         assert!(message.contains("not a tournament request"), "{message}");
+    }
+    fails(
+        &env.file("request.json", r#"{"candidates":[]}"#),
+        "TapeReadFailed",
+    );
+}
+
+#[test]
+fn a_bad_property_request_is_refused_without_a_target() {
+    let env = Env::new();
+    let id = "0123456789abcdef0123456789abcdef";
+    let fails = |file: &str, code: &str| {
+        let value = env.fails(&["mem", "tape", "classify", id, file], 1, code);
+        value["message"].as_str().unwrap().to_string()
+    };
+    fails(env.path("missing.json").to_str().unwrap(), "FileReadFailed");
+    for text in [
+        "nope",
+        "{}",
+        r#"{"candidates":[{"base_index":0,"offset":0,"value_type":"u8","semantic":"team"}]}"#,
+        r#"{"candidates":[{"base_index":0,"offset":0,"value_type":"u32","semantic":"ammo"}]}"#,
+        r#"{"candidates":[],"actions":[{"sample":1,"direction":"up"}]}"#,
+        r#"{"candidates":[],"budget":1}"#,
+    ] {
+        let message = fails(&env.file("request.json", text), "InvalidArgument");
+        assert!(message.contains("not a property request"), "{message}");
     }
     fails(
         &env.file("request.json", r#"{"candidates":[]}"#),

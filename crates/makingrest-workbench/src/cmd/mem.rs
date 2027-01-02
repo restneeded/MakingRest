@@ -18,10 +18,10 @@ use makingrest_access::unity::{
     inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
-    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, Snapshot, Tape, TapeLabels,
-    TargetIdentity, TournamentRequest, WatchFrame, WatchPlan, check_ref_depth, compare_bases,
-    compare_tape, decode, managed_paths, managed_refs, parse_path_offsets, record_bases,
-    run_tournament, watch_managed,
+    ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, PropertyRequest, Snapshot,
+    Tape, TapeLabels, TargetIdentity, TournamentRequest, WatchFrame, WatchPlan, check_ref_depth,
+    classify_properties, compare_bases, compare_tape, decode, managed_paths, managed_refs,
+    parse_path_offsets, record_bases, run_tournament, watch_managed,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -429,6 +429,9 @@ pub enum MemTapeCmd {
     Compare(MemTapeCompareArgs),
     /// Pick the one base whose values moved as the sample labels say, without opening a target.
     Tournament(MemTapeTournamentArgs),
+    /// Say which single values act like a property of the local player, the camera, a team or a
+    /// state, by the sample labels and without opening a target. Nothing is saved.
+    Classify(MemTapeClassifyArgs),
 }
 
 #[derive(Args)]
@@ -471,6 +474,25 @@ pub struct MemTapeTournamentArgs {
     /// or `unknown`. The samples count by their labels: `movement` tests a `vector_array` and
     /// `camera_rotation` a `matrix`, each after an `idle` one. A `scalar` that changes at
     /// `death`, `respawn` or `scene_transition` makes the samples before it not count.
+    pub request: PathBuf,
+}
+
+#[derive(Args)]
+pub struct MemTapeClassifyArgs {
+    /// The `tape` that `mem tape record` printed. Label each sample with what was done since the
+    /// one before: `idle`, `movement`, `camera_rotation`, `death`, `respawn`, `scene_transition`
+    /// or an action of your own. Only what follows the last of `death`, `respawn` and
+    /// `scene_transition` counts.
+    pub tape: String,
+    /// UTF-8 JSON file like
+    /// `{"candidates":[{"base_index":0,"offset":16,"value_type":"f32","semantic":"local_player"}]}`.
+    /// `value_type` is `u32`, `i32`, `f32` or `f64`. `semantic` is `local_player`, `camera_owned`,
+    /// `team`, `state` or `unlabelled`. The first two need two samples each of `idle`, `movement`
+    /// and `camera_rotation`, at uneven times. Optional are
+    /// `"actions":[{"sample":1,"direction":"increase"}]` (or `decrease`), for a team
+    /// `"groups":[{"name":"friend","bases":[0,1]},{"name":"enemy","bases":[2,3]}]`, for a state
+    /// the label of the samples with it on as `"state_action":"crouch"`, and `"identity_offset":0`
+    /// for 8 bytes of each base that only change if the address is given to another object.
     pub request: PathBuf,
 }
 
@@ -825,6 +847,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Tape(MemTapeCmd::Record(args)) => tape_record(args),
         MemCmd::Tape(MemTapeCmd::Compare(args)) => tape_compare(args),
         MemCmd::Tape(MemTapeCmd::Tournament(args)) => tape_tournament(args),
+        MemCmd::Tape(MemTapeCmd::Classify(args)) => tape_classify(args),
         MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
@@ -2608,6 +2631,22 @@ fn tape_tournament(args: MemTapeTournamentArgs) -> Result<ExitCode, TypedFailure
     })?;
     let tape = Tape::load(&tapes_dir(), &args.tape)?;
     let mut report = json!(run_tournament(&tape, &request)?);
+    report["ok"] = true.into();
+    report["source"] = json!(common::source(&common::command_line()));
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn tape_classify(args: MemTapeClassifyArgs) -> Result<ExitCode, TypedFailure> {
+    let text = batch_text(None, Some(&args.request))?.unwrap_or_default();
+    let request: PropertyRequest = serde_json::from_str(&text).map_err(|e| {
+        TypedFailure::invalid_argument(
+            format!("{} is not a property request: {e}", args.request.display()),
+            "pass a JSON object with `candidates`, as `mem tape classify --help` shows",
+        )
+    })?;
+    let tape = Tape::load(&tapes_dir(), &args.tape)?;
+    let mut report = json!(classify_properties(&tape, &request)?);
     report["ok"] = true.into();
     report["source"] = json!(common::source(&common::command_line()));
     common::print_json(&report)?;

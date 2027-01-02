@@ -8,6 +8,7 @@ pub mod managed_paths;
 pub mod managed_refs;
 pub mod managed_snapshot;
 pub mod managed_watch;
+pub mod property;
 pub mod roots;
 pub mod scene;
 pub mod snapshot;
@@ -33,6 +34,11 @@ pub use managed_snapshot::{
     ManagedChange, ManagedDiff, ManagedSnapshot, PathStep, diff_managed, managed_snapshot,
 };
 pub use managed_watch::{ManagedWatch, WatchEvent, WatchFrame, WatchPlan, watch_managed};
+pub use property::{
+    ActionExpectation, Direction, PropertyCandidate, PropertyChange, PropertyClass,
+    PropertyFinding, PropertyGroup, PropertyOutcome, PropertyRejection, PropertyReport,
+    PropertyRequest, PropertySemantic, PropertyType, classify_properties,
+};
 pub use roots::process::ProcessRoot;
 pub use roots::{
     AttemptOutcome, AttemptStage, KnownBytes, MemoryAccess, ModuleInfo, ProviderAttempt,
