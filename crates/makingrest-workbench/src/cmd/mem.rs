@@ -138,9 +138,11 @@ pub enum MemCmd {
     /// `camera_main_error`. Cameras of inactive GameObjects are only in `mem unity-cameras`.
     /// One that inherits from `UnityEngine.Collider` has a `collider` with its `kind`, `enabled`,
     /// `is_trigger` and `contact_offset`. A `collider_state_error` names a value that is left out as
-    /// `property`, or is there instead of it all. Its `bounds` in the world are only known while it has
-    /// no shape, as when it is inactive. Otherwise PhysX computes them when asked for, and there is a
-    /// `collider_bounds_error`.
+    /// `property`, or is there instead of it all. A box, sphere, capsule or CharacterController has a
+    /// `shape` with its local `center` and its `size`, `radius`, `height` and `direction`, or a
+    /// `collider_shape_error`. Its `bounds` in the world are computed from that and the current
+    /// Transform, which PhysX can be behind. Those of the other kinds are only known while there is no
+    /// shape in PhysX, as when it is inactive, and otherwise are a `collider_bounds_error`.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,

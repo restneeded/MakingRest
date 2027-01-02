@@ -4154,12 +4154,20 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
 
 #[test]
 fn collider_states_read_the_same_from_a_process_and_through_dma() {
-    const STATES: [&str; 3] = ["collider", "collider_state_error", "collider_bounds_error"];
+    const STATES: [&str; 4] = [
+        "collider",
+        "collider_state_error",
+        "collider_shape_error",
+        "collider_bounds_error",
+    ];
     let change = |memory: &mut UnityMemory| {
         let natives = memory.colliders();
-        // One is destroyed, one has a shape, and two have a value that is none.
+        // One is destroyed, some have a shape, and some have a value that is none.
         memory.pointer(memory.managed_of(natives[13]) + 0x10, 0);
-        memory.put(natives[0] + 0x30, &[1; 16]);
+        for index in [0, 2, 3, 6, 7] {
+            memory.put(natives[index] + 0x30, &[1; 16]);
+        }
+        memory.put(natives[7] + 0x6c, &f32::NAN.to_le_bytes());
         memory.put(natives[1] + 0x48, &f32::NAN.to_le_bytes());
         memory.put(natives[8] + 0x4c, &[2]);
         // The code of another is not known.
@@ -4209,7 +4217,8 @@ fn collider_states_read_the_same_from_a_process_and_through_dma() {
         };
         assert_eq!(code("state"), json!(wanted), "{managed}");
         let wanted = match index {
-            0 | 6 => Some("UncachedUnityColliderBounds"),
+            3 => Some("UncachedUnityColliderBounds"),
+            7 => Some("InvalidUnityCollider"),
             9 => Some("UnsupportedUnityCollider"),
             _ => None,
         };
@@ -4224,7 +4233,15 @@ fn collider_states_read_the_same_from_a_process_and_through_dma() {
         let trigger = (index != 8).then_some(index & 2 != 0);
         assert_eq!(state["is_trigger"], json!(trigger), "{managed}");
         assert_eq!(state.get("contact_offset").is_some(), index != 1);
-        let center = wanted.is_none().then_some(unity_memory::COLLIDER_POSITION);
+        let invalid = (index == 7).then_some("InvalidUnityCollider");
+        assert_eq!(code("shape"), json!(invalid), "{managed}");
+        let primitive = matches!(kind, "box" | "sphere" | "capsule" | "character_controller");
+        assert_eq!(state.get("shape").is_some(), primitive && index != 7);
+        // That of the shape, whose center is (0.5, -1, 2), or that of the Transform.
+        let center = wanted.is_none().then_some(match index {
+            0 | 2 | 6 => [13.0, 22.0, -32.0],
+            _ => unity_memory::COLLIDER_POSITION,
+        });
         assert_eq!(state["bounds"]["center"], json!(center), "{managed}");
     }
     env.no_local_provider_was_used();

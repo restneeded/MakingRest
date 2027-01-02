@@ -1,5 +1,5 @@
 //! What kind of native Collider there is and what every one of them has: `Collider.enabled`,
-//! `isTrigger`, `contactOffset` and `bounds`.
+//! `isTrigger`, `contactOffset` and `bounds`, and the dimensions of those that are primitives.
 //!
 //! Where these are is the same in the Windows x64 players of Unity 6000.0.85f2 and 6000.3.31f1, whose
 //! code is known with the symbols of the same build. The getter of the enabled state is virtual and
@@ -10,15 +10,20 @@
 //! what is known.
 //!
 //! Unity does not keep the bounds. PhysX computes them from the shape each time that they are asked
-//! for. So they are only known for a Collider without a shape, such as an inactive one, for which
-//! Unity returns the position of its Transform.
+//! for. For a Collider without a shape, such as an inactive one, Unity returns the position of its
+//! Transform. Those of a primitive are computed here from its dimensions and its Transform. What PhysX
+//! has can be older than these until Unity next synchronizes the Transforms. Those of the others need
+//! what only PhysX has, and are not known while there is a shape.
+
+mod shape;
 
 use super::behaviour::{find_base, first_base};
-use super::camera::{global_place, transform};
+use super::camera::{compose, transform, transform_chain};
 use super::native::Subject;
 use super::{active_error, unity_bytes};
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
+use shape::{Primitive, SHAPES, Shape, ShapeCode, check_character_bounds};
 
 const COLLIDER: Subject = Subject {
     name: "Collider",
@@ -29,9 +34,11 @@ const COLLIDER: Subject = Subject {
     unsupported: "UnsupportedUnityCollider",
 };
 pub(super) const ERROR: &str = "collider_state_error";
+const SHAPE_ERROR: &str = "collider_shape_error";
 const BOUNDS_ERROR: &str = "collider_bounds_error";
 const LAYOUT: &str = "collider_layout";
 const STATE: &str = "collider_state";
+const LAYOUT_BOUNDS: &str = "collider_bounds_layout";
 
 /// The native classes that inherit from Collider: the persistent type ID, the managed class and how
 /// it is reported. None inherits from another.
@@ -109,6 +116,7 @@ struct Player {
     set_trigger_code: Code,
     /// What `GetBounds` looks at to know whether Transforms have to be synchronized.
     get_bounds_code: Code,
+    shapes: &'static ShapeCode,
 }
 
 #[rustfmt::skip]
@@ -130,6 +138,7 @@ const PLAYERS: [Player; 2] = [
             (0x1f, b"\x00\x88\x51\x4c"),
         ],
         get_bounds_code: &[(0x25, b"\x80\xb8\xda\x00\x00\x00\x00\x74\x05\xe8")],
+        shapes: &SHAPES[0],
     },
     // 6000.3.31f1
     Player {
@@ -148,6 +157,7 @@ const PLAYERS: [Player; 2] = [
             (0x1f, b"\x00\x88\x51\x4c"),
         ],
         get_bounds_code: &[(0x25, b"\x80\xb8\xd6\x00\x00\x00\x00\x74\x05\xe8")],
+        shapes: &SHAPES[1],
     },
 ];
 
@@ -159,8 +169,8 @@ pub(super) fn is_collider(root: &dyn MemoryAccess, class: u64) -> Result<bool, V
 /// Adds the `collider` state of the managed Collider at `object`, whose class is at `class`, or only a
 /// `collider_state_error` if the native object is not certain. `listed` is the native component that
 /// led to the object, if one did. A value that is not certain is left out, and the first of those is
-/// the error, with its name as `property`. Bounds that are not known are a `collider_bounds_error`
-/// beside all of this.
+/// the error, with its name as `property`. Dimensions that are not certain are a
+/// `collider_shape_error`, and bounds that are not known a `collider_bounds_error`, beside all of this.
 pub(super) fn add_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -202,13 +212,17 @@ pub(super) fn add_state(
             }
         }
     }
-    let bounds = match name {
-        CHARACTER => {
-            let message = "Unity computes the bounds of a CharacterController when asked for them";
-            Err(uncached(native, message))
-        }
-        _ => known().and_then(|(_, player)| bounds(root, native, player)),
-    };
+    let primitive = Primitive::of(name);
+    let shape = primitive.map(|primitive| {
+        known().and_then(|(_, player)| primitive.read(root, native, player.shapes))
+    });
+    match &shape {
+        Some(Ok(shape)) => out["collider"]["shape"] = shape.report(),
+        Some(Err(error)) => out[SHAPE_ERROR] = error.clone(),
+        None => {}
+    }
+    let character = primitive == Some(Primitive::Character);
+    let bounds = known().and_then(|(_, player)| bounds(root, native, player, character, shape));
     match bounds {
         Ok(bounds) => out["collider"]["bounds"] = bounds,
         Err(error) => out[BOUNDS_ERROR] = error,
@@ -295,30 +309,53 @@ fn flag(root: &dyn MemoryAccess, native: u64, offset: u64) -> Result<Value, Valu
     Ok(json!(state == 1))
 }
 
-/// The bounds that `GetBounds` returns for a Collider without a shape: the position of its Transform,
-/// without a size.
-fn bounds(root: &dyn MemoryAccess, native: u64, player: &Player) -> Result<Value, Value> {
-    const LAYOUT: &str = "collider_bounds_layout";
+/// The bounds that `GetBounds` returns. Without a shape in PhysX, those are the position of the
+/// Transform, without a size. `shape` are the dimensions of a primitive.
+fn bounds(
+    root: &dyn MemoryAccess,
+    native: u64,
+    player: &Player,
+    character: bool,
+    shape: Option<Result<Shape, Value>>,
+) -> Result<Value, Value> {
     const STAGE: &str = "collider_bounds";
-    let getter = COLLIDER.virtual_method(root, native, GET_BOUNDS, LAYOUT)?;
-    for code in [GET_BOUNDS_CODE, player.get_bounds_code] {
-        check_code(root, getter, code, LAYOUT)?;
+    let getter = COLLIDER.virtual_method(root, native, GET_BOUNDS, LAYOUT_BOUNDS)?;
+    if character {
+        check_character_bounds(root, native, getter, player.shapes)?;
+    } else {
+        for code in [GET_BOUNDS_CODE, player.get_bounds_code] {
+            check_code(root, getter, code, LAYOUT_BOUNDS)?;
+        }
     }
     let handle = unity_bytes(root, native, SHAPE, 16, STAGE)?;
-    if handle.as_chunks::<8>().0.iter().all(|part| *part != [0; 8]) {
-        let message = "PhysX computes the bounds of the shape when asked for them";
-        return Err(uncached(native, message));
-    }
+    let has_shape = handle.as_chunks::<8>().0.iter().all(|part| *part != [0; 8]);
+    let shape = match shape {
+        _ if !has_shape => None,
+        Some(shape) => Some(shape?),
+        None => {
+            let message = "PhysX computes the bounds of the shape when asked for them";
+            return Err(uncached(native, message));
+        }
+    };
     let place = transform(root, &COLLIDER, STAGE, native)?;
-    let (center, _) = global_place(root, &COLLIDER, STAGE, &place)?;
+    let chain = transform_chain(root, &COLLIDER, STAGE, &place)?;
+    if let Some(shape) = shape {
+        let [center, extents] = shape.bounds(&chain, place.native)?;
+        return Ok(json!({"center": center, "extents": extents}));
+    }
+    let (center, _) = compose(&chain, None);
     if center.iter().any(|value| !value.is_finite()) {
         let message = "the position of the Transform is not finite";
         let mut error = COLLIDER.invalid(STAGE, place.native, message);
-        // JSON has no number for those that are not finite.
-        error["value"] = json!(center.map(|value| value.to_string()));
+        error["value"] = text(center);
         return Err(error);
     }
     Ok(json!({"center": center, "extents": [0.0, 0.0, 0.0]}))
+}
+
+/// Numbers of an error as text, as JSON has none for those that are not finite.
+fn text<const N: usize>(values: [f32; N]) -> Value {
+    json!(values.map(|value| value.to_string()).to_vec())
 }
 
 /// The error for bounds that are nowhere in memory.

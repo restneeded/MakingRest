@@ -10,6 +10,8 @@ use unity_memory::*;
 
 const KINDS: usize = COLLIDER_KINDS.len();
 const CHARACTER: usize = KINDS - 1;
+/// The kinds that only have dimensions, in the order of [`COLLIDER_SHAPE_CODE`].
+const PRIMITIVES: [usize; 4] = [0, 1, 2, CHARACTER];
 
 /// Memory that fails any read of `hole`.
 struct Target<'a>(&'a UnityMemory, Range<u64>);
@@ -52,6 +54,7 @@ impl MemoryAccess for Target<'_> {
 struct Found {
     state: Value,
     error: Value,
+    shape_error: Value,
     bounds_error: Value,
 }
 
@@ -88,6 +91,7 @@ impl Scene {
             Found {
                 state: report["collider"].clone(),
                 error: report["collider_state_error"].clone(),
+                shape_error: report["collider_shape_error"].clone(),
                 bounds_error: report["collider_bounds_error"].clone(),
             }
         })
@@ -101,18 +105,64 @@ impl Scene {
         managed
     }
 
+    /// Says that the Collider has a shape in PhysX.
+    fn give_shape(&mut self, index: usize) {
+        let handle = [0x1000u64, 0x2000].map(u64::to_le_bytes).concat();
+        self.memory.put(self.natives[index] + 0x30, &handle);
+    }
+
+    /// Where the position, the rotation and the scale of a new root, its child and the GameObject,
+    /// which is a child of that, are.
+    fn place(&mut self, chain: [Place; 3]) -> u64 {
+        let transform = self.memory.transform_of(ENTRY_OBJECT);
+        let [root, root_object, child, child_object] = [0; 4].map(|_| self.memory.allocate(0x80));
+        self.memory.transforms(&[
+            (root, root_object, -1),
+            (child, child_object, 0),
+            (transform, ENTRY_OBJECT, 1),
+        ]);
+        // A name is read with what is after it.
+        self.memory.allocate(0x200);
+        let places = self.memory.word(self.memory.word(transform + 0x28) + 0x18);
+        for (index, (position, rotation, scale)) in chain.into_iter().enumerate() {
+            let at = places + index as u64 * 0x30;
+            self.memory.put(at, &floats(&position));
+            self.memory.put(at + 0x10, &floats(&rotation));
+            self.memory.put(at + 0x20, &floats(&scale));
+        }
+        places
+    }
+
     /// The error of a Collider that only has that.
     #[track_caller]
     fn lost(&self, index: usize) -> [Value; 2] {
         self.read(index, 0..0).map(|found| {
             assert_eq!(found.state, Value::Null, "{found:?}");
+            assert_eq!(found.shape_error, Value::Null, "{found:?}");
             assert_eq!(found.bounds_error, Value::Null, "{found:?}");
             found.error
         })
     }
 }
 
-/// The state of a Collider without a shape.
+type Place = ([f32; 3], [f32; 4], [f32; 3]);
+const NOWHERE: Place = ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// The center and the extents as the bits of each, as the sign of a zero does not matter.
+#[track_caller]
+fn bits(bounds: &Value) -> [u32; 6] {
+    let value = |at: usize| bounds[["center", "extents"][at / 3]][at % 3].as_f64();
+    std::array::from_fn(|at| (value(at).expect("bounds") as f32 + 0.0).to_bits())
+}
+
+/// The state of a Collider without a shape in PhysX.
 fn wanted(index: usize) -> Value {
     let (.., kind) = COLLIDER_KINDS[index % KINDS];
     let mut state = json!({
@@ -121,9 +171,15 @@ fn wanted(index: usize) -> Value {
         "is_trigger": index & 2 != 0,
         "contact_offset": 0.01f32,
     });
-    if index % KINDS != CHARACTER {
-        state["bounds"] = json!({"center": COLLIDER_POSITION, "extents": [0.0, 0.0, 0.0]});
-    }
+    state["bounds"] = json!({"center": COLLIDER_POSITION, "extents": [0.0, 0.0, 0.0]});
+    let center = [0.5, -1.0, 2.0];
+    state["shape"] = match index % KINDS {
+        0 => json!({"center": center, "size": [1.0, 3.0, 5.0]}),
+        1 => json!({"center": center, "radius": 0.75}),
+        2 => json!({"center": center, "radius": 0.5, "height": 4.0, "direction": "y"}),
+        CHARACTER => json!({"center": center, "radius": 0.5, "height": 3.0}),
+        _ => return state,
+    };
     state
 }
 
@@ -152,13 +208,8 @@ fn every_kind_has_its_state_in_each_version() {
         let found = scene.found(index, 0..0);
         assert_eq!(found.state, wanted(index), "{index}");
         assert_eq!(found.error, Value::Null);
-        if index % KINDS == CHARACTER {
-            let at = scene.natives[index] + 0x30;
-            let code = "UncachedUnityColliderBounds";
-            is(&found.bounds_error, "collider_bounds", at, code);
-        } else {
-            assert_eq!(found.bounds_error, Value::Null);
-        }
+        assert_eq!(found.shape_error, Value::Null);
+        assert_eq!(found.bounds_error, Value::Null);
     }
 }
 
@@ -203,6 +254,7 @@ fn a_value_that_is_not_certain_leaves_the_others() {
             scene.memory.put(at, bytes);
             let invalid = scene.found(index, 0..0);
             assert_eq!(invalid.error["value"], value);
+            assert_eq!(invalid.shape_error, Value::Null);
             for (found, code) in [(unread, "ReadFailed"), (invalid, "InvalidUnityCollider")] {
                 is(&found.error, "collider_state", at, code);
                 assert_eq!(found.error["property"], name);
@@ -221,8 +273,8 @@ fn a_value_that_is_not_certain_leaves_the_others() {
 }
 
 #[test]
-fn bounds_are_only_known_without_a_shape() {
-    for index in [2, KINDS + 4] {
+fn bounds_of_what_is_no_primitive_are_only_known_without_a_shape() {
+    for index in [3, 4, 5, KINDS + 3, KINDS + 4, KINDS + 5] {
         for (handle, known) in [
             ([0, 0], true),
             ([0x1000, 0], true),
@@ -266,7 +318,7 @@ fn bounds_that_are_not_finite_are_an_error() {
             .memory
             .word(scene.memory.word(transform + 0x28) + 0x18);
         scene.memory.put(places, &value.to_le_bytes());
-        for index in [0, KINDS] {
+        for index in [0, CHARACTER, KINDS] {
             let found = scene.found(index, 0..0);
             let error = &found.bounds_error;
             is(error, "collider_bounds", transform, "InvalidUnityCollider");
@@ -355,6 +407,13 @@ fn another_version_of_unity_is_not_guessed() {
             } else {
                 assert_eq!(found.error, Value::Null);
             }
+            // The player is known by `SupportedMessagesDidChange`, and so is the code of the shape.
+            if function == messages {
+                state = without(state, &["shape"]);
+                is(&found.shape_error, "collider_layout", function, unsupported);
+            } else {
+                assert_eq!(found.shape_error, Value::Null);
+            }
             if no_bounds {
                 state = without(state, &["bounds"]);
                 let error = &found.bounds_error;
@@ -386,7 +445,364 @@ fn what_is_no_collider_has_no_collider_state() {
         for found in scene.read(0, 0..0) {
             assert_eq!(found.state, Value::Null, "{name}");
             assert_eq!(found.error, Value::Null, "{name}");
+            assert_eq!(found.shape_error, Value::Null, "{name}");
             assert_eq!(found.bounds_error, Value::Null, "{name}");
+        }
+    }
+}
+
+/// The places of a root, its child and the GameObject, and the bits of the bounds that the code of both
+/// players returned for these and the dimensions of [`UnityMemory::colliders`]: those of the box, the
+/// sphere, the capsule along x, y and z, and the CharacterController. In order the scale is uniform, is
+/// not, mirrors two of the places, mirrors all, and is none.
+#[rustfmt::skip]
+const PLACED: [([Place; 3], [[u32; 6]; 6]); 5] = [
+    (
+        [
+            ([3.0, -7.0, 11.0], [0.5, 0.5, 0.5, 0.5], [2.0, 2.0, 2.0]),
+            ([1.5, 2.0, -4.0], [0.1, 0.7, -0.1, 0.7], [1.0, 1.0, 1.0]),
+            ([0.25, -3.0, 6.0], [0.5, -0.1, 0.7, 0.5], [1.5, 1.5, 1.5]),
+        ],
+        [
+            [0xc137fffe, 0x4104cccc, 0x40666668, 0x4101999a, 0x408eecc0, 0x410abd3c],
+            [0xc137ffff, 0x4104cccc, 0x40666668, 0x40100000, 0x40100000, 0x40100000],
+            [0xc137ffff, 0x4104cccc, 0x40666668, 0x3fc00000, 0x40b6c8b4, 0x40456042],
+            [0xc137ffff, 0x4104cccc, 0x40666668, 0x40a33332, 0x401cd359, 0x4080ded4],
+            [0xc137ffff, 0x4104cccc, 0x40666668, 0x40866666, 0x403119cf, 0x409bd3c2],
+            [0xc137ffff, 0x4104cccc, 0x40666668, 0x3fc00000, 0x40900000, 0x3fc00000],
+        ],
+    ),
+    (
+        [
+            ([100.5, -20.0, 7.0], [0.1, 0.7, -0.1, 0.7], [1.0, 2.0, 0.5]),
+            ([-3.0, 4.0, 5.0], [0.5, -0.1, 0.7, 0.5], [3.0, 0.25, 1.5]),
+            ([2.0, -1.0, 0.5], [0.5, 0.5, -0.5, 0.5], [0.75, 1.25, 2.0]),
+        ],
+        [
+            [0x42d5b646, 0xc11b53f8, 0x410e3333, 0x40bfa090, 0x405b0cb8, 0x3fcd1d70],
+            [0x42d5b646, 0xc11b53f8, 0x410e3333, 0x403b3340, 0x403b3331, 0x403b3333],
+            [0x42d5b646, 0xc11b53f8, 0x410e3333, 0x400e2500, 0x402aebd9, 0x4021c194],
+            [0x42d5b646, 0xc11b53f8, 0x410e3333, 0x40eb1de0, 0x404dea04, 0x3f3a64d0],
+            [0x42d5b646, 0xc11b53f8, 0x410e3333, 0x3ff999c0, 0x3ff999b0, 0x3ff999b8],
+            [0x42d5b646, 0xc11b53f8, 0x410e3333, 0x3f3a64c3, 0x40bb3332, 0x3f3a64c3],
+        ],
+    ),
+    (
+        [
+            ([-8.0, 6.0, 1.0], [0.5, -0.1, 0.7, 0.5], [-1.0, 2.0, 1.0]),
+            ([5.0, 1.0, -2.0], [0.1, 0.7, -0.1, 0.7], [1.0, 0.5, 1.0]),
+            ([1.0, 2.0, 3.0], [0.1, -0.5, 0.5, 0.7], [1.0, 1.0, 3.0]),
+        ],
+        [
+            [0xc0a63498, 0x3f9d45a8, 0xc1149386, 0x4104420f, 0x403f9a6e, 0x404e2e8f],
+            [0xc0a63498, 0x3f9d45a8, 0xc1149386, 0x40222014, 0x40222013, 0x40222014],
+            [0xc0a63498, 0x3f9d45a8, 0xc1149386, 0x3fd82ad0, 0x3fd82ae4, 0x3fd82ae0],
+            [0xc0a63498, 0x3f9d45a8, 0xc1149386, 0x3fd9f290, 0x3ffe1ef4, 0x4001f779],
+            [0xc0a63498, 0x3f9d45a8, 0xc1149386, 0x40d003bc, 0x3fde9cce, 0x3fe935ee],
+            [0xc0a63498, 0x3f9d45a8, 0xc1149386, 0x3fd82ac4, 0x3fd82aee, 0x3fd82ac4],
+        ],
+    ),
+    (
+        [
+            ([4.0, 5.0, -6.0], [0.1, -0.5, 0.5, 0.7], [-2.0, -1.0, 1.5]),
+            ([1.0, -9.0, 2.0], [0.5, -0.1, 0.7, 0.5], [1.0, -3.0, 0.5]),
+            ([-2.0, 0.5, 7.0], [0.1, 0.7, -0.1, 0.7], [-1.0, -0.5, -2.0]),
+        ],
+        [
+            [0xc02d8adc, 0x4067bdd7, 0xc1cd8698, 0x40730f36, 0x41024534, 0x4106e1d4],
+            [0xc02d8adc, 0x4067bdd6, 0xc1cd8698, 0x402a244a, 0x402a244a, 0x402a2448],
+            [0xc02d8adc, 0x4067bdd6, 0xc1cd8698, 0x3fe2db30, 0x3fe2db1c, 0x3fe2db20],
+            [0xc02d8adc, 0x4067bdd6, 0xc1cd8698, 0x405bf4ea, 0x4070142e, 0x4043fcd8],
+            [0xc02d8adc, 0x4067bdd7, 0xc1cd8698, 0x400a4912, 0x409d66bc, 0x40b473a0],
+            [0xc02d8adc, 0x4067bdd6, 0xc1cd8698, 0x3fe2db0d, 0x405fc7c4, 0x3fe2db0d],
+        ],
+    ),
+    (
+        [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
+        ],
+        [
+            [0x00000000, 0x00000000, 0x00000000, 0x34000000, 0x34000000, 0x34000000],
+            [0x00000000, 0x00000000, 0x00000000, 0x3727c5ac, 0x3727c5ac, 0x3727c5ac],
+            [0x00000000, 0x00000000, 0x00000000, 0x377ba882, 0x3727c5ac, 0x3727c5ac],
+            [0x00000000, 0x00000000, 0x00000000, 0x3727c5ad, 0x377ba882, 0x3727c5ac],
+            [0x00000000, 0x00000000, 0x00000000, 0x3727c5ad, 0x3727c5ac, 0x377ba882],
+            [0x00000000, 0x00000000, 0x00000000, 0x3727c5ac, 0x377ba882, 0x3727c5ac],
+        ],
+    ),
+];
+
+#[test]
+fn bounds_of_a_primitive_are_those_that_unity_computes() {
+    for (at, (chain, bounds)) in PLACED.into_iter().enumerate() {
+        let mut scene = Scene::new();
+        scene.place(chain);
+        for version in [0, KINDS] {
+            let shapes = [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (CHARACTER, 0)];
+            for ((kind, direction), wanted) in shapes.into_iter().zip(bounds) {
+                let index = version + kind;
+                scene.give_shape(index);
+                if kind == 2 {
+                    let native = scene.natives[index];
+                    scene
+                        .memory
+                        .put(native + 0x68, &i32::to_le_bytes(direction));
+                }
+                let found = scene.found(index, 0..0);
+                assert_eq!(found.bounds_error, Value::Null);
+                assert_eq!(found.shape_error, Value::Null);
+                assert_eq!(found.error, Value::Null);
+                let bounds = &found.state["bounds"];
+                assert_eq!(bits(bounds), wanted, "{at} {index} {direction} {bounds}");
+                if kind == 2 {
+                    let name = ["x", "y", "z"][direction as usize];
+                    assert_eq!(found.state["shape"]["direction"], name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_primitive_without_a_shape_in_physx_has_no_size() {
+    for index in PRIMITIVES.into_iter().flat_map(|kind| [kind, KINDS + kind]) {
+        for handle in [[0u64, 0], [0x1000, 0], [0, 0x1000], [0x1000, 0x2000]] {
+            let mut scene = Scene::new();
+            let bytes = handle.map(u64::to_le_bytes).concat();
+            scene.memory.put(scene.natives[index] + 0x30, &bytes);
+            let found = scene.found(index, 0..0);
+            assert_eq!(found.bounds_error, Value::Null);
+            if handle.contains(&0) {
+                assert_eq!(found.state, wanted(index));
+            } else {
+                let bounds = &found.state["bounds"];
+                assert_eq!(bounds["center"], json!([13.0, 22.0, -32.0]));
+                assert_ne!(bounds["extents"], json!([0.0, 0.0, 0.0]));
+                let state = without(found.state.clone(), &["bounds"]);
+                assert_eq!(state, without(wanted(index), &["bounds"]));
+            }
+        }
+    }
+}
+
+#[test]
+fn dimensions_are_read_again_each_time() {
+    let mut scene = Scene::new();
+    for version in [0, KINDS] {
+        let [cube, sphere, capsule, character] = PRIMITIVES.map(|kind| version + kind);
+        for (index, offset, values, shape, extents) in [
+            (
+                cube,
+                0x60,
+                &[1.0f32, 2.0, 3.0, -4.0, 0.0, 8.0][..],
+                json!({"center": [1.0, 2.0, 3.0], "size": [-4.0, 0.0, 8.0]}),
+                [4.0, 0.0, 8.0],
+            ),
+            (
+                sphere,
+                0x60,
+                &[-1.5, 1.0, 2.0, 3.0],
+                json!({"center": [1.0, 2.0, 3.0], "radius": -1.5}),
+                [3.0; 3],
+            ),
+            (
+                capsule,
+                0x6c,
+                &[1.0, 2.0, 3.0],
+                json!({"center": [1.0, 2.0, 3.0], "radius": 0.5, "height": 4.0, "direction": "y"}),
+                [1.0, 4.0, 1.0],
+            ),
+            (
+                character,
+                0x78,
+                &[4.0, 1.0, 1.0, 2.0, 3.0],
+                json!({"center": [1.0, 2.0, 3.0], "radius": 1.0, "height": 4.0}),
+                [2.0, 4.0, 2.0],
+            ),
+        ] {
+            scene.give_shape(index);
+            scene
+                .memory
+                .put(scene.natives[index] + offset, &floats(values));
+            let found = scene.found(index, 0..0);
+            assert_eq!(found.state["shape"], shape);
+            let bounds = &found.state["bounds"];
+            assert_eq!(bounds["center"], json!([14.0, 28.0, -30.0]));
+            for (axis, wanted) in extents.into_iter().enumerate() {
+                // What has no size still has the least that PhysX takes.
+                let extent = bounds["extents"][axis].as_f64().unwrap();
+                assert!((extent - wanted).abs() < 1e-5, "{index} {bounds}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dimensions_that_are_not_certain_leave_the_rest() {
+    let nan = f32::NAN.to_le_bytes();
+    let inf = f32::NEG_INFINITY.to_le_bytes();
+    for (kind, offset, name, bytes, value) in [
+        (0, 0x64, "center", nan, json!("NaN")),
+        (0, 0x6c, "size", nan, json!("NaN")),
+        (0, 0x74, "size", inf, json!("-inf")),
+        (1, 0x60, "radius", nan, json!("NaN")),
+        (1, 0x6c, "center", inf, json!("-inf")),
+        (2, 0x60, "radius", inf, json!("-inf")),
+        (2, 0x64, "height", nan, json!("NaN")),
+        (2, 0x68, "direction", 3i32.to_le_bytes(), json!(3)),
+        (2, 0x68, "direction", (-1i32).to_le_bytes(), json!(-1)),
+        (2, 0x74, "center", nan, json!("NaN")),
+        (CHARACTER, 0x78, "height", inf, json!("-inf")),
+        (CHARACTER, 0x7c, "radius", nan, json!("NaN")),
+        (CHARACTER, 0x80, "center", nan, json!("NaN")),
+    ] {
+        for index in [kind, KINDS + kind] {
+            let mut scene = Scene::new();
+            let at = scene.natives[index] + offset;
+            scene.memory.put(at, &bytes);
+            // Without a shape in PhysX, the bounds do not need them.
+            let found = scene.found(index, 0..0);
+            is(
+                &found.shape_error,
+                "collider_shape",
+                at,
+                "InvalidUnityCollider",
+            );
+            assert_eq!(found.shape_error["property"], name);
+            assert_eq!(found.shape_error["value"], value);
+            assert_eq!(found.state, without(wanted(index), &["shape"]));
+            assert_eq!(found.error, Value::Null);
+            assert_eq!(found.bounds_error, Value::Null);
+            scene.give_shape(index);
+            let shaped = scene.found(index, 0..0);
+            assert_eq!(shaped.shape_error, found.shape_error);
+            assert_eq!(shaped.bounds_error, found.shape_error);
+            assert_eq!(shaped.state, without(wanted(index), &["shape", "bounds"]));
+            assert_eq!(shaped.error, Value::Null);
+        }
+    }
+    // Or they can not be read.
+    for (kind, start) in PRIMITIVES.into_iter().zip([0x60, 0x60, 0x60, 0x78]) {
+        let scene = Scene::new();
+        let at = scene.natives[kind] + start;
+        let found = scene.found(kind, at..at + 4);
+        is(&found.shape_error, "collider_shape", at, "ReadFailed");
+        assert_eq!(found.state, without(wanted(kind), &["shape"]));
+        assert_eq!(found.bounds_error, Value::Null);
+    }
+}
+
+#[test]
+fn a_transform_that_gives_no_finite_bounds_is_an_error() {
+    let turned = |rotation| (NOWHERE.0, rotation, NOWHERE.2);
+    let scaled = |scale| (NOWHERE.0, NOWHERE.1, scale);
+    let moved = |x| ([x, 0.0, 0.0], NOWHERE.1, NOWHERE.2);
+    for (place, kinds) in [
+        (moved(f32::NAN), &PRIMITIVES[..]),
+        (moved(f32::INFINITY), &PRIMITIVES),
+        (turned([f32::NAN, 0.0, 0.0, 1.0]), &PRIMITIVES),
+        // PhysX has no rotation for this, and a CharacterController does not ask it.
+        (turned([0.0; 4]), &PRIMITIVES[..3]),
+        // The largest of the scales would hide the one that is none.
+        (scaled([f32::NAN, 1.0, 1.0]), &PRIMITIVES),
+        (scaled([1.0, 1.0, f32::INFINITY]), &PRIMITIVES),
+        (scaled([3e38; 3]), &PRIMITIVES),
+    ] {
+        for index in kinds.iter().flat_map(|kind| [*kind, KINDS + kind]) {
+            let mut scene = Scene::new();
+            scene.place([NOWHERE, place, NOWHERE]);
+            scene.give_shape(index);
+            let found = scene.found(index, 0..0);
+            let transform = scene.memory.transform_of(ENTRY_OBJECT);
+            let error = &found.bounds_error;
+            is(error, "collider_bounds", transform, "InvalidUnityCollider");
+            for name in ["position", "rotation", "lossy_scale"] {
+                assert!(error["value"][name].is_array(), "{error}");
+            }
+            assert_eq!(found.state, without(wanted(index), &["bounds"]));
+            assert_eq!(found.shape_error, Value::Null);
+            assert_eq!(found.error, Value::Null);
+        }
+    }
+}
+
+#[test]
+fn code_of_a_shape_that_is_not_known_is_not_guessed() {
+    for version in [0, 1] {
+        for (primitive, kind) in PRIMITIVES.into_iter().enumerate() {
+            let index = version * KINDS + kind;
+            let good = Scene::new();
+            let table = good.memory.word(good.natives[index]);
+            let [evaluate, scale] = [0xf0, 0x130].map(|slot| good.memory.word(table + slot));
+            let (box_call, character_calls) = COLLIDER_EXTENTS_CALLS;
+            let call = match kind {
+                0 => Some(scale + box_call),
+                CHARACTER => Some(evaluate + character_calls[version]),
+                _ => None,
+            };
+            let extents = call.map_or(0, |call| {
+                let distance = good.memory.word(call + 1) as i32;
+                (call + 5).wrapping_add_signed(distance.into())
+            });
+            let code = &COLLIDER_SHAPE_CODE[version][primitive];
+            let parts = [
+                (evaluate, code.evaluate),
+                (scale, code.scale),
+                (extents, code.extents),
+            ];
+            let mut changes: Vec<u64> = call.into_iter().collect();
+            for (function, parts) in parts {
+                for (at, text) in parts {
+                    let last = text.len() as u64 / 2 - 1;
+                    changes.extend([0, last / 2, last].map(|byte| function + at + byte));
+                }
+            }
+            for at in changes {
+                let mut scene = Scene::new();
+                let byte = scene.memory.word(at) as u8;
+                scene.memory.put(at, &[byte ^ 1]);
+                for shaped in [false, true] {
+                    if shaped {
+                        scene.give_shape(index);
+                    }
+                    let found = scene.found(index, 0..0);
+                    let error = &found.shape_error;
+                    assert_eq!(error["stage"], "collider_shape_layout", "{error}");
+                    assert_eq!(error["error"]["code"], "UnsupportedUnityCollider");
+                    assert_eq!(found.error, Value::Null);
+                    let mut state = without(wanted(index), &["shape"]);
+                    // That of a CharacterController also has its bounds without a shape.
+                    if shaped || kind == CHARACTER {
+                        state = without(state, &["bounds"]);
+                        assert_eq!(found.bounds_error, *error);
+                    } else {
+                        assert_eq!(found.bounds_error, Value::Null);
+                    }
+                    assert_eq!(found.state, state, "{at:x}");
+                }
+            }
+        }
+        // `GetBounds` of a CharacterController does not change its dimensions.
+        let index = version * KINDS + CHARACTER;
+        for byte in [0, 0x24, 0x44, 0x5e] {
+            let mut scene = Scene::new();
+            let bounds = scene
+                .memory
+                .word(scene.memory.word(scene.natives[index]) + 0xe8);
+            let old = scene.memory.word(bounds + byte) as u8;
+            scene.memory.put(bounds + byte, &[old ^ 1]);
+            let found = scene.found(index, 0..0);
+            let unsupported = "UnsupportedUnityCollider";
+            is(
+                &found.bounds_error,
+                "collider_bounds_layout",
+                bounds,
+                unsupported,
+            );
+            assert_eq!(found.shape_error, Value::Null);
+            assert_eq!(found.state, without(wanted(index), &["bounds"]));
         }
     }
 }

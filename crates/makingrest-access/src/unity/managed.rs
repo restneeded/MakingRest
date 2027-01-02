@@ -144,8 +144,8 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// `animator_clips_error`, `animator_playables_error`, `animator_motion_error` or `animator_schedule_error`.
 /// One that is or inherits from `UnityEngine.Camera` has a `camera`, a `camera_error`, a
 /// `camera_target_error`, a `camera_main_error` or a `camera_matrix_error` in the same way, and one that
-/// is or inherits from `UnityEngine.Collider` a `collider`, a `collider_state_error` or a
-/// `collider_bounds_error`. None changes `ok`.
+/// is or inherits from `UnityEngine.Collider` a `collider`, a `collider_state_error`, a
+/// `collider_shape_error` or a `collider_bounds_error`. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }

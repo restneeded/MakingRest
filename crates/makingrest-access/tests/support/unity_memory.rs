@@ -883,6 +883,71 @@ pub const COLLIDER_CODE: [ColliderCode; 2] = [
     },
 ];
 
+/// Parts of the code of a primitive Collider in one version, each with where it is in its function.
+pub struct ColliderShapeCode {
+    /// `EvaluateBounds`
+    pub evaluate: &'static [(u64, &'static str)],
+    /// `SetScale`, but a CharacterController has none that matters.
+    pub scale: &'static [(u64, &'static str)],
+    /// `GetGlobalExtents`, which one of these calls at [`COLLIDER_EXTENTS_CALLS`].
+    pub extents: &'static [(u64, &'static str)],
+}
+
+/// Those of a box, a sphere, a capsule and a CharacterController in 6000.0.85f2 and 6000.3.31f1.
+#[rustfmt::skip]
+pub const COLLIDER_SHAPE_CODE: [[ColliderShapeCode; 4]; 2] = [
+    [
+        ColliderShapeCode {
+            evaluate: &[(0x1ec, "f30f594f68f30f58d80f28d60f28c5f30f5947680fc6d655f30f595764f30f58d80fc6f6aaf30f5977640f28c70fc6c755f30f5947600fc6ffaaf30f58dcf30f597f60f30f58d00fc6edaaf30f596f68")],
+            scale: &[(0x81, "488bcbf30f11442428f30f114c24246689442458")],
+            extents: &[(0xc, "4c8bd2f3410f1020488bd1f3410f5921f3410f106804f3410f596904f30f59616cf30f5969700f293424f3410f107008f3410f5971084533c9f30f59e0f30f5971740f28dcf30f59e8f30f59f00f28cd")],
+        },
+        ColliderShapeCode {
+            evaluate: &[(0x1ec, "f30f594f6cf30f58d80f28d60f28c5f30f59476c0fc6d655f30f595768f30f58d80fc6f6aaf30f5977680f28c70fc6c755f30f5947640fc6ffaaf30f58dcf30f597f64f30f58d00fc6edaaf30f596f6c")],
+            scale: &[(0xda, "488b4b30f30f1000f30f594360488b43380f54c1")],
+            extents: &[],
+        },
+        ColliderShapeCode {
+            evaluate: &[(0x1b4, "f30f594f74f30f58d80f28d60f28c5f30f5947740fc6d655f30f595770f30f58d80fc6f6aaf30f5977700f28c70fc6c755f30f59476c0fc6ffaaf30f58dcf30f597f6cf30f58d00fc6edaaf30f596f74")],
+            scale: &[(0x3f, "486343684c8d4de0f30f1007"), (0xa6, "f30f595b6441f7e80f54daf30f115d38b8565555558bcac1e91f03d18d0c52442bc14963c841b81f000010f30f104c8dc08b4b680f54caffc1f30f114d20f7e98bc2c1e81f03d08d04522bc8488d55c04863c1488d4d28f30f104485c0488d45200f54c20f2fc8f30f114528480f46c1488d4d380f2fe3f30f10100f28dcf30f595360488d4530480f46c1488b4b300f28c2f30f5fe2f30f1008f30f58c2b803000000668945d8488b4338f30f5cc80f1045c0f30f10c40fc6c0e1f30f5fd9")],
+            extents: &[],
+        },
+        ColliderShapeCode {
+            evaluate: &[(0x1e, "488379380074764c8d8180000000488bc8488d542420"), (0x39, "488d542440488bcb")],
+            scale: &[],
+            extents: &[(0x65, "f30f1063780f28d3f30f106808f30f10000f54e9f30f5960040f54c1488bc7f30f5fe80f54e10f28cbf30f5fd4f30f596b7c488b5c24400f28c5f30f5fddf30f58c5f30f111ff30f5cd0f30f5fcaf30f114f044883c4305fc3")],
+        },
+    ],
+    [
+        ColliderShapeCode {
+            evaluate: &[(0x207, "660f70c0000f54d80fc6cd55f30f594e680f56e30f28de0f28c7f30f594660f30f595e640fc6f6aaf30f597664f30f58d80f28c5f30f5946680fc6edaaf30f596e68f30f58d80f28c70fc6c755f30f5946600fc6ffaaf30f597e60")],
+            scale: &[(0x81, "488bcbf30f11442428f30f114c24246689442458")],
+            extents: &[(0xc, "4c8bd2f3410f1020488bd1f3410f5921f3410f106804f3410f596904f30f59616cf30f5969700f293424f3410f107008f3410f5971084533c9f30f59e0f30f5971740f28dcf30f59e8f30f59f00f28cd")],
+        },
+        ColliderShapeCode {
+            evaluate: &[(0x207, "660f70c0000f54d80fc6cd55f30f594e6c0f56e30f28de0f28c7f30f594664f30f595e680fc6f6aaf30f597668f30f58d80f28c5f30f59466c0fc6edaaf30f596e6cf30f58d80f28c70fc6c755f30f5946640fc6ffaaf30f597e64")],
+            scale: &[(0xcc, "480f46c1488b4b30f30f5f18488b4338f30f595b600f54d80f10442420f30f5fcbf30f10c1")],
+            extents: &[],
+        },
+        ColliderShapeCode {
+            evaluate: &[(0x1cd, "660f70c0000f54d80fc6cd55f30f594f740f56e30f28de0f28c7f30f59476cf30f595f700fc6f6aaf30f597770f30f58d80f28c5f30f5947740fc6edaaf30f596f74f30f58d80f28c70fc6c755f30f59476c0fc6ffaaf30f597f6c")],
+            scale: &[(0x3e, "486343684c8d4c2440f30f1007"), (0xa0, "b856555555f30f596b6441f7e80f54e9b8565555558bcac1e91f03d18d0c52442bc14963c841b81e000010f30f10648c208b4b680f54e1ffc1f7e98bc2c1e81f03d08d04522bc8488d5424204863c1488b4b30f30f10448420b8030000000f54c16689442438488b4338f30f5fe00f28cbf30f5fcdf30f5963600f28c4f30f5fdcf30f58c4f30f5cc80f10442420f30f10c30fc6c0e1f30f5fd1")],
+            extents: &[],
+        },
+        ColliderShapeCode {
+            evaluate: &[(0x1b, "48837938000f84a40000004983783800751b418b400889442428498d402848894424200f10442420410f114038410f1040384c8d8180000000488d542420488d4c24300f11442430"), (0x68, "488d542450488bcb")],
+            scale: &[],
+            extents: &[(0x65, "0f28d3f30f106004f30f106808f30f10000f54e9f30f5963780f54c1488bc7f30f5fe80f54e10f28cbf30f5fd4f30f596b7c488b5c24400f28c5f30f5fddf30f58c5f30f111ff30f5cd0f30f5fcaf30f114f044883c4305fc3")],
+        },
+    ],
+];
+/// Where `SetScale` of a box calls its `GetGlobalExtents`, and where `EvaluateBounds` of a
+/// CharacterController does in each version.
+pub const COLLIDER_EXTENTS_CALLS: (u64, [u64; 2]) = (0x95, [0x41, 0x70]);
+/// `GetBounds` of a CharacterController.
+#[rustfmt::skip]
+pub const CHARACTER_BOUNDS_CODE: &[(u64, &str)] = &[(0x0, "40534883ec20488b4120488bda4c8bd14c8b403049c1e0044c034020488b4020493bc0741f"), (0x44, "4533c0498b02488bd3498bcaff90f0000000488bc34883c4205bc3")];
+
 /// The persistent type of every kind of Collider, its class, and how it is reported.
 pub const COLLIDER_KINDS: [(u32, &str, &str); 7] = [
     (65, "BoxCollider", "box"),
@@ -2155,11 +2220,61 @@ impl UnityMemory {
         }
         self.pointer(table + 0xa8, messages);
         self.pointer(table + 0xc8, enabled);
-        // A CharacterController has its own.
-        let bounds = if kind == 143 { shared } else { bounds };
         self.pointer(table + 0xe8, bounds);
         self.put(native + 0x48, &0.01f32.to_le_bytes());
+        let primitive = match kind {
+            65 => 0,
+            135 => 1,
+            136 => 2,
+            143 => 3,
+            _ => return native,
+        };
+        self.primitive_collider(native, table, version, primitive);
         native
+    }
+
+    /// The code and the dimensions of the primitive with this index in [`COLLIDER_SHAPE_CODE`].
+    fn primitive_collider(&mut self, native: u64, table: u64, version: usize, primitive: usize) {
+        let code = &COLLIDER_SHAPE_CODE[version][primitive];
+        let parts = [code.evaluate, code.scale, code.extents];
+        let [evaluate, scale, extents] = parts.map(|parts| {
+            let function = self.allocate(0x280);
+            self.put(function, &[0xcc; 0x280]);
+            for (at, text) in parts {
+                self.hex_code(function + at, text, &[]);
+            }
+            function
+        });
+        self.pointer(table + 0xf0, evaluate);
+        self.pointer(table + 0x130, scale);
+        let (box_call, character_calls) = COLLIDER_EXTENTS_CALLS;
+        match primitive {
+            0 => self.relative(scale + box_call, b"\xe8", extents, b""),
+            3 => {
+                let call = evaluate + character_calls[version];
+                self.relative(call, b"\xe8", extents, b"");
+                let bounds = self.allocate(0x80);
+                self.put(bounds, &[0xcc; 0x80]);
+                for (at, text) in CHARACTER_BOUNDS_CODE {
+                    self.hex_code(bounds + at, text, &[]);
+                }
+                self.pointer(table + 0xe8, bounds);
+            }
+            _ => {}
+        }
+        // The center is (0.5, -1, 2) for all.
+        let (at, values): (u64, &[f32]) = match primitive {
+            0 => (0x60, &[0.5, -1.0, 2.0, 1.0, 3.0, 5.0]),
+            1 => (0x60, &[0.75, 0.5, -1.0, 2.0]),
+            2 => (0x60, &[0.5, 4.0, 0.0, 0.5, -1.0, 2.0]),
+            _ => (0x78, &[3.0, 0.5, 0.5, -1.0, 2.0]),
+        };
+        for (index, value) in values.iter().enumerate() {
+            self.put(native + at + index as u64 * 4, &value.to_le_bytes());
+        }
+        if primitive == 2 {
+            self.put(native + 0x68, &1i32.to_le_bytes());
+        }
     }
 
     /// Makes what [`Self::scene`] has one GameObject with a Collider of each of [`COLLIDER_KINDS`] in

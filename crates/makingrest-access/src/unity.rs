@@ -1733,11 +1733,20 @@ fn inspect_list(
 /// instead: the `kind` of the native object (`box`, `sphere`, `capsule`, `mesh`, `terrain`, `wheel`
 /// or `character_controller`), its `enabled` and `is_trigger`, and its `contact_offset`. One of the
 /// last three that is not certain is left out, and a `collider_state_error` has the name of the first
-/// as `property`. There is only that if the native object is not certain. The `bounds` are `center`
-/// and `extents` in the world. Unity does not keep them: PhysX computes them from the shape when asked
-/// for. So a Collider with a shape and a CharacterController have a `collider_bounds_error` that is
-/// `UncachedUnityColliderBounds`. Only for one without a shape, such as an inactive one, they are
-/// known: the position of its Transform, without a size, as Unity returns.
+/// as `property`. There is only that if the native object is not certain.
+///
+/// The first three kinds and a `character_controller` have a `shape`, as the fields of Unity: the
+/// `center`, and the `size` of a box, or the `radius`, and also the `height` of a capsule and a
+/// CharacterController, and the `direction` (`x`, `y` or `z`) of a capsule. These are in the space of
+/// the Transform. If one is not certain, there is a `collider_shape_error` instead.
+///
+/// The `bounds` are `center` and `extents` in the world. Without a shape in PhysX, as when the
+/// Collider is inactive, they are the position of its Transform, without a size, as Unity returns.
+/// Unity does not keep others. Those of the kinds with a `shape` are computed from that and the
+/// current Transform in the way of Unity and PhysX. PhysX itself can have an older place until Unity
+/// synchronizes the Transforms, and the last bits can differ for a Collider of a Rigidbody. The other
+/// kinds have a `collider_bounds_error` that is `UncachedUnityColliderBounds`. None of these errors
+/// changes the rest.
 ///
 /// A component whose managed class is or inherits from `UnityEngine.Animator` has an `animator`
 /// beside its `enabled`: the `address` and `instance_id` of the native `controller` and `avatar` that

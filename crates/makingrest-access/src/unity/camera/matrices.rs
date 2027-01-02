@@ -321,33 +321,51 @@ pub(in crate::unity) fn transform(
     hierarchy_place(root, pointer(pointer(object, 0x20)?, 8)?)
 }
 
-/// The position and the rotation (x, y, z, w) of a Transform in the world, as
-/// `CalculateGlobalPositionAndRotation` has them. A mirrored ancestor also mirrors the rotation, but
-/// no other scale changes it.
-pub(in crate::unity) fn global_place(
+/// Where a Transform is in its parent. The rotation is x, y, z and w.
+pub(in crate::unity) struct Trs {
+    pub(in crate::unity) position: [f32; 3],
+    pub(in crate::unity) rotation: [f32; 4],
+    pub(in crate::unity) scale: [f32; 3],
+}
+
+/// The position and the rotation (x, y, z, w) of a Transform in the world.
+fn global_place(
     root: &dyn MemoryAccess,
     subject: &Subject,
     stage: &'static str,
     place: &HierarchyPlace,
 ) -> Result<([f32; 3], [f32; 4]), Value> {
+    Ok(compose(
+        &transform_chain(root, subject, stage, place)?,
+        None,
+    ))
+}
+
+/// A Transform and all its ancestors, up to the root.
+pub(in crate::unity) fn transform_chain(
+    root: &dyn MemoryAccess,
+    subject: &Subject,
+    stage: &'static str,
+    place: &HierarchyPlace,
+) -> Result<Vec<Trs>, Value> {
     let local = |index: i32| {
         let at = index as u64 * TRS_SIZE as u64;
         let bytes = unity_bytes(root, place.transforms, at, TRS_SIZE, stage)?;
         let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        Ok::<_, Value>((
-            [0x0, 0x4, 0x8].map(float),
-            [0x10, 0x14, 0x18, 0x1c].map(float),
-            [0x20, 0x24, 0x28].map(float),
-        ))
+        Ok::<_, Value>(Trs {
+            position: [0x0, 0x4, 0x8].map(float),
+            rotation: [0x10, 0x14, 0x18, 0x1c].map(float),
+            scale: [0x20, 0x24, 0x28].map(float),
+        })
     };
-    let (mut position, mut rotation, _) = local(place.index)?;
+    let mut chain = vec![local(place.index)?];
     let mut index = place.index;
     for _ in 0..MAX_TRANSFORM_DEPTH {
         let at = index as u64 * 4;
         let parent = unity_bytes(root, place.parents, at, 4, stage)?;
         index = i32::from_le_bytes(parent.try_into().unwrap());
         if index == -1 {
-            return Ok((position, rotation));
+            return Ok(chain);
         }
         if !(0..place.count).contains(&index) {
             let message = "the hierarchy has no Transform with the index of the parent";
@@ -355,39 +373,64 @@ pub(in crate::unity) fn global_place(
             error["value"] = json!(index);
             return Err(error);
         }
-        let (offset, turn, scale) = local(index)?;
-        let moved = rotate(
-            turn,
-            std::array::from_fn(|axis| scale[axis] * position[axis]),
-        );
-        position = std::array::from_fn(|axis| moved[axis] + offset[axis]);
-        let [x, y, z] = scale.map(f32::is_sign_negative);
-        for (axis, mirrored) in [y != z, x != z, x != y].into_iter().enumerate() {
-            if mirrored {
-                rotation[axis] = -rotation[axis];
-            }
-        }
-        rotation = multiply(turn, rotation);
+        chain.push(local(index)?);
     }
     let message = "the Transform has too many ancestors";
     Err(subject.invalid(stage, place.native, message))
 }
 
-fn rotate([x, y, z, w]: [f32; 4], [a, b, c]: [f32; 3]) -> [f32; 3] {
-    let (x2, y2, z2) = (x * 2.0, y * 2.0, z * 2.0);
+/// The position and the rotation in the world of the first of the chain, as
+/// `CalculateGlobalPositionAndRotation` has them, or the position of this point of it, as
+/// `TransformPoint` does. A mirrored ancestor also mirrors the rotation, but no other scale changes it.
+pub(in crate::unity) fn compose(chain: &[Trs], point: Option<[f32; 3]>) -> ([f32; 3], [f32; 4]) {
+    let moved = |place: &Trs, point: [f32; 3]| {
+        let scaled = std::array::from_fn(|axis| place.scale[axis] * point[axis]);
+        let turned = rotate(place.rotation, scaled);
+        std::array::from_fn(|axis| turned[axis] + place.position[axis])
+    };
+    let first = &chain[0];
+    let mut position = point.map_or(first.position, |point| moved(first, point));
+    let mut rotation = first.rotation;
+    for place in &chain[1..] {
+        position = moved(place, position);
+        let [x, y, z] = place.scale.map(f32::is_sign_negative);
+        for (axis, mirrored) in [y != z, x != z, x != y].into_iter().enumerate() {
+            if mirrored {
+                rotation[axis] = -rotation[axis];
+            }
+        }
+        rotation = multiply(place.rotation, rotation);
+    }
+    (position, rotation)
+}
+
+/// The columns of the matrix of a rotation, less that of none.
+pub(in crate::unity) fn columns([x, y, z, w]: [f32; 4]) -> [[f32; 3]; 3] {
+    let (x2, y2, z2) = (x + x, y + y, z + z);
     [
-        a + ((-y2 * y - z2 * z) * a + ((x2 * y - w * z2) * b + (z2 * x + w * y2) * c)),
-        b + ((-z2 * z - x2 * x) * b + ((x2 * y + w * z2) * a + (y2 * z - w * x2) * c)),
-        c + ((-x2 * x - y2 * y) * c + ((z2 * x - w * y2) * a + (y2 * z + w * x2) * b)),
+        [-y2 * y - z2 * z, y2 * x + z2 * w, z2 * x - y2 * w],
+        [x2 * y - z2 * w, -z2 * z - x2 * x, z2 * y + x2 * w],
+        [y2 * w + x2 * z, y2 * z - x2 * w, -y2 * y - x2 * x],
     ]
 }
 
-fn multiply([ax, ay, az, aw]: [f32; 4], [bx, by, bz, bw]: [f32; 4]) -> [f32; 4] {
+/// The order of the sums here and in [`multiply`] is that of Unity, as it changes the last bits.
+fn rotate(rotation: [f32; 4], [x, y, z]: [f32; 3]) -> [f32; 3] {
+    let [a, b, c] = columns(rotation);
+    let point = [x, y, z];
+    std::array::from_fn(|row| (a[row] * x + point[row]) + (b[row] * y + c[row] * z))
+}
+
+/// The rotation `b` in one that is turned by `a`.
+pub(in crate::unity) fn multiply(
+    [ax, ay, az, aw]: [f32; 4],
+    [bx, by, bz, bw]: [f32; 4],
+) -> [f32; 4] {
     [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by + ay * bw + az * bx - ax * bz,
-        aw * bz + az * bw + ax * by - ay * bx,
-        aw * bw - ax * bx - ay * by - az * bz,
+        -(((by * az - bz * ay) - aw * bx) - ax * bw),
+        -(((bz * ax - bx * az) - aw * by) - ay * bw),
+        -(((bx * ay - bz * aw) - az * bw) - ax * by),
+        ((bw * aw - bx * ax) - az * bz) - ay * by,
     ]
 }
 
