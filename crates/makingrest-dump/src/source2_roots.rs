@@ -80,7 +80,7 @@ pub fn adapter() -> Adapter {
 /// like `dwEntityList`, the header with its namespaces.
 pub fn is_source2_roots(bytes: &[u8]) -> bool {
     let start = &bytes[..bytes.len().min(DETECT_BYTES)];
-    is_roots_json(start).is_some() || is_roots_header(start)
+    module_start(start).is_some_and(|rest| rest.starts_with(b"dw")) || is_roots_header(start)
 }
 
 /// Whether a file of this name is likely one, whatever is in it.
@@ -90,7 +90,8 @@ pub fn is_source2_roots_name(name: &str) -> bool {
         .any(|one| name.eq_ignore_ascii_case(one))
 }
 
-fn is_roots_json(start: &[u8]) -> Option<()> {
+/// What follows the quote that opens the first name in the first module of a JSON of cs2-dumper.
+pub(crate) fn module_start(start: &[u8]) -> Option<&[u8]> {
     let after = |from: &'_ [u8], sign: u8| -> Option<usize> {
         let rest = from.trim_ascii_start().strip_prefix(&[sign])?;
         Some(from.len() - rest.len())
@@ -102,8 +103,7 @@ fn is_roots_json(start: &[u8]) -> Option<()> {
     let rest = &rest[end + 1..];
     let rest = &rest[after(rest, b':')?..];
     let rest = &rest[after(rest, b'{')?..];
-    let rest = &rest[after(rest, b'"')?..];
-    rest.starts_with(b"dw").then_some(())
+    Some(&rest[after(rest, b'"')?..])
 }
 
 fn is_roots_header(start: &[u8]) -> bool {
@@ -266,7 +266,7 @@ fn check(modules: &[Module]) -> Found<()> {
 }
 
 /// Whether this can be the file name of a module.
-fn is_module(name: &str) -> bool {
+pub(crate) fn is_module(name: &str) -> bool {
     let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     name.len() <= MAX_NAME_BYTES
         && name.chars().all(is_part)

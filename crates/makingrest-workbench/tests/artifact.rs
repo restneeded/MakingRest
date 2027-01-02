@@ -1623,3 +1623,130 @@ fn refused_source2_roots_make_no_db() {
     }
     assert!(!env.path("binary.db").exists());
 }
+
+/// A client_dll.json of cs2-dumper.
+const CS2_DUMPER: &str = r#"{"client.dll": {"classes": {
+    "CBase": {"fields": {}, "metadata": [], "parent": null},
+    "CPawn": {"fields": {"m_flags": 16, "m_team": 8}, "metadata": [
+        {"name": "m_team", "type": "NetworkVarNames", "type_name": "uint8"}], "parent": "CBase"}},
+    "enums": {"Team_t": {"alignment": 4, "members": {"None": -1}, "type": "uint32"}}}}"#;
+
+#[test]
+fn a_cs2_dumper_schema_is_a_generated_layout_of_one_binary() {
+    let env = Env::new();
+    let (one, two) = ("a".repeat(64), "b".repeat(64));
+    let file = env.write("client_dll.json", CS2_DUMPER);
+    let args = ["--module", "client.dll", "--binary", &one];
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["classification"], "generated_layout");
+    assert_eq!(stored["engine"], "source2");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "cs2_dumper_schema", "game": GAME, "module": "client.dll",
+               "binary_sha256": one})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "cs2-dumper-schema", "version": "1"})
+    );
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let stored_id = id(&stored);
+    let list = |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    let class = "module:client.dll/class:CPawn";
+    for (key, properties) in [
+        (format!("{class}/field:m_team"), json!({"offset": 8})),
+        (
+            "module:client.dll/enum:Team_t/value:None".into(),
+            json!({"value": -1}),
+        ),
+        (
+            class.into(),
+            json!({"module": "client.dll", "parent": "CBase", "parent_resolution": "matching",
+                   "metadata": [{"type": "NetworkVarNames", "name": "m_team",
+                                 "type_name": "uint8"}]}),
+        ),
+    ] {
+        let found = nodes.iter().find(|one| one["node"]["key"] == key).unwrap();
+        assert_eq!(found["node"]["properties"], properties, "{key}");
+    }
+    assert_eq!(json!(list("edges").len()), stored["edge_count"]);
+    assert!(
+        json!(list("diagnostics"))
+            .to_string()
+            .contains("types_omitted")
+    );
+    let validations = list("validations");
+    assert_eq!(validations.len(), 1);
+    let validation = &validations[0]["validation"];
+    assert_eq!(validation["check"], "generated_layout");
+    assert_eq!(validation["binary_sha256"], one);
+
+    // The same file for another binary is another artifact.
+    let other = env.import(&file, &["--module", "client.dll", "--binary", &two]);
+    assert_eq!(other["created"], true);
+    assert_ne!(id(&other), id(&stored));
+}
+
+#[test]
+fn the_format_of_a_cs2_dumper_schema_is_detected_or_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let args = ["--module", "client.dll", "--binary", &binary];
+    for (name, more) in [
+        ("a.txt", &[][..]),
+        ("offsets.json", &[]),
+        ("b.json", &["--format", "cs2-dumper-schema"]),
+    ] {
+        let file = env.write(name, CS2_DUMPER);
+        let stored = env.import(&file, &[&args, more].concat());
+        assert_eq!(stored["identity"]["kind"], "cs2_dumper_schema", "{name}");
+    }
+    // Neither format takes the files of the other.
+    let schema = env.write("client_dll.json", CS2_DUMPER);
+    let given = [&args[..], &["--format", "source2-roots"]].concat();
+    env.refused(&import_args(&schema, &given), "Source2RootsUnsupported");
+    let roots = env.write("offsets.json", SOURCE2_ROOTS);
+    let given = [&args[..], &["--format", "cs2-dumper-schema"]].concat();
+    env.refused(&import_args(&roots, &given), "Cs2DumperSchemaInvalid");
+}
+
+#[test]
+fn refused_cs2_dumper_schemas_make_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let good = env.write("good.json", CS2_DUMPER);
+    for args in [
+        &[][..],
+        &["--build", "1", "--asset", "2"],
+        &["--module", "client.dll", "--build", "1"],
+        &["--binary", &binary],
+    ] {
+        env.refused(&import_args(&good, args), "InvalidArgument");
+    }
+    let args = ["--module", "server.dll", "--binary", &binary];
+    env.refused(&import_args(&good, &args), "ArtifactModuleConflict");
+    let args = ["--module", "client.dll", "--binary", &binary];
+    let twice = CS2_DUMPER.replacen("m_flags", "m_team", 1);
+    let negative = CS2_DUMPER.replacen("16", "-16", 1);
+    let partial = CS2_DUMPER.replacen("\"metadata\": [], ", "", 1);
+    let other = CS2_DUMPER.replacen("NetworkVarNames", "New", 1);
+    for (text, code) in [
+        (
+            &CS2_DUMPER[..CS2_DUMPER.len() - 1],
+            "Cs2DumperSchemaInvalid",
+        ),
+        (&twice, "Cs2DumperSchemaContradictory"),
+        (&negative, "Cs2DumperSchemaInvalid"),
+        (&partial, "Cs2DumperSchemaInvalid"),
+        (&other, "Cs2DumperSchemaUnsupported"),
+    ] {
+        let file = env.write("client_dll.json", text);
+        env.refused(&import_args(&file, &args), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}

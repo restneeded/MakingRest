@@ -16,7 +16,8 @@ use makingrest_dump::objectdump::{self, AddressMode};
 use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
 use makingrest_dump::{
-    EngineModel, adapters, idamap, jmap, registry, roblox, source2, source2_roots, usmap,
+    EngineModel, adapters, cs2_dumper, idamap, jmap, registry, roblox, source2, source2_roots,
+    usmap,
 };
 use makingrest_wbcore::menu::sha256_hex;
 use makingrest_wbcore::{Confidence, TypedFailure, WbResult};
@@ -43,6 +44,9 @@ const SOURCE2_KIND: &str = "source2_schema";
 
 /// The kind of an artifact made from the global roots of a Source 2 module.
 const SOURCE2_ROOTS_KIND: &str = "source2_roots";
+
+/// The kind of an artifact made from the schemas that cs2-dumper writes of one module.
+const CS2_DUMPER_KIND: &str = "cs2_dumper_schema";
 
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
@@ -75,8 +79,9 @@ pub enum ArtifactCmd {
 #[derive(Args)]
 pub struct ImportArgs {
     /// A JSON or text dump, a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, .idmap, or .jmap file, a
-    /// UE4SS_ObjectDump.txt, a schemas.json of DumpSource2, or an offsets.json or offsets.hpp of
-    /// cs2-dumper, of up to 64 MiB. Only this file is read, not those next to it.
+    /// UE4SS_ObjectDump.txt, a schemas.json of DumpSource2, or an offsets.json, offsets.hpp, or
+    /// client_dll.json (or that of another module) of cs2-dumper, of up to 64 MiB. Only this file
+    /// is read, not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is.
@@ -89,14 +94,14 @@ pub struct ImportArgs {
     game: String,
     /// The module the dump describes, such as `GameAssembly.dll`. A .idmap or .jmap file,
     /// or a UE4SS object dump or Source 2 schemas with offsets or addresses, needs it. It must be
-    /// the one that a .jmap file names, if it names one. For Source 2 roots it is the one of the
-    /// modules in the file whose roots are imported, such as `client.dll`.
+    /// the one that a .jmap file names, if it names one. For Source 2 roots and the schemas of
+    /// cs2-dumper it is the one of the modules in the file that is imported, such as `client.dll`.
     #[arg(long)]
     module: Option<String>,
     /// SHA-256 of that module. It must be the one the dump names, if it names one. One of
     /// this, --build, and --asset is needed when the dump names none. A .idmap or .jmap file,
-    /// Source 2 roots, or a UE4SS object dump or Source 2 schemas with offsets or addresses, always
-    /// need this one, since those are only right for one module.
+    /// Source 2 roots, the schemas of cs2-dumper, or a UE4SS object dump or Source 2 schemas with
+    /// offsets or addresses, always need this one, since those are only right for one module.
     #[arg(long, value_name = "SHA256", value_parser = parse_sha256)]
     binary: Option<String>,
     /// The build as the game names it.
@@ -126,8 +131,9 @@ pub struct ImportArgs {
 pub enum Format {
     /// A Roblox file, Unreal or IDA mappings, a .jmap file, or a UE4SS object dump if the name is
     /// like that of one or the file begins like one, Source 2 roots if it is named or begins like
-    /// those, Source 2 schemas if it begins like those, and an engine dump otherwise. Whether a
-    /// Roblox file is binary or XML depends on how it begins, whatever its name is.
+    /// those, Source 2 schemas of DumpSource2 or cs2-dumper if it begins like those, and an engine
+    /// dump otherwise. Whether a Roblox file is binary or XML depends on how it begins, whatever
+    /// its name is.
     Auto,
     Engine,
     /// A .rbxlx or .rbxmx file.
@@ -155,6 +161,11 @@ pub enum Format {
     /// but the hash of none, so it needs --module and --binary, and only the roots of that module
     /// are imported. They are not checked.
     Source2Roots,
+    /// A client_dll.json of cs2-dumper, or that of another module. It has the offsets of fields but
+    /// not their types or sizes, and the name of its module but not the hash, so it needs --module
+    /// and --binary.
+    #[value(name = "cs2-dumper-schema")]
+    Cs2DumperSchema,
 }
 
 /// How UE4SS was set when it made an object dump.
@@ -259,6 +270,7 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         Format::Ue4ssObjectdump => objectdump_content(&bytes, mode)?,
         Format::Source2Schema => source2_content(&bytes)?,
         Format::Source2Roots => source2_roots_content(&bytes, args.module.as_deref())?,
+        Format::Cs2DumperSchema => cs2_dumper_content(&bytes, args.module.as_deref())?,
         Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
         Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
         Format::Auto if jmap::is_jmap(&bytes) => jmap_content(&bytes, args.module.as_deref())?,
@@ -266,6 +278,9 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         Format::Auto if source2::is_source2(&bytes) => source2_content(&bytes)?,
         Format::Auto if source2_roots::is_source2_roots(&bytes) => {
             source2_roots_content(&bytes, args.module.as_deref())?
+        }
+        Format::Auto if cs2_dumper::is_cs2_dumper_schema(&bytes) => {
+            cs2_dumper_content(&bytes, args.module.as_deref())?
         }
         Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
         Format::Auto if has_extension(&name, &["usmap"]) => usmap_content(&bytes)?,
@@ -611,6 +626,24 @@ fn source2_roots_content(bytes: &[u8], module: Option<&str>) -> WbResult<Content
         classification: Check::ImportedCandidate,
         adapter,
         graph: found.graph,
+    })
+}
+
+fn cs2_dumper_content(bytes: &[u8], module: Option<&str>) -> WbResult<Content> {
+    let graph = cs2_dumper::parse(bytes, module.ok_or_else(needs_module)?)?;
+    let adapter = cs2_dumper::adapter();
+    Ok(Content {
+        kind: CS2_DUMPER_KIND,
+        engine: json!("source2"),
+        binary_id: None,
+        // The file does not name its tool or version.
+        tool: adapter.name.clone(),
+        version: "unknown".into(),
+        needs_asset: false,
+        needs_binary: true,
+        classification: Check::GeneratedLayout,
+        adapter,
+        graph,
     })
 }
 
