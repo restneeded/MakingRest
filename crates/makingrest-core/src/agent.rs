@@ -238,9 +238,32 @@ pub fn run(
             {
                 Ok(response) => response,
                 Err(error) => {
-                    break RunEnd::ModelFailed {
-                        message: error.to_string(),
-                    };
+                    let message = error.to_string();
+                    if crate::delegate::safeguard_error(&message) {
+                        idle_replies += 1;
+                        log.append(
+                            EventKind::ModelError,
+                            crate::delegate::safeguard_diagnostic(
+                                steps,
+                                "provider safeguard error",
+                                &message,
+                                idle_replies < MAX_IDLE_REPLIES,
+                            ),
+                        )?;
+                        if idle_replies >= MAX_IDLE_REPLIES {
+                            break RunEnd::ProviderDeclined { last_text: message };
+                        }
+                        log.append(
+                            EventKind::UserMessage,
+                            json!({
+                                "from": "runtime",
+                                "text": crate::delegate::SAFEGUARD_RECOVERY,
+                            }),
+                        )?;
+                        messages.push(Message::user(crate::delegate::SAFEGUARD_RECOVERY));
+                        continue;
+                    }
+                    break RunEnd::ModelFailed { message };
                 }
             };
 
@@ -1001,6 +1024,85 @@ mod tests {
                 last_text: "same short stop".into()
             }
         );
+    }
+
+    const SAFEGUARD_API_ERROR: &str = "API Error: Opus 5.6's safeguards flagged this message (https://www.anthropic.com/legal/aup). Details: `[cyber]`";
+
+    struct SafeguardErrors {
+        inner: FakeModel,
+        left: u32,
+    }
+
+    impl ModelProvider for SafeguardErrors {
+        fn name(&self) -> &str {
+            "safeguard-errors"
+        }
+
+        fn capabilities(&self) -> makingrest_models::Capabilities {
+            self.inner.capabilities()
+        }
+
+        fn complete(&mut self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            if self.left > 0 {
+                self.left -= 1;
+                return Err(ModelError::Rejected(SAFEGUARD_API_ERROR.into()));
+            }
+            self.inner.complete(request)
+        }
+    }
+
+    #[test]
+    fn safeguard_api_errors_get_one_targeted_recovery_then_a_typed_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = InMemoryEventLog::new();
+        let mut model = SafeguardErrors {
+            inner: FakeModel::new(vec![]),
+            left: 2,
+        };
+        let report = run(
+            &mut model,
+            &Toolbox::standard(),
+            &ToolContext::new(dir.path()),
+            &mut log,
+            &settings("g", 10),
+        )
+        .unwrap();
+        assert!(matches!(report.end, RunEnd::ProviderDeclined { .. }));
+        let errors: Vec<_> = log
+            .events()
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelError && event.data["safeguard"] == true)
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|event| {
+            event.data["message"] == "provider safeguard error"
+                && !event.data.to_string().contains("anthropic.com")
+        }));
+        assert_eq!(errors[0].data["recovery"], true);
+        assert_eq!(errors[1].data["recovery"], false);
+    }
+
+    #[test]
+    fn a_safeguard_api_error_can_be_followed_by_completed_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = InMemoryEventLog::new();
+        let mut model = SafeguardErrors {
+            inner: FakeModel::from_json(&json!([finish()]).to_string()).unwrap(),
+            left: 1,
+        };
+        let report = run(
+            &mut model,
+            &Toolbox::standard(),
+            &ToolContext::new(dir.path()),
+            &mut log,
+            &settings("g", 10),
+        )
+        .unwrap();
+        assert!(matches!(report.end, RunEnd::Finished { .. }));
+        assert!(log.events().iter().any(|event| {
+            event.kind == EventKind::UserMessage
+                && event.data["text"] == crate::delegate::SAFEGUARD_RECOVERY
+        }));
     }
 
     /// Runs `script` and returns the model, the log, and the report.

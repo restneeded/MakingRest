@@ -5421,6 +5421,44 @@ fn a_safeguard_reply_gets_one_targeted_recovery_then_a_typed_stop() {
 }
 
 #[test]
+fn a_safeguard_api_error_gets_one_targeted_recovery_then_a_typed_stop() {
+    let mut h = Harness::new();
+    let mut model = AlwaysRefusing(SAFEGUARD_API_ERROR);
+    let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+    assert!(
+        matches!(report.outcome, Outcome::ProviderDeclined { .. }),
+        "{report:?}"
+    );
+    assert!(h.events(EventKind::UserMessage).iter().any(|event| {
+        event["from"] == "runtime" && event["text"] == delegate::SAFEGUARD_RECOVERY
+    }));
+    let errors: Vec<_> = h
+        .events(EventKind::ModelError)
+        .into_iter()
+        .filter(|event| event["safeguard"] == true)
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().all(|event| {
+        event["message"] == "provider safeguard error"
+            && !event.to_string().contains("anthropic.com")
+    }));
+    assert_eq!(errors[0]["recovery"], true);
+    assert_eq!(errors[1]["recovery"], false);
+
+    let mut h = Harness::new();
+    let mut model = Refusing {
+        inner: script(json!([call("finish", json!({"summary": "done"}))])),
+        error: SAFEGUARD_API_ERROR,
+        times: 1,
+        retrying: false,
+        run_dir: None,
+        waiting: vec![],
+    };
+    let report = h.start(&mut model, GoalContract::new("write", 50, 60), settings());
+    assert_needs_review(&report, "done");
+}
+
+#[test]
 fn a_whole_reply_between_cut_off_ones_starts_the_count_again() {
     let mut h = Harness::new();
     let whole = |file: &str| call("write_file", json!({"path": file, "content": "whole"}));
@@ -7045,8 +7083,28 @@ impl ModelProvider for Refusing {
     }
 }
 
+struct AlwaysRefusing(&'static str);
+
+impl ModelProvider for AlwaysRefusing {
+    fn name(&self) -> &str {
+        "always-refusing:model"
+    }
+
+    fn capabilities(&self) -> makingrest_models::Capabilities {
+        FakeModel::hello_demo().capabilities()
+    }
+
+    fn complete(
+        &mut self,
+        _request: &ModelRequest,
+    ) -> Result<makingrest_models::ModelResponse, makingrest_models::ModelError> {
+        Err(makingrest_models::ModelError::Rejected(self.0.into()))
+    }
+}
+
 const NO_IMAGES: &str = "This model does not support image input";
 const TOO_LONG: &str = "This model's maximum context length is 100000 tokens. However, your messages resulted in 100001 tokens.";
+const SAFEGUARD_API_ERROR: &str = "API Error: Opus 5.6's safeguards flagged this message (https://www.anthropic.com/legal/aup). Details: `[cyber]`";
 
 fn run_refusing(h: &mut Harness, model: &mut Refusing) -> SupervisedReport {
     let mut s = settings();

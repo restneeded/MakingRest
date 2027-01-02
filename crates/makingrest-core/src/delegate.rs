@@ -1428,10 +1428,26 @@ pub(crate) fn safeguard_diagnostic(step: u32, message: &str, text: &str, recover
     })
 }
 
+/// Whether a provider error is a safeguard rejection rather than a transport or model failure.
+/// Claude Code reports these as errors, not as a reply with a `refusal` finish reason.
+pub(crate) fn safeguard_error(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "safeguards flagged",
+        "safeguard flagged",
+        "anthropic.com/legal/aup",
+        "details: `[cyber]`",
+        "provider safeguard error",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 /// Whether an executor run ended because its model declined the task.
 pub fn declined(outcome: &str, detail: Option<&str>) -> bool {
     if outcome == "provider_declined"
-        || outcome == "model_failed" && detail.is_some_and(|d| d.trim().starts_with(DECLINED))
+        || outcome == "model_failed"
+            && detail.is_some_and(|d| d.trim().starts_with(DECLINED) || safeguard_error(d))
     {
         return true;
     }
@@ -3025,6 +3041,20 @@ mod tests {
             "I’m not going to be able to run the tests without Python",
         ] {
             assert!(!declined("model_stopped", Some(detail)), "{detail}");
+        }
+        for detail in [
+            "API Error: Opus 5.6's safeguards flagged this message (https://www.anthropic.com/legal/aup). Details: `[cyber]`",
+            "provider safeguard error: the request was flagged",
+        ] {
+            assert!(declined("model_failed", Some(detail)), "{detail}");
+        }
+        for detail in [
+            "HTTP 429: usage limit reached",
+            "HTTP 401: authentication failed",
+            "transport reset while reading",
+            "the reply hit the output token limit",
+        ] {
+            assert!(!declined("model_failed", Some(detail)), "{detail}");
         }
         let text = Report {
             number: 1,

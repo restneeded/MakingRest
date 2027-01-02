@@ -940,6 +940,24 @@ impl<'a> Supervisor<'a> {
                 Err(_) if self.stop_requested() => return Ok(Self::stopped()),
                 Err(error) => {
                     let message = error.to_string();
+                    if delegate::safeguard_error(&message) {
+                        self.state.idle_replies += 1;
+                        self.event(
+                            EventKind::ModelError,
+                            delegate::safeguard_diagnostic(
+                                step,
+                                "provider safeguard error",
+                                &message,
+                                self.state.idle_replies < MAX_IDLE_REPLIES,
+                            ),
+                        )?;
+                        if self.state.idle_replies >= MAX_IDLE_REPLIES {
+                            return Ok(Outcome::ProviderDeclined { last_text: message });
+                        }
+                        self.say("runtime", delegate::SAFEGUARD_RECOVERY.into())?;
+                        self.save()?;
+                        continue;
+                    }
                     if self.recover_from_images(&message)? {
                         // The same step again, with pictures the model takes.
                         self.steps -= 1;
