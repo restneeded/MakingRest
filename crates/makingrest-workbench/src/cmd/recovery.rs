@@ -4,7 +4,7 @@
 
 use crate::common;
 use makingrest_dump::EngineModel;
-use makingrest_dump::il2cpp::recovered::map_recovered;
+use makingrest_dump::il2cpp::recovered::{MAP_FILE, Origin, map_recovered};
 use makingrest_payload::Payload;
 use makingrest_static::PeFile;
 use makingrest_wbcore::menu::sha256_hex;
@@ -16,7 +16,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const MAP: &str = "recovered-map.json";
 const LOG: &str = "cpp2il.log";
 const OPTIONS: [&str; 4] = [
     "--output-as",
@@ -56,7 +55,7 @@ impl Failed {
 
 /// Removes what an earlier dump into `out_dir` recovered.
 pub fn clear(out_dir: &Path) {
-    for name in [MAP, LOG] {
+    for name in [MAP_FILE, LOG] {
         let _ = std::fs::remove_file(out_dir.join(name));
     }
 }
@@ -125,8 +124,12 @@ fn recover(
         result?;
     }
     let assemblies = entry.join("assemblies");
-    let map = map_recovered(&assemblies, model).map_err(Failed::at("map"))?;
-    let path = out_dir.join(MAP);
+    let mut map = map_recovered(&assemblies, model).map_err(Failed::at("map"))?;
+    map.origin = Some(Origin {
+        library_sha256: hash(assembly).map_err(Failed::at("map"))?,
+        cache_key: key,
+    });
+    let path = out_dir.join(MAP_FILE);
     serde_json::to_vec(&map)
         .map_err(std::io::Error::from)
         .and_then(|bytes| std::fs::write(&path, bytes))
@@ -258,15 +261,6 @@ fn cache_key(
     metadata: &Path,
     unity: &UnitySource,
 ) -> WbResult<String> {
-    let hash = |path: &Path| {
-        BinaryId::of_file(path).map(|id| id.0).map_err(|e| {
-            TypedFailure::new(
-                "HashFailed",
-                format!("could not hash {}: {e}", path.display()),
-                "check file permissions",
-            )
-        })
-    };
     let unity = match unity {
         UnitySource::Version(version) => version,
         _ => "game-path",
@@ -281,6 +275,16 @@ fn cache_key(
         unity
     ]);
     Ok(sha256_hex(inputs.to_string().as_bytes())[..32].to_string())
+}
+
+fn hash(path: &Path) -> WbResult<String> {
+    BinaryId::of_file(path).map(|id| id.0).map_err(|e| {
+        TypedFailure::new(
+            "HashFailed",
+            format!("could not hash {}: {e}", path.display()),
+            "check file permissions",
+        )
+    })
 }
 
 /// Whether `entry` still has every file that Cpp2IL wrote.

@@ -307,6 +307,12 @@ fn recovers_method_bodies_after_the_dump(env: &Env) {
     let stored: Value = serde_json::from_slice(&std::fs::read(&map).unwrap()).unwrap();
     assert_eq!(stored["summary"], recovery["summary"]);
     assert_eq!(stored["methods"][0]["name"], "Hit", "{stored}");
+    // What finds the assemblies again from the game's library.
+    let library = std::fs::read(game.dir.join("GameAssembly.dll")).unwrap();
+    assert_eq!(stored["origin"]["library_sha256"], sha256_hex(&library));
+    let entry = Path::new(recovery["assemblies"].as_str().unwrap()).parent();
+    let cache_key = stored["origin"]["cache_key"].as_str().unwrap();
+    assert_eq!(entry.unwrap(), cache.join(cache_key));
     let text = std::fs::read_to_string(&log).unwrap();
     let files = env.path(wb).join("target-files").join(&key);
     for part in [

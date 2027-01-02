@@ -1138,7 +1138,12 @@ pub struct DotnetAnalysis {
 }
 
 /// Which version of which file was read.
-type FileStamp = (PathBuf, u64, Option<SystemTime>);
+pub(crate) type FileStamp = (PathBuf, u64, Option<SystemTime>);
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let file = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), file.len(), file.modified().ok()))
+}
 
 impl DotnetAnalysis {
     pub fn new(dnspy: Option<PathBuf>, cache_dir: impl Into<PathBuf>, timeout: Duration) -> Self {
@@ -1168,8 +1173,7 @@ impl DotnetAnalysis {
 
     /// The assembly's metadata, or `None` when only dnSpyEx may be able to read it.
     fn metadata(&self, binary: &Path) -> Option<Arc<ClrAssembly>> {
-        let file = std::fs::metadata(binary).ok()?;
-        let stamp = (binary.to_path_buf(), file.len(), file.modified().ok());
+        let stamp = file_stamp(binary)?;
         let mut last = self.metadata.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((read, assembly)) = last.as_ref()
             && *read == stamp
@@ -1387,6 +1391,34 @@ impl DotnetAnalysis {
         let _ = std::fs::write(&file, &text);
         self.count(true);
         Ok(text)
+    }
+
+    /// The C# of one method, which must still be the one with this type and name.
+    pub(crate) fn method_by_token(
+        &self,
+        binary: &Path,
+        token: u32,
+        (class, name): (&str, &str),
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        let assembly = self
+            .metadata(binary)
+            .ok_or_else(|| format!("{} has no readable metadata", binary.display()))?;
+        let same = assembly.types().iter().any(|ty| {
+            let mut methods = ty.methods.iter();
+            methods.any(|m| m.token == token && m.name == name) && ty.name.full() == class
+        });
+        if !same {
+            return Err(format!(
+                "token {token:#010x} of {} is not {class}.{name}",
+                binary.display()
+            ));
+        }
+        let code = self.token_output(binary, token, None, cancel)?;
+        if code.trim().is_empty() {
+            return Err(format!("dnSpyEx wrote nothing for {class}.{name}"));
+        }
+        Ok(code)
     }
 
     /// The C# or IL of several members, one after another.

@@ -26,7 +26,7 @@ fn hex(value: u32) -> String {
 
 /// A name without type arguments or arity, so ``Pool`1+Entry``, `Pool<T>/Entry`, and
 /// `Pool.Entry` are the same. The `<Respawn>` of a compiler-made name stays.
-fn plain(name: &str) -> String {
+pub fn plain(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut depth = 0i32;
     let mut chars = name.trim().chars().peekable();

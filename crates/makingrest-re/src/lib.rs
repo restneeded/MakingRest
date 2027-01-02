@@ -17,6 +17,7 @@ mod failure;
 mod managed;
 pub mod probe;
 pub mod query;
+mod recovered;
 mod router;
 pub mod spill;
 mod zword;
@@ -45,6 +46,8 @@ pub struct ReConfig {
     /// Persistent analysis caches (`dotnet-v1/` and `zword-v0.2.7/`), normally
     /// `<state_dir>/cache`.
     pub cache_dir: PathBuf,
+    /// The workbench's dumps, where IL recovered from IL2CPP games is looked for.
+    pub dumps_dir: PathBuf,
     /// Most bytes of one result sent to the model.
     pub max_output_bytes: usize,
     /// Longest one non-decompile call (xrefs, index, IL) may take.
@@ -66,6 +69,7 @@ impl ReConfig {
         Self {
             scratch_dir: scratch_dir.into(),
             cache_dir: makingrest_wbcore::state_dir().join("cache"),
+            dumps_dir: makingrest_wbcore::workbench_dir().join("dumps"),
             max_output_bytes: spill::DEFAULT_CAP_BYTES,
             call_timeout: Duration::from_secs(600),
             open_timeout: Duration::from_secs(1200),

@@ -936,7 +936,9 @@ fn run_il2cpp(
         unity,
         &model,
         out_dir,
-        &common::workbench_dir().join("dumps").join("cpp2il"),
+        &common::workbench_dir()
+            .join("dumps")
+            .join(makingrest_dump::il2cpp::recovered::CACHE_DIR),
     );
     common::print_json(&report)?;
     Ok(ExitCode::SUCCESS)

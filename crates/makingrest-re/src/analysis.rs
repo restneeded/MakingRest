@@ -9,6 +9,7 @@
 use crate::backends::AnalysisTools;
 use crate::dotnet::DotnetAnalysis;
 use crate::probe::{self};
+use crate::recovered::{self, Fallback, RecoveredIl, Wanted};
 use crate::spill::DEFAULT_CAP_BYTES;
 use crate::zword::ZwordAnalysis;
 use crate::{AnalysisCounters, ReConfig};
@@ -568,6 +569,15 @@ pub struct DirectAnalysis {
     local: LocalAnalysis,
     dotnet: DotnetAnalysis,
     zword: ZwordAnalysis,
+    recovered: RecoveredIl,
+}
+
+/// Where the code of an IL2CPP method was found.
+enum Il2cpp {
+    /// The result made from recovered IL.
+    Recovered(Value),
+    /// What to read instead, and why.
+    Native(DecompileRequest, Fallback),
 }
 
 impl DirectAnalysis {
@@ -593,6 +603,7 @@ impl DirectAnalysis {
             local,
             dotnet,
             zword,
+            recovered: RecoveredIl::new(Some(cfg.dumps_dir.clone())),
         }
     }
 
@@ -611,7 +622,14 @@ impl DirectAnalysis {
             local,
             dotnet,
             zword,
+            recovered: RecoveredIl::default(),
         }
+    }
+
+    /// Looks for recovered IL in this folder of dumps. `with_parts` alone looks nowhere.
+    pub fn with_dumps(mut self, dumps: impl Into<PathBuf>) -> Self {
+        self.recovered = RecoveredIl::new(Some(dumps.into()));
+        self
     }
 
     pub fn tools(&self) -> &AnalysisTools {
@@ -858,6 +876,60 @@ impl DirectAnalysis {
         rows
     }
 
+    /// Reads a method of an IL2CPP game from recovered IL, or says what native code to read
+    /// instead. None when the request is not about such a game, or needs no recovered IL.
+    fn il2cpp(
+        &self,
+        req: &DecompileRequest,
+        view: &str,
+        pe: &PeFile,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Il2cpp>, String> {
+        let Some(library) = self.recovered.library(&req.path, pe) else {
+            return Ok(None);
+        };
+        let rva = match (req.address, &req.function) {
+            (Some(address), _) => Some(normalize_rva(pe, address)),
+            (None, Some(function)) => resolve_target_rva(pe, &req.path, function).ok(),
+            (None, None) => None,
+        };
+        // An address in the player's exe is not one in the library.
+        if rva.is_some() && (view != "pseudocode" || library != req.path) {
+            return Ok(None);
+        }
+        let wanted = Wanted {
+            rva,
+            name: req.function.as_deref(),
+        };
+        let found = self.recovered.find(&library, &req.path, &wanted);
+        check_cancel(cancel)?;
+        let result = match found {
+            Ok((_, method)) if view != "pseudocode" => Err(recovered::native_view(&method, view)),
+            Ok(found) => {
+                let image_base = match library == req.path {
+                    true => pe.image_base,
+                    false => PeFile::open(&library)?.image_base,
+                };
+                self.recovered
+                    .decompile(&self.dotnet, &found, image_base, cancel)
+            }
+            Err(fallback) => Err(fallback),
+        };
+        check_cancel(cancel)?;
+        Ok(Some(match result {
+            Ok(value) => Il2cpp::Recovered(value),
+            Err(fallback) => {
+                let mut native = req.clone();
+                // The native analysis knows no managed names, but the map has the address.
+                if let (None, Some(rva)) = (rva, fallback.rva) {
+                    native.path = library;
+                    native.address = Some(rva);
+                }
+                Il2cpp::Native(native, fallback)
+            }
+        }))
+    }
+
     fn dotnet_decompile(
         &self,
         assembly: &Path,
@@ -968,6 +1040,31 @@ impl Analysis for DirectAnalysis {
                 req.path.display()
             )
         })?;
+        if assembly.is_none() {
+            match self.il2cpp(req, view, &pe, cancel)? {
+                None => {}
+                Some(Il2cpp::Recovered(value)) => return Ok(value),
+                Some(Il2cpp::Native(native, fallback)) => {
+                    let library = match native.path == req.path {
+                        true => pe,
+                        false => PeFile::open(&native.path)?,
+                    };
+                    return match self.decompile_native(&native, view, &library, cancel) {
+                        Ok(mut value) => {
+                            value["recovered_il"] = fallback.to_json();
+                            Ok(value)
+                        }
+                        Err(e) => {
+                            check_cancel(cancel)?;
+                            Err(format!(
+                                "{e}; recovered IL was not used ({}): {}",
+                                fallback.status, fallback.reason
+                            ))
+                        }
+                    };
+                }
+            }
+        }
         self.decompile_native(req, view, &pe, cancel)
             .map_err(|e| match managed_error {
                 Some(managed) if view == "pseudocode" => format!("{managed}; native code: {e}"),

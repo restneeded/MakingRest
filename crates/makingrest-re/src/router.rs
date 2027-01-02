@@ -175,7 +175,7 @@ fn operation_specs() -> Vec<ReSpec> {
                 json!({
                     "path": path,
                     "address": {"type": "string", "description": "VA or RVA, such as 0x140012a40 or 0x12a40."},
-                    "function": {"type": "string", "description": "Name, when there is no address; .NET: Type.Method."},
+                    "function": {"type": "string", "description": "Name, if no address; .NET, IL2CPP: Type.Method."},
                     "view": {"type": "string", "enum": ["pseudocode", "assembly", "callers", "callees"], "description": "Default pseudocode."},
                     "limit": limit,
                 }),

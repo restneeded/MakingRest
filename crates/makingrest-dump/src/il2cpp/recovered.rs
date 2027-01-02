@@ -17,6 +17,10 @@ use std::path::Path;
 
 /// The version of the map as JSON.
 pub const SCHEMA: u32 = 1;
+/// The file name of the map, in the folder of its dump.
+pub const MAP_FILE: &str = "recovered-map.json";
+/// The folder, beside those of the dumps, with an entry for each run of Cpp2IL.
+pub const CACHE_DIR: &str = "cpp2il";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveredMap {
@@ -25,6 +29,9 @@ pub struct RecoveredMap {
     pub dump_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_id: Option<String>,
+    /// None in a map from before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     /// The file names of the assemblies that were read.
     pub assemblies: Vec<String>,
     /// Files in the folder that Cpp2IL did not write or that cannot be read, and why.
@@ -32,6 +39,16 @@ pub struct RecoveredMap {
     pub ignored: BTreeMap<String, String>,
     pub summary: Summary,
     pub methods: Vec<MappedMethod>,
+}
+
+/// What the assemblies were recovered from and where they are. `binary_id` cannot tell: it
+/// is often of the game's exe, which stays the same when the game's code changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The SHA-256 of GameAssembly.dll.
+    pub library_sha256: String,
+    /// The entry in `CACHE_DIR`.
+    pub cache_key: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +216,7 @@ pub fn map_recovered(dir: &Path, model: &EngineModel) -> WbResult<RecoveredMap> 
         schema: SCHEMA,
         dump_source: model.source.clone(),
         binary_id: model.binary_id.clone(),
+        origin: None,
         assemblies: Vec::new(),
         ignored: BTreeMap::new(),
         summary: Summary::default(),
