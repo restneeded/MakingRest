@@ -19,8 +19,9 @@ use makingrest_access::unity::{
 };
 use makingrest_access::{
     ComparePage, ComparePlan, Comparison, DiffFilter, ManagedSnapshot, Snapshot, Tape, TapeLabels,
-    TargetIdentity, WatchFrame, WatchPlan, check_ref_depth, compare_bases, compare_tape, decode,
-    managed_paths, managed_refs, parse_path_offsets, record_bases, watch_managed,
+    TargetIdentity, TournamentRequest, WatchFrame, WatchPlan, check_ref_depth, compare_bases,
+    compare_tape, decode, managed_paths, managed_refs, parse_path_offsets, record_bases,
+    run_tournament, watch_managed,
 };
 use makingrest_bindb::Feature;
 use makingrest_bindb::visual::{ROBRUN_ENTITIES, ReadyRole};
@@ -426,6 +427,8 @@ pub enum MemTapeCmd {
     Record(MemTapeRecordArgs),
     /// Report what `mem compare` would have when the tape was recorded, without opening a target.
     Compare(MemTapeCompareArgs),
+    /// Pick the one base whose values moved as the sample labels say, without opening a target.
+    Tournament(MemTapeTournamentArgs),
 }
 
 #[derive(Args)]
@@ -455,6 +458,20 @@ pub struct MemTapeCompareArgs {
     /// The most rows to list, 1 to 64.
     #[arg(long, default_value_t = DEFAULT_COMPARE_ROWS)]
     pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct MemTapeTournamentArgs {
+    /// The `tape` that `mem tape record` printed. Record it with `--width 4` if its values are
+    /// f32. With the width 8 they are taken for f64.
+    pub tape: String,
+    /// UTF-8 JSON file like
+    /// `{"candidates":[{"base_index":0,"kind":"vector_array","stride":12,"space":"world"}]}`.
+    /// `kind` is `vector_array`, `matrix` or `scalar`, and `space` is `world`, `model`, `parent`
+    /// or `unknown`. The samples count by their labels: `movement` tests a `vector_array` and
+    /// `camera_rotation` a `matrix`, each after an `idle` one. A `scalar` that changes at
+    /// `death`, `respawn` or `scene_transition` makes the samples before it not count.
+    pub request: PathBuf,
 }
 
 #[derive(Args)]
@@ -807,6 +824,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::Compare(args) => compare(args),
         MemCmd::Tape(MemTapeCmd::Record(args)) => tape_record(args),
         MemCmd::Tape(MemTapeCmd::Compare(args)) => tape_compare(args),
+        MemCmd::Tape(MemTapeCmd::Tournament(args)) => tape_tournament(args),
         MemCmd::Batch(args) => batch(args),
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
@@ -2575,6 +2593,25 @@ fn tape_compare(args: MemTapeCompareArgs) -> Result<ExitCode, TypedFailure> {
     report["pid"] = tape.target_identity.pid.into();
     report["root"] = json!(tape.root);
     print_comparison(&mut report)
+}
+
+fn tape_tournament(args: MemTapeTournamentArgs) -> Result<ExitCode, TypedFailure> {
+    let text = batch_text(None, Some(&args.request))?.unwrap_or_default();
+    let request: TournamentRequest = serde_json::from_str(&text).map_err(|e| {
+        TypedFailure::invalid_argument(
+            format!(
+                "{} is not a tournament request: {e}",
+                args.request.display()
+            ),
+            "pass a JSON object with `candidates`, as `mem tape tournament --help` shows",
+        )
+    })?;
+    let tape = Tape::load(&tapes_dir(), &args.tape)?;
+    let mut report = json!(run_tournament(&tape, &request)?);
+    report["ok"] = true.into();
+    report["source"] = json!(common::source(&common::command_line()));
+    common::print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The most operations of one `mem batch`.

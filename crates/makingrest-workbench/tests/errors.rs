@@ -93,6 +93,7 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "tape"],
         &["mem", "tape", "record"],
         &["mem", "tape", "compare"],
+        &["mem", "tape", "tournament"],
         &["mem", "unity-managed"],
         &["mem", "unity-snapshot", "--tag", "a"],
         &["mem", "unity-snapshot", "--addr", "0x10000"],
@@ -872,6 +873,34 @@ fn a_bad_tape_is_refused_without_a_target() {
     env.fails(&compare, 1, "TapeInvalid");
     env.file(&file, &" ".repeat(4 * 1024 * 1024 + 1));
     env.fails(&compare, 1, "TapeTooLarge");
+}
+
+#[test]
+fn a_bad_tournament_is_refused_without_a_target() {
+    let env = Env::new();
+    let id = "0123456789abcdef0123456789abcdef";
+    let missing = env.path("missing.json");
+    let args = |file: &str| ["mem", "tape", "tournament", id, file].map(String::from);
+    let fails = |file: &str, code: &str| {
+        let args = args(file);
+        env.fails(&args.each_ref().map(String::as_str), 1, code)
+    };
+    fails(missing.to_str().unwrap(), "FileReadFailed");
+    for text in [
+        "nope",
+        "{}",
+        r#"{"candidates":[{"base_index":0,"kind":"quaternion","stride":16,"space":"world"}]}"#,
+        r#"{"candidates":[{"base_index":0,"kind":"matrix","stride":64,"space":"moon"}]}"#,
+        r#"{"candidates":[],"budget":1}"#,
+    ] {
+        let value = fails(&env.file("request.json", text), "InvalidArgument");
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains("not a tournament request"), "{message}");
+    }
+    fails(
+        &env.file("request.json", r#"{"candidates":[]}"#),
+        "TapeReadFailed",
+    );
 }
 
 #[test]

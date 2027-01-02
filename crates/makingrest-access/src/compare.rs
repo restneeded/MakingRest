@@ -143,6 +143,15 @@ impl ComparePlan {
         self.samples
     }
 
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// How many bytes were read at each base.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     /// How long the comparison waits between its samples in all.
     pub fn waits(&self) -> Duration {
         self.interval * (self.samples - 1) as u32
@@ -594,6 +603,37 @@ impl Tape {
         ))
     }
 
+    /// The content of its file.
+    fn to_json(&self) -> WbResult<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|e| {
+            TypedFailure::new("TapeWriteFailed", e.to_string(), "report this as a bug")
+        })
+    }
+
+    /// The ID that the tape has when it is saved.
+    pub fn id(&self) -> WbResult<String> {
+        Ok(tape_id(&self.to_json()?))
+    }
+
+    /// What was read, by sample, then by base, then by byte. Refuses a tape that is not whole.
+    pub(crate) fn memory(&self) -> WbResult<Vec<Vec<Vec<Option<u8>>>>> {
+        self.check()?;
+        let (_, pieces) = lay_out(&self.resolved, &self.plan, self.max_read());
+        let sample = |taken: &TimedSample| {
+            let mut memory = vec![vec![None; self.plan.len]; self.plan.bases];
+            for (piece, read) in pieces.iter().zip(&taken.reads) {
+                for (to, byte) in memory[piece.base][piece.offset..]
+                    .iter_mut()
+                    .zip(read.iter().flatten())
+                {
+                    *to = Some(*byte);
+                }
+            }
+            memory
+        };
+        Ok(self.samples.iter().map(sample).collect())
+    }
+
     /// Saves the tape in `dir` and returns its ID. The file is there as a whole or not at all.
     pub fn save(&self, dir: &Path) -> WbResult<String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -605,9 +645,7 @@ impl Tape {
                 "check that the folder is writable, and record again",
             )
         };
-        let bytes = serde_json::to_vec(self).map_err(|e| {
-            TypedFailure::new("TapeWriteFailed", e.to_string(), "report this as a bug")
-        })?;
+        let bytes = self.to_json()?;
         if bytes.len() as u64 > MAX_TAPE_BYTES {
             return Err(oversized_tape(bytes.len() as u64));
         }
@@ -995,7 +1033,7 @@ fn check_bridge(error: &TypedFailure) -> WbResult<()> {
 }
 
 /// The little-endian value of `bytes`, if all of them were read.
-fn value(bytes: &[Option<u8>]) -> Option<u64> {
+pub(crate) fn value(bytes: &[Option<u8>]) -> Option<u64> {
     bytes
         .iter()
         .rev()

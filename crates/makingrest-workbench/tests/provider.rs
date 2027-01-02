@@ -9,7 +9,9 @@ mod unity_memory;
 
 use envelope_check::{assert_error, assert_failed_result, assert_only_envelopes};
 use makingrest_access::unity::inspect_managed_object;
-use makingrest_access::{MemoryAccess, ModuleInfo, ProcessRoot, Region, RootInfo, managed_paths};
+use makingrest_access::{
+    MemoryAccess, ModuleInfo, ProcessRoot, Region, RootInfo, Tape, managed_paths,
+};
 use makingrest_bindb::{BinaryDb, FactWrite};
 use makingrest_wbcore::provider::BRIDGE_ENV;
 use makingrest_wbcore::runtime_driver::RUNTIME_DRIVER_ENV;
@@ -2415,6 +2417,52 @@ fn a_tape_keeps_labels_and_can_be_held_to_the_session_target() {
     assert_eq!(value["code"], "TapeTargetMismatch", "{value}");
     let (exit, value) = env.wb(&["mem", "tape", "compare", id]);
     assert_eq!(exit, 0, "{value}");
+}
+
+#[test]
+fn a_tournament_judges_a_recorded_tape_without_its_target() {
+    let (env, mount) = Env::with_dma_target();
+    let args = [
+        &["mem", "tape", "record", "--session", "--base", "0x1100"][..],
+        &["game.exe+0x140", "--len", "24", "--width", "4"],
+        &["--samples", "2", "--interval-ms", "0"],
+        &["--sample-label", "0=idle", "--sample-label", "1=movement"],
+    ]
+    .concat();
+    let taped = env.dma_ok(&mount, &args);
+    std::fs::remove_dir_all(&mount).unwrap();
+
+    // The memory of the fake target does not move, so the tape is given points that do.
+    let tapes = env.dir.path().join("tapes");
+    let mut tape = Tape::load(&tapes, taped["tape"].as_str().unwrap()).unwrap();
+    let points = |by: f32| -> Vec<u8> {
+        let floats = [1.0 + by, 2.0, 3.0, 4.0, 5.0 + by, 6.0];
+        floats.into_iter().flat_map(f32::to_le_bytes).collect()
+    };
+    for (sample, by) in tape.samples.iter_mut().zip([0.0, 1.0]) {
+        sample.took_us = 10;
+        sample.reads = vec![Ok(points(0.0)), Ok(points(by))];
+    }
+    let id = tape.save(&tapes).unwrap();
+    let file = env.dir.path().join("request.json");
+    let request = json!({"candidates": [
+        {"base_index": 0, "kind": "vector_array", "stride": 12, "space": "world"},
+        {"base_index": 1, "kind": "vector_array", "stride": 12, "space": "world"},
+    ]});
+    std::fs::write(&file, request.to_string()).unwrap();
+    let (exit, mut report) = env.wb(&["mem", "tape", "tournament", &id, file.to_str().unwrap()]);
+    assert_eq!(exit, 0, "{report}");
+    assert!(report.as_object_mut().unwrap().remove("source").is_some());
+    assert_eq!(
+        report,
+        json!({
+            "ok": true,
+            "status": "winner",
+            "winner": {"candidate_index": 1, "rule": "vector_array", "tape_id": id},
+            "rejections": [{"candidate_index": 0, "reason": "static"}],
+        })
+    );
+    env.no_local_provider_was_used();
 }
 
 #[test]

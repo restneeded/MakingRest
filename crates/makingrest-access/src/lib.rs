@@ -11,6 +11,7 @@ pub mod managed_watch;
 pub mod roots;
 pub mod scene;
 pub mod snapshot;
+pub mod tournament;
 pub mod trace;
 pub mod unity;
 pub mod value;
@@ -41,6 +42,10 @@ pub use roots::{
 };
 pub use snapshot::{
     Change, DiffFilter, DiffResult, LaunchMatch, NoChange, Snapshot, SnapshotRegion, diff, snapshot,
+};
+pub use tournament::{
+    Candidate, CandidateKind, Rejection, RejectionReason, TournamentOutcome, TournamentRequest,
+    Winner, run_tournament,
 };
 pub use trace::{TraceOutcome, WriteSite};
 pub use value::{DecodedValue, decode, encode, parse_path_offsets};
