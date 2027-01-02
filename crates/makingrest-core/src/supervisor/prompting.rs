@@ -682,7 +682,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "diff",
                 ..
             ]
-            | ["mem", "unreal", "object" | "refs", ..]
+            | ["mem", "unreal", "list" | "object" | "refs", ..]
             | ["mem", "roblox", "character" | "camera", ..]
             | ["mem", "indexed", "entity", ..]
             | [
