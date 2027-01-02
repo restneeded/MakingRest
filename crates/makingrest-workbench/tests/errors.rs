@@ -101,6 +101,9 @@ fn a_refused_command_line_is_an_envelope_and_still_exits_2() {
         &["mem", "unity-watch", "--addr", "0x10000", "--frames", "-1"],
         &["mem", "unity-gameobjects", "--gom", "1", "--rva", "1"],
         &["mem", "unity-cameras", "--gom", "1", "--rva", "1"],
+        &["mem", "unity-texture"],
+        &["mem", "unity-texture", "--addr", "0x10000", "--mip", "-1"],
+        &["mem", "unity-texture", "--addr", "1", "--managed", "1"],
     ] {
         let value = env.fails(args, 2, "InvalidArgument");
         assert_eq!(value["retryable"], false);
@@ -167,6 +170,50 @@ fn every_command_family_fails_with_the_envelope() {
         (&["mem", "struct"], "InvalidArgument"),
         (&["mem", "unity-gameobjects"], "InvalidArgument"),
         (&["mem", "unity-cameras"], "InvalidArgument"),
+        (
+            &["mem", "unity-texture", "--pid", "1", "--addr", "0x10004"],
+            "InvalidArgument",
+        ),
+        (
+            &["mem", "unity-texture", "--session", "--managed", "zz"],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem",
+                "unity-texture",
+                "--session",
+                "--addr",
+                "0x10000",
+                "--max-bytes",
+                "0",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem",
+                "unity-texture",
+                "--session",
+                "--addr",
+                "0x10000",
+                "--max-bytes",
+                "16777217",
+            ],
+            "InvalidArgument",
+        ),
+        (
+            &[
+                "mem",
+                "unity-texture",
+                "--session",
+                "--addr",
+                "0x10000",
+                "--max-bytes",
+                "16777216",
+            ],
+            "SessionMissing",
+        ),
         (
             &["mem", "unity-gameobject", "--addr", "1"],
             "InvalidArgument",

@@ -12,8 +12,9 @@ use crate::remote_target::local_copy;
 use clap::{Args, Subcommand};
 use makingrest_access::roots::{MemoryAccess, ModuleInfo, Region, RootInfo, module_at};
 use makingrest_access::unity::{
-    CameraQuery, GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery, inspect_cameras,
-    inspect_game_object, inspect_game_objects, inspect_managed_object, plausible_pointer,
+    CameraQuery, DEFAULT_TEXTURE_BYTES, GAME_OBJECT_LISTS, GameObjectManager, GameObjectQuery,
+    TextureAt, TextureQuery, inspect_cameras, inspect_game_object, inspect_game_objects,
+    inspect_managed_object, inspect_texture, plausible_pointer,
 };
 use makingrest_access::{
     DiffFilter, ManagedSnapshot, Snapshot, WatchFrame, WatchPlan, check_ref_depth, decode,
@@ -169,6 +170,17 @@ pub enum MemCmd {
     /// Camera are `object_errors`.
     #[command(name = "unity-cameras")]
     UnityCameras(MemUnityCamerasArgs),
+    /// Read the raw bytes of one mip of a readable Texture2D in Unity 6000.0.85f2 and 6000.3.31f1, as
+    /// `Texture2D.GetRawTextureData` has them, without decoding pixels. There is its `native` address,
+    /// `managed` object (null if it has none), `instance_id`, `width`, `height`, `graphics_format`
+    /// with Unity's `name` and `value`, `mip_count`, `readable`, and the `raw_data_size` of all mips.
+    /// The `mip` has its `index`, `width`, `height`, `offset`, `address`, `row_size` and `size` in
+    /// bytes, and the first `bytes_read` of them as `raw_hex`, with the bottom row first as Unity
+    /// does. `truncated` says whether `--max-bytes` leaves out some. The format is without the color
+    /// space, which Unity keeps apart. If `ok` is false, `error` has the `stage` and why: one that is
+    /// compressed, streamed or only on the GPU is an `UnsupportedUnityTexture`.
+    #[command(name = "unity-texture")]
+    UnityTexture(MemUnityTextureArgs),
     /// Describe the class of a managed IL2CPP object and its declared and inherited fields, with the
     /// values of primitive, string, reference, enum and struct fields. References are identified,
     /// not followed. The members of a struct are its `value.fields`, up to 4 structs deep and 512
@@ -455,6 +467,24 @@ pub struct MemUnityCamerasArgs {
 }
 
 #[derive(Args)]
+pub struct MemUnityTextureArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Native Texture2D address.
+    #[arg(long, required_unless_present = "managed")]
+    pub addr: Option<String>,
+    /// Address of the managed Texture2D, such as a field of `mem unity-managed`, instead of --addr.
+    #[arg(long, conflicts_with = "addr")]
+    pub managed: Option<String>,
+    /// The mip to read. 0 is the full size.
+    #[arg(long, default_value_t = 0)]
+    pub mip: u32,
+    /// Maximum bytes of the mip to return, up to 16777216 (16 MiB).
+    #[arg(long, default_value_t = DEFAULT_TEXTURE_BYTES)]
+    pub max_bytes: usize,
+}
+
+#[derive(Args)]
 pub struct MemUnityGameObjectArgs {
     #[command(flatten)]
     pub target: TargetArgs,
@@ -644,6 +674,7 @@ pub fn run(cmd: MemCmd) -> Result<ExitCode, TypedFailure> {
         MemCmd::UnityGameObjects(args) => unity_game_objects(args),
         MemCmd::UnityGameObject(args) => unity_game_object(args),
         MemCmd::UnityCameras(args) => unity_cameras(args),
+        MemCmd::UnityTexture(args) => unity_texture(args),
         MemCmd::UnityManaged(args) => unity_managed(args),
         MemCmd::UnitySnapshot(args) => unity_snapshot(args),
         MemCmd::UnityDiff(args) => unity_diff(args),
@@ -827,6 +858,28 @@ impl CameraList {
     ) -> WbResult<Value> {
         inspect_cameras(root, &self.query(self.manager.find(resolve)?))
     }
+}
+
+fn unity_texture(args: MemUnityTextureArgs) -> Result<ExitCode, TypedFailure> {
+    let texture = match (&args.addr, &args.managed) {
+        (Some(native), _) => TextureAt::Native(parse_num(native)?),
+        (None, Some(object)) => TextureAt::Managed(parse_num(object)?),
+        (None, None) => {
+            return Err(TypedFailure::invalid_argument(
+                "no texture was given",
+                "pass --addr or --managed",
+            ));
+        }
+    };
+    let query = TextureQuery {
+        texture,
+        mip: args.mip,
+        max_bytes: args.max_bytes,
+    };
+    query.check()?;
+    let (_, root) = args.target.open()?;
+    common::print_json(&inspect_texture(root.as_ref(), &query)?)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn unity_game_object(args: MemUnityGameObjectArgs) -> Result<ExitCode, TypedFailure> {

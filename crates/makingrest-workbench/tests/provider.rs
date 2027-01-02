@@ -4153,6 +4153,66 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn textures_read_the_same_from_a_process_and_through_dma() {
+    let change = |memory: &mut UnityMemory| {
+        let good = memory.texture([64, 32, 7], (8, 4));
+        let compressed = memory.texture([8, 8, 1], (8, 4));
+        memory.put(compressed.native + 0x124, &96i32.to_le_bytes());
+        let destroyed = memory.texture([8, 8, 1], (8, 4));
+        memory.pointer(destroyed.managed + 0x10, 0);
+        [good, compressed, destroyed]
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let textures = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |flag: &str, address: u64, more: &[&str]| {
+        let at = format!("0x{address:x}");
+        let mut args = vec!["mem", "unity-texture", "--session", flag, &at];
+        args.extend(more);
+        let dma = env.dma_ok(&mount, &args);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let mut args = vec!["mem", "unity-texture", "--pid", &pid, "--root", "process"];
+        args.extend([flag, &at]);
+        args.extend(more);
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        assert_eq!(local, dma);
+        dma
+    };
+    let hex = |range: std::ops::Range<usize>| -> String {
+        range
+            .map(|at| format!("{:02x}", unity_memory::texture_byte(at)))
+            .collect()
+    };
+    let [good, compressed, destroyed] = textures;
+    let full = read("--addr", good.native, &[]);
+    assert_eq!(full["ok"], true, "{full}");
+    assert_eq!(full["mip"]["raw_hex"], hex(0..8192));
+    assert_eq!(read("--managed", good.managed, &[]), full);
+    let part = read("--addr", good.native, &["--mip", "1", "--max-bytes", "9"]);
+    assert_eq!(part["mip"]["raw_hex"], hex(8192..8201));
+    assert_eq!(part["mip"]["size"], 2048);
+    assert_eq!(part["mip"]["truncated"], true);
+    for (texture, code) in [
+        (compressed, "UnsupportedUnityTexture"),
+        (destroyed, "NullUnityTexture"),
+    ] {
+        let report = read("--addr", texture.native, &[]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error"]["error"]["code"], code, "{report}");
+    }
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn rigidbody_states_read_the_same_from_a_process_and_through_dma() {
     const STATES: [&str; 3] = [
         "rigidbody",

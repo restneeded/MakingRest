@@ -962,6 +962,53 @@ pub const COLLIDER_KINDS: [(u32, &str, &str); 7] = [
 /// Where the GameObject of [`UnityMemory::colliders`] is in the world.
 pub const COLLIDER_POSITION: [f32; 3] = [12.0, 24.0, -36.0];
 
+/// Where the parts of a [`UnityMemory::texture`] are.
+#[derive(Debug, Clone, Copy)]
+pub struct Texture {
+    pub native: u64,
+    pub managed: u64,
+    /// The `SharedTextureData`, and its bytes.
+    pub shared: u64,
+    pub data: u64,
+    /// The player's table of formats.
+    pub formats: u64,
+}
+
+/// The byte at `at` of the data of a [`UnityMemory::texture`].
+pub fn texture_byte(at: usize) -> u8 {
+    (at * 7 + at / 256) as u8
+}
+
+/// The virtual getters of a Texture2D and of its `SharedTextureData`, as both 6000.0.85f2 and
+/// 6000.3.31f1 have them.
+#[rustfmt::skip]
+pub const TEXTURE_CODE: [(u64, &str); 9] = [
+    (0xb0, "8b4168c3"),
+    (0x100, "8b811c010000c3"),
+    (0x108, "8b8120010000c3"),
+    (0x110, "40564883ec2048837948004863f2743a48895c243048897c2438488b7948488bcf4c8b07498b1841ff5038488bd0488bcf480fafd6488bc3488b7c2438488b5c24304883c4205e48ffe033c04883c4205ec3"),
+    (0x118, "48837948007409488b4148488b4020c333c0c3"),
+    (0x120, "4883794800751583b924010000ffb85800000074158b8124010000c3488b4148488bc8488b1048ff6220c3"),
+    (0x138, "8b8118010000c3"),
+    (0x158, "80b93d010000000f95c0c3"),
+    (0x188, "8b8178010000c3"),
+];
+pub const SHARED_CODE: [(u64, &str); 10] = [
+    (0, "488b41104803c2c3"),
+    (0x10, "8b4130c3"),
+    (0x18, "8b4134c3"),
+    (0x20, "8b4138c3"),
+    (0x28, "8b413cc3"),
+    (
+        0x30,
+        "33c0817938970000000f4641384898488d14804803d2488d05|f604d001750983793c00750332c0c3b001c3",
+    ),
+    (0x38, "488b4140c3"),
+    (0x40, "8b4148c3"),
+    (0x48, "83794c010f9fc0c3"),
+    (0x50, "8b414cc3"),
+];
+
 /// The code of a Rigidbody in one version, and where its fields are.
 pub struct RigidbodyCode {
     /// `SupportedMessagesDidChange`
@@ -2426,6 +2473,84 @@ impl UnityMemory {
         // A name is read with what is after it.
         self.allocate(0x200);
         natives.split_off(1)
+    }
+
+    /// A native Texture2D that is readable, with its data and a managed object. 6000.0 and 6000.3 have
+    /// the same code for it. Its format is a `GraphicsFormat` with pixels of this size, and byte `n`
+    /// of the data is that of [`texture_byte`].
+    pub fn texture(
+        &mut self,
+        [width, height, mips]: [i32; 3],
+        (format, pixel): (i32, u8),
+    ) -> Texture {
+        let [.., renderer] = self.engine_classes();
+        let object = self.word(self.word(renderer + 0x58) + 0x58);
+        let base = self.class("UnityEngine", "Texture", object);
+        let class = self.class("UnityEngine", "Texture2D", base);
+        let native = self.allocate(0x180);
+        let (handle, managed) = (self.allocate(8), self.instance(class));
+        self.pointer(managed + 0x10, native);
+        self.pointer(handle, managed);
+        self.pointer(native + 0x18, handle);
+        let (table, shared) = (self.allocate(0x190), self.allocate(0x50));
+        let shared_table = self.allocate(0x58);
+        self.pointer(native, table);
+        self.pointer(shared, shared_table);
+        self.native_type(table, 28);
+        let formats = self.allocate(0x98 * 0x50);
+        for (table, code) in [(table, &TEXTURE_CODE[..]), (shared_table, &SHARED_CODE[..])] {
+            for (slot, text) in code {
+                let function = self.allocate(0x60);
+                self.put(function, &[0xcc; 0x60]);
+                let calls = [formats + 0x38];
+                self.hex_code(function, text, &calls[..text.matches('|').count()]);
+                self.pointer(table + slot, function);
+            }
+        }
+        self.put(formats + format as u64 * 0x50, &[pixel, 1, 1]);
+        let side = |side: i32, mip: i32| (side >> mip).max(1) as usize;
+        let pixels = (0..mips).map(|mip| side(width, mip) * side(height, mip));
+        let size = pixels.sum::<usize>() * usize::from(pixel);
+        let data = self.allocate(size);
+        let bytes: Vec<u8> = (0..size).map(texture_byte).collect();
+        self.put(data, &bytes);
+        self.put(native + 8, &(-77i32).to_le_bytes());
+        self.pointer(native + 0x48, shared);
+        for (offset, value) in [
+            (0x68, mips),
+            (0x118, 2),
+            (0x11c, width),
+            (0x120, height),
+            (0x124, format),
+            (0x130, size as i32),
+            (0x138, 1),
+            (0x13c, 0x100),
+        ] {
+            self.put(native + offset, &value.to_le_bytes());
+        }
+        self.pointer(shared + 0x10, data);
+        for (offset, value) in [
+            (0xc, 1),
+            (0x20, size as i32),
+            (0x28, size as i32 * 2),
+            (0x30, width),
+            (0x34, height),
+            (0x38, format),
+            (0x40, size as i32),
+            (0x48, 1),
+            (0x4c, mips),
+        ] {
+            self.put(shared + offset, &value.to_le_bytes());
+        }
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        Texture {
+            native,
+            managed,
+            shared,
+            data,
+            formats,
+        }
     }
 
     /// The virtual table of the GameObjects of 6000.0 or 6000.3. Its code leads to the manager of

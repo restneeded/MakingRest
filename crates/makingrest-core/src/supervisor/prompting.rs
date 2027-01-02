@@ -666,6 +666,7 @@ pub(super) fn planner_workbench_read_only(args: &Value) -> bool {
                     | "unity-gameobjects"
                     | "unity-gameobject"
                     | "unity-cameras"
+                    | "unity-texture"
                     | "unity-managed"
                     | "unity-diff"
                     | "unity-watch"

@@ -21,6 +21,10 @@ mod native;
 mod renderer;
 mod rigidbody;
 mod scene;
+mod texture;
+pub use texture::{
+    DEFAULT_TEXTURE_BYTES, MAX_TEXTURE_BYTES, TextureAt, TextureQuery, inspect_texture,
+};
 
 const POINTER_SIZE: usize = 8;
 /// How many references away from the first object [`find_reference`] looks.
