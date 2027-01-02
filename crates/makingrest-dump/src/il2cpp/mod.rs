@@ -94,7 +94,7 @@ pub enum GlobalKind {
     Other(String),
 }
 
-mod kind_text {
+pub(crate) mod kind_text {
     use super::Kind;
     use serde::{Deserialize, Deserializer, Serializer};
 

@@ -763,6 +763,29 @@ fn prepare(import: &ArtifactImport) -> Result<Prepared<'_>, TypedFailure> {
     })
 }
 
+/// Checks a graph and its diagnostics as an import does, without storing anything.
+pub fn check_graph(
+    nodes: &[Node],
+    edges: &[Edge],
+    diagnostics: &[Diagnostic],
+) -> Result<(), TypedFailure> {
+    at_most("nodes", nodes.len(), MAX_NODES)?;
+    at_most("edges", edges.len(), MAX_EDGES)?;
+    at_most("diagnostics", diagnostics.len(), MAX_DIAGNOSTICS)?;
+    check_diagnostics(diagnostics)?;
+    sorted_edges(edges, &sorted_nodes(nodes)?)?;
+    Ok(())
+}
+
+fn check_diagnostics(diagnostics: &[Diagnostic]) -> Result<(), TypedFailure> {
+    for diagnostic in diagnostics {
+        required("a diagnostic code", &diagnostic.code)?;
+        required("a diagnostic message", &diagnostic.message)?;
+        optional("a diagnostic subject", &diagnostic.subject)?;
+    }
+    Ok(())
+}
+
 fn check_metadata(import: &ArtifactImport) -> Result<(), TypedFailure> {
     let identity = &import.identity;
     required("the artifact kind", &identity.kind)?;
@@ -794,11 +817,7 @@ fn check_metadata(import: &ArtifactImport) -> Result<(), TypedFailure> {
     optional("the run", &import.context.run_id)?;
     optional("the session", &import.context.session_id)?;
 
-    for diagnostic in &import.diagnostics {
-        required("a diagnostic code", &diagnostic.code)?;
-        required("a diagnostic message", &diagnostic.message)?;
-        optional("a diagnostic subject", &diagnostic.subject)?;
-    }
+    check_diagnostics(&import.diagnostics)?;
 
     at_most("validations", import.validations.len(), Check::ALL.len())?;
     let mut classified = false;
