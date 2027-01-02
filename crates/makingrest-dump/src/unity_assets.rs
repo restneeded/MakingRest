@@ -13,7 +13,7 @@
 //! | `GameObject` | `FILE/object:PATH_ID` | `path_id`, `active`, `layer`, `tag`, `components`, `typetree` |
 //! | `Transform`, `RectTransform` | `FILE/object:PATH_ID` | `path_id`, `position`, `rotation`, `scale`, `active`, `children`, `typetree`, `parent`, `game_object`, `unresolved_children` |
 //! | `SkinnedMeshRenderer` | `FILE/object:PATH_ID` | `path_id`, `active`, `bones`, `typetree`, `game_object`, `transform`, `mesh`, `root_bone`, `unresolved_bones`, `unresolved_bone_count`, `invalid`, `bind_poses` |
-//! | `Mesh` | `FILE/object:PATH_ID` | `path_id`, `bind_poses`, `bone_name_hashes`, `skin_sha256`, `typetree` |
+//! | `Mesh` | `FILE/object:PATH_ID` | `path_id`, `bind_poses`, `bind_pose_hashes`, `bone_name_hashes`, `skin_sha256`, `typetree` |
 //! | `renderer_variant` | `FILE/object:PATH_ID/variant:SHA256` | `file_sha256`, `renderer_path_id`, `mesh`, `mesh_file_sha256`, `skin_sha256`, `avatar`, `bones` |
 //! | `Avatar` | `FILE/object:PATH_ID` | bounded HumanDescription skeleton/human mappings and generic status |
 //! | `Animator` | `FILE/object:PATH_ID` | GameObject, Transform, and Avatar links |
@@ -44,7 +44,9 @@
 //! - A renderer with another number of bones than its mesh has `bind_poses` is `invalid`. It has no
 //!   `bone` edges and no variant. This cannot be told if the mesh was not read.
 //! - `bind_poses` and `bone_name_hashes` are counts, as all of them need not fit into a node.
-//!   `skin_sha256` is of their values. The name and the vertices of a Mesh are not read.
+//!   `skin_sha256` is of their values, and `bind_pose_hashes` has the start of the SHA-256 of each
+//!   bind pose, or an empty text for one that is not finite. It is left out if there are too many.
+//!   The name and the vertices of a Mesh are not read.
 //! - A `renderer_variant` is one way to put a mesh on bones. The hash in its key is of the
 //!   serialized file, the path ID of the renderer, the pointer to the mesh, the file and skin of
 //!   the mesh if they are known, and all bone pointers in their order.
@@ -99,6 +101,8 @@ const ANIMATION_CLIP: i32 = 74;
 /// How many unresolved children of one Transform or bones of one renderer are listed, and classes
 /// of one file counted.
 const MAX_LISTED: usize = 64;
+/// The most bind poses whose hashes fit into a node, at 19 bytes each.
+const MAX_BIND_HASHES: usize = 768;
 /// What `path_list` of one clip and of all clips can take as JSON. The registry has limits for the
 /// properties of a node and of all nodes, and clips must not make it refuse the rest.
 const MAX_PATH_LIST: usize = 8 * 1024;
@@ -310,6 +314,18 @@ impl Mesh {
         let skin = json!([self.bind_poses, self.bone_name_hashes]);
         sha256_hex(skin.to_string().as_bytes())
     }
+
+    /// A short hash of each bind pose, so that one can be told after the bones were reordered.
+    fn bind_pose_hashes(&self) -> Option<Vec<String>> {
+        let hash = |pose: &Option<_>| match pose {
+            Some(_) => sha256_hex(json!(pose).to_string().as_bytes())[..16].to_string(),
+            None => String::new(),
+        };
+        let count = self.bind_poses.len();
+        (1..=MAX_BIND_HASHES)
+            .contains(&count)
+            .then(|| self.bind_poses.iter().map(hash).collect())
+    }
 }
 
 #[derive(Deserialize)]
@@ -422,7 +438,7 @@ pub fn parse(output: &[u8]) -> WbResult<UnityAssets> {
         adapter: Adapter {
             name: "unity-assets".into(),
             // The first number changes whenever the same output gives another graph.
-            version: format!("5+{}", output.decoder),
+            version: format!("6+{}", output.decoder),
         },
         graph,
     })
@@ -1127,6 +1143,7 @@ impl Builder {
                 json!({
                     "path_id": one.path_id,
                     "bind_poses": one.bind_poses.len(),
+                    "bind_pose_hashes": one.bind_pose_hashes(),
                     "bone_name_hashes": one.bone_name_hashes.len(),
                     "skin_sha256": one.skin_sha256(),
                     "typetree": one.typetree,

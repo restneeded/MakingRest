@@ -129,7 +129,7 @@ makingrest-wb db reconcile --from old\client.dll --from-sha256 <sha256> --to new
 | Option | Does |
 | --- | --- |
 | `--from-artifacts`, `--to-artifacts` | Directories with only dumps of that build, such as schemas and mappings |
-| `--from-models`, `--to-models` | Directories with Unity files, to compare their joints |
+| `--from-models`, `--to-models` | Directories with Unity files, to find the joints of the old model in the new one |
 | `--from-offsets`, `--to-offsets`, `--offset-mode` | Lists of named offsets |
 | `--skip-native-diff` | Does not compare the code; addresses then follow only signatures and names |
 | `--apply` | Stores the plan |
@@ -137,5 +137,7 @@ makingrest-wb db reconcile --from old\client.dll --from-sha256 <sha256> --to new
 - Only one sure match carries an address, and only the same field of the same type carries an offset. Anything else is listed under `quarantined`, `removed`, or `conflicts`, and is not guessed.
 - `worklist` names each visual role that needs repair, with the command to start with.
 - Facts the new build already has are never replaced.
-- A comparison of the code that is not complete is refused (`BinaryDiffPartial`).
-- Changed joints are reported, but not mapped to the new model. Repair their roles by hand.
+- If Zword reports partial executable discovery, native-dependent roles stay quarantined (`native_diff: partial_native_roles_quarantined`) while schema and signature evidence still reconciles.
+- `bone_links`, `bone_visibility`, and `hitbox_bone` follow their joints when a model has them in another order. A joint is the same one only if one new joint has its path, or its unique name below the same parent, and its rest pose, length, and bind pose agree. The order alone proves nothing.
+- A joint that is gone, changed, ambiguous, or without that evidence stops only the roles that use it (`joints_changed`, `joints_ambiguous`, `joints_unproven`, `joints_incomplete`). `joints.moved` has the old and new indexes of the others.
+- Only Unity models have a skeleton that is compared. For other engines these roles stop with `joints_not_checked`. Repair them by hand.

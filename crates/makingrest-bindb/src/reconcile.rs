@@ -10,8 +10,10 @@
 //! new build already has are never replaced.
 
 mod graphs;
+mod joints;
 
-pub use graphs::{ArtifactGraph, Joints};
+pub use graphs::ArtifactGraph;
+pub use joints::Joints;
 
 use crate::facts::{
     BinaryRow, FactRecord, FactWrite, db_err, facts_for, insert_fact, require_source, upsert_binary,
@@ -19,20 +21,21 @@ use crate::facts::{
 use crate::projection;
 use crate::survival::decode_hex;
 use crate::visual::{
-    Feature, PREFIX, ROLES, Role, RoleBinding, Shape, Stored, evaluate, is_role, role_name,
-    role_write, stores,
+    Feature, PREFIX, ROBRUN_RIG, ROLES, Role, RoleBinding, Shape, Stored, evaluate, is_role,
+    role_name, role_write, stores,
 };
 use graphs::{Found, Index, same_module};
+use joints::{Miss, Wanted};
 use makingrest_wbcore::{Confidence, FactStatus, Source, TypedFailure};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The least confidence, out of 1000, of a function match that an address follows.
 pub const HIGH_CONFIDENCE: u64 = 900;
 
-/// The roles that count on the order and ancestry of bones.
+/// The roles that count on the places of bones. Each follows on its own joints.
 const JOINT_ROLES: [&str; 3] = ["bone_links", "bone_visibility", "hitbox_bone"];
 
 /// Every row of a complete native comparison, by view.
@@ -923,12 +926,7 @@ impl Plan {
                 stored.binding = Err(why);
             }
         }
-        let bound = old
-            .values()
-            .filter_map(|s| s.binding.as_ref().ok())
-            .flat_map(|b| b.joint_names.iter().flatten().cloned())
-            .collect();
-        self.joints = graphs::joints(&context.old, &context.new, bound);
+        let joints = self.follow_joints(context, &old);
 
         let mut facts = new_facts;
         let own = stores(&facts);
@@ -938,13 +936,15 @@ impl Plan {
         let mut merged = own.clone();
         let mut follows: BTreeMap<&str, RoleBinding> = BTreeMap::new();
         let mut stops: BTreeMap<&str, (String, String)> = BTreeMap::new();
+        // The roles for which the new build has something else than what follows.
+        let mut theirs: BTreeSet<&str> = BTreeSet::new();
         for role in &ROLES {
             let Some(stored) = old.get(role.name) else {
                 continue;
             };
             let next = match &stored.binding {
                 Err(why) => Err(("role_unusable".into(), why.clone())),
-                Ok(binding) => self.follow(role, binding, &follows, fates),
+                Ok(binding) => self.follow(role, binding, &follows, fates, &joints),
             };
             if let Some(held) = own.get(role.name) {
                 match (&held.binding, next) {
@@ -952,7 +952,12 @@ impl Plan {
                         follows.insert(role.name, next);
                     }
                     // The new build has its own, which is checked with the others below.
-                    (Ok(held), _) => {
+                    (Ok(held), next) => {
+                        let joints = |b: &RoleBinding| (b.links.clone(), b.bone);
+                        let was = next.as_ref().ok().or(stored.binding.as_ref().ok());
+                        if was.is_none_or(|b| !same_source(b, held) || joints(b) != joints(held)) {
+                            theirs.insert(role.name);
+                        }
                         follows.insert(role.name, held.clone());
                     }
                     (Err(why), _) => {
@@ -1010,9 +1015,13 @@ impl Plan {
                         write.carried_from = Some(input.from.into());
                         self.writes.push(write);
                     }
-                    let kept = was.binding.as_ref().is_ok_and(|b| !same_source(b, binding));
                     self.carried.push(Item {
-                        code: if kept { "own_binding" } else { "role" }.into(),
+                        code: if theirs.contains(role.name) {
+                            "own_binding"
+                        } else {
+                            "role"
+                        }
+                        .into(),
                         new: Some(json!(ready.at)),
                         present,
                         ..item
@@ -1040,6 +1049,73 @@ impl Plan {
         Ok(())
     }
 
+    /// Finds the joints of each joint role in the new models. One that is not found stops only
+    /// the roles that use it.
+    fn follow_joints<'a>(
+        &mut self,
+        context: &Context<'_>,
+        old: &BTreeMap<&'a str, Stored>,
+    ) -> BTreeMap<&'a str, Result<BTreeMap<u32, u32>, Miss>> {
+        let usable = |name: &str| {
+            let binding = old.get(name)?.binding.as_ref().ok()?;
+            (!binding.absent).then_some(binding)
+        };
+        let places = |name: &str| -> BTreeSet<u32> {
+            let of = |b: &RoleBinding| {
+                let links = b.links.iter().flatten().flat_map(|(a, b)| [*a, *b]);
+                links.chain(b.bone).collect()
+            };
+            usable(name).map(of).unwrap_or_default()
+        };
+        let names = usable("bone_links").map_or(&[][..], |b| &b.joint_names);
+        let bound: Vec<String> = names.iter().flatten().cloned().collect();
+        // The numbers of this one are of the joints in `joint_names`, and not of bones. So they
+        // stay, and the names must lead to the same joints.
+        let semantic = usable("skeleton_root").and_then(|b| b.ty.as_deref()) == Some(ROBRUN_RIG);
+        let mut report = Joints::new(&context.old, &context.new, bound.clone());
+        let mut out = BTreeMap::new();
+        for name in JOINT_ROLES {
+            let Some((&name, _)) = old.get_key_value(name).filter(|_| usable(name).is_some())
+            else {
+                continue;
+            };
+            let mut wanted = Wanted {
+                places: places(name),
+                ..Wanted::default()
+            };
+            if name == "bone_visibility" {
+                wanted.places.extend(places("bone_links"));
+                wanted.places.extend(places("hitbox_bone"));
+            }
+            if name == "bone_links" {
+                wanted.names.extend(bound.iter().cloned());
+            }
+            if semantic {
+                for place in std::mem::take(&mut wanted.places) {
+                    match names.get(place as usize) {
+                        Some(Some(joint)) => {
+                            wanted.names.insert(joint.clone());
+                        }
+                        _ => wanted.whole = true,
+                    }
+                }
+            }
+            let found = joints::follow(&context.old, &context.new, &bound, &wanted);
+            report.add(&found);
+            out.insert(name, found);
+        }
+        if out.is_empty() {
+            report.add(&joints::follow(
+                &context.old,
+                &context.new,
+                &bound,
+                &Wanted::default(),
+            ));
+        }
+        self.joints = report;
+        out
+    }
+
     /// The role on the new build, or why it does not follow.
     fn follow(
         &self,
@@ -1047,6 +1123,7 @@ impl Plan {
         binding: &RoleBinding,
         follows: &BTreeMap<&str, RoleBinding>,
         fates: &BTreeMap<(String, String), Fate>,
+        joints: &BTreeMap<&str, Result<BTreeMap<u32, u32>, Miss>>,
     ) -> Result<RoleBinding, (String, String)> {
         let stop = |code: &str, why: String| Err((code.to_string(), why));
         if binding.absent {
@@ -1070,17 +1147,33 @@ impl Plan {
             let why = "the entries of the list are the entities, whose size can have changed";
             return stop("stride_unverified", why.into());
         }
-        if JOINT_ROLES.contains(&role.name) && self.joints.status != "unchanged" {
-            let first = self.joints.differences.first();
-            let why = format!(
-                "the joints are {}{}",
-                self.joints.status.replace('_', " "),
-                first.map(|d| format!(": {d}")).unwrap_or_default()
-            );
-            return stop(&format!("joints_{}", self.joints.status), why);
+        let mut next = binding.clone();
+        match joints.get(role.name) {
+            Some(Err(miss)) => return stop(&format!("joints_{}", miss.status), miss.why.clone()),
+            Some(Ok(map)) => {
+                let bits = match binding.ty.as_deref() {
+                    Some("u32" | "i32") => 32,
+                    Some("u64" | "i64") => 64,
+                    _ => u32::MAX,
+                };
+                // The game has this by place too, so only the places that are asked for change.
+                if let Some((_, is)) = map.iter().find(|(was, is)| **was < bits && **is >= bits)
+                    && role.name == "bone_visibility"
+                {
+                    let why = format!("bone {is} is not one of its {bits} bits any more");
+                    return stop("joints_out_of_range", why);
+                }
+                let moved = |place: &mut u32| *place = map.get(place).copied().unwrap_or(*place);
+                for (a, b) in next.links.iter_mut().flatten() {
+                    moved(a);
+                    moved(b);
+                }
+                next.bone.iter_mut().for_each(moved);
+            }
+            None => {}
         }
         if !matches!(role.shape, Shape::Global | Shape::Entity) {
-            return Ok(binding.clone());
+            return Ok(next);
         }
         let Some(key) = &binding.source else {
             return stop("role_invalid", "it names no fact that locates it".into());
@@ -1094,7 +1187,6 @@ impl Plan {
                 return stop("no_evidence", why);
             }
         };
-        let mut next = binding.clone();
         // The offsets before the last one are of pointers that nothing names.
         if next.path.len() > 1 {
             let why = format!("the pointers before {named} are not checked");
@@ -1131,10 +1223,13 @@ fn same_place(a: &RoleBinding, b: &RoleBinding) -> bool {
     bare(a) == bare(b)
 }
 
+/// Whether two bindings are the same but for where the data is in the build.
 fn same_source(a: &RoleBinding, b: &RoleBinding) -> bool {
     let bare = |binding: &RoleBinding| RoleBinding {
         evidence: Vec::new(),
         path: Vec::new(),
+        links: None,
+        bone: None,
         ..binding.clone()
     };
     bare(a) == bare(b)
@@ -1185,7 +1280,11 @@ fn work(
                 input.module
             ),
         ),
-        "joints_changed" | "joints_not_checked" | "joints_incomplete" => (
+        "joints_not_checked" | "joints_incomplete" => (
+            "pass complete models of both builds, or read the bones of the new one and bind only this role again".into(),
+            bind,
+        ),
+        "joints_changed" | "joints_ambiguous" | "joints_unproven" | "joints_out_of_range" => (
             "read the bones of the new model and bind only this role again".into(),
             bind,
         ),

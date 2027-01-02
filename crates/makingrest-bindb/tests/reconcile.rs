@@ -593,11 +593,11 @@ fn a_stale_or_refuted_fact_does_not_follow() {
 }
 
 #[test]
-fn joint_roles_follow_only_an_unchanged_hierarchy() {
+fn joints_without_poses_follow_only_where_they_were() {
     let swapped = ["hips", "head", "spine"];
     for (new, status) in [
         // The same bones with another index, then with another parent, then one fewer.
-        (Some(rig("new.bundle", &BONES, &swapped)), "changed"),
+        (Some(rig("new.bundle", &BONES, &swapped)), "unproven"),
         (Some(rig("new.bundle", &swapped, &BONES)), "changed"),
         (Some(rig("new.bundle", &BONES[..2], &BONES[..2])), "changed"),
         (None, "not_checked"),
@@ -628,4 +628,389 @@ fn joint_roles_follow_only_an_unchanged_hierarchy() {
     );
     let plan = partial.plan(&old_build()).unwrap();
     assert_eq!(plan.joints.status, "incomplete");
+}
+
+/// A bone with its parent, and how far it is from it.
+type Joint<'a> = (&'a str, &'a str, f64);
+
+const BODY: [Joint; 6] = [
+    ("hips", "", 1.0),
+    ("spine", "hips", 0.5),
+    ("twist", "spine", 0.1),
+    ("head", "twist", 0.4),
+    ("hand_l", "spine", 0.7),
+    ("hand_r", "spine", -0.7),
+];
+/// `twist` only connects, and a place is empty.
+const ORDER: [&str; 6] = ["hips", "spine", "", "head", "hand_l", "hand_r"];
+const REORDERED: [&str; 6] = ["head", "hand_r", "", "hips", "hand_l", "spine"];
+
+/// A renderer with the rest pose of each bone and a mesh with their bind poses. An empty name in
+/// `order` is an empty place.
+fn skinned(file: &str, class: &str, body: &str, joints: &[Joint], order: &[&str]) -> ArtifactGraph {
+    let key = |name: &str| format!("file:{file}/object:{name}");
+    let empty: Vec<Value> = (order.iter().enumerate())
+        .filter(|(_, bone)| bone.is_empty())
+        .map(|(n, _)| json!({"ordinal": n, "resolution": "null"}))
+        .collect();
+    let mut nodes = vec![
+        node(
+            &key(body),
+            class,
+            body,
+            json!({"bones": order.len(), "unresolved_bone_count": empty.len(),
+                   "unresolved_bones": empty}),
+        ),
+        node(
+            &key("mesh"),
+            "Mesh",
+            "",
+            json!({"bind_pose_hashes": order.iter().map(|b| format!("of {b}")).collect::<Vec<_>>()}),
+        ),
+    ];
+    let mut edges = vec![edge(&key(body), "mesh", &key("mesh"), 0)];
+    for (name, parent, length) in joints {
+        nodes.push(
+            serde_json::from_value(json!({
+                "key": key(name), "class": "Transform", "name": name,
+                "transforms": [{"name": "local", "space": "parent", "matrix":
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, length, 0.0, 0.0, 1.0, 0.0]}],
+            }))
+            .unwrap(),
+        );
+        if !parent.is_empty() {
+            edges.push(edge(&key(parent), "child", &key(name), 0));
+        }
+    }
+    for (n, bone) in order.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
+        edges.push(edge(&key(body), "bone", &key(bone), n as u32));
+    }
+    ArtifactGraph {
+        name: file.into(),
+        kind: "unity_bundle".into(),
+        nodes,
+        edges,
+    }
+}
+
+fn body(file: &str, joints: &[Joint], order: &[&str]) -> ArtifactGraph {
+    skinned(file, "SkinnedMeshRenderer", "body", joints, order)
+}
+
+/// `hitbox_bone` is the head, `bone_links` are of the spine and the hands.
+fn models(old: Vec<ArtifactGraph>, new: Vec<ArtifactGraph>) -> (BinaryDb, Case) {
+    let mut db = old_build();
+    for (name, offset) in [("visible", 0x80), ("bone_flags", 0x88)] {
+        let value = json!({"class": "Entity", "field": name, "offset": offset, "type": "uint32"});
+        record(&mut db, OLD, "field", &format!("Entity::{name}"), value);
+    }
+    let flags = json!({"role": "bone_visibility", "ty": "u32", "evidence": ["read"],
+                       "source": {"kind": "field", "key": "Entity::bone_flags"}});
+    let roles = vec![
+        role(json!({"role": "bone_links", "links": [[0, 1], [1, 4], [1, 5]]})),
+        role(flags),
+        role(json!({"role": "hitbox_bone", "bone": 3})),
+    ];
+    let roles = roles.into_iter().map(|r| (r, true)).collect();
+    db.bind_visual_roles(OLD, roles, &source()).unwrap();
+    let mut case = Case::new();
+    let fields = |fields: &[(&'static str, &'static str, u64, &'static str)], offset| {
+        let mut fields = fields.to_vec();
+        fields.push(("Entity", "bone_flags", offset, "uint32"));
+        fields
+    };
+    case.old[0] = schema("old.json", &fields(&FIELDS, 0x88));
+    case.new[0] = schema("new.json", &fields(&MOVED, 0x98));
+    case.old.truncate(2);
+    case.new.truncate(2);
+    case.old.extend(old);
+    case.new.extend(new);
+    (db, case)
+}
+
+/// The joint roles that stopped, with why.
+fn stopped(plan: &Plan) -> Vec<(&str, &str)> {
+    let rows = plan.worklist.iter();
+    rows.map(|w| (w.role, w.code.as_str())).collect()
+}
+
+const ALL: [&str; 3] = ["bone_links", "bone_visibility", "hitbox_bone"];
+
+#[test]
+fn reordered_joints_move_in_every_role_at_once() {
+    let (mut db, case) = models(
+        vec![body("old.bundle", &BODY, &ORDER)],
+        vec![body("new.bundle", &BODY, &REORDERED)],
+    );
+    let before = db.export_jsonl().unwrap();
+    let dry = case.plan(&db).unwrap();
+    assert_eq!(db.export_jsonl().unwrap(), before);
+    assert_eq!(stopped(&dry), [], "{dry:#?}");
+    assert_eq!(dry.joints.status, "mapped");
+    let mut moved = dry.joints.moved.clone();
+    moved.sort_unstable();
+    assert_eq!(moved, [(0, 3), (1, 5), (3, 0), (5, 1)]);
+    for name in ALL {
+        assert_eq!(code(&dry.carried, name), Some("role"));
+    }
+
+    // The last joint role fails, and then nothing of the others is there.
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON facts WHEN NEW.key = 'visual::hitbox_bone'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    assert!(case.apply(&mut db).is_err());
+    assert_eq!(db.export_jsonl().unwrap(), before);
+    db.conn().execute_batch("DROP TRIGGER refuse").unwrap();
+
+    assert_eq!(case.apply(&mut db).unwrap(), dry);
+    let links = value(&db, "binding", "visual::bone_links");
+    assert_eq!(links["links"], json!([[3, 5], [5, 4], [5, 1]]));
+    assert_eq!(value(&db, "binding", "visual::hitbox_bone")["bone"], 0);
+    let old = db.find_fact(OLD, "binding", "visual::hitbox_bone").unwrap();
+    assert_eq!(old.unwrap().value["bone"], 3);
+
+    // A second run starts from the old places again, and does not move the new ones twice.
+    let stored = db.export_jsonl().unwrap();
+    let again = case.apply(&mut db).unwrap();
+    assert!(again.writes.is_empty());
+    assert!(
+        again
+            .carried
+            .iter()
+            .all(|i| i.present && i.code != "own_binding")
+    );
+    assert_eq!(db.export_jsonl().unwrap(), stored);
+}
+
+#[test]
+fn joints_that_the_new_build_already_has_are_its_own() {
+    let (mut db, case) = models(
+        vec![body("old.bundle", &BODY, &ORDER)],
+        vec![body("new.bundle", &BODY, &REORDERED)],
+    );
+    let own = role(json!({"role": "bone_links", "links": [[0, 1]]}));
+    case.apply(&mut db).unwrap();
+    db.bind_visual_roles(NEW, vec![(own, true)], &source())
+        .unwrap();
+    let plan = case.apply(&mut db).unwrap();
+    assert_eq!(code(&plan.carried, "bone_links"), Some("own_binding"));
+    let links = value(&db, "binding", "visual::bone_links");
+    assert_eq!(links["links"], json!([[0, 1]]));
+}
+
+#[test]
+fn a_joint_that_is_not_the_same_stops_only_its_roles() {
+    let with = |f: &dyn Fn(&mut Vec<Joint<'static>>)| {
+        let mut joints = BODY.to_vec();
+        f(&mut joints);
+        body("new.bundle", &joints, &REORDERED)
+    };
+    let mut bind = body("new.bundle", &BODY, &REORDERED);
+    bind.nodes[1]
+        .properties
+        .get_mut("bind_pose_hashes")
+        .unwrap()[0] = json!("of another");
+    let mut no_bind = body("new.bundle", &BODY, &REORDERED);
+    no_bind.nodes[1].properties.remove("bind_pose_hashes");
+    let no_head: Vec<_> = REORDERED.map(|b| if b == "head" { "" } else { b }).into();
+    let links = ("bone_links", "joints_changed");
+    let head = [
+        ("bone_visibility", "joints_changed"),
+        ("hitbox_bone", "joints_changed"),
+    ];
+    for (what, new, stops) in [
+        ("length", with(&|j| j[3].2 = 0.6), head.to_vec()),
+        // The bone between two that are used is part of the segment.
+        ("connecting", with(&|j| j[2].2 = 0.3), head.to_vec()),
+        ("parent", with(&|j| j[3].1 = "hand_l"), head.to_vec()),
+        ("bind pose", bind, head.to_vec()),
+        ("gone", body("new.bundle", &BODY, &no_head), head.to_vec()),
+        (
+            "hand",
+            with(&|j| j[4].2 = 0.9),
+            vec![links, ("bone_visibility", "joints_changed")],
+        ),
+        (
+            "no bind poses",
+            no_bind,
+            ALL.map(|name| (name, "joints_unproven")).to_vec(),
+        ),
+    ] {
+        let (mut db, case) = models(vec![body("old.bundle", &BODY, &ORDER)], vec![new]);
+        let plan = case.apply(&mut db).unwrap();
+        assert_eq!(stopped(&plan), stops, "{what}: {:#?}", plan.joints);
+        assert!(!plan.joints.differences.is_empty());
+        for name in ALL {
+            let fact = db.find_fact(NEW, "binding", &format!("visual::{name}"));
+            let stops = stops.iter().any(|(role, _)| *role == name);
+            assert_eq!(fact.unwrap().is_none(), stops, "{what}: {name}");
+        }
+        assert!(code(&plan.carried, "skeleton_root").is_some());
+    }
+}
+
+#[test]
+fn a_joint_with_another_root_follows_only_by_a_unique_name() {
+    // The whole skeleton is in another object now.
+    let mut joints = vec![("rig", "", 0.0)];
+    joints.extend(BODY);
+    joints[1].1 = "rig";
+    let old = || vec![body("old.bundle", &BODY, &ORDER)];
+    let (db, case) = models(old(), vec![body("new.bundle", &joints, &REORDERED)]);
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(stopped(&plan), []);
+    assert_eq!(plan.joints.status, "mapped");
+
+    // Another bone with the name of the head.
+    let mut new = body("new.bundle", &joints, &REORDERED);
+    let hand = new.nodes.iter_mut().find(|n| n.name == "hand_l").unwrap();
+    hand.name = "head".into();
+    let (db, case) = models(old(), vec![new]);
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(work(&plan, "hitbox_bone"), Some("joints_ambiguous"));
+    assert_eq!(work(&plan, "bone_links"), Some("joints_changed"));
+}
+
+#[test]
+fn several_renderers_must_agree_where_each_can_be_the_one() {
+    let hat =
+        |file: &str, order: &[&str]| skinned(file, "SkinnedMeshRenderer", "hat", &BODY, order);
+    let old = || body("old.bundle", &BODY, &ORDER);
+    let new = || body("new.bundle", &BODY, &REORDERED);
+
+    // An accessory without the joints of the roles says nothing of them, also if it is new.
+    let (db, case) = models(
+        vec![old(), hat("old_hat.bundle", &["head"])],
+        vec![new(), hat("new_hat.bundle", &["twist", "head"])],
+    );
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(work(&plan, "bone_links"), None, "{:#?}", plan.joints);
+    assert_eq!(work(&plan, "hitbox_bone"), None, "{:#?}", plan.joints);
+
+    // Another part with all of the places, first in the same new order, then in its own.
+    let (db, case) = models(
+        vec![old(), hat("old_hat.bundle", &ORDER)],
+        vec![new(), hat("new_hat.bundle", &REORDERED)],
+    );
+    assert_eq!(stopped(&case.plan(&db).unwrap()), []);
+    let (db, case) = models(
+        vec![old(), hat("old_hat.bundle", &ORDER)],
+        vec![new(), hat("new_hat.bundle", &ORDER)],
+    );
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(stopped(&plan), ALL.map(|name| (name, "joints_ambiguous")));
+
+    // Two new files that disagree on one renderer. Only the head is elsewhere in the other.
+    let other = ["", "hand_r", "head", "hips", "hand_l", "spine"];
+    let other = body("other.bundle", &BODY, &other);
+    let (db, case) = models(vec![old()], vec![new(), other]);
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(
+        stopped(&plan),
+        [
+            ("bone_visibility", "joints_ambiguous"),
+            ("hitbox_bone", "joints_ambiguous")
+        ],
+        "{:#?}",
+        plan.joints
+    );
+}
+
+#[test]
+fn a_replaced_model_stops_every_joint_role() {
+    let joints = BODY.map(|(name, parent, length)| (name, parent, length * 1.2));
+    let scaled = body("new.bundle", &joints, &ORDER);
+    let renamed = skinned("new.bundle", "SkinnedMeshRenderer", "robot", &BODY, &ORDER);
+    for new in [scaled, renamed] {
+        let (mut db, case) = models(vec![body("old.bundle", &BODY, &ORDER)], vec![new]);
+        let plan = case.apply(&mut db).unwrap();
+        assert_eq!(stopped(&plan), ALL.map(|name| (name, "joints_changed")));
+        assert_eq!(plan.joints.status, "changed");
+        assert!(plan.joints.moved.is_empty());
+    }
+}
+
+#[test]
+fn a_bone_past_the_bits_of_its_flags_stops_the_flags() {
+    let mut order = vec![""; 40];
+    order[..6].copy_from_slice(&REORDERED);
+    order[0] = "";
+    order[39] = "head";
+    let (db, case) = models(
+        vec![body("old.bundle", &BODY, &ORDER)],
+        vec![body("new.bundle", &BODY, &order)],
+    );
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(
+        stopped(&plan),
+        [("bone_visibility", "joints_out_of_range")],
+        "{:#?}",
+        plan.joints
+    );
+}
+
+#[test]
+fn another_engine_has_the_same_rules_or_is_not_checked() {
+    let skeleton = |file: &str, order: &[&str]| {
+        let mut graph = skinned(file, "skeleton", "body", &BODY, order);
+        graph.kind = "other_engine".into();
+        graph
+    };
+    let (db, case) = models(
+        vec![skeleton("old.model", &ORDER)],
+        vec![skeleton("new.model", &REORDERED)],
+    );
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(stopped(&plan), []);
+    assert_eq!(plan.joints.status, "mapped");
+
+    // Bones without their places are no topology.
+    let bare = |file: &str| {
+        let mut graph = skeleton(file, &ORDER);
+        graph.edges.retain(|e| e.kind != "bone");
+        graph
+    };
+    let (db, case) = models(vec![bare("old.model")], vec![bare("new.model")]);
+    let plan = case.plan(&db).unwrap();
+    assert_eq!(stopped(&plan), ALL.map(|name| (name, "joints_not_checked")));
+    assert_eq!(plan.joints.status, "not_checked");
+}
+
+/// The numbers of a `robrun_rig` are places in `joint_names`, which a new order leaves alone.
+#[test]
+fn joints_bound_by_name_keep_their_numbers_and_need_a_unique_name() {
+    let mut renamed = body("new.bundle", &BODY, &REORDERED);
+    let hand = renamed.nodes.iter_mut().find(|n| n.name == "hand_r");
+    hand.unwrap().name = "head".into();
+    for (new, stops) in [
+        (body("new.bundle", &BODY, &REORDERED), None),
+        (renamed, Some("joints_ambiguous")),
+    ] {
+        let (mut db, case) = models(vec![body("old.bundle", &BODY, &ORDER)], vec![new]);
+        let mut names = vec![Value::Null; 22];
+        names[0] = json!("hips");
+        names[4] = json!("head");
+        let roles = vec![
+            role(
+                json!({"role": "skeleton_root", "ty": "robrun_rig", "evidence": ["read"],
+                        "source": {"kind": "field", "key": "Entity::bones"}}),
+            ),
+            role(json!({"role": "bone_links", "links": [[0, 4]], "joint_names": names})),
+            role(json!({"role": "hitbox_bone", "bone": 4})),
+        ];
+        let roles = roles.into_iter().map(|r| (r, true)).collect();
+        db.bind_visual_roles(OLD, roles, &source()).unwrap();
+        let plan = case.apply(&mut db).unwrap();
+        assert_eq!(work(&plan, "bone_links"), stops, "{:#?}", plan.joints);
+        assert_eq!(work(&plan, "hitbox_bone"), stops, "{:#?}", plan.joints);
+        if stops.is_none() {
+            let links = value(&db, "binding", "visual::bone_links");
+            assert_eq!(links["links"], json!([[0, 4]]));
+            assert_eq!(links["joint_names"][4], "head");
+            assert_eq!(value(&db, "binding", "visual::hitbox_bone")["bone"], 4);
+        }
+    }
 }

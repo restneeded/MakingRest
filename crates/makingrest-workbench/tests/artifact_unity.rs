@@ -172,7 +172,7 @@ fn a_bundle_is_found_by_its_header_and_stored_as_asset_topology() {
     assert_eq!(first["adapter"]["name"], "unity-assets");
     assert_eq!(
         first["adapter"]["version"],
-        "5+unitypy-a1144d091088ccdb3f137c7071b9664735c8fbad"
+        "6+unitypy-a1144d091088ccdb3f137c7071b9664735c8fbad"
     );
 
     // The only check is of what the file has, and none of a running game.

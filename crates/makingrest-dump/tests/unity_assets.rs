@@ -248,6 +248,11 @@ fn a_renderer_is_linked_to_its_object_mesh_and_ordered_bones() {
     assert_eq!((&*mesh.class, &*mesh.name), ("Mesh", ""));
     assert_eq!(mesh.properties["bind_poses"], 3);
     assert_eq!(mesh.properties["bone_name_hashes"], 3);
+    // One for each place, and another one for each other pose.
+    let hashes = mesh.properties["bind_pose_hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 3);
+    assert!(hashes.iter().all(|hash| hash.as_str().unwrap().len() == 16));
+    assert_ne!(hashes[0], hashes[2]);
     let decoded = &out["result"]["files"][0]["meshes"][0];
     assert_eq!(
         decoded["bind_poses"][2],
