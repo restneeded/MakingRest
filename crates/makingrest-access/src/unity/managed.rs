@@ -4,7 +4,7 @@
 
 use super::{
     animator, camera, class_identity, collider, invalid_class, managed_class, managed_text,
-    plausible_pointer, read_pages, renderer, staged_error, unity_bytes, unity_pointer,
+    plausible_pointer, read_pages, renderer, rigidbody, staged_error, unity_bytes, unity_pointer,
 };
 use crate::roots::MemoryAccess;
 use class_index::ClassIndex;
@@ -145,7 +145,9 @@ const TYPE_SZARRAY: u8 = 0x1d;
 /// One that is or inherits from `UnityEngine.Camera` has a `camera`, a `camera_error`, a
 /// `camera_target_error`, a `camera_main_error` or a `camera_matrix_error` in the same way, and one that
 /// is or inherits from `UnityEngine.Collider` a `collider`, a `collider_state_error`, a
-/// `collider_shape_error` or a `collider_bounds_error`. None changes `ok`.
+/// `collider_shape_error` or a `collider_bounds_error`. One that is or inherits from
+/// `UnityEngine.Rigidbody` has a `rigidbody`, a `rigidbody_config_error` or a
+/// `rigidbody_motion_error`. None changes `ok`.
 pub fn inspect_managed_object(root: &dyn MemoryAccess, object: u64) -> Value {
     inspect_object(root, object, true, &mut ClassIndex::default())
 }
@@ -258,8 +260,8 @@ fn inspect_object(
     out
 }
 
-/// Adds the state of the object if it is a Renderer, an Animator, a Camera or a Collider. `chain` has
-/// its class and the parents that are in the report.
+/// Adds the state of the object if it is a Renderer, an Animator, a Camera, a Collider or a
+/// Rigidbody. `chain` has its class and the parents that are in the report.
 fn add_native_state(
     root: &dyn MemoryAccess,
     object: u64,
@@ -303,6 +305,12 @@ fn add_native_state(
         Ok(false) => {}
         Err(_) if failed => {}
         Err(error) => out[collider::ERROR] = error,
+    }
+    match inherits("Rigidbody", rigidbody::is_rigidbody) {
+        Ok(true) => rigidbody::add_state(root, object, class, None, out),
+        Ok(false) => {}
+        Err(_) if failed => {}
+        Err(error) => rigidbody::add_error(error, out),
     }
 }
 

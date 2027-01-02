@@ -28,6 +28,9 @@ pub(super) const BUCKET: usize = 0x18;
 pub(super) const EMPTY: u32 = u32::MAX;
 pub(super) const DELETED: u32 = u32::MAX - 1;
 
+/// Parts of the code of a function, each with its offset there.
+pub(super) type Code = &'static [(usize, &'static [u8])];
+
 /// The class of native objects whose state is read, and how the errors call it.
 pub(super) struct Subject {
     pub(super) name: &'static str,
@@ -54,6 +57,21 @@ pub(super) struct Kind {
 /// How a native object that is known by its instance ID is reported.
 pub(super) fn identity(native: u64, id: i32) -> Value {
     json!({"address": format!("0x{native:x}"), "instance_id": id})
+}
+
+/// Whether the function at `address` has all of this code.
+pub(super) fn has_code(
+    root: &dyn MemoryAccess,
+    address: u64,
+    code: Code,
+    stage: &'static str,
+) -> Result<bool, Value> {
+    let start = code.iter().map(|(at, _)| *at).min().unwrap_or(0);
+    let end = code.iter().map(|(at, part)| at + part.len()).max();
+    let size = end.unwrap_or(0) - start;
+    let bytes = unity_bytes(root, address, start as u64, size, stage)?;
+    let same = |(at, part): &(usize, &[u8])| bytes[at - start..].starts_with(part);
+    Ok(code.iter().all(same))
 }
 
 impl Subject {

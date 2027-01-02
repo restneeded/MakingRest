@@ -19,6 +19,7 @@ pub use managed::inspect_managed_object;
 pub(crate) use managed::{ManagedClasses, StaticClasses};
 mod native;
 mod renderer;
+mod rigidbody;
 mod scene;
 
 const POINTER_SIZE: usize = 8;
@@ -1748,6 +1749,16 @@ fn inspect_list(
 /// kinds have a `collider_bounds_error` that is `UncachedUnityColliderBounds`. None of these errors
 /// changes the rest.
 ///
+/// A component whose managed class is or inherits from `UnityEngine.Rigidbody` has a `rigidbody` with
+/// its `mass`, `linear_damping` and `angular_damping` (once `drag` and `angularDrag`), `use_gravity`,
+/// `is_kinematic`, `constraints`, `interpolation` and `collision_detection_mode`. The last two have a
+/// `name` and a `value`, and the `constraints` the `names` of all flags that are set and their `value`.
+/// A `rigidbody_config_error` has the name of the first of these that is not certain as `property`, and
+/// each of those is left out. The `linear_velocity` and the `angular_velocity` in radians are those
+/// that PhysX has now, in the world and per second, and zero without a body in PhysX, as Unity
+/// returns. A `rigidbody_motion_error` is the same for these two. Neither changes the rest, but both
+/// are there instead of a `rigidbody` if the native object is not certain.
+///
 /// A component whose managed class is or inherits from `UnityEngine.Animator` has an `animator`
 /// beside its `enabled`: the `address` and `instance_id` of the native `controller` and `avatar` that
 /// are Unity's `runtimeAnimatorController`, which can be an AnimatorOverrideController, and `avatar`,
@@ -1992,8 +2003,8 @@ fn component_report(
                 Err(error) => out[camera::ERROR] = error,
             }
         }
-        // A Behaviour is no Renderer or Collider, and a class that could not be followed is an error
-        // already.
+        // A Behaviour is no Renderer, Collider or Rigidbody, and a class that could not be followed
+        // is an error already.
         if out.get("enabled").is_none()
             && out.get("enabled_error").is_none()
             && let (Some(object), Ok(class)) = (object, class)
@@ -2007,6 +2018,11 @@ fn component_report(
                 Ok(true) => collider::add_state(root, object, class, Some(native), &mut out),
                 Ok(false) => {}
                 Err(error) => out[collider::ERROR] = error,
+            }
+            match rigidbody::is_rigidbody(root, class) {
+                Ok(true) => rigidbody::add_state(root, object, class, Some(native), &mut out),
+                Ok(false) => {}
+                Err(error) => rigidbody::add_error(error, &mut out),
             }
         }
     }

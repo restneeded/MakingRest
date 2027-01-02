@@ -962,6 +962,46 @@ pub const COLLIDER_KINDS: [(u32, &str, &str); 7] = [
 /// Where the GameObject of [`UnityMemory::colliders`] is in the world.
 pub const COLLIDER_POSITION: [f32; 3] = [12.0, 24.0, -36.0];
 
+/// The code of a Rigidbody in one version, and where its fields are.
+pub struct RigidbodyCode {
+    /// `SupportedMessagesDidChange`
+    pub messages: &'static str,
+    pub reset: &'static str,
+    /// The mass. Most others are at the same distance from it in both versions.
+    pub mass: u64,
+}
+
+/// Those of 6000.0 and 6000.3, with the distances that they have.
+#[rustfmt::skip]
+pub const RIGIDBODY_CODE: [RigidbodyCode; 2] = [
+    // 6000.0.85f2
+    RigidbodyCode {
+        messages: "40554883ec4048837950008bea74674883795800746048895c2450488d5424204883c15048897c2460e8f247ffff488b7c243033db4885ff74284889742458488b742420488b0cde80794f0075078bd5e8eb9efcff48ffc3483bdf72e7488b742458488d4c2420e8549fa3ff488b7c2460488b5c24504883c4405dc3",
+        reset: "48c781a00000000000803f33d2488991b0000000c781a8000000cdcc4c3d66c781bc0000000100c681be00000001c681bb00000001f20f10052bad8801f20f1181940000008b0525ad88010f2805ce266d010f11417889819c000000c681ba00000001f20f1005756c9a01f20f1181880000008b056f6c9a01898190000000488951708891b8000000c3",
+        mass: 0xa0,
+    },
+    // 6000.3.31f1
+    RigidbodyCode {
+        messages: "40554883ec4048837950008bea74674883795800746048895c2450488d5424204883c15048897c2460e8e265ffff488b7c243033db4885ff74284889742458488b742420488b0cde80794f0075078bd5e8fbaffcff48ffc3483bdf72e7488b742458488d4c2420e8f41aa2ff488b7c2460488b5c24504883c4405dc3",
+        reset: "48895c2418554883ec3033ed48c781a80000000000803f488bd94889a9b8000000c781b0000000cdcc4c3d66c781c40000000100c681c600000001c681c300000001f20f10051e0ead01f20f11819c0000008b05180ead01660f6f05608290010f1181800000008981a4000000c681c200000001f20f1005a4b3c401f20f1181900000008b059eb3c401898198000000488969784088a9c000000048396970745d440fb7410c",
+        mass: 0xa8,
+    },
+];
+/// The getters of the linear and the angular velocity of a `PxRigidDynamic`, each with its place in
+/// the virtual table and the field that it returns.
+pub const VELOCITY_CODE: [(u64, u64, &str); 2] = [
+    (
+        0x130,
+        0x15c,
+        "8b815c01000089028b81600100008942048b8164010000894208488bc2c3",
+    ),
+    (
+        0x140,
+        0x168,
+        "8b816801000089028b816c0100008942048b8170010000894208488bc2c3",
+    ),
+];
+
 /// The bytes from `BASE` on.
 pub struct UnityMemory(pub Vec<u8>);
 
@@ -2308,6 +2348,73 @@ impl UnityMemory {
                 let native = self.collider(ENTRY_OBJECT, *class, version, kind);
                 self.put(native + 0x4c, &[(index >> 1 & 1) as u8, (index & 1) as u8]);
                 natives.push(native);
+            }
+        }
+        let components = self.allocate(natives.len() * 0x10);
+        for (index, native) in natives.iter().enumerate() {
+            self.pointer(components + index as u64 * 0x10 + 8, *native);
+        }
+        self.pointer(ENTRY_OBJECT + 0x20, components);
+        self.put(ENTRY_OBJECT + 0x30, &(natives.len() as u32).to_le_bytes());
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        natives.split_off(1)
+    }
+
+    /// A native Rigidbody of a GameObject like [`Self::component`], with the code of 6000.0 or 6000.3
+    /// and what `Rigidbody::Reset` sets. It has no body in PhysX.
+    pub fn rigidbody(&mut self, object: u64, class: u64, version: usize) -> u64 {
+        let small = self.component(object, class, 0);
+        let native = self.allocate(0x140);
+        for offset in [0x18, 0x20, 0x28] {
+            self.pointer(native + offset, self.word(small + offset));
+        }
+        self.pointer(self.managed_of(small) + 0x10, native);
+        let table = self.allocate(0xe0);
+        self.pointer(native, table);
+        self.native_type(table, 54);
+        let code = &RIGIDBODY_CODE[version];
+        for (slot, text) in [(0x28, code.reset), (0xa8, code.messages)] {
+            let function = self.allocate(0x120);
+            self.put(function, &[0xcc; 0x120]);
+            self.hex_code(function, text, &[]);
+            self.pointer(table + slot, function);
+        }
+        self.put(native + code.mass, &1.0f32.to_le_bytes());
+        self.put(native + code.mass + 8, &0.05f32.to_le_bytes());
+        self.put(native + code.mass + 0x1c, &[1]);
+        native
+    }
+
+    /// Gives a native Rigidbody a `PxRigidDynamic` with these velocities, and returns its address.
+    pub fn rigid_dynamic(&mut self, native: u64, velocities: [[f32; 3]; 2]) -> u64 {
+        let (body, table) = (self.allocate(0x180), self.allocate(0x150));
+        self.pointer(body, table);
+        for ((slot, field, text), velocity) in VELOCITY_CODE.into_iter().zip(velocities) {
+            let getter = self.allocate(0x20);
+            self.hex_code(getter, text, &[]);
+            self.pointer(table + slot, getter);
+            self.put(body + field, &velocity.map(f32::to_le_bytes).concat());
+        }
+        self.pointer(native + 0x50, body);
+        self.pointer(native + 0x58, 0x1000);
+        // A name is read with what is after it.
+        self.allocate(0x200);
+        body
+    }
+
+    /// Makes what [`Self::scene`] has one GameObject with two Rigidbodies of each version, the second
+    /// of a class of the game.
+    pub fn rigidbodies(&mut self) -> Vec<u64> {
+        let [.., renderer] = self.engine_classes();
+        let rigidbody = self.class("UnityEngine", "Rigidbody", self.word(renderer + 0x58));
+        let custom = self.class("Game", "CustomRigidbody", rigidbody);
+        let first = self.word(self.word(ENTRY_OBJECT + 0x20) + 8);
+        self.transforms(&[(first, ENTRY_OBJECT, -1)]);
+        let mut natives = vec![first];
+        for version in 0..2 {
+            for class in [rigidbody, custom] {
+                natives.push(self.rigidbody(ENTRY_OBJECT, class, version));
             }
         }
         let components = self.allocate(natives.len() * 0x10);

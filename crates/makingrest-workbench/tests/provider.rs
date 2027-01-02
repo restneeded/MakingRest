@@ -4153,6 +4153,91 @@ fn camera_states_read_the_same_from_a_process_and_through_dma() {
 }
 
 #[test]
+fn rigidbody_states_read_the_same_from_a_process_and_through_dma() {
+    const STATES: [&str; 3] = [
+        "rigidbody",
+        "rigidbody_config_error",
+        "rigidbody_motion_error",
+    ];
+    let change = |memory: &mut UnityMemory| {
+        let natives = memory.rigidbodies();
+        // One moves, one has values that are none, one is destroyed, and one has unknown code.
+        memory.rigid_dynamic(natives[0], [[1.5, -2.0, 0.25], [0.0, 3.0, -0.5]]);
+        let bad = [[f32::NAN, 0.0, 0.0], [0.5, 1.0, 2.0]];
+        memory.rigid_dynamic(natives[1], bad);
+        memory.put(natives[1] + 0xb0, &0x80i32.to_le_bytes());
+        memory.pointer(memory.managed_of(natives[2]) + 0x10, 0);
+        let reset = memory.word(memory.word(natives[3]) + 0x28);
+        memory.put(reset, &[0xcc]);
+        natives
+    };
+    let (env, mount) = Env::with_unity_scene(|memory| {
+        change(memory);
+    });
+    let mut memory = UnityMemory::new();
+    memory.hierarchy();
+    memory.scene();
+    let natives = change(&mut memory);
+    let words = local_scene(&memory);
+    let moved = words.as_ptr() as u64;
+    let local_env = Env::new();
+    let pid = pid();
+    let read = |command: &str, flag: &str, address: u64| {
+        let at = format!("0x{address:x}");
+        let dma = env.dma_ok(&mount, &["mem", command, "--session", flag, &at]);
+        let at = format!("0x{:x}", address - BASE + moved);
+        let args = [
+            "mem", command, "--pid", &pid, "--root", "process", flag, &at,
+        ];
+        let mut local = local_env.dma_ok(&mount, &args);
+        move_back(&mut local, moved, memory.0.len() as u64);
+        for name in ["objects", "components"].iter().chain(&STATES) {
+            assert_eq!(local.get(name), dma.get(name), "{name}");
+        }
+        dma
+    };
+    let listed = read("unity-gameobjects", "--gom", GOM);
+    let single = read("unity-gameobject", "--addr", ENTRY_OBJECT);
+    assert_eq!(listed["objects"][0]["components"], single["components"]);
+    let invalid = Some("InvalidUnityRigidbody");
+    let null = Some("NullUnityRigidbody");
+    let errors = [
+        [None, None],
+        [invalid, invalid],
+        [null, null],
+        [Some("UnsupportedUnityRigidbody"), None],
+    ];
+    let reports: Vec<_> = natives
+        .iter()
+        .zip(errors)
+        .enumerate()
+        .map(|(index, (native, wanted))| {
+            let component = &single["components"][index + 1];
+            let managed = read("unity-managed", "--addr", memory.managed_of(*native));
+            for name in STATES {
+                assert_eq!(component.get(name), managed.get(name), "{name}");
+            }
+            for (name, code) in STATES[1..].iter().zip(wanted) {
+                assert_eq!(managed[name]["error"]["code"], json!(code), "{managed}");
+            }
+            managed["rigidbody"].clone()
+        })
+        .collect();
+    assert_eq!(reports[0]["linear_velocity"], json!([1.5, -2.0, 0.25]));
+    assert_eq!(reports[0]["angular_velocity"], json!([0.0, 3.0, -0.5]));
+    assert_eq!(reports[0]["mass"], 1.0);
+    assert_eq!(reports[1].get("linear_velocity"), None);
+    assert_eq!(reports[1]["angular_velocity"], json!([0.5, 1.0, 2.0]));
+    assert_eq!(reports[1].get("constraints"), None);
+    assert_eq!(reports[1]["use_gravity"], true);
+    assert_eq!(reports[2], Value::Null);
+    let zero = json!([0.0, 0.0, 0.0]);
+    let still = json!({"linear_velocity": zero, "angular_velocity": zero});
+    assert_eq!(reports[3], still);
+    env.no_local_provider_was_used();
+}
+
+#[test]
 fn collider_states_read_the_same_from_a_process_and_through_dma() {
     const STATES: [&str; 4] = [
         "collider",

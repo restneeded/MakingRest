@@ -19,7 +19,7 @@ mod shape;
 
 use super::behaviour::{find_base, first_base};
 use super::camera::{compose, transform, transform_chain};
-use super::native::Subject;
+use super::native::{Code, Subject, has_code};
 use super::{active_error, unity_bytes};
 use crate::roots::MemoryAccess;
 use serde_json::{Value, json};
@@ -98,9 +98,6 @@ const GET_BOUNDS_CODE: Code = &[
     (0xae, b"\xf2\x0f\x11\x47\x0c\x8b\x05"),
     (0xb9, b"\x89\x47\x14\x48\x8b\xc7\x48\x83\xc4\x30\x5f\xc3\x48\x8b\x48\x08\xeb\xbe"),
 ];
-
-/// Parts of the code of a function, each with its offset there.
-type Code = &'static [(usize, &'static [u8])];
 
 /// What differs between the players.
 struct Player {
@@ -371,12 +368,7 @@ fn check_code(
     code: Code,
     stage: &'static str,
 ) -> Result<(), Value> {
-    let start = code.iter().map(|(at, _)| *at).min().unwrap_or(0);
-    let end = code.iter().map(|(at, part)| at + part.len()).max();
-    let size = end.unwrap_or(0) - start;
-    let bytes = unity_bytes(root, address, start as u64, size, stage)?;
-    let same = |(at, part): &(usize, &[u8])| bytes[at - start..].starts_with(part);
-    if code.iter().all(same) {
+    if has_code(root, address, code, stage)? {
         return Ok(());
     }
     Err(unsupported(address, stage))

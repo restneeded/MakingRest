@@ -143,11 +143,18 @@ pub enum MemCmd {
     /// `collider_shape_error`. Its `bounds` in the world are computed from that and the current
     /// Transform, which PhysX can be behind. Those of the other kinds are only known while there is no
     /// shape in PhysX, as when it is inactive, and otherwise are a `collider_bounds_error`.
+    /// One that inherits from `UnityEngine.Rigidbody` has a `rigidbody` with its `mass`,
+    /// `linear_damping`, `angular_damping`, `use_gravity`, `is_kinematic`, `constraints`,
+    /// `interpolation` and `collision_detection_mode`, in Unity 6000.0.85f2 and 6000.3.31f1. A
+    /// `rigidbody_config_error` names one that is left out as `property`. Its `linear_velocity` and
+    /// `angular_velocity` are what PhysX has now, zero without a body there as when it is inactive,
+    /// or a `rigidbody_motion_error`. Both errors are there instead of it all if the native object
+    /// is not certain.
     #[command(name = "unity-gameobjects")]
     UnityGameObjects(MemUnityGameObjectsArgs),
     /// Inspect one native Unity GameObject and its components, with its `layer`, `tag`,
     /// `active_self`, `active_in_hierarchy`, `scene` and `instance_id`, and the `instance_id`,
-    /// `enabled`, `renderer`, `animator`, `camera` and `collider` of components, as in
+    /// `enabled`, `renderer`, `animator`, `camera`, `collider` and `rigidbody` of components, as in
     /// `mem unity-gameobjects`.
     #[command(name = "unity-gameobject")]
     UnityGameObject(MemUnityGameObjectArgs),
@@ -177,8 +184,9 @@ pub enum MemCmd {
     /// storage of the class that declares them, and are `static_unavailable` if it has none yet.
     /// Constants, thread-static fields, other collections and multidimensional arrays are not read,
     /// nor enums and structs whose class is not found, as `value_state` says. A Renderer also has
-    /// its `renderer` state, an Animator its `animator` state and a Camera its `camera` state, or the
-    /// errors of it, as in `mem unity-gameobjects`.
+    /// its `renderer` state, an Animator its `animator` state, a Camera its `camera` state, a
+    /// Collider its `collider` state and a Rigidbody its `rigidbody` state, or the errors of it, as
+    /// in `mem unity-gameobjects`.
     UnityManaged(MemUnityManagedArgs),
     /// Save what `mem unity-managed` reports about one managed object, or only the parts at the
     /// `--select` paths, under a tag for `mem unity-diff`. If it fails, an earlier snapshot of that
