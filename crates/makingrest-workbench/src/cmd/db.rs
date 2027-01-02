@@ -1,4 +1,4 @@
-//! `makingrest-wb db ...`: brief, find, explain, export/import, stats, carry, stale, artifacts.
+//! `makingrest-wb db ...`: brief, find, explain, export/import, stats, carry, reconcile, stale, artifacts.
 
 use crate::common;
 use crate::remote_target::local_copy;
@@ -71,6 +71,9 @@ pub enum DbCmd {
         #[arg(long)]
         new_dump: Option<PathBuf>,
     },
+    /// Compare two exact builds and their dumps, and bring facts and visual roles to the new one.
+    /// A dry run that writes nothing, unless --apply is given.
+    Reconcile(Box<super::reconcile::ReconcileArgs>),
     /// List facts carried only by inference.
     Stale {
         #[arg(long)]
@@ -598,6 +601,7 @@ pub fn run(cmd: DbCmd) -> Result<ExitCode, TypedFailure> {
             }))?;
             Ok(ExitCode::SUCCESS)
         }
+        DbCmd::Reconcile(args) => super::reconcile::run(*args),
         DbCmd::Stale { binary } => {
             let session = common::load_session().ok().flatten();
             let id = common::binary_arg(binary.as_deref(), session.as_ref())?;

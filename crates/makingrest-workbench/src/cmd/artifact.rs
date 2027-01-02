@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The largest file that is imported.
-const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The kind of every artifact made from an engine model.
 const KIND: &str = "engine_dump";
@@ -322,67 +322,14 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     let bytes = read_source(&args.file)?;
     let sha256 = sha256_hex(&bytes);
     let size = bytes.len() as u64;
-    let name = args.file.file_name().unwrap_or_default();
-    let name = name.to_string_lossy().into_owned();
-    let mode = args.ue4ss_address_mode;
-    let content = match args.format {
-        Format::UnrealUsmap => usmap_content(&bytes)?,
-        Format::UnrealIdamap => idamap_content(&bytes)?,
-        Format::Ue4ssJmap => jmap_content(&bytes, args.module.as_deref())?,
-        Format::Ue4ssObjectdump => objectdump_content(&bytes, mode)?,
-        Format::Source2Schema => source2_content(&bytes)?,
-        Format::Source2Roots => source2_roots_content(&bytes, args.module.as_deref())?,
-        Format::Cs2DumperSchema => cs2_dumper_content(&bytes, args.module.as_deref())?,
-        Format::Cs2DumperButtons => {
-            cs2_dumper_flat_content(&bytes, args.module.as_deref(), Feed::Buttons)?
-        }
-        Format::Cs2DumperInterfaces => {
-            cs2_dumper_flat_content(&bytes, args.module.as_deref(), Feed::Interfaces)?
-        }
-        Format::NamedOffsets => {
-            named_offsets_content(&bytes, args.module.as_deref(), args.offset_mode)?
-        }
-        Format::UnityAssets => unity_content(&bytes)?,
-        Format::Auto if unity_assets::is_bundle(&bytes) => unity_content(&bytes)?,
-        Format::Auto if unity_assets::is_serialized_file(&bytes) => unity_content(&bytes)?,
-        Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
-        Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
-        Format::Auto if jmap::is_jmap(&bytes) => jmap_content(&bytes, args.module.as_deref())?,
-        Format::Auto if objectdump::is_objectdump(&bytes) => objectdump_content(&bytes, mode)?,
-        Format::Auto if source2::is_source2(&bytes) => source2_content(&bytes)?,
-        Format::Auto if source2_roots::is_source2_roots(&bytes) => {
-            source2_roots_content(&bytes, args.module.as_deref())?
-        }
-        Format::Auto if cs2_dumper::is_cs2_dumper_schema(&bytes) => {
-            cs2_dumper_content(&bytes, args.module.as_deref())?
-        }
-        Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
-        Format::Auto if has_extension(&name, &["usmap"]) => usmap_content(&bytes)?,
-        Format::Auto if has_extension(&name, &["idmap"]) => idamap_content(&bytes)?,
-        Format::Auto if has_extension(&name, &["jmap"]) => {
-            jmap_content(&bytes, args.module.as_deref())?
-        }
-        Format::Auto if objectdump::is_objectdump_name(&name) => objectdump_content(&bytes, mode)?,
-        Format::Auto if source2_roots::is_source2_roots_name(&name) => {
-            source2_roots_content(&bytes, args.module.as_deref())?
-        }
-        Format::Auto if cs2_dumper::is_cs2_dumper_flat(&bytes) => {
-            return Err(TypedFailure::invalid_argument(
-                "the file has a number for each name of a module, but does not say what they are",
-                "pass --format cs2-dumper-buttons for a buttons.json, or cs2-dumper-interfaces for an interfaces.json",
-            ));
-        }
-        Format::Auto if is_roblox(&name, &bytes) => roblox_xml(&args.file, &name, bytes)?,
-        Format::RobloxXml => roblox_xml(&args.file, &name, bytes)?,
-        Format::RobloxBinary => roblox_binary(&name, &bytes)?,
-        Format::Auto | Format::Engine => engine_content(parse(&args.file, &name, bytes)?)?,
+    let name = file_name(&args.file);
+    let read = ReadAs {
+        format: args.format,
+        module: args.module.as_deref(),
+        offset_mode: args.offset_mode,
+        ue4ss_address_mode: args.ue4ss_address_mode,
     };
-    if mode != Ue4ssAddressMode::Auto && content.kind != OBJECTDUMP_KIND {
-        return Err(TypedFailure::invalid_argument(
-            "--ue4ss-address-mode is only for an object dump of UE4SS",
-            "leave it out, or pass --format ue4ss-objectdump",
-        ));
-    }
+    let content = read_content(&read, &args.file, bytes)?;
     if content.needs_asset && args.asset.is_none() {
         return Err(TypedFailure::invalid_argument(
             "a Roblox file does not say which place or model it is",
@@ -470,6 +417,78 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     }))
 }
 
+fn file_name(file: &Path) -> String {
+    let name = file.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// How a file is to be read.
+pub(super) struct ReadAs<'a> {
+    pub format: Format,
+    pub module: Option<&'a str>,
+    pub offset_mode: Option<NamedOffsetMode>,
+    pub ue4ss_address_mode: Ue4ssAddressMode,
+}
+
+/// Reads `bytes`, the content of `file`. Nothing is stored.
+pub(super) fn read_content(read: &ReadAs<'_>, file: &Path, bytes: Vec<u8>) -> WbResult<Content> {
+    let name = file_name(file);
+    let mode = read.ue4ss_address_mode;
+    let content = match read.format {
+        Format::UnrealUsmap => usmap_content(&bytes)?,
+        Format::UnrealIdamap => idamap_content(&bytes)?,
+        Format::Ue4ssJmap => jmap_content(&bytes, read.module)?,
+        Format::Ue4ssObjectdump => objectdump_content(&bytes, mode)?,
+        Format::Source2Schema => source2_content(&bytes)?,
+        Format::Source2Roots => source2_roots_content(&bytes, read.module)?,
+        Format::Cs2DumperSchema => cs2_dumper_content(&bytes, read.module)?,
+        Format::Cs2DumperButtons => cs2_dumper_flat_content(&bytes, read.module, Feed::Buttons)?,
+        Format::Cs2DumperInterfaces => {
+            cs2_dumper_flat_content(&bytes, read.module, Feed::Interfaces)?
+        }
+        Format::NamedOffsets => named_offsets_content(&bytes, read.module, read.offset_mode)?,
+        Format::UnityAssets => unity_content(&bytes)?,
+        Format::Auto if unity_assets::is_bundle(&bytes) => unity_content(&bytes)?,
+        Format::Auto if unity_assets::is_serialized_file(&bytes) => unity_content(&bytes)?,
+        Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
+        Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
+        Format::Auto if jmap::is_jmap(&bytes) => jmap_content(&bytes, read.module)?,
+        Format::Auto if objectdump::is_objectdump(&bytes) => objectdump_content(&bytes, mode)?,
+        Format::Auto if source2::is_source2(&bytes) => source2_content(&bytes)?,
+        Format::Auto if source2_roots::is_source2_roots(&bytes) => {
+            source2_roots_content(&bytes, read.module)?
+        }
+        Format::Auto if cs2_dumper::is_cs2_dumper_schema(&bytes) => {
+            cs2_dumper_content(&bytes, read.module)?
+        }
+        Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
+        Format::Auto if has_extension(&name, &["usmap"]) => usmap_content(&bytes)?,
+        Format::Auto if has_extension(&name, &["idmap"]) => idamap_content(&bytes)?,
+        Format::Auto if has_extension(&name, &["jmap"]) => jmap_content(&bytes, read.module)?,
+        Format::Auto if objectdump::is_objectdump_name(&name) => objectdump_content(&bytes, mode)?,
+        Format::Auto if source2_roots::is_source2_roots_name(&name) => {
+            source2_roots_content(&bytes, read.module)?
+        }
+        Format::Auto if cs2_dumper::is_cs2_dumper_flat(&bytes) => {
+            return Err(TypedFailure::invalid_argument(
+                "the file has a number for each name of a module, but does not say what they are",
+                "pass --format cs2-dumper-buttons for a buttons.json, or cs2-dumper-interfaces for an interfaces.json",
+            ));
+        }
+        Format::Auto if is_roblox(&name, &bytes) => roblox_xml(file, &name, bytes)?,
+        Format::RobloxXml => roblox_xml(file, &name, bytes)?,
+        Format::RobloxBinary => roblox_binary(&name, &bytes)?,
+        Format::Auto | Format::Engine => engine_content(parse(file, &name, bytes)?)?,
+    };
+    if mode != Ue4ssAddressMode::Auto && content.kind != OBJECTDUMP_KIND {
+        return Err(TypedFailure::invalid_argument(
+            "--ue4ss-address-mode is only for an object dump of UE4SS",
+            "leave it out, or pass --format ue4ss-objectdump",
+        ));
+    }
+    Ok(content)
+}
+
 fn needs_module() -> TypedFailure {
     TypedFailure::invalid_argument(
         "the file does not say exactly which module its addresses are of",
@@ -478,10 +497,10 @@ fn needs_module() -> TypedFailure {
 }
 
 /// What a format gives for the import.
-struct Content {
-    kind: &'static str,
+pub(super) struct Content {
+    pub(super) kind: &'static str,
     engine: Value,
-    binary_id: Option<String>,
+    pub(super) binary_id: Option<String>,
     tool: String,
     version: String,
     needs_asset: bool,
@@ -489,7 +508,7 @@ struct Content {
     needs_binary: bool,
     classification: Check,
     adapter: Adapter,
-    graph: Projection,
+    pub(super) graph: Projection,
 }
 
 fn engine_content(model: EngineModel) -> WbResult<Content> {
@@ -874,7 +893,7 @@ fn check_schemas(identity: &ArtifactIdentity, depends: &[Dependency]) -> WbResul
 }
 
 /// Reads the file once, and never more of it than the limit and one byte.
-fn read_source(file: &Path) -> WbResult<Vec<u8>> {
+pub(super) fn read_source(file: &Path) -> WbResult<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(file)
         .and_then(|source| source.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes))
@@ -929,7 +948,7 @@ fn parse(file: &Path, name: &str, bytes: Vec<u8>) -> WbResult<EngineModel> {
 }
 
 /// The module's hash, from the argument or the dump. They must not differ.
-fn binary(given: Option<String>, in_dump: Option<&str>) -> WbResult<Option<String>> {
+pub(super) fn binary(given: Option<String>, in_dump: Option<&str>) -> WbResult<Option<String>> {
     let Some(in_dump) = in_dump else {
         return Ok(given);
     };

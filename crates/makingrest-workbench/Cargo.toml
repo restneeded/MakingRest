@@ -19,6 +19,7 @@ makingrest-access.workspace = true
 makingrest-target.workspace = true
 makingrest-dump.workspace = true
 makingrest-static.workspace = true
+makingrest-re.workspace = true
 makingrest-remote.workspace = true
 makingrest-dma.workspace = true
 makingrest-control.workspace = true

@@ -15,6 +15,7 @@ pub mod mem;
 pub mod menu;
 pub mod mode;
 pub mod payload;
+mod reconcile;
 mod recovery;
 pub mod render;
 pub mod session;

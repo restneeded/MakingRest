@@ -116,3 +116,26 @@ For games, see [cheat memory](cheat-memory.md).
 External memory drivers belong to the generated cheat, not MakingRest's analysis provider. Every External run requires an explicit driver. Settings, Drivers uploads a whole driver folder under a display name; the AI integrates that package into the single-EXE cheat and its source files join the build automatically. A selected or uploaded driver never silently falls back to ordinary process access. Ironshield ships with signed `tvk.sys` 1.0.0.167 under `payload/templates/external/ironshield`; follow the packaged [Ironshield usage instructions](../payload/templates/external/ironshield/USAGE.md) to install and start it before running the cheat. MakingRest does not install or start uploaded drivers during analysis or building. External cheats render through the selected trusted overlay provider, not MakingRest's standalone overlay.
 
 For a game with a READY visual adapter, the default External `cheat.toml` builds the standard streamed ESP with `sources = []`; no `main.cpp`, acquisition code, or renderer code is needed. Ironshield automatically selects the configured memory bridge for this workbench acquisition, or the packaged signed-driver bridge when no custom bridge is configured.
+
+### After a game update
+
+`makingrest-wb db reconcile` compares two exact builds and brings what is known of the old one to the new one. It only shows a plan unless `--apply` is given, which stores all of it or nothing.
+
+```powershell
+makingrest-wb db reconcile --from old\client.dll --from-sha256 <sha256> --to new\client.dll --to-sha256 <sha256> `
+  --from-artifacts old\dumps --to-artifacts new\dumps --from-models old\models --to-models new\models
+```
+
+| Option | Does |
+| --- | --- |
+| `--from-artifacts`, `--to-artifacts` | Directories with only dumps of that build, such as schemas and mappings |
+| `--from-models`, `--to-models` | Directories with Unity files, to compare their joints |
+| `--from-offsets`, `--to-offsets`, `--offset-mode` | Lists of named offsets |
+| `--skip-native-diff` | Does not compare the code; addresses then follow only signatures and names |
+| `--apply` | Stores the plan |
+
+- Only one sure match carries an address, and only the same field of the same type carries an offset. Anything else is listed under `quarantined`, `removed`, or `conflicts`, and is not guessed.
+- `worklist` names each visual role that needs repair, with the command to start with.
+- Facts the new build already has are never replaced.
+- A comparison of the code that is not complete is refused (`BinaryDiffPartial`).
+- Changed joints are reported, but not mapped to the new model. Repair their roles by hand.

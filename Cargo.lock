@@ -2606,6 +2606,7 @@ dependencies = [
  "makingrest-memory",
  "makingrest-payload",
  "makingrest-perception",
+ "makingrest-re",
  "makingrest-remote",
  "makingrest-restmemory",
  "makingrest-static",

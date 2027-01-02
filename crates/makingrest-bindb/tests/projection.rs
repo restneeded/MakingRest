@@ -1,5 +1,6 @@
 //! What the cached shared snapshot adds to the facts of a binary, and what it blocks.
 
+use makingrest_bindb::reconcile::{self, Input};
 use makingrest_bindb::restmemory::{
     ArtifactContext, ArtifactEnvelope, ArtifactRole, Readiness, signature_artifact, visual_artifact,
 };
@@ -560,4 +561,48 @@ fn a_shared_signature_relocates_until_it_is_withdrawn() {
     let third = "d".repeat(64);
     let report = carry_missing_signatures(db.conn_mut(), &old, &third, scan, &source()).unwrap();
     assert!(report.carried.is_empty(), "the local one is withdrawn too");
+}
+
+#[test]
+fn a_reconcile_follows_a_shared_signature_until_it_is_withdrawn() {
+    let (old, new) = (id(), "b".repeat(64));
+    let artifact = changed(
+        &snapshot()[0],
+        json!({
+            "artifact_role": "signature", "artifact_key": "signature/reader",
+            "artifact_value": {"bytes": [0x48, 0x8b, null, 0x05]},
+        }),
+    );
+    let source = source();
+    let input = Input {
+        from: &old,
+        to: &new,
+        module: "game.exe",
+        to_path: "C:\\Games\\New.exe",
+        to_size: 4096,
+        diff: None,
+        old: &[],
+        new: &[],
+        scan: &|_, _| vec![0x1230],
+        source: &source,
+    };
+    let mut db = BinaryDb::open_in_memory().unwrap();
+    db.upsert_binary(&row(&old)).unwrap();
+    db.replace_shared_snapshot(1, std::slice::from_ref(&artifact))
+        .unwrap();
+    let plan = reconcile::plan(db.conn(), &input).unwrap();
+    assert_eq!(plan.carried.len(), 1, "{plan:#?}");
+    assert_eq!(plan.writes[0].value["anchor_rva"], 0x1230);
+
+    // The local one of the same name is withdrawn too.
+    let local = json!({
+        "bytes": "488b0005", "mask": "ffff00ff", "module_hint": "game.exe", "anchor_rva": 0x100,
+    });
+    record(&mut db, &old, "signature", "reader", local);
+    let retracted = changed(&artifact, json!({"revision": 2, "readiness": "retracted"}));
+    db.replace_shared_snapshot(2, &[retracted]).unwrap();
+    let plan = reconcile::apply(db.conn_mut(), &input).unwrap();
+    assert!(plan.writes.is_empty() && plan.carried.is_empty());
+    assert_eq!(plan.quarantined[0].code, "withdrawn", "{plan:#?}");
+    assert_eq!(db.facts(&new).unwrap(), []);
 }

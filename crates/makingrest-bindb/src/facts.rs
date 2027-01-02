@@ -315,7 +315,7 @@ pub fn record_facts(
     Ok(facts)
 }
 
-fn require_source(write: &FactWrite) -> Result<(), TypedFailure> {
+pub(crate) fn require_source(write: &FactWrite) -> Result<(), TypedFailure> {
     if write.source.tool.trim().is_empty() {
         return Err(TypedFailure::new(
             "FactSourceRequired",
@@ -329,7 +329,7 @@ fn require_source(write: &FactWrite) -> Result<(), TypedFailure> {
 /// Adds the revision and source of one fact and returns the fact's id. The caller holds the
 /// transaction. The first statement is a write, so that the transaction waits for the lock:
 /// SQLite does not wait when one that has already read starts to write.
-fn insert_fact(tx: &Transaction<'_>, write: &FactWrite) -> Result<i64, TypedFailure> {
+pub(crate) fn insert_fact(tx: &Transaction<'_>, write: &FactWrite) -> Result<i64, TypedFailure> {
     let now = makingrest_wbcore::error::now_ms();
     upsert_binary(
         tx,

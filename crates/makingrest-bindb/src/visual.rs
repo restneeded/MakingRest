@@ -17,7 +17,7 @@ use std::fmt;
 use std::str::FromStr;
 
 const KIND: &str = "binding";
-const PREFIX: &str = "visual::";
+pub(crate) const PREFIX: &str = "visual::";
 /// No field is this far into an entity, and no list entry is this large.
 const MAX_OFFSET: u64 = 0x10_0000;
 const MAX_PATH: usize = 16;
@@ -65,7 +65,7 @@ const CAMERAS: &[&str] = &["f32[16]", "f64[16]", UNITY_CAMERA, ROBRUN_CAMERA];
 const LOCAL_PLAYERS: &[&str] = &["ptr", ROBRUN_LOCAL_PLAYER];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
+pub(crate) enum Shape {
     /// One place in a module.
     Global,
     /// An offset into every entity.
@@ -111,9 +111,9 @@ impl FromStr for Feature {
     }
 }
 
-struct Role {
-    name: &'static str,
-    shape: Shape,
+pub(crate) struct Role {
+    pub(crate) name: &'static str,
+    pub(crate) shape: Shape,
     types: &'static [&'static str],
     /// A game can do without it, which is stored as `absent`.
     optional: bool,
@@ -143,7 +143,7 @@ const fn role(
 }
 
 /// Every role, in the order they are reported.
-const ROLES: [Role; 18] = [
+pub(crate) const ROLES: [Role; 18] = [
     role("view_matrix", Shape::Global, CAMERAS, false),
     role("entity_list", Shape::Global, ENTITY_LISTS, false),
     role("list_stride", Shape::Stride, &[], false),
@@ -443,13 +443,13 @@ impl VisualStatus {
 
 /// A role as it is stored, or as a batch would store it.
 #[derive(Clone)]
-struct Stored {
-    binding: Result<RoleBinding, String>,
-    status: FactStatus,
-    carried_from: Option<String>,
+pub(crate) struct Stored {
+    pub(crate) binding: Result<RoleBinding, String>,
+    pub(crate) status: FactStatus,
+    pub(crate) carried_from: Option<String>,
 }
 
-type Stores = BTreeMap<&'static str, Stored>;
+pub(crate) type Stores = BTreeMap<&'static str, Stored>;
 
 /// Whether `fact` stores a visual role.
 pub fn is_role(fact: &FactRecord) -> bool {
@@ -478,7 +478,7 @@ pub(crate) fn accepts(name: &str, facts: &[FactRecord]) -> bool {
     }) && role_named(name).is_some()
 }
 
-fn stores(facts: &[FactRecord]) -> Stores {
+pub(crate) fn stores(facts: &[FactRecord]) -> Stores {
     facts
         .iter()
         .filter_map(|fact| {
@@ -540,7 +540,7 @@ fn status_text(lacks: &[&'static str]) -> &'static str {
     }
 }
 
-fn evaluate(stores: &Stores, facts: &[FactRecord], asked: Feature) -> VisualStatus {
+pub(crate) fn evaluate(stores: &Stores, facts: &[FactRecord], asked: Feature) -> VisualStatus {
     let mut roles: Vec<ReadyRole> = Vec::new();
     let mut missing = Vec::new();
     let mut invalid = Vec::new();
@@ -1246,7 +1246,7 @@ pub fn bind_roles(
     Ok((written, visual_status(conn, binary_id, Feature::Overlay)?))
 }
 
-fn role_write(
+pub(crate) fn role_write(
     binary_id: &str,
     role: &Role,
     binding: &RoleBinding,

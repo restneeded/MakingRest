@@ -1,6 +1,6 @@
 //! Live check of `re_binary_diff` against the bundled Zword, on two small synthetic builds.
 
-use makingrest_re::{ReConfig, ReToolkit};
+use makingrest_re::{DirectAnalysis, ReConfig, ReToolkit, diff_all};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -233,6 +233,19 @@ fn two_builds_are_compared_in_every_view() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), 41);
+
+    let engine = DirectAnalysis::from_config(&ReConfig::new(dir.join("reconcile-scratch")));
+    let old_id = makingrest_wbcore::BinaryId::of_bytes(&old).0;
+    let new_id = makingrest_wbcore::BinaryId::of_bytes(&new).0;
+    let partial = diff_all(
+        &engine,
+        (&dir.join("old.dll"), &old_id),
+        (&dir.join("new.dll"), &new_id),
+        &|| false,
+    )
+    .unwrap_err();
+    // Zword reports partial executable-byte discovery even though all matched rows page through.
+    assert_eq!(partial.code, "BinaryDiffPartial");
 
     assert_eq!(view("added")["rows"][0]["name"], "Added");
     assert_eq!(view("removed")["rows"][0]["name"], "Removed");

@@ -188,7 +188,7 @@ where
     Ok(report)
 }
 
-fn decode_hex(text: &str) -> Vec<u8> {
+pub(crate) fn decode_hex(text: &str) -> Vec<u8> {
     makingrest_wbcore::ids::unhex(text).unwrap_or_default()
 }
 
