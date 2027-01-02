@@ -651,7 +651,7 @@ impl<'t, 'a> Items<'t, 'a> {
 }
 
 /// Whether a path is that of something directly in `outer`. A name can have dots itself.
-fn is_inside(path: &str, outer: &str) -> bool {
+pub(crate) fn is_inside(path: &str, outer: &str) -> bool {
     path.strip_prefix(outer)
         .is_some_and(|rest| rest.len() > 1 && rest.starts_with(['.', ':']))
 }
@@ -1217,7 +1217,7 @@ impl Builder {
     }
 }
 
-fn hex(number: u64) -> String {
+pub(crate) fn hex(number: u64) -> String {
     format!("0x{number:x}")
 }
 

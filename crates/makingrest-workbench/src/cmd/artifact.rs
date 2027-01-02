@@ -11,6 +11,7 @@ use makingrest_bindb::registry::{
     Adapter, ArtifactFilter, ArtifactIdentity, ArtifactImport, ArtifactSource, Check, Dependency,
     EdgeFilter, ImportContext, NodeFilter, Outcome, Page, Paged, Validation,
 };
+use makingrest_dump::objectdump::{self, AddressMode};
 use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
 use makingrest_dump::{EngineModel, adapters, idamap, jmap, registry, roblox, usmap};
@@ -31,10 +32,14 @@ const KIND: &str = "engine_dump";
 /// The kind of an artifact made from a .usmap file.
 const USMAP_KIND: &str = "unreal_mappings";
 
+/// The kind of an artifact made from an object dump of UE4SS.
+const OBJECTDUMP_KIND: &str = "unreal_objectdump";
+
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
-    /// Store an engine dump, a Roblox place or model, Unreal or IDA mappings, or a .jmap file as
-    /// an immutable artifact with its semantic graph. Writes no facts: `dump import` does that.
+    /// Store an engine dump, a Roblox place or model, Unreal or IDA mappings, a .jmap file, or a
+    /// UE4SS object dump as an immutable artifact with its semantic graph. Writes no facts:
+    /// `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -60,22 +65,27 @@ pub enum ArtifactCmd {
 /// What the artifact is of is only taken from here and from the file, never from the session.
 #[derive(Args)]
 pub struct ImportArgs {
-    /// A JSON or text dump, or a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, .idmap, or .jmap file, of
-    /// up to 64 MiB. Only this file is read, not those next to it.
+    /// A JSON or text dump, a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, .idmap, or .jmap file, or a
+    /// UE4SS_ObjectDump.txt, of up to 64 MiB. Only this file is read, not those next to it.
     #[arg(long)]
     file: PathBuf,
     /// What the file is.
     #[arg(long, value_enum, default_value = "auto")]
     format: Format,
+    /// What the function addresses of a UE4SS object dump are, since the file does not say so.
+    #[arg(long, value_enum, default_value = "auto")]
+    ue4ss_address_mode: Ue4ssAddressMode,
     #[arg(long)]
     game: String,
-    /// The module the dump describes, such as `GameAssembly.dll`. A .idmap or .jmap file
-    /// needs it, and it must be the one that a .jmap file names, if it names one.
+    /// The module the dump describes, such as `GameAssembly.dll`. A .idmap or .jmap file,
+    /// or a UE4SS object dump with offsets or addresses, needs it. It must be the one that a .jmap
+    /// file names, if it names one.
     #[arg(long)]
     module: Option<String>,
     /// SHA-256 of that module. It must be the one the dump names, if it names one. One of
-    /// this, --build, and --asset is needed when the dump names none. A .idmap or .jmap file
-    /// always needs this one, since its addresses are only right for one module.
+    /// this, --build, and --asset is needed when the dump names none. A .idmap or .jmap file,
+    /// or a UE4SS object dump with offsets or addresses, always needs this one, since those are
+    /// only right for one module.
     #[arg(long, value_name = "SHA256", value_parser = parse_sha256)]
     binary: Option<String>,
     /// The build as the game names it.
@@ -94,15 +104,16 @@ pub struct ImportArgs {
     #[arg(long)]
     source_commit: Option<String>,
     /// A stored artifact this one was made with. Can be given several times. For a .idmap or
-    /// .jmap file, `schema` is the role of the Unreal mappings of the same game.
+    /// .jmap file or a UE4SS object dump, `schema` is the role of the Unreal mappings of the same
+    /// game.
     #[arg(long, value_name = "ROLE=ARTIFACT_ID", value_parser = parse_dependency)]
     depends: Vec<Dependency>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    /// A Roblox file, Unreal or IDA mappings, or a .jmap file if the name ends like that of one
-    /// or the file begins like one, and an engine dump otherwise. Whether a Roblox file is binary
+    /// A Roblox file, Unreal or IDA mappings, a .jmap file, or a UE4SS object dump if the name is
+    /// like that of one or the file begins like one, and an engine dump otherwise. Whether a Roblox file is binary
     /// or XML depends on how it begins, whatever its name is.
     Auto,
     Engine,
@@ -120,6 +131,32 @@ pub enum Format {
     /// and --binary. The address of a native function is that of its exec thunk. The addresses
     /// are not checked.
     Ue4ssJmap,
+    /// A UE4SS_ObjectDump.txt. It does not say which module it is of, so it needs --module and
+    /// --binary if it has offsets or addresses. Property offsets are candidates, and the role of a
+    /// function address is not known. See --ue4ss-address-mode.
+    Ue4ssObjectdump,
+}
+
+/// How UE4SS was set when it made an object dump.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Ue4ssAddressMode {
+    /// Not known. The numbers are kept as they are, and no RVA is guessed.
+    Auto,
+    /// `UseModuleOffsets = 0`, the default of UE4SS: addresses in the process. Without the image
+    /// base they have no RVA.
+    Absolute,
+    /// `UseModuleOffsets = 1`: offsets from the main executable, which has to be the --module.
+    Rva,
+}
+
+impl From<Ue4ssAddressMode> for AddressMode {
+    fn from(mode: Ue4ssAddressMode) -> Self {
+        match mode {
+            Ue4ssAddressMode::Auto => Self::Auto,
+            Ue4ssAddressMode::Absolute => Self::Absolute,
+            Ue4ssAddressMode::Rva => Self::Rva,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -194,24 +231,34 @@ fn import(args: ImportArgs) -> WbResult<Value> {
     let size = bytes.len() as u64;
     let name = args.file.file_name().unwrap_or_default();
     let name = name.to_string_lossy().into_owned();
+    let mode = args.ue4ss_address_mode;
     let content = match args.format {
         Format::UnrealUsmap => usmap_content(&bytes)?,
         Format::UnrealIdamap => idamap_content(&bytes)?,
         Format::Ue4ssJmap => jmap_content(&bytes, args.module.as_deref())?,
+        Format::Ue4ssObjectdump => objectdump_content(&bytes, mode)?,
         Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
         Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
         Format::Auto if jmap::is_jmap(&bytes) => jmap_content(&bytes, args.module.as_deref())?,
+        Format::Auto if objectdump::is_objectdump(&bytes) => objectdump_content(&bytes, mode)?,
         Format::Auto if roblox::is_binary(&bytes) => roblox_binary(&name, &bytes)?,
         Format::Auto if has_extension(&name, &["usmap"]) => usmap_content(&bytes)?,
         Format::Auto if has_extension(&name, &["idmap"]) => idamap_content(&bytes)?,
         Format::Auto if has_extension(&name, &["jmap"]) => {
             jmap_content(&bytes, args.module.as_deref())?
         }
+        Format::Auto if objectdump::is_objectdump_name(&name) => objectdump_content(&bytes, mode)?,
         Format::Auto if is_roblox(&name, &bytes) => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxXml => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxBinary => roblox_binary(&name, &bytes)?,
         Format::Auto | Format::Engine => engine_content(parse(&args.file, &name, bytes)?)?,
     };
+    if mode != Ue4ssAddressMode::Auto && content.kind != OBJECTDUMP_KIND {
+        return Err(TypedFailure::invalid_argument(
+            "--ue4ss-address-mode is only for an object dump of UE4SS",
+            "leave it out, or pass --format ue4ss-objectdump",
+        ));
+    }
     if content.needs_asset && args.asset.is_none() {
         return Err(TypedFailure::invalid_argument(
             "a Roblox file does not say which place or model it is",
@@ -239,7 +286,7 @@ fn import(args: ImportArgs) -> WbResult<Value> {
             "pass --build, --binary with the SHA-256 of the module, or --asset",
         ));
     }
-    if content.needs_binary {
+    if content.needs_binary || content.kind == OBJECTDUMP_KIND {
         check_schemas(&identity, &args.depends)?;
     }
     let source = ArtifactSource {
@@ -457,6 +504,25 @@ fn jmap_content(bytes: &[u8], module: Option<&str>) -> WbResult<Content> {
         needs_asset: false,
         needs_binary: true,
         // Nothing has compared the addresses with the module.
+        classification: Check::ImportedCandidate,
+        adapter,
+        graph: found.graph,
+    })
+}
+
+fn objectdump_content(bytes: &[u8], mode: Ue4ssAddressMode) -> WbResult<Content> {
+    let found = objectdump::parse(bytes, mode.into())?;
+    let adapter = objectdump::adapter();
+    Ok(Content {
+        kind: OBJECTDUMP_KIND,
+        engine: json!("unreal"),
+        binary_id: None,
+        tool: "UE4SS".into(),
+        // The file does not name its tool or version.
+        version: "unknown".into(),
+        needs_asset: false,
+        needs_binary: found.has_layout,
+        // Nothing has compared the offsets and addresses with the module.
         classification: Check::ImportedCandidate,
         adapter,
         graph: found.graph,

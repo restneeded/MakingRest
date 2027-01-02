@@ -1161,3 +1161,151 @@ fn a_refused_jmap_makes_no_db() {
     }
     assert!(!env.path("binary.db").exists());
 }
+
+/// An object dump of UE4SS with a class, a property, and a function at `address`.
+fn objectdump(address: &str) -> String {
+    format!(
+        "[0000000000001000] Package /Script/Game [n: 1] [c: 0000000000000000] [or: 0000000000000000]\n\
+         [0000000000001100] Class /Script/Game.Pawn [n: 2] [c: 0000000000000000] [or: 0000000000001000] [sps: 0000000000000000]\n\
+         [0000000000009000] FloatProperty /Script/Game.Pawn:Health [o: 28] [n: 3] [c: 0000000000000077] [owr: 0000000000001100]\n\
+         [0000000000001200] Function /Script/Game.Pawn:Fire [n: 4] [c: 0000000000000000] [or: 0000000000001100] [f: {address}]\n"
+    )
+}
+
+const ABSOLUTE: &str = "00007FF612341000";
+const RELATIVE: &str = "0000000000001000";
+
+#[test]
+fn an_objectdump_is_imported_and_inspected_as_a_candidate() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let schema = env.write("Mappings.usmap", usmap());
+    let schema = id(&env.import(&schema, &["--binary", &binary]));
+    let file = env.write("UE4SS_ObjectDump.txt", objectdump(ABSOLUTE));
+    let depends = format!("schema={schema}");
+    let args = ["--module", "Game.exe", "--binary", &binary];
+    let args = [&args[..], &["--depends", &depends]].concat();
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["classification"], "imported_candidate");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "unreal_objectdump", "game": GAME, "module": "Game.exe",
+               "binary_sha256": binary})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "ue4ss-objectdump", "version": "1"})
+    );
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let stored_id = id(&stored);
+    let list = |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    let properties = |key: &str| {
+        let found = nodes.iter().find(|one| one["node"]["key"] == key);
+        found.unwrap()["node"]["properties"].clone()
+    };
+    let health = properties("property:%2FScript%2FGame.Pawn:Health");
+    assert_eq!(health["offset"], 0x28);
+    assert_eq!(health["offset_status"], "candidate");
+    let fire = properties("object:%2FScript%2FGame.Pawn:Fire");
+    assert_eq!(fire["role"], "unknown");
+    assert_eq!(fire["address_status"], "base_unknown");
+    assert_eq!(fire["raw_address"], "0x7ff612341000");
+    assert_eq!(fire["rva"], Value::Null);
+    assert_eq!(json!(list("edges").len()), stored["edge_count"]);
+    let diagnostics = json!(list("diagnostics")).to_string();
+    for code in ["no_binary_identity", "address_mode_unknown"] {
+        assert!(diagnostics.contains(code), "{diagnostics}");
+    }
+    assert_eq!(
+        list("validations")[0]["validation"]["check"],
+        "imported_candidate"
+    );
+}
+
+#[test]
+fn the_address_mode_of_an_objectdump_is_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let args = ["--module", "Game.exe", "--binary", &binary];
+    let with = |mode| [&args[..], &["--ue4ss-address-mode", mode]].concat();
+    let file = env.write("UE4SS_ObjectDump.txt", objectdump(RELATIVE));
+    let mut ids = Vec::new();
+    for (mode, status) in [
+        ("auto", "base_unknown"),
+        ("absolute", "base_unknown"),
+        ("rva", "image_relative"),
+    ] {
+        let stored = env.import(&file, &with(mode));
+        assert_eq!(stored["created"], true, "{mode}");
+        let nodes = json!(env.all(&["inspect", &id(&stored)], "items", 50)).to_string();
+        assert!(nodes.contains(&format!("\"{status}\"")), "{nodes}");
+        assert_eq!(nodes.contains("\"rva\":4096"), mode == "rva", "{nodes}");
+        ids.push(id(&stored));
+    }
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+
+    let absolute = env.write("other.txt", objectdump(ABSOLUTE));
+    env.refused(
+        &import_args(&absolute, &with("rva")),
+        "ObjectDumpContradictory",
+    );
+    let jmap = env.write("Game.jmap", jmap_bytes());
+    env.refused(&import_args(&jmap, &with("rva")), "InvalidArgument");
+}
+
+#[test]
+fn the_format_of_an_objectdump_is_detected_or_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let args = ["--module", "Game.exe", "--binary", &binary];
+    for (name, more) in [
+        ("a.log", &[][..]),
+        ("b.json", &["--format", "ue4ss-objectdump"]),
+    ] {
+        let file = env.write(name, objectdump(ABSOLUTE));
+        let stored = env.import(&file, &[&args, more].concat());
+        assert_eq!(stored["adapter"]["name"], "ue4ss-objectdump", "{name}");
+    }
+    // By its name alone, and then refused as one.
+    let file = env.write("ue4ss_objectdump.TXT", "nothing\n");
+    env.refused(&import_args(&file, &args), "ObjectDumpInvalid");
+}
+
+#[test]
+fn a_refused_objectdump_makes_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let text = objectdump(ABSOLUTE);
+    let good = env.write("good.txt", text.as_str());
+    for args in [
+        &[][..],
+        &["--build", "1"],
+        &["--module", "Game.exe", "--build", "1"],
+        &["--binary", &binary],
+    ] {
+        env.refused(&import_args(&good, args), "InvalidArgument");
+    }
+    let args = ["--module", "Game.exe", "--binary", &binary];
+    for cut in [1, 10, text.len()] {
+        let file = env.write("UE4SS_ObjectDump.txt", &text[..text.len() - cut]);
+        env.refused(&import_args(&file, &args), "ObjectDumpInvalid");
+    }
+    assert!(!env.path("binary.db").exists());
+}
+
+#[test]
+fn an_objectdump_without_offsets_needs_no_binary() {
+    let env = Env::new();
+    let text = objectdump(ABSOLUTE);
+    let types: String = text.split_inclusive('\n').take(2).collect();
+    let file = env.write("UE4SS_ObjectDump.txt", types);
+    env.refused(&import_args(&file, &[]), "InvalidArgument");
+    let stored = env.import(&file, &["--build", "1"]);
+    assert_eq!(stored["node_count"], 3);
+}
