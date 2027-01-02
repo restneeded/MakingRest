@@ -1750,3 +1750,225 @@ fn refused_cs2_dumper_schemas_make_no_db() {
     }
     assert!(!env.path("binary.db").exists());
 }
+
+const CS2_BUTTONS: &str = r#"{"client.dll": {"attack": 35842432, "jump": 35843728}}"#;
+
+const CS2_INTERFACES: &str = r#"{"client.dll": {"GameClientExports001": 35827208,
+    "Source2Client002": 39159296}, "engine2.dll": {"Source2EngineToClient001": 7036224}}"#;
+
+/// What tells the two flat files of cs2-dumper apart: the format, kind, and text.
+const CS2_FLAT: [(&str, &str, &str); 2] = [
+    ("cs2-dumper-buttons", "cs2_dumper_buttons", CS2_BUTTONS),
+    (
+        "cs2-dumper-interfaces",
+        "cs2_dumper_interfaces",
+        CS2_INTERFACES,
+    ),
+];
+
+#[test]
+fn cs2_dumper_buttons_and_interfaces_are_candidates_of_one_module() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    for ((format, kind, text), (key, properties)) in CS2_FLAT.into_iter().zip([
+        (
+            "module:client.dll/button:attack",
+            json!({"module": "client.dll", "rva": 35842432, "symbol": "attack",
+                   "target": "KeyButton.state", "type": "u32"}),
+        ),
+        (
+            "module:client.dll/interface:Source2Client002",
+            json!({"module": "client.dll", "rva": 39159296, "symbol": "Source2Client002",
+                   "target": "resolved_instance"}),
+        ),
+    ]) {
+        let file = env.write("flat.json", text);
+        let args = [
+            "--module",
+            "client.dll",
+            "--binary",
+            &binary,
+            "--format",
+            format,
+        ];
+        let stored = env.import(&file, &args);
+        assert_eq!(stored["classification"], "imported_candidate");
+        assert_eq!(stored["engine"], "source2");
+        assert_eq!(
+            stored["identity"],
+            json!({"kind": kind, "game": GAME, "module": "client.dll", "binary_sha256": binary})
+        );
+        assert_eq!(stored["adapter"], json!({"name": format, "version": "1"}));
+        let again = env.import(&file, &args);
+        assert_eq!(again["created"], false);
+        assert_eq!(id(&again), id(&stored));
+
+        let stored_id = id(&stored);
+        let list =
+            |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+        let nodes = list("nodes");
+        assert_eq!(nodes.len(), 4);
+        let found = nodes.iter().find(|one| one["node"]["key"] == key).unwrap();
+        assert_eq!(found["node"]["properties"], properties);
+        assert!(nodes.iter().all(|one| one["node"]["name"] != "engine2.dll"));
+        assert_eq!(json!(list("edges").len()), stored["edge_count"]);
+        let diagnostics = json!(list("diagnostics")).to_string();
+        let is_partial = kind == "cs2_dumper_interfaces";
+        assert_eq!(diagnostics.contains("modules_omitted"), is_partial);
+        let validations = list("validations");
+        assert_eq!(validations.len(), 1);
+        assert_eq!(validations[0]["validation"]["check"], "imported_candidate");
+        assert_eq!(validations[0]["validation"]["binary_sha256"], binary);
+    }
+    // Another module of the same file is another artifact.
+    let file = env.write("interfaces.json", CS2_INTERFACES);
+    let args = ["--module", "engine2.dll", "--binary", &binary];
+    let args = [&args[..], &["--format", "cs2-dumper-interfaces"]].concat();
+    assert_eq!(env.import(&file, &args)["node_count"], 3);
+}
+
+#[test]
+fn cs2_dumper_buttons_and_interfaces_depend_on_schemas_that_can_be_right() {
+    let env = Env::new();
+    let (client, server) = ("a".repeat(64), "b".repeat(64));
+    let source2 = env.write("schemas.json", source2_schema());
+    let dumper = env.write("client_dll.json", CS2_DUMPER);
+    let of = |file: &str, game: &str, module: &str, more: &[&str]| {
+        let args = ["import", "--file", file, "--game", game, "--module", module];
+        id(&env.ok(&[&args[..], more].concat()))
+    };
+    let right = [
+        of(&source2, GAME, "server.dll", &["--binary", &server]),
+        of(&source2, GAME, "client.dll", &["--binary", &client]),
+        of(&dumper, GAME, "client.dll", &["--binary", &client]),
+    ];
+    let bare = source2_schema().replacen("\"offset\":16,", "", 1);
+    let bare = env.write("bare.json", bare);
+    let other_binary = [
+        of(&source2, GAME, "CLIENT.dll", &["--binary", &server]),
+        of(&dumper, GAME, "client.dll", &["--binary", &server]),
+        // It is not known of which binary this one is.
+        of(&bare, GAME, "client.dll", &["--build", "1"]),
+    ];
+    let dump = env.fixture("zircon-mini.json");
+    let dump = id(&env.import(&dump, &["--build", "1"]));
+    let other = of(&dumper, "other-game", "client.dll", &["--binary", &client]);
+
+    for (format, _, text) in CS2_FLAT {
+        let file = env.write("flat.json", text);
+        let args = |depends: &str| {
+            let args = ["--module", "client.dll", "--binary", &client];
+            let more = ["--format", format, "--depends", depends];
+            let all = import_args(&file, &[&args[..], &more].concat()).into_iter();
+            all.map(String::from).collect::<Vec<_>>()
+        };
+        let with = |role: &str, id: &str| args(&format!("{role}={id}"));
+        let refs = |args: &[String]| -> Vec<String> { args.to_vec() };
+        let run = |args: Vec<String>, code: Option<&str>| {
+            let args = refs(&args);
+            let args: Vec<&str> = args.iter().map(|one| &**one).collect();
+            match code {
+                Some(code) => env.refused(&args, code),
+                None => env.ok(&args),
+            }
+        };
+        for schema in &right {
+            let stored = run(with("schema", schema), None);
+            let shown = env.ok(&["inspect", &id(&stored)]);
+            assert_eq!(
+                shown["dependencies"],
+                json!([{"role": "schema", "artifact_id": schema}])
+            );
+        }
+        for schema in &other_binary {
+            run(with("schema", schema), Some("ArtifactBinaryConflict"));
+        }
+        for schema in [&dump, &other] {
+            run(with("schema", schema), Some("InvalidArgument"));
+        }
+        // Another role can be anything that is stored.
+        run(with("base", &dump), None);
+    }
+}
+
+#[test]
+fn refused_cs2_dumper_buttons_and_interfaces_make_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let of_client = ["--module", "client.dll", "--binary", &binary];
+    for ((format, _, text), prefix) in CS2_FLAT
+        .into_iter()
+        .zip(["Cs2DumperButtons", "Cs2DumperInterfaces"])
+    {
+        let good = env.write("good.json", text);
+        // Nothing in the file says which of the two it is, and its name is not enough.
+        for name in ["buttons.json", "interfaces.json", "a.txt"] {
+            let file = env.write(name, text);
+            let refused = env.refused(&import_args(&file, &of_client), "InvalidArgument");
+            assert!(refused.to_string().contains(format), "{refused}");
+        }
+        let given = ["--format", format];
+        for args in [
+            &[][..],
+            &["--build", "1", "--asset", "2"],
+            &["--module", "client.dll", "--build", "1"],
+            &["--binary", &binary],
+        ] {
+            let args = [&given, args].concat();
+            env.refused(&import_args(&good, &args), "InvalidArgument");
+        }
+        let args = [&given[..], &["--module", "server.dll", "--binary", &binary]].concat();
+        env.refused(&import_args(&good, &args), "ArtifactModuleConflict");
+
+        let args = [&given[..], &of_client].concat();
+        let first = if format == "cs2-dumper-buttons" {
+            "35842432"
+        } else {
+            "35827208"
+        };
+        let second = if format == "cs2-dumper-buttons" {
+            "35843728"
+        } else {
+            "39159296"
+        };
+        let changed = |to: &str| text.replacen(first, to, 1);
+        for (text, code) in [
+            (text[..text.len() - 1].to_string(), "Invalid"),
+            (changed("-16"), "Invalid"),
+            (changed(second), "Contradictory"),
+            (changed("4294967296"), "Absolute"),
+            (changed("140694538682368"), "Absolute"),
+            (changed("35827209"), "Outlier"),
+            (SOURCE2_ROOTS.into(), "Unsupported"),
+            (
+                CS2_DUMPER.into(),
+                if format == "cs2-dumper-buttons" {
+                    "Invalid"
+                } else {
+                    "Unsupported"
+                },
+            ),
+        ] {
+            let file = env.write("flat.json", &text);
+            env.refused(&import_args(&file, &args), &format!("{prefix}{code}"));
+        }
+    }
+    // Neither format takes the file of the other.
+    for (format, text, code) in [
+        (
+            "cs2-dumper-buttons",
+            CS2_INTERFACES,
+            "Cs2DumperButtonsUnsupported",
+        ),
+        (
+            "cs2-dumper-interfaces",
+            CS2_BUTTONS,
+            "Cs2DumperInterfacesUnsupported",
+        ),
+    ] {
+        let file = env.write("flat.json", text);
+        let args = [&of_client[..], &["--format", format]].concat();
+        env.refused(&import_args(&file, &args), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}

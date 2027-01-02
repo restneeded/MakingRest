@@ -1,6 +1,6 @@
 //! `makingrest-wb artifact import|status|inspect`: engine dumps, Roblox files, Unreal
-//! and IDA mappings, UE4SS reflection dumps, and Source 2 schemas and roots in the semantic
-//! registry.
+//! and IDA mappings, UE4SS reflection dumps, and Source 2 schemas, roots, buttons, and
+//! interfaces in the semantic registry.
 //!
 //! An import says what a file contains, not what is true of a running game. So it writes no
 //! facts, and the only validation it adds is what kind of import it is.
@@ -12,6 +12,7 @@ use makingrest_bindb::registry::{
     Adapter, ArtifactFilter, ArtifactIdentity, ArtifactImport, ArtifactSource, Check, Dependency,
     EdgeFilter, ImportContext, NodeFilter, Outcome, Page, Paged, Validation,
 };
+use makingrest_dump::cs2_dumper::Feed;
 use makingrest_dump::objectdump::{self, AddressMode};
 use makingrest_dump::registry::Projection;
 use makingrest_dump::roblox::RobloxFile;
@@ -51,8 +52,8 @@ const CS2_DUMPER_KIND: &str = "cs2_dumper_schema";
 #[derive(Subcommand)]
 pub enum ArtifactCmd {
     /// Store an engine dump, a Roblox place or model, Unreal or IDA mappings, a .jmap file, a
-    /// UE4SS object dump, or Source 2 schemas or roots as an immutable artifact with its semantic
-    /// graph. Writes no facts: `dump import` does that.
+    /// UE4SS object dump, or Source 2 schemas, roots, buttons, or interfaces as an immutable
+    /// artifact with its semantic graph. Writes no facts: `dump import` does that.
     Import(Box<ImportArgs>),
     /// List stored artifacts with the latest outcome of their checks. Reads only.
     Status {
@@ -79,12 +80,13 @@ pub enum ArtifactCmd {
 #[derive(Args)]
 pub struct ImportArgs {
     /// A JSON or text dump, a .rbxlx, .rbxmx, .rbxl, .rbxm, .usmap, .idmap, or .jmap file, a
-    /// UE4SS_ObjectDump.txt, a schemas.json of DumpSource2, or an offsets.json, offsets.hpp, or
-    /// client_dll.json (or that of another module) of cs2-dumper, of up to 64 MiB. Only this file
-    /// is read, not those next to it.
+    /// UE4SS_ObjectDump.txt, a schemas.json of DumpSource2, or an offsets.json, offsets.hpp,
+    /// buttons.json, interfaces.json, or client_dll.json (or that of another module) of
+    /// cs2-dumper, of up to 64 MiB. Only this file is read, not those next to it.
     #[arg(long)]
     file: PathBuf,
-    /// What the file is.
+    /// What the file is. The buttons.json and interfaces.json of cs2-dumper need it, since nothing
+    /// in them tells them apart.
     #[arg(long, value_enum, default_value = "auto")]
     format: Format,
     /// What the function addresses of a UE4SS object dump are, since the file does not say so.
@@ -94,13 +96,13 @@ pub struct ImportArgs {
     game: String,
     /// The module the dump describes, such as `GameAssembly.dll`. A .idmap or .jmap file,
     /// or a UE4SS object dump or Source 2 schemas with offsets or addresses, needs it. It must be
-    /// the one that a .jmap file names, if it names one. For Source 2 roots and the schemas of
+    /// the one that a .jmap file names, if it names one. For Source 2 roots and the files of
     /// cs2-dumper it is the one of the modules in the file that is imported, such as `client.dll`.
     #[arg(long)]
     module: Option<String>,
     /// SHA-256 of that module. It must be the one the dump names, if it names one. One of
     /// this, --build, and --asset is needed when the dump names none. A .idmap or .jmap file,
-    /// Source 2 roots, the schemas of cs2-dumper, or a UE4SS object dump or Source 2 schemas with
+    /// Source 2 roots, any file of cs2-dumper, or a UE4SS object dump or Source 2 schemas with
     /// offsets or addresses, always need this one, since those are only right for one module.
     #[arg(long, value_name = "SHA256", value_parser = parse_sha256)]
     binary: Option<String>,
@@ -122,7 +124,8 @@ pub struct ImportArgs {
     /// A stored artifact this one was made with. Can be given several times. For a .idmap or
     /// .jmap file or a UE4SS object dump, `schema` is the role of the Unreal mappings of the same
     /// game. For Source 2 roots, it is that of Source 2 schemas of the same game, which can be
-    /// stored for another module.
+    /// stored for another module. For the buttons and interfaces of cs2-dumper, it can also be
+    /// that of its schemas, and one for the same module must be for the same binary.
     #[arg(long, value_name = "ROLE=ARTIFACT_ID", value_parser = parse_dependency)]
     depends: Vec<Dependency>,
 }
@@ -132,7 +135,8 @@ pub enum Format {
     /// A Roblox file, Unreal or IDA mappings, a .jmap file, or a UE4SS object dump if the name is
     /// like that of one or the file begins like one, Source 2 roots if it is named or begins like
     /// those, Source 2 schemas of DumpSource2 or cs2-dumper if it begins like those, and an engine
-    /// dump otherwise. Whether a Roblox file is binary or XML depends on how it begins, whatever
+    /// dump otherwise. The buttons and interfaces of cs2-dumper are refused, since they need their
+    /// own format. Whether a Roblox file is binary or XML depends on how it begins, whatever
     /// its name is.
     Auto,
     Engine,
@@ -166,6 +170,15 @@ pub enum Format {
     /// and --binary.
     #[value(name = "cs2-dumper-schema")]
     Cs2DumperSchema,
+    /// The buttons.json of cs2-dumper. Each number is the RVA of the `state` of a button, a u32. It
+    /// needs --module and --binary. The addresses are not checked.
+    #[value(name = "cs2-dumper-buttons")]
+    Cs2DumperButtons,
+    /// The interfaces.json of cs2-dumper. Each number is the RVA of the instance that a create
+    /// function was resolved to, not that of the function or a vtable. It has several modules, and
+    /// only the one of --module is imported. It needs --binary too. The addresses are not checked.
+    #[value(name = "cs2-dumper-interfaces")]
+    Cs2DumperInterfaces,
 }
 
 /// How UE4SS was set when it made an object dump.
@@ -271,6 +284,12 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         Format::Source2Schema => source2_content(&bytes)?,
         Format::Source2Roots => source2_roots_content(&bytes, args.module.as_deref())?,
         Format::Cs2DumperSchema => cs2_dumper_content(&bytes, args.module.as_deref())?,
+        Format::Cs2DumperButtons => {
+            cs2_dumper_flat_content(&bytes, args.module.as_deref(), Feed::Buttons)?
+        }
+        Format::Cs2DumperInterfaces => {
+            cs2_dumper_flat_content(&bytes, args.module.as_deref(), Feed::Interfaces)?
+        }
         Format::Auto if usmap::is_usmap(&bytes) => usmap_content(&bytes)?,
         Format::Auto if idamap::is_idamap(&bytes) => idamap_content(&bytes)?,
         Format::Auto if jmap::is_jmap(&bytes) => jmap_content(&bytes, args.module.as_deref())?,
@@ -291,6 +310,12 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         Format::Auto if objectdump::is_objectdump_name(&name) => objectdump_content(&bytes, mode)?,
         Format::Auto if source2_roots::is_source2_roots_name(&name) => {
             source2_roots_content(&bytes, args.module.as_deref())?
+        }
+        Format::Auto if cs2_dumper::is_cs2_dumper_flat(&bytes) => {
+            return Err(TypedFailure::invalid_argument(
+                "the file has a number for each name of a module, but does not say what they are",
+                "pass --format cs2-dumper-buttons for a buttons.json, or cs2-dumper-interfaces for an interfaces.json",
+            ));
         }
         Format::Auto if is_roblox(&name, &bytes) => roblox_xml(&args.file, &name, bytes)?,
         Format::RobloxXml => roblox_xml(&args.file, &name, bytes)?,
@@ -332,6 +357,8 @@ fn import(args: ImportArgs) -> WbResult<Value> {
         check_schemas(&identity, &args.depends)?;
     } else if content.kind == SOURCE2_ROOTS_KIND {
         check_source2_schemas(&identity, &args.depends)?;
+    } else if [Feed::Buttons.kind(), Feed::Interfaces.kind()].contains(&content.kind) {
+        check_cs2_schemas(&identity, &args.depends)?;
     }
     let source = ArtifactSource {
         tool: args.source_tool.unwrap_or(content.tool),
@@ -647,6 +674,25 @@ fn cs2_dumper_content(bytes: &[u8], module: Option<&str>) -> WbResult<Content> {
     })
 }
 
+fn cs2_dumper_flat_content(bytes: &[u8], module: Option<&str>, feed: Feed) -> WbResult<Content> {
+    let graph = cs2_dumper::parse_flat(bytes, module.ok_or_else(needs_module)?, feed)?;
+    let adapter = feed.adapter();
+    Ok(Content {
+        kind: feed.kind(),
+        engine: json!("source2"),
+        binary_id: None,
+        // The file does not name its tool or version.
+        tool: adapter.name.clone(),
+        version: "unknown".into(),
+        needs_asset: false,
+        needs_binary: true,
+        // Nothing has compared the addresses with the module.
+        classification: Check::ImportedCandidate,
+        adapter,
+        graph,
+    })
+}
+
 /// What each stored `schema` is of. One that is not stored is left to the import, which refuses
 /// it.
 fn schemas(depends: &[Dependency]) -> WbResult<Vec<ArtifactIdentity>> {
@@ -678,6 +724,29 @@ fn check_source2_schemas(identity: &ArtifactIdentity, depends: &[Dependency]) ->
         "the schema is not one of Source 2 schemas of this game",
         "pass the id of an imported schemas.json of this game, or another role",
     ))
+}
+
+/// Fails if a `schema` is not one of DumpSource2 or cs2-dumper, is of another game, or is of the
+/// same module but not surely of the same binary.
+fn check_cs2_schemas(identity: &ArtifactIdentity, depends: &[Dependency]) -> WbResult<()> {
+    let name = |one: &ArtifactIdentity| one.module.as_ref().map(|one| one.to_ascii_lowercase());
+    for found in schemas(depends)? {
+        let is_schema = [SOURCE2_KIND, CS2_DUMPER_KIND].contains(&&*found.kind);
+        if !is_schema || found.game != identity.game {
+            return Err(TypedFailure::invalid_argument(
+                "the schema is not one of Source 2 schemas of this game",
+                "pass the id of an imported schemas.json or client_dll.json of this game, or another role",
+            ));
+        }
+        if name(&found) == name(identity) && found.binary_sha256 != identity.binary_sha256 {
+            return Err(TypedFailure::new(
+                "ArtifactBinaryConflict",
+                "the schema is of the same module as this file, but not of the same binary",
+                "pass the schema artifact of the same binary",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Fails if a `schema` is not one of Unreal mappings, or is of another game or binary.

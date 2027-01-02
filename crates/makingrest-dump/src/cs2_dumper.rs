@@ -41,7 +41,9 @@
 //!
 //! The types and sizes of fields and the sizes of classes, since the file does not have them.
 //! Nothing is guessed in their place. The buttons, interfaces, and offsets that cs2-dumper writes
-//! into other files are refused.
+//! into other files are refused here. The first two are for [`parse_flat`].
+
+mod flat;
 
 use crate::registry::{DiagnosticCode, Diagnostics, Projection, escaped};
 use crate::source2_roots::{is_module, module_start};
@@ -51,6 +53,8 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+
+pub use flat::{Feed, MAX_ENTRIES, is_cs2_dumper_flat, parse_flat};
 
 const SCHEMA_KEY: &str = "schema";
 
@@ -88,7 +92,7 @@ pub fn is_cs2_dumper_schema(bytes: &[u8]) -> bool {
 /// arguments always give the same one. What is damaged, incomplete, or contradicts itself is
 /// refused as a whole, also when it is of another module.
 pub fn parse(bytes: &[u8], module: &str) -> WbResult<Projection> {
-    let root = read(bytes)?;
+    let root = read(bytes).map_err(|(refused, at)| refused.failure(at))?;
     let modules = modules(&root)?;
     let found = modules
         .iter()
@@ -111,6 +115,18 @@ struct Place(&'static str, usize);
 
 const FILE: Place = Place("the file", 0);
 
+/// What to call a file when it is refused.
+struct Source {
+    /// How the codes begin.
+    code: &'static str,
+    file: &'static str,
+}
+
+const SCHEMA: Source = Source {
+    code: "Cs2DumperSchema",
+    file: "JSON of one module, such as client_dll.json,",
+};
+
 /// Why a file is refused. It does not repeat the file, which is untrusted.
 #[derive(Clone, Copy)]
 enum Refused {
@@ -118,40 +134,60 @@ enum Refused {
     /// The field with this name is missing or wrong.
     Field(&'static str),
     Contradiction(&'static str),
+    /// A number is too large to be relative to a module.
+    Absolute,
+    /// A number is not where what it is of can be.
+    Outlier(&'static str),
     TooLarge(&'static str, usize),
     Unsupported(&'static str),
 }
 
 impl Refused {
     fn failure(self, at: Place) -> TypedFailure {
+        self.failure_of(at, &SCHEMA)
+    }
+
+    fn failure_of(self, at: Place, Source { code, file }: &Source) -> TypedFailure {
         let at = match at {
             Place(what, 0) => what.to_string(),
             Place(what, number) => format!("{what} {number}"),
         };
         let invalid = |why: String| {
             TypedFailure::new(
-                "Cs2DumperSchemaInvalid",
+                format!("{code}Invalid"),
                 format!("{why}, in {at}"),
-                "pass the whole JSON of one module, such as client_dll.json, of a cs2-dumper run that did not fail",
+                format!("pass the whole {file} of a cs2-dumper run that did not fail"),
             )
         };
         match self {
             Self::Malformed(why) => invalid(why.into()),
             Self::Field(name) => invalid(format!("`{name}` is missing or not as it should be")),
             Self::Contradiction(why) => TypedFailure::new(
-                "Cs2DumperSchemaContradictory",
+                format!("{code}Contradictory"),
                 format!("{why}, in {at}"),
                 "make the file again with an unchanged cs2-dumper",
             ),
+            Self::Absolute => TypedFailure::new(
+                format!("{code}Absolute"),
+                format!(
+                    "a number is too large to be relative to a module, so it is an address in a process, in {at}"
+                ),
+                "make the file with offsets from the base of each module, as cs2-dumper does",
+            ),
+            Self::Outlier(why) => TypedFailure::new(
+                format!("{code}Outlier"),
+                format!("{why}, in {at}"),
+                "make the file again with a cs2-dumper that is right for this build, since it found something else",
+            ),
             Self::TooLarge(what, limit) => TypedFailure::new(
-                "Cs2DumperSchemaTooLarge",
+                format!("{code}TooLarge"),
                 format!("there are more {what} than the limit of {limit}, in {at}"),
-                "pass the JSON of one module as cs2-dumper wrote it",
+                format!("pass the {file} as cs2-dumper wrote it"),
             ),
             Self::Unsupported(what) => TypedFailure::new(
-                "Cs2DumperSchemaUnsupported",
+                format!("{code}Unsupported"),
                 format!("{what} is not supported, in {at}"),
-                "pass the JSON of one module, such as client_dll.json, of cs2-dumper as of commit 1ad41d1",
+                format!("pass the {file} of cs2-dumper as of commit 1ad41d1"),
             ),
         }
     }
@@ -168,7 +204,10 @@ enum Json {
     Text(String),
     List(Vec<Json>),
     Map(Entries),
-    /// A truth value, or a number that is not whole or that no `i64` can hold. The format has none.
+    /// A whole number that only a `u64` can hold.
+    Large,
+    /// A truth value, or a number that is not whole or that nothing above can hold. The format has
+    /// none.
     Other,
 }
 
@@ -194,7 +233,7 @@ impl<'de> Deserialize<'de> for Json {
             }
 
             fn visit_u64<E>(self, value: u64) -> Result<Json, E> {
-                Ok(i64::try_from(value).map_or(Json::Other, Json::Integer))
+                Ok(i64::try_from(value).map_or(Json::Large, Json::Integer))
             }
 
             fn visit_i64<E>(self, value: i64) -> Result<Json, E> {
@@ -230,14 +269,15 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
-fn read(bytes: &[u8]) -> WbResult<Json> {
+fn read(bytes: &[u8]) -> Result<Json, (Refused, Place)> {
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(Refused::TooLarge("bytes", MAX_FILE_BYTES).failure(FILE));
+        return Err((Refused::TooLarge("bytes", MAX_FILE_BYTES), FILE));
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Refused::Malformed("it is not UTF-8").failure(FILE))?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| (Refused::Malformed("it is not UTF-8"), FILE))?;
     serde_json::from_str(text).map_err(|error| {
-        Refused::Malformed("it is not JSON or ends too early").failure(Place("line", error.line()))
+        let why = Refused::Malformed("it is not JSON or ends too early");
+        (why, Place("line", error.line()))
     })
 }
 
@@ -684,11 +724,7 @@ fn graph(modules: &[Module], module: &Module, file_bytes: usize) -> WbResult<Pro
             add(code, format!("{count} {what}"));
         }
     }
-    Ok(Projection {
-        nodes: out.nodes,
-        edges: out.edges,
-        diagnostics: out.diagnostics.finish(),
-    })
+    Ok(out.finish())
 }
 
 /// The entries that fit, and how many do not.
@@ -751,6 +787,14 @@ impl Builder {
             ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
         });
     }
+
+    fn finish(self) -> Projection {
+        Projection {
+            nodes: self.nodes,
+            edges: self.edges,
+            diagnostics: self.diagnostics.finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -765,6 +809,8 @@ enum Code {
     UnknownStorage,
     MetadataValuesOmitted,
     MetadataOmitted,
+    InstancesInferred,
+    OutliersOmitted,
 }
 
 impl DiagnosticCode for Code {
@@ -780,14 +826,17 @@ impl DiagnosticCode for Code {
             Self::UnknownStorage => "unknown_storage",
             Self::MetadataValuesOmitted => "metadata_values_omitted",
             Self::MetadataOmitted => "metadata_omitted",
+            Self::InstancesInferred => "instances_inferred",
+            Self::OutliersOmitted => "outliers_omitted",
         }
     }
 
     fn severity(self) -> Severity {
         match self {
-            Self::InferredParent | Self::UnresolvedParent | Self::UnknownStorage => {
-                Severity::Warning
-            }
+            Self::InferredParent
+            | Self::UnresolvedParent
+            | Self::UnknownStorage
+            | Self::OutliersOmitted => Severity::Warning,
             _ => Severity::Info,
         }
     }
