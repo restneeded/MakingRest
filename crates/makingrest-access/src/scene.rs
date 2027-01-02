@@ -11,7 +11,8 @@
 use serde::{Deserialize, Serialize};
 
 /// A position in the space the matrix maps from.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Vector3 {
     pub x: f64,
     pub y: f64,

@@ -15,3 +15,4 @@
 fixtures/unity/*.json text eol=lf
 fixtures/renderdoc/*.json text eol=lf
 fixtures/ui/*.json text eol=lf
+fixtures/collision/*.json text eol=lf

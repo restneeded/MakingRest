@@ -1,6 +1,7 @@
 //! Read and write target memory through a root. The harness never injects or hooks.
 
 pub mod classify;
+pub mod collision;
 pub mod compare;
 pub mod driver;
 pub mod evaluate;
@@ -19,6 +20,14 @@ pub mod unity;
 pub mod value;
 
 pub use classify::{SceneFailure, classify_scene};
+pub use collision::{
+    BodyAttachment, BodyProvenance, BoneAcceptance, BoneSnapshot, CollisionBody, CollisionBone,
+    CollisionFilter, CollisionFrame, CollisionOwner, CollisionPurpose, CollisionRecording,
+    CollisionRejection, CollisionRejectionReason, CollisionShape, CollisionSpace,
+    CollisionTransform, FrameRead, FrameSpace, FrameThread, MaskRule, PairState, PlacedShape,
+    PoseSource, ReduceOptions, ReducedFrame, RejectedBody, RejectedPart, Rotation, ShapeAxis,
+    TransformedBody, parse_collision_recording, reduce_collision,
+};
 pub use compare::{
     ComparePage, ComparePlan, Comparison, Tape, TapeLabels, TargetIdentity, TimedSample,
     compare_bases, compare_tape, record_bases,
