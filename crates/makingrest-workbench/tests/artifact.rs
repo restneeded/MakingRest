@@ -1309,3 +1309,143 @@ fn an_objectdump_without_offsets_needs_no_binary() {
     let stored = env.import(&file, &["--build", "1"]);
     assert_eq!(stored["node_count"], 3);
 }
+
+/// A schemas.json of DumpSource2 with a class, its base, and an enum.
+fn source2_schema() -> String {
+    r#"{"generator":"https://github.com/ValveResourceFormat/DumpSource2","revision":7,"classes":[
+        {"name":"CEntity","module":"server","size":16,"alignment":8},
+        {"name":"CPawn","module":"server","size":32,"alignment":8,
+         "parents":[{"name":"CEntity","module":"server"}],
+         "fields":[{"name":"m_team","offset":16,
+                    "type":{"category":"declared_enum","name":"Team","module":"server"}}]}],
+        "enums":[{"name":"Team","module":"server","alignment":"uint8_t",
+                  "members":[{"name":"Red","value":1}]}]}"#
+        .into()
+}
+
+#[test]
+fn source2_schemas_are_imported_and_inspected_as_a_layout() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let file = env.write("schemas.json", source2_schema());
+    let args = ["--module", "server.dll", "--binary", &binary];
+    let stored = env.import(&file, &args);
+    assert_eq!(stored["classification"], "generated_layout");
+    assert_eq!(stored["engine"], "source2");
+    assert_eq!(
+        stored["identity"],
+        json!({"kind": "source2_schema", "game": GAME, "module": "server.dll",
+               "binary_sha256": binary})
+    );
+    assert_eq!(
+        stored["adapter"],
+        json!({"name": "source2-schema", "version": "1"})
+    );
+    assert_eq!(stored["source"]["tool"], "DumpSource2");
+    let again = env.import(&file, &args);
+    assert_eq!(again["created"], false);
+    assert_eq!(id(&again), id(&stored));
+
+    let stored_id = id(&stored);
+    let list = |section: &str| env.all(&["inspect", &stored_id, "--section", section], "items", 2);
+    let nodes = list("nodes");
+    assert_eq!(json!(nodes.len()), stored["node_count"]);
+    let team = nodes
+        .iter()
+        .find(|one| one["node"]["key"] == "module:server/class:CPawn/field:m_team")
+        .unwrap();
+    assert_eq!(team["node"]["properties"]["offset"], 16);
+    assert_eq!(team["node"]["properties"]["type_size"], 1);
+    let edges = list("edges");
+    assert_eq!(json!(edges.len()), stored["edge_count"]);
+    for kind in ["inherits", "references"] {
+        assert!(edges.iter().any(|one| one["edge"]["kind"] == kind));
+    }
+    assert!(
+        json!(list("diagnostics"))
+            .to_string()
+            .contains("no_binary_identity")
+    );
+    assert_eq!(
+        list("validations")[0]["validation"]["check"],
+        "generated_layout"
+    );
+}
+
+#[test]
+fn source2_schemas_of_other_binaries_are_other_artifacts() {
+    let env = Env::new();
+    let file = env.write("schemas.json", source2_schema());
+    let (one, two) = ("a".repeat(64), "b".repeat(64));
+    let first = env.import(&file, &["--module", "server.dll", "--binary", &one]);
+    let args = ["--module", "server.dll", "--binary", &two];
+    let second = env.import(&file, &args);
+    assert_eq!(second["created"], true);
+    assert_ne!(id(&first), id(&second));
+    // The check of Unreal mappings is not for these.
+    let depends = format!("schema={}", id(&first));
+    env.import(&file, &[&args[..], &["--depends", &depends]].concat());
+}
+
+#[test]
+fn the_format_of_source2_schemas_is_detected_or_given() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let args = ["--module", "server.dll", "--binary", &binary];
+    let text = source2_schema();
+    let unnamed = text.replacen("DumpSource2\"", "Other\"", 1);
+    for (name, text, more, tool) in [
+        ("a.txt", &text, &[][..], "DumpSource2"),
+        (
+            "b.json",
+            &unnamed,
+            &["--format", "source2-schema"],
+            "source2-schema",
+        ),
+    ] {
+        let file = env.write(name, text);
+        let stored = env.import(&file, &[&args, more].concat());
+        assert_eq!(stored["adapter"]["name"], "source2-schema", "{name}");
+        assert_eq!(stored["source"]["tool"], tool, "{name}");
+    }
+}
+
+#[test]
+fn refused_source2_schemas_make_no_db() {
+    let env = Env::new();
+    let binary = "a".repeat(64);
+    let text = source2_schema();
+    let good = env.write("good.json", &text);
+    for args in [
+        &[][..],
+        &["--build", "1", "--asset", "2"],
+        &["--module", "server.dll", "--build", "1"],
+        &["--binary", &binary],
+    ] {
+        env.refused(&import_args(&good, args), "InvalidArgument");
+    }
+    let args = ["--module", "server.dll", "--binary", &binary];
+    let twice = text.replacen("\"size\":16", "\"size\":16,\"size\":16", 1);
+    let partial = text.replacen("\"enums\"", "\"other\"", 1);
+    let other = text.replacen("declared_enum", "new", 1);
+    for (text, code) in [
+        (&text[..text.len() - 1], "Source2SchemaInvalid"),
+        (&partial, "Source2SchemaInvalid"),
+        (&twice, "Source2SchemaContradictory"),
+        (&other, "Source2SchemaUnsupported"),
+    ] {
+        let file = env.write("schemas.json", text);
+        env.refused(&import_args(&file, &args), code);
+    }
+    assert!(!env.path("binary.db").exists());
+}
+
+#[test]
+fn source2_schemas_without_offsets_are_a_candidate_that_needs_no_binary() {
+    let env = Env::new();
+    let text = source2_schema().replacen("\"offset\":16,", "", 1);
+    let file = env.write("schemas.json", text);
+    env.refused(&import_args(&file, &[]), "InvalidArgument");
+    let stored = env.import(&file, &["--build", "1"]);
+    assert_eq!(stored["classification"], "imported_candidate");
+}

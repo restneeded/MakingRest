@@ -10,6 +10,7 @@ pub mod model;
 pub mod objectdump;
 pub mod registry;
 pub mod roblox;
+pub mod source2;
 pub mod usmap;
 mod zstd;
 
